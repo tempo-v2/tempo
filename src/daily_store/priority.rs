@@ -1,6 +1,7 @@
 use super::{
-    BATCH, Clock, Day, Draft, Openings, Preparation, Quantum, capture_opening_rows, publish_slots,
-    insert_slots, stage_allocation,
+    AuthoredRows, BATCH, CAPTURE_BYTES, Clock, Day, Draft, Openings, PrerequisiteCapture,
+    Preparation, Preparing, Quantum, capture_opening_rows, charged, focus, insert_slots,
+    order_focus_cards, publish_slots, saved_rank_day, saved_rank_page, stage_allocation,
 };
 use crate::daily_openings::OpeningProjectionExpired;
 use crate::opening_priority::{
@@ -330,6 +331,49 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     pub(super) static FINAL_WRITER_FIXTURE: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicUsize>>> =
         const { std::cell::RefCell::new(None) };
+    pub(super) static INPUT_EXPIRY_FIXTURE: std::cell::RefCell<Option<Arc<InputExpiryFixture>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct InputExpiryFixture {
+    pub expiries: std::sync::atomic::AtomicUsize,
+    pub compile_expiries: std::sync::atomic::AtomicUsize,
+    pub held_exact_scope: Option<String>,
+    pub exact_expiries: std::sync::Mutex<Vec<(String, usize)>>,
+}
+
+#[cfg(test)]
+pub(super) fn exact_focus_fixture_held(line: &str) -> bool {
+    INPUT_EXPIRY_FIXTURE.with(|slot| slot.borrow().as_ref().is_some_and(|fixture| {
+        fixture.held_exact_scope.as_deref() == Some(line)
+            && fixture.exact_expiries.lock().unwrap().iter()
+                .filter(|(current, _)| current == line).count() >= 2
+    }))
+}
+
+#[cfg(test)]
+pub(super) fn record_exact_focus_expiry(line: &str, ply: usize) {
+    INPUT_EXPIRY_FIXTURE.with(|slot| {
+        if let Some(fixture) = slot.borrow().as_ref() {
+            fixture.exact_expiries.lock().unwrap().push((line.to_owned(), ply));
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn expires_input_fixture(work: &std::cell::Cell<usize>) -> bool {
+    INPUT_EXPIRY_FIXTURE.with(|slot| {
+        let fixture = slot.borrow();
+        let Some(fixture) = fixture.as_ref() else { return false; };
+        let previous = work.get();
+        work.set(previous + 1);
+        if previous == 12 {
+            fixture.expiries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        previous >= 12
+    })
 }
 
 #[cfg(test)]
@@ -359,31 +403,21 @@ struct Publication {
 }
 
 impl Publication {
-    fn new(pass: &mut Pass, day: &Day, clock: &Clock) -> Self {
-        let input = pass.input.clone();
-        let prefix = pass.prefix.clone();
-        let order = pass.base_order.take();
+    fn new(
+        input: Rc<Openings>,
+        prefix: Rc<Vec<Proof>>,
+        order: Option<Vec<String>>,
+        day: &Day,
+        clock: &Clock,
+    ) -> Self {
         let version = clock.openings;
-        let source = if day.fresh {
-            "maia"
-        } else if input.saved_order.is_empty() {
-            "standard"
-        } else {
-            "saved"
-        };
+        let source = input.source(day);
         let build = Box::pin(async move {
             // Return control to the worker after a bounded batch without
             // dropping the draft's selector/candidate cursors.
             let steps = std::cell::Cell::new(0);
             let checkpoint = async || {
-                let next = steps.get() + 1;
-                steps.set(next % 32);
-                if next == 32 {
-                    let mut pending = true;
-                    poll_fn(|_| {
-                        if std::mem::take(&mut pending) { Poll::Pending } else { Poll::Ready(()) }
-                    }).await;
-                }
+                cooperate(&steps, cpu_batch()).await;
                 false
             };
             let order = match order {
@@ -404,7 +438,7 @@ impl Publication {
         &mut self,
         preparation: Preparation<'_>,
         day: &Day,
-        basis: &Basis,
+        basis: &StageBasis,
         proof: &[Proof],
         deadline: Instant,
         quantum: &Quantum,
@@ -453,7 +487,7 @@ impl Publication {
                 let head = day.opening_head;
                 let fresh = day.fresh;
                 let generation = preparation.write_resumable(deadline, move |db| {
-                    ensure!(publication_current(db, &basis, head, fresh)?, PublicationStale);
+                    ensure!(basis.current(db, head, fresh)?, PublicationStale);
                     allocate(db)
                 }).await?;
                 if use_slots {
@@ -543,7 +577,7 @@ impl Publication {
         &self,
         preparation: Preparation<'_>,
         day: &Day,
-        basis: &Basis,
+        basis: &StageBasis,
         deadline: Instant,
         mut write: impl FnMut(&Connection) -> Result<()> + Send + 'static,
     ) -> Result<()> {
@@ -553,7 +587,7 @@ impl Publication {
         let generation = self.generation.unwrap();
         preparation.write_resumable(deadline, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
-            ensure!(publication_current(&tx, &basis, head, fresh)?, PublicationStale);
+            ensure!(basis.current(&tx, head, fresh)?, PublicationStale);
             let now = chrono::Utc::now().timestamp();
             let before = tx.total_changes();
             ensure!(tx.execute("UPDATE daily_new_stage SET expires=?3
@@ -584,13 +618,401 @@ fn publication_current(db: &Connection, basis: &Basis, head: i64, fresh: bool) -
 }
 
 
+#[derive(Clone, Eq, PartialEq)]
+struct OrdinaryBasis {
+    dataset: String,
+    day: String,
+    openings: i64,
+    authoring: i64,
+    priority: i64,
+    commitments: i64,
+    allowance: usize,
+    paused: bool,
+    prior_rank: Option<String>,
+    scope: Option<focus::Scope>,
+}
+
+impl OrdinaryBasis {
+    fn capture(db: &Connection, day: &Day, clock: &Clock, scope: Option<focus::Scope>) -> Result<Self> {
+        Ok(Self {
+            dataset: crate::db::dataset(db)?,
+            day: day.key.clone(),
+            openings: clock.openings,
+            authoring: clock.authoring,
+            priority: clock.priority,
+            commitments: day.commitments,
+            allowance: day.opening_limit,
+            paused: day.opening_paused,
+            prior_rank: clock.last_order.clone(),
+            scope,
+        })
+    }
+}
+
+#[derive(Clone)]
+enum StageBasis {
+    Priority(Basis),
+    Ordinary(OrdinaryBasis),
+}
+
+impl StageBasis {
+    fn current(&self, db: &Connection, head: i64, fresh: bool) -> Result<bool> {
+        match self {
+            Self::Priority(basis) => publication_current(db, basis, head, fresh),
+            Self::Ordinary(basis) => {
+                if super::day_at(chrono::Utc::now().timestamp())? != basis.day {
+                    return Ok(false);
+                }
+                let clock = super::clock(db)?;
+                let Some(day) = super::day(db, &basis.day)? else { return Ok(false); };
+                Ok(clock.current_day.as_deref() == Some(&basis.day)
+                    && day.opening_head == head && day.fresh == fresh
+                    && &OrdinaryBasis::capture(db, &day, &clock, focus::scope(db, &basis.day)?)? == basis)
+            }
+        }
+    }
+}
+
+pub(super) enum Work {
+    Capturing(Box<InitialInput>),
+    Preparing(Box<Pass>),
+    Ordinary(Box<OrdinaryPublication>),
+}
+
+type CompileWork = Pin<Box<dyn Future<Output = Result<Openings>>>>;
+
+pub(super) struct InitialInput {
+    basis: Option<Basis>,
+    fresh: bool,
+    head: i64,
+    prior_rank: Option<String>,
+    schedule_floor: i64,
+    through: i64,
+    authored: Option<PrerequisiteCapture>,
+    scope: Option<focus::Scope>,
+    focus_cards: Option<focus::CardsCapture>,
+    priority: bool,
+    rows: Option<Openings<AuthoredRows>>,
+    member: usize,
+    bytes: usize,
+    rank_after: String,
+    rank_bytes: usize,
+    compile: Option<CompileWork>,
+}
+
+impl InitialInput {
+    fn new(
+        db: &Connection,
+        basis: Option<Basis>,
+        day: &Day,
+        clock: &Clock,
+        scope: Option<focus::Scope>,
+    ) -> Result<Self> {
+        let priority = basis.is_some();
+        let through = match &basis {
+            Some(basis) => goals::compatible_frontier(db, basis)?.unwrap_or_default(),
+            None => 0,
+        };
+        let exact = scope.as_ref().is_some_and(|scope| scope.line.is_some());
+        let prior_rank = if exact { None } else { saved_rank_day(db, day, clock)?.map(str::to_owned) };
+        let authored = if exact { None } else { Some(PrerequisiteCapture::new(db, day, clock, scope.as_ref())?) };
+        let focus_cards = scope.as_ref().map(|scope| scope.capture_cards(db)).transpose()?;
+        Ok(Self {
+            basis,
+            fresh: day.fresh,
+            head: day.opening_head,
+            prior_rank,
+            schedule_floor: clock.sequence,
+            through,
+            authored,
+            scope,
+            focus_cards,
+            priority,
+            rows: Some(Openings::new_capture(clock)),
+            member: 0,
+            bytes: 0,
+            rank_after: String::new(),
+            rank_bytes: 0,
+            compile: None,
+        })
+    }
+
+    async fn resume(
+        &mut self,
+        db: &Connection,
+        day: &Day,
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<Option<Openings>> {
+        if let Some(input) = self.rows.as_mut() {
+            if let Some(scan) = self.focus_cards.as_mut() {
+                let scope = self.scope.as_ref().unwrap();
+                #[cfg(test)]
+                if scope.line.as_deref().is_some_and(exact_focus_fixture_held) {
+                    return Ok(None);
+                }
+                let Some(cards) = scan.resume(db, scope, stopped).await? else {
+                    #[cfg(test)]
+                    if let Some((line, ply)) = scope.line.as_deref().zip(scan.exact_ply()) {
+                        record_exact_focus_expiry(line, ply);
+                    }
+                    return Ok(None);
+                };
+                input.focus = Some((scope.clone(), cards));
+                self.focus_cards = None;
+            }
+            if let Some(capture) = self.authored.as_mut() {
+                let Some(authored) = capture.resume(db, stopped).await? else {
+                    return Ok(None);
+                };
+                self.bytes = authored.bytes;
+                input.authored = Some(authored);
+                self.authored = None;
+            }
+            let scoped = input.focus.is_some();
+            let count = input.focus.as_ref().map_or_else(
+                || input.authored.as_ref().unwrap().keys.len(),
+                |(_, cards)| cards.len(),
+            );
+            while self.member < count {
+                if stopped().await {
+                    return Ok(None);
+                }
+                let end = (self.member + BATCH).min(count);
+                let mut focused = HashSet::new();
+                let mut bytes = self.bytes;
+                let page: Vec<String> = if let Some((_, cards)) = &input.focus {
+                    let page = &cards[self.member..end];
+                    bytes += page.iter().map(|entry| entry.card.len() + size_of::<focus::FocusCard>()).sum::<usize>();
+                    ensure!(bytes <= CAPTURE_BYTES, Preparing);
+                    focused.extend(page.iter().filter(|entry| entry.teachable).map(|entry| entry.card.clone()));
+                    page.iter().map(|entry| entry.card.clone()).collect()
+                } else {
+                    input.authored.as_ref().unwrap().keys[self.member..end].to_vec()
+                };
+                let page: Vec<_> = page.iter().collect();
+                let focused = focused.iter().map(String::as_str).collect();
+                input.read_member_page(db, day, &page, &focused, scoped, self.priority, &mut bytes)?;
+                self.bytes = bytes;
+                self.member = end;
+            }
+            if let Some(previous) = &self.prior_rank {
+                let budget = if scoped { CAPTURE_BYTES - self.bytes } else { CAPTURE_BYTES };
+                loop {
+                    if stopped().await {
+                        return Ok(None);
+                    }
+                    let exhausted = if let Some(scope) = &self.scope {
+                        let page = crate::opening_catalog::daily_reads::scope_cards_after(
+                            db, &scope.repertoire, &scope.color, &self.rank_after,
+                        )?;
+                        let mut rank = db.prepare_cached(
+                            "SELECT ordinal FROM daily_opening_order WHERE (day,card_id)=(?1,?2)",
+                        )?;
+                        let mut ranked = Vec::new();
+                        for (card, published) in &page {
+                            if *published
+                                && let Some(ordinal) = rank.query_row((previous, card), |row| row.get(0)).optional()?
+                            {
+                                ranked.push((card.clone(), ordinal));
+                            }
+                        }
+                        capture_ranks(input, ranked, &mut self.rank_bytes, budget)?;
+                        if let Some((card, _)) = page.last() {
+                            self.rank_after.clone_from(card);
+                        }
+                        page.is_empty()
+                    } else {
+                        let page = saved_rank_page(db, previous, &self.rank_after)?;
+                        let exhausted = page.len() < BATCH;
+                        if let Some((card, _)) = page.last() {
+                            self.rank_after.clone_from(card);
+                        }
+                        capture_ranks(input, page, &mut self.rank_bytes, budget)?;
+                        exhausted
+                    };
+                    if exhausted {
+                        break;
+                    }
+                }
+            }
+            input.limit = day.opening_limit.saturating_sub(charged(db, day, "opening")?);
+            let mut input = self.rows.take().unwrap();
+            self.compile = Some(Box::pin(async move {
+                let steps = std::cell::Cell::new(0);
+                let batch = cpu_batch();
+                let checkpoint = async || {
+                    cooperate(&steps, batch).await;
+                    false
+                };
+                if let Some((scope, cards)) = &mut input.focus
+                    && scope.line.is_none()
+                {
+                    order_focus_cards(cards, &input.saved_order, &checkpoint).await?;
+                }
+                input.compile_resumable(checkpoint, || false).await
+            }));
+        }
+        let compile = self.compile.as_mut().unwrap();
+        while !stopped().await {
+            match compile.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                Poll::Pending => {}
+                Poll::Ready(result) => return result.map(Some),
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn capture_ranks(
+    input: &mut Openings<AuthoredRows>,
+    page: Vec<(String, usize)>,
+    bytes: &mut usize,
+    budget: usize,
+) -> Result<()> {
+    for (card, ordinal) in page {
+        *bytes += card.len() + size_of::<(String, usize)>();
+        ensure!(*bytes <= budget, Preparing);
+        input.saved_order.insert(card, ordinal);
+    }
+    Ok(())
+}
+
+fn cpu_batch() -> usize {
+    #[cfg(test)]
+    if INPUT_EXPIRY_FIXTURE.with(|slot| slot.borrow().is_some()) {
+        return 1;
+    }
+    32
+}
+
+async fn cooperate(steps: &std::cell::Cell<usize>, batch: usize) {
+    let next = steps.get() + 1;
+    steps.set(next % batch);
+    if next == batch {
+        let mut pending = true;
+        poll_fn(|_| {
+            if std::mem::take(&mut pending) { Poll::Pending } else { Poll::Ready(()) }
+        }).await;
+    }
+}
+
+pub(super) struct OrdinaryPublication {
+    basis: OrdinaryBasis,
+    fresh: bool,
+    head: i64,
+    input: Option<InitialInput>,
+    publication: Option<Publication>,
+}
+
+pub(super) async fn turn_ordinary(
+    tx: Transaction<'_>,
+    preparation: Preparation<'_>,
+    day: Day,
+    clock: Clock,
+    scope: Option<focus::Scope>,
+    active: &mut Option<Work>,
+    deadline: Instant,
+    quantum: &Quantum,
+) -> Result<bool> {
+    let basis = OrdinaryBasis::capture(&tx, &day, &clock, scope.clone())?;
+    let reuse = matches!(active.as_ref(), Some(Work::Ordinary(work))
+        if work.basis == basis && work.fresh == day.fresh
+            && work.head == day.opening_head);
+    if !reuse {
+        *active = Some(Work::Ordinary(Box::new(OrdinaryPublication {
+            basis: basis.clone(),
+            fresh: day.fresh,
+            head: day.opening_head,
+            input: Some(InitialInput::new(&tx, None, &day, &clock, scope.clone())?),
+            publication: None,
+        })));
+    }
+    let Some(Work::Ordinary(work)) = active.as_mut() else { unreachable!() };
+    if let Some(input) = work.input.as_ref() {
+        let exact = scope.as_ref().is_some_and(|scope| scope.line.is_some());
+        let previous = if exact { None } else { saved_rank_day(&tx, &day, &clock)? };
+        if input.prior_rank.as_deref() != previous {
+            work.input = Some(InitialInput::new(&tx, None, &day, &clock, scope.clone())?);
+        }
+    }
+
+    #[cfg(test)]
+    let budget = std::cell::Cell::new(0);
+    let stopped = async || {
+        #[cfg(test)]
+        if expires_input_fixture(&budget) {
+            return true;
+        }
+        quantum.checkpoint().await;
+        preparation.stopped(deadline)
+    };
+    if let Some(input) = work.input.as_mut() {
+        let captured = match input.resume(&tx, &day, &stopped).await {
+            Ok(Some(input)) => input,
+            Ok(None) => return Ok(true),
+            Err(error) => {
+                if !super::interrupted(&error) {
+                    *active = None;
+                }
+                return Err(error);
+            }
+        };
+        let mut publication = Publication::new(Rc::new(captured), Rc::default(), None, &day, &clock);
+        publication.comparison.unchanged = Some(false);
+        work.publication = Some(publication);
+        work.input = None;
+    }
+    tx.commit()?;
+    let publication = work.publication.as_mut().unwrap();
+    if let Some(build) = publication.build.as_mut() {
+        while !stopped().await {
+            match build.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                Poll::Pending => {}
+                Poll::Ready((_, draft)) => {
+                    publication.draft = Some(Arc::new(draft));
+                    break;
+                }
+            }
+        }
+        if publication.draft.is_none() {
+            return Ok(true);
+        }
+        publication.build = None;
+    }
+    let stage_basis = StageBasis::Ordinary(basis);
+    match publication.stage(preparation, &day, &stage_basis, &[], deadline, quantum).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(true),
+        Err(error) if error.is::<PublicationStale>() => {
+            *active = None;
+            return Ok(true);
+        }
+        Err(error) => return Err(error),
+    }
+    if stopped().await {
+        return Ok(true);
+    }
+    let draft = publication.draft.as_ref().unwrap().clone();
+    preparation.write_resumable(Instant::now() + Duration::from_secs(2), move |db| {
+        let tx = db.transaction_with_behavior(Immediate)?;
+        if stage_basis.current(&tx, day.opening_head, day.fresh)?
+            && publish_slots(&tx, &day, &draft)?
+        {
+            tx.commit()?;
+        }
+        Ok(())
+    }).await?;
+    *active = None;
+    Ok(true)
+}
+
 pub(super) async fn turn(
     db: &Connection,
     tx: Transaction<'_>,
     preparation: Preparation<'_>,
     day: Day,
     clock: Clock,
-    active: &mut Option<Pass>,
+    active: &mut Option<Work>,
     read_deadline: Instant,
     quantum: &Quantum,
 ) -> Result<bool> {
@@ -600,28 +1022,60 @@ pub(super) async fn turn(
         stopped()
     };
     let basis = Basis::current(&tx)?.context("Missing opening priority basis")?;
-    let reuse = active
-        .as_ref()
-        .is_some_and(|pass| pass.basis == basis && pass.fresh_order == day.fresh
-            && pass.publication.as_ref().is_none_or(|publication| publication.opening_head == day.opening_head));
-    if reuse && active.as_ref().is_some_and(|pass| pass.done) {
-        return Ok(false);
-    }
+    let reuse = match active.as_ref() {
+        Some(Work::Preparing(pass)) => pass.basis == basis
+            && pass.fresh_order == day.fresh
+            && pass.publication.as_ref().is_none_or(|publication| publication.opening_head == day.opening_head),
+        Some(Work::Capturing(input)) => input.basis.as_ref() == Some(&basis) && input.fresh == day.fresh
+            && input.head == day.opening_head
+            && input.prior_rank.as_deref() == saved_rank_day(&tx, &day, &clock)?,
+        _ => false,
+    };
     if !reuse {
-        let rows = capture_opening_rows(&tx, &day, &clock, &checkpoint, quantum).await?;
-        let through = goals::compatible_frontier(&tx, &basis)?.unwrap_or_default();
+        *active = Some(Work::Capturing(Box::new(InitialInput::new(&tx, Some(basis.clone()), &day, &clock, None)?)));
+    }
+    if let Some(Work::Capturing(input)) = active.as_mut() {
+        #[cfg(test)]
+        let work = std::cell::Cell::new(0);
+        let input_checkpoint = async || {
+            #[cfg(test)]
+            if expires_input_fixture(&work) {
+                return true;
+            }
+            checkpoint().await
+        };
+        let rows = match input.resume(&tx, &day, &input_checkpoint).await {
+            Ok(Some(rows)) => rows,
+            Ok(None) => {
+                #[cfg(test)]
+                if input.compile.is_some() && work.get() > 12 {
+                    INPUT_EXPIRY_FIXTURE.with(|slot| {
+                        if let Some(fixture) = slot.borrow().as_ref() {
+                            fixture.compile_expiries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    });
+                }
+                return Ok(true);
+            }
+            Err(error) => {
+                if !super::interrupted(&error) {
+                    *active = None;
+                }
+                return Err(error);
+            }
+        };
         let mut pass = Pass::new(
-            basis.clone(),
-            rows.compile_resumable(&checkpoint, stopped).await?,
-            day.fresh,
-            clock.sequence,
-            None,
-            through,
+            basis.clone(), rows, day.fresh, input.schedule_floor, None, input.through,
         );
         pass.prefix_scan = Some(PrefixScan::default());
-        *active = Some(pass);
+        *active = Some(Work::Preparing(Box::new(pass)));
     }
-    let pass = active.as_mut().unwrap();
+    let Some(Work::Preparing(pass)) = active.as_mut() else {
+        unreachable!("completed priority input has a preparation pass");
+    };
+    if pass.done {
+        return Ok(false);
+    }
     if let Some(scan) = pass.prefix_scan.as_mut() {
         let Some(published) = scan.resume(&tx, &basis, &checkpoint).await? else {
             return Ok(true);
@@ -670,7 +1124,9 @@ pub(super) async fn turn(
         .is_none_or(|old| old < pass.prefix.len())
     {
         if pass.publication.is_none() {
-            pass.publication = Some(Publication::new(pass, &day, &clock));
+            pass.publication = Some(Publication::new(
+                pass.input.clone(), pass.prefix.clone(), pass.base_order.take(), &day, &clock,
+            ));
         }
         let publication = pass.publication.as_mut().unwrap();
         if let Some(build) = publication.build.as_mut() {
@@ -707,7 +1163,7 @@ pub(super) async fn turn(
             assert!(Arc::strong_count(publication.draft.as_ref().unwrap()) > 1,
                 "Expired writer callback did not hold the staged draft at retry");
         }
-        match publication.stage(preparation, &day, &basis, &pass.prefix, read_deadline, quantum).await {
+        match publication.stage(preparation, &day, &StageBasis::Priority(basis.clone()), &pass.prefix, read_deadline, quantum).await {
             Ok(true) => {}
             Ok(false) => return Ok(true),
             Err(error) if error.is::<PublicationStale>() => {

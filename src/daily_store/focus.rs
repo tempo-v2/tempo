@@ -283,119 +283,147 @@ impl Scope {
         db: &Connection,
         quantum: &super::Quantum,
     ) -> Result<Vec<FocusCard>> {
-        if let Some(line) = &self.line {
-            let content = db
-                .query_row(
-                    "SELECT CASE WHEN octet_length(route)<=?4 THEN route END,start_at
-                 FROM active_opening_routes WHERE (id,repertoire_id,color)=(?1,?2,?3)",
-                    (
-                        line,
-                        &self.repertoire,
-                        &self.color,
-                        catalog::MAX_PUBLISHED_ROUTE_BYTES,
-                    ),
-                    |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, usize>(1)?)),
-                )
-                .optional()?;
-            let Some((route, start_at)) = content else {
-                return Ok(Vec::new());
-            };
-            let route = route.ok_or(Preparing)?;
-            let mut remaining = super::CAPTURE_BYTES - route.len();
-            let route: chess::Route = serde_json::from_str(&route)?;
-            let mut occurrences = HashMap::new();
-            let mut complete = true;
-            let mut reply = db.prepare_cached(
-                "SELECT c.id,CASE WHEN octet_length(c.answers)<=?5 THEN
-                    EXISTS(SELECT 1 FROM json_each(c.answers) WHERE value=?4) END,
-                    octet_length(c.answers)
-                 FROM active_opening_position c WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
-            )?;
-            ensure!(route.moves.len() <= chess::MAX_PLIES, "invalid route length");
-            let mut board = chess::position(&route.fen)?;
-            for (ply, token) in route.moves.iter().enumerate() {
-                quantum.checkpoint().await;
-                let movement = chess::parse_move(&board, token)?;
-                if complete && chess::color_name(board.turn()) == self.color {
-                    let current = reply
-                        .query_row(
-                            (
-                                &self.repertoire,
-                                &self.color,
-                                chess::position_id(&board),
-                                chess::uci(movement),
-                                remaining.min(super::opening_pass::MAX_ANSWER_BYTES),
-                            ),
-                            |row| {
-                                Ok((
-                                    row.get::<_, String>(0)?,
-                                    row.get::<_, Option<bool>>(1)?,
-                                    row.get::<_, usize>(2)?,
-                                ))
-                            },
-                        )
-                        .optional()?;
-                    let current = current
-                        .map(|(card, matching, answer_bytes)| {
-                            let matching = matching.ok_or(Preparing)?;
-                            remaining = remaining
-                                .checked_sub(answer_bytes + card.len())
-                                .ok_or(Preparing)?;
-                            Ok::<_, Preparing>((card, matching))
-                        })
-                        .transpose()?;
-                    match current {
-                        Some((card, true)) => {
-                            let occurrence = occurrences.entry(card).or_insert((ply, false));
-                            if !occurrence.1
-                                && (ply >= start_at
-                                    || catalog::published_authorizes_prefix(
-                                        db, &self.repertoire, &self.color, &route.fen, &route.moves[..=ply],
-                                    )?)
-                            {
-                                *occurrence = (ply, true);
-                            }
-                        }
-                        Some((_, false)) => complete = false,
-                        None => complete = ply < start_at,
-                    }
-                }
-                board.play_unchecked(movement);
-            }
-            // Keep the first authorized occurrence in route order. A card with
-            // no authorized occurrence keeps its first place as a prerequisite.
-            let mut ordered: Vec<_> = occurrences.into_iter().collect();
-            ordered.sort_unstable_by_key(|(_, (ply, _))| *ply);
-            Ok(ordered
-                .into_iter()
-                .map(|(card, (_, teachable))| FocusCard { card, teachable })
-                .collect())
-        } else {
-            let mut after = String::new();
-            let mut result = Vec::new();
-            let mut bytes = 0;
-            loop {
-                quantum.checkpoint().await;
-                let page = crate::opening_catalog::daily_reads::scope_cards_after(
-                    db, &self.repertoire, &self.color, &after,
-                )?;
-                if page.is_empty() {
-                    break;
-                }
-                for (id, published) in page {
-                    after = id.clone();
-                    if !published {
-                        continue;
-                    }
-                    bytes += id.len() + std::mem::size_of::<String>();
-                    ensure!(
-                        bytes <= super::CAPTURE_BYTES / 4,
-                        "Opening study scope exceeds its budget"
-                    );
-                    result.push(FocusCard { card: id, teachable: true });
-                }
-            }
-            Ok(result)
+        self.capture_cards(db)?.resume(db, self, &async || {
+            quantum.checkpoint().await;
+            false
+        }).await.map(|result| result.expect("non-expiring Focus checkpoint"))
+    }
+
+    pub(super) fn capture_cards(&self, db: &Connection) -> Result<CardsCapture> {
+        let Some(line) = &self.line else {
+            return Ok(CardsCapture::Repertoire {
+                after: String::new(), cards: Vec::new(), bytes: 0,
+            });
+        };
+        let content = db.query_row(
+            "SELECT CASE WHEN octet_length(route)<=?4 THEN route END,start_at
+             FROM active_opening_routes WHERE (id,repertoire_id,color)=(?1,?2,?3)",
+            (line, &self.repertoire, &self.color, catalog::MAX_PUBLISHED_ROUTE_BYTES),
+            |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, usize>(1)?)),
+        ).optional()?;
+        let Some((route, start_at)) = content else {
+            return Ok(CardsCapture::Empty);
+        };
+        let route = route.ok_or(Preparing)?;
+        let remaining = super::CAPTURE_BYTES - route.len();
+        let route: chess::Route = serde_json::from_str(&route)?;
+        ensure!(route.moves.len() <= chess::MAX_PLIES, "invalid route length");
+        let board = chess::position(&route.fen)?;
+        Ok(CardsCapture::Exact(Box::new(ExactCards {
+            route, start_at, remaining, board, ply: 0, complete: true,
+            occurrences: HashMap::new(),
+        })))
+    }
+}
+
+pub(super) enum CardsCapture {
+    Empty,
+    Exact(Box<ExactCards>),
+    Repertoire { after: String, cards: Vec<FocusCard>, bytes: usize },
+}
+
+pub(super) struct ExactCards {
+    route: chess::Route,
+    start_at: usize,
+    remaining: usize,
+    board: pgn_reader::shakmaty::Chess,
+    ply: usize,
+    complete: bool,
+    occurrences: HashMap<String, (usize, bool)>,
+}
+
+impl CardsCapture {
+    #[cfg(test)]
+    pub(super) fn exact_ply(&self) -> Option<usize> {
+        match self {
+            Self::Exact(exact) => Some(exact.ply),
+            _ => None,
         }
+    }
+
+    pub(super) async fn resume(
+        &mut self,
+        db: &Connection,
+        scope: &Scope,
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<Option<Vec<FocusCard>>> {
+        match self {
+            Self::Empty => Ok(Some(Vec::new())),
+            Self::Exact(exact) => exact.resume(db, scope, stopped).await,
+            Self::Repertoire { after, cards, bytes } => {
+                while !stopped().await {
+                    let page = crate::opening_catalog::daily_reads::scope_cards_after(
+                        db, &scope.repertoire, &scope.color, after,
+                    )?;
+                    if page.is_empty() {
+                        return Ok(Some(std::mem::take(cards)));
+                    }
+                    for (id, published) in page {
+                        after.clone_from(&id);
+                        if published {
+                            *bytes += id.len() + std::mem::size_of::<String>();
+                            ensure!(*bytes <= super::CAPTURE_BYTES / 4, "Opening study scope exceeds its budget");
+                            cards.push(FocusCard { card: id, teachable: true });
+                        }
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+}
+
+impl ExactCards {
+    async fn resume(
+        &mut self,
+        db: &Connection,
+        scope: &Scope,
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<Option<Vec<FocusCard>>> {
+        let mut reply = db.prepare_cached(
+            "SELECT c.id,CASE WHEN octet_length(c.answers)<=?5 THEN
+                EXISTS(SELECT 1 FROM json_each(c.answers) WHERE value=?4) END,
+                octet_length(c.answers)
+             FROM active_opening_position c WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
+        )?;
+        while let Some(token) = self.route.moves.get(self.ply) {
+            if stopped().await {
+                return Ok(None);
+            }
+            let movement = chess::parse_move(&self.board, token)?;
+            if self.complete && chess::color_name(self.board.turn()) == scope.color {
+                let current = reply.query_row(
+                    (&scope.repertoire, &scope.color, chess::position_id(&self.board),
+                        chess::uci(movement), self.remaining.min(super::opening_pass::MAX_ANSWER_BYTES)),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<bool>>(1)?, row.get::<_, usize>(2)?)),
+                ).optional()?;
+                if let Some((card, matching, answer_bytes)) = current {
+                    let matching = matching.ok_or(Preparing)?;
+                    let remaining = self.remaining.checked_sub(answer_bytes + card.len()).ok_or(Preparing)?;
+                    if matching {
+                        let teachable = self.occurrences.get(&card).is_some_and(|(_, authorized)| *authorized);
+                        let newly_authorized = !teachable && (self.ply >= self.start_at
+                            || catalog::published_authorizes_prefix(
+                                db, &scope.repertoire, &scope.color, &self.route.fen, &self.route.moves[..=self.ply],
+                            )?);
+                        let occurrence = self.occurrences.entry(card).or_insert((self.ply, false));
+                        if newly_authorized {
+                            *occurrence = (self.ply, true);
+                        }
+                    } else {
+                        self.complete = false;
+                    }
+                    self.remaining = remaining;
+                } else {
+                    self.complete = self.ply < self.start_at;
+                }
+            }
+            self.board.play_unchecked(movement);
+            self.ply += 1;
+        }
+        // Keep the first authorized occurrence, or the first prerequisite.
+        let mut ordered: Vec<_> = std::mem::take(&mut self.occurrences).into_iter().collect();
+        ordered.sort_unstable_by_key(|(_, (ply, _))| *ply);
+        Ok(Some(ordered.into_iter().map(|(card, (_, teachable))| FocusCard { card, teachable }).collect()))
     }
 }

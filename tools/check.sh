@@ -175,6 +175,10 @@ case "${1:-develop}" in
     check_boundary job_store::tests::upload_receipt_migration_preserves_predecessor_jobs_and_inline_payloads
     check_boundary daily_store::tests::daily_worker_rotates_tactics_and_order_during_live_opening_capture
     check_boundary daily_store::tests::daily_worker_rotates_tactics_and_order_during_retained_priority_proof
+    check_boundary daily_store::tests::daily_worker_resumes_priority_authored_input_across_expiry_and_basis_change
+    check_boundary daily_store::tests::daily_worker_resumes_ordinary_opening_across_expiry_and_basis_change
+    check_boundary daily_store::tests::daily_worker_resumes_repertoire_focus_across_expiry_and_basis_change
+    check_boundary daily_store::tests::daily_worker_resumes_exact_focus_mid_route_and_discards_replaced_scope
     check_boundary daily_store::tests::daily_worker_resumes_retained_priority_witness_across_deadlines
     check_boundary daily_store::tests::daily_worker_publishes_priority_head_and_slots_after_staging_deadlines
     check_boundary daily_store::tests::daily_worker_retries_priority_publication_while_expired_claim_retains_draft
