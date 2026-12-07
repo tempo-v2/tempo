@@ -3168,9 +3168,28 @@ mod tests {
                     // The priority query itself is authorized only for card and epoch.
                     return event.accessor == Some("current_opening_catalog_reply");
                 }
-                // These views expand underlying Catalog columns for SQLite
-                // authorization. A direct read has no view accessor.
-                let direct_catalog_read = table_name == "cards" && event.accessor.is_none();
+                // SQLite expands Catalog's eligibility view even when the
+                // worker selects only its card ID. An unrelated trigger or
+                // view must not inherit the metadata read.
+                let add_new = matches!(lane, Lane::AddNew | Lane::TacticAddNew);
+                let catalog_expansion = if add_new {
+                    let allowed = match (table_name, column_name) {
+                        ("catalog_visible_cards", column) if column != "id" => {
+                            event.accessor == Some("active_cards")
+                        }
+                        ("opening_catalog_reply", "title" | "context") => {
+                            event.accessor == Some("catalog_visible_cards")
+                        }
+                        _ => true,
+                    };
+                    if !allowed {
+                        return false;
+                    }
+                    event.accessor == Some("catalog_visible_cards")
+                } else {
+                    event.accessor.is_some()
+                };
+                let restricted_card_read = table_name == "cards" && !catalog_expansion;
                 // Catalog's opening_reply_page reads bounded authored answers.
                 // The issued-position witness reads only the selected card's
                 // bounded FEN. Due uses this same Order proof when it publishes
@@ -3179,7 +3198,7 @@ mod tests {
                     (lane, writer, column_name),
                     (Lane::Openings | Lane::AddNew, false, "answers") | (Lane::Order | Lane::Due, false, "fen")
                 );
-                (!direct_catalog_read
+                (!restricted_card_read
                     || published_content
                     || matches!(
                         column_name,
@@ -3349,32 +3368,41 @@ mod tests {
             }))?;
             assert!(matches!(add_new::submit(&mut db, command, now)?, add_new::Reply::Pending));
         }
-        // Exercise the same real staging statement through SQLite's trigger
-        // expansion. A read of a private Study table must be denied even if
-        // no attempt exists and the query would produce no rows.
-        db.execute_batch(
-            "CREATE TRIGGER test_forbidden_study_work AFTER INSERT ON daily_new
-             BEGIN SELECT work FROM study_work WHERE attempt=1; END;",
-        )?;
         let writer = Writer::start(db, None)?;
-        let negative = WorkerSqlGuard::default();
         let mut priority = None;
-        let denied = guarded_worker_turn(&path, &writer, now, Lane::AddNew, &mut priority, &negative)
-            .await.expect_err("the real opening stage must reject private Study access");
-        assert!(
-            negative.0.lock().unwrap().denied.iter().any(|event| event.contains("study_work") && event.contains("test_forbidden_study_work")),
-            "expected to reach the forbidden trigger through the opening worker: {denied:#}",
-        );
-
         let read = Database::read(&path)?;
-        let after_denial = day(&read, &today)?.context("Missing guarded Study day")?;
-        assert_eq!((after_denial.opening_limit, after_denial.tactic_limit), (0, 0));
-        assert_eq!(after_denial.head("opening"), initial.head("opening"));
-        assert!(matches!(add_new::status(&read, opening_request, &dataset)?, add_new::Reply::Pending));
-        writer.foreground(|db| {
-            db.execute_batch("DROP TRIGGER test_forbidden_study_work;")?;
-            Ok(())
-        }).await?;
+        // Exercise the actual staging statement. The controlled trigger
+        // cannot read private Study or use a view as a back door to titles.
+        for (lane, table, sql) in [
+            (Lane::AddNew, "study_work", "SELECT work FROM study_work WHERE attempt=1"),
+            (Lane::AddNew, "cards", "SELECT title FROM cards WHERE id=new.card_id"),
+            (Lane::TacticAddNew, "catalog_visible_cards", "SELECT title FROM catalog_visible_cards WHERE id=new.card_id"),
+        ] {
+            writer.foreground(move |db| {
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER test_forbidden_add_new_read AFTER INSERT ON daily_new BEGIN {sql}; END;"
+                ))?;
+                Ok(())
+            }).await?;
+            let negative = WorkerSqlGuard::default();
+            let denied = guarded_worker_turn(&path, &writer, now, lane, &mut priority, &negative)
+                .await.expect_err("Add New staging must reject unrelated reads");
+            assert!(
+                negative.0.lock().unwrap().denied.iter().any(|event|
+                    event.contains(&format!("table_name: {table:?}")) && event.contains("test_forbidden_add_new_read")),
+                "expected the forbidden {table} access through the {lane:?} worker: {denied:#}",
+            );
+            let after_denial = day(&read, &today)?.context("Missing guarded Study day")?;
+            assert_eq!((after_denial.opening_limit, after_denial.tactic_limit), (0, 0));
+            for (kind, request) in [("opening", opening_request), ("tactic", tactic_request)] {
+                assert_eq!(after_denial.head(kind), initial.head(kind));
+                assert!(matches!(add_new::status(&read, request, &dataset)?, add_new::Reply::Pending));
+            }
+            writer.foreground(|db| {
+                db.execute_batch("DROP TRIGGER test_forbidden_add_new_read;")?;
+                Ok(())
+            }).await?;
+        }
 
         let positive = WorkerSqlGuard::default();
         for (lane, request, kind, quantity, allowances) in [
