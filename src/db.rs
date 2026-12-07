@@ -452,6 +452,7 @@ impl Database {
         if version >= GAME_PAYLOAD_SCHEMA {
             db.execute_batch(include_str!("priority_slot_ordinal.sql"))?;
             db.execute_batch(include_str!("coverage_apply_receipt.sql"))?;
+            db.execute_batch(include_str!("game_fork_review.sql"))?;
             db.execute_batch(include_str!("game_payload_store.sql"))?;
             db.execute("UPDATE game_payload_migration SET ready=1 WHERE singleton=1", [])?;
         }
@@ -608,7 +609,7 @@ impl Database {
             }
             if version < 47 {
                 tx.execute_batch(include_str!("archived_capture_positions.sql"))?;
-                crate::game_pipeline::recover_capture_positions(&tx)?;
+                crate::games::recover_capture_positions(&tx)?;
             }
             if version < 48 {
                 tx.execute_batch(include_str!("repertoire_names.sql"))?;
@@ -718,6 +719,7 @@ impl Database {
             if version < GAME_PAYLOAD_SCHEMA {
                 tx.execute_batch(include_str!("priority_slot_ordinal.sql"))?;
                 tx.execute_batch(include_str!("coverage_apply_receipt.sql"))?;
+                tx.execute_batch(include_str!("game_fork_review.sql"))?;
                 tx.execute_batch(include_str!("game_payload_store.sql"))?;
             }
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
@@ -734,7 +736,7 @@ impl Database {
         }
         if version < 2 {
             tx.execute_batch(include_str!("game_pipeline.sql"))?;
-            crate::game_pipeline::recover_legacy(&tx)?;
+            crate::job_store::recover_legacy(&tx)?;
         }
         if version < 3 {
             tx.execute_batch(include_str!("prepared_queue.sql"))?;
@@ -799,7 +801,7 @@ impl Database {
         tx.execute_batch(include_str!("study_order.sql"))?;
         tx.execute_batch(include_str!("fork_findings.sql"))?;
         tx.execute_batch(include_str!("archived_capture_positions.sql"))?;
-        crate::game_pipeline::recover_capture_positions(&tx)?;
+        crate::games::recover_capture_positions(&tx)?;
         tx.execute_batch(include_str!("repertoire_names.sql"))?;
         tx.execute_batch(include_str!("fork_review.sql"))?;
         upgrade_opening_catalog(&tx)?;
@@ -838,6 +840,7 @@ impl Database {
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.execute_batch(include_str!("priority_slot_ordinal.sql"))?;
         tx.execute_batch(include_str!("coverage_apply_receipt.sql"))?;
+        tx.execute_batch(include_str!("game_fork_review.sql"))?;
         tx.execute_batch(include_str!("game_payload_store.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
@@ -920,7 +923,7 @@ fn upgrade_game_mates(tx: &rusqlite::Transaction<'_>) -> Result<()> {
             [tx.last_insert_rowid()],
         )?;
     }
-    let through = crate::job_store::archive_end(tx)?;
+    let through = crate::games::archive_end(tx)?;
     if through != 0 {
         let cursor = serde_json::json!({"v2":{
             "through":through,"after_ordinal":0,"legacy_after_id":null
@@ -939,9 +942,9 @@ fn upgrade_study_order_grade(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn upgrade_qualified_game_forks(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("qualified_game_forks.sql"))?;
-    crate::capture_publication::recover_better_captures(db)
+fn upgrade_qualified_game_forks(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("qualified_game_forks.sql"))?;
+    crate::capture_publication::recover_better_captures(tx)
 }
 
 fn upgrade_opening_catalog(db: &Connection) -> Result<()> {
@@ -1598,7 +1601,7 @@ mod tests {
 
     #[test]
     fn retained_archives_recover_only_verified_detector_roots_for_fork_review() -> Result<()> {
-        for version in [47, 48, 49] {
+        for version in [47, 48, 49, 81] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("predecessor.sqlite3");
             let db = Database::create(&path, version)?;

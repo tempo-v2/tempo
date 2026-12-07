@@ -580,8 +580,26 @@ fn bounded_apply_restarts_without_publishing_a_partial_report() -> Result<()> {
     };
     let job = start(&mut db, &pair)?;
     let bytes = seal(&mut db, &pair, job, "bounded")?;
-    let batch = make_batch(&mut db, job, "bounded", 0, bytes.clone())?;
+    let mut batch = make_batch(&mut db, job, "bounded", 0, bytes.clone())?;
     assert!(!batch.finished());
+    // Deliver an obsolete generation with the intact Job Store window identity.
+    let generation = batch.claim.generation;
+    batch.claim.generation = generation - 1;
+    assert_eq!(
+        apply(&mut db, &batch).unwrap_err().to_string(),
+        "comparison checkpoint changed"
+    );
+    assert_eq!(
+        db.query_row("SELECT window_offset FROM jobs WHERE id=?1", [job], |row| {
+            row.get::<_, usize>(0)
+        })?,
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM mismatches", [], |row| row.get::<_, usize>(0))?,
+        0
+    );
+    batch.claim.generation = generation;
     apply(&mut db, &batch)?;
     assert!(get(&mut db, &pair)?.report.is_none());
     assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, job);

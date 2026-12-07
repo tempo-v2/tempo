@@ -75,20 +75,14 @@ const WEBSITE: &str = "CASE
       OR substr(g.source_url,1,22) GLOB 'https://chess.com/*' THEN 'chesscom'
     ELSE 'unknown' END";
 
-const ROOT_FILTER: &str = "
-    f.verified_move IS NOT NULL
-    AND f.verified_move = (root.value ->> '$.movement')
-    AND (:piece IS NULL OR root.value ->> '$.piece' = :piece)";
-
 fn tally_sql() -> String {
     // Group in the compact findings index. Join each matching game once and
     // sort only the game totals. Deep pages use the same work as page one.
     format!(
         "WITH totals AS (
             SELECT f.game_id, count(*) AS moves
-            FROM fork_findings f INDEXED BY fork_review_findings
-            CROSS JOIN json_each(f.roots) root
-            WHERE {ROOT_FILTER}
+            FROM game_fork_review f
+            WHERE (:piece IS NULL OR f.piece = :piece)
             GROUP BY f.game_id
         )
         SELECT totals.game_id,totals.moves
@@ -110,10 +104,9 @@ fn page_sql() -> String {
     // each game. Resolve display fields after limiting that game to its slice.
     format!(
         "WITH page AS MATERIALIZED (
-            SELECT f.ply,root.value ->> '$.piece' AS piece,f.verified_move AS movement
-            FROM fork_findings f INDEXED BY fork_review_findings
-            CROSS JOIN json_each(f.roots) root
-            WHERE f.game_id=:game AND {ROOT_FILTER}
+            SELECT f.ply,f.piece,f.movement
+            FROM game_fork_review f
+            WHERE f.game_id=:game AND (:piece IS NULL OR f.piece = :piece)
             ORDER BY f.ply,movement
             LIMIT :limit OFFSET :skip
         )
@@ -222,6 +215,44 @@ mod tests {
         atomic::{AtomicU32, Ordering},
     };
 
+    #[tokio::test]
+    async fn http_fork_review_reads_games_facts_without_tactics_storage() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("archive.sqlite3");
+        let mut db = Database::init(&path)?;
+        db.execute_batch(
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+             VALUES ('game','w','b','white',zeroblob(8),'fixture','*');",
+        )?;
+        let dataset = crate::db::dataset(&db)?;
+        {
+            let tx = db.transaction()?;
+            crate::games::publish_fork_review(
+                &tx, "game", 0, crate::chess::forks::ForkPiece::Knight, "a1b3",
+            )?;
+            tx.commit()?;
+        }
+        db.execute_batch("ALTER TABLE fork_findings RENAME TO unavailable_tactics_findings;")?;
+        let writer = crate::writer::Writer::start(db, None)?;
+        let app = Arc::new(crate::application::Runtime::new(path, writer, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let router = crate::router(directory.path(), address.port(), app);
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(2)).build()?;
+        let result = client.get(format!("http://{address}/api/games/forks"))
+            .query(&[("dataset", dataset.as_str()), ("piece", "knight")])
+            .send().await;
+        server.abort();
+        let _ = server.await;
+        let response: serde_json::Value = result?.error_for_status()?.json().await?;
+        assert_eq!(response["moves"], 1);
+        assert_eq!(response["games"], 1);
+        assert_eq!(response["rows"][0]["movement"], "a1b3");
+        assert_eq!(response["rows"][0]["piece"], "knight");
+        Ok(())
+    }
+
     #[test]
     fn browse_keeps_exact_counts_and_deep_pages_under_the_reader_step_budget() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -247,11 +278,19 @@ mod tests {
                         ELSE 'poisoned pending roots' END,
                    CASE WHEN ply=0 THEN 'a1b3' END
             FROM games CROSS JOIN plies;
+
+            INSERT INTO game_fork_review(game_id,ply,piece,movement)
+            SELECT id,0,'knight','a1b3' FROM games;
             "#,
         )?;
         drop(db);
         let mut db = Database::read(&path)?;
         let dataset = crate::db::dataset(&db)?;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "fork_findings" | "fork_payoff_recheck" | "json_each", .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
         for (filters, totals, first, last) in [
             (
                 serde_json::json!({"dataset":dataset,"page":201}),

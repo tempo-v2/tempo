@@ -1,6 +1,6 @@
 //! Finite policy recheck of committed missed-capture findings.
 use super::{
-    Candidate, Evidence, GameTacticQualification, InvalidEvidence, PreparedMaterial, catalog,
+    Candidate, Evidence, GameTacticQualification, InvalidEvidence, PreparedMaterial, PublicationPermit, catalog,
     checked_position, chess, fork_reports_mate, game_mates, games, params,
     publish_capture_feedback, saved_opposite_mate, scores_report_mate, supersede_fork_recheck,
     tactic_qualification,
@@ -113,15 +113,15 @@ pub(super) fn apply(
     tx: &Transaction<'_>,
     candidate: &Candidate,
     evidence: &Evidence,
-    decision: RecheckDecision,
-    admit: &mut impl FnMut(&Transaction<'_>) -> Result<()>,
+    decision: &RecheckDecision,
+    permit: PublicationPermit,
 ) -> Result<String> {
     let before = tx.total_changes();
     let work = &candidate.work;
     let (outcome, withdrawn, mate_evidence) = match decision {
         RecheckDecision::LearnerMate => (
             "mate_precedence",
-            apply_learner_mate(tx, candidate, admit)?,
+            apply_learner_mate(tx, candidate, permit)?,
             Some(serde_json::to_string(evidence)?),
         ),
         RecheckDecision::Answers(answers) => (
@@ -146,7 +146,7 @@ pub(super) fn apply(
                     {
                         "kept"
                     } else {
-                        apply_qualified(tx, candidate, evidence, &answers, admit)?
+                        apply_qualified(tx, candidate, evidence, answers, permit)?
                     }
                 }
                 _ => "kept",
@@ -171,7 +171,7 @@ pub(super) fn apply(
 fn apply_learner_mate(
     tx: &Transaction<'_>,
     candidate: &Candidate,
-    admit: &mut impl FnMut(&Transaction<'_>) -> Result<()>,
+    permit: PublicationPermit,
 ) -> Result<bool> {
     const WITHDRAWAL_WRITES: usize = 16;
     let work = &candidate.work;
@@ -189,7 +189,7 @@ fn apply_learner_mate(
             if !target.retired
                 || (cancellation != 0 && queue_store::cancel_changes_order(tx, &target.card)?)
             {
-                admit(tx)?;
+                permit.require()?;
             }
             if !target.retired {
                 withdrawn = catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
@@ -211,7 +211,7 @@ fn apply_qualified(
     candidate: &Candidate,
     evidence: &Evidence,
     answers: &[String],
-    admit: &mut impl FnMut(&Transaction<'_>) -> Result<()>,
+    permit: PublicationPermit,
 ) -> Result<&'static str> {
     let work = &candidate.work;
     let target = catalog::retained_capture_recheck_target(tx, &work.game, work.ply)?;
@@ -242,7 +242,7 @@ fn apply_qualified(
     {
         return Ok("kept");
     }
-    admit(tx)?;
+    permit.require()?;
     let outcome = catalog::qualify_game_tactic(
         tx,
         &work.game,
@@ -292,7 +292,7 @@ pub(super) fn status(db: &Connection) -> Result<Option<Value>> {
 mod tests {
     use super::*;
     use crate::{
-        capture_publication::{self, submit_with_admission, worker_offer},
+        capture_publication::{self, submit_with_permit, worker_offer},
         catalog::TacticInput,
         queue_store, review,
         study::{AnswerAction, AnswerIntentV1},
@@ -399,13 +399,13 @@ mod tests {
                     &[],
                     deadline(),
                 )?;
-                let failure = submit_with_admission(
+                let failure = submit_with_permit(
                     &mut db,
                     &recheck,
                     &evidence,
                     prepared,
                     deadline(),
-                    |_| anyhow::bail!("Queue has not admitted this withdrawal"),
+                    PublicationPermit::Probe,
                 );
                 assert!(failure.is_err());
                 assert!(!reports_mate(&db, "game", 0)?);
@@ -698,13 +698,13 @@ mod tests {
                     deadline(),
                 )?;
                 assert_eq!(
-                    submit_with_admission(
+                    submit_with_permit(
                         &mut db,
                         &recheck,
                         &evidence,
                         prepared,
                         deadline(),
-                        |_| { anyhow::bail!("A verdict-only recheck cannot need Queue admission") }
+                        PublicationPermit::Probe
                     )?,
                     "kept"
                 );
@@ -717,13 +717,13 @@ mod tests {
                     &[],
                     deadline(),
                 )?;
-                let rejected = submit_with_admission(
+                let rejected = submit_with_permit(
                     &mut db,
                     &recheck,
                     &evidence,
                     prepared,
                     deadline(),
-                    |_| anyhow::bail!("Publication admission failed"),
+                    PublicationPermit::Probe,
                 );
                 assert!(rejected.is_err());
                 assert_eq!(status(&db)?.unwrap()["unresolved"], 1);

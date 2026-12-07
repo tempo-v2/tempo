@@ -171,8 +171,21 @@ case "${1:-develop}" in
     check_boundary jobs::tests::provider_capacity_precedes_download_and_manual_pressure_cannot_take_worker_slot
     check_boundary uploads::tests::failed_accepted_uploads_stay_charged_and_replay_when_manual_intake_is_full
     check_boundary game_pipeline::tests::game_acceptance_defers_detector_until_a_failed_lease_is_recovered
+    check_boundary game_pipeline::tests::archive_upload_rolls_back_game_and_job_fanout_when_checkpoint_fails
+    check_boundary game_pipeline::tests::pipeline_composition_uses_only_transaction_controls_and_owned_operations
+    check_boundary jobs::reads::tests::worker_read_adapter_only_uses_owner_sql_capabilities
+    check_boundary game_pipeline::tests::retained_capture_reconstruction_preserves_the_original_finding
+    check_boundary game_pipeline::tests::archived_fork_qualifies_once_and_study_uses_the_published_answer
+    check_boundary games::tests::archive_page_work_is_independent_of_games_past_the_cutoff
+    check_boundary games::fork_review::tests::http_fork_review_reads_games_facts_without_tactics_storage
+    check_boundary games::fork_review::tests::browse_keeps_exact_counts_and_deep_pages_under_the_reader_step_budget
+    check_boundary capture_publication::tests::played_best_fork_is_verified_for_browse_without_study_publication
+    check_boundary capture_publication::tests::replay_hints_are_written_only_by_the_games_owner
+    check_boundary game_pipeline::tests::a_better_knight_capture_excludes_the_pawn_fork_and_stays_in_replay
+    check_boundary db::tests::retained_archives_recover_only_verified_detector_roots_for_fork_review
     check_boundary game_pipeline::tests::archive_parent_retries_admitted_lane_and_waits_for_deferred_siblings
     check_boundary game_feedback::tests::damaged_partial_comparison_retries_a_fresh_generation_after_reopen
+    check_boundary game_feedback::tests::bounded_apply_restarts_without_publishing_a_partial_report
     check_boundary uploads::tests::output_resume_preserves_live_prefix_and_recovers_complete_without_source
     check_boundary game_payload_migration::tests::legacy_provider_without_spool_keeps_exact_capacity_across_windows
     check_boundary game_payload_migration::tests::missing_predecessor_sidecar_fences_schema_until_resumed

@@ -3,11 +3,12 @@ use crate::{
     db::Database,
     game_feedback::{self, Claim, Pair},
     game_pipeline,
-    job_store::{self, ArchiveGame, FeedbackCursor},
+    games::{self, ArchiveGame},
+    job_store::{self, FeedbackCursor},
     scanner::TacticProgram,
 };
-use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::Result;
+use rusqlite::Connection;
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -53,19 +54,11 @@ impl JobReads {
     }
 
     pub fn cursor(&self, id: i64) -> Result<Option<String>> {
-        Ok(self
-            .0
-            .query_row("SELECT cursor FROM jobs WHERE id=?1", [id], |row| {
-                row.get(0)
-            })?)
+        job_store::cursor(&self.0, id)
     }
 
     pub fn upload(&self, id: i64) -> Result<Option<String>> {
-        Ok(self
-            .0
-            .query_row("SELECT game_payload_id FROM jobs WHERE id=?1", [id], |row| {
-                row.get(0)
-            })?)
+        job_store::upload(&self.0, id)
     }
 
     pub fn payload<'a>(&'a self, id: &'a str, deadline: Instant) -> Result<crate::game_payload_store::Input<'a>> {
@@ -73,30 +66,19 @@ impl JobReads {
     }
 
     pub fn checkpoint(&self, provider: &str, user: &str) -> Result<Option<i64>> {
-        Ok(self
-            .0
-            .query_row(
-                "SELECT through_at FROM provider_checkpoint WHERE provider=?1 AND username=?2",
-                params![provider, user],
-                |row| row.get(0),
-            )
-            .optional()?)
+        job_store::provider_checkpoint(&self.0, provider, user)
     }
 
     pub fn archive_end(&self) -> Result<i64> {
-        job_store::archive_end(&self.0)
+        games::archive_end(&self.0)
     }
 
     pub fn archive_page(&self, after: i64, through: i64, limit: u8) -> Result<Vec<ArchiveGame>> {
-        job_store::archive_page(&self.0, after, through, limit)
+        games::archive_page(&self.0, after, through, limit)
     }
 
     pub fn archive_ordinal(&self, id: &str) -> Result<i64> {
-        Ok(self
-            .0
-            .query_row("SELECT ordinal FROM games WHERE id=?1", [id], |row| {
-                row.get(0)
-            })?)
+        games::archive_ordinal(&self.0, id)
     }
 
     pub fn capture_plan(
@@ -158,19 +140,47 @@ impl JobReads {
     }
 
     pub fn detector_checkpoint(&self, job: i64) -> Result<(i64, Option<(String, String)>)> {
-        let (version, game, file): (i64, Option<String>, Option<String>) = self.0.query_row(
-            "SELECT detector_version,detector_game,game_payload_id FROM jobs WHERE id=?1",
-            [job],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )?;
-        ensure!(
-            game.is_some() == file.is_some(),
-            "incomplete sealed detector checkpoint"
-        );
-        Ok((version, game.zip(file)))
+        job_store::detector_checkpoint(&self.0, job)
     }
 
     pub fn pending_game(&self, job: i64) -> Result<Option<String>> {
         job_store::pending_game(&self.0, job)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn worker_read_adapter_only_uses_owner_sql_capabilities() {
+        let source = include_str!("reads.rs")
+            .split_once("#[cfg(test)]\nmod tests")
+            .unwrap()
+            .0;
+        let mut direct = Vec::new();
+        for function in source.split("fn ").skip(1) {
+            let operation = function.split(['<', '(']).next().unwrap().trim();
+            let compact: String = function.chars().filter(|ch| !ch.is_whitespace()).collect();
+            for (offset, receiver) in compact.match_indices("self.0.") {
+                let access = &compact[offset + receiver.len()..];
+                let method = access.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').next().unwrap();
+                direct.push((operation.to_owned(), method.to_owned()));
+            }
+        }
+        let direct: Vec<_> = direct
+            .iter()
+            .map(|(operation, method)| (operation.as_str(), method.as_str()))
+            .collect();
+        // The worker owns its connection's deadline. The local test fixture
+        // can interrupt it. All SQL statements belong to the called owners.
+        assert_eq!(
+            direct,
+            [
+                ("within_turn", "busy_timeout"),
+                ("within_turn", "progress_handler"),
+                ("within_turn", "progress_handler"),
+                ("interrupt_prefix_query", "authorizer"),
+                ("interrupt_prefix_query", "progress_handler"),
+            ]
+        );
     }
 }

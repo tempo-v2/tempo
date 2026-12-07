@@ -11,8 +11,46 @@ use pgn_reader::{
     Outcome,
     shakmaty::{Color, KnownOutcome},
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
+
+/// Publish one accepted archive review fact under the qualification transaction.
+pub(crate) fn publish_fork_review(
+    tx: &Transaction<'_>,
+    game: &str,
+    ply: usize,
+    piece: chess::forks::ForkPiece,
+    movement: &str,
+) -> Result<()> {
+    use chess::forks::ForkPiece;
+    let piece = match piece {
+        ForkPiece::Knight => "knight",
+        ForkPiece::Rook => "rook",
+        ForkPiece::Pawn => "pawn",
+        ForkPiece::Bishop => "bishop",
+        ForkPiece::Queen => "queen",
+        ForkPiece::King => "king",
+    };
+    tx.execute(
+        "INSERT INTO game_fork_review(game_id,ply,piece,movement) VALUES (?1,?2,?3,?4)",
+        params![game, ply, piece, movement],
+    )?;
+    Ok(())
+}
+
+/// Publish an accepted replay hint under the caller's qualification transaction.
+pub(crate) fn publish_better_capture(
+    tx: &Transaction<'_>,
+    game: &str,
+    ply: usize,
+    movement: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO game_better_captures(game_id,ply,movement) VALUES (?1,?2,?3)",
+        params![game, ply, movement],
+    )?;
+    Ok(())
+}
 
 pub(crate) fn record_capture(
     db: &Connection,
@@ -152,6 +190,48 @@ impl Game {
             moves.as_str(),
         ])
     }
+}
+
+pub const ARCHIVE_RESUME_PAGE: u8 = 64;
+
+pub struct ArchiveGame {
+    pub ordinal: i64,
+    pub id: String,
+}
+
+pub fn archive_end(db: &Connection) -> Result<i64> {
+    Ok(
+        db.query_row("SELECT coalesce(max(ordinal),0) FROM games", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+pub fn archive_page(
+    db: &Connection,
+    after: i64,
+    through: i64,
+    limit: u8,
+) -> Result<Vec<ArchiveGame>> {
+    ensure!(
+        (1..=ARCHIVE_RESUME_PAGE).contains(&limit),
+        "invalid archive page size"
+    );
+    let mut query = db.prepare_cached(
+        "SELECT ordinal,id FROM games
+             WHERE ordinal>?1 AND ordinal<=?2 ORDER BY ordinal LIMIT ?3",
+    )?;
+    let rows = query.query_map(params![after, through, limit], |row| {
+        Ok(ArchiveGame {
+            ordinal: row.get(0)?,
+            id: row.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn archive_ordinal(db: &Connection, id: &str) -> Result<i64> {
+    Ok(db.query_row("SELECT ordinal FROM games WHERE id=?1", [id], |row| row.get(0))?)
 }
 
 pub fn archive_game(pgn: Pgn, username: &str) -> Result<Candidate> {
@@ -352,6 +432,40 @@ pub fn book_game(db: &Connection, id: &str) -> Result<(Mainline, Color)> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     Ok((Mainline::decode(&ir)?, color(&learner)?))
+}
+
+/// Reconstruct the missing positions of retained capture findings during the stopped migration.
+pub(crate) fn recover_capture_positions(tx: &Transaction<'_>) -> Result<()> {
+    let mut query = tx.prepare(
+        "SELECT game_id,ply,position_id,played_move FROM missed_captures
+         WHERE fen IS NULL GROUP BY game_id,ply,position_id,played_move ORDER BY game_id,ply",
+    )?;
+    let mut rows = query.query([])?;
+    let mut last_game = None;
+    let mut route = None;
+    while let Some(row) = rows.next()? {
+        let game: String = row.get(0)?;
+        let ply: usize = row.get(1)?;
+        let position: String = row.get(2)?;
+        let played: String = row.get(3)?;
+        if last_game.as_ref() != Some(&game) {
+            route = Some(book_game(tx, &game)?.0.route());
+            last_game = Some(game.clone());
+        }
+        let route = route.as_ref().expect("loaded archive mainline");
+        let board = chess::board_at(route, ply)?;
+        ensure!(
+            chess::position_id(&board) == position && route.moves.get(ply) == Some(&played),
+            "archived capture identity changed for game {game} at ply {ply}"
+        );
+        tx.execute(
+            "INSERT INTO archived_capture_positions(game_id,ply,detector_version,fen)
+             SELECT game_id,ply,detector_version,?5 FROM missed_captures WHERE game_id=?1 AND ply=?2
+              AND position_id=?3 AND played_move=?4 AND fen IS NULL",
+            params![game, ply, position, played, chess::fen(&board)],
+        )?;
+    }
+    Ok(())
 }
 
 /// Determine whether the addressed canonical game contains the recorded move.
@@ -813,6 +927,75 @@ mod tests {
         let game = id(accept_game(&tx, &intake("", "1-0")?)?);
         tx.commit()?;
         Ok((files, game))
+    }
+
+    #[test]
+    fn archive_page_work_is_independent_of_games_past_the_cutoff() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("game_ir.sql"))?;
+        db.execute_batch(
+            "ALTER TABLE games_v7 RENAME TO games;
+             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<65)
+             INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+             SELECT printf('z%06d',i),'w','b','white',zeroblob(8),'[]','*' FROM n",
+        )?;
+        let operations = [(0, 65, 1), (65, 65, 1), (0, 65, ARCHIVE_RESUME_PAGE)];
+        let mut baseline = Vec::new();
+        for with_new_games in [false, true] {
+            if with_new_games {
+                db.execute_batch(
+                    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
+                     INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+                     SELECT printf('a%06d',i),'w','b','white',zeroblob(8),'[]','*' FROM n",
+                )?;
+            }
+            let steps = Arc::new(AtomicUsize::new(0));
+            let count = steps.clone();
+            db.progress_handler(
+                1,
+                Some(move || {
+                    count.fetch_add(1, Relaxed);
+                    false
+                }),
+            );
+            for (index, (after, through, limit)) in operations.into_iter().enumerate() {
+                let page = archive_page(&db, after, through, limit)?;
+                let work = steps.swap(0, Relaxed);
+                let actual: Vec<_> = page
+                    .into_iter()
+                    .map(|game| (game.ordinal, game.id))
+                    .collect();
+                let expected: Vec<_> = ((after + 1)..=through)
+                    .take(usize::from(limit))
+                    .map(|ordinal| (ordinal, format!("z{ordinal:06}")))
+                    .collect();
+                assert_eq!(actual, expected);
+                assert!(work <= if limit == 1 { 128 } else { 1_000 }, "{work} steps");
+                if with_new_games {
+                    assert!(
+                        work <= baseline[index] + 8,
+                        "VM work grew from {} to {work}",
+                        baseline[index]
+                    );
+                } else {
+                    baseline.push(work);
+                }
+                eprintln!(
+                    "archive page after {after}, limit {limit}, new games {with_new_games}: {work} steps"
+                );
+            }
+            db.progress_handler(0, None::<fn() -> bool>);
+        }
+        let page = archive_page(&db, 65, 66, 1)?;
+        assert_eq!(page.len(), 1);
+        let game = &page[0];
+        assert_eq!((game.ordinal, game.id.as_str()), (66, "a000001"));
+        Ok(())
     }
 
     #[test]

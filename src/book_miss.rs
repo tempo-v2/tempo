@@ -2,7 +2,6 @@
 use crate::{
     db,
     games::{self, MissChronology},
-    job_store,
     opening_book::{Cache, Decision},
     opening_miss::{self, AcceptanceBudget, Apply, BookEffect},
     writer::Writer,
@@ -181,7 +180,7 @@ pub fn prepare(db: &mut Connection, input: RunCommand) -> Result<Value> {
                 first_day.to_string(),
                 last_day.to_string(),
                 revision,
-                job_store::archive_end(&tx)?
+                games::archive_end(&tx)?
             ],
         )?;
     }
@@ -365,7 +364,7 @@ impl Item {
         cohort: &str,
         revision: i64,
         book: &mut Cache,
-        game: job_store::ArchiveGame,
+        game: games::ArchiveGame,
         stopping: &dyn Fn() -> bool,
     ) -> Result<Self> {
         ensure!(!stopping(), "Opening miss preparation stopped");
@@ -759,7 +758,7 @@ fn prepare_page(
     } else {
         i64::MAX
     };
-    let page = job_store::archive_page(
+    let page = games::archive_page(
         &tx,
         after,
         through,

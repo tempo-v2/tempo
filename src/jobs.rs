@@ -1,6 +1,7 @@
 use crate::{
     game_feedback, game_pipeline,
-    job_store::{self, ARCHIVE_RESUME_PAGE, ArchiveGame, FailedTurn, Job},
+    games::{ARCHIVE_RESUME_PAGE, ArchiveGame},
+    job_store::{self, FailedTurn, Job},
     maintenance_pacing::PublicationPacing,
     providers::{self, Feed, Provider},
     queue_store,

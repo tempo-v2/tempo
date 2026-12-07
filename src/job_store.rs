@@ -765,42 +765,349 @@ pub fn reject_staged_record(db: &mut Connection, id: i64, next: u64) -> Result<(
     Ok(())
 }
 
-pub const ARCHIVE_RESUME_PAGE: u8 = 64;
-
-pub struct ArchiveGame {
-    pub ordinal: i64,
-    pub id: String,
+pub(crate) enum ComparisonState {
+    Queued,
+    Running,
+    Failed,
+    Complete,
 }
 
-pub fn archive_end(db: &Connection) -> Result<i64> {
-    Ok(
-        db.query_row("SELECT coalesce(max(ordinal),0) FROM games", [], |row| {
-            row.get(0)
-        })?,
-    )
-}
-
-pub fn archive_page(
+pub(crate) fn comparison_state(
     db: &Connection,
-    after: i64,
-    through: i64,
-    limit: u8,
-) -> Result<Vec<ArchiveGame>> {
-    ensure!(
-        (1..=ARCHIVE_RESUME_PAGE).contains(&limit),
-        "invalid archive page size"
-    );
-    let mut query = db.prepare_cached(
-        "SELECT ordinal,id FROM games
-             WHERE ordinal>?1 AND ordinal<=?2 ORDER BY ordinal LIMIT ?3",
+    job: i64,
+) -> Result<(ComparisonState, Option<String>)> {
+    let (status, error): (String, Option<String>) = db.query_row(
+        "SELECT status,substr(error,1,512) FROM jobs WHERE id=?1 AND operation='compare_game'",
+        [job],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let rows = query.query_map(params![after, through, limit], |row| {
-        Ok(ArchiveGame {
-            ordinal: row.get(0)?,
-            id: row.get(1)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let status = match status.as_str() {
+        "queued" => ComparisonState::Queued,
+        "running" => ComparisonState::Running,
+        "failed" => ComparisonState::Failed,
+        "done" => ComparisonState::Complete,
+        _ => bail!("unknown comparison job status"),
+    };
+    Ok((status, error))
+}
+
+pub(crate) fn comparison_capacity(tx: &Transaction<'_>) -> Result<bool> {
+    let full: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs INDEXED BY jobs_active_feedback
+         WHERE operation='compare_game' AND status IN ('queued','running') LIMIT 1 OFFSET 3)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(!full)
+}
+
+pub(crate) fn retry_comparison(tx: &Transaction<'_>, job: i64) -> Result<bool> {
+    if !game_payload_store::admit_output(tx, job, "comparison")? {
+        return Ok(false);
+    }
+    ensure!(
+        tx.execute(
+            "UPDATE jobs SET status='queued',error=NULL
+             WHERE id=?1 AND operation='compare_game' AND status IN ('done','failed')",
+            [job],
+        )? == 1,
+        "comparison job changed"
+    );
+    Ok(true)
+}
+
+pub(crate) fn enqueue_comparison(tx: &Transaction<'_>, version: i64) -> Result<Option<i64>> {
+    if !game_payload_store::output_available(tx, "comparison")? {
+        return Ok(None);
+    }
+    tx.execute(
+        "INSERT INTO jobs(provider,username,operation,status,detector_version)
+         VALUES ('archive','','compare_game','queued',?1)",
+        [version],
+    )?;
+    let job = tx.last_insert_rowid();
+    ensure!(game_payload_store::admit_output(tx, job, "comparison")?);
+    Ok(Some(job))
+}
+
+pub(crate) struct ComparisonCheckpoint<'a> {
+    pub job: i64,
+    pub game: &'a str,
+    pub file: &'a str,
+    pub before: usize,
+    pub next: Option<usize>,
+    pub version: i64,
+}
+
+pub(crate) fn advance_comparison(
+    tx: &Transaction<'_>,
+    checkpoint: ComparisonCheckpoint<'_>,
+) -> Result<()> {
+    ensure!(
+        tx.execute(
+            "UPDATE jobs SET window_offset=coalesce(?5,0),
+                game_payload_id=CASE WHEN ?5 IS NULL THEN NULL ELSE game_payload_id END,
+                detector_game=CASE WHEN ?5 IS NULL THEN NULL ELSE detector_game END,
+                status=CASE WHEN ?5 IS NULL THEN 'done' ELSE status END
+             WHERE id=?1 AND detector_game=?2 AND game_payload_id=?3 AND window_offset=?4
+               AND operation='compare_game' AND status='running' AND detector_version=?6",
+            params![checkpoint.job, checkpoint.game, checkpoint.file, checkpoint.before,
+                    checkpoint.next, checkpoint.version],
+        )? == 1,
+        "comparison checkpoint changed"
+    );
+    Ok(())
+}
+
+pub(crate) fn fail_damaged_comparison(tx: &Transaction<'_>, job: i64, file: &str) -> Result<()> {
+    ensure!(
+        tx.execute(
+            "UPDATE jobs SET game_payload_id=NULL,detector_game=NULL,window_offset=0,
+                status='failed',error='Could not read the saved comparison. Retry to recompute it.'
+             WHERE id=?1 AND game_payload_id=?2 AND status='running' AND operation='compare_game'",
+            (job, file),
+        )? == 1,
+        "comparison checkpoint changed"
+    );
+    Ok(())
+}
+
+pub(crate) fn cursor(db: &Connection, id: i64) -> Result<Option<String>> {
+    Ok(db.query_row("SELECT cursor FROM jobs WHERE id=?1", [id], |row| row.get(0))?)
+}
+
+pub(crate) fn upload(db: &Connection, id: i64) -> Result<Option<String>> {
+    Ok(db.query_row("SELECT game_payload_id FROM jobs WHERE id=?1", [id], |row| row.get(0))?)
+}
+
+pub(crate) fn provider_checkpoint(db: &Connection, provider: &str, user: &str) -> Result<Option<i64>> {
+    Ok(db.query_row(
+        "SELECT through_at FROM provider_checkpoint WHERE provider=?1 AND username=?2",
+        params![provider, user],
+        |row| row.get(0),
+    ).optional()?)
+}
+
+pub(crate) fn detector_checkpoint(
+    db: &Connection,
+    job: i64,
+) -> Result<(i64, Option<(String, String)>)> {
+    let (version, game, file): (i64, Option<String>, Option<String>) = db.query_row(
+        "SELECT detector_version,detector_game,game_payload_id FROM jobs WHERE id=?1",
+        [job],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    ensure!(game.is_some() == file.is_some(), "incomplete sealed detector checkpoint");
+    Ok((version, game.zip(file)))
+}
+
+pub(crate) fn stage(db: &Connection, parent: i64, operation: &str) -> Result<i64> {
+    if let Some((detector, _)) = scan_detector(operation) {
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status,parent_id,detector_version,deferred_intake,intake_visible)
+             VALUES ('archive','',?1,'queued',?2,?3,?4,0) ON CONFLICT(parent_id,operation) DO NOTHING",
+            params![operation, parent, detector.current_version(),
+                    if detector == Detector::Repertoire { "feeder" } else { "detector" }],
+        )?;
+    } else {
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status,parent_id)
+             VALUES ('archive','',?1,'queued',?2) ON CONFLICT(parent_id,operation) DO NOTHING",
+            params![operation, parent],
+        )?;
+    }
+    Ok(db.query_row(
+        "SELECT id FROM jobs WHERE parent_id=?1 AND operation=?2",
+        params![parent, operation],
+        |r| r.get(0),
+    )?)
+}
+
+fn enqueue(db: &Connection, parent: i64, operation: &str, game: &str) -> Result<()> {
+    let job = stage(db, parent, operation)?;
+    if db.execute(
+        "INSERT OR IGNORE INTO job_games(job_id,game_id) VALUES (?1,?2)",
+        params![job, game],
+    )? == 1
+    {
+        // An unfinished parent can resume after its earlier child batch completed.
+        db.execute(
+            "UPDATE jobs SET status='queued',deferred_intake=?2 WHERE id=?1 AND status='done'",
+            params![job, scan_detector(operation).map(|(detector, _)| {
+                if detector == Detector::Repertoire { "feeder" } else { "detector" }
+            })],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn record_archive_result(
+    tx: &Transaction<'_>,
+    job: i64,
+    game_id: &str,
+    added: bool,
+) -> Result<()> {
+    if tx.execute(
+        "INSERT OR IGNORE INTO job_games(job_id,game_id,scanned) VALUES (?1,?2,1)",
+        params![job, game_id],
+    )? == 1
+    {
+        tx.execute(
+            "UPDATE jobs SET added=added+?1,existing=existing+?2 WHERE id=?3",
+            params![added, !added, job],
+        )?;
+        if added {
+            for detector in [Detector::Repertoire, Detector::Capture, Detector::Fork, Detector::Mate] {
+                enqueue(tx, job, scan_operation(detector, false), game_id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn start_archive_scan(tx: &Transaction<'_>, job: i64, cursor: &str) -> Result<()> {
+    for detector in [
+        Detector::Repertoire,
+        Detector::Capture,
+        Detector::Fork,
+        Detector::Mate,
+    ] {
+        let child = stage(tx, job, scan_operation(detector, true))?;
+        tx.execute(
+            "UPDATE jobs SET cursor=?2 WHERE id=?1",
+            params![child, cursor],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn seal_detector(tx: &Transaction<'_>, job: i64, game: &str, file: &str) -> Result<()> {
+    ensure!(
+        tx.execute(
+            "UPDATE jobs SET detector_game=?2,game_payload_id=?3,window_offset=0
+             WHERE id=?1 AND status='running' AND game_payload_id IS NULL",
+            params![job, game, file],
+        )? == 1,
+        "detector claim changed"
+    );
+    yield_turn(tx, job, None, 0)?;
+    Ok(())
+}
+
+pub(crate) struct DetectorCheckpoint<'a> {
+    pub job: i64,
+    pub detector: Detector,
+    pub version: i64,
+    pub game: &'a str,
+    pub file: Option<&'a str>,
+    pub before: u64,
+    pub after: u64,
+    pub finished: bool,
+    pub archive: bool,
+}
+
+pub(crate) fn advance_detector_window(
+    tx: &Transaction<'_>,
+    batch: &DetectorCheckpoint<'_>,
+) -> Result<()> {
+    let sealed_game = batch.file.map(|_| batch.game);
+    ensure!(
+        tx.execute(
+            "UPDATE jobs SET window_offset=?6,
+                game_payload_id=CASE WHEN ?7 THEN NULL ELSE game_payload_id END,
+                detector_game=CASE WHEN ?7 THEN NULL ELSE detector_game END
+             WHERE id=?1 AND detector_game IS ?2 AND game_payload_id IS ?3
+               AND window_offset=?4 AND detector_version=?5 AND status='running'
+               AND (operation=?8 OR (?8='mate_all' AND operation='mate_backfill')
+                                 OR (?8='mate_new' AND operation='mate_audit'))",
+            params![
+                batch.job,
+                sealed_game,
+                batch.file,
+                batch.before,
+                batch.version,
+                batch.after,
+                batch.finished,
+                scan_operation(batch.detector, batch.archive),
+            ],
+        )? == 1,
+        "detector checkpoint changed"
+    );
+    Ok(())
+}
+
+pub(crate) fn settle_detector_window(
+    tx: &Transaction<'_>,
+    batch: &DetectorCheckpoint<'_>,
+    found: usize,
+    cursor: Option<&str>,
+) -> Result<()> {
+    if found != 0 {
+        tx.execute(
+            "UPDATE jobs SET found=found+?1 WHERE id=?2",
+            params![found, batch.job],
+        )?;
+        if batch.archive {
+            tx.execute(
+                "UPDATE jobs SET found=found+?1 WHERE id=(SELECT parent_id FROM jobs WHERE id=?2)",
+                params![found, batch.job],
+            )?;
+        }
+    }
+    if batch.finished {
+        complete_scan_game(tx, batch.job, batch.game, batch.archive)?;
+        if batch.detector == Detector::Mate {
+            tx.execute(
+                "UPDATE jobs SET added=added+1 WHERE id=?1 AND parent_id IS NULL",
+                [batch.job],
+            )?;
+        }
+    }
+    let cursor = cursor.filter(|_| batch.finished);
+    yield_turn(tx, batch.job, cursor, 0)?;
+    Ok(())
+}
+
+pub(crate) fn mark_scanned(db: &Connection, job: i64, game: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO job_games(job_id,game_id,scanned) VALUES (?1,?2,1)
+         ON CONFLICT(job_id,game_id) DO UPDATE SET scanned=1",
+        params![job, game],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn complete_scan_game(db: &Transaction<'_>, job: i64, game: &str, archive: bool) -> Result<()> {
+    mark_scanned(db, job, game)?;
+    if archive {
+        db.execute(
+            "UPDATE jobs SET added=added+1 WHERE id=(SELECT parent_id FROM jobs WHERE id=?1)
+             AND NOT EXISTS (
+                SELECT 1 FROM jobs sibling
+                WHERE sibling.parent_id=jobs.id AND sibling.id<>?1
+                  AND sibling.operation IN ('compare_all','capture_all','fork_all','mate_all')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM job_games done WHERE done.job_id=sibling.id
+                      AND done.game_id=?2 AND done.scanned=1
+                  )
+             )",
+            params![job, game],
+        )?;
+    }
+    Ok(())
+}
+
+/// Transfer unfinished pre-split work in the schema upgrade transaction.
+pub fn recover_legacy(db: &Connection) -> Result<()> {
+    let mut query = db.prepare(
+        "SELECT j.id,jg.game_id FROM job_games jg JOIN jobs j ON j.id=jg.job_id
+         WHERE j.provider!='archive' AND jg.scanned=0 ORDER BY j.id,jg.game_id",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        enqueue(db, row.get(0)?, "scan_new", row.get_ref(1)?.as_str()?)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -885,75 +1192,6 @@ mod tests {
         );
         let count: i64 = db.query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))?;
         assert_eq!(count, 3);
-        Ok(())
-    }
-
-    #[test]
-    fn archive_page_work_is_independent_of_games_past_the_cutoff() -> Result<()> {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering::Relaxed},
-        };
-
-        let db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("game_ir.sql"))?;
-        db.execute_batch(
-            "ALTER TABLE games_v7 RENAME TO games;
-             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<65)
-             INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-             SELECT printf('z%06d',i),'w','b','white',zeroblob(8),'[]','*' FROM n",
-        )?;
-        let operations = [(0, 65, 1), (65, 65, 1), (0, 65, ARCHIVE_RESUME_PAGE)];
-        let mut baseline = Vec::new();
-        for with_new_games in [false, true] {
-            if with_new_games {
-                db.execute_batch(
-                    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
-                     INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-                     SELECT printf('a%06d',i),'w','b','white',zeroblob(8),'[]','*' FROM n",
-                )?;
-            }
-            let steps = Arc::new(AtomicUsize::new(0));
-            let count = steps.clone();
-            db.progress_handler(
-                1,
-                Some(move || {
-                    count.fetch_add(1, Relaxed);
-                    false
-                }),
-            );
-            for (index, (after, through, limit)) in operations.into_iter().enumerate() {
-                let page = archive_page(&db, after, through, limit)?;
-                let work = steps.swap(0, Relaxed);
-                let actual: Vec<_> = page
-                    .into_iter()
-                    .map(|game| (game.ordinal, game.id))
-                    .collect();
-                let expected: Vec<_> = ((after + 1)..=through)
-                    .take(usize::from(limit))
-                    .map(|ordinal| (ordinal, format!("z{ordinal:06}")))
-                    .collect();
-                assert_eq!(actual, expected);
-                assert!(work <= if limit == 1 { 128 } else { 1_000 }, "{work} steps");
-                if with_new_games {
-                    assert!(
-                        work <= baseline[index] + 8,
-                        "VM work grew from {} to {work}",
-                        baseline[index]
-                    );
-                } else {
-                    baseline.push(work);
-                }
-                eprintln!(
-                    "archive page after {after}, limit {limit}, new games {with_new_games}: {work} steps"
-                );
-            }
-            db.progress_handler(0, None::<fn() -> bool>);
-        }
-        let page = archive_page(&db, 65, 66, 1)?;
-        assert_eq!(page.len(), 1);
-        let game = &page[0];
-        assert_eq!((game.ordinal, game.id.as_str()), (66, "a000001"));
         Ok(())
     }
 

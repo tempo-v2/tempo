@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::{
     collections::VecDeque,
     fs::File,
@@ -24,6 +24,53 @@ impl std::fmt::Display for Unavailable {
     }
 }
 impl std::error::Error for Unavailable {}
+
+#[derive(Debug)]
+pub(crate) struct BeforeCommitRollback;
+
+impl std::fmt::Display for BeforeCommitRollback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tactic transaction rolled back before commit")
+    }
+}
+
+impl std::error::Error for BeforeCommitRollback {}
+
+// Qualification applies use the service writer without its ordinary SQLite lock wait.
+pub(crate) fn bounded_transaction<T>(
+    db: &mut Connection,
+    deadline: Instant,
+    apply: impl FnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    ensure!(Instant::now() < deadline, Unavailable);
+    let wait: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    db.busy_timeout(Duration::ZERO)?;
+    let result = (|| {
+        ensure!(Instant::now() < deadline, Unavailable);
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.progress_handler(100, Some(move || Instant::now() >= deadline));
+        let outcome = apply(&tx);
+        // Leave rollback and a started commit free to complete.
+        tx.progress_handler(0, None::<fn() -> bool>);
+        let outcome = if Instant::now() >= deadline {
+            Err(Unavailable.into())
+        } else {
+            outcome
+        };
+        match outcome {
+            Ok(outcome) => {
+                tx.commit()?;
+                Ok(outcome)
+            }
+            Err(error) => {
+                tx.rollback()?;
+                Err(error.context(BeforeCommitRollback))
+            }
+        }
+    })();
+    db.busy_timeout(Duration::from_millis(wait))?;
+    result
+}
 
 type Apply =
     Box<dyn FnOnce(&mut Connection, bool, &watch::Receiver<bool>) -> Option<String> + Send>;
