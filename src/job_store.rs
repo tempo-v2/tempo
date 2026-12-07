@@ -37,6 +37,44 @@ impl std::fmt::Display for UploadConflict {
 impl std::error::Error for UploadConflict {}
 
 #[derive(Debug)]
+pub(crate) struct UploadDatasetChanged;
+
+impl std::fmt::Display for UploadDatasetChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The game archive changed. Reloading archive context.")
+    }
+}
+
+impl std::error::Error for UploadDatasetChanged {}
+
+#[derive(Debug)]
+struct InvalidManualPgn;
+
+impl std::fmt::Display for InvalidManualPgn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("enter PGN up to 64 MiB")
+    }
+}
+
+impl std::error::Error for InvalidManualPgn {}
+
+pub(crate) fn validate_manual_pgn(pgn: &str, stopped: &dyn Fn() -> bool) -> Result<()> {
+    const VALIDATION_INTERVAL: usize = 16 * 1024;
+    ensure!(pgn.len() <= game_payload_store::MAX_PGN, InvalidManualPgn);
+    let mut next_check = 0;
+    for (offset, character) in pgn.char_indices() {
+        if offset >= next_check {
+            ensure!(!stopped(), game_payload_store::Unavailable);
+            next_check = offset + VALIDATION_INTERVAL;
+        }
+        if !character.is_whitespace() {
+            return Ok(());
+        }
+    }
+    Err(InvalidManualPgn.into())
+}
+
+#[derive(Debug)]
 pub(crate) struct InvalidUploadPayload {
     dataset: String,
     request: String,
@@ -53,7 +91,7 @@ impl std::error::Error for InvalidUploadPayload {}
 
 impl InvalidUploadPayload {
     pub(crate) fn confirm(self, db: &Connection) -> Result<ConfirmedUploadRejection> {
-        ensure!(crate::db::dataset(db)? == self.dataset, crate::games::DatasetChanged);
+        ensure!(crate::db::dataset(db)? == self.dataset, UploadDatasetChanged);
         let exists: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM game_upload_receipt WHERE request=?1)",
             [&self.request],
@@ -115,8 +153,8 @@ impl UploadIdentity {
                 dataset, request, message: "Enter a valid PGN player name.",
             }.into()),
         };
-        if let Err(error) = crate::uploads::validate_manual_pgn(pgn, stopped) {
-            if error.is::<crate::uploads::InvalidManualPgn>() {
+        if let Err(error) = validate_manual_pgn(pgn, stopped) {
+            if error.is::<InvalidManualPgn>() {
                 return Err(InvalidUploadPayload {
                     dataset, request, message: "Enter games PGN up to 64 MiB.",
                 }.into());
@@ -128,7 +166,7 @@ impl UploadIdentity {
         fingerprint.update(username.as_bytes());
         fingerprint.update(b"\0");
         for chunk in pgn.as_bytes().chunks(256 * 1024) {
-            ensure!(!stopped(), crate::uploads::Unavailable);
+            ensure!(!stopped(), game_payload_store::Unavailable);
             fingerprint.update(chunk);
         }
         Ok(Self {
@@ -151,7 +189,7 @@ impl UploadIdentity {
     }
 
     pub(crate) fn receipt<'a>(&'a self, db: &Connection) -> Result<Option<UploadReceipt<'a>>> {
-        ensure!(crate::db::dataset(db)? == self.dataset, crate::games::DatasetChanged);
+        ensure!(crate::db::dataset(db)? == self.dataset, UploadDatasetChanged);
         let prior: Option<(String, i64)> = db.query_row(
             "SELECT fingerprint,job FROM game_upload_receipt WHERE request=?1",
             [&self.request], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -1200,7 +1238,7 @@ mod tests {
         let (dataset, request) = upload();
         let cancelled = UploadIdentity::new(dataset, request, "Learner", &pgn, &stopped);
         assert!(
-            matches!(cancelled, Err(error) if error.is::<crate::uploads::Unavailable>()),
+            matches!(cancelled, Err(error) if error.is::<game_payload_store::Unavailable>()),
             "Upload validation did not stop inside the whitespace prefix"
         );
         let (dataset, request) = upload();

@@ -28,33 +28,6 @@ pub(crate) fn reclaim_payload(db: &mut Connection, live: &[String], now: i64) ->
     Ok(true)
 }
 
-#[derive(Debug)]
-pub(crate) struct InvalidManualPgn;
-
-impl std::fmt::Display for InvalidManualPgn {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("enter PGN up to 64 MiB")
-    }
-}
-
-impl std::error::Error for InvalidManualPgn {}
-
-pub(crate) fn validate_manual_pgn(pgn: &str, stopped: &dyn Fn() -> bool) -> Result<()> {
-    const VALIDATION_INTERVAL: usize = 16 * 1024;
-    ensure!(pgn.len() <= MAX_PGN, InvalidManualPgn);
-    let mut next_check = 0;
-    for (offset, character) in pgn.char_indices() {
-        if offset >= next_check {
-            ensure!(!stopped(), Unavailable);
-            next_check = offset + VALIDATION_INTERVAL;
-        }
-        if !character.is_whitespace() {
-            return Ok(());
-        }
-    }
-    Err(InvalidManualPgn.into())
-}
-
 #[derive(Clone)]
 pub(crate) struct ManualStaging {
     staging: Staging,
@@ -69,7 +42,7 @@ impl ManualStaging {
         deadline: Instant,
         stopped: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Staged> {
-        validate_manual_pgn(pgn, &*stopped)?;
+        job_store::validate_manual_pgn(pgn, &*stopped)?;
         #[cfg(test)]
         if let Some(barrier) = &self.staging.before_manual_write {
             barrier();

@@ -407,7 +407,7 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
-        if self.0.is::<games::DatasetChanged>() {
+        if self.0.is::<games::DatasetChanged>() || self.0.is::<job_store::UploadDatasetChanged>() {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"code":"game_dataset_changed","error":self.0.to_string()})),
@@ -5956,9 +5956,13 @@ mod preview_tests {
         ));
         let mut stale = invalid.clone();
         stale["dataset"] = json!("stale");
-        let (status, error) = upload(routes.clone(), &stale).await?;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(error["code"], "game_dataset_changed");
+        let stale_reply = (StatusCode::CONFLICT, json!({
+            "code":"game_dataset_changed",
+            "error":"The game archive changed. Reloading archive context."
+        }));
+        assert_eq!(upload(routes.clone(), &stale).await?, stale_reply);
+        stale["username"] = json!("Learner");
+        assert_eq!(upload(routes.clone(), &stale).await?, stale_reply);
 
         let read = Database::read(&path)?;
         let counts = || read.query_row(
