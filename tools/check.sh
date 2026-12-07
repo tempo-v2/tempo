@@ -147,6 +147,8 @@ case "${1:-develop}" in
     check_boundary queue_store::settings_tests::stale_settings_conflict_and_old_requests_cannot_revert_newer_values
     check_boundary queue_store::settings_tests::settings_revision_migrates_schema_77_without_changing_preferences
     check_boundary review::tests::opening_queue_failure_rolls_back_accepted_assessment_and_receipt
+    check_boundary book_recovery_tests::games_archive_and_comparison_progress_during_held_and_failed_book_capture
+    check_boundary book_recovery_tests::book_worker_checkpoint_rolls_back_again_learning_repeat_and_chain
     check_boundary opening_miss::tests::preview_and_unseen_acceptance_do_not_consult_prepared_queue
     check_boundary opening_miss::tests::oversized_legacy_reply_blocks_only_its_new_miss
     check_boundary catalog::active_miss_sql_does_not_emit_oversized_metadata

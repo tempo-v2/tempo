@@ -5,7 +5,7 @@ use crate::{
     game_feedback::{self, MissBasis, Pair},
     games, opening_catalog, opening_learning_store, review,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use serde::{Deserialize, Serialize};
@@ -626,6 +626,42 @@ impl Apply {
     }
 }
 
+pub(crate) struct AcceptanceBudget<'a>(&'a Connection);
+
+impl<'a> AcceptanceBudget<'a> {
+    pub(crate) fn start(tx: &'a rusqlite::Transaction<'_>) -> Self {
+        Self::with_steps(tx, VM_LIMIT - 1_000)
+    }
+
+    fn with_steps(tx: &'a rusqlite::Transaction<'_>, mut remaining: u64) -> Self {
+        tx.progress_handler(1, Some(move || {
+            remaining = remaining.saturating_sub(1);
+            remaining == 0
+        }));
+        Self(tx)
+    }
+}
+
+impl Drop for AcceptanceBudget<'_> {
+    fn drop(&mut self) {
+        // An interrupted statement can invalidate the transaction. Do not
+        // leave the budget on the owner's following commit or rollback.
+        self.0.progress_handler(0, None::<fn() -> bool>);
+    }
+}
+
+pub(crate) enum BookEffect {
+    AlreadyProcessed,
+    Again { schedule_version: Option<i64> },
+    IntroductionPriority,
+}
+
+pub(crate) struct BookAcceptance {
+    pub request: String,
+    pub priority: Value,
+    pub effect: BookEffect,
+}
+
 impl Apply {
     pub fn accept(self, db: &mut Connection) -> Result<Value> {
         self.accept_with_steps(db, VM_LIMIT - 1_000)
@@ -633,48 +669,38 @@ impl Apply {
 
     fn accept_with_steps(self, db: &mut Connection, steps: u64) -> Result<Value> {
         let before = db.total_changes();
-        self.accept_and_record(db, before, steps, |_, _| Ok(()))
-    }
-
-    pub(crate) fn accept_book(
-        self,
-        db: &mut Connection,
-        turn_start: u64,
-        record: impl FnOnce(&Connection, &Value) -> Result<()>,
-    ) -> Result<Value> {
-        self.accept_and_record(db, turn_start, VM_LIMIT - 1_000, record)
-    }
-
-    fn accept_and_record(
-        self,
-        db: &mut Connection,
-        before: u64,
-        steps: u64,
-        record: impl FnOnce(&Connection, &Value) -> Result<()>,
-    ) -> Result<Value> {
         let tx = db.transaction_with_behavior(Immediate)?;
-        let mut remaining = steps;
-        tx.progress_handler(
-            1,
-            Some(move || {
-                remaining = remaining.saturating_sub(1);
-                remaining == 0
-            }),
-        );
-        let result = self.accept_bounded(&tx, before).and_then(|reply| {
-            record(&tx, &reply)?;
-            ensure!(
-                tx.total_changes() - before <= WRITE_LIMIT,
-                "opening miss exceeds its write bound"
-            );
-            Ok(reply)
-        });
-        // An interruption can invalidate the whole transaction. Remove the
-        // handler before the outer transaction commits or rolls back.
-        tx.progress_handler(0, None::<fn() -> bool>);
-        let value = result?;
+        let value = {
+            let _budget = AcceptanceBudget::with_steps(&tx, steps);
+            let value = self.accept_bounded(&tx, before)?;
+            ensure!(tx.total_changes() - before <= WRITE_LIMIT, "opening miss exceeds its write bound");
+            value
+        };
         tx.commit()?;
         Ok(value)
+    }
+
+    /// The Book Miss caller owns the transaction and its acceptance budget.
+    /// Return only the receipt facts needed for its addressed checkpoint.
+    pub(crate) fn accept_in_transaction(
+        self,
+        tx: &rusqlite::Transaction<'_>,
+        before: u64,
+    ) -> Result<BookAcceptance> {
+        let mut delivery = self.accept_bounded(tx, before)?;
+        let already_processed = delivery["delivery"] == "already_processed";
+        let receipt = &mut delivery["receipt"];
+        let request = receipt["request_id"].as_str()
+            .context("Opening miss receipt has no request ID")?.to_owned();
+        let effect = if already_processed {
+            BookEffect::AlreadyProcessed
+        } else if receipt["learning_effect"] == "again" {
+            BookEffect::Again { schedule_version: receipt["rating"]["after"]["schedule_version"].as_i64() }
+        } else {
+            BookEffect::IntroductionPriority
+        };
+        let priority = receipt["priority"].take();
+        Ok(BookAcceptance { request, priority, effect })
     }
 
     fn accept_bounded(self, tx: &Connection, before: u64) -> Result<Value> {
