@@ -13,7 +13,16 @@ async fn until_ready(mut read: impl AsyncFnMut() -> Result<bool>) -> Result<()> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn games_archive_and_comparison_progress_during_held_and_failed_book_capture() -> Result<()> {
-    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    assert_book_checkpoint_is_atomic(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn book_worker_checkpoint_rolls_back_again_learning_repeat_and_chain() -> Result<()> {
+    assert_book_checkpoint_is_atomic(true).await
+}
+
+async fn assert_book_checkpoint_is_atomic(introduced: bool) -> Result<()> {
+    use rusqlite::{OptionalExtension, hooks::{AuthAction, AuthContext, Authorization}};
 
     const RUN: &str = "6be1d298-2fc0-4c64-85cf-6ca1746dd38d";
     let root = tempfile::tempdir()?;
@@ -75,6 +84,27 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     )
     .await?;
     let repertoire = opening["id"].as_str().context("Missing repertoire root")?;
+    let target: String = Database::read(&database)?.query_row(
+        "SELECT id FROM active_cards WHERE repertoire_id=?1 AND answers=json_array('f1c4')",
+        [repertoire], |row| row.get(0),
+    )?;
+    if introduced {
+        let target = target.clone();
+        writer.foreground(move |db| {
+            let now = chrono::Utc::now().timestamp();
+            db.execute("INSERT INTO learning VALUES(?1,3.5,4.5,?2,?3)",
+                (&target, now - 86_400, now + 86_400))?;
+            Ok(())
+        }).await?;
+    }
+    let memory = || -> Result<_> {
+        let db = Database::read(&database)?;
+        Ok((db::learning_snapshot(&db, &target)?, crate::opening_learning_store::basis(&db, &target)?))
+    };
+    let prior_learning = memory()?;
+    assert_eq!(prior_learning.1.0, introduced);
+    let selected = if introduced { "selected_again" } else { "selected_introduction" };
+    let completed = if introduced { "again" } else { "introduction_priority" };
     let command = json!({"dataset":dataset, "run":RUN});
     let status_path = format!("openings/book-backfill?dataset={dataset}");
     let status = post("openings/book-backfill/prepare", command.clone()).await?;
@@ -114,10 +144,11 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     let recovery = recovery.context("Book recovery did not start")?;
     let archive_and_compare = async |opponent: &str| -> Result<()> {
         let upload_deadline = Instant::now() + Duration::from_secs(3);
+        let request = format!("00000000-0000-4000-8000-{:012x}", rand::random::<u64>() & 0xffffffffffff);
         let job: Value = loop {
             let response = client
                 .post(url("games/uploads"))
-                .json(&json!({"username":"Learner", "pgn":pgn(opponent)}))
+                .json(&json!({"dataset":dataset,"request":request,"username":"Learner","pgn":pgn(opponent)}))
                 .send()
                 .await?;
             if response.status() == StatusCode::SERVICE_UNAVAILABLE
@@ -200,7 +231,7 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
         status["scanned"] == 1,
         "Resume crossed the frozen archive boundary"
     );
-    ensure!(status["counts"]["backfill"]["selected_introduction"] == 1);
+    ensure!(status["counts"]["backfill"][selected] == 1);
 
     writer
         .submit(false, |db| {
@@ -229,25 +260,151 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await?;
     interrupted?;
     let finalized = read_exact()?.context("Apply lost its finalized request")?;
-    writer
-        .submit(false, |db| {
-            db.execute_batch("DROP TRIGGER interrupt_book_receipt")?;
-            Ok(())
-        })?
-        .wait()
-        .await?;
+    let unaccepted = || -> Result<(usize, usize, usize, usize, usize, usize, String)> {
+        let db = Database::read(&database)?;
+        Ok(db.query_row(
+            "SELECT (SELECT count(*) FROM opening_miss_receipts),
+                    (SELECT count(*) FROM opening_miss_requests),
+                    (SELECT count(*) FROM opening_priority),
+                    (SELECT count(*) FROM attempts),
+                    (SELECT count(*) FROM queue_pending),
+                    (SELECT count(*) FROM book_miss_chain), result
+             FROM book_miss_item WHERE run=?1",
+            [RUN],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+        )?)
+    };
+    let before_acceptance = (0, 0, 0, 0, 0, 0, selected.to_owned());
+    assert_eq!(unaccepted()?, before_acceptance);
+    assert_eq!(memory()?, prior_learning);
+
+    let (at_checkpoint, checkpoint_reached) = oneshot::channel();
+    writer.foreground(move |db| {
+        // The Again fault fires only after the accepted assessment, exact
+        // retry and newly rated Learning state are linked to the receipt and chain.
+        let ready = if introduced {
+            "NEW.result='again' AND EXISTS (
+                SELECT 1 FROM opening_miss_receipts r
+                JOIN opening_miss_requests request ON request.original=r.request
+                JOIN attempts a ON a.id=r.assessment AND a.assessment_kind='external_opening_miss'
+                JOIN opening_priority g ON g.id=r.goal AND g.target=a.card_id
+                JOIN learning l ON l.card_id=a.card_id
+                JOIN opening_learning_revision v ON v.card=a.card_id
+                JOIN queue_pending q ON q.card_id=a.card_id AND q.obligation=a.id
+                JOIN book_miss_chain b ON b.run=NEW.run AND b.card=a.card_id
+                WHERE b.accepted_version=v.revision AND v.revision=b.original_version+1
+                  AND l.last_at=json_extract(r.receipt,'$.rating.after.last_at')
+               )"
+        } else {
+            "NEW.result='introduction_priority' AND EXISTS(SELECT 1 FROM opening_miss_receipts)"
+        };
+        db.execute_batch(&format!(
+            "DROP TRIGGER interrupt_book_receipt;
+             CREATE TEMP TABLE book_checkpoint_probe(hit INTEGER);
+             CREATE TEMP TRIGGER interrupt_book_checkpoint BEFORE UPDATE OF result ON book_miss_item
+             WHEN {ready}
+             BEGIN
+               INSERT INTO book_checkpoint_probe VALUES(1);
+               SELECT raise(ABORT, 'Interrupted Book checkpoint after receipt');
+             END;"
+        ))?;
+        let mut at_checkpoint = Some(at_checkpoint);
+        db.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if table == "book_checkpoint_probe" && let Some(at_checkpoint) = at_checkpoint.take() {
+                let _ = at_checkpoint.send(());
+            }
+        }));
+        Ok(())
+    }).await?;
     let (shutdown, stop) = tokio::sync::watch::channel(false);
-    let recovery = book_miss::start(database.clone(), writer, stop, None)?;
+    let recovery = book_miss::start(database.clone(), writer.clone(), stop, None)?;
+    let reached = tokio::time::timeout(Duration::from_secs(4), checkpoint_reached).await;
+    shutdown.send_replace(true);
+    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await?;
+    reached??;
+    assert_eq!(unaccepted()?, before_acceptance, "Book checkpoint failure leaked an accepted miss");
+    assert_eq!(memory()?, prior_learning, "Book checkpoint failure changed Learning");
+    ensure!(read_exact()?.as_deref() == Some(finalized.as_str()));
+    writer.foreground(|db| {
+        db.update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
+        db.execute_batch("DROP TRIGGER interrupt_book_checkpoint; DROP TABLE book_checkpoint_probe;")?;
+        Ok(())
+    }).await?;
+
+    let (shutdown, stop) = tokio::sync::watch::channel(false);
+    let recovery = book_miss::start(database.clone(), writer.clone(), stop, None)?;
     let finished = until_ready(async || Ok(get(&status_path).await?["state"] == "done")).await;
     shutdown.send_replace(true);
     tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await?;
     finished?;
     ensure!(read_exact()?.as_deref() == Some(finalized.as_str()));
-    let db = Database::read(&database)?;
-    let receipts: i64 = db.query_row("SELECT count(*) FROM opening_miss_receipts", [], |row| {
-        row.get(0)
-    })?;
-    ensure!(receipts == 1);
+    let accepted = || -> Result<(String, String, i64, i64, String)> {
+        let db = Database::read(&database)?;
+        Ok(db.query_row(
+            "SELECT r.receipt,i.detail,
+                    (SELECT count(*) FROM opening_miss_requests),
+                    (SELECT count(*) FROM opening_priority),i.result
+             FROM opening_miss_receipts r CROSS JOIN book_miss_item i WHERE i.run=?1",
+            [RUN],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+        )?)
+    };
+    let settled = accepted()?;
+    assert_eq!((settled.2, settled.3, settled.4.as_str()), (1, 1, completed));
+    let accepted_learning = memory()?;
+    let effects = || -> Result<(usize, usize, usize, Option<(i64, i64, i64)>)> {
+        let db = Database::read(&database)?;
+        let counts: (usize, usize, usize) = db.query_row(
+            "SELECT (SELECT count(*) FROM attempts),
+                    (SELECT count(*) FROM queue_pending),
+                    (SELECT count(*) FROM book_miss_chain)", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let chain = db.query_row(
+            "SELECT q.obligation,b.original_version,b.accepted_version
+             FROM queue_pending q JOIN book_miss_chain b ON b.card=q.card_id
+             WHERE q.card_id=?1 AND b.run=?2", (&target, RUN),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        Ok((counts.0, counts.1, counts.2, chain))
+    };
+    let accepted_effects = effects()?;
+    if introduced {
+        let receipt: Value = serde_json::from_str(&settled.0)?;
+        assert_eq!(receipt["learning_effect"], "again");
+        assert_ne!(accepted_learning.0, prior_learning.0);
+        assert_eq!(accepted_learning.1, (true, prior_learning.1.1 + 1));
+        let assessment = receipt["assessment_id"].as_i64().context("Missing Again assessment")?;
+        assert_eq!(accepted_effects,
+            (1, 1, 1, Some((assessment, prior_learning.1.1, accepted_learning.1.1))));
+    } else {
+        assert_eq!(accepted_effects, (0, 0, 0, None));
+        assert_eq!(accepted_learning, prior_learning);
+    }
+    assert_eq!(Database::read(&database)?.query_row(
+        "SELECT count(*) FROM opening_miss_receipts", [], |row| row.get::<_, usize>(0),
+    )?, 1);
+
+    // Re-present the exact finalized work as a retained checkpoint. Only
+    // the Book checkpoint may be rebuilt from the immutable accepted receipt.
+    writer.foreground(move |db| {
+        db.execute("UPDATE book_miss_item SET result=?2 WHERE run=?1", (RUN, selected))?;
+        db.execute("UPDATE book_miss_run SET phase='applying' WHERE run=?1", [RUN])?;
+        Ok(())
+    }).await?;
+    let (shutdown, stop) = tokio::sync::watch::channel(false);
+    let recovery = book_miss::start(database.clone(), writer, stop, None)?;
+    let replayed = until_ready(async || Ok(get(&status_path).await?["state"] == "done")).await;
+    shutdown.send_replace(true);
+    tokio::task::spawn_blocking(move || recovery.join().expect("Book worker panicked")).await?;
+    replayed?;
+    assert_eq!(accepted()?, settled);
+    assert_eq!(memory()?, accepted_learning);
+    assert_eq!(effects()?, accepted_effects);
+    assert_eq!(Database::read(&database)?.query_row(
+        "SELECT count(*) FROM opening_miss_receipts", [], |row| row.get::<_, usize>(0),
+    )?, 1);
+    ensure!(read_exact()?.as_deref() == Some(finalized.as_str()));
     server.abort();
     Ok(())
 }

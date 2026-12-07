@@ -1,11 +1,12 @@
 //! Private evidence handoff. The server never loads or spawns an engine.
 use crate::{
-    capture_publication,
+    capture_publication::{self, NeedsPacing, PreparedMaterial, PublicationPermit},
     db::Database,
     maintenance_pacing::PublicationPacing,
     queue_store,
-    tactic_worker_protocol::{self as wire, Request},
-    writer::Writer,
+    tactic_qualification::Evidence,
+    tactic_worker_protocol::{self as wire, Request, Work},
+    writer::{BeforeCommitRollback, Unavailable, Writer, bounded_transaction},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -293,6 +294,44 @@ fn committed_submit(outcome: String) -> Result<Value> {
     })?)
 }
 
+fn apply_submission(
+    db: &mut rusqlite::Connection,
+    work: &Work,
+    evidence: &Evidence,
+    prepared: Option<&PreparedMaterial>,
+    deadline: Instant,
+    pacing: &Mutex<PublicationPacing>,
+) -> Result<String> {
+    bounded_transaction(db, deadline, |tx| {
+        let before = tx.total_changes();
+        tx.execute_batch("SAVEPOINT tactic_pacing")?;
+        let outcome = match capture_publication::publish(tx, work, evidence, prepared, PublicationPermit::Probe) {
+            Ok(outcome) => {
+                tx.execute_batch("RELEASE tactic_pacing")?;
+                Ok(outcome)
+            }
+            Err(error) if error.is::<NeedsPacing>() => {
+                tx.execute_batch("ROLLBACK TO tactic_pacing; RELEASE tactic_pacing")?;
+                ensure!(
+                    tx.total_changes() - before <= crate::catalog::ONLINE_WRITE_LIMIT as u64,
+                    "Tactic admission probe exceeds its transaction row budget"
+                );
+                ensure!(Instant::now() < deadline, Unavailable);
+                let ready = queue_store::maintenance_order(tx, chrono::Utc::now().timestamp())?;
+                ensure!(pacing.lock().unwrap().admit(Instant::now(), ready), QueueDeferred);
+                capture_publication::publish(tx, work, evidence, prepared, PublicationPermit::Granted)
+            }
+            Err(error) => Err(error),
+        }?;
+        // SQLite counts rolled-back changes as well as committed candidates.
+        ensure!(
+            tx.total_changes() - before <= crate::catalog::ONLINE_WRITE_LIMIT as u64,
+            "Tactic submission exceeds its transaction row budget"
+        );
+        Ok(outcome)
+    })
+}
+
 fn dispatch(
     request: Request,
     database: &Path,
@@ -375,28 +414,13 @@ fn dispatch(
                 Err(error) => return uncommitted_submit(error, deadline),
             };
             let admission = writer.submit_before(true, deadline, None, move |db| {
-                capture_publication::submit_with_admission(
-                    db,
-                    &work,
-                    &evidence,
-                    prepared,
-                    deadline,
-                    |tx| {
-                        let ready =
-                            queue_store::maintenance_order(tx, chrono::Utc::now().timestamp())?;
-                        ensure!(
-                            pacing.lock().unwrap().admit(Instant::now(), ready),
-                            QueueDeferred
-                        );
-                        Ok(())
-                    },
-                )
+                apply_submission(db, &work, &evidence, prepared.as_ref(), deadline, &pacing)
             })?;
             let outcome = match tokio::runtime::Handle::current().block_on(admission.wait()) {
                 Err(error) if error.is::<QueueDeferred>() => {
                     return Ok(serde_json::to_value(wire::SubmitReply::QueueDeferred)?);
                 }
-                Err(error) if error.is::<capture_publication::BeforeCommitRollback>() => {
+                Err(error) if error.is::<BeforeCommitRollback>() => {
                     return uncommitted_submit(error, deadline);
                 }
                 result => result?,

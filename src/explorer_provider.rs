@@ -21,6 +21,25 @@ use tokio::sync::Semaphore;
 static SLOT: Semaphore = Semaphore::const_new(1);
 static CREDENTIAL_SLOT: Semaphore = Semaphore::const_new(1);
 static BACKOFF: Mutex<Option<Instant>> = Mutex::new(None);
+pub(crate) async fn drain_credentials() {
+    let _credential = CREDENTIAL_SLOT.acquire().await;
+}
+
+// These tests deliberately contend for the production process-wide credential
+// permit. Give each test exclusive use of that fixture and permit.
+#[cfg(test)]
+pub(crate) static CREDENTIAL_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+type CredentialFixture = (PathBuf, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+static CREDENTIAL_FIXTURE: Mutex<Option<CredentialFixture>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn hold_credential_write(path: PathBuf, hold: impl FnOnce() + Send + 'static) {
+    *CREDENTIAL_FIXTURE.lock().unwrap() = Some((path, Box::new(hold)));
+}
+
 const MAX_TOKEN: usize = 256;
 const MAX_REPLY: usize = 64 * 1024;
 const CREDENTIAL_DIRECTORY: &str = ".tempo-lichess-explorer";
@@ -295,6 +314,20 @@ impl Endpoint {
         let profile = database.profile(self.generation);
         let configured = if let Some(command) = command {
             ensure!(command.profile == profile, ProfileChanged);
+            #[cfg(test)]
+            {
+                let hold = {
+                    let mut fixture = CREDENTIAL_FIXTURE.lock().unwrap();
+                    if fixture.as_ref().is_some_and(|(path, _)| path == &self.database) {
+                        fixture.take().map(|(_, hold)| hold)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(hold) = hold {
+                    hold();
+                }
+            }
             write_token(&database, &self.credential_name, command.change)?
         } else {
             database.token(&self.credential_name)?.is_some()
@@ -608,6 +641,7 @@ mod tests {
 
     #[tokio::test]
     async fn credentials_require_observed_profile_and_active_dataset() -> Result<()> {
+        let _credential_test = CREDENTIAL_TEST.lock().await;
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let first = root.join("first.sqlite3");

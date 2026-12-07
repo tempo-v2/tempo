@@ -10,7 +10,7 @@ import { Study } from "./study.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { ChessBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
@@ -278,6 +278,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const browserDataset = continuation?.source === "browser" ? continuationDataset : null;
   const [offlineDraft, setOfflineDraft] = useState(null);
   const [busy, setBusy] = useState(false);
+  const [checkingReplacement, setCheckingReplacement] = useState(false);
   const sourceRequest = useRef(null);
   const draftHeading = useRef(null);
   useEffect(() => {
@@ -287,7 +288,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   useLayoutEffect(() => sounds.cancel, [sounds, opening, color]);
   const drafting = creating && !draftPaused && !opening;
   const draftPresentation = useRef(0);
-  useLayoutEffect(() => { draftPresentation.current += 1; }, [draft, drafting, editing]);
+  useLayoutEffect(() => {
+    draftPresentation.current += 1;
+    if (sourceRequest.current) cancelSource();
+  }, [draft, drafting, editing, dataset, destination]);
   function captureDraftPresentation() {
     const origin = draftPresentation.current;
     return () => mounted.current && draftPresentation.current === origin;
@@ -313,8 +317,16 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   function cancelSource() {
     sourceRequest.current?.abort();
     sourceRequest.current = null;
+    setCheckingReplacement(false);
   }
-  useEffect(() => () => sourceRequest.current?.abort(), []);
+  useEffect(() => {
+    const hide = () => { if (document.hidden) cancelSource(); };
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      document.removeEventListener("visibilitychange", hide);
+      sourceRequest.current?.abort();
+    };
+  }, []);
 
 
   function beginSource() {
@@ -325,7 +337,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   }
 
   function finishSource(request) {
-    if (sourceRequest.current === request) sourceRequest.current = null;
+    if (sourceRequest.current !== request) return false;
+    sourceRequest.current = null;
+    return true;
   }
 
   function editDraft(next) {
@@ -378,7 +392,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       let route;
       try { route = { fen: new Chess(startingText.trim()).fen(), moves: [] }; }
       catch {
-        const body = await api("openings/pgn", { pgn: startingText }, request.signal, { requireJson: true });
+        const body = await disposableAttempt("openings/pgn", { pgn: startingText }, request.signal, AUTHORING_ATTEMPT_MS);
         if (request.signal.aborted) return;
         route = decodeOpeningPreview(body);
       }
@@ -415,10 +429,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   async function effectiveStart(signal) {
     if (!browserDataset || !saveDestination) return browserDataset && destination === "new" ? 0 : draft.start_at;
     if (retainedDestination && choiceKey(retainedDestination) === choiceKey(saveDestination)) return draft.start_at;
-    const deadline = AbortSignal.timeout(1000);
-    const reply = await api("openings/browse/anchor", {
+    const reply = await disposableAttempt("openings/browse/anchor", {
       dataset: browserDataset, moves: draft.moves, book: { id: saveDestination.id, color: saveDestination.color },
-    }, signal ? AbortSignal.any([signal, deadline]) : deadline, { requireJson: true });
+    }, signal);
     if (reply.kind === "covered") throw new Error("These moves are already in this repertoire.");
     if (reply.kind !== "branch") throw new Error("Could not check this repertoire. Try again.");
     return reply.start_at;
@@ -426,9 +439,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
 
   async function readReplacement(startAt, signal) {
     if (!browserDataset || !saveDestination) return null;
-    const preview = await api("openings/browse/conflict", { dataset: browserDataset, moves: draft.moves,
+    const preview = await disposableAttempt("openings/browse/conflict", { dataset: browserDataset, moves: draft.moves,
       start_at: startAt, book: { id: saveDestination.id, color: saveDestination.color } },
-    AbortSignal.any([signal, AbortSignal.timeout(1000)]), { requireJson: true });
+    signal);
     if (preview.kind === "conflict" && preview.witness) return preview;
     if (preview.kind === "clear") return null;
     throw new Error("The saved reply changed or could not be located. Review the repertoire and try again.");
@@ -438,7 +451,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     const originActive = captureDraftPresentation();
     const request = beginSource();
     const { signal } = request;
-    setBusy(true);
+    setCheckingReplacement(true);
     setDraftError("");
     try {
       const start = await effectiveStart(signal);
@@ -451,8 +464,23 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     } catch (error) {
       if (originActive() && !signal.aborted) setDraftError(error.message);
     } finally {
-      finishSource(request);
-      if (mounted.current) setBusy(false);
+      if (finishSource(request) && mounted.current) setCheckingReplacement(false);
+    }
+  }
+
+  async function previewRejectedReplacement(startAt, originActive) {
+    const previewRead = beginSource();
+    const { signal } = previewRead;
+    setCheckingReplacement(true);
+    try {
+      const preview = await readReplacement(startAt, signal);
+      if (!originActive() || signal.aborted) return;
+      setReplacementPreview(preview);
+      if (!preview) setDraftError("The saved reply changed. Review the repertoire and try again.");
+    } catch {
+      if (originActive() && !signal.aborted) setDraftError("Could not locate the saved reply. Keep your draft and try again.");
+    } finally {
+      if (finishSource(previewRead) && mounted.current) setCheckingReplacement(false);
     }
   }
 
@@ -478,8 +506,16 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     let savePrepared = Boolean(saveRequest);
     try {
       if (!saveRequest) {
-        request.start_at = await effectiveStart();
-        if (!originActive()) return;
+        const anchorRequest = beginSource();
+        try {
+          request.start_at = await effectiveStart(anchorRequest.signal);
+        } catch (error) {
+          if (anchorRequest.signal.aborted) return;
+          throw error;
+        } finally {
+          finishSource(anchorRequest);
+        }
+        if (anchorRequest.signal.aborted || !originActive()) return;
         if (request.start_at >= request.route.moves.length) throw new Error("Play your reply before saving the continuation.");
         if (continuationDataset) {
           const checkpoint = continuationDraft({ saveRequest: request });
@@ -490,7 +526,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
           try { onContinuationDraft(checkpoint); } catch { /* The durable request is already retained. */ }
         }
       }
-      const deliver = () => api("openings", request, undefined, { requireJson: Boolean(continuationDataset) });
+      const deliver = () => commandAttempt("openings", request, AUTHORING_ATTEMPT_MS);
       if (continuationDataset) {
         const delivery = await startLineSave(continuationId, request, () => originActive() ? deliver() : undefined);
         if (!delivery) {
@@ -541,16 +577,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         setReplyConflict(error.replies);
       }
       if (browserDataset && rejected && saveDestination && error.code === "opening_reply_conflict" && error.replies) {
-        const previewRead = beginSource();
-        const { signal } = previewRead;
-        try {
-          const preview = await readReplacement(request.start_at, signal);
-          if (!originActive() || signal.aborted) return;
-          setReplacementPreview(preview);
-          if (!preview) setDraftError("The saved reply changed. Review the repertoire and try again.");
-        } catch {
-          if (originActive() && !signal.aborted) setDraftError("Could not locate the saved reply. Keep your draft and try again.");
-        } finally { finishSource(previewRead); }
+        void previewRejectedReplacement(request.start_at, originActive);
       }
       if (error.code === "content_over_budget" && (!continuationDataset || rejected)) setOfflineDraft(request);
       return;
@@ -1005,7 +1032,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         {browserDataset && drafting && !holdDraft && (replacementPreview || fromGame?.possibleReplacement && saveDestination && !replacementSaved) &&
           <div className="controls">
             {replyConflict && <span>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></span>}
-            <button type="button" disabled={lineEditBlocked || busy || dataset !== browserDataset}
+            <button type="button" disabled={lineEditBlocked || busy || checkingReplacement || dataset !== browserDataset}
               onClick={replacementPreview ? () => previewReplacement() : checkReplacement}>
               Review reply replacement
             </button>

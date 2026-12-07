@@ -4,7 +4,7 @@ import "@tempo-v2/core-components/styles.css";
 import "./style.css";
 import { Study } from "./study.jsx";
 import { Drill } from "./drill.jsx";
-import { api, readView } from "./api.js";
+import { commandAttempt, readView } from "./api.js";
 import { StudyOpeningEditor } from "./edit_opening.jsx";
 import { MarkedCards } from "./marked_cards.jsx";
 import { DeleteOpeningCard, PersonalTacticEditor } from "./card_editors.jsx";
@@ -53,7 +53,7 @@ const sameOpeningScope = (left, right) => left.dataset === right.dataset && left
 async function settleOpeningStart(journal, saved, intent) {
   let receipt;
   try {
-    receipt = await api("study/opening-focus", intent, AbortSignal.timeout(3000), { requireJson: true });
+    receipt = await commandAttempt("study/opening-focus", intent, 3000);
   } catch (error) {
     // A dataset change cannot resolve what happened in the original dataset.
     if (error.code === "stale_dataset" || ![400, 409, 422].includes(error.status)) throw error;

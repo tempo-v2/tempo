@@ -1,5 +1,5 @@
-import React, { useEffect, useState, useSyncExternalStore } from "react";
-import { api, readView, visibleRead } from "./api.js";
+import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { commandAttempt, readView, visibleRead } from "./api.js";
 import { pieceGlideRange } from "./piece_glide.js";
 import { openingPause } from "./opening_playback.js";
 import { useNotifications } from "./notifications.jsx";
@@ -46,8 +46,10 @@ function ExplorerSettings({ focus }) {
     setError("");
     setMessage("");
     try {
-      const value = await api("settings/lichess-explorer", { profile: status.profile, change },
-        undefined, { requireJson: true });
+      const value = await commandAttempt("settings/lichess-explorer", { profile: status.profile, change });
+      if (!value || value.profile !== status.profile || typeof value.configured !== "boolean") {
+        throw new Error("The connection save outcome is unknown. Reload the status.");
+      }
       setStatus(value);
       if (change.kind === "save") setToken(draft => draft === change.token ? "" : draft);
       setMessage(value.configured ? "Lichess token saved." : "Lichess token removed.");
@@ -82,14 +84,21 @@ function ExplorerSettings({ focus }) {
 function InstallationSettings({ openingPlayback }) {
   const { notify } = useNotifications();
   const [names, setNames] = useState({ chesscom: "", lichess: "" });
+  const dirtyNames = useRef(new Set());
+  const namesVersion = useRef(0);
   const [error, setError] = useState("");
   const [ready, setReady] = useState(false);
+  const [savingNames, setSavingNames] = useState(false);
   const [readAttempt, retryRead] = useState(0);
   useEffect(() => visibleRead(async (signal) => {
+    const version = namesVersion.current;
     try {
       const values = await readView("settings", signal);
       if (signal.aborted) return;
-      setNames((n) => ({ ...n, ...values }));
+      setNames((n) => {
+        if (version !== namesVersion.current) return n;
+        return Object.fromEntries(["chesscom", "lichess"].map(key => [key, dirtyNames.current.has(key) ? n[key] : (values[key] ?? "")]));
+      });
       setReady(true);
       setReadError("");
     } catch (failure) {
@@ -108,13 +117,25 @@ function InstallationSettings({ openingPlayback }) {
       <form onSubmit={async (e) => {
         e.preventDefault();
         setError("");
-        try { await api("settings", names); notify("Saved."); }
+        setSavingNames(true);
+        try {
+          const changes = Object.fromEntries([...dirtyNames.current].map(key => [key, names[key]]));
+          const saved = await commandAttempt("settings", changes);
+          if (!saved || typeof saved !== "object" || ["chesscom", "lichess"].some(key => key in saved && typeof saved[key] !== "string")) {
+            throw new Error("The save outcome is unknown. Reload the usernames.");
+          }
+          namesVersion.current++;
+          dirtyNames.current.clear();
+          setNames({ chesscom: saved.chesscom ?? "", lichess: saved.lichess ?? "" });
+          notify("Saved.");
+        }
         catch (error) { setError(error.message); }
+        finally { setSavingNames(false); }
       }}>
         {["chesscom", "lichess"].map((provider) => <label key={provider}>{labels[provider]} username
-          <input value={names[provider]} onChange={(e) => setNames({ ...names, [provider]: e.target.value })} autoComplete="off" />
+          <input value={names[provider]} disabled={savingNames} onInput={(e) => { dirtyNames.current.add(provider); setNames({ ...names, [provider]: e.target.value }); }} autoComplete="off" />
         </label>)}
-        <button className="primary" disabled={!ready}>Save settings</button>
+        <button className="primary" disabled={!ready || savingNames}>Save settings</button>
       </form>
       {readError && <p className="error" role="alert">{readError}{" "}
         <button onClick={() => retryRead((n) => n + 1)}>Retry usernames</button></p>}
@@ -191,7 +212,9 @@ function GameSyncSettings() {
           setSaving(true);
           setError("");
           try {
-            setSettings(await api("settings/game-sync", { enabled }));
+            const saved = await commandAttempt("settings/game-sync", { enabled });
+            if (typeof saved?.enabled !== "boolean") throw new Error("The save outcome is unknown. Reload the setting.");
+            setSettings(saved);
           } catch (failure) {
             setError(failure.message);
           } finally {
@@ -233,7 +256,11 @@ function BookMissSettings() {
           setSaving(true);
           setError("");
           try {
-            setSettings(await api("settings/book-misses", { dataset: settings.dataset, enabled }));
+            const saved = await commandAttempt("settings/book-misses", { dataset: settings.dataset, enabled });
+            if (saved?.dataset !== settings.dataset || typeof saved.enabled !== "boolean" || typeof saved.can_enable !== "boolean") {
+              throw new Error("The save outcome is unknown. Reload the setting.");
+            }
+            setSettings(saved);
           } catch (failure) {
             setError(failure.message);
             retry((n) => n + 1);
@@ -253,14 +280,19 @@ function DailyQueueSettings() {
   const [settings, setSettings] = useState(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [conflict, setConflict] = useState(null);
+  const dirty = useRef(false);
+  const version = useRef(0);
+  const edit = (values) => { dirty.current = true; setSettings(values); };
 
   const [readAttempt, retryRead] = useState(0);
   const [readError, setReadError] = useState("");
   useEffect(() => visibleRead(async (signal) => {
+    const observed = version.current;
     try {
       const values = await readView("settings/new-openings", signal);
       if (signal.aborted) return;
-      setSettings(values);
+      if (!dirty.current && observed === version.current) setSettings(values);
       setReadError("");
     } catch (failure) {
       if (!signal.aborted) setReadError(failure.message);
@@ -272,9 +304,17 @@ function DailyQueueSettings() {
     setSaving(true);
     setError("");
     try {
-      setSettings(await api("settings/new-openings", settings));
+      const saved = await commandAttempt("settings/new-openings", settings);
+      if (!saved || saved.dataset !== settings.dataset || !Number.isSafeInteger(saved.revision)) {
+        throw new Error("The save outcome is unknown. Retry or reload the current settings.");
+      }
+      version.current++;
+      dirty.current = false;
+      setConflict(null);
+      setSettings(saved);
       notify("Daily queue settings saved.");
     } catch (error) {
+      if (error.code === "daily_queue_settings_conflict") setConflict(error.current);
       setError(error.message);
     } finally {
       setSaving(false);
@@ -286,20 +326,20 @@ function DailyQueueSettings() {
     {settings && <form onSubmit={save}>
       <label>New openings per day
         <input type="number" min="0" max="20" step="1" required value={settings.opening_limit} disabled={saving}
-          onChange={(event) => setSettings({ ...settings, opening_limit: event.target.value === "" ? "" : event.target.valueAsNumber })} />
+          onChange={(event) => edit({ ...settings, opening_limit: event.target.value === "" ? "" : event.target.valueAsNumber })} />
       </label>
       <label>New tactics per day
         <input type="number" min="0" max="20" step="1" required value={settings.tactic_limit} disabled={saving}
-          onChange={(event) => setSettings({ ...settings, tactic_limit: event.target.value === "" ? "" : event.target.valueAsNumber })} />
+          onChange={(event) => edit({ ...settings, tactic_limit: event.target.value === "" ? "" : event.target.valueAsNumber })} />
       </label>
       <label className="settings-toggle">
         <input type="checkbox" checked={settings.paused} disabled={saving}
-          onChange={(event) => setSettings({ ...settings, paused: event.target.checked })} />
+          onChange={(event) => edit({ ...settings, paused: event.target.checked })} />
         Pause adding new openings to the queue
       </label>
       <label>New opening order
         <select value={settings.ordering} disabled={saving}
-          onChange={(event) => setSettings({ ...settings, ordering: event.target.value })}>
+          onChange={(event) => edit({ ...settings, ordering: event.target.value })}>
           <option value="maia">Maia · likelihood of seeing the opening in a game</option>
           <option value="standard">Standard · Tempo’s built-in order</option>
         </select>
@@ -310,5 +350,14 @@ function DailyQueueSettings() {
     {readError && <p className="error" role="alert">{readError}{" "}
       <button onClick={() => retryRead((n) => n + 1)}>Retry daily queue settings</button></p>}
     {error && <p className="error" role="alert">{error}</p>}
+    {conflict && <div><p>Current settings: openings {conflict.opening_limit}, tactics {conflict.tactic_limit},
+      openings {conflict.paused ? "paused" : "active"}, order {conflict.ordering}.</p>
+      {conflict.dataset === settings?.dataset && <button type="button" onClick={() => {
+        setSettings(draft => ({ ...draft, revision: conflict.revision })); setConflict(null); setError("");
+      }}>Keep my draft and review before saving</button>}
+      {conflict.dataset !== settings?.dataset && <button type="button" onClick={() => {
+        setSettings(draft => ({ ...draft, dataset: conflict.dataset, revision: conflict.revision }));
+        setConflict(null); setError("");
+      }}>Review my draft for the current dataset</button>}</div>}
   </section>;
 }

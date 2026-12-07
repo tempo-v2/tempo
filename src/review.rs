@@ -216,10 +216,9 @@ fn finish_attempt(db: &Connection, attempt: i64, now: i64) -> Result<()> {
 
 fn opening_assessment(
     db: &Connection,
-    assessment: opening_line::Assessment,
+    assessment: &opening_line::Assessment,
     now: i64,
-) -> Result<()> {
-    use crate::study::{AnswerReceipt, AnswerResultV1};
+) -> Result<RepeatDisposition> {
     anyhow::ensure!(
         db.query_row(
             "SELECT answer_version=?2 FROM cards WHERE id=?1",
@@ -254,20 +253,7 @@ fn opening_assessment(
             )?;
         }
     }
-    let receipt = AnswerReceipt::Versioned {
-        v1: AnswerResultV1 {
-            feedback_title: None,
-            action: assessment.action,
-            rating: assessment.rating,
-            repeat: repeat_view(repeat),
-            answers: assessment.answers,
-        },
-    };
-    db.execute(
-        "UPDATE attempts SET result=?2 WHERE id=?1 AND result IS NULL",
-        (assessment.attempt, serde_json::to_string(&receipt)?),
-    )?;
-    Ok(())
+    Ok(repeat_view(repeat))
 }
 
 pub fn opening_command(
@@ -284,34 +270,27 @@ pub fn opening_command_at(
 ) -> Result<serde_json::Value> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let next_work = if let Some(card) = opening_line::next_target(&tx, &input, now)? {
-        Some(
-            queue_store::advance_opening_pass(&tx, &card, now)?
-                .map(|work| opening_issuance(&tx, work)),
-        )
+        Some(queue_store::advance_opening_pass(&tx, &card, now)?)
     } else {
         None
     };
-    let applied = opening_line::apply(&tx, input, now, opening_assessment, next_work)?;
-    if let Some((work, completed)) = applied.finished {
-        queue_store::finish(&tx, work, completed, now)?;
-    }
+    let reply = match opening_line::apply(&tx, input, now, next_work)? {
+        opening_line::Transition::Replay(reply) => reply,
+        opening_line::Transition::Pending(pending) => {
+            let repeat = pending
+                .assessment
+                .as_ref()
+                .map(|assessment| opening_assessment(&tx, assessment, now))
+                .transpose()?;
+            let applied = opening_line::finalize(&tx, pending, repeat)?;
+            if let Some((work, completed)) = applied.finished {
+                queue_store::finish(&tx, work, completed, now)?;
+            }
+            applied.reply
+        }
+    };
     tx.commit()?;
-    Ok(applied.reply)
-}
-
-fn opening_issuance(db: &Connection, work: i64) -> opening_line::Issuance {
-    opening_line::Issuance {
-        work,
-        summary_bucket: issued_summary_bucket(db, work),
-    }
-}
-
-fn issued_summary_bucket(
-    db: &Connection,
-    work: i64,
-) -> Option<crate::study_summary::SummaryBucket> {
-    // The heading indicator can be unavailable while the lease remains valid.
-    queue_store::summary_bucket(db, work).ok().flatten()
+    Ok(reply)
 }
 
 pub fn next_requested(
@@ -348,19 +327,20 @@ fn next_with_source(
     let NextState::Select = study_store::begin_next(&tx, &input)? else {
         return study_store::current(&tx);
     };
-    let selected = match source {
-        Some(source) => queue_store::select_tactic(&tx, now, source)?,
-        None => match queue_store::select(&tx, now) {
-            Err(error) if error.is::<queue_store::RejectedPublishedHead>() => {
-                tx.commit()?;
-                return Err(Preparing.into());
-            }
-            result => result?,
-        },
+    let selection = match source {
+        Some(source) => queue_store::select_tactic(&tx, now, source),
+        None => queue_store::select(&tx, now),
+    };
+    let selected = match selection {
+        Err(error) if error.is::<queue_store::RecoveredQueueSelection>() => {
+            tx.commit()?;
+            return Err(Preparing.into());
+        }
+        result => result?,
     };
     let view = match selected {
         Some(target) if target.kind == "opening" => {
-            study_store::issue_with_summary(&tx, None, None)?;
+            study_store::issue(&tx, None)?;
             let pass = target.opening_pass.map(|pass| opening_line::PassContent {
                 line: pass.line,
                 version: pass.version,
@@ -370,22 +350,18 @@ fn next_with_source(
             Some(opening_line::start_pass(
                 &tx,
                 &target.card,
-                opening_issuance(&tx, target.work),
+                target.work,
                 now,
-                pass,
+                Some(pass.ok_or(Preparing)?),
             )?)
         }
         Some(target) => {
-            study_store::issue_with_summary(
-                &tx,
-                Some((&target.card, &target.kind)),
-                issued_summary_bucket(&tx, target.work),
-            )?;
+            study_store::issue(&tx, Some((&target.card, &target.kind)))?;
             study_store::bind_work(&tx, target.work)?;
             study_store::current(&tx)?
         }
         None => {
-            study_store::issue_with_summary(&tx, None, None)?;
+            study_store::issue(&tx, None)?;
             None
         }
     };
@@ -502,6 +478,10 @@ mod tests {
     #[test]
     fn next_consumes_the_published_target_without_reading_mix_inputs() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
 
         let directory = tempfile::tempdir()?;
         let mut db = db::Database::init(&directory.path().join("prepared.sqlite3"))?;
@@ -758,11 +738,23 @@ mod tests {
         db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         db.execute_batch("DROP TRIGGER temp.forbidden_issue_policy")?;
         db.flush_prepared_statement_cache();
-        db.authorizer(Some(guard));
+        let display_reads = Arc::new(AtomicUsize::new(0));
+        let observed_reads = display_reads.clone();
+        db.authorizer(Some(move |context: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name: "prepared_queue",
+                column_name: "due_at" | "tactic_source",
+            } = context.action
+            {
+                observed_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            guard(context)
+        }));
         let issued = next_at(&mut db, input(), now)?.expect("published target");
         assert_eq!(
-            issued.summary_bucket, None,
-            "the display inputs were denied"
+            display_reads.load(Ordering::Relaxed),
+            0,
+            "Study must never request queue display metadata"
         );
         assert_eq!(
             study_store::test_attempt_card(&db, issued.attempt)?,
@@ -2248,6 +2240,67 @@ mod tests {
     }
 
     #[test]
+    fn missing_authored_witness_does_not_issue_legacy_context_or_block_tactics() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let mut db = db::Database::init(&fixture.path().join("missing-witness.sqlite3"))?;
+        let route = chess::parse_gap_pgn("1. e4 *")?.main;
+        crate::catalog::save_opening(
+            &db,
+            &crate::catalog::OpeningInput {
+                name: "Single authored reply".into(),
+                color: "white".into(),
+                start_at: 0,
+                route,
+            },
+            None,
+        )?;
+        let now = Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('tactic','tactic','Tactic','white',?1,'tactic',json_array('e2e4'))",
+            [chess::fen(&chess::position("")?)],
+        )?;
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,?1 FROM active_cards",
+            [now - 86_400],
+        )?;
+        test_day(&mut db)?;
+        let (card, authored): (String, bool) = db.query_row(
+            "SELECT card,opening_pass IS NOT NULL FROM study_order_entry
+             WHERE generation=(SELECT head FROM study_order_state) AND kind='opening'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+
+        db.execute("UPDATE openings SET archived=1", [])?;
+        let has_legacy_context: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM active_cards WHERE id=?1 AND json_valid(context))",
+            [&card],
+            |row| row.get(0),
+        )?;
+        assert!(has_legacy_context);
+        test_day(&mut db)?;
+        let published: (i64, bool) = db.query_row(
+            "SELECT head,opening_unavailable FROM study_order_state WHERE singleton=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let unsupported: usize = db.query_row(
+            "SELECT count(*) FROM study_order_entry WHERE generation=?1 AND kind='opening'",
+            [published.0],
+            |row| row.get(0),
+        )?;
+        assert_eq!(unsupported, 0, "a missing witness published an opening offer");
+        assert!(published.1);
+        assert!(authored, "a canonical singleton has an authored witness");
+        let tactic = next_at(&mut db, Next { after: None, dataset: None }, now)
+            .map_err(|error| anyhow::anyhow!("Next after withdrawal: {error:#}"))?
+            .unwrap();
+        assert_eq!(tactic.kind, "tactic");
+        Ok(())
+    }
+
+    #[test]
     fn grouped_study_requires_the_canonical_route_but_replays_accepted_commands() -> Result<()> {
         use serde_json::json;
         let fixture = tempfile::tempdir()?;
@@ -2281,6 +2334,136 @@ mod tests {
     }
 
     #[test]
+    fn schema_80_rejects_unhydratable_witnesses_without_gating_tactics_or_replay() -> Result<()> {
+        use serde_json::json;
+        let oversized = "x".repeat(64 * 1024);
+        for (fen, issued) in [("invalid", false), (oversized.as_str(), false), ("invalid", true)] {
+            let fixture = tempfile::tempdir()?;
+            let path = fixture.path().join("unhydratable-schema-80.sqlite3");
+            let mut db = db::Database::predecessor(&path, 80)?;
+            let now = Utc::now().timestamp();
+            let valid_fen = chess::fen(&chess::position("")?);
+            crate::catalog::save_opening(
+                &db,
+                &crate::catalog::OpeningInput {
+                    name: "Retained opening".into(),
+                    color: "white".into(),
+                    route: chess::parse_gap_pgn("1. e4 *")?.main,
+                    start_at: 0,
+                },
+                None,
+            )?;
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES('tactic','tactic','Tactic','white',?1,'tactic',json_array('e2e4'))",
+                [&valid_fen],
+            )?;
+            db.execute(
+                "INSERT INTO learning SELECT id,5,3,?1,?1 FROM active_cards",
+                [now - 86400],
+            )?;
+            db.execute("UPDATE queue_state SET last_kind='tactic' WHERE singleton=1", [])?;
+            test_day(&mut db)?;
+            let card: String = db.query_row(
+                "SELECT card FROM study_order_entry WHERE generation=(SELECT head FROM study_order_state)
+                 AND kind='opening' AND opening_pass IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )?;
+            let retained = if issued {
+                let view = evans_next(&mut db, now)?;
+                let action = json!({"kind":"play","movement":"e2e4"});
+                let receipt = opening_command_at(&mut db, evans_command(&view, action.clone())?, now)?;
+                Some((view, action, receipt))
+            } else {
+                None
+            };
+            db.execute("UPDATE cards SET fen=?1 WHERE id=?2", (fen, &card))?;
+            drop(db);
+
+            db::Database::migrate_games(&path)?;
+            let mut db = db::Database::init(&path)?;
+            if let Some((view, action, receipt)) = retained {
+                let before = db.total_changes();
+                assert!(opening_line::has_current(&db)?);
+                assert_eq!(opening_command_at(&mut db, evans_command(&view, action)?, now)?, receipt);
+                assert_eq!(db.total_changes(), before);
+                continue;
+            }
+
+            assert!(matches!(
+                next_at(&mut db, Next { after: None, dataset: None }, now),
+                Err(error) if error.is::<Preparing>(),
+            ));
+            daily_store::order::prepare_test(&mut db, now)?;
+            let tactic = next_at(&mut db, Next { after: None, dataset: None }, now)?.unwrap();
+            assert_eq!(tactic.kind, "tactic");
+            answer(
+                &mut db,
+                AnswerIntentV1 {
+                    attempt: tactic.attempt,
+                    dataset: tactic.dataset.clone(),
+                    action: AnswerAction::Play("e2e4".into()),
+                },
+            )?;
+            db.execute("UPDATE cards SET fen=?1 WHERE id=?2", (&valid_fen, &card))?;
+            daily_store::order::prepare_test(&mut db, now)?;
+            let repaired = next_at(&mut db, Next {
+                after: Some(tactic.attempt), dataset: Some(tactic.dataset),
+            }, now)?.unwrap();
+            assert_eq!(repaired.kind, "opening");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retained_orphan_opening_lease_is_released_for_a_witnessed_retry() -> Result<()> {
+        use anyhow::Context;
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("orphan-opening-lease.sqlite3");
+        let mut db = db::Database::predecessor(&path, 76)?;
+        let now = Utc::now().timestamp();
+        prepare_evans(&mut db, now, EvansPrefix::Exact)?;
+        db.execute(
+            "UPDATE study_order_entry SET opening_pass=NULL
+             WHERE generation=(SELECT head FROM study_order_state) AND ordinal=(SELECT cursor FROM study_order_state)",
+            [],
+        )?;
+        let issued = queue_store::issue_predecessor_opening(&db, now)
+            .context("Issue the predecessor's witness-less lease")?;
+        drop(db);
+
+        db::Database::migrate_games(&path)?;
+        let mut db = db::Database::init(&path)?;
+        assert!(!opening_line::has_current(&db)?);
+        let count = |db: &Connection, name: &str| -> Result<i64> {
+            Ok(db.query_row(&format!("SELECT count(*) FROM {name}"), [], |row| row.get(0))?)
+        };
+        let assessments = count(&db, "attempts")?;
+        assert!(matches!(
+            next_at(&mut db, Next { after: None, dataset: None }, now),
+            Err(error) if error.is::<Preparing>(),
+        ));
+        assert_eq!(count(&db, "queue_issued")?, 0);
+        assert_eq!(count(&db, "attempts")?, assessments);
+        let retained: (String, bool) = db.query_row(
+            "SELECT q.card_id,q.availability=p.availability_version AND p.reserved=1
+             FROM queue_pending q CROSS JOIN prepared_queue p ON p.card_id=q.card_id",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(retained, (issued.card, true));
+        daily_store::prepare_test_day(&mut db, now)
+            .context("Rebuild the migrated day's membership and order")?;
+        let view = evans_next(&mut db, now).context("Recover the orphan as a new witnessed attempt")?;
+        assert!(view["opening"]["run"].is_number());
+        let active_work: i64 = db.query_row("SELECT work FROM queue_issued", [], |row| row.get(0))?;
+        assert_ne!(active_work, issued.work);
+        assert!(opening_line::has_current(&db)?);
+        Ok(())
+    }
+
+    #[test]
     fn schema_59_evans_prepared_order_rebuilds_and_issued_run_stays_pinned() -> Result<()> {
         use serde_json::json;
         for issue_before_migration in [false, true] {
@@ -2296,19 +2479,24 @@ mod tests {
             db::Database::add_legacy_tactic_order_fixture(&db)?;
             prepare_evans(&mut db, now, EvansPrefix::Exact)?;
             // Reproduce the old planner output while retaining the actual day, offers and versions.
-            assert_eq!(
+            assert!(
                 db.execute(
                     "UPDATE study_order_entry SET opening_pass=NULL
                      WHERE generation=(SELECT head FROM study_order_state) AND opening_pass IS NOT NULL",
                     [],
-                )?, 1
+                )? >= 1
             );
             let issued = if issue_before_migration {
-                // With the retained head still selectable, the same rows issue a singleton.
-                evans_next(&mut db, now)?;
-                // The seeding runtime wrote the new field. A predecessor did
-                // not supply it in either its attempt or its saved receipt.
-                db.execute("UPDATE attempts SET summary_bucket=NULL", [])?;
+                let tx = db.transaction_with_behavior(Immediate)?;
+                let selected = queue_store::issue_predecessor_opening(&tx, now)?;
+                opening_line::start_pass(
+                    &tx,
+                    &selected.card,
+                    selected.work,
+                    now,
+                    None,
+                )?;
+                tx.commit()?;
                 let first = evans_next(&mut db, now)?;
                 assert_eq!(first["opening"]["prompts"], 4);
                 let action = json!({"kind":"play","movement":"e7e5"});
@@ -2456,9 +2644,11 @@ mod tests {
             [],
             |row| row.get(0),
         )?;
-        assert!(
-            tail.is_none(),
-            "the pass must exclude the earlier reserved retry"
+        let tail: Value = serde_json::from_str(tail.as_deref().unwrap())?;
+        assert_eq!(
+            tail["members"].as_array().unwrap().len(),
+            1,
+            "the canonical single target must exclude the earlier reserved retry"
         );
         // Model a retained order produced by the old grouping rule.
         db.execute(
@@ -2893,13 +3083,30 @@ mod tests {
                 "malformed-representative"
             );
         }
-        fn without_prerequisites<T>(
+        fn without_planner_reads<T>(
             db: &mut Connection,
             run: impl FnOnce(&mut Connection) -> Result<T>,
         ) -> Result<T> {
             use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+            use std::sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            };
+
+            let read_count = Arc::new(AtomicUsize::new(0));
+            let observed_reads = read_count.clone();
             db.flush_prepared_statement_cache();
-            db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            db.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                // Queue checks due_at to validate the addressed opening slot.
+                // It has no reason to ask for tactic_source on this path.
+                AuthAction::Read {
+                    table_name: "prepared_queue",
+                    column_name: "tactic_source",
+                    ..
+                } => {
+                    observed_reads.fetch_add(1, Ordering::Relaxed);
+                    Authorization::Deny
+                }
                 AuthAction::Read {
                     table_name: "daily_new",
                     column_name: "parents",
@@ -2909,6 +3116,11 @@ mod tests {
             }));
             let result = run(db);
             db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            assert_eq!(
+                read_count.load(Ordering::Relaxed),
+                0,
+                "opening Study read queue display metadata"
+            );
             result
         }
 
@@ -2935,7 +3147,7 @@ mod tests {
         };
         let mut runs = Vec::new();
         for branch in [anchor == "f3g5", anchor != "f3g5"] {
-            let mut view = without_prerequisites(&mut db, open)?;
+            let mut view = without_planner_reads(&mut db, open)?;
             let run = view["opening"]["run"].clone();
             let prefix = if runs.is_empty() { "recall" } else { "replay" };
             assert_eq!(
@@ -2956,8 +3168,6 @@ mod tests {
             for (index, &(role, movement)) in expected.iter().enumerate() {
                 assert_eq!(view["opening"]["run"], run);
                 assert_eq!(view["opening"]["role"], role, "{view}");
-                let bucket = if role == "teach" { "new" } else { "reviews" };
-                assert_eq!(view["summary_bucket"], bucket, "{view}");
                 assert_eq!(
                     view["opening"]["guide"],
                     if role == "teach" {
@@ -2972,7 +3182,6 @@ mod tests {
                     json!({"kind":"play","movement":movement})
                 };
                 let reply = act(&mut db, &view, action.clone())?;
-                assert_eq!(reply["summary_bucket"], bucket);
                 if movement == "c2c3" {
                     if fixture == ItalianFixture::Schema73 {
                         db::Database::remove_opening_focus_fixture(&db)?;
@@ -3021,7 +3230,7 @@ mod tests {
                         assert_eq!(db.total_changes(), before);
                         daily_store::prepare_test_day(&mut db, now)?;
                     }
-                    view = without_prerequisites(&mut db, |db| act(db, &view, advance))?;
+                    view = without_planner_reads(&mut db, |db| act(db, &view, advance))?;
                 }
             }
             assert_eq!(view["opening"]["phase"], "complete");
@@ -3042,9 +3251,98 @@ mod tests {
     }
 
     #[test]
-    fn opening_acceptance_survives_an_unavailable_summary_bucket() -> Result<()> {
+    fn opening_queue_failure_rolls_back_accepted_assessment_and_receipt() -> Result<()> {
+        use serde_json::json;
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("opening-rollback.sqlite3");
+        let mut store = db::Database::init(&path)?;
+        crate::catalog::save_opening(
+            &store,
+            &crate::catalog::OpeningInput {
+                name: "One move".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let now = Utc::now().timestamp();
+        test_day(&mut store)?;
+        let issued = next_at(&mut store, Next { after: None, dataset: None }, now)?.unwrap();
+        let command = || {
+            serde_json::from_value(json!({
+                "dataset": issued.dataset,
+                "run": issued.attempt,
+                "revision": 0,
+                "action": {"kind": "play", "movement": "e2e4"},
+            }))
+        };
+        let effects = |db: &Connection| -> Result<[i64; 5]> {
+            Ok(db.query_row(
+                "SELECT (SELECT count(*) FROM learning),
+                        (SELECT count(*) FROM attempts WHERE result IS NOT NULL),
+                        (SELECT count(*) FROM opening_session_coverage),
+                        (SELECT count(*) FROM opening_session_receipt),
+                        (SELECT count(*) FROM queue_issued)",
+                [],
+                |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?]),
+            )?)
+        };
+        assert_eq!(effects(&store)?, [0, 0, 0, 0, 1]);
+        // Each trigger checks that the command reached the intended boundary
+        // before failing. The same exact command must remain eligible to retry.
+        for (boundary, timing) in [
+            (
+                "after_learning",
+                "AFTER INSERT ON learning WHEN EXISTS (SELECT 1 FROM learning)",
+            ),
+            (
+                "before_receipt",
+                "BEFORE INSERT ON opening_session_receipt
+                 WHEN EXISTS (SELECT 1 FROM learning)
+                  AND EXISTS (SELECT 1 FROM attempts WHERE result IS NOT NULL)
+                  AND EXISTS (SELECT 1 FROM opening_session_coverage)",
+            ),
+            (
+                "after_queue",
+                "AFTER DELETE ON queue_issued
+                 WHEN NOT EXISTS (SELECT 1 FROM queue_issued)
+                  AND EXISTS (SELECT 1 FROM learning)
+                  AND EXISTS (SELECT 1 FROM attempts WHERE result IS NOT NULL)
+                  AND EXISTS (SELECT 1 FROM opening_session_coverage)
+                  AND EXISTS (SELECT 1 FROM opening_session_receipt)",
+            ),
+        ] {
+            store.execute_batch(&format!(
+                "CREATE TEMP TRIGGER reject_command {timing}
+                 BEGIN SELECT RAISE(ABORT, '{boundary}'); END;",
+            ))?;
+            let error = opening_command_at(&mut store, command()?, now).unwrap_err();
+            assert!(error.to_string().contains(boundary), "{error:#}");
+            assert_eq!(effects(&store)?, [0, 0, 0, 0, 1], "{boundary}");
+            store.execute_batch("DROP TRIGGER reject_command")?;
+        }
+
+        let accepted = opening_command_at(&mut store, command()?, now)?;
+        assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+        assert_eq!(effects(&store)?, [1, 1, 1, 1, 0]);
+        drop(store);
+        let mut reopened = db::Database::init(&path)?;
+        let writes = reopened.total_changes();
+        assert_eq!(opening_command_at(&mut reopened, command()?, now)?, accepted);
+        assert_eq!(reopened.total_changes(), writes);
+        Ok(())
+    }
+
+    #[test]
+    fn opening_acceptance_ignores_legacy_summary_bucket_and_replays_receipt() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use serde_json::json;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
 
         let files = tempfile::tempdir()?;
         let mut store = db::Database::init(&files.path().join("opening-summary.sqlite3"))?;
@@ -3069,10 +3367,10 @@ mod tests {
             now,
         )?
         .unwrap();
-        assert_eq!(
-            issued.summary_bucket,
-            Some(crate::study_summary::SummaryBucket::New)
-        );
+        store.execute(
+            "UPDATE attempts SET summary_bucket='new' WHERE id=?1",
+            [issued.attempt],
+        )?;
         let command = || {
             serde_json::from_value(json!({
                 "dataset": issued.dataset,
@@ -3081,38 +3379,56 @@ mod tests {
                 "action": {"kind": "play", "movement": "e2e4"},
             }))
         };
+        let legacy_reads = Arc::new(AtomicUsize::new(0));
+        let observed_reads = legacy_reads.clone();
         store.flush_prepared_statement_cache();
-        store.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        store.authorizer(Some(move |event: AuthContext<'_>| match event.action {
             AuthAction::Read {
                 table_name: "attempts",
                 column_name: "summary_bucket",
                 ..
-            } => Authorization::Deny,
+            } => {
+                observed_reads.fetch_add(1, Ordering::Relaxed);
+                Authorization::Deny
+            }
             _ => Authorization::Allow,
         }));
-        assert!(
-            opening_line::current_at(&store, now)?
-                .unwrap()
-                .summary_bucket
-                .is_none()
-        );
+        let current = serde_json::to_value(opening_line::current_at(&store, now)?)?;
+        assert!(current.get("summary_bucket").is_none());
         let accepted = opening_command_at(&mut store, command()?, now)?;
         assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
         assert!(accepted["view"].get("summary_bucket").is_none());
         store.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         assert_eq!(
+            legacy_reads.load(Ordering::Relaxed),
+            0,
+            "Study read retired attempt display metadata"
+        );
+        assert_eq!(
             store.query_row("SELECT count(*) FROM learning", [], |row| row
                 .get::<_, i64>(0))?,
             1,
         );
+        // Predecessor receipts may already contain the retired presentation field.
+        let mut legacy = accepted;
+        legacy["view"]["summary_bucket"] = json!("new");
+        let legacy_bytes = serde_json::to_string(&legacy)?;
+        let command = command()?;
+        assert_eq!(
+            store.execute(
+                "UPDATE opening_session_receipt SET reply=?1 WHERE run=?2 AND revision=?3",
+                (&legacy_bytes, command.run, command.revision),
+            )?,
+            1
+        );
         let writes = store.total_changes();
-        assert_eq!(opening_command_at(&mut store, command()?, now)?, accepted);
+        assert_eq!(opening_command_at(&mut store, command, now)?, legacy);
         assert_eq!(store.total_changes(), writes);
         assert_eq!(
-            opening_line::current_at(&store, now)?
-                .unwrap()
-                .summary_bucket,
-            issued.summary_bucket
+            store.query_row("SELECT reply FROM opening_session_receipt", [], |row| {
+                row.get::<_, String>(0)
+            })?,
+            legacy_bytes
         );
         Ok(())
     }
@@ -3223,7 +3539,6 @@ mod tests {
         command(&mut db, &complete, json!({"kind":"leave"}), now)?;
         daily_store::order::prepare_test(&mut db, now)?;
         let retry = open(&mut db, now)?;
-        assert_eq!(retry["summary_bucket"], "reviews");
         let success = command(
             &mut db,
             &retry,

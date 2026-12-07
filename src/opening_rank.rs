@@ -24,10 +24,11 @@ pub struct StagedOrder {
 }
 impl StagedOrder {
     // Run under a consistent read snapshot, outside the shared writer.
-    pub fn prepare(
+    pub fn prepare_until(
         db: &Connection,
         report: &str,
         reach: &std::collections::HashMap<String, f64>,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<Self> {
         ensure!(reach.len() <= 4096, "Forecast exceeds supported rank depth");
         ensure!(
@@ -46,6 +47,7 @@ impl StagedOrder {
         reached.sort_unstable_by_key(|(id, _)| *id);
         let mut cards = Vec::with_capacity(reached.len());
         for (id, probability) in reached {
+            ensure!(!stopped(), crate::writer::Unavailable);
             let rank = addressed.query_row([id], |row| row.get::<_, Option<i64>>(0))?;
             let slot = rank.unwrap_or_else(|| {
                 next += 1;
@@ -74,7 +76,12 @@ impl StagedOrder {
         Ok(Self { inactive, changes })
     }
 
-    pub fn stage(self, writer: &crate::writer::Writer) -> Result<i64> {
+    pub fn stage(
+        self,
+        writer: &crate::writer::Writer,
+        deadline: std::time::Instant,
+        dataset: &str,
+    ) -> Result<StagedBank> {
         let bank = self.inactive;
         let active = if bank == "a" { "b" } else { "a" };
         let reconcile = format!(
@@ -84,7 +91,14 @@ impl StagedOrder {
         );
         loop {
             let sql = reconcile.clone();
-            let rows = writer.background(move |db| Ok(db.execute(&sql, [])?))?;
+            let dataset = dataset.to_owned();
+            let rows = writer.background_until(deadline, move |db| {
+                let tx = db.transaction()?;
+                crate::db::check_dataset(&tx, &dataset)?;
+                let rows = tx.execute(&sql, [])?;
+                tx.commit()?;
+                Ok(rows)
+            })?;
             if rows < 128 {
                 break;
             }
@@ -95,8 +109,10 @@ impl StagedOrder {
         for chunk in self.changes.chunks(128) {
             let rows = chunk.to_vec();
             let update = sql.clone();
-            writer.background(move |db| {
+            let dataset = dataset.to_owned();
+            writer.background_until(deadline, move |db| {
                 let tx = db.transaction()?;
+                crate::db::check_dataset(&tx, &dataset)?;
                 {
                     let mut stmt = tx.prepare_cached(&update)?;
                     for (card, p) in &rows {
@@ -110,7 +126,22 @@ impl StagedOrder {
                 Ok(())
             })?;
         }
-        Ok(i64::from(bank == "b"))
+        Ok(StagedBank(i64::from(bank == "b")))
+    }
+}
+
+pub struct StagedBank(i64);
+
+impl StagedBank {
+    pub fn publish(self, transaction: &rusqlite::Transaction<'_>) -> Result<()> {
+        ensure!(
+            transaction.execute(
+                "UPDATE forecast_order_state SET bank=?1 WHERE singleton=1 AND bank<>?1",
+                [self.0],
+            )? == 1,
+            "Opening order changed during Apply"
+        );
+        Ok(())
     }
 }
 
@@ -144,7 +175,7 @@ mod apply_tests {
                     false
                 }),
             );
-            let plan = StagedOrder::prepare(&db, "report", &reach)?;
+            let plan = StagedOrder::prepare_until(&db, "report", &reach, &|| false)?;
             db.progress_handler(0, None::<fn() -> bool>);
             assert_eq!(
                 plan.changes

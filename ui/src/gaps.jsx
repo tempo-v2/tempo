@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api, readView, visibleRead } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { play, position } from "./board.jsx";
 import { VariantEditor, VariantPicker, VariantReplacements, useVariantChoices, useVariantSave } from "./opening_variants.jsx";
@@ -9,13 +9,17 @@ import { TempoDataTable } from "./tempo_data_table.jsx";
 import { ReplacementImpact } from "./replacement_impact.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 
-const storage = "tempo-lean-gap-draft-v1";
+const predecessor = "tempo-lean-gap-draft-v1";
+const storageFor = dataset => predecessor + ":" + encodeURIComponent(dataset);
 function stored(key) {
   try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
 }
-function restore() {
+function restore(storage, dataset) {
+  const scoped = stored(storage);
+  const { book, line, through, variant, variantDataset, report, index } = stored(predecessor) ?? {};
   return {
-    ...stored(storage),
+    ...(scoped ?? { book, line, through, variant, variantDataset,
+      ...(variant && variantDataset === dataset ? { report, index } : {}) }),
     pending: stored(storage + ".save"),
     applyCommand: stored(storage + ".apply"),
     saveAcknowledgement: stored(storage + ".saved"),
@@ -32,32 +36,32 @@ function viewIdentity(draft) {
   return JSON.stringify([report, accepted]);
 }
 
-const journalChanged = storage + ".changed";
-const acknowledgementKey = kind => storage + (kind === "save" ? ".saved" : ".applied");
+const journalChanged = predecessor + ".changed";
+const acknowledgementKey = (storage, kind) => storage + (kind === "save" ? ".saved" : ".applied");
 
-async function claimCommand(kind, command) {
+async function claimCommand(storage, kind, command) {
   return navigator.locks.request(storage + "." + kind, () => {
     const key = storage + "." + kind;
     const current = stored(key);
-    if (current) return current.command === command.command;
-    if (stored(acknowledgementKey(kind))?.command === command.command) return false;
+    if (current) return JSON.stringify(current) === JSON.stringify(command);
+    if (stored(acknowledgementKey(storage, kind))?.command === command.command) return false;
     localStorage.setItem(key, JSON.stringify(command));
-    window.dispatchEvent(new Event(journalChanged));
+    window.dispatchEvent(new window.Event(journalChanged));
     return true;
   });
 }
 
-async function settleCommand(kind, command, acknowledgement) {
+async function settleCommand(storage, kind, command, acknowledgement) {
   return navigator.locks.request(storage + "." + kind, () => {
     const key = storage + "." + kind;
-    if (stored(key)?.command !== command.command) return false;
+    if (JSON.stringify(stored(key)) !== JSON.stringify(command)) return false;
     if (acknowledgement) {
-      localStorage.setItem(acknowledgementKey(kind), JSON.stringify({
+      localStorage.setItem(acknowledgementKey(storage, kind), JSON.stringify({
         command: command.command, ...acknowledgement,
       }));
     }
     localStorage.removeItem(key);
-    window.dispatchEvent(new Event(journalChanged));
+    window.dispatchEvent(new window.Event(journalChanged));
     return true;
   });
 }
@@ -176,11 +180,26 @@ function subscribeGapPage(requests, view, id, offset) {
 
 
 export function Gaps() {
+  const onVariantSaved = useRef(null);
+  const variantSave = useVariantSave(accepted => onVariantSaved.current?.(accepted));
+  if (!variantSave.dataset) return <section><h2>Repertoire gaps</h2>
+    {variantSave.contextError && <><p role="alert">{variantSave.contextError}</p>
+      <button type="button" onClick={variantSave.retryContext}>Retry Coverage context</button></>}
+  </section>;
+  return <DatasetGaps key={variantSave.dataset} variantSave={variantSave} onVariantSaved={onVariantSaved} />;
+}
+
+function DatasetGaps({ variantSave, onVariantSaved }) {
+  const dataset = variantSave.dataset;
+  const storage = storageFor(dataset);
+  const currentDraft = () => restore(storage, dataset);
   const { notify, dismiss } = useNotifications();
-  const [draft, setDraft] = useState(restore);
+  const [draft, setDraft] = useState(currentDraft);
+  const [legacy, setLegacy] = useState(() => ["save", "apply"].filter(kind => stored(predecessor + "." + kind)));
   const acknowledgementToast = useRef(null);
   const observedDraft = useRef(draft);
   const scanOwner = useRef(null);
+  const previewOwner = useRef(null);
   const gapPages = useRef(new Map());
   const reportGeneration = useRef(0);
   const appendRequest = useRef(null);
@@ -190,10 +209,14 @@ export function Gaps() {
   useEffect(() => {
     mounted.current = true;
     const storageChanged = event => {
-      if (event.key === null || event.key === storage || event.key.startsWith(storage + ".")) refreshJournal();
+      if (event.key === null || event.key === storage || event.key.startsWith(storage + ".") || event.key.startsWith(predecessor + ".")) refreshJournal();
     };
     const visibilityChanged = () => {
-      if (document.hidden) cancelGapPages();
+      if (document.hidden) {
+        cancelGapPages();
+        scanOwner.current?.controller.abort();
+        previewOwner.current?.controller.abort();
+      }
     };
     document.addEventListener("visibilitychange", visibilityChanged);
     window.addEventListener(journalChanged, refreshJournal);
@@ -206,6 +229,7 @@ export function Gaps() {
         acknowledgementToast.current = null;
       }
       scanOwner.current?.controller.abort();
+      previewOwner.current?.controller.abort();
       cancelGapPages();
       document.removeEventListener("visibilitychange", visibilityChanged);
       saveProgress.current?.stop();
@@ -215,10 +239,13 @@ export function Gaps() {
   }, []);
   const [showOverride, setShowOverride] = useState(false);
   const [variantEditRevision, setVariantEditRevision] = useState(0);
-  const variantSave = useVariantSave(accepted => {
-    setReload(value => value + 1);
-    if (accepted) setVariantEditRevision(value => value + 1);
-  });
+  useLayoutEffect(() => {
+    onVariantSaved.current = accepted => {
+      setReload(value => value + 1);
+      if (accepted) setVariantEditRevision(value => value + 1);
+    };
+    return () => { onVariantSaved.current = null; };
+  }, [onVariantSaved]);
   const [loadedReport,setReport] = useState(null);
   const [reportDataset, setReportDataset] = useState(null);
   const [selectedGap, setSelectedGap] = useState(null);
@@ -240,7 +267,8 @@ export function Gaps() {
   const [requestedReview, setRequestedReview] = useState(null);
   const gapHeading = useRef(null);
   function refreshJournal() {
-    const current = restore();
+    const current = currentDraft();
+    setLegacy(["save", "apply"].filter(kind => stored(predecessor + "." + kind)));
     const prior = observedDraft.current;
     observedDraft.current = current;
     if (mounted.current) {
@@ -270,6 +298,7 @@ export function Gaps() {
     for (const request of gapPages.current.values()) {
       if (request.view !== view) request.controller.abort();
     }
+    if (previewOwner.current && !previewOwner.current.owns()) previewOwner.current.controller.abort();
     if (saveProgress.current && !saveProgress.current.owns(current)) saveProgress.current.stop();
     setRequestedReview(request => request?.report === reportOf(current) &&
       request?.index === (current.pending?.draft.gap ?? current.index) ? request : null);
@@ -279,14 +308,15 @@ export function Gaps() {
     for (const request of gapPages.current.values()) request.controller.abort();
   }
   function update(patch) {
-    localStorage.setItem(storage, JSON.stringify({ ...stored(storage), ...patch }));
+    const { pending, applyCommand, saveAcknowledgement, applyAcknowledgement, ...fields } = currentDraft();
+    localStorage.setItem(storage, JSON.stringify({ ...fields, ...patch }));
     refreshJournal();
   }
   const requestedReport = reportOf(draft);
   const reportView = viewIdentity(draft);
   const report = loadedReport && loadedReport.id === requestedReport
     && (!loadedReport.scan.variant || (variantSave.dataset && reportDataset === variantSave.dataset)) ? loadedReport : null;
-  const pendingSave = draft.pending?.draft.report === report?.id ? draft.pending : null;
+  const pendingSave = draft.pending;
   const gapIndex = pendingSave?.draft.gap ?? draft.index;
   const gap = report?.gaps[gapIndex] ??
     (selectedGap?.report === requestedReport && selectedGap?.index === gapIndex ? selectedGap?.gap : null);
@@ -340,14 +370,18 @@ export function Gaps() {
   }, [variantSave.dataset]);
   useEffect(() => {
     if (!requestedReport || (requestedReport === report?.id && !reload)) return;
-    const ctrl = new AbortController();
-    api("coverage/" + requestedReport + "/gaps", undefined, ctrl.signal).then(result => {
-      if (!ctrl.signal.aborted && reportOf(restore()) === requestedReport) {
-        setReport(current => keepReportFreshness(result, current));
-        setReportDataset(variantSave.dataset);
+    return visibleRead(async signal => {
+      try {
+        const result = await readView("coverage/" + requestedReport + "/gaps", signal);
+        if (!signal.aborted && reportOf(currentDraft()) === requestedReport) {
+          if (result?.dataset !== dataset) throw new Error("The Coverage profile changed. Reconnect before loading this report.");
+          setReport(current => keepReportFreshness(result, current));
+          setReportDataset(variantSave.dataset);
+        }
+      } catch (error) {
+        if (!signal.aborted && reportOf(currentDraft()) === requestedReport) setError(error.message);
       }
-    }).catch(error => { if (!ctrl.signal.aborted) setError(error.message); });
-    return () => ctrl.abort();
+    });
   }, [reload, requestedReport, variantSave.dataset]);
   const needsGapPage = Boolean(report && gapIndex >= report.gaps.length && gapIndex < report.total);
   useEffect(() => {
@@ -376,15 +410,18 @@ export function Gaps() {
   const reportId = report?.id;
   useEffect(() => {
     if (!reportId || report.scan.variant) return;
-    const controller = new AbortController();
-    api("coverage/" + reportId + "/studied", undefined, controller.signal)
-      .then(value => { if (!controller.signal.aborted && value.id === reportId) setSummary(value); })
-      .catch(() => { if (!controller.signal.aborted) setSummary({ id: reportId, unavailable: true }); });
-    return () => controller.abort();
+    return visibleRead(async signal => {
+      try {
+        const value = await readView("coverage/" + reportId + "/studied", signal);
+        if (!signal.aborted && value.id === reportId) setSummary(value);
+      } catch {
+        if (!signal.aborted) setSummary({ id: reportId, unavailable: true });
+      }
+    });
   }, [reportId, report?.scan.variant, reload, summaryRetry]);
   const currentSummary = summary?.id === reportId ? summary : null;
   async function run(fn, { command } = {}) {
-    const task = command ? { command } : { view: viewIdentity(restore()) };
+    const task = command ? { command } : { view: viewIdentity(currentDraft()) };
     running.current = task;
     setWork(task);
     setError("");
@@ -392,55 +429,57 @@ export function Gaps() {
     try {
       await fn();
     } catch (failure) {
-      if (running.current !== task || (task.view && task.view !== viewIdentity(restore()))) return;
+      if (failure.name === "AbortError" || !mounted.current ||
+          running.current !== task || (task.view && task.view !== viewIdentity(currentDraft()))) return;
       if (command) setCommandFeedback({ command, error: failure.message });
       else setError(failure.message);
     } finally {
       if (running.current === task) {
         running.current = null;
-        setWork(null);
+        if (mounted.current) setWork(null);
       }
     }
   }
   async function scan(request, previous) {
-    if (!mounted.current) return;
+    if (!mounted.current || document.hidden) return;
     scanOwner.current?.controller.abort();
     const controller = new AbortController();
     const { variant, ...baseRequest } = request;
     delete baseRequest.dataset;
     const confirmedVariant = variant && request.repertoire === book?.id && request.color === book?.color
       && (variant === selectedId || (request === report?.scan && canRetryReport));
-    const dataset = confirmedVariant ? variantSave.dataset : undefined;
-    scanOwner.current = { controller, view: viewIdentity(restore()), dataset };
+    scanOwner.current = { controller, view: viewIdentity(currentDraft()), dataset };
     const signal = controller.signal;
     const scanDraft = localStorage.getItem(storage);
-    const acceptedSave = localStorage.getItem(acknowledgementKey("save"));
-    const acceptedApply = localStorage.getItem(acknowledgementKey("apply"));
-    let id;
+    const acceptedSave = localStorage.getItem(acknowledgementKey(storage, "save"));
+    const acceptedApply = localStorage.getItem(acknowledgementKey(storage, "apply"));
     try {
-      ({ id } = await api("coverage", dataset ? { ...baseRequest, variant, dataset } : baseRequest,
-        signal, { requireJson: true }));
+      const { id } = await disposableAttempt("coverage", { ...baseRequest, ...(confirmedVariant ? { variant } : {}), dataset },
+        signal, AUTHORING_ATTEMPT_MS);
+      const next = await readView("coverage/" + id + "/gaps", signal);
+      if (next?.dataset !== dataset) throw new Error("The Coverage profile changed. Reconnect before scanning.");
+      signal.throwIfAborted();
+      if (scanOwner.current?.controller !== controller || localStorage.getItem(storage) !== scanDraft ||
+          localStorage.getItem(acknowledgementKey(storage, "save")) !== acceptedSave ||
+          localStorage.getItem(acknowledgementKey(storage, "apply")) !== acceptedApply ||
+          stored(storage + ".save") || stored(storage + ".apply")) return;
+      reportGeneration.current++;
+      cancelGapPages();
+      setAppendState(null);
+      setSelectedGap(null);
+      setReport(current => keepReportFreshness(next, current));
+      setReportDataset(variantSave.dataset);
+      clearPreview();
+      if (reportId === id) setSummaryRetry(n => n + 1);
+      setRequestedReview(null);
+      update({report:id,index:null,pgn:"",stagedReply:null,replacements:noReplacements,previous:null,savedReport:null});
+      setCoverageChange(previous == null ? null : { report: id, previous });
     } catch (failure) {
-      if (failure.code === "variant_dataset_changed") variantSave.retryContext();
+      if (["variant_dataset_changed", "stale_dataset"].includes(failure.code)) variantSave.retryContext();
       throw failure;
+    } finally {
+      if (scanOwner.current?.controller === controller) scanOwner.current = null;
     }
-    const next=await api("coverage/"+id+"/gaps",undefined,signal);
-    signal.throwIfAborted();
-    if (localStorage.getItem(storage) !== scanDraft ||
-        localStorage.getItem(acknowledgementKey("save")) !== acceptedSave ||
-        localStorage.getItem(acknowledgementKey("apply")) !== acceptedApply ||
-        stored(storage + ".save") || stored(storage + ".apply")) return;
-    reportGeneration.current++;
-    cancelGapPages();
-    setAppendState(null);
-    setSelectedGap(null);
-    setReport(current => keepReportFreshness(next, current));
-    setReportDataset(variantSave.dataset);
-    clearPreview();
-    if (reportId === id) setSummaryRetry(n => n + 1);
-    setRequestedReview(null);
-    update({report:id,index:null,pgn:"",stagedReply:null,replacements:noReplacements,previous:null,savedReport:null});
-    setCoverageChange(previous == null ? null : { report: id, previous });
   }
   function inputScan() {
     const game=new Chess();
@@ -450,7 +489,7 @@ export function Gaps() {
       route:{fen:history[0]?.before??game.fen(),moves:history.map(m=>m.lan)}};
   }
   function open(index) {
-    const latest = restore();
+    const latest = currentDraft();
     if (latest.report !== report.id || latest.pending || latest.applyCommand ||
         latest.saveAcknowledgement?.report === report.id || latest.savedReport === report.id) return;
     if (latest.index !== index) {
@@ -461,7 +500,7 @@ export function Gaps() {
   }
 
   function stageReply(movement) {
-    const latest = restore();
+    const latest = currentDraft();
     if (blocked || latest.report !== report.id || latest.index !== gapIndex ||
         latest.pending || latest.applyCommand || latest.saveAcknowledgement?.report === report.id ||
         latest.savedReport === report.id || Object.keys(latest.replacements ?? noReplacements).length ||
@@ -475,12 +514,16 @@ export function Gaps() {
     }
   }
   function save(command, batched) {
-    return run(() => sendSave(command, batched), { command: command.command });
+    const scoped = command.dataset === undefined ? { ...command, dataset } : command;
+    return run(() => {
+      if (scoped.dataset !== dataset) throw new Error("Return to the original Tempo profile to retry this save.");
+      return sendSave(scoped, batched);
+    }, { command: scoped.command });
   }
   async function sendSave(command, batched) {
     const showProgress = message => setCommandFeedback({ command: command.command, message });
     showProgress(batched ? "Saving continuation in batches…" : "Saving continuation…");
-    if (!await claimCommand("save", command)) {
+    if (!await claimCommand(storage, "save", command)) {
       refreshJournal();
       setReload(n => n + 1);
       return;
@@ -489,11 +532,12 @@ export function Gaps() {
     const stopProgress = command.replacements ? undefined : observeSaveProgress(command, showProgress);
     let receipt;
     try {
-      receipt=await api(command.replacements ? "coverage/replace" : "coverage/save",command,undefined,{requireJson:true});
+      receipt = await commandAttempt(command.replacements ? "coverage/replace" : "coverage/save", command, AUTHORING_ATTEMPT_MS);
     } catch(e) {
+      if (mounted.current && e.code === "stale_dataset") variantSave.retryContext();
       const stale = e.code === "stale_gap" || e.code === "gap_save_interrupted";
       if(stale || e.code==="opening_reply_conflict" || e.code==="replacement_over_budget" || e.code==="replacement_preview_unavailable") {
-        if (await settleCommand("save", command)) {
+        if (await settleCommand(storage, "save", command)) {
           clearPreview();
           if (stale) setReport(old => old?.id === command.draft.report ? {...old, stale:true} : old);
           setError(e.message);
@@ -507,18 +551,19 @@ export function Gaps() {
     if (receipt?.command !== command.command || !Array.isArray(receipt.lines) || !receipt.lines.length ||
         !receipt.lines.every(line => typeof line === "string" && line.length > 0))
       throw new Error("Save acknowledgement was incomplete. Retry the same save.");
-    const previous = report.model_superseded ? null : report.authored;
-    const accepted = await settleCommand("save", command, {
+    const savedReport = report?.id === command.draft.report ? report : null;
+    const previous = !savedReport || savedReport.model_superseded ? null : savedReport.authored;
+    const accepted = await settleCommand(storage, "save", command, {
       report: command.draft.report, replacement: Boolean(command.replacements), previous,
     });
     if (accepted && mounted.current && stored(storage)?.report === command.draft.report) {
       clearPreview();
-      await run(() => scan(report.scan, previous));
+      if (savedReport) await run(() => scan(savedReport.scan, previous));
     }
   }
   function observeSaveProgress(command, showProgress) {
     const delivery = running.current;
-    const view = viewIdentity(restore());
+    const view = viewIdentity(currentDraft());
     let timer;
     let request;
     const observer = { owns, stop };
@@ -528,7 +573,7 @@ export function Gaps() {
         current.pending?.command === command.command && viewIdentity(current) === view;
     }
     function eligible() {
-      return saveProgress.current === observer && owns(restore()) && !document.hidden;
+      return saveProgress.current === observer && owns(currentDraft()) && !document.hidden;
     }
     function schedule() {
       clearTimeout(timer);
@@ -564,7 +609,7 @@ export function Gaps() {
       document.removeEventListener("visibilitychange", visibilityChanged);
     }
 
-    if (!owns(restore())) return;
+    if (!owns(currentDraft())) return;
     saveProgress.current?.stop();
     saveProgress.current = observer;
     document.addEventListener("visibilitychange", visibilityChanged);
@@ -572,29 +617,59 @@ export function Gaps() {
     return stop;
   }
   function applyOrder(pending) {
-    return run(() => sendApply(pending), { command: pending.command });
+    const scoped = { ...pending, dataset };
+    return run(() => sendApply(scoped), { command: scoped.command });
   }
   async function sendApply(pending) {
-    if (!await claimCommand("apply", pending)) {
+    if (!await claimCommand(storage, "apply", pending)) {
       refreshJournal();
       return;
     }
     refreshJournal();
     try {
-      const reply = await api("coverage/" + pending.report + "/apply", { command: pending.command });
+      const reply = await commandAttempt("coverage/" + pending.report + "/apply", { command: pending.command, dataset }, AUTHORING_ATTEMPT_MS);
       if (reply?.command !== pending.command || reply.id !== pending.report ||
           !Number.isSafeInteger(reply.cards) || reply.cards < 0) {
         throw new Error("Retry applying the opening order.");
       }
-      await settleCommand("apply", pending, { report: reply.id, cards: reply.cards });
+      await settleCommand(storage, "apply", pending, { report: reply.id, cards: reply.cards });
     } catch(e) {
+      if (mounted.current && e.code === "stale_dataset") variantSave.retryContext();
       if (e.code === "stale_gap" || e.code === "coverage_model_superseded") {
-        if (await settleCommand("apply", pending)) setError(e.message);
+        if (await settleCommand(storage, "apply", pending)) setError(e.message);
         return;
       }
       throw e;
     }
   }
+  async function recoverPredecessor(kind) {
+    const key = predecessor + "." + kind;
+    const candidate = stored(key);
+    const report = kind === "save" ? candidate?.draft?.report : candidate?.report;
+    if (!report) return;
+    await run(async () => {
+      const proof = await readView("coverage/" + encodeURIComponent(report) + "/gaps");
+      if (!mounted.current) return;
+      if (proof?.id !== report) throw new Error("Coverage recovery could not verify the original report.");
+      if (proof.dataset !== dataset || proof.verified_dataset !== dataset) {
+        throw new Error("Return to the original Tempo profile to recover this Coverage command.");
+      }
+      await navigator.locks.request(key, { ifAvailable: true }, predecessorLock => {
+        if (!predecessorLock) throw new Error("This Coverage command is being recovered in another tab. Retry.");
+        return navigator.locks.request(storage + "." + kind, { ifAvailable: true }, currentLock => {
+          if (!currentLock) throw new Error("This Coverage command is being recovered in another tab. Retry.");
+          if (!mounted.current || JSON.stringify(stored(key)) !== JSON.stringify(candidate)) return;
+          const existing = currentDraft();
+          if (existing.pending || existing.applyCommand) throw new Error("Resolve the current Coverage command first.");
+          localStorage.setItem(storage + "." + kind, JSON.stringify({ ...candidate, dataset }));
+          localStorage.setItem(storage, JSON.stringify({ ...stored(storage), report }));
+          localStorage.removeItem(key);
+          window.dispatchEvent(new window.Event(journalChanged));
+        });
+      });
+    });
+  }
+
   const isPending = command => command === draft.pending?.command || command === draft.applyCommand?.command;
   const busy = !!work && (work.command ? isPending(work.command) : work.view === viewIdentity(draft));
   const locked = busy || !!draft.pending || !!draft.applyCommand;
@@ -606,22 +681,37 @@ export function Gaps() {
   const hasReplacements = Object.keys(replacements).length > 0;
 
   function clearPreview() {
+    previewOwner.current?.controller.abort();
+    previewOwner.current = null;
     setPreview(null);
     setTrim(null);
     setConfirmation(null);
   }
   function isCurrent(candidate, choices) {
-    const latest = restore();
+    const latest = currentDraft();
     const anchor = stagedFor(report, gapIndex, latest) ? "recorded_lead_in" : undefined;
     return candidate.anchor === anchor && mounted.current && latest.report === candidate.report && latest.index === candidate.gap &&
       latest.pgn === candidate.pgn && latest.saveAcknowledgement?.report !== candidate.report &&
       latest.savedReport !== candidate.report &&
       JSON.stringify(latest.replacements ?? noReplacements) === JSON.stringify(choices);
   }
+  async function readDraftPreview(path, payload, candidate, choices) {
+    if (document.hidden || !isCurrent(candidate, choices)) return;
+    previewOwner.current?.controller.abort();
+    const controller = new AbortController();
+    const request = { controller, owns: () => isCurrent(candidate, choices) };
+    previewOwner.current = request;
+    try {
+      const reply = await disposableAttempt(path, payload, controller.signal, AUTHORING_ATTEMPT_MS);
+      if (previewOwner.current === request && request.owns()) return reply;
+    } finally {
+      if (previewOwner.current === request) previewOwner.current = null;
+    }
+  }
   async function previewDraft(candidate, choices) {
     clearPreview();
-    const view = await api("coverage/preview", { ...candidate, replacements: choices }, undefined, { requireJson: true });
-    if (isCurrent(candidate, choices)) setPreview({ ...view, draft: candidate, choices });
+    const view = await readDraftPreview("coverage/preview", { ...candidate, replacements: choices }, candidate, choices);
+    if (view && isCurrent(candidate, choices)) setPreview({ ...view, draft: candidate, choices });
   }
   async function applyCorrection(correction) {
     if (!isCurrent(correction.draft, correction.choices)) return;
@@ -632,10 +722,10 @@ export function Gaps() {
   async function correct(conflict, reply) {
     setTrim(null);
     setConfirmation(null);
-    const correction = await api("coverage/correct", {
+    const correction = await readDraftPreview("coverage/correct", {
       draft: edit, position: conflict.position, movement: reply?.movement,
-    }, undefined, { requireJson: true });
-    if (!isCurrent(edit, replacements)) return;
+    }, edit, replacements);
+    if (!correction || !isCurrent(edit, replacements)) return;
     const nextChoices = reply ? { ...replacements, [conflict.position]: reply.movement } : replacements;
     const outcome = { ...correction, draft: edit, choices: replacements, nextChoices };
     if (outcome.trims.length) setTrim(outcome);
@@ -651,19 +741,19 @@ export function Gaps() {
     if (document.hidden || appendRequest.current) return;
     const { id, gaps } = report;
     const offset = gaps.length;
-    const view = viewIdentity(restore());
+    const view = viewIdentity(currentDraft());
     const generation = reportGeneration.current;
     const request = subscribeGapPage(gapPages.current, view, id, offset);
     appendRequest.current = request;
     setAppendState({ view, offset, busy: true });
     try {
       const page = await request.result;
-      if (!mounted.current || request.signal.aborted || generation !== reportGeneration.current || viewIdentity(restore()) !== view) return;
+      if (!mounted.current || request.signal.aborted || generation !== reportGeneration.current || viewIdentity(currentDraft()) !== view) return;
       setReport(current => current?.id === id && current.gaps.length === offset
         ? { ...keepReportFreshness(current, page), gaps: [...current.gaps, ...page.gaps] }
         : current);
     } catch (failure) {
-      if (mounted.current && !request.signal.aborted && generation === reportGeneration.current && viewIdentity(restore()) === view) {
+      if (mounted.current && !request.signal.aborted && generation === reportGeneration.current && viewIdentity(currentDraft()) === view) {
         setAppendState({ view, offset, error: failure.message });
       }
     } finally {
@@ -720,17 +810,22 @@ export function Gaps() {
       <VariantEditor override={{ base:book.id,color:book.color,variant:selectedId }} baseName={book.example_line}
         variantName="variant" saveBlocked={variantSaveBlocked} dataset={variantSave.dataset} save={variantSave.save} />
     </React.Fragment>}
-    {variantSave.pending && <button type="button" disabled={variantSave.saving}
-      onClick={() => variantSave.save(variantSave.pending)}>Retry same variant save</button>}
+    {variantSave.pending && <>
+      <button type="button" disabled={variantSave.saving}
+        onClick={() => variantSave.save(variantSave.pending)}>Retry same variant save</button>
+      <button type="button" disabled={variantSave.saving}
+        onClick={() => variantSave.discard(variantSave.pending)}>Discard pending variant save</button>
+    </>}
     {variantSave.notice && <p role="status">{variantSave.notice}</p>}
     {variantSave.contextError && <><p role="status">Variant saves are unavailable. {variantSave.contextError}</p>
       <button type="button" onClick={variantSave.retryContext}>Retry connecting variant saves</button>
     </>}
     {busy && <p role="status">Working…</p>}{alert && <p role="alert">{alert}</p>}
     {error && (!report || !books.length) && <button disabled={busy} onClick={() => setReload(n => n + 1)}>Reload gaps</button>}{status && <p role="status">{status}</p>}
+    {legacy.map(kind => <button key={kind} disabled={locked}
+      onClick={() => recoverPredecessor(kind)}>Recover previous Coverage {kind === "save" ? "save" : "order"}</button>)}
     {draft.applyCommand && <button disabled={busy} onClick={() => applyOrder(draft.applyCommand)}>Retry applying order</button>}
-    {pendingSave && !gap && <button disabled={busy} onClick={() => save(pendingSave)}>Retry same save</button>}
-    {draft.pending && !pendingSave && <button disabled={busy} onClick={() => setReload(n => n + 1)}>Load pending save</button>}
+    {pendingSave && (!report || !gap) && <button disabled={busy} onClick={() => save(pendingSave)}>Retry same save</button>}
     {report && <><h3>{report.variant_name ?? reportBook?.example_line ?? "Repertoire"} · {report.scan.color}</h3>
       <p>From {notation(position(report.scan.route))||"the starting position"} through your move {report.scan.through} · {report.model}</p>
       <p>Authored {range(report.authored,report.unresolved)}

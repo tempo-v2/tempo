@@ -1,6 +1,18 @@
 //! Queue policy for selecting and mixing eligible daily work.
 
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    future::Future,
+    pin::pin,
+    task::{Context, Poll, Waker},
+};
+
+pub(crate) fn complete_inline<T>(work: impl Future<Output = T>) -> T {
+    match pin!(work).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        Poll::Pending => unreachable!("inline planning has no suspension points"),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Group {
@@ -92,15 +104,35 @@ pub fn pick_until(
     limit: usize,
     expired: impl Fn() -> bool,
 ) -> Option<Vec<Selection>> {
-    if pinned.is_empty()
-        && introduced.is_empty()
-        && ordered
-            .iter()
-            .all(|candidate| candidate.prerequisites == Prerequisites::NoneRequired)
-    {
+    complete_inline(pick_resumable(ordered, introduced, pinned, limit, async || expired()))
+}
+
+pub(crate) async fn pick_resumable(
+    ordered: &[Candidate],
+    introduced: &HashSet<String>,
+    pinned: &HashSet<String>,
+    limit: usize,
+    expired: impl AsyncFn() -> bool,
+) -> Option<Vec<Selection>> {
+    let mut no_prerequisites = pinned.is_empty() && introduced.is_empty();
+    if no_prerequisites {
+        for candidate in ordered {
+            if expired().await {
+                return None;
+            }
+            if candidate.prerequisites != Prerequisites::NoneRequired {
+                no_prerequisites = false;
+                break;
+            }
+        }
+    }
+    if no_prerequisites {
         let mut seen = HashSet::new();
         let mut selected = Vec::new();
-        for candidate in ordered.iter().take_while(|_| !expired()) {
+        for candidate in ordered {
+            if expired().await {
+                return None;
+            }
             if selected.len() == limit {
                 return Some(selected);
             }
@@ -111,14 +143,14 @@ pub fn pick_until(
                 });
             }
         }
-        return (!expired()).then_some(selected);
+        return (!expired().await).then_some(selected);
     }
     let mut allocated: HashSet<&str> = pinned.iter().map(String::as_str).collect();
     let mut selected = Vec::new();
     while selected.len() < limit {
         let mut next = None;
         for candidate in ordered {
-            if expired() {
+            if expired().await {
                 return None;
             }
             if introduced.contains(&candidate.card) || allocated.contains(candidate.card.as_str()) {
@@ -129,7 +161,7 @@ pub fn pick_until(
                 Prerequisites::Routes(routes) => {
                     let mut best: Option<Vec<&String>> = None;
                     for route in routes {
-                        if expired() {
+                        if expired().await {
                             return None;
                         }
                         let waiting = route

@@ -5,6 +5,8 @@ use pgn_reader::shakmaty::{Color, Position};
 use rusqlite::Connection;
 use std::collections::HashMap;
 
+/// The retained Catalog revision paired with the published replies and routes
+/// in `Book::capture`. Queue projection changes do not advance it.
 pub fn revision(db: &Connection) -> Result<i64> {
     Ok(db.query_row("SELECT authoring FROM daily_clock", [], |r| r.get(0))?)
 }

@@ -1,10 +1,9 @@
-//! Games-owned workflow for one archived window and subsequent accepted games.
+//! Application workflow for applying authored-book misses from accepted games.
 use crate::{
     db,
     games::{self, MissChronology},
-    job_store,
     opening_book::{Cache, Decision},
-    opening_miss::{self, Apply},
+    opening_miss::{self, AcceptanceBudget, Apply, BookEffect},
     writer::Writer,
 };
 use anyhow::{Context, Result, ensure};
@@ -181,7 +180,7 @@ pub fn prepare(db: &mut Connection, input: RunCommand) -> Result<Value> {
                 first_day.to_string(),
                 last_day.to_string(),
                 revision,
-                job_store::archive_end(&tx)?
+                games::archive_end(&tx)?
             ],
         )?;
     }
@@ -365,7 +364,7 @@ impl Item {
         cohort: &str,
         revision: i64,
         book: &mut Cache,
-        game: job_store::ArchiveGame,
+        game: games::ArchiveGame,
         stopping: &dyn Fn() -> bool,
     ) -> Result<Self> {
         ensure!(!stopping(), "Opening miss preparation stopped");
@@ -759,7 +758,7 @@ fn prepare_page(
     } else {
         i64::MAX
     };
-    let page = job_store::archive_page(
+    let page = games::archive_page(
         &tx,
         after,
         through,
@@ -893,26 +892,35 @@ fn accept_item(db: &mut Connection, run: &str, cohort: &str, item: &Pending) -> 
         apply
     };
     let mut detail: Value = serde_json::from_str(&item.detail)?;
-    let accepted = apply.accept_book(db, turn_start, |tx, reply| {
-        let receipt = &reply["receipt"];
-        detail["receipt_request"] = receipt["request_id"].clone();
-        detail["priority"] = receipt["priority"].clone();
-        let result = if reply["delivery"] == "already_processed" {
-            "already_processed"
-        } else if receipt["learning_effect"] == "again" {
-            if cohort == BACKFILL {
-                let accepted = receipt["rating"]["after"]["schedule_version"].as_i64()
-                    .context("Again receipt has no schedule version")?;
-                tx.execute("INSERT INTO book_miss_chain VALUES(?1,?2,?3,?4)
-                    ON CONFLICT(run,card,original_version) DO UPDATE SET accepted_version=excluded.accepted_version",
-                    params![run,card,initial,accepted])?;
-            }
-            "again"
-        } else {
-            "introduction_priority"
-        };
-        record_item(tx,run,cohort,item.ordinal,result,&detail)
-    });
+    let accepted = (|| {
+        let tx = db.transaction_with_behavior(Immediate)?;
+        {
+            let _budget = AcceptanceBudget::start(&tx);
+            let receipt = apply.accept_in_transaction(&tx, turn_start)?;
+            detail["receipt_request"] = json!(receipt.request);
+            detail["priority"] = receipt.priority;
+            let outcome = match receipt.effect {
+                BookEffect::AlreadyProcessed => "already_processed",
+                BookEffect::Again { schedule_version } => {
+                    if cohort == BACKFILL {
+                        let accepted = schedule_version.context("Again receipt has no schedule version")?;
+                        tx.execute("INSERT INTO book_miss_chain VALUES(?1,?2,?3,?4)
+                            ON CONFLICT(run,card,original_version) DO UPDATE SET accepted_version=excluded.accepted_version",
+                            params![run,card,initial,accepted])?;
+                    }
+                    "again"
+                }
+                BookEffect::IntroductionPriority => "introduction_priority",
+            };
+            record_item(&tx, run, cohort, item.ordinal, outcome, &detail)?;
+            ensure!(
+                tx.total_changes() - turn_start <= opening_miss::WRITE_LIMIT,
+                "opening miss exceeds its write bound"
+            );
+        }
+        tx.commit()?;
+        Ok::<_, anyhow::Error>(())
+    })();
     if let Err(error) = accepted {
         let Some(reason) = error.downcast_ref::<opening_miss::Rejected>() else {
             return Err(error);

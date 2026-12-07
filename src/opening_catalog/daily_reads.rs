@@ -1,0 +1,144 @@
+//! Bounded pages of current authored inputs for Queue preparation.
+
+use crate::catalog::MAX_PUBLISHED_ROUTE_BYTES;
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension};
+
+const PAGE: usize = 16;
+
+pub(crate) fn scopes_after(
+    db: &Connection,
+    after: Option<&(String, String)>,
+) -> Result<Vec<(String, String)>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT repertoire,color FROM opening_catalog_head
+         WHERE (repertoire,color)>(?1,?2) ORDER BY repertoire,color LIMIT ?3",
+    )?;
+    let (repertoire, color) = after.map_or(("", ""), |(r, c)| (r.as_str(), c.as_str()));
+    let rows = stmt.query_map((repertoire, color, PAGE), |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) struct RouteRow {
+    pub line: String,
+    pub route: Option<String>,
+    pub start_at: usize,
+}
+
+pub(crate) fn routes_after(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    after: &str,
+    exact: Option<&str>,
+    byte_limit: usize,
+) -> Result<Vec<RouteRow>> {
+    let sql = if exact.is_some() {
+        "SELECT id,CASE WHEN octet_length(route)<=?4 THEN route END,start_at
+         FROM active_opening_routes WHERE (repertoire_id,color,id)=(?1,?2,?3)"
+    } else {
+        "SELECT id,CASE WHEN octet_length(route)<=?4 THEN route END,start_at
+         FROM active_opening_routes WHERE (repertoire_id,color)=(?1,?2) AND id>?3
+         ORDER BY id LIMIT ?5"
+    };
+    let mut stmt = db.prepare_cached(sql)?;
+    let byte_limit = byte_limit.min(MAX_PUBLISHED_ROUTE_BYTES);
+    let decode = |row: &rusqlite::Row<'_>| {
+        Ok(RouteRow {
+            line: row.get(0)?,
+            route: row.get(1)?,
+            start_at: row.get(2)?,
+        })
+    };
+    let rows = match exact {
+        Some(line) => stmt.query_map((repertoire, color, line, byte_limit), decode)?,
+        None => stmt.query_map((repertoire, color, after, byte_limit, PAGE), decode)?,
+    };
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) struct ReplyRow {
+    pub card: String,
+    pub position: String,
+    pub answers: Option<String>,
+    pub active: bool,
+}
+
+pub(crate) fn replies_after(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    after: &str,
+) -> Result<Vec<ReplyRow>> {
+    let mut stmt = db.prepare_cached(
+        "WITH page AS MATERIALIZED (
+             SELECT m.card,m.position,m.quarantined
+             FROM opening_catalog_head h
+             CROSS JOIN opening_catalog_reply m
+               ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+             WHERE (h.repertoire,h.color)=(?1,?2) AND m.card>?3
+             ORDER BY m.card LIMIT ?5)
+         SELECT page.card,page.position,
+                CASE WHEN page.quarantined=0 AND c.retired=0 AND octet_length(c.answers)<=?4 THEN c.answers END,
+                page.quarantined=0 AND c.retired=0
+         FROM page CROSS JOIN cards c ON c.id=page.card ORDER BY page.card",
+    )?;
+    let rows = stmt.query_map(
+        (repertoire, color, after, MAX_PUBLISHED_ROUTE_BYTES, PAGE),
+        |row| {
+            Ok(ReplyRow {
+                card: row.get(0)?,
+                position: row.get(1)?,
+                answers: row.get(2)?,
+                active: row.get(3)?,
+            })
+        },
+    )?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Page through the current scope's reply identities without reading route or answer text.
+pub(crate) fn scope_cards_after(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    after: &str,
+) -> Result<Vec<(String, bool)>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT m.card,m.quarantined=0 AND m.repertoire<>''
+         FROM opening_catalog_head h
+         CROSS JOIN opening_catalog_reply m
+           ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+         WHERE (h.repertoire,h.color)=(?1,?2) AND m.card>?3
+         ORDER BY m.card LIMIT ?4",
+    )?;
+    let rows = stmt.query_map((repertoire, color, after, PAGE), |row| {
+        Ok((row.get(0)?, row.get(1)?))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+
+/// An authored target can only witness preparation when its issued position
+/// can be loaded and it agrees with the position on the published route.
+pub(crate) fn issued_position_available(
+    db: &Connection,
+    card: &str,
+    expected_position: &str,
+    color: &str,
+) -> Result<bool> {
+    use pgn_reader::shakmaty::Position;
+    const MAX_FEN_BYTES: usize = 256;
+    let fen = db.query_row(
+        "SELECT CASE WHEN octet_length(fen)<=?2 THEN fen END FROM cards WHERE id=?1",
+        (card, MAX_FEN_BYTES),
+        |row| Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned)),
+    ).optional()?.flatten();
+    let board = fen.as_deref().and_then(|fen| crate::chess::position(fen).ok());
+    Ok(board.is_some_and(|board| {
+        crate::chess::color_name(board.turn()) == color
+            && crate::chess::position_id(&board) == expected_position
+    }))
+}

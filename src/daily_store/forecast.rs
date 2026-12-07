@@ -350,7 +350,7 @@ pub fn submit(
         path,
         super::Preparation::Forecast(writer, stop),
         &day.key,
-        super::order::LaneReplacement::Opening(draft.staged.context("Missing staged rank lane")?),
+        draft.staged.context("Missing staged rank lane")?,
         deadline,
     )?
     else {

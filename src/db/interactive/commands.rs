@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::{Path, PathBuf}, sync::Arc, time::Duration};
 use tokio::sync::SemaphorePermit;
 
 macro_rules! command {
@@ -82,6 +82,15 @@ command!(
     |db, settings| opening_playback::save(db, settings)
 );
 
+fn preparation_reader(
+    path: &Path,
+    stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<rusqlite::Connection> {
+    let connection = db::Database::read_with_busy_timeout(path, Duration::ZERO)?;
+    connection.progress_handler(1000, Some(move || stopped()));
+    Ok(connection)
+}
+
 #[derive(Clone)]
 pub(crate) struct EditOpeningPreparation(PathBuf);
 
@@ -92,11 +101,16 @@ impl EditOpeningPreparation {
     pub(crate) fn execute(
         &self,
         input: crate::opening_edit::Edit,
+        stopped: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<crate::opening_edit::RouteEditDelivery> {
-        input.prepare_or_replay(&db::Database::read(&self.0)?)
+        input.prepare_or_replay(&preparation_reader(&self.0, stopped.clone())?, &*stopped)
     }
-    pub(crate) fn replay_predecessor(&self, input: crate::opening_edit::Edit) -> Result<Value> {
-        input.replay_predecessor(&db::Database::read(&self.0)?)
+    pub(crate) fn replay_predecessor(
+        &self,
+        input: crate::opening_edit::Edit,
+        stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Value> {
+        input.replay_predecessor(&preparation_reader(&self.0, stopped)?)
     }
 }
 
@@ -172,8 +186,12 @@ impl OpeningMissPreparation {
         Self(database)
     }
 
-    pub(crate) fn execute(&self, input: opening_miss::Command) -> Result<opening_miss::Prepared> {
-        input.prepare(&mut db::Database::read(&self.0)?)
+    pub(crate) fn execute(
+        &self,
+        input: opening_miss::Command,
+        stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<opening_miss::Prepared> {
+        input.prepare(&mut preparation_reader(&self.0, stopped)?)
     }
 }
 
@@ -217,8 +235,12 @@ impl CaptureReceipts {
         Self(database)
     }
 
-    pub(crate) fn delivered(&self, key: &tactic_capture::Key) -> Result<Option<Value>> {
-        key.delivered(&self.0)
+    pub(crate) fn delivered_until(
+        &self,
+        key: &tactic_capture::Key,
+        stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Option<Value>> {
+        key.receipt(&preparation_reader(&self.0, stopped)?)
     }
 }
 
@@ -240,14 +262,43 @@ command!(start_job, (jobs::StartJob, jobs::Admission), Value, |db,
 
 command!(
     upload_games,
-    (String, uploads::Staged, jobs::Admission),
+    (job_store::UploadIdentity, uploads::Staged, jobs::Admission),
     Value,
-    |db, (username, staged, admission)| {
-        let file = staged.id().to_owned();
-        let id = job_store::start(db, jobs::NewJob::Upload { username, file }, &admission)?;
-        Ok(json!({"id":id}))
+    |db, (identity, staged, admission)| {
+        Ok(serde_json::to_value(job_store::accept_upload(
+            db, &identity, staged.id(), &admission,
+        )?)?)
     }
 );
+
+#[derive(Clone)]
+pub(crate) struct GameUploadReceipts(PathBuf);
+
+impl GameUploadReceipts {
+    pub(crate) fn new(database: PathBuf) -> Self {
+        Self(database)
+    }
+
+    pub(crate) fn replay(
+        &self,
+        identity: &job_store::UploadIdentity,
+        stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Option<Value>> {
+        let db = preparation_reader(&self.0, stopped)?;
+        let snapshot = db.unchecked_transaction()?;
+        identity.receipt(&snapshot)?.map(serde_json::to_value).transpose().map_err(Into::into)
+    }
+
+    pub(crate) fn confirm_rejection(
+        &self,
+        rejection: job_store::InvalidUploadPayload,
+        stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<job_store::ConfirmedUploadRejection> {
+        let db = preparation_reader(&self.0, stopped)?;
+        let snapshot = db.unchecked_transaction()?;
+        rejection.confirm(&snapshot)
+    }
+}
 
 command!(retry_job, (i64, jobs::Admission), Value, |db,
                                                     (

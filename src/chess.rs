@@ -624,7 +624,11 @@ impl std::fmt::Display for ExpandedPgn {
 impl std::error::Error for ExpandedPgn {}
 
 pub fn parse_gap_pgn(text: &str) -> Result<Pgn> {
-    single_authored_pgn(text.as_bytes(), 8_000_000)
+    read_gap_pgn(text.as_bytes())
+}
+
+pub(crate) fn read_gap_pgn(input: impl Read) -> Result<Pgn> {
+    single_authored_pgn(input, 8_000_000)
 }
 
 pub fn parse_tactic_pgn(text: &str) -> Result<Pgn> {
@@ -634,10 +638,13 @@ pub fn parse_tactic_pgn(text: &str) -> Result<Pgn> {
 struct TacticPgnBytes<'a> {
     bytes: &'a [u8],
     deadline: Option<Instant>,
+    cancelled: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
-fn check_pgn_deadline(deadline: Option<Instant>) -> io::Result<()> {
-    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+pub(crate) fn check_pgn_deadline(deadline: Option<Instant>, cancelled: Option<&std::sync::atomic::AtomicBool>) -> io::Result<()> {
+    if deadline.is_some_and(|deadline| Instant::now() >= deadline)
+        || cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    {
         return Err(io::ErrorKind::TimedOut.into());
     }
     Ok(())
@@ -645,20 +652,28 @@ fn check_pgn_deadline(deadline: Option<Instant>) -> io::Result<()> {
 
 impl Read for TacticPgnBytes<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        check_pgn_deadline(self.deadline)?;
+        check_pgn_deadline(self.deadline, self.cancelled)?;
         self.bytes.read(buffer)
     }
 }
 
 pub fn parse_tactic_pgn_before(text: &str, deadline: Option<Instant>) -> Result<Pgn> {
+    parse_tactic_pgn_controlled(text, deadline, None)
+}
+
+pub(crate) fn parse_tactic_pgn_controlled(
+    text: &str,
+    deadline: Option<Instant>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Pgn> {
     let bytes = text.as_bytes();
-    let mut reader = Reader::new(TacticPgnBytes { bytes, deadline });
+    let mut reader = Reader::new(TacticPgnBytes { bytes, deadline, cancelled });
     reader
         .read_game(&mut TagsOnly)?
         .context("PGN has no games")?;
     let start = bytes.len() - reader.get_ref().bytes.len() - reader.buffer().len();
-    let tokens = tactic_move_tokens(&bytes[start..], deadline)?;
-    let game = single_authored_pgn(TacticPgnBytes { bytes, deadline }, 2_000_000)?;
+    let tokens = tactic_move_tokens(&bytes[start..], deadline, cancelled)?;
+    let game = single_authored_pgn(TacticPgnBytes { bytes, deadline, cancelled }, 2_000_000)?;
     ensure!(
         tokens == game.moves_read,
         "The PGN reader did not account for every authored move."
@@ -668,13 +683,13 @@ pub fn parse_tactic_pgn_before(text: &str, deadline: Option<Instant>) -> Result<
 
 // pgn-reader deliberately skips malformed SAN. Check the bounded movetext
 // tokens before legal replay so a discarded token cannot shorten a solution.
-fn tactic_move_tokens(mut rest: &[u8], deadline: Option<Instant>) -> Result<usize> {
+fn tactic_move_tokens(mut rest: &[u8], deadline: Option<Instant>, cancelled: Option<&std::sync::atomic::AtomicBool>) -> Result<usize> {
     let mut count = 0;
     let mut depth = 0;
     let mut ended = false;
     let mut at_line_start = true;
     while let Some((&first, tail)) = rest.split_first() {
-        check_pgn_deadline(deadline)?;
+        check_pgn_deadline(deadline, cancelled)?;
         match first {
             b' ' | b'\t' | b'\r' | b'\n' => {
                 at_line_start |= first == b'\n';

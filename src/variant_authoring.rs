@@ -66,6 +66,13 @@ pub struct Save {
     dataset: String,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum SaveDelivery {
+    Discard { discard: Save },
+    Save(Save),
+}
+
 struct Edit {
     dataset: String,
     base: String,
@@ -372,7 +379,7 @@ pub async fn compare(
 }
 
 enum PreparedSave {
-    Accepted(serde_json::Value),
+    Settled(serde_json::Value),
     Pending(Edit),
 }
 
@@ -388,19 +395,84 @@ fn prepare_save(
     let dataset = crate::db::dataset(&tx)?;
     ensure!(dataset == input.dataset, DatasetChanged);
     input.draft.address.check_dataset(&dataset)?;
-    if let Some(prior) = crate::opening_replacement::receipt(&tx, &input.command)? {
-        return Ok(PreparedSave::Accepted(recover(prior, draft_id)?));
+    if let Some(prior) = settled_save(&tx, &dataset, &input.command, draft_id)? {
+        return Ok(PreparedSave::Settled(prior));
     }
     let edit = prepare_edit(&tx, &input.draft, dataset, stopped)?;
     ensure!(edit.command == input.command, catalog::Stale);
     Ok(PreparedSave::Pending(edit))
 }
 
+// This key deliberately differs from the accepted-save receipt key. Older
+// receipt readers cannot treat a discarded edit as published authoring.
+fn discard_key(dataset: &str, command: &str, draft: &str) -> String {
+    chess::id(&["variant-edit-discard-v1", dataset, command, draft])
+}
+
+fn settled_save(
+    db: &Connection,
+    dataset: &str,
+    command: &str,
+    draft: &str,
+) -> Result<Option<serde_json::Value>> {
+    if let Some(prior) = crate::opening_replacement::receipt(db, command)? {
+        return Ok(Some(recover(prior, dataset, command, draft)?));
+    }
+    crate::opening_replacement::receipt(db, &discard_key(dataset, command, draft))?
+        .map(|prior| recover(prior, dataset, command, draft))
+        .transpose()
+}
+
+fn discard_save(
+    db: &mut Connection,
+    input: Save,
+    draft_id: &str,
+) -> Result<serde_json::Value> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    ensure!(crate::db::dataset(&tx)? == input.dataset, DatasetChanged);
+    input.draft.address.check_dataset(&input.dataset)?;
+    if let Some(prior) = settled_save(&tx, &input.dataset, &input.command, draft_id)? {
+        return Ok(prior);
+    }
+    let reply = serde_json::json!({
+        "command":input.command, "discarded":true, "draft":draft_id,
+        "dataset":input.dataset, "address":input.draft.address,
+    });
+    let key = discard_key(&input.dataset, &input.command, draft_id);
+    crate::opening_replacement::record_receipt(&tx, &key, &reply)?;
+    tx.commit()?;
+    Ok(reply)
+}
+
+fn discard_identity(input: &Save) -> Result<String> {
+    ensure!(
+        input.command.len() == 64 && input.command.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid variant save identity."
+    );
+    ensure!(input.draft.pgn.len() <= 16_384, "Enter one continuation up to 16 KiB.");
+    ensure!(
+        serde_json::to_vec(&input.draft.address)?.len() <= 4096,
+        "Invalid variant save address."
+    );
+    draft_identity(&input.draft)
+}
+
 pub async fn save(
     database: std::path::PathBuf,
     writer: crate::writer::Writer,
-    input: Save,
+    input: SaveDelivery,
 ) -> crate::ApiResult {
+    let input = match input {
+        SaveDelivery::Discard { discard } => {
+            let draft_id = discard_identity(&discard).map_err(ApiError)?;
+            return writer
+                .foreground(move |db| discard_save(db, discard, &draft_id))
+                .await
+                .map(axum::Json)
+                .map_err(ApiError);
+        }
+        SaveDelivery::Save(input) => input,
+    };
     let draft_id = draft_identity(&input.draft).map_err(ApiError)?;
     let preparing_draft = draft_id.clone();
     let address = input.draft.address.clone();
@@ -411,7 +483,7 @@ pub async fn save(
         .await
         .map_err(ApiError)?;
     let edit = match prepared {
-        PreparedSave::Accepted(reply) => return Ok(axum::Json(reply)),
+        PreparedSave::Settled(reply) => return Ok(axum::Json(reply)),
         PreparedSave::Pending(edit) => edit,
     };
     writer
@@ -429,8 +501,8 @@ fn commit_save(
 ) -> Result<serde_json::Value> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     ensure!(crate::db::dataset(&tx)? == edit.dataset, DatasetChanged);
-    if let Some(prior) = crate::opening_replacement::receipt(&tx, &edit.command)? {
-        return recover(prior, draft_id);
+    if let Some(prior) = settled_save(&tx, &edit.dataset, &edit.command, draft_id)? {
+        return Ok(prior);
     }
     ensure!(
         basis(&tx, &edit.base, &edit.color, &edit.variant)? == edit.basis,
@@ -456,9 +528,11 @@ fn commit_save(
     Ok(reply)
 }
 
-fn recover(reply: serde_json::Value, draft: &str) -> Result<serde_json::Value> {
+fn recover(reply: serde_json::Value, dataset: &str, command: &str, draft: &str) -> Result<serde_json::Value> {
     ensure!(
-        reply["draft"].as_str() == Some(draft),
+        reply["dataset"].as_str() == Some(dataset)
+            && reply["command"].as_str() == Some(command)
+            && reply["draft"].as_str() == Some(draft),
         "This receipt belongs to a different edit."
     );
     Ok(reply)
@@ -654,12 +728,47 @@ mod tests {
             )? else {
                 anyhow::bail!("Expected an unaccepted edit for the original dataset");
             };
+            let mut abandoned_draft = compare_draft.clone();
+            abandoned_draft["pgn"] = json!("1. e4 e5 2. Nf3 Nc6 3. d3");
+            let abandoned_preview = post("/preview", abandoned_draft.clone())
+                .await?.error_for_status()?.json::<Value>().await?;
+            let abandoned = json!({
+                "draft": abandoned_draft, "command": abandoned_preview["command"], "dataset": dataset,
+            });
+            let uncommitted = serde_json::from_value::<Save>(abandoned.clone())?;
+            let abandoned_id = draft_identity(&uncommitted.draft)?;
+            let PreparedSave::Pending(in_flight) = prepare_save(
+                &mut Database::read(&database)?, &uncommitted, &abandoned_id, &|| false,
+            )? else {
+                anyhow::bail!("Expected a competing staged save for the same current basis");
+            };
+            let abandon = json!({"discard": abandoned.clone()});
+            assert!(serde_json::from_value::<Save>(abandon.clone()).is_err(),
+                    "the predecessor Save envelope must reject a discard");
+            let discarded = post("/save", abandon.clone())
+                .await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(discarded["discarded"], true);
+            for field in ["dataset", "address", "draft", "command"] {
+                assert_eq!(discarded[field], abandoned_preview[field]);
+            }
+            let later_save = writer.foreground(move |db| {
+                commit_save(db, in_flight, &abandoned_id, uncommitted.draft.address)
+            }).await?;
+            assert_eq!(later_save, discarded, "a preprepared save cannot commit after discard");
+            assert!(crate::opening_replacement::receipt(
+                &Database::read(&database)?, discarded["command"].as_str().unwrap()
+            )?.is_none(), "legacy successful-receipt lookup must not return a discard");
+            assert_eq!(post("/save", abandon).await?.error_for_status()?.json::<Value>().await?, discarded);
+            assert_eq!(post("/save", abandoned).await?.error_for_status()?.json::<Value>().await?, discarded);
             let accepted = post("/save", command.clone())
                 .await?
                 .error_for_status()?
                 .json::<Value>()
                 .await?;
             assert_eq!(accepted["destination"], "variant");
+            let after_acceptance = json!({"discard": command.clone()});
+            assert_eq!(post("/save", after_acceptance).await?.error_for_status()?.json::<Value>().await?,
+                       accepted, "discard must recover acceptance if the save won");
             let other_path = root.path().join("other-dataset.sqlite");
             let other_db = Database::init(&other_path)?;
             let other_dataset = crate::db::dataset(&other_db)?;

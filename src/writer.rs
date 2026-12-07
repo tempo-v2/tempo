@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::{
     collections::VecDeque,
     fs::File,
@@ -24,6 +24,53 @@ impl std::fmt::Display for Unavailable {
     }
 }
 impl std::error::Error for Unavailable {}
+
+#[derive(Debug)]
+pub(crate) struct BeforeCommitRollback;
+
+impl std::fmt::Display for BeforeCommitRollback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tactic transaction rolled back before commit")
+    }
+}
+
+impl std::error::Error for BeforeCommitRollback {}
+
+// Qualification applies use the service writer without its ordinary SQLite lock wait.
+pub(crate) fn bounded_transaction<T>(
+    db: &mut Connection,
+    deadline: Instant,
+    apply: impl FnOnce(&Transaction<'_>) -> Result<T>,
+) -> Result<T> {
+    ensure!(Instant::now() < deadline, Unavailable);
+    let wait: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    db.busy_timeout(Duration::ZERO)?;
+    let result = (|| {
+        ensure!(Instant::now() < deadline, Unavailable);
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.progress_handler(100, Some(move || Instant::now() >= deadline));
+        let outcome = apply(&tx);
+        // Leave rollback and a started commit free to complete.
+        tx.progress_handler(0, None::<fn() -> bool>);
+        let outcome = if Instant::now() >= deadline {
+            Err(Unavailable.into())
+        } else {
+            outcome
+        };
+        match outcome {
+            Ok(outcome) => {
+                tx.commit()?;
+                Ok(outcome)
+            }
+            Err(error) => {
+                tx.rollback()?;
+                Err(error.context(BeforeCommitRollback))
+            }
+        }
+    })();
+    db.busy_timeout(Duration::from_millis(wait))?;
+    result
+}
 
 type Apply =
     Box<dyn FnOnce(&mut Connection, bool, &watch::Receiver<bool>) -> Option<String> + Send>;
@@ -85,7 +132,11 @@ impl<T> Admission<T> {
         let mut reply = std::pin::pin!(self.wait());
         tokio::select! {
             result = &mut reply => result,
-            _ = async { drop(shutdown.wait_for(|stopping| *stopping).await); } => {
+            _ = async {
+                if shutdown.wait_for(|stopping| *stopping).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            } => {
                 if claim.compare_exchange(
                     WAITING_FOR_CLAIM, EXPIRED, Ordering::AcqRel, Ordering::Acquire
                 ).is_ok() {
@@ -114,8 +165,29 @@ struct Waiting {
 }
 type Mailbox = (Mutex<Waiting>, Condvar);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriterExit {
+    Returned,
+    Panicked,
+}
+
+struct WriterCompletion(watch::Sender<Option<WriterExit>>);
+
+impl Drop for WriterCompletion {
+    fn drop(&mut self) {
+        let exit = if std::thread::panicking() {
+            WriterExit::Panicked
+        } else {
+            WriterExit::Returned
+        };
+        self.0.send_replace(Some(exit));
+    }
+}
+
 struct Clients {
     mailbox: Arc<Mailbox>,
+    stopping: watch::Receiver<bool>,
+    completion: watch::Receiver<Option<WriterExit>>,
 }
 
 impl Clients {
@@ -142,6 +214,11 @@ impl Writer {
     }
 
     #[cfg(test)]
+    pub(crate) fn queued_foreground(&self) -> usize {
+        self.0.mailbox.0.lock().unwrap().foreground.len()
+    }
+
+    #[cfg(test)]
     pub fn start(db: Connection, ownership: Option<File>) -> Result<Self> {
         let (_stop, shutdown) = watch::channel(false);
         Ok(Self::start_joinable(db, ownership, shutdown)?.0)
@@ -154,9 +231,12 @@ impl Writer {
     ) -> Result<(Self, std::thread::JoinHandle<Result<()>>)> {
         let mailbox = Arc::new((Mutex::new(Waiting::default()), Condvar::new()));
         let worker = mailbox.clone();
+        let client_stopping = stopping.clone();
+        let (completed, completion) = watch::channel(None);
         let thread = std::thread::Builder::new()
             .name("tempo-writer".into())
             .spawn(move || {
+                let _completed = WriterCompletion(completed);
                 let _ownership = ownership;
                 let mut db = db;
                 let (lock, ready) = &*worker;
@@ -214,7 +294,22 @@ impl Writer {
                     None => Ok(()),
                 }
             })?;
-        Ok((Self(Arc::new(Clients { mailbox })), thread))
+        Ok((
+            Self(Arc::new(Clients {
+                mailbox,
+                stopping: client_stopping,
+                completion,
+            })),
+            thread,
+        ))
+    }
+
+    pub(crate) fn stopping(&self) -> watch::Receiver<bool> {
+        self.0.stopping.clone()
+    }
+
+    pub(crate) fn completion(&self) -> watch::Receiver<Option<WriterExit>> {
+        self.0.completion.clone()
     }
 
     /// Close delivery after producers stop. Already admitted proposals still
@@ -236,6 +331,17 @@ impl Writer {
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.submit(false, apply)?.wait().await
+    }
+
+    pub(crate) async fn foreground_until<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let shutdown = self.stopping();
+        self.submit_before(false, deadline, Some(shutdown.clone()), apply)?
+            .wait_until_shutdown(shutdown)
+            .await
     }
 
     pub(crate) fn submit_before<T: Send + 'static>(
@@ -353,9 +459,9 @@ impl Writer {
     pub fn background_until<T: Send + 'static>(
         &self,
         deadline: Instant,
-        apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
+        apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.background_before(deadline, None, apply)
+        self.background_before(deadline, Some(&self.0.stopping), apply)
     }
 
     /// A shutdown retires only unclaimed recovery work.
@@ -363,7 +469,7 @@ impl Writer {
         &self,
         deadline: Instant,
         shutdown: &watch::Receiver<bool>,
-        apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
+        apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         self.background_before(deadline, Some(shutdown), apply)
     }
@@ -372,10 +478,27 @@ impl Writer {
         &self,
         deadline: Instant,
         shutdown: Option<&watch::Receiver<bool>>,
-        apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
+        apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let timer = tokio::runtime::Handle::current();
-        let apply = Arc::new(Mutex::new(apply));
+        tokio::runtime::Handle::current().block_on(self.background_before_async(deadline, shutdown, apply))
+    }
+
+    pub(crate) async fn recovery_async<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        shutdown: &watch::Receiver<bool>,
+        apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.background_before_async(deadline, Some(shutdown), apply).await
+    }
+
+    async fn background_before_async<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        shutdown: Option<&watch::Receiver<bool>>,
+        apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let apply = Arc::new(Mutex::new(Some(apply)));
         loop {
             let now = Instant::now();
             ensure!(
@@ -387,40 +510,31 @@ impl Writer {
                 true,
                 (now + WAIT_LIMIT).min(deadline),
                 shutdown.cloned(),
-                move |db| (work.lock().unwrap())(db),
+                move |db| {
+                    let apply = work.lock().unwrap().take().expect("writer claim is unique");
+                    apply(db)
+                },
             );
-            let outcome = result.and_then(|admission| match shutdown {
-                Some(signal) => timer.block_on(admission.wait_until_shutdown(signal.clone())),
-                None => timer.block_on(admission.wait()),
-            });
+            let (outcome, claimed) = match result {
+                Ok(admission) => {
+                    let claim = admission.claim.clone();
+                    let outcome = match shutdown {
+                        Some(signal) => {
+                            admission.wait_until_shutdown(signal.clone()).await
+                        }
+                        None => admission.wait().await,
+                    };
+                    (outcome, claim.load(Ordering::Acquire) == CLAIMED)
+                }
+                Err(error) => (Err(error), false),
+            };
             match outcome {
-                Err(error) if error.is::<Unavailable>() => {
-                    std::thread::sleep(
+                Err(error) if !claimed && error.is::<Unavailable>() => {
+                    tokio::time::sleep(
                         deadline
                             .saturating_duration_since(Instant::now())
                             .min(Duration::from_millis(50)),
-                    );
-                }
-                result => return result,
-            }
-        }
-    }
-
-    pub fn background<T: Send + 'static>(
-        &self,
-        mut apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        // Admission retries are safe. Once a proposal starts, it is never retried here.
-        let apply = Arc::new(Mutex::new(move |db: &mut Connection| apply(db)));
-        loop {
-            let work = apply.clone();
-            let outcome = match self.submit(true, move |db| (work.lock().unwrap())(db)) {
-                Ok(reply) => reply.reply.blocking_recv()?,
-                Err(error) => Err(error),
-            };
-            match outcome {
-                Err(error) if error.is::<Unavailable>() => {
-                    std::thread::sleep(Duration::from_millis(50));
+                    ).await;
                 }
                 result => return result,
             }
@@ -670,6 +784,26 @@ mod tests {
     }
 
     #[test]
+    fn claimed_background_unavailable_is_not_retried() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_time()
+            .build()?;
+        let _entered = runtime.enter();
+        let writer = Writer::start(Connection::open_in_memory()?, None)?;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let result: Result<()> =
+            writer.background_until(Instant::now() + Duration::from_secs(1), move |_| {
+                observed.fetch_add(1, Ordering::SeqCst);
+                Err(Unavailable.into())
+            });
+        assert!(result.unwrap_err().is::<Unavailable>());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        Ok(())
+    }
+
+    #[test]
     fn provider_deadline_expires_unclaimed_apply() -> Result<()> {
         let timer = tokio::runtime::Builder::new_multi_thread()
             .enable_time()
@@ -692,7 +826,7 @@ mod tests {
         release.send(())?;
         blocker.reply.blocking_recv()??;
         assert!(expired.unwrap_err().is::<Unavailable>());
-        writer.background(|db| {
+        writer.background_until(Instant::now() + Duration::from_secs(1), |db| {
             let count = db.query_row("SELECT count(*) FROM records", [], |row| {
                 row.get::<_, usize>(0)
             })?;

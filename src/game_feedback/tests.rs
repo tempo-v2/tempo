@@ -87,6 +87,7 @@ fn start(db: &mut Connection, pair: &Pair) -> Result<i64> {
 fn seal(db: &mut Connection, pair: &Pair, job: i64, file: &str) -> Result<Vec<u8>> {
     assert_eq!(job_store::next(db, None, true)?.unwrap().id, job);
     let bytes = prepare(db, pair.clone(), deadline())?;
+    crate::game_payload_store::stage_fixture(db, file, crate::game_payload_store::Kind::Comparison, &bytes)?;
     seal_detector(db, job, &pair.game, file)?;
     Ok(bytes)
 }
@@ -104,8 +105,9 @@ fn make_batch(
 
 fn complete(db: &mut Connection, pair: &Pair) -> Result<View> {
     let job = start(db, pair)?;
-    let bytes = seal(db, pair, job, "fixture")?;
-    let batch = make_batch(db, job, "fixture", 0, bytes)?;
+    let file = format!("fixture-{job}");
+    let bytes = seal(db, pair, job, &file)?;
+    let batch = make_batch(db, job, &file, 0, bytes)?;
     assert!(batch.finished());
     apply(db, &batch)?;
     assert!(apply(db, &batch).is_err());
@@ -371,7 +373,7 @@ fn snapshot_survives_edit_failed_replacement_and_recovery() -> Result<()> {
     let mut db = Database::init(&path)?;
     assert_eq!(job_store::recover_running(&mut db)?, 1);
     let retry = make_batch(&mut db, job, "replacement", 0, bytes)?;
-    assert_eq!(retry.claim.generation, 3);
+    assert_eq!(retry.claim.generation, 2);
     apply(&mut db, &retry)?;
     let current = get(&mut db, &pair)?;
     assert!(current.status.current);
@@ -578,10 +580,43 @@ fn bounded_apply_restarts_without_publishing_a_partial_report() -> Result<()> {
     };
     let job = start(&mut db, &pair)?;
     let bytes = seal(&mut db, &pair, job, "bounded")?;
-    let batch = make_batch(&mut db, job, "bounded", 0, bytes.clone())?;
+    let mut batch = make_batch(&mut db, job, "bounded", 0, bytes.clone())?;
     assert!(!batch.finished());
+    // Deliver an obsolete generation with the intact Job Store window identity.
+    let generation = batch.claim.generation;
+    batch.claim.generation = generation - 1;
+    assert_eq!(
+        apply(&mut db, &batch).unwrap_err().to_string(),
+        "comparison checkpoint changed"
+    );
+    assert_eq!(
+        db.query_row("SELECT window_offset FROM jobs WHERE id=?1", [job], |row| {
+            row.get::<_, usize>(0)
+        })?,
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM mismatches", [], |row| row.get::<_, usize>(0))?,
+        0
+    );
+    batch.claim.generation = generation;
     apply(&mut db, &batch)?;
     assert!(get(&mut db, &pair)?.report.is_none());
+    assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, job);
+    assert!(
+        job_store::next(
+            &mut db,
+            Some(&job_store::FailedTurn {
+                job_id: job,
+                message: "interrupted after first batch".into(),
+            }),
+            true,
+        )?
+        .is_none()
+    );
+    change_expected_move(&db, &pair.repertoire, "d2d4", "g1f3")?;
+    assert_eq!(start(&mut db, &pair)?, job);
+    assert_eq!(get(&mut db, &pair)?.status.generation, Some(1));
     drop(db);
 
     let mut db = Database::init(&path)?;
@@ -597,6 +632,8 @@ fn bounded_apply_restarts_without_publishing_a_partial_report() -> Result<()> {
     apply(&mut db, &last)?;
     assert!(apply(&mut db, &last).is_err());
     let finished = get(&mut db, &pair)?;
+    assert_eq!(finished.status.completed.as_ref().unwrap().generation, 1);
+    assert!(!finished.status.current);
     let report = finished.report.unwrap();
     assert_eq!(
         (report.followed, report.differed, report.unassessed),
@@ -607,6 +644,138 @@ fn bounded_apply_restarts_without_publishing_a_partial_report() -> Result<()> {
             .get::<_, usize>(0))?,
         26
     );
+    assert_eq!(start(&mut db, &pair)?, job);
+    assert_eq!(get(&mut db, &pair)?.status.generation, Some(2));
+    let revised = seal(&mut db, &pair, job, "revised")?;
+    let first = make_batch(&mut db, job, "revised", 0, revised.clone())?;
+    assert!(!first.finished());
+    apply(&mut db, &first)?;
+    let last = make_batch(&mut db, job, "revised", MAX_FINDINGS_PER_APPLY, revised)?;
+    apply(&mut db, &last)?;
+    let refreshed = get(&mut db, &pair)?;
+    assert!(refreshed.status.current);
+    assert_eq!(refreshed.status.completed.unwrap().generation, 2);
+    assert_eq!(refreshed.report.unwrap().followed, 26);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM mismatches", [], |row| row.get::<_, usize>(0))?,
+        26,
+    );
+    Ok(())
+}
+
+#[test]
+fn damaged_partial_comparison_retries_a_fresh_generation_after_reopen() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("damaged-comparison.sqlite3");
+    let mut db = Database::init(&path)?;
+    let movetext = (1..=52)
+        .map(|turn| format!("{turn}. {}", if turn % 2 == 1 { "Nf3 Nf6" } else { "Ng1 Ng8" }))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let pair = Pair {
+        game: game(&db, &movetext)?,
+        repertoire: opening(&db, "Repetition", "white", &["g1f3"])?,
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+    let _enter = runtime.enter();
+    let (shutdown, stop) = tokio::sync::watch::channel(false);
+    let (writer, thread) = crate::writer::Writer::start_joinable(Database::open(&path)?, None, stop)?;
+    let job = start(&mut db, &pair)?;
+    let run = |db: &mut Connection| {
+        let work = job_store::next(db, None, true)?.context("missing comparison turn")?;
+        assert_eq!(work.id, job);
+        crate::jobs::run_feedback_turn_for_test(&path, &writer, &work, deadline(), false)
+    };
+    for _ in 0..3 {
+        run(&mut db)?;
+    }
+    let initial = get(&mut db, &pair)?;
+    assert_eq!(initial.status.completed.as_ref().unwrap().generation, 1);
+    assert!(initial.status.current);
+    let initial_report = serde_json::to_vec(&initial.report.unwrap())?;
+    writer.background_until(deadline(), |db| {
+        assert!(crate::uploads::reclaim_payload(db, &[], 0)?);
+        Ok(())
+    })?;
+
+    change_expected_move(&db, &pair.repertoire, "g1f3", "d2d4")?;
+    assert_eq!(start(&mut db, &pair)?, job);
+    run(&mut db)?;
+    run(&mut db)?;
+    let (payload, offset): (String, usize) = db.query_row(
+        "SELECT game_payload_id,window_offset FROM jobs WHERE id=?1", [job],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(offset, MAX_FINDINGS_PER_APPLY);
+    let observations = |db: &Connection| db.query_row(
+        "SELECT count(*) FROM mismatches WHERE game_id=?1 AND repertoire_id=?2",
+        (&pair.game, &pair.repertoire), |row| row.get::<_, usize>(0),
+    );
+    let accepted_observations = observations(&db)?;
+    assert!(accepted_observations > 0);
+    let interrupted = job_store::next(&mut db, None, true)?.context("missing partial comparison")?;
+    let error = crate::jobs::run_feedback_turn_for_test(&path, &writer, &interrupted, deadline(), true)
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::OperationInterrupted)
+    );
+    assert_eq!(db.query_row(
+        "SELECT status,game_payload_id,window_offset FROM jobs WHERE id=?1", [job],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, usize>(2)?)),
+    )?, ("running".into(), payload.clone(), offset));
+    assert_eq!(get(&mut db, &pair)?.status.generation, Some(2));
+    assert_eq!(job_store::recover_running(&mut db)?, 1);
+    let mut changed = crate::game_payload_store::read_chunk(&db, &payload, 0)?;
+    let original: Report = serde_json::from_slice(&changed)?;
+    let field = b"\"repertoire_revision\":";
+    let digit = changed.windows(field.len()).position(|window| window == field)
+        .context("missing saved repertoire revision")? + field.len();
+    changed[digit] = if changed[digit] == b'1' { b'2' } else { b'1' };
+    assert_ne!(serde_json::from_slice::<Report>(&changed)?.repertoire_revision, original.repertoire_revision);
+    assert_eq!(db.execute(
+        "UPDATE game_payload_chunk SET bytes=?2 WHERE payload=?1 AND ordinal=0",
+        params![payload, changed],
+    )?, 1);
+    change_expected_move(&db, &pair.repertoire, "d2d4", "g1f3")?;
+    assert!(run(&mut db).unwrap_err().to_string().contains("Retry to recompute it"));
+    writer.background_until(deadline(), |db| {
+        assert!(crate::uploads::reclaim_payload(db, &[], 0)?);
+        Ok(())
+    })?;
+    drop(db);
+
+    let mut db = Database::init(&path)?;
+    assert_eq!(job_store::recover_running(&mut db)?, 0);
+    let failed = get(&mut db, &pair)?;
+    assert_eq!(failed.status.state, State::Failed);
+    assert_eq!(failed.status.generation, Some(2));
+    assert_eq!(failed.status.completed.as_ref().unwrap().generation, 1);
+    assert_eq!(serde_json::to_vec(&failed.report.unwrap())?, initial_report);
+    assert_eq!(observations(&db)?, accepted_observations);
+
+    assert_eq!(start(&mut db, &pair)?, job);
+    assert_eq!(get(&mut db, &pair)?.status.generation, Some(3));
+    let writes = db.total_changes();
+    let dataset = db::dataset(&db)?;
+    let replay = request(&mut db, pair.clone(), Request {
+        dataset,
+        revision: failed.status.revision,
+        generation: Some(2),
+    })?;
+    assert_eq!(replay.generation, Some(3));
+    assert_eq!(db.total_changes(), writes);
+    for _ in 0..3 {
+        run(&mut db)?;
+    }
+    let replacement = get(&mut db, &pair)?;
+    assert!(replacement.status.current);
+    assert_eq!(replacement.status.completed.unwrap().generation, 3);
+    assert_eq!(replacement.report.unwrap().differed, 0);
+    assert_eq!(observations(&db)?, accepted_observations);
+    shutdown.send_replace(true);
+    writer.close();
+    thread.join().expect("fixture writer panicked")?;
     Ok(())
 }
 

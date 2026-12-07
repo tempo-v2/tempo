@@ -130,32 +130,29 @@ impl Work {
 fn work(db: &Connection, pair: &Pair) -> Result<Option<Work>> {
     let row = db
         .query_row(
-            "SELECT f.job_id,f.generation,j.status,substr(j.error,1,512),
-                f.completed_generation,f.repertoire_revision,f.comparator_version
-         FROM repertoire_feedback f CROSS JOIN jobs j ON j.id=f.job_id
-         WHERE f.game_id=?1 AND f.repertoire_id=?2",
+            "SELECT job_id,generation,completed_generation,repertoire_revision,comparator_version
+             FROM repertoire_feedback WHERE game_id=?1 AND repertoire_id=?2",
             (&pair.game, &pair.repertoire),
             |row| {
                 Ok((
                     row.get(0)?,
                     row.get(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get(3)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
                     row.get::<_, Option<i64>>(4)?,
-                    row.get::<_, Option<i64>>(5)?,
-                    row.get::<_, Option<i64>>(6)?,
                 ))
             },
         )
         .optional()?;
     row.map(
-        |(job, generation, state, error, completed, repertoire_revision, comparator_version)| {
-            let state = match state.as_str() {
-                "queued" => State::Queued,
-                "running" => State::Running,
-                "failed" => State::Failed,
-                "done" => State::Complete,
-                _ => anyhow::bail!("unknown comparison job status"),
+        |(job, generation, completed, repertoire_revision, comparator_version)| {
+            use job_store::ComparisonState;
+            let (state, error) = job_store::comparison_state(db, job)?;
+            let state = match state {
+                ComparisonState::Queued => State::Queued,
+                ComparisonState::Running => State::Running,
+                ComparisonState::Failed => State::Failed,
+                ComparisonState::Complete => State::Complete,
             };
             let completed = match (completed, repertoire_revision, comparator_version) {
                 (Some(generation), Some(repertoire_revision), Some(comparator_version)) => {
@@ -255,38 +252,37 @@ pub fn request(
 }
 
 fn enqueue(tx: &Transaction<'_>, pair: &Pair, saved: Option<&Work>) -> Result<Option<i64>> {
-    let full: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM jobs INDEXED BY jobs_active_feedback
-         WHERE operation='compare_game' AND status IN ('queued','running') LIMIT 1 OFFSET 3)",
-        [],
-        |row| row.get(0),
-    )?;
-    if full {
+    if !job_store::comparison_capacity(tx)? {
         return Ok(None);
     }
     let generation = match saved {
         Some(saved) => {
-            ensure!(tx.execute(
-                "UPDATE jobs SET status='queued',error=NULL WHERE id=?1 AND status IN ('done','failed')",
+            if !job_store::retry_comparison(tx, saved.job)? {
+                return Ok(None);
+            }
+            // A failed job can resume only while its original checkpoint is usable.
+            if saved.state == State::Failed && !tx.query_row(
+                "SELECT checkpoint_damaged FROM repertoire_feedback WHERE job_id=?1",
                 [saved.job],
-            )? == 1, "comparison job changed");
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Ok(Some(saved.generation));
+            }
             tx.query_row(
-                "UPDATE repertoire_feedback SET generation=generation+1
+                "UPDATE repertoire_feedback SET generation=generation+1,checkpoint_damaged=0
                  WHERE job_id=?1 RETURNING generation",
                 [saved.job],
                 |row| row.get(0),
             )?
         }
         None => {
-            tx.execute(
-                "INSERT INTO jobs(provider,username,operation,status,detector_version)
-                 VALUES ('archive','','compare_game','queued',?1)",
-                [REPERTOIRE_VERSION],
-            )?;
+            let Some(job) = job_store::enqueue_comparison(tx, REPERTOIRE_VERSION)? else {
+                return Ok(None);
+            };
             tx.execute(
                 "INSERT INTO repertoire_feedback(game_id,repertoire_id,job_id,generation)
                  VALUES (?1,?2,?3,1)",
-                params![pair.game, pair.repertoire, tx.last_insert_rowid()],
+                params![pair.game, pair.repertoire, job],
             )?;
             1
         }
@@ -318,7 +314,7 @@ pub fn feed(tx: &Transaction<'_>, pair: &Pair) -> Result<Admission> {
     })
 }
 
-pub fn feed_settled(db: &Connection, pair: &Pair, generation: i64) -> Result<bool> {
+pub fn feed_settled(db: &Transaction<'_>, pair: &Pair, generation: i64) -> Result<bool> {
     let saved = work(db, pair)?.context("missing accepted comparison")?;
     if saved
         .completed
@@ -455,6 +451,45 @@ pub struct Batch {
     prefixes: games::miss_counts::Prefixes,
 }
 
+#[derive(Debug)]
+pub(crate) struct DamagedCheckpoint(anyhow::Error);
+
+impl std::fmt::Display for DamagedCheckpoint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
+    }
+}
+
+impl std::error::Error for DamagedCheckpoint {}
+
+fn validate_report(bytes: &[u8], claim: &Claim, before: usize) -> Result<Report> {
+    ensure!(bytes.len() <= MAX_REPORT_BYTES, "invalid comparison file size");
+    let report: Report = serde_json::from_slice(bytes).context("invalid saved comparison")?;
+    ensure!(
+        report.comparator_version == REPERTOIRE_VERSION
+            && report.pair.game == claim.pair.game
+            && report.pair.repertoire == claim.pair.repertoire
+            && report.decisions.len() <= MAX_DECISIONS
+            && before <= report.decisions.len()
+            && report.decisions.iter().all(|row| row.ply < chess::MAX_PLIES)
+            && report.decisions.windows(2).all(|pair| pair[0].ply < pair[1].ply),
+        "invalid saved comparison basis"
+    );
+    let (mut followed, mut differed, mut unassessed) = (0, 0, 0);
+    for decision in &report.decisions {
+        match decision.outcome {
+            RepertoireOutcome::Followed { .. } => followed += 1,
+            RepertoireOutcome::Differed { .. } => differed += 1,
+            RepertoireOutcome::Unassessed { .. } => unassessed += 1,
+        }
+    }
+    ensure!(
+        (followed, differed, unassessed) == (report.followed, report.differed, report.unassessed),
+        "invalid saved comparison counts"
+    );
+    Ok(report)
+}
+
 impl Batch {
     pub fn decode(
         db: &Connection,
@@ -464,40 +499,7 @@ impl Batch {
         before: usize,
         bytes: Vec<u8>,
     ) -> Result<Self> {
-        ensure!(
-            bytes.len() <= MAX_REPORT_BYTES,
-            "invalid comparison file size"
-        );
-        let report: Report = serde_json::from_slice(&bytes).context("invalid saved comparison")?;
-        ensure!(
-            report.comparator_version == REPERTOIRE_VERSION
-                && report.pair.game == claim.pair.game
-                && report.pair.repertoire == claim.pair.repertoire
-                && report.decisions.len() <= MAX_DECISIONS
-                && before <= report.decisions.len()
-                && report
-                    .decisions
-                    .iter()
-                    .all(|row| row.ply < chess::MAX_PLIES)
-                && report
-                    .decisions
-                    .windows(2)
-                    .all(|pair| pair[0].ply < pair[1].ply),
-            "invalid saved comparison basis"
-        );
-        let (mut followed, mut differed, mut unassessed) = (0, 0, 0);
-        for decision in &report.decisions {
-            match decision.outcome {
-                RepertoireOutcome::Followed { .. } => followed += 1,
-                RepertoireOutcome::Differed { .. } => differed += 1,
-                RepertoireOutcome::Unassessed { .. } => unassessed += 1,
-            }
-        }
-        ensure!(
-            (followed, differed, unassessed)
-                == (report.followed, report.differed, report.unassessed),
-            "invalid saved comparison counts"
-        );
+        let report = validate_report(&bytes, &claim, before).map_err(DamagedCheckpoint)?;
         let through = (before + MAX_FINDINGS_PER_APPLY).min(report.decisions.len());
         let prefixes = games::miss_counts::prefixes(
             db,
@@ -527,28 +529,23 @@ pub fn apply(db: &mut Connection, batch: &Batch) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let before = tx.total_changes();
     let finished = batch.finished();
-    ensure!(
-        tx.execute(
-            "UPDATE jobs SET window_offset=CASE WHEN ?5 THEN 0 ELSE ?6 END,
-                upload_file=CASE WHEN ?5 THEN NULL ELSE upload_file END,
-                detector_game=CASE WHEN ?5 THEN NULL ELSE detector_game END,
-                status=CASE WHEN ?5 THEN 'done' ELSE status END
-         WHERE id=?1 AND detector_game=?2 AND upload_file=?3 AND window_offset=?4
-           AND operation='compare_game' AND status='running' AND detector_version=?7
-           AND EXISTS(SELECT 1 FROM repertoire_feedback WHERE job_id=?1 AND generation=?8)",
-            params![
-                batch.job,
-                batch.claim.pair.game,
-                batch.file,
-                batch.before,
-                finished,
-                batch.through,
-                REPERTOIRE_VERSION,
-                batch.claim.generation
-            ],
-        )? == 1,
-        "comparison checkpoint changed"
-    );
+    let generation: i64 = tx.query_row(
+        "SELECT generation FROM repertoire_feedback WHERE job_id=?1",
+        [batch.job],
+        |row| row.get(0),
+    )?;
+    ensure!(generation == batch.claim.generation, "comparison checkpoint changed");
+    job_store::advance_comparison(
+        &tx,
+        job_store::ComparisonCheckpoint {
+            job: batch.job,
+            game: &batch.claim.pair.game,
+            file: &batch.file,
+            before: batch.before,
+            next: (!finished).then_some(batch.through),
+            version: REPERTOIRE_VERSION,
+        },
+    )?;
     for decision in &batch.report.decisions[batch.before..batch.through] {
         if let RepertoireOutcome::Differed { answer_version, .. } = &decision.outcome {
             write_mismatch(
@@ -591,17 +588,19 @@ pub fn apply(db: &mut Connection, batch: &Batch) -> Result<()> {
     Ok(())
 }
 
-/// A damaged or lost sealed file can be recomputed on explicit retry. The
-/// existing complete result and immutable legacy observations stay available.
-pub fn clear_damaged_checkpoint(db: &Connection, job: i64, file: &str) -> Result<()> {
+/// Settle the damaged generation before a retry can start a replacement.
+/// Prior completed reports and accepted mismatch observations remain available.
+pub fn fail_damaged_checkpoint(db: &mut Connection, job: i64, generation: i64, file: &str) -> Result<()> {
+    let tx = db.transaction_with_behavior(Immediate)?;
     ensure!(
-        db.execute(
-            "UPDATE jobs SET upload_file=NULL,detector_game=NULL,window_offset=0
-         WHERE id=?1 AND upload_file=?2 AND status='running' AND operation='compare_game'",
-            (job, file),
+        tx.execute(
+            "UPDATE repertoire_feedback SET checkpoint_damaged=1 WHERE job_id=?1 AND generation=?2",
+            (job, generation),
         )? == 1,
-        "comparison checkpoint changed"
+        "comparison generation changed"
     );
+    job_store::fail_damaged_comparison(&tx, job, file)?;
+    tx.commit()?;
     Ok(())
 }
 

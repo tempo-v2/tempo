@@ -17,29 +17,14 @@ struct Fixture {
     work: i64,
 }
 
-fn assess(db: &Connection, assessment: Assessment, now: i64) -> Result<()> {
+fn assess(db: &Connection, assessment: &Assessment, now: i64) -> Result<study::RepeatDisposition> {
     let schedule = learning::schedule(
         assessment.rating,
         db::prior_review(db, &assessment.card)?,
         now,
     )?;
     db::save_review(db, &assessment.card, now, schedule)?;
-    let receipt = study::AnswerReceipt::Versioned {
-        v1: study::AnswerResultV1 {
-            feedback_title: None,
-            action: assessment.action,
-            rating: assessment.rating,
-            repeat: study::RepeatDisposition::None,
-            answers: assessment.answers,
-        },
-    };
-    ensure!(
-        db.execute(
-            "UPDATE attempts SET result=?2 WHERE id=?1 AND result IS NULL",
-            (assessment.attempt, serde_json::to_string(&receipt)?)
-        )? == 1
-    );
-    Ok(())
+    Ok(study::RepeatDisposition::None)
 }
 
 impl Fixture {
@@ -132,7 +117,20 @@ impl Fixture {
 
     fn command(&mut self, input: Value) -> Result<Applied> {
         let tx = self.db.transaction_with_behavior(Immediate)?;
-        let applied = apply(&tx, serde_json::from_value(input)?, self.now, assess, None)?;
+        let applied = match apply(&tx, serde_json::from_value(input)?, self.now, None)? {
+            Transition::Replay(reply) => Applied {
+                reply,
+                finished: None,
+            },
+            Transition::Pending(pending) => {
+                let repeat = pending
+                    .assessment
+                    .as_ref()
+                    .map(|assessment| assess(&tx, assessment, self.now))
+                    .transpose()?;
+                finalize(&tx, pending, repeat)?
+            }
+        };
         tx.commit()?;
         Ok(applied)
     }
@@ -726,28 +724,85 @@ fn adapter_commands_are_independent_of_selection_and_generation_storage() -> Res
 }
 
 #[test]
-fn assessment_failure_rolls_back_session_receipt_coverage_and_learning() -> Result<()> {
-    fn reject(db: &Connection, assessment: Assessment, now: i64) -> Result<()> {
-        assess(db, assessment, now)?;
-        anyhow::bail!("acceptance failed after Learning write")
-    }
-    let mut f = Fixture::new()?;
-    let cards = f.route(&GP)?;
-    let first = f.start(&cards[3])?;
-    let before = f.schedules()?;
-    let command: Command = serde_json::from_value(f.input(&first, json!({"kind":"reveal"})))?;
-    {
-        let tx = f.db.transaction_with_behavior(Immediate)?;
-        assert!(apply(&tx, command, f.now, reject, None).is_err());
-    }
-    assert_eq!(before, f.schedules()?);
-    assert_eq!(f.count("opening_session_receipt")?, 0);
-    assert_eq!(f.count("opening_session_coverage")?, 0);
-    assert_eq!(f.assessments()?, 0);
+fn opening_adapter_stages_assessment_without_writing_learning_or_queue() -> Result<()> {
+    use AuthAction::{Delete, Insert, Read, Select, Update};
+
+    let mut fixture = Fixture::new()?;
+    let cards = fixture.route(&["e2e4"])?;
+    let issued = fixture.start(&cards[0])?;
+    let input = fixture.input(&issued, json!({"kind":"play","movement":"e2e4"}));
+    let before = fixture.schedules()?;
+    let tx = fixture.db.transaction_with_behavior(Immediate)?;
+    tx.flush_prepared_statement_cache();
+    tx.authorizer(Some(|event: AuthContext<'_>| {
+        let allowed = match event.action {
+            Read { table_name, .. } => matches!(
+                table_name,
+                "metadata"
+                    | "cards"
+                    | "active_cards"
+                    | "active_opening_position"
+                    | "opening_catalog_head"
+                    | "opening_catalog_reply"
+                    | "current_opening_catalog_reply"
+                    | "learning"
+                    | "attempts"
+                    | "opening_session_current"
+                    | "opening_session_run"
+                    | "opening_session_receipt"
+                    | "opening_command_archive"
+                    | "opening_session_coverage"
+            ),
+            Insert {
+                table_name: "opening_session_coverage",
+            }
+            | AuthAction::Function {
+                function_name: "coalesce" | "octet_length" | "length",
+            }
+            | Select => true,
+            _ => false,
+        };
+        if allowed {
+            Authorization::Allow
+        } else {
+            eprintln!("Unexpected staged Study SQL capability: {event:?}");
+            Authorization::Deny
+        }
+    }));
+    let staged = apply(&tx, serde_json::from_value(input)?, fixture.now, None);
+    tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    let Transition::Pending(pending) = staged? else {
+        panic!("expected an unaccepted transition");
+    };
+    let assessment = pending.assessment.as_ref().expect("target assessment");
+    assert_eq!(assessment.card, cards[0]);
+    assert_eq!(assessment.work, Some(fixture.work));
+    assert!(matches!(assessment.rating, Rating::Good));
+    tx.flush_prepared_statement_cache();
+    let repeat = assess(&tx, assessment, fixture.now)?;
+    tx.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        Insert {
+            table_name: "opening_session_receipt",
+        }
+        | Update {
+            table_name: "attempts" | "opening_session_run",
+            ..
+        } => Authorization::Allow,
+        Insert { .. } | Update { .. } | Delete { .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    let applied = finalize(&tx, pending, Some(repeat))?;
+    assert_eq!(applied.finished, Some((fixture.work, true)));
     assert_eq!(
-        serde_json::to_value(current_at(&f.db, f.now)?.unwrap())?,
-        first
+        applied.reply["view"]["opening"]["feedback"]["rating"],
+        "Good"
     );
+    tx.commit()?;
+    fixture
+        .db
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert_ne!(fixture.schedules()?, before);
+    assert_eq!(fixture.assessments()?, 1);
     Ok(())
 }
 

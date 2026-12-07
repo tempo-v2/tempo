@@ -21,6 +21,8 @@ mod game_feedback;
 mod game_ir;
 mod game_mates;
 mod game_opening_review;
+mod game_payload_migration;
+mod game_payload_store;
 mod game_pipeline;
 mod games;
 mod gap_edit;
@@ -28,6 +30,7 @@ mod gap_pgn;
 mod http_analysis;
 mod job_store;
 mod jobs;
+mod json_view;
 mod learning;
 mod legacy;
 mod lichess_catalog;
@@ -40,6 +43,7 @@ mod opening_catalog;
 mod opening_edit;
 mod opening_engine;
 mod opening_line;
+mod opening_learning_store;
 mod opening_maia;
 mod opening_patterns;
 mod opening_study_branches;
@@ -70,12 +74,10 @@ mod scanner;
 mod study;
 mod study_card_actions;
 mod study_store;
-mod study_summary;
-mod study_summary_store;
 mod tactic_audit;
 mod tactic_capture;
-mod tactic_import;
 mod tactic_evidence;
+mod tactic_import;
 mod tactic_qualification;
 mod tactic_worker_protocol;
 mod tactic_worker_socket;
@@ -129,6 +131,14 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Some(rejection) = self.0.downcast_ref::<axum::extract::rejection::JsonRejection>() {
+            return (rejection.status(), rejection.body_text()).into_response();
+        }
+        if let Some(conflict) = self.0.downcast_ref::<queue_store::SettingsConflict>() {
+            return (StatusCode::CONFLICT, Json(json!({
+                "code":"daily_queue_settings_conflict", "error":conflict.to_string(), "current":conflict.0
+            }))).into_response();
+        }
         if let Some(error) = self.0.downcast_ref::<study_card_actions::Rejected>() {
             let (activity, authorization) = match error {
                 study_card_actions::Rejected::Blind(activity, token) => {
@@ -377,6 +387,15 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self.0.is::<application::StudyPreparationUnavailable>() {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "code":"study_preparation_unavailable", "error":self.0.to_string()
+                })),
+            )
+                .into_response();
+        }
         if self.0.is::<review::Preparing>() {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -386,7 +405,7 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
-        if self.0.is::<games::DatasetChanged>() {
+        if self.0.is::<games::DatasetChanged>() || self.0.is::<job_store::UploadDatasetChanged>() {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"code":"game_dataset_changed","error":self.0.to_string()})),
@@ -400,9 +419,15 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
-        let unavailable = self.0.downcast_ref::<optional_read::Unavailable>()
+        let unavailable = self
+            .0
+            .downcast_ref::<optional_read::Unavailable>()
             .map(ToString::to_string)
-            .or_else(|| self.0.downcast_ref::<catalog::RouteUnavailable>().map(ToString::to_string));
+            .or_else(|| {
+                self.0
+                    .downcast_ref::<catalog::RouteUnavailable>()
+                    .map(ToString::to_string)
+            });
         if let Some(unavailable) = unavailable {
             return self.read_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -424,6 +449,22 @@ impl IntoResponse for ApiError {
                 Json(json!({"code":"comparison_queue_full","error":self.0.to_string()})),
             )
                 .into_response();
+        }
+        if self.0.is::<job_store::UploadIdentityRequired>() {
+            return (StatusCode::BAD_REQUEST, Json(json!({
+                "code":"game_upload_identity_required", "error":self.0.to_string()
+            }))).into_response();
+        }
+        if self.0.is::<job_store::UploadConflict>() {
+            return (StatusCode::CONFLICT, Json(json!({
+                "code":"game_upload_conflict", "error":self.0.to_string()
+            }))).into_response();
+        }
+        if let Some(rejection) = self.0.downcast_ref::<job_store::ConfirmedUploadRejection>() {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
+                "code":"game_upload_payload_rejected", "error":rejection.to_string(),
+                "dataset":rejection.dataset(), "request":rejection.request(),
+            }))).into_response();
         }
         if self.0.is::<jobs::WorkerUnavailable>() {
             return (
@@ -484,19 +525,102 @@ impl IntoResponse for ApiError {
     }
 }
 
-async fn prepare<T: Send + 'static>(
+async fn prepare_before<T: Send + 'static>(
     slots: &Arc<Semaphore>,
     busy: fn() -> ApiError,
-    work: impl FnOnce() -> Result<T> + Send + 'static,
+    deadline: Instant,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    work: impl FnOnce(Arc<dyn Fn() -> bool + Send + Sync>) -> Result<T> + Send + 'static,
 ) -> Result<T, ApiError> {
+    prepare_controlled_before(slots, busy, deadline, shutdown, move |stop, _| work(stop)).await
+}
+
+async fn prepare_controlled_before<T: Send + 'static>(
+    slots: &Arc<Semaphore>,
+    busy: fn() -> ApiError,
+    deadline: Instant,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    work: impl FnOnce(
+        Arc<dyn Fn() -> bool + Send + Sync>,
+        &std::sync::atomic::AtomicBool,
+    ) -> Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Cancel {
+        flag: Arc<AtomicBool>,
+        task: tokio::task::AbortHandle,
+    }
+
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.flag.store(true, Ordering::Relaxed);
+            self.task.abort();
+        }
+    }
+
     let permit = slots.clone().try_acquire_owned().map_err(|_| busy())?;
+    let flag = Arc::new(AtomicBool::new(false));
+    let worker_flag = flag.clone();
+    let worker_shutdown = shutdown.clone();
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        let cancellation = worker_flag.clone();
+        let stopped = Arc::new(move || {
+            cancellation.load(Ordering::Relaxed)
+                || Instant::now() >= deadline
+                || worker_shutdown.as_ref().is_some_and(|signal| *signal.borrow())
+        });
+        if stopped() {
+            return Err(busy());
+        }
+        let result = work(stopped.clone(), &worker_flag);
+        if stopped() {
+            return Err(busy());
+        }
+        result.map_err(ApiError)
+    });
+    let _cancel = Cancel {
+        flag,
+        task: task.abort_handle(),
+    };
+    tokio::select! {
+        result = tokio::time::timeout_at(deadline.into(), task) => result
+            .map_err(|_| busy())?
+            .map_err(|error| ApiError(error.into()))?,
+        () = async {
+            if let Some(mut stop) = shutdown
+                && stop.wait_for(|stopping| *stopping).await.is_ok()
+            {
+                return;
+            }
+            std::future::pending::<()>().await;
+        } => Err(busy()),
+    }
+}
+
+// Once a blocking delivery starts, its writer claims resolve through the
+// original command. Only dispatch itself can be abandoned by this waiter.
+async fn dispatch_before<T: Send + 'static>(
+    deadline: Instant,
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    let (start, started) = tokio::sync::oneshot::channel();
+    let mut started = started;
+    let task = tokio::task::spawn_blocking(move || {
+        if start.send(()).is_err() || Instant::now() >= deadline {
+            return Err(writer::Unavailable.into());
+        }
         work()
     });
-    tokio::time::timeout(std::time::Duration::from_secs(10), task)
-        .await
-        .map_err(|_| busy())?
+    if tokio::time::timeout_at(deadline.into(), &mut started).await.is_err() {
+        started.close();
+        if started.try_recv().is_err() {
+            task.abort();
+            return Err(ApiError(writer::Unavailable.into()));
+        }
+    }
+    task.await
         .map_err(|error| ApiError(error.into()))?
         .map_err(ApiError)
 }
@@ -652,6 +776,7 @@ const PGN_BODY_LIMIT: usize = uploads::MAX_PGN * 2 + 4096;
 const TACTIC_PGN_BODY_LIMIT: usize = tactic_import::MAX_PGN + 4096;
 
 async fn preview_opening(request: Request) -> Response {
+    let shutdown = request.extensions().get::<PreviewShutdown>().cloned();
     let deadline = Instant::now() + PGN_DEADLINE;
     let Ok(permit) = OPENING_PREVIEW.try_acquire() else {
         return ApiError(optional_read::Unavailable.into()).into_response();
@@ -661,7 +786,7 @@ async fn preview_opening(request: Request) -> Response {
         Err(error) => return error.into_response(),
     };
     let runtime = tokio::runtime::Handle::current();
-    let reply = run_preview(permit, deadline, move || {
+    let reply = run_preview(permit, deadline, shutdown, move |cancelled| {
         // The bounded body is already in memory. Decode it on the preview worker.
         let Json(input) = match runtime.block_on(Json::<PgnInput>::from_request(request, &())) {
             Ok(input) => input,
@@ -672,6 +797,7 @@ async fn preview_opening(request: Request) -> Response {
         let route = chess::preview_pgn(PreviewInput {
             bytes: input.pgn.as_bytes(),
             deadline,
+            cancelled: Some(cancelled),
         })?;
         Ok(Json(route).into_response())
     })
@@ -682,33 +808,72 @@ async fn preview_opening(request: Request) -> Response {
 struct PreviewInput<'a> {
     bytes: &'a [u8],
     deadline: Instant,
+    cancelled: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 impl Read for PreviewInput<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if Instant::now() >= self.deadline {
+        if Instant::now() >= self.deadline
+            || self.cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
             return Err(io::ErrorKind::TimedOut.into());
         }
         self.bytes.read(buffer)
     }
 }
 
+#[derive(Clone)]
+struct PreviewShutdown(tokio::sync::watch::Receiver<bool>);
+
 async fn run_preview<T: Send + 'static>(
     permit: SemaphorePermit<'static>,
     deadline: Instant,
-    parse: impl FnOnce() -> Result<T> + Send + 'static,
+    shutdown: Option<PreviewShutdown>,
+    parse: impl FnOnce(&std::sync::atomic::AtomicBool) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Cancel {
+        flag: Arc<AtomicBool>,
+        task: tokio::task::AbortHandle,
+    }
+
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.flag.store(true, Ordering::Relaxed);
+            self.task.abort();
+        }
+    }
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let worker_flag = flag.clone();
+    let worker_shutdown = shutdown.clone();
     let task = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        ensure!(Instant::now() < deadline, optional_read::Unavailable);
-        let result = parse();
-        ensure!(Instant::now() < deadline, optional_read::Unavailable);
+        let stopped = || {
+            worker_flag.load(Ordering::Relaxed)
+                || Instant::now() >= deadline
+                || worker_shutdown.as_ref().is_some_and(|stop| *stop.0.borrow())
+        };
+        ensure!(!stopped(), optional_read::Unavailable);
+        let result = parse(&worker_flag);
+        ensure!(!stopped(), optional_read::Unavailable);
         result
     });
-    tokio::time::timeout_at(deadline.into(), task)
-        .await
-        .map_err(|_| optional_read::Unavailable)?
-        .map_err(|_| optional_read::Unavailable)?
+    let _cancel = Cancel { flag, task: task.abort_handle() };
+    tokio::select! {
+        result = tokio::time::timeout_at(deadline.into(), task) => result
+            .map_err(|_| optional_read::Unavailable)?
+            .map_err(|_| optional_read::Unavailable)?,
+        () = async {
+            if let Some(PreviewShutdown(mut stop)) = shutdown
+                && stop.wait_for(|stopping| *stopping).await.is_ok()
+            {
+                return;
+            }
+            std::future::pending::<()>().await;
+        } => Err(optional_read::Unavailable.into()),
+    }
 }
 
 async fn tactics(State(api): State<application::Tactics>, Query(q): Query<Page>) -> ViewResult {
@@ -718,6 +883,7 @@ async fn tactics(State(api): State<application::Tactics>, Query(q): Query<Page>)
 struct PgnReceiveDeadline(Instant);
 
 async fn puzzle_import_options(request: Request) -> Response {
+    let shutdown = request.extensions().get::<PreviewShutdown>().cloned();
     let deadline = Instant::now() + PGN_DEADLINE;
     let Ok(permit) = TACTIC_IMPORT_PREVIEW.try_acquire() else {
         return ApiError(optional_read::Unavailable.into()).into_response();
@@ -727,7 +893,7 @@ async fn puzzle_import_options(request: Request) -> Response {
         Err(error) => return error.into_response(),
     };
     let runtime = tokio::runtime::Handle::current();
-    let reply = run_preview(permit, deadline, move || {
+    let reply = run_preview(permit, deadline, shutdown, move |cancelled| {
         let Json(input) = match runtime.block_on(Json::<tactic_import::PreviewInput>::from_request(
             request,
             &(),
@@ -737,12 +903,13 @@ async fn puzzle_import_options(request: Request) -> Response {
         };
         tactic_import::ensure_pgn_size(&input.source.pgn)?;
         if input.include_starts {
-            return Ok(Json(tactic_import::start_options(&input.source, deadline)?).into_response());
+            return Ok(Json(tactic_import::start_options(&input.source, deadline, cancelled)?).into_response());
         }
         let options = tactic_import::options(
             PreviewInput {
                 bytes: input.source.pgn.as_bytes(),
                 deadline,
+                cancelled: Some(cancelled),
             },
             input.source.puzzle_url.as_deref(),
         )?;
@@ -1025,15 +1192,41 @@ async fn start_job(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GamesUpload {
+    dataset: Option<String>,
+    request: Option<String>,
     username: String,
     pgn: String,
 }
 
+impl GamesUpload {
+    fn decode(bytes: &[u8], stopped: &dyn Fn() -> bool) -> Result<Self> {
+        ensure!(!stopped(), uploads::Unavailable);
+        // serde's slice decoder is a synchronous, size-bounded step. The
+        // upload's physical preparation permit remains owned until it exits.
+        let decoded = Json::<Self>::from_bytes(bytes);
+        ensure!(!stopped(), uploads::Unavailable);
+        Ok(decoded?.0)
+    }
+}
+
 async fn upload_games(
     State(api): State<application::UploadGames>,
-    Json(input): Json<GamesUpload>,
-) -> ApiResult {
-    api.upload_games(input).await
+    Extension(PgnReceiveDeadline(deadline)): Extension<PgnReceiveDeadline>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<mime::Mime>().ok());
+    let is_json = content_type.is_some_and(|content_type| {
+        content_type.type_() == mime::APPLICATION
+            && (content_type.subtype() == mime::JSON || content_type.suffix() == Some(mime::JSON))
+    });
+    if !is_json {
+        return axum::extract::rejection::MissingJsonContentType::default().into_response();
+    }
+    api.upload_games(body, deadline).await.into_response()
 }
 async fn retry_job(
     State(api): State<application::RetryJob>,
@@ -1494,38 +1687,54 @@ fn start_study_preparation(
     plan_db: PathBuf,
     plan_writer: writer::Writer,
     mut plan_shutdown: tokio::sync::watch::Receiver<bool>,
+    completion: tokio::sync::watch::Sender<()>,
 ) -> io::Result<std::thread::JoinHandle<Result<()>>> {
     let plan_runtime = tokio::runtime::Handle::current();
     std::thread::Builder::new()
         .name("tempo-prepare-study".into())
         .spawn(move || -> Result<()> {
+            let _completion = completion;
             let _runtime = plan_runtime.enter();
-            while !*plan_shutdown.borrow() {
-                let retry = Duration::from_secs(2);
-                let stop = plan_shutdown.clone();
-                match plan_writer.recovery_until(
-                    Instant::now() + retry,
-                    &plan_shutdown,
-                    move |db| queue_store::seed_batch_until(db, &stop),
-                ) {
-                    Ok(true) => break,
-                    Ok(false) => {}
-                    Err(error) if *plan_shutdown.borrow() => {
-                        return if error.is::<writer::Unavailable>() {
-                            Ok(())
-                        } else {
-                            Err(error).context("Study seed failed while stopping")
-                        };
-                    }
-                    Err(error) => {
-                        eprintln!("Study queue preparation failed: {error:#}");
-                        plan_runtime.block_on(async {
-                            let _ = tokio::time::timeout(retry, plan_shutdown.changed()).await;
-                        });
+            let shutdown_for_report = plan_shutdown.clone();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                while !*plan_shutdown.borrow() {
+                    let retry = Duration::from_secs(2);
+                    let stop = plan_shutdown.clone();
+                    match plan_writer.recovery_until(
+                        Instant::now() + retry,
+                        &plan_shutdown,
+                        move |db| queue_store::seed_batch_until(db, &stop),
+                    ) {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(error) if *plan_shutdown.borrow() => {
+                            return if error.is::<writer::Unavailable>() {
+                                Ok(())
+                            } else {
+                                Err(error).context("Study seed failed while stopping")
+                            };
+                        }
+                        Err(error) => {
+                            eprintln!("Study queue preparation failed: {error:#}");
+                            plan_runtime.block_on(async {
+                                let _ = tokio::time::timeout(retry, plan_shutdown.changed()).await;
+                            });
+                        }
                     }
                 }
+                daily_store::run(&plan_db, plan_writer, plan_shutdown)
+            }));
+            if !*shutdown_for_report.borrow() {
+                match &result {
+                    Ok(Ok(())) => eprintln!("Study preparation worker returned while serving"),
+                    Ok(Err(error)) => eprintln!("Study preparation worker failed while serving: {error:#}"),
+                    Err(_) => eprintln!("Study preparation worker panicked while serving"),
+                }
             }
-            daily_store::run(&plan_db, plan_writer, plan_shutdown)
+            match result {
+                Ok(result) => result,
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
         })
 }
 
@@ -1583,6 +1792,7 @@ async fn serve_on(
         PathBuf,
         writer::Writer,
         tokio::sync::watch::Receiver<bool>,
+        tokio::sync::watch::Sender<()>,
     ) -> io::Result<std::thread::JoinHandle<Result<()>>>,
 ) -> Result<()> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/dist");
@@ -1600,6 +1810,9 @@ async fn serve_on(
     };
     // Fence the previous worker before any schema or data writes.
     let database_lock = lock_database(&db)?;
+    // A writer failure can release its descriptor before the other owners
+    // finish. Keep the same lock until the service has drained them all.
+    let _shutdown_lock = database_lock.try_clone()?;
     let connection = Database::init(&db)?;
     let explorer = match registered_explorer(&db, &connection) {
         Ok(endpoint) => Some(endpoint),
@@ -1611,7 +1824,13 @@ async fn serve_on(
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let (writer, writer_thread) =
         writer::Writer::start_joinable(connection, Some(database_lock), shutdown.subscribe())?;
-    let preparation = match start_preparation(db.clone(), writer.clone(), shutdown.subscribe()) {
+    let (preparation_complete, preparation_state) = tokio::sync::watch::channel(());
+    let preparation = match start_preparation(
+        db.clone(),
+        writer.clone(),
+        shutdown.subscribe(),
+        preparation_complete,
+    ) {
         Ok(worker) => Some(worker),
         Err(error) => {
             eprintln!("Could not start Study queue preparation: {error}");
@@ -1625,7 +1844,7 @@ async fn serve_on(
             None
         }
     };
-    let (staging, cleaner) = match uploads::Staging::start_joinable(&db, shutdown.subscribe()) {
+    let (staging, cleaner) = match uploads::Staging::start_joinable(&db, writer.clone(), shutdown.subscribe()) {
         Ok((staging, cleaner)) => (Some(staging), Some(cleaner)),
         Err(error) => {
             eprintln!("Could not start Games staging: {error:#}");
@@ -1692,7 +1911,7 @@ async fn serve_on(
         Some(RunningGames { ready, thread }) => (runtime.with_games_worker(ready), Some(thread)),
         None => (runtime, None),
     };
-    let upload_staging = runtime.drain_game_uploads();
+    let runtime = runtime.with_study_preparation(preparation_state);
     let runtime = Arc::new(runtime);
     let desktop_stop = shutdown.subscribe();
     let private_stop = shutdown.subscribe();
@@ -1702,13 +1921,27 @@ async fn serve_on(
     let desktop = axum::serve(listener, desktop_routes)
         .with_graceful_shutdown(wait_for_shutdown(desktop_stop));
     println!("Tempo at http://127.0.0.1:{port}");
-    let served = tokio::try_join!(
-        async { desktop.await },
+    let mut writer_completion = writer.completion();
+    let mut writer_exited = false;
+    let initiate_shutdown = || {
+        if !*shutdown.borrow() {
+            shutdown.send_replace(true);
+            if let Some(wake) = &edit_wake {
+                wake.notify();
+            }
+        }
+    };
+    let (served, (), ()) = tokio::join!(
+        async {
+            let result = desktop.await;
+            initiate_shutdown();
+            result
+        },
         async {
             if let Some((listener, access)) = private
                 && let Err(error) = axum::serve(
                     listener,
-                    private_router(&path, access, runtime).layer(middleware::from_fn_with_state(
+                    private_router(&path, access, runtime.clone()).layer(middleware::from_fn_with_state(
                         private_stop.clone(),
                         bound_shutdown_body,
                     )),
@@ -1718,29 +1951,28 @@ async fn serve_on(
             {
                 eprintln!("Lean private web listener stopped: {error}");
             }
-            Ok::<_, io::Error>(())
         },
         async {
-            stop.await;
-            shutdown.send_replace(true);
-            if let Some(wake) = &edit_wake {
-                wake.notify();
+            tokio::select! {
+                () = stop => {},
+                () = wait_for_shutdown(shutdown.subscribe()) => {},
+                _ = writer_completion.changed() => {
+                    writer_exited = true;
+                    match *writer_completion.borrow() {
+                        Some(writer::WriterExit::Returned) => eprintln!("Tempo writer returned while serving"),
+                        Some(writer::WriterExit::Panicked) => eprintln!("Tempo writer panicked while serving"),
+                        None => eprintln!("Tempo writer stopped reporting completion while serving"),
+                    }
+                }
             }
-            Ok::<_, io::Error>(())
+            initiate_shutdown();
         }
     );
-    if !*shutdown.borrow() {
-        shutdown.send_replace(true);
-        if let Some(wake) = edit_wake {
-            wake.notify();
-        }
-    }
-    upload_staging.await;
     let tactic_stopped = match tactic_handoff {
         Some(handoff) => handoff.join().await,
         None => Ok(()),
     };
-    tokio::task::spawn_blocking(move || {
+    let mut failed = tokio::task::spawn_blocking(move || {
         let mut failed = Vec::new();
         for thread in [
             recovery,
@@ -1766,24 +1998,51 @@ async fn serve_on(
                 Err(_) => failed.push(format!("{name} panicked")),
             }
         }
-        writer.close();
-        match writer_thread.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => failed.push(format!("tempo-writer: {error:#}")),
-            Err(_) => failed.push("tempo-writer panicked".into()),
-        }
-        ensure!(
-            failed.is_empty(),
-            "Workers failed during shutdown: {}",
-            failed.join(", ")
-        );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
+        failed
+    }).await?;
+    match close_writer_after_http_work(&runtime, writer, writer_thread).await {
+        Ok(()) if writer_exited => failed.push("tempo-writer exited while serving".into()),
+        Ok(()) => {}
+        Err(error) => failed.push(format!("{error:#}")),
+    }
+    ensure!(
+        failed.is_empty(),
+        "Workers failed during shutdown: {}",
+        failed.join(", ")
+    );
     tactic_stopped.context("Tactic handoff failed during shutdown")?;
     served?;
     println!("Tempo stopped cleanly");
     Ok(())
+}
+
+async fn close_writer_after_http_work(
+    runtime: &Runtime,
+    writer: writer::Writer,
+    writer_thread: std::thread::JoinHandle<Result<()>>,
+) -> Result<()> {
+    // Both listeners have stopped. Keep the writer and database lock alive
+    // until detached blocking work and process reapers release their slots.
+    tokio::join!(
+        runtime.drain_game_uploads(),
+        runtime.drain_content_preparation(),
+        optional_read::drain(),
+        coverage::drain(),
+        gap_edit::drain(),
+        opening_maia::drain(),
+        explorer_provider::drain_credentials(),
+        async {
+            let _opening = OPENING_PREVIEW.acquire().await;
+            let _tactic = TACTIC_IMPORT_PREVIEW.acquire().await;
+        },
+    );
+    tokio::task::spawn_blocking(move || {
+        writer.close();
+        match writer_thread.join() {
+            Ok(result) => result.context("tempo-writer"),
+            Err(_) => anyhow::bail!("tempo-writer panicked"),
+        }
+    }).await?
 }
 
 async fn wait_for_shutdown(mut signal: tokio::sync::watch::Receiver<bool>) {
@@ -1797,7 +2056,8 @@ async fn bound_shutdown_body(
     request: Request,
     next: Next,
 ) -> Response {
-    let (parts, inner) = request.into_parts();
+    let (mut parts, inner) = request.into_parts();
+    parts.extensions.insert(PreviewShutdown(stop.clone()));
     let body = ShutdownBody {
         inner,
         deadline: Box::pin(async move {
@@ -1895,6 +2155,7 @@ fn private_router(path: &Path, access: private_web::Access, app: App) -> Router 
 }
 
 fn browser_routes(app: &App) -> Router<App> {
+    let preparation = app.study_preparation();
     Router::new()
         .merge(drill::routes())
         .route("/api/openings/repertoires", get(repertoires))
@@ -1904,7 +2165,16 @@ fn browser_routes(app: &App) -> Router<App> {
         )
         .route(
             "/api/health",
-            get(|| async { Json(json!({"status":"ready","profile":"lean"})) }),
+            get(move || {
+                let unavailable = preparation.as_ref().is_some_and(|signal| signal.has_changed().is_err());
+                async move {
+                    let mut health = json!({"status":"ready","profile":"lean"});
+                    if unavailable {
+                        health["study_preparation"] = json!("unavailable");
+                    }
+                    Json(health)
+                }
+            }),
         )
         .route("/api/tactics", get(tactics))
         .route("/api/context", get(application_context))
@@ -2012,7 +2282,6 @@ fn browser_routes(app: &App) -> Router<App> {
             "/api/coverage/variants/save",
             post(http_analysis::save_variant).layer(DefaultBodyLimit::max(128 * 1024)),
         )
-        .route("/api/coverage/{id}", get(http_analysis::coverage_report))
         .route("/api/coverage/{id}/gaps", get(http_analysis::coverage_gaps))
         .route(
             "/api/coverage/{id}/studied",
@@ -2227,10 +2496,10 @@ async fn print_tactic_audit(path: &str, after: &str) -> Result<()> {
 async fn import_tactic_file(path: &Path, input: String) -> Result<String> {
     let started = Instant::now();
     let verification_deadline = (started + tactic_import::VERIFICATION_TIME).into();
-    let parsed = application::prepare_tactic(verification_deadline, move || {
+    let parsed = application::prepare_tactic(verification_deadline, None, move |_, cancelled| {
         let parse = || {
             let bytes = bounded_file(&input, TACTIC_PGN_BODY_LIMIT)?;
-            tactic_import::parse(serde_json::from_slice(&bytes)?, true)
+            tactic_import::parse_before(serde_json::from_slice(&bytes)?, true, Some(verification_deadline.into_std()), Some(cancelled))
         };
         Ok(parse().map_err(tactic_import::Rejection::invalid)?)
     })
@@ -2240,9 +2509,9 @@ async fn import_tactic_file(path: &Path, input: String) -> Result<String> {
     let decision = parsed
         .check(endpoint.as_ref(), verification_deadline)
         .await?;
-    let prepared = application::prepare_tactic(verification_deadline, move || {
+    let prepared = application::prepare_tactic(verification_deadline, None, move |stopped, _| {
         Ok(parsed
-            .prepared(decision, None)
+            .prepared_before(decision, None, &*stopped)
             .map_err(tactic_import::Rejection::invalid)?)
     })
     .await
@@ -2533,7 +2802,7 @@ mod preview_tests {
             async {
                 let _ = stopping.await;
             },
-            |_, _, _| {
+            |_, _, _, _| {
                 Err(io::Error::other(
                     "injected Study preparation thread failure",
                 ))
@@ -2550,7 +2819,7 @@ mod preview_tests {
                 .error_for_status()?
                 .json::<Value>()
                 .await?;
-            assert_eq!(health, json!({"status":"ready","profile":"lean"}));
+            assert_eq!(health, json!({"status":"ready","profile":"lean","study_preparation":"unavailable"}));
             let context = client
                 .get(format!("{origin}/api/context"))
                 .send()
@@ -2565,7 +2834,7 @@ mod preview_tests {
                 .send()
                 .await?;
             assert_eq!(next.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(next.json::<Value>().await?["code"], "study_preparing");
+            assert_eq!(next.json::<Value>().await?["code"], "study_preparation_unavailable");
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -2573,6 +2842,212 @@ mod preview_tests {
         let stopped = tokio::time::timeout(Duration::from_secs(8), server).await??;
         result?;
         stopped
+    }
+
+    #[tokio::test]
+    async fn study_preparation_exit_is_reported_while_other_endpoints_stay_available() -> Result<()> {
+        let _admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("study.sqlite3");
+        let dataset = db::dataset(&Database::init(&database)?)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let (stop, stopping) = oneshot::channel();
+        let (exit, exiting) = std::sync::mpsc::channel();
+        let server = tokio::spawn(serve_on(database, listener, None, true, async {
+            let _ = stopping.await;
+        }, |_, _, _, completion| {
+            std::thread::Builder::new().spawn(move || {
+                let _completion = completion;
+                let _ = exiting.recv();
+                Ok(())
+            })
+        }));
+        let result = async {
+            let client = reqwest::Client::new();
+            let health = async || -> Result<Value> {
+                Ok(client.get(format!("{origin}/api/health")).send().await?.json().await?)
+            };
+            assert_eq!(health().await?, json!({"status":"ready","profile":"lean"}));
+            exit.send(())?;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while health().await?["study_preparation"] != "unavailable" {
+                    tokio::task::yield_now().await;
+                }
+                Ok::<_, anyhow::Error>(())
+            }).await??;
+            let context: Value = client.get(format!("{origin}/api/context")).send().await?.json().await?;
+            assert_eq!(context["dataset"], dataset);
+            let next = client.post(format!("{origin}/api/study/next"))
+                .json(&json!({"dataset":dataset}))
+                .send().await?;
+            assert_eq!(next.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(next.json::<Value>().await?["code"], "study_preparation_unavailable");
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        let _ = exit.send(());
+        let _ = stop.send(());
+        let stopped = tokio::time::timeout(Duration::from_secs(8), server).await??;
+        result?;
+        stopped
+    }
+
+    #[tokio::test]
+    async fn study_addition_worker_loss_preserves_receipts_and_fences_waiting_admission() -> Result<()> {
+        async fn send<S>(mut router: S, mut request: Request) -> Result<(StatusCode, Value)>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            request.headers_mut().insert("host", "127.0.0.1:0".parse()?);
+            let response = router.call(request).await?;
+            let status = response.status();
+            let value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+            Ok((status, value))
+        }
+
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("study.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        let day = daily_store::day_at(now)?;
+        let settled = "abcd0000000000000000000000000001";
+        let pending = "abcd0000000000000000000000000002";
+        let rejected = "abcd0000000000000000000000000003";
+        db.execute(
+            "INSERT INTO study_add_new(request,day,kind,quantity,expires,outcome,added)
+             VALUES(?1,?2,'tactic',1,?3,'added',1)",
+            (settled, &day, now + 60),
+        )?;
+        let writer = writer::Writer::start(db, None)?;
+        let (worker, preparation) = tokio::sync::watch::channel(());
+        let app = Arc::new(Runtime::new(database, writer.clone(), None).with_study_preparation(preparation));
+        let routes = router(root.path(), 0, app);
+        let add = |request| {
+            Ok::<_, anyhow::Error>(axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/study/add-new")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(json!({
+                    "dataset":dataset, "day":day, "request":request, "kind":"tactic", "quantity":1
+                }).to_string()))?)
+        };
+        let status = |request| {
+            Ok::<_, anyhow::Error>(axum::http::Request::builder()
+                .uri(format!("/api/study/add-new/{request}?dataset={dataset}"))
+                .body(axum::body::Body::empty())?)
+        };
+        assert_eq!(
+            send(routes.clone(), add(pending)?).await?,
+            (StatusCode::OK, json!({"status":"pending"})),
+        );
+
+        let (claimed, writing) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let blocker = writer.submit(false, move |_| {
+            let _ = claimed.send(());
+            held.recv_timeout(Duration::from_secs(3))?;
+            Ok(())
+        })?;
+        writing.await?;
+        let waiting = tokio::spawn(send(routes.clone(), add(rejected)?));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while writer.queued_foreground() == 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await?;
+        drop(worker);
+        release.send(())?;
+        blocker.wait().await?;
+
+        for (code, response) in [
+            waiting.await??,
+            send(routes.clone(), status(pending)?).await?,
+            send(routes.clone(), add(pending)?).await?,
+        ] {
+            assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response["code"], "study_preparation_unavailable");
+        }
+        for request in [status(settled)?, add(settled)?] {
+            assert_eq!(
+                send(routes.clone(), request).await?,
+                (StatusCode::OK, json!({"status":"added","added":1})),
+            );
+        }
+        assert_eq!(
+            send(routes, status(rejected)?).await?,
+            (StatusCode::OK, json!({"status":"missing"})),
+        );
+        assert_eq!(
+            writer.foreground(move |db| Ok(db.query_row(
+                "SELECT COUNT(*) FROM study_add_new WHERE outcome IS NULL AND request=?1",
+                [pending], |row| row.get::<_, u32>(0),
+            )?)).await?,
+            1,
+            "worker loss must leave the addressed pending request intact",
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_exit_stops_serving_with_a_failure_without_an_operator_signal() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("study.sqlite3");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let (ready, writer) = oneshot::channel();
+        let server = tokio::spawn(serve_on(
+            database,
+            listener,
+            None,
+            true,
+            std::future::pending(),
+            |db, writer, stop, completion| {
+                let _ = ready.send(writer.clone());
+                start_study_preparation(db, writer, stop, completion)
+            },
+        ));
+        let writer = tokio::time::timeout(Duration::from_secs(5), writer).await??;
+        let response = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?
+            .get(format!("{origin}/api/health")).send().await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        writer.close();
+        let error = tokio::time::timeout(Duration::from_secs(8), server).await??
+            .expect_err("writer exit was reported as a clean stop");
+        assert!(format!("{error:#}").contains("tempo-writer exited while serving"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_panic_signals_its_cause_before_managed_failure() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("study.sqlite3");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let (ready, writer) = oneshot::channel();
+        let server = tokio::spawn(serve_on(
+            database,
+            listener,
+            None,
+            true,
+            std::future::pending(),
+            |db, writer, stop, completion| {
+                let _ = ready.send(writer.clone());
+                start_study_preparation(db, writer, stop, completion)
+            },
+        ));
+        let writer = tokio::time::timeout(Duration::from_secs(5), writer).await??;
+        let mut completion = writer.completion();
+        let admission = writer.submit(false, |_db| -> Result<()> {
+            panic!("injected physical writer failure");
+        })?;
+        tokio::time::timeout(Duration::from_secs(5), completion.changed()).await??;
+        assert_eq!(*completion.borrow(), Some(writer::WriterExit::Panicked));
+        assert!(admission.wait().await.is_err());
+        let error = tokio::time::timeout(Duration::from_secs(8), server)
+            .await??
+            .expect_err("writer panic was reported as a clean stop");
+        assert!(format!("{error:#}").contains("tempo-writer panicked"));
+        Ok(())
     }
 
     #[tokio::test]
@@ -3715,9 +4190,14 @@ mod preview_tests {
             let after_denied = name_reads.load(Ordering::Relaxed);
             assert_eq!(after_denied, after_issued, "resumed Next must not read the optional name");
             assert_eq!(writer.foreground(|db| Ok(db.pragma_query_value(None, "busy_timeout", |r| r.get::<_, u64>(0))?)).await?, 400);
+            let mut queue_settings: Value = client
+                .get(format!("http://127.0.0.1:{port}/api/settings/new-openings"))
+                .send().await?.error_for_status()?.json().await?;
+            queue_settings["paused"] = json!(true);
+            queue_settings["ordering"] = json!("standard");
             client
                 .post(format!("http://127.0.0.1:{port}/api/settings/new-openings"))
-                .json(&json!({"paused":true,"ordering":"standard"}))
+                .json(&queue_settings)
                 .send()
                 .await?
                 .error_for_status()?;
@@ -3983,7 +4463,7 @@ mod preview_tests {
             unavailable(
                 post(
                     "games/uploads",
-                    json!({"username":"Learner","pgn":"1. e4 *"}),
+                    json!({"dataset":dataset,"request":"aaaaaaaa-0000-4000-8000-000000000001","username":"Learner","pgn":"1. e4 *"}),
                 )
                 .await?,
             )
@@ -5254,6 +5734,7 @@ mod preview_tests {
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("fixture.sqlite3");
         let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
         let capture = json!({
             "dataset":db::dataset(&db)?,
             "request":"00000000-0000-4000-8000-000000000001",
@@ -5291,6 +5772,7 @@ mod preview_tests {
             .timeout(Duration::from_secs(3))
             .build()?;
         let large_game = json!({
+            "dataset":dataset, "request":"aaaaaaaa-0000-4000-8000-000000000002",
             "username":"Learner",
             "pgn": format!("[White \"Learner\"]\n[Black \"Other\"]\n\n1. e4 {{{}}} e5 1-0",
                 "x".repeat(2 * 1024 * 1024))
@@ -5307,7 +5789,8 @@ mod preview_tests {
             large_response.text().await?
         );
         let tactic = json!({"name":"Puzzle","pgn":"1. d4 d5 1-0"});
-        let upload = json!({"username":"Learner",
+        let upload = json!({
+            "dataset":dataset, "request":"aaaaaaaa-0000-4000-8000-000000000003","username":"Learner",
             "pgn":"[White \"Learner\"]\n[Black \"Other\"]\n\n1. e4 e5 1-0"});
         let post = |path, body: &Value| client.post(format!("{origin}/{path}")).json(body).send();
         for (path, blocked, other, allowed, slot) in [
@@ -5429,6 +5912,540 @@ mod preview_tests {
     }
 
     #[tokio::test]
+    async fn games_upload_rejection_addresses_only_unaccepted_payloads() -> Result<()> {
+        async fn upload<S>(mut routes: S, input: &Value) -> Result<(StatusCode, Value)>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/games/uploads")
+                .header("host", "127.0.0.1:0")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(input)?))?;
+            let response = routes.call(request).await?;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+            Ok((status, serde_json::from_slice(&body)?))
+        }
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("games-upload.sqlite3");
+        let db = Database::init(&path)?;
+        let dataset = crate::db::dataset(&db)?;
+        let writer = writer::Writer::start(db, None)?;
+        let staging = uploads::Staging::start(&path)?;
+        staging.wait_until_ready_for_test().await?;
+        let (ready, worker) = tokio::sync::watch::channel(true);
+        let app = Arc::new(Runtime::new(path.clone(), writer.clone(), Some(staging)).with_games_worker(worker));
+        let routes = router(root.path(), 0, app);
+        let request = "aaaaaaaa-0000-4000-8000-000000000006";
+        let different = "aaaaaaaa-0000-4000-8000-000000000007";
+        let invalid = json!({"dataset":dataset,"request":request,"username":"\u{feff}Learner","pgn":"1. e4 *"});
+        let refused = |address: &str, error: &str| {
+            json!({"code":"game_upload_payload_rejected","dataset":dataset,"request":address,"error":error})
+        };
+        assert_eq!(upload(routes.clone(), &invalid).await?, (
+            StatusCode::UNPROCESSABLE_ENTITY, refused(request, "Enter a valid PGN player name."),
+        ));
+        let blank = json!({"dataset":dataset,"request":different,"username":"Learner","pgn":"\u{0085}"});
+        assert_eq!(upload(routes.clone(), &blank).await?, (
+            StatusCode::UNPROCESSABLE_ENTITY, refused(different, "Enter games PGN up to 64 MiB."),
+        ));
+        let mut stale = invalid.clone();
+        stale["dataset"] = json!("stale");
+        let stale_reply = (StatusCode::CONFLICT, json!({
+            "code":"game_dataset_changed",
+            "error":"The game archive changed. Reloading archive context."
+        }));
+        assert_eq!(upload(routes.clone(), &stale).await?, stale_reply);
+        stale["username"] = json!("Learner");
+        assert_eq!(upload(routes.clone(), &stale).await?, stale_reply);
+
+        let read = Database::read(&path)?;
+        let counts = || read.query_row(
+            "SELECT (SELECT count(*) FROM jobs),(SELECT count(*) FROM game_payload),
+                     (SELECT count(*) FROM game_upload_receipt)",
+            [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+        );
+        assert_eq!(counts()?, (0, 0, 0));
+        let mut valid = invalid.clone();
+        valid["username"] = json!("Learner");
+        let (status, receipt) = upload(routes.clone(), &valid).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["dataset"], dataset);
+        assert_eq!(receipt["request"], request);
+        assert_eq!(counts()?, (1, 1, 1));
+
+        ready.send_replace(false);
+        let (status, error) = upload(routes.clone(), &invalid).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error.get("code").is_none(), "a retained address cannot release the browser journal: {error}");
+        assert_eq!(upload(routes, &valid).await?, (StatusCode::OK, receipt));
+        assert_eq!(counts()?, (1, 1, 1));
+        writer.close();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invalid_games_upload_json_preserves_axum_rejections() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let database = files.path().join("upload-json-rejection.sqlite3");
+        let db = Database::init(&database)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer::Writer::start(db, None)?, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let routes = router(Path::new("."), address.port(), app);
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build()?;
+        for (media, body, expected) in [
+            ("application/json", r#"{"username":"Learner","pgn":12}"#, StatusCode::UNPROCESSABLE_ENTITY),
+            ("application/json", "{", StatusCode::BAD_REQUEST),
+            ("text/plain", "{}", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        ] {
+            let response = client.post(format!("http://{address}/api/games/uploads"))
+                .header("content-type", media)
+                .body(body)
+                .send().await?;
+            let status = response.status();
+            let text = response.text().await?;
+            assert_eq!(status, expected, "{media} {body}: {text}");
+            let axum_body = if status == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+                axum::extract::rejection::MissingJsonContentType::default().body_text()
+            } else {
+                Json::<GamesUpload>::from_bytes(body.as_bytes())
+                    .err().expect("Invalid JSON fixture").body_text()
+            };
+            assert_eq!(text, axum_body);
+        }
+        let read = Database::read(&database)?;
+        for table in ["jobs", "game_payload", "game_upload_receipt"] {
+            assert_eq!(read.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get::<_, i64>(0))?, 0);
+        }
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_retains_database_lock_until_detached_gap_preparation_exits() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let database = files.path().join("gap-preparation-shutdown.sqlite3");
+        let db = Database::init(&database)?;
+        let lock = lock_database(&database)?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let (writer, writer_thread) = writer::Writer::start_joinable(db, Some(lock), stop)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
+        let (entered, preparing) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        gap_edit::hold_shutdown_preparation(database.clone(), move || {
+            let _ = entered.send(());
+            let _ = held.recv_timeout(Duration::from_secs(5));
+        });
+
+        let request = serde_json::from_value(json!({
+            "report":"shutdown-gap", "gap":0, "pgn":"1. e4 e5 2. Nf3",
+        }))?;
+        let delivery = tokio::spawn(gap_edit::preview(
+            database.clone(), app.test_content_slots(), shutdown.clone(), request,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), preparing).await??;
+        shutdown.send_replace(true);
+        assert!(tokio::time::timeout(Duration::from_secs(2), delivery).await??.is_err());
+        let mut closing = tokio::spawn(async move {
+            close_writer_after_http_work(&app, writer, writer_thread).await
+        });
+        let retained = tokio::time::timeout(Duration::from_millis(60), &mut closing).await.is_err();
+        let still_locked = lock_database(&database).is_err();
+        release.send(())?;
+        if retained {
+            tokio::time::timeout(Duration::from_secs(3), &mut closing).await???;
+        }
+        assert!(retained && still_locked, "Writer shut down before physical Gap preparation exited");
+        let _next_owner = lock_database(&database)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_retains_database_lock_until_detached_coverage_child_is_reaped() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let database = files.path().join("coverage-child-shutdown.sqlite3");
+        let db = Database::init(&database)?;
+        let lock = lock_database(&database)?;
+        let repertoire = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Shutdown Coverage".into(), color: "white".into(), start_at: 0,
+            route: chess::Route { fen: String::new(), moves: vec!["e2e4".into()] },
+        }, None)?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let (writer, writer_thread) = writer::Writer::start_joinable(db, Some(lock), stop.clone())?;
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
+        let (spawned, running) = oneshot::channel();
+        let (reaping, cancelled) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        let (reaped, exited) = oneshot::channel();
+        coverage::hold_shutdown_reaper(coverage::ProcessFixture {
+            path: database.clone(), spawned, reaping, release: held, reaped,
+        });
+        let scan = serde_json::from_value(json!({
+            "repertoire":repertoire, "color":"white", "through":1,
+            "route":{"fen":"","moves":[]},
+        }))?;
+        let delivery = tokio::spawn(coverage::start(database.clone(), writer.clone(), stop, scan));
+        let pid = tokio::time::timeout(Duration::from_secs(2), running).await??;
+        assert!(pid > 0);
+        delivery.abort();
+        assert!(matches!(delivery.await, Err(error) if error.is_cancelled()));
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), cancelled).await??;
+        let mut closing = tokio::spawn(async move {
+            close_writer_after_http_work(&app, writer, writer_thread).await
+        });
+        let retained = tokio::time::timeout(Duration::from_millis(60), &mut closing).await.is_err();
+        let still_locked = lock_database(&database).is_err();
+        release.send(()).expect("Coverage reaper remained active");
+        tokio::time::timeout(Duration::from_secs(3), exited).await??;
+        if retained {
+            tokio::time::timeout(Duration::from_secs(3), &mut closing).await???;
+        }
+        assert!(retained && still_locked, "Writer shut down before the Coverage child was reaped");
+        let _next_owner = lock_database(&database)?;
+        assert_eq!(Database::read(&database)?.query_row(
+            "SELECT count(*) FROM coverage_report", [], |row| row.get::<_, usize>(0),
+        )?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_retains_database_lock_until_detached_explorer_credential_write_exits() -> Result<()> {
+        let _credential_test = explorer_provider::CREDENTIAL_TEST.lock().await;
+        let files = tempfile::tempdir()?;
+        let database = files.path().canonicalize()?.join("explorer-shutdown.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let lock = lock_database(&database)?;
+        let endpoint = explorer_provider::Endpoint::new(database.clone(), &dataset)?;
+        let status = serde_json::to_value(endpoint.clone().connection(None).await?)?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let (writer, writer_thread) = writer::Writer::start_joinable(db, Some(lock), stop)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None).with_explorer(Some(endpoint)));
+        let (entered, saving) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        explorer_provider::hold_credential_write(database.clone(), move || {
+            let _ = entered.send(());
+            let _ = held.recv_timeout(Duration::from_secs(5));
+        });
+        let command = serde_json::from_value(json!({
+            "profile":status["profile"], "change":{"kind":"save","token":"fixture_explorer_token"},
+        }))?;
+        let provider = <application::ExplorerProvider as axum::extract::FromRef<App>>::from_ref(&app);
+        let delivery = tokio::spawn(http_analysis::save_explorer_connection(State(provider), Json(command)));
+        tokio::time::timeout(Duration::from_secs(2), saving).await??;
+        delivery.abort();
+        assert!(matches!(delivery.await, Err(error) if error.is_cancelled()));
+        shutdown.send_replace(true);
+
+        let mut closing = tokio::spawn(async move {
+            close_writer_after_http_work(&app, writer, writer_thread).await
+        });
+        let retained = tokio::time::timeout(Duration::from_millis(60), &mut closing).await.is_err();
+        let still_locked = lock_database(&database).is_err();
+        release.send(())?;
+        if retained {
+            tokio::time::timeout(Duration::from_secs(3), &mut closing).await???;
+        }
+        assert!(retained && still_locked, "Writer shut down before the Explorer credential write exited");
+        let _next_owner = lock_database(&database)?;
+        let next = explorer_provider::Endpoint::new(database.clone(), &dataset)?;
+        assert_eq!(serde_json::to_value(next.connection(None).await?)?["configured"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_panic_keeps_service_lock_until_mounted_explorer_credential_write_exits() -> Result<()> {
+        let _credential_test = explorer_provider::CREDENTIAL_TEST.lock().await;
+        let files = tempfile::tempdir()?;
+        let database = files.path().canonicalize()?.join("explorer-writer-panic.sqlite3");
+        let dataset = db::dataset(&Database::init(&database)?)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let origin = format!("http://{address}");
+        let (ready, writer) = oneshot::channel();
+        let server = tokio::spawn(serve_on(
+            database.clone(), listener, None, true, std::future::pending(),
+            |db, writer, stop, completion| {
+                let _ = ready.send(writer.clone());
+                start_study_preparation(db, writer, stop, completion)
+            },
+        ));
+        let writer = tokio::time::timeout(Duration::from_secs(5), writer).await??;
+        let status: Value = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?
+            .get(format!("{origin}/api/settings/lichess-explorer")).send().await?
+            .error_for_status()?.json().await?;
+        let (entered, saving) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        explorer_provider::hold_credential_write(database.clone(), move || {
+            let _ = entered.send(());
+            let _ = held.recv_timeout(Duration::from_secs(5));
+        });
+        let command = serde_json::to_vec(&json!({
+            "profile":status["profile"], "change":{"kind":"save","token":"fixture_explorer_token"},
+        }))?;
+        let mut socket = tokio::net::TcpStream::connect(address).await?;
+        let headers = format!(
+            "POST /api/settings/lichess-explorer HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            command.len(),
+        );
+        socket.write_all(headers.as_bytes()).await?;
+        socket.write_all(&command).await?;
+        tokio::time::timeout(Duration::from_secs(3), saving).await??;
+        drop(socket);
+
+        let mut completion = writer.completion();
+        let admission = writer.submit(false, |_db| -> Result<()> {
+            panic!("injected writer failure during Explorer credential write");
+        })?;
+        tokio::time::timeout(Duration::from_secs(3), completion.changed()).await??;
+        assert_eq!(*completion.borrow(), Some(writer::WriterExit::Panicked));
+        assert!(admission.wait().await.is_err());
+        let still_locked = lock_database(&database).is_err();
+        let still_serving_shutdown = !server.is_finished();
+        release.send(())?;
+        let error = tokio::time::timeout(Duration::from_secs(5), server).await??
+            .expect_err("Writer failure was reported as a clean stop");
+        assert!(format!("{error:#}").contains("tempo-writer panicked"));
+        assert!(still_locked && still_serving_shutdown,
+            "Database ownership ended after the writer panic before the credential write exited");
+        let _next_owner = lock_database(&database)?;
+        let next = explorer_provider::Endpoint::new(database, &dataset)?;
+        assert_eq!(serde_json::to_value(next.connection(None).await?)?["configured"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disconnected_upload_holds_its_decode_slot_until_the_worker_exits() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("upload-decode.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let (writer, writer_thread) = writer::Writer::start_joinable(db, None, stop.clone())?;
+        let (decode_entered, decoding) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let decode_entered = std::sync::Mutex::new(Some(decode_entered));
+        let held = std::sync::Mutex::new(held);
+        let checkpoints = Arc::new(AtomicUsize::new(0));
+        let worker_checkpoints = checkpoints.clone();
+        let staged = uploads::Staging::start(&database)?;
+        staged.wait_until_ready_for_test().await?;
+        let app = Arc::new(
+            Runtime::new(database.clone(), writer.clone(), Some(staged))
+                .with_test_shutdown(shutdown.clone())
+                .with_upload_decode_checkpoint(move || {
+                    if worker_checkpoints.fetch_add(1, Ordering::Relaxed) == 0 {
+                        let _ = decode_entered.lock().unwrap().take().unwrap().send(());
+                        let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(3));
+                    }
+                }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let routes = router(Path::new("."), address.port(), app.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, routes)
+                .with_graceful_shutdown(wait_for_shutdown(stop))
+                .await
+        });
+        let pgn = format!("1. e4 {{ {} }} e5 1-0", "x".repeat(256 * 1024));
+        let body = serde_json::to_vec(&json!({
+            "dataset":dataset, "request":"aaaaaaaa-0000-4000-8000-000000000005",
+            "username":"Learner", "pgn":pgn,
+        }))?;
+        let mut socket = tokio::net::TcpStream::connect(address).await?;
+        let headers = format!(
+            "POST /api/games/uploads HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/vnd.tempo+json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(headers.as_bytes()).await?;
+        socket.write_all(&body).await?;
+        tokio::time::timeout(Duration::from_secs(2), decoding).await??;
+        let health = reqwest::Client::builder().timeout(Duration::from_secs(2)).build()?
+            .get(format!("http://{address}/api/health")).send().await?;
+        assert_eq!(health.status(), StatusCode::OK);
+
+        drop(socket);
+        shutdown.send_replace(true);
+        let drained = app.drain_game_uploads();
+        tokio::pin!(drained);
+        let retained = tokio::time::timeout(Duration::from_millis(50), &mut drained)
+            .await
+            .is_err();
+        release.send(())?;
+        if retained {
+            tokio::time::timeout(Duration::from_secs(3), &mut drained).await?;
+        }
+        tokio::time::timeout(Duration::from_secs(3), server).await???;
+        writer.close();
+        tokio::task::spawn_blocking(move || writer_thread.join().expect("writer panicked")).await??;
+        assert!(retained, "upload drain released a decoder before physical completion");
+        assert_eq!(checkpoints.load(Ordering::Relaxed), 1, "decoder started after cancellation");
+        let read = Database::read(&database)?;
+        for table in ["jobs", "game_payload", "game_upload_receipt"] {
+            assert_eq!(read.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get::<_, i64>(0))?, 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn disconnected_upload_keeps_its_staging_slot_until_exit_without_accepting_a_job() -> Result<()> {
+        use tokio::io::AsyncWriteExt;
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("upload.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let (writer, writer_thread) = writer::Writer::start_joinable(db, None, stop.clone())?;
+        let (stage_entered, staging) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let stage_entered = std::sync::Mutex::new(Some(stage_entered));
+        let held = std::sync::Mutex::new(held);
+        let staged = uploads::Staging::start(&database)?.with_manual_barrier(move || {
+            if let Some(entered) = stage_entered.lock().unwrap().take() {
+                let _ = entered.send(());
+                let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(3));
+            }
+        });
+        staged.wait_until_ready_for_test().await?;
+        let app = Arc::new(
+            Runtime::new(database.clone(), writer.clone(), Some(staged))
+                .with_test_shutdown(shutdown.clone()),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let routes = router(Path::new("."), address.port(), app.clone());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, routes)
+                .with_graceful_shutdown(wait_for_shutdown(stop))
+                .await
+        });
+        let pgn = serde_json::to_vec(&json!({
+            "dataset":dataset, "request":"aaaaaaaa-0000-4000-8000-000000000004",
+            "username":"Learner",
+            "pgn":"[White \"Learner\"]\n[Black \"Opponent\"]\n\n1. e4 e5 1-0"
+        }))?;
+        let mut socket = tokio::net::TcpStream::connect(address).await?;
+        let headers = format!(
+            "POST /api/games/uploads HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            pgn.len()
+        );
+        socket.write_all(headers.as_bytes()).await?;
+        socket.write_all(&pgn).await?;
+        tokio::time::timeout(Duration::from_secs(2), staging).await??;
+        let health = reqwest::Client::builder().timeout(Duration::from_secs(2)).build()?
+            .get(format!("http://{address}/api/health")).send().await?;
+        assert_eq!(health.status(), StatusCode::OK);
+        drop(socket);
+        shutdown.send_replace(true);
+        let drained = app.drain_game_uploads();
+        tokio::pin!(drained);
+        let retained = tokio::time::timeout(Duration::from_millis(50), &mut drained)
+            .await
+            .is_err();
+        let jobs = || -> Result<i64> {
+            Ok(Database::read(&database)?.query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))?)
+        };
+        let during = jobs()?;
+        release.send(())?;
+        tokio::time::timeout(Duration::from_secs(3), &mut drained).await?;
+        tokio::time::timeout(Duration::from_secs(3), server).await???;
+        writer.close();
+        tokio::task::spawn_blocking(move || writer_thread.join().expect("writer panicked")).await??;
+        assert!(retained, "drain released the stage while its blocking worker was active");
+        assert_eq!(during, 0);
+        assert_eq!(jobs()?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn game_upload_replays_one_job_after_disconnect_and_rejects_changed_payload() -> Result<()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::AsyncWriteExt;
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("upload.sqlite3");
+        let poison = database.with_extension("uploads");
+        std::fs::write(&poison, b"obsolete staging path is unavailable")?;
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let (commit, claimed) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let accepting = Arc::new(AtomicBool::new(false));
+        let writes_receipt = accepting.clone();
+        db.update_hook(Some(move |_, _: &str, table: &str, _| {
+            if table == "game_upload_receipt" {
+                writes_receipt.store(true, Ordering::Relaxed);
+            }
+        }));
+        let mut commit = Some(commit);
+        db.commit_hook(Some(move || {
+            if !accepting.swap(false, Ordering::Relaxed) {
+                return false;
+            }
+            let Some(commit) = commit.take() else { return false };
+            let _ = commit.send(());
+            held.recv_timeout(Duration::from_secs(5)).is_err()
+        }));
+        let writer = writer::Writer::start(db, None)?;
+        let staging = uploads::Staging::start(&database)?;
+        staging.wait_until_ready_for_test().await?;
+        let (worker_ready, worker) = tokio::sync::watch::channel(true);
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), Some(staging))
+            .with_games_worker(worker));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let url = format!("http://{address}/api/games/uploads");
+        let server = tokio::spawn(axum::serve(listener, router(directory.path(), address.port(), app.clone())).into_future());
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+        let no_identity = client.post(&url).json(&json!({"username":"Learner","pgn":"1. e4 *"})).send().await?;
+        assert_eq!(no_identity.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(no_identity.json::<Value>().await?["code"], "game_upload_identity_required");
+
+        let mut input = json!({"dataset":dataset, "request":"aaaaaaaa-0000-4000-8000-000000000006",
+            "username":"Learner", "pgn":"1. e4 *"});
+        let body = serde_json::to_vec(&input)?;
+        let headers = format!("POST /api/games/uploads HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let mut socket = tokio::net::TcpStream::connect(address).await?;
+        socket.write_all(headers.as_bytes()).await?;
+        socket.write_all(&body).await?;
+        tokio::time::timeout(Duration::from_secs(3), claimed).await??;
+        drop(socket);
+        release.send(())?;
+        // This barrier is ordered after the accepted upload transaction.
+        writer.foreground(|_| Ok(())).await?;
+        worker_ready.send_replace(false);
+        let full = app.test_upload_slots().try_acquire_many_owned(2)?;
+        let receipt: Value = client.post(&url).json(&input).send().await?.error_for_status()?.json().await?;
+        assert_eq!(receipt["dataset"], input["dataset"]);
+        assert_eq!(receipt["request"], input["request"]);
+        input["pgn"] = json!("1. d4 *");
+        let conflict = client.post(&url).json(&input).send().await?;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(conflict.json::<Value>().await?["code"], "game_upload_conflict");
+        let db = Database::read(&database)?;
+        let saved: (i64, i64, i64, i64) = db.query_row(
+            "SELECT count(*),count(game_payload_id),min(id),(SELECT count(*) FROM game_upload_receipt) FROM jobs",
+            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        )?;
+        assert_eq!(saved, (1, 1, receipt["id"].as_i64().unwrap(), 1));
+        assert_eq!(std::fs::read(poison)?, b"obsolete staging path is unavailable");
+        drop(full);
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn preparation_slots_keep_preview_staging_and_commands_independent() -> Result<()> {
         let _preview = TACTIC_PREVIEW_TEST.lock().await;
         let directory =
@@ -5436,6 +6453,7 @@ mod preview_tests {
         std::fs::create_dir(&directory)?;
         let database = directory.join("fixture.sqlite3");
         let mut db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
         queue_store::seed_batch(&mut db)?;
         let app = Arc::new(Runtime::new(
             database.clone(),
@@ -5448,12 +6466,15 @@ mod preview_tests {
         let server = tokio::spawn(async move { axum::serve(listener, routes).await });
         let (started, running) = oneshot::channel();
         let (release, held) = oneshot::channel();
+        let (reported_cancel, cancelled) = oneshot::channel();
         let caller = tokio::spawn(run_preview(
             OPENING_PREVIEW.try_acquire()?,
             Instant::now() + PGN_DEADLINE,
-            move || {
+            None,
+            move |flag| {
                 let _ = started.send(());
                 let _ = held.blocking_recv();
+                let _ = reported_cancel.send(flag.load(std::sync::atomic::Ordering::Relaxed));
                 Ok(())
             },
         ));
@@ -5475,7 +6496,8 @@ mod preview_tests {
         assert_eq!(response.json::<Value>().await?["code"], "view_unavailable");
 
         let staging_slots = app.test_upload_slots().try_acquire_many_owned(2)?;
-        let upload_payload = json!({"username":"Learner",
+        let upload_payload = json!({
+            "dataset":dataset, "request":"aaaaaaaa-0000-4000-8000-000000000005","username":"Learner",
             "pgn":"[White \"Learner\"]\n[Black \"Other\"]\n\n1. e4 e5 1-0"});
         let blocked = post("games/uploads", upload_payload.clone()).await?;
         assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -5543,6 +6565,7 @@ mod preview_tests {
         drop(content_slots);
 
         release.send(()).unwrap();
+        assert!(cancelled.await?, "physical preview did not observe the disconnected caller");
         drop(tokio::time::timeout(Duration::from_secs(1), OPENING_PREVIEW.acquire()).await??);
         let route: Value = post("openings/pgn", preview)
             .await?
@@ -5555,11 +6578,41 @@ mod preview_tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tactic_preparation_shutdown_reaches_the_parser_before_releasing_its_slot() -> Result<()> {
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let (entered, running) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        let (checked, parser) = oneshot::channel();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let worker = tokio::spawn(application::prepare_tactic(deadline, Some(shutdown), move |_, flag| {
+            entered.send(()).unwrap();
+            held.blocking_recv()?;
+            let input = serde_json::from_value(json!({"name":"Puzzle","pgn":"1. e4 e5 *"}))?;
+            let result = tactic_import::parse_before(input, true, Some(deadline.into_std()), Some(flag));
+            let timed_out = result.err().and_then(|error| {
+                error.downcast_ref::<io::Error>().map(io::Error::kind)
+            }) == Some(io::ErrorKind::TimedOut);
+            let _ = checked.send(timed_out);
+            Ok(())
+        }));
+        running.await?;
+        stop.send_replace(true);
+        let reply = tokio::time::timeout(Duration::from_secs(1), worker).await??;
+        assert!(reply.is_err(), "shutdown returned a disposable preparation result");
+        let blocked = application::prepare_tactic(deadline, None, |_, _| Ok(())).await;
+        assert!(blocked.is_err(), "physical tactic worker released its slot prematurely");
+        release.send(()).unwrap();
+        assert!(parser.await?, "the PGN parser did not observe shutdown");
+        Ok(())
+    }
+
     #[test]
     fn expired_preview_input_stops_the_pgn_reader() {
         let error = chess::preview_pgn(PreviewInput {
             bytes: b"1. c4 e5 1-0",
             deadline: Instant::now(),
+            cancelled: None,
         })
         .unwrap_err();
         assert_eq!(

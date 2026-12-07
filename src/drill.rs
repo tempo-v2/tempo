@@ -681,7 +681,7 @@ async fn start(
             optional_read::encode,
         )
         .await
-        .map(crate::application::json_view)
+        .map(crate::json_view::json_view)
         .map_err(ApiError)
 }
 async fn run(
@@ -718,7 +718,7 @@ async fn run(
             optional_read::encode,
         )
         .await
-        .map(crate::application::json_view)
+        .map(crate::json_view::json_view)
         .map_err(ApiError)
 }
 async fn filter(State(s): State<Service>, cmd: Command<Filter>) -> Result<Response, ApiError> {

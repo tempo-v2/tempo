@@ -5,7 +5,7 @@ import React, { useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
-import { api } from "./api.js";
+import { commandAttempt } from "./api.js";
 import { ChessBoard, play, position } from "./board.jsx";
 import { isMove, SavedStudyDecision } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
@@ -102,7 +102,7 @@ export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDa
   let reply = null;
   try {
     const url = command.kind === "start" ? "tactics/plays" : endpoint[scope];
-    const body = await api(url, command.intent, undefined, { requireJson: true });
+    const body = await commandAttempt(url, command.intent);
     reply = decodePuzzle(body, scope, command.intent, command.issuedFen);
   } catch (error) {
     if (error.code === "stale_dataset" && scope === "study") {

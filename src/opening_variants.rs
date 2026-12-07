@@ -530,7 +530,7 @@ pub async fn list_replacements(database: std::path::PathBuf, variant: String) ->
         },
     )
     .await
-    .map(crate::application::json_view)
+    .map(crate::json_view::json_view)
     .map_err(ApiError)
 }
 
@@ -764,7 +764,7 @@ pub async fn load(database: std::path::PathBuf, base: String, color: String) -> 
         },
     )
     .await
-    .map(crate::application::json_view)
+    .map(crate::json_view::json_view)
     .map_err(crate::ApiError)
 }
 

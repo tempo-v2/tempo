@@ -1,5 +1,5 @@
 import React, { useEffect, useEffectEvent, useRef, useState } from "react";
-import { api, readView } from "./api.js";
+import { commandAttempt, readView } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 
 const legacyJournalKey = "tempo.study.add-new";
@@ -71,7 +71,7 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
         }
         const reply = admitted
           ? await readView(receiptPath, controller.signal)
-          : await api(path, command, controller.signal, { requireJson: true });
+          : await commandAttempt(path, command, undefined, controller.signal);
         if (controller.signal.aborted) return;
         needsDatasetCheck.current = false;
         if (reply?.status === "pending") {
@@ -112,7 +112,11 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
           const profileChanged = error.status === 409 && error.code === "stale_dataset";
           if (profileChanged) needsDatasetCheck.current = true;
           setFailed(true);
-          setStatus(profileChanged ? profileMessage : "The addition could not be confirmed.");
+          if (error.code === "study_preparation_unavailable") {
+            setStatus("Study preparation is unavailable. Your request is saved for retry.");
+          } else {
+            setStatus(profileChanged ? profileMessage : error.name === "TimeoutError" ? error.message : "The addition could not be confirmed.");
+          }
         }
       } finally {
         inFlight = false;

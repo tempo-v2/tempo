@@ -99,3 +99,67 @@ test("mounted Settings fences token changes to its observed profile and retains 
     delete globalThis.window;
   }
 });
+
+test("two Settings clients retain a stale draft on conflict and protect edited usernames from a held read", async t => {
+  const dir = fileURLToPath(new URL(".", import.meta.url));
+  const { outputFiles: [bundle] } = await build({ absWorkingDir: dir, bundle: true,
+    stdin: { contents: 'export { Settings } from "./src/settings.jsx"; export { Notifications } from "./src/notifications.jsx";', resolveDir: dir },
+    platform: "node", format: "cjs", external: ["react", "react-dom"], write: false });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { window, document } = parseHTML("<html><body><main id='a'></main><main id='b'></main></body></html>");
+  Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+  let current = { dataset: "A", revision: 0, paused: false, ordering: "maia", opening_limit: 10, tactic_limit: 20 };
+  let accounts = { chesscom: "old", lichess: "old" };
+  const accountWrites = [];
+  const heldNames = [];
+  t.mock.method(globalThis, "fetch", (path, request) => {
+    if (path === "/api/settings" && request.method !== "POST") return new Promise(resolve => heldNames.push(resolve));
+    if (path === "/api/settings" && request.method === "POST") {
+      const changes = JSON.parse(request.body);
+      accountWrites.push(changes);
+      accounts = { ...accounts, ...changes };
+      return Promise.resolve(Response.json(accounts));
+    }
+    if (path === "/api/settings/new-openings") {
+      if (request.method !== "POST") return Promise.resolve(Response.json(current));
+      const submitted = JSON.parse(request.body);
+      if (submitted.dataset !== current.dataset || submitted.revision !== current.revision)
+        return Promise.resolve(Response.json({ code: "daily_queue_settings_conflict", error: "Settings changed.", current }, { status: 409 }));
+      current = { ...submitted, revision: current.revision + 1 };
+      return Promise.resolve(Response.json(current));
+    }
+    return Promise.resolve(Response.json({}));
+  });
+  const a = createRoot(document.querySelector("#a"));
+  const b = createRoot(document.querySelector("#b"));
+  const props = { sounds: { subscribe: () => () => {}, getEnabled: () => false }, pieceGlide: { duration: 100 }, openingPlayback: { delay: 250 } };
+  const queue = id => document.querySelector(`#${id} [aria-labelledby="daily-queue-settings"]`);
+  const submit = id => act(async () => queue(id).querySelector("form").dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
+  try {
+    await act(async () => { a.render(createElement(module.exports.Notifications, null, createElement(module.exports.Settings, props))); b.render(createElement(module.exports.Notifications, null, createElement(module.exports.Settings, props))); });
+    const username = document.querySelector('#a [aria-labelledby="game-account-settings"] input');
+    await act(async () => { username.value = "typed"; username.dispatchEvent(new window.Event("input", { bubbles: true })); });
+    await act(async () => { for (const resolve of heldNames) resolve(Response.json({ chesscom: "old", lichess: "old" })); });
+    assert.equal(username.value, "typed");
+    const secondAccount = document.querySelectorAll('#b [aria-labelledby="game-account-settings"] input')[1];
+    await act(async () => { secondAccount.value = "second"; secondAccount.dispatchEvent(new window.Event("input", { bubbles: true })); });
+    for (const id of ["a", "b"]) await act(async () => {
+      document.querySelector(`#${id} [aria-labelledby="game-account-settings"] form`).dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    });
+    assert.deepEqual(accountWrites, [{ chesscom: "typed" }, { lichess: "second" }]);
+    assert.deepEqual(accounts, { chesscom: "typed", lichess: "second" });
+    const select = queue("a").querySelector("select");
+    await act(async () => { select.querySelector('option[value="standard"]').selected = true; select.dispatchEvent(new window.Event("change", { bubbles: true })); });
+    await submit("a");
+    assert.equal(current.revision, 1);
+    await submit("b");
+    assert.match(queue("b").querySelector('[role="alert"]').textContent, /changed/);
+    assert.equal(queue("b").querySelector("select").value, "maia");
+    assert.equal(current.ordering, "standard");
+    assert.match(queue("b").textContent, /Current settings/);
+  } finally {
+    await act(async () => { a.unmount(); b.unmount(); });
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT; delete globalThis.document; delete globalThis.window;
+  }
+});

@@ -8,14 +8,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-pub(super) async fn coverage_report(
-    State(app): State<application::CoverageReport>,
-    Path(id): Path<String>,
-    axum::extract::Query(page): axum::extract::Query<crate::coverage::Page>,
-) -> ViewResult {
-    app.call(id, page).await
-}
-
 pub(super) async fn coverage_gaps(
     State(app): State<application::CoverageGaps>,
     Path(id): Path<String>,
@@ -162,7 +154,7 @@ pub(super) async fn compare_variant(
 
 pub(super) async fn save_variant(
     State(app): State<application::SaveVariantEdit>,
-    Json(input): Json<crate::variant_authoring::Save>,
+    Json(input): Json<crate::variant_authoring::SaveDelivery>,
 ) -> ApiResult {
     app.call(input).await
 }

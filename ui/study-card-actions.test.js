@@ -178,6 +178,28 @@ test("opening edit receipts settle only their originating command variant", asyn
       }
     });
 
+    await t.test("an uncertain opening edit retains its exact request and retries it", async sub => {
+      const posted = [];
+      const armTimer = globalThis.setTimeout;
+      sub.mock.method(globalThis, "setTimeout", (callback, delay, ...args) =>
+        armTimer(callback, delay === 5000 ? 10 : delay, ...args));
+      sub.mock.method(globalThis, "fetch", async (path, options) => {
+        assert.equal(path, "/api/openings/edit");
+        posted.push(options.body);
+        if (posted.length === 1) return new Promise(() => {});
+        return Response.json(routeEdited);
+      });
+      try {
+        await assert.rejects(deliverLineEdit(directEdit), { name: "TimeoutError" });
+        assert.equal(storage.get(key), JSON.stringify(directEdit));
+        assert.deepEqual(await deliverLineEdit(directEdit), routeEdited);
+        assert.deepEqual(posted, [JSON.stringify(directEdit.command), JSON.stringify(directEdit.command)]);
+        assert.equal(storage.has(key), false);
+      } finally {
+        storage.clear();
+      }
+    });
+
     await t.test("staged replacement requires a changed line and the next publication revision", async sub => {
       const direct = [{ ...replaced, revision: replace.command.revision }, { ...replaced, id: replace.command.line_id }, replaced];
       sub.mock.method(globalThis, "fetch", async (path, options) => {

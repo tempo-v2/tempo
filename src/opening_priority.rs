@@ -14,27 +14,48 @@ pub const ROOTS: usize = 64;
 const MAX_CARDS: usize = 4096;
 const MAX_ALTERNATIVES: usize = 8192;
 
-pub fn join(db: &Connection, card: &str, availability: i64) -> Result<(i64, bool)> {
-    if let Some(goal) = active_goal(db, card, availability)? {
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PRIORITY_PROOF_FIXTURE: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static PRIORITY_TEST_BUDGET: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static PRIORITY_TEST_EXPIRIES: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn priority_proof_fixture_step() {
+    PRIORITY_PROOF_FIXTURE.with(|fixture| {
+        if let Some(steps) = fixture.borrow().as_ref()
+            && steps.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 150
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+}
+
+pub fn join(db: &Connection, card: &str, reply_epoch: i64) -> Result<(i64, bool)> {
+    if let Some(goal) = active_goal(db, card, reply_epoch)? {
         return Ok((goal, false));
     }
     let id = db.query_row(
-        "INSERT INTO opening_priority(target,availability) VALUES(?1,?2) RETURNING id",
-        (card, availability),
+        "INSERT INTO opening_priority(target,reply_epoch) VALUES(?1,?2) RETURNING id",
+        (card, reply_epoch),
         |r| r.get(0),
     )?;
     invalidate(db)?;
     Ok((id, true))
 }
 
-fn active_goal(db: &Connection, card: &str, availability: i64) -> Result<Option<i64>> {
+fn active_goal(db: &Connection, card: &str, reply_epoch: i64) -> Result<Option<i64>> {
     Ok(db
         .query_row(
             &format!(
                 "SELECT id FROM opening_priority
-         WHERE target=?1 AND availability=?2 AND state IN {ACTIVE}"
+         WHERE target=?1 AND reply_epoch=?2 AND reply_epoch>=0 AND state IN {ACTIVE}"
             ),
-            (card, availability),
+            (card, reply_epoch),
             |r| r.get(0),
         )
         .optional()?)
@@ -106,14 +127,15 @@ impl Basis {
 }
 
 pub fn status(db: &Connection, id: i64) -> Result<Option<Value>> {
-    let row: Option<(String, i64, String, Option<String>)> = db
+    let row: Option<(String, Option<i64>, Option<i64>, String, Option<String>)> = db
         .query_row(
-            "SELECT target,availability,state,summary FROM opening_priority WHERE id=?1",
+            "SELECT target,legacy_availability,nullif(reply_epoch,-1),state,summary
+             FROM opening_priority WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((target, availability, mut state, summary)) = row else {
+    let Some((target, availability, reply_epoch, mut state, summary)) = row else {
         return Ok(None);
     };
     let mut detail = summary
@@ -147,12 +169,12 @@ pub fn status(db: &Connection, id: i64) -> Result<Option<Value>> {
     )?;
     Ok(Some(
         json!({"goal_id":id,"target_card_id":target,"target_availability_version":availability,
-        "target_introduced":introduced,"state":state,"progress":detail}),
+        "target_reply_epoch":reply_epoch, "target_introduced":introduced,"state":state,"progress":detail}),
     ))
 }
 
-pub fn preview_status(db: &Connection, card: &str, availability: i64) -> Result<Value> {
-    if let Some(goal) = active_goal(db, card, availability)? {
+pub fn preview_status(db: &Connection, card: &str, reply_epoch: i64) -> Result<Value> {
+    if let Some(goal) = active_goal(db, card, reply_epoch)? {
         return Ok(status(db, goal)?.unwrap_or(Value::Null));
     }
     let facts = db.query_row(
@@ -194,7 +216,7 @@ pub fn note_introduction(db: &Connection, card: &str) -> Result<()> {
 pub struct Goal {
     pub id: i64,
     pub target: String,
-    pub availability: i64,
+    pub current: bool,
     pub witnessed: bool,
 }
 
@@ -218,54 +240,113 @@ struct WitnessCard {
     card_id: String,
 }
 
-pub fn roots(db: &Connection, after: i64) -> Result<Vec<Goal>> {
-    let mut query = db.prepare(&format!(
-        "SELECT id,target,availability,summary,completion_cards FROM opening_priority
-         WHERE id>?1 AND state IN {ACTIVE} ORDER BY id LIMIT ?2"
-    ))?;
-    let mut rows = query.query((after, ROOTS))?;
-    let mut result = Vec::new();
-    let mut introduced = db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM opening_priority_introduction
-         WHERE card_id=?1 AND authoring=?2 AND introduction_reset=?3 AND schedule_version>?4)",
-    )?;
-    while let Some(row) = rows.next()? {
-        let summary: Option<String> = row.get(3)?;
-        let mut witnessed = false;
-        if let Some(summary) = summary {
-            let proof: PendingProof = serde_json::from_str(&summary)?;
-            if let Some(basis) = proof.completion_basis {
-                let stored: Option<Vec<u8>> = row.get(4)?;
-                let cards: Vec<String> = match stored {
-                    Some(data) => serde_json::from_slice(&data)?,
-                    None => proof.next.into_iter().map(|card| card.card_id).collect(),
-                };
-                witnessed = !cards.is_empty();
-                for card in cards {
-                    let found: bool = introduced.query_row(
-                        (
-                            card,
-                            basis.authoring,
-                            basis.introduction_reset,
-                            basis.schedule_floor,
-                        ),
-                        |r| r.get(0),
-                    )?;
-                    if !found {
-                        witnessed = false;
+struct RootWitness {
+    goal: Goal,
+    basis: Witness,
+    cards: Vec<String>,
+    checked: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct RootScan {
+    goals: Vec<Goal>,
+    witness: Option<RootWitness>,
+}
+
+impl RootScan {
+    /// Retain addressed checks across read deadlines. The caller owns the
+    /// coherent Queue basis and discards this scan whenever that basis changes.
+    pub(crate) async fn resume(
+        &mut self,
+        db: &Connection,
+        after: i64,
+        checkpoint: &impl AsyncFn() -> bool,
+    ) -> Result<Option<Vec<Goal>>> {
+        let mut root = db.prepare_cached(&format!(
+            "SELECT id,target,EXISTS(SELECT 1 FROM current_opening_catalog_reply
+                         WHERE card=g.target AND epoch=g.reply_epoch),summary,completion_cards
+             FROM opening_priority g WHERE id>?1 AND state IN {ACTIVE} ORDER BY id LIMIT 1"
+        ))?;
+        let mut introduced = db.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM opening_priority_introduction
+             WHERE card_id=?1 AND authoring=?2 AND introduction_reset=?3 AND schedule_version>?4)",
+        )?;
+        while self.goals.len() < ROOTS {
+            if checkpoint().await {
+                return Ok(None);
+            }
+            if let Some(witness) = self.witness.as_mut() {
+                let mut complete = true;
+                while let Some(card) = witness.cards.get(witness.checked) {
+                    #[cfg(test)]
+                    priority_proof_fixture_step();
+                    if checkpoint().await {
+                        #[cfg(test)]
+                        PRIORITY_TEST_EXPIRIES.with(|slot| {
+                            if let Some(expiries) = slot.borrow().as_ref() {
+                                expiries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                        });
+                        return Ok(None);
+                    }
+                    if !introduced.query_row(
+                        (card, witness.basis.authoring, witness.basis.introduction_reset,
+                            witness.basis.schedule_floor),
+                        |r| r.get::<_, bool>(0),
+                    )? {
+                        complete = false;
                         break;
                     }
+                    witness.checked += 1;
+                }
+                let mut witness = self.witness.take().unwrap();
+                witness.goal.witnessed = complete && !witness.cards.is_empty();
+                self.goals.push(witness.goal);
+                continue;
+            }
+            let mut rows = root.query([self.goals.last().map_or(after, |goal| goal.id)])?;
+            let Some(row) = rows.next()? else {
+                break;
+            };
+            let goal = Goal {
+                id: row.get(0)?,
+                target: row.get(1)?,
+                current: row.get(2)?,
+                witnessed: false,
+            };
+            let summary: Option<String> = row.get(3)?;
+            if let Some(summary) = summary {
+                let proof: PendingProof = serde_json::from_str(&summary)?;
+                if let Some(basis) = proof.completion_basis {
+                    // One addressed witness is at most 512 KiB. Parse it once
+                    // before retaining its cursor across read transactions.
+                    let stored: Option<Vec<u8>> = row.get(4)?;
+                    let cards = match stored {
+                        Some(data) => serde_json::from_slice(&data)?,
+                        None => proof.next.into_iter().map(|card| card.card_id).collect(),
+                    };
+                    self.witness = Some(RootWitness { goal, basis, cards, checked: 0 });
+                    continue;
                 }
             }
+            self.goals.push(goal);
         }
-        result.push(Goal {
-            id: row.get(0)?,
-            target: row.get(1)?,
-            availability: row.get(2)?,
-            witnessed,
-        });
+        Ok(Some(std::mem::take(&mut self.goals)))
     }
-    Ok(result)
+}
+
+#[cfg(test)]
+pub fn roots(db: &Connection, after: i64) -> Result<Vec<Goal>> {
+    crate::daily_plan::complete_inline(roots_resumable(db, after, &async || false))
+}
+
+pub(crate) async fn roots_resumable(
+    db: &Connection,
+    after: i64,
+    stopped: &impl AsyncFn() -> bool,
+) -> Result<Vec<Goal>> {
+    RootScan::default().resume(db, after, stopped).await?
+        .ok_or_else(|| crate::daily_openings::OpeningProjectionExpired.into())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -290,29 +371,109 @@ fn projection_params(basis: &Basis) -> impl rusqlite::Params {
 }
 
 pub fn published_prefix(db: &Connection, basis: &Basis) -> Result<Option<Vec<Proof>>> {
-    let head = db.query_row(
-        &format!("SELECT prefix,prefix_generation FROM opening_priority_projection WHERE {PROJECTION_MATCH}"),
-        projection_params(basis), |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-    ).optional()?;
-    let Some((inline, generation)) = head else {
-        return Ok(None);
-    };
-    if generation == 0 {
-        return Ok(Some(serde_json::from_str(&inline)?));
+    crate::daily_plan::complete_inline(PrefixScan::default().resume(db, basis, &async || false))
+        .map(|result| result.expect("infallible prefix checkpoint"))
+}
+
+/// A stable projection is read by addressed chunk, then decoded in bounded
+/// elements. Both cursors survive expiration of an individual read snapshot.
+#[derive(Default)]
+pub(crate) struct PrefixScan {
+    head: Option<i64>,
+    ordinal: i64,
+    payload: Vec<u8>,
+    decode: usize,
+    opened: bool,
+    after_comma: bool,
+    closed: bool,
+    entries: Vec<Proof>,
+}
+
+impl PrefixScan {
+    pub(crate) async fn resume(
+        &mut self,
+        db: &Connection,
+        basis: &Basis,
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<Option<Option<Vec<Proof>>>> {
+        if self.head.is_none() {
+            let head = db.query_row(
+                &format!("SELECT prefix,prefix_generation FROM opening_priority_projection WHERE {PROJECTION_MATCH}"),
+                projection_params(basis), |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            ).optional()?;
+            let Some((inline, generation)) = head else {
+                return Ok(Some(None));
+            };
+            self.head = Some(generation);
+            self.ordinal = -1;
+            if generation == 0 {
+                self.payload = inline.into_bytes();
+            }
+        }
+        if let Some(generation) = self.head.filter(|generation| *generation != 0) {
+            let mut query = db.prepare_cached(
+                "SELECT ordinal,payload FROM daily_new_prefix
+                 WHERE generation=?1 AND ordinal>?2 ORDER BY ordinal LIMIT 1",
+            )?;
+            loop {
+                if stopped().await {
+                    return Ok(None);
+                }
+                let chunk = query.query_row((generation, self.ordinal),
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                ).optional()?;
+                let Some((ordinal, chunk)) = chunk else {
+                    self.head = Some(0);
+                    break;
+                };
+                ensure!(
+                    self.payload.len() + chunk.len() <= 32 * 1024 * 1024,
+                    "Opening priority prefix exceeds its byte budget"
+                );
+                self.payload.extend(chunk);
+                self.ordinal = ordinal;
+            }
+        }
+        while !stopped().await {
+            let remaining = &self.payload[self.decode..];
+            let whitespace = remaining.iter().take(32 * 1024)
+                .take_while(|byte| matches!(**byte, b' ' | b'\t' | b'\n' | b'\r')).count();
+            if whitespace != 0 {
+                self.decode += whitespace;
+                continue;
+            }
+            if self.closed {
+                ensure!(remaining.is_empty(), "Invalid opening priority proof array");
+                return Ok(Some(Some(std::mem::take(&mut self.entries))));
+            }
+            if !self.opened {
+                ensure!(remaining.starts_with(b"["), "Invalid opening priority proof array");
+                self.opened = true;
+                self.decode += 1;
+                continue;
+            }
+            if remaining.starts_with(b"]") {
+                ensure!(!self.after_comma, "Invalid opening priority proof array");
+                self.closed = true;
+                self.decode += 1;
+                continue;
+            }
+            if !self.entries.is_empty() && !self.after_comma {
+                ensure!(remaining.starts_with(b","), "Invalid opening priority proof array");
+                self.after_comma = true;
+                self.decode += 1;
+                continue;
+            }
+            let mut items = serde_json::Deserializer::from_slice(&remaining[..remaining.len().min(512 * 1024)])
+                .into_iter::<Proof>();
+            let entry = items.next().transpose()?
+                .ok_or_else(|| anyhow::anyhow!("Missing opening priority proof"))?;
+            self.decode += items.byte_offset();
+            self.entries.push(entry);
+            self.after_comma = false;
+        }
+        Ok(None)
     }
-    let mut payload = Vec::new();
-    let mut query = db.prepare_cached(
-        "SELECT payload FROM daily_new_prefix WHERE generation=?1 ORDER BY ordinal",
-    )?;
-    for chunk in query.query_map([generation], |row| row.get::<_, Vec<u8>>(0))? {
-        let chunk = chunk?;
-        ensure!(
-            payload.len() + chunk.len() <= 32 * 1024 * 1024,
-            "Opening priority prefix exceeds its byte budget"
-        );
-        payload.extend(chunk);
-    }
-    Ok(Some(serde_json::from_slice(&payload)?))
 }
 
 pub fn published_revision(db: &Connection, basis: &Basis) -> Result<Option<i64>> {

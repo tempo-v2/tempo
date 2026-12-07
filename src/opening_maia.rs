@@ -10,6 +10,10 @@ use tokio::{
 };
 
 static SLOT: Semaphore = Semaphore::const_new(1);
+
+pub(crate) async fn drain() {
+    let _physical_worker = SLOT.acquire().await;
+}
 const MAX_REPLY: usize = 16 * 1024;
 
 #[derive(Serialize)]

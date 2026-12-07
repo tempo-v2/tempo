@@ -14,7 +14,7 @@ import { decodePuzzle, deliverPuzzleCommand, payoffDescription, PuzzleBoard } fr
 import { hasPendingPuzzleCommand, importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api, readView, visibleRead } from "./api.js";
+import { commandAttempt, readView, selectionAttempt, visibleRead } from "./api.js";
 import {
   answerIntent, answerKey, answerPayload, hasOpeningLeave, hasPendingAnswer, hasPendingOpeningAction, importPredecessorAnswer,
   isMove, nextOpeningAction, nextSavedAnswer, openingKey, resolveAnswer,
@@ -215,7 +215,7 @@ function decodeStudyReply(body, dataset) {
 async function deliverAnswer(intent, fen, onStaleDataset) {
   let result;
   try {
-    const body = await api("study/answer", answerPayload(intent));
+    const body = await commandAttempt("study/answer", answerPayload(intent));
     const incomplete = "The Answer reply was incomplete. Retry.";
     // A mounted answer renders here. Startup replay renders from Current instead.
     const playable = fen === undefined ? undefined : playableMoves(fen, incomplete);
@@ -440,8 +440,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     setStoppingFocus(true);
     setFocusError(null);
     try {
-      const receipt = await api("study/opening-focus", { action: "stop", request: focus.request, dataset: focus.dataset },
-        AbortSignal.timeout(3000), { requireJson: true });
+      const receipt = await commandAttempt("study/opening-focus", { action: "stop", request: focus.request, dataset: focus.dataset }, 3000);
       if (receipt?.request !== focus.request || receipt.active !== false) {
         throw new Error("Could not confirm the end of focused study.");
       }
@@ -659,7 +658,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   async function requestNext(payload) {
     try {
       const endpoint = tacticBacklog ? `study/next?source=${tacticBacklog.source}` : "study/next";
-      const body = await api(endpoint, payload, undefined, { requireJson: true });
+      const body = await selectionAttempt(endpoint, payload);
       return decodeStudyReply(body, payload.dataset);
     } catch (error) {
       if (error.code === "stale_dataset") invalidateDataset(payload.dataset);
@@ -688,11 +687,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (error.code === "stale_dataset") retry.current = resumeStudy;
       throw error;
     }
-    if (mounted.current) {
-      recordNextResult(view, payload.dataset);
-      if (payload.after != null && view?.opening) {
-        setOpeningHandoff({ dataset: view.dataset, run: view.opening.run });
-      }
+    if (!mounted.current || !hasCurrentDataset(payload.dataset)) return;
+    recordNextResult(view, payload.dataset);
+    if (payload.after != null && view?.opening) {
+      setOpeningHandoff({ dataset: view.dataset, run: view.opening.run });
     }
     await adoptView(view);
   }
@@ -723,13 +721,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       retry.current = resumeStudy;
       throw error;
     }
+    if (!mounted.current || !hasCurrentDataset(leave.dataset)) return;
     confirmedHandoff.current = leave;
     void cleanHandoff(leave);
-    if (mounted.current) {
-      recordNextResult(view, leave.dataset);
-      if (view?.opening && view.opening.run !== leave.run) {
-        setOpeningHandoff({ dataset: view.dataset, run: view.opening.run });
-      }
+    recordNextResult(view, leave.dataset);
+    if (view?.opening && view.opening.run !== leave.run) {
+      setOpeningHandoff({ dataset: view.dataset, run: view.opening.run });
     }
     await adoptView(view);
   }
@@ -1242,17 +1239,15 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const withNote = exercise => <>{exercise}{noteAddress &&
     <PositionNote key={`${noteAddress.dataset}/${noteAddress.attempt}`}
       address={noteAddress} onOpenGame={onOpenGame} onClose={() => setNoteAddress(null)} />}</>;
-  const summaryBucket = staleDataset || card?.opening?.phase === "changed" ||
-    (pending && returningFromEdit(card)) ? null : card?.summary_bucket;
   const heading = <>
     <div className="study-title-row">
       {tacticBacklog ? <h2>{tacticBacklog.label}</h2> : <h1>Study</h1>}
       {!tacticBacklog && <div className="study-queue-summary">
         {!focus && confirmedCounts && <span>
-          <span aria-current={summaryBucket === "new" || undefined}>{formatStudyCount(confirmedCounts.new)} new</span>
+          <span>{formatStudyCount(confirmedCounts.new)} new</span>
           {" · "}
-          <span aria-current={summaryBucket === "reviews" || undefined}>{formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>
-          {confirmedCounts.immediate ? <>{" · "}<span aria-current={summaryBucket === "immediate" || undefined}>{formatStudyCount(confirmedCounts.immediate)} captured or game puzzles due</span></> : null}
+          <span>{formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>
+          {confirmedCounts.immediate ? <>{" · "}<span>{formatStudyCount(confirmedCounts.immediate)} captured or game puzzles due</span></> : null}
         </span>}
         {!focus && !editedReturn.current && <StudyAddNew key={recoveryDataset} day={counts?.latest.day} dataset={recoveryDataset}
           ready={!staleDataset && Boolean(freshCounts)}

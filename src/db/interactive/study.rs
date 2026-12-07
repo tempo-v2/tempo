@@ -72,12 +72,21 @@ pub(crate) fn puzzle_move(writer: Writer) -> Command<full_line::Move, full_line:
     }
 }
 
-pub(crate) fn add_new(
-    writer: Writer,
-) -> Command<daily_store::add_new::Command, daily_store::add_new::Reply> {
-    Command {
-        writer,
-        apply: |db, input| daily_store::add_new::submit(db, input, chrono::Utc::now().timestamp()),
+pub(crate) struct AddNew(Writer);
+
+impl AddNew {
+    pub(crate) fn new(writer: Writer) -> Self {
+        Self(writer)
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        input: daily_store::add_new::Command,
+        preparation: impl FnOnce() -> daily_store::add_new::PreparationAvailability + Send + 'static,
+    ) -> anyhow::Result<daily_store::add_new::Reply> {
+        self.0.foreground(move |db| {
+            daily_store::add_new::submit_with_preparation(db, input, chrono::Utc::now().timestamp(), preparation())
+        }).await
     }
 }
 
@@ -175,13 +184,13 @@ pub(crate) fn counts(database: PathBuf) -> Query<(), Option<Value>> {
 
 pub(crate) fn addition_status(
     database: PathBuf,
-) -> Query<(String, String), daily_store::add_new::Reply> {
+) -> Query<(String, String, daily_store::add_new::PreparationAvailability), daily_store::add_new::Reply> {
     Query {
         database,
         slot: optional_read::Reader::StudyAddition,
-        read: |db, (request, dataset)| {
+        read: |db, (request, dataset, available)| {
             let snapshot = db.transaction()?;
-            daily_store::add_new::status(&snapshot, &request, &dataset)
+            daily_store::add_new::status(&snapshot, &request, &dataset)?.with_preparation(available)
         },
     }
 }

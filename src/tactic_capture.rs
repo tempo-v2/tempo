@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 #[derive(Debug)]
 pub enum Rejected {
@@ -110,14 +110,7 @@ impl Key {
         &self.request
     }
 
-    pub fn delivered(&self, database: &Path) -> Result<Option<Value>> {
-        self.receipt(&db::Database::read_with_busy_timeout(
-            database,
-            Duration::from_millis(200),
-        )?)
-    }
-
-    fn receipt(&self, connection: &Connection) -> Result<Option<Value>> {
+    pub(crate) fn receipt(&self, connection: &Connection) -> Result<Option<Value>> {
         if db::dataset(connection)? != self.dataset {
             return Err(Rejected::Dataset.into());
         }

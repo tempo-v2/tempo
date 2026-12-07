@@ -77,7 +77,7 @@ test("uncertain, incomplete and denied variant saves retain the command, and onl
     },
   } });
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
-    locks: { request: async (_, callback) => callback() },
+    locks: { request: async (_, options, callback) => callback({}) },
   } });
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
   let result;
@@ -101,10 +101,13 @@ test("uncertain, incomplete and denied variant saves retain the command, and onl
     draft: "draft-digest", destination: "base",
   };
   const payload = { ...request, expected };
+  const armTimer = globalThis.setTimeout;
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => armTimer(callback, delay === 15000 ? 10 : delay, ...args));
+  let finishTimedOutResponse;
   t.mock.method(globalThis, "fetch", async (path, request) => {
     if (path === "/api/context") return Response.json({ dataset: expected.dataset });
     sent.push(JSON.parse(request.body));
-    if (sent.length === 1) throw new TypeError("Lost response");
+    if (sent.length === 1) return { ok: true, json: () => new Promise(resolve => { finishTimedOutResponse = resolve; }) };
     if (sent.length === 2) return Response.json({ error: "Access denied" }, { status: 403 });
     if (sent.length === 3) return Response.json({ command: payload.command });
     if (sent.length === 4) return Response.json({ ...expected, destination: "variant" });
@@ -119,6 +122,14 @@ test("uncertain, incomplete and denied variant saves retain the command, and onl
     await act(async () => { await result.save(payload); });
     assert.deepEqual(result.pending, payload);
     assert.deepEqual(observing.pending, payload);
+    assert.match(result.notice, /outcome is unknown/);
+    assert.equal(result.saving, false);
+    await act(async () => { root.unmount(); });
+    root = createRoot(document.querySelector("main"));
+    await act(async () => { root.render(createElement(Journal)); });
+    assert.deepEqual(result.pending, payload, "a remount preserves the exact timed-out command");
+    await act(async () => { finishTimedOutResponse(expected); });
+    assert.deepEqual(result.pending, payload, "late response cannot settle after timeout");
     for (let delivery = 2; delivery <= 5; delivery++) {
       await act(async () => { await result.save(result.pending); });
       assert.deepEqual(result.pending, payload, `delivery ${delivery} must retain exact request`);
@@ -128,7 +139,7 @@ test("uncertain, incomplete and denied variant saves retain the command, and onl
     assert.equal(result.pending, null);
     assert.equal(observing.pending, null);
     assert.match(observing.notice, /Saved/);
-    assert.deepEqual(accepted, [[false, true], [true, true]]);
+    assert.deepEqual(accepted.sort(([observer], [other]) => observer - other), [[false, true], [true, true]]);
     assert.ok(sent.every(item => JSON.stringify(item) === JSON.stringify({ draft: request.draft, command: request.command, dataset: expected.dataset })));
     assert.equal(sent.length, 6);
 
@@ -166,6 +177,12 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
   const pendingComparisons = [];
   let compared = 0;
   const comparisonReply = { command: "confirmed", dataset: "dataset-1", evaluation: { status: "unavailable" } };
+  const armTimer = globalThis.setTimeout;
+  let expireComparison;
+  t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    if (delay === 7000) expireComparison = callback;
+    return armTimer(callback, delay, ...args);
+  });
   t.mock.method(globalThis, "fetch", async (path, request) => {
     requests.push({ path, body: JSON.parse(request.body) });
     if (path.endsWith("/compare")) {
@@ -173,6 +190,9 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
       if (compared === 1) return Response.json({ ...comparisonReply, command: "different-preview" });
       if (compared === 2) return Response.json({ ...comparisonReply, dataset: "different-dataset" });
       if (compared === 3) return Response.json({ code: "stale_gap", error: "Run Preview again." }, { status: 409 });
+      if (compared === 4) {
+        return { ok: true, json: () => new Promise(resolve => pendingComparisons.push({ resolve, signal: request.signal })) };
+      }
       return new Promise(resolve => pendingComparisons.push({ resolve, signal: request.signal }));
     }
     return Response.json({
@@ -211,15 +231,22 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
 
     await act(async () => button("Compare with Stockfish").click());
     assert.equal(pendingComparisons[0].signal.aborted, false);
+    await act(async () => expireComparison());
+    assert.equal(pendingComparisons[0].signal.aborted, true);
+    assert.match(document.body.textContent, /timed out/);
+    assert.equal(button("Save to Ruy Lopez").hasAttribute("disabled"), false);
+    await act(async () => pendingComparisons[0].resolve(comparisonReply));
+    assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
+    await act(async () => button("Compare with Stockfish").click());
     await act(async () => render("other-dataset"));
     assert.equal(button("Compare with Stockfish").hasAttribute("disabled"), true);
-    assert.equal(pendingComparisons[0].signal.aborted, true);
-    await act(async () => pendingComparisons[0].resolve(Response.json(comparisonReply)));
+    assert.equal(pendingComparisons[1].signal.aborted, true);
+    await act(async () => pendingComparisons[1].resolve(Response.json(comparisonReply)));
     assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
 
     await act(async () => render("dataset-1"));
     await act(async () => button("Compare with Stockfish").click());
-    assert.equal(pendingComparisons[1].signal.aborted, false);
+    assert.equal(pendingComparisons[2].signal.aborted, false);
     const save = button("Save to Ruy Lopez");
     assert.equal(save.closest("fieldset").hasAttribute("disabled"), false);
     assert.equal(save.hasAttribute("disabled"), false);
@@ -230,12 +257,12 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
         destination: "variant",
       },
     });
-    assert.equal(pendingComparisons[1].signal.aborted, true);
-    await act(async () => pendingComparisons[1].resolve(Response.json(comparisonReply)));
+    assert.equal(pendingComparisons[2].signal.aborted, true);
+    await act(async () => pendingComparisons[2].resolve(Response.json(comparisonReply)));
     assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
     assert.deepEqual(requests, [
       { path: "/api/coverage/variants/preview", body: draft },
-      ...Array.from({ length: 5 }, () => ({ path: "/api/coverage/variants/compare", body: authorizedComparison })),
+      ...Array.from({ length: 6 }, () => ({ path: "/api/coverage/variants/compare", body: authorizedComparison })),
     ]);
   } finally {
     await act(async () => root.unmount());
@@ -255,7 +282,7 @@ test("variant recovery waits for active dataset and preserves a different datase
     removeItem: key => values.delete(key),
   } });
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
-    locks: { request: async (_, callback) => callback() },
+    locks: { request: async (_, options, callback) => callback({}) },
   } });
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
   let hidden = false;
@@ -286,6 +313,8 @@ test("variant recovery waits for active dataset and preserves a different datase
     sent.push(JSON.parse(request.body));
     if (sent.length === 1) throw new TypeError("Lost response");
     if (dataset !== "A") return Response.json({ code: "variant_dataset_changed" }, { status: 409 });
+    if (sent.length === 3) return Response.json({ error: "Request rejected" }, { status: 400 });
+    if (sent.length === 4) return Response.json({ code: "stale_gap", error: "Stale" }, { status: 409 });
     return Response.json(expected);
   });
   const changeVisibility = async value => {
@@ -322,17 +351,21 @@ test("variant recovery waits for active dataset and preserves a different datase
     assert.equal(result.dataset, "A");
     assert.deepEqual(result.pending, payload);
     await act(async () => { await result.save(result.pending); });
+    assert.deepEqual(result.pending, payload, "a generic rejection cannot settle an ambiguous command");
+    await act(async () => { await result.save(result.pending); });
+    assert.deepEqual(result.pending, payload, "a stale response cannot settle a concurrent delivery");
+    await act(async () => { await result.save(result.pending); });
     assert.equal(result.pending, null);
     assert.match(result.notice, /Saved/);
     assert.deepEqual(observed, [true]);
-    assert.deepEqual(sent, Array.from({ length: 3 }, () => ({ draft, command: expected.command, dataset: "A" })));
+    assert.deepEqual(sent, Array.from({ length: 5 }, () => ({ draft, command: expected.command, dataset: "A" })));
 
     await changeVisibility(true);
     dataset = "B";
     await changeVisibility(false);
     assert.equal(result.dataset, "B");
     assert.equal(result.notice, null, "dataset B must not display A's accepted Save");
-    assert.equal(sent.length, 3);
+    assert.equal(sent.length, 5);
   } finally {
     await act(async () => root.unmount());
     for (const [key, descriptor] of Object.entries({ localStorage, navigator })) {
@@ -428,6 +461,7 @@ test("variant Create binds the active dataset and ignores late acceptance after 
 
     await act(async () => createButton().click());
     await act(async () => render("B"));
+    assert.equal(createButton().disabled, false, "a held Create in A cannot disable B");
     await act(async () => release(Response.json({ id: "late", dataset: "A", name: "Ruy Lopez" })));
     assert.deepEqual(selected, []);
 
@@ -461,7 +495,7 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
   };
   const previous = Object.getOwnPropertyDescriptors(globalThis);
   Object.assign(globalThis, globals);
-  const storage = "tempo-lean-gap-draft-v1";
+  const storage = "tempo-lean-gap-draft-v1:A";
   const pendingKey = "tempo-lean-variant-save-v1:A";
   const draft = { address: { kind: "gap", report: "variant-report", gap: 0 }, pgn: "1. e4" };
   const pending = {
@@ -478,13 +512,13 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
     removeItem: key => values.delete(key),
   } });
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
-    locks: { request: async (_, callback) => callback() },
+    locks: { request: async (_, options, callback) => callback({}) },
   } });
   const requests = [];
   const startingFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
   const gapFen = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2";
   const report = (id, repertoire, variant) => ({
-    id, scan: { repertoire, color: "white", variant, through: 10, route: { fen: startingFen, moves: [] } },
+    id, dataset: "A", scan: { repertoire, color: "white", variant, through: 10, route: { fen: startingFen, moves: [] } },
     model: "Test", authored: 0, ended: 0, unresolved: 1, conflict: 0, stale: false,
     total: 1, gaps: [{ fen: gapFen, moves: ["e2e4", "e7e5"], probability: 1 }],
   });
@@ -540,14 +574,14 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
       repertoire.dispatchEvent(new window.Event("change", { bubbles: true }));
     });
     await click("Scan repertoire");
-    assert.ok(requests.some(({ path, body }) => path === "/api/coverage" && body.repertoire === "french" && !body.variant));
+    assert.ok(requests.some(({ path, body }) => path === "/api/coverage" && body.repertoire === "french" && !body.variant && body.dataset === "A"));
     assert.match(document.querySelector("h3").textContent, /French/);
     await click("Work on next gap");
     assert.ok(requests.some(({ path, body }) => path === "/api/coverage/gaps/review" && body.report === "base-report"));
     assert.equal(button("Retry review").disabled, false);
     assert.deepEqual(JSON.parse(values.get(pendingKey)), pending);
 
-    const baseCommand = { command: "base-apply", report: "base-report" };
+    const baseCommand = { command: "base-apply", report: "base-report", dataset: "A" };
     await act(async () => {
       const key = storage + ".apply";
       values.set(key, JSON.stringify(baseCommand));
@@ -735,11 +769,12 @@ test("mounted Coverage uses a base scan until a variant selection is confirmed f
     assert.match(document.body.textContent, /The saved variant is unavailable/);
     await click("Scan repertoire");
     assert.equal("variant" in submitted[1], false);
-    assert.equal("dataset" in submitted[1], false);
+    assert.equal(submitted[1].dataset, "B");
     await act(async () => release(Response.json({ error: "List unavailable" }, { status: 503 })));
     assert.match(document.body.textContent, /List unavailable/);
     await click("Scan repertoire");
-    assert.equal("variant" in submitted[2] || "dataset" in submitted[2], false);
+    assert.equal("variant" in submitted[2], false);
+    assert.equal(submitted[2].dataset, "B");
 
     await click("Reload variants");
     assert.doesNotMatch(document.body.textContent, /Only A name/);
@@ -748,7 +783,8 @@ test("mounted Coverage uses a base scan until a variant selection is confirmed f
     assert.match(document.body.textContent, /Only B name/);
     assert.equal(Boolean(button("Edit variant")), false, "same deterministic ID cannot select itself in dataset B");
     await click("Scan repertoire");
-    assert.equal("variant" in submitted[3] || "dataset" in submitted[3], false);
+    assert.equal("variant" in submitted[3], false);
+    assert.equal(submitted[3].dataset, "B");
     assert.deepEqual(JSON.parse(values.get(key)).variantDataset, originalSelection.variantDataset);
 
     await act(async () => {
@@ -767,6 +803,127 @@ test("mounted Coverage uses a base scan until a variant selection is confirmed f
     for (const name of ["document", "window", "IS_REACT_ACT_ENVIRONMENT", "localStorage"]) {
       if (previous[name]) Object.defineProperty(globalThis, name, previous[name]);
       else delete globalThis[name];
+    }
+  }
+});
+
+test("a stalled variant delivery releases the journal lock and a late receipt cannot clear its successor", async t => {
+  const { useVariantSave } = await componentModule();
+  const { document, window } = parseHTML("<html><body><main></main><aside></aside><footer></footer></body></html>");
+  const descriptors = Object.getOwnPropertyDescriptors(globalThis);
+  const values = new Map();
+  const lockTails = new Map();
+  const heldLocks = new Set();
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: key => values.get(key),
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  } });
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
+    locks: { request(key, options, callback) {
+      if (options.ifAvailable && heldLocks.has(key)) return Promise.resolve(callback(null));
+      const result = (lockTails.get(key) ?? Promise.resolve()).then(async () => {
+        heldLocks.add(key);
+        try { return await callback({ name: key }); }
+        finally { heldLocks.delete(key); }
+      });
+      lockTails.set(key, result.catch(() => {}));
+      return result;
+    } },
+  } });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const roots = ["main", "aside", "footer"].map(selector => createRoot(document.querySelector(selector)));
+  const journals = [];
+  function Journal({ index }) {
+    journals[index] = useVariantSave(() => {});
+    return null;
+  }
+  const makePayload = (dataset, command, pgn = "1. e4") => {
+    const address = { kind: "gap", report: "report", gap: 0 };
+    return { command, draft: { address, pgn }, expected: {
+      command, dataset, address, draft: "digest-" + command, destination: "base",
+    } };
+  };
+  const first = makePayload("A", "first");
+  const successor = makePayload("A", "second");
+  const otherDataset = makePayload("B", "third");
+  const deliveries = [];
+  let context = "A";
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/context") return Response.json({ dataset: context });
+    const body = JSON.parse(request.body);
+    return new Promise(resolve => deliveries.push({ body, resolve }));
+  });
+  const start = async (index, input, action = "save") => {
+    let operation;
+    await act(async () => { operation = journals[index][action](input); });
+    return { operation };
+  };
+  const finish = async ({ operation }, delivery, response) => {
+    await act(async () => { deliveries[delivery].resolve(response); await operation; });
+  };
+  try {
+    await act(async () => roots[0].render(createElement(Journal, { index: 0 })));
+    await act(async () => roots[1].render(createElement(Journal, { index: 1 })));
+    context = "B";
+    await act(async () => roots[2].render(createElement(Journal, { index: 2 })));
+    heldLocks.add("tempo-lean-variant-save-v1:A");
+    await act(async () => { await journals[0].save(first); });
+    assert.equal(deliveries.length, 0, "a pre-held journal lock rejects promptly without starting delivery");
+    assert.match(journals[0].notice, /Another tab/);
+    heldLocks.delete("tempo-lean-variant-save-v1:A");
+    const stalled = await start(0, first);
+    assert.equal(deliveries.length, 1);
+    await act(async () => { await journals[1].save(successor); });
+    assert.equal(deliveries.length, 1, "a different command cannot take an unresolved journal");
+    await act(async () => { await journals[1].save(makePayload("A", "first", "1. d4")); });
+    assert.equal(deliveries.length, 1, "a colliding ID cannot change the saved bytes");
+
+    const isolated = await start(2, otherDataset);
+    assert.equal(deliveries[1].body.dataset, "B");
+    await finish(isolated, 1, Response.json(otherDataset.expected));
+    assert.equal(journals[2].pending, null);
+    assert.deepEqual(journals[0].pending, first);
+
+    const retry = await start(1, journals[1].pending);
+    assert.deepEqual(deliveries[2].body, deliveries[0].body);
+    await finish(retry, 2, Response.json(first.expected));
+    assert.equal(journals[1].pending, null);
+    const later = await start(1, successor);
+    assert.deepEqual(journals[0].pending, successor);
+    await finish(stalled, 0, Response.json(first.expected));
+    assert.deepEqual(journals[0].pending, successor);
+    assert.deepEqual(journals[1].pending, successor);
+    await finish(later, 3, Response.json(successor.expected));
+    assert.equal(journals[0].pending, null);
+    assert.equal(journals[1].pending, null);
+
+    const stale = makePayload("A", "stale");
+    const attempted = await start(0, stale);
+    await finish(attempted, 4, Response.json({ code: "stale_gap", error: "Old basis" }, { status: 409 }));
+    assert.deepEqual(journals[1].pending, stale, "a stale delivery alone cannot settle the journal");
+    const peer = await start(0, stale);
+    const abandon = await start(1, stale, "discard");
+    assert.deepEqual(deliveries[6].body, { discard: deliveries[5].body });
+    const { destination: _destination, ...addressed } = stale.expected;
+    await finish(abandon, 6, Response.json({ ...addressed, draft: "another-draft", discarded: true }));
+    assert.deepEqual(journals[1].pending, stale, "an unbound terminal response cannot clear the journal");
+    const confirmed = await start(1, stale, "discard");
+    await finish(confirmed, 7, Response.json({ ...addressed, discarded: true }));
+    assert.equal(journals[0].pending, null);
+    assert.equal(journals[1].pending, null);
+    assert.match(journals[1].notice, /Pending variant save discarded/);
+    const next = makePayload("A", "after-discard");
+    const current = await start(1, next);
+    await finish(peer, 5, Response.json({ ...addressed, discarded: true }));
+    assert.deepEqual(journals[0].pending, next, "late terminal reply cleared a successor");
+    await finish(current, 8, Response.json(next.expected));
+    assert.equal(journals[1].pending, null);
+  } finally {
+    await act(async () => roots.forEach(root => root.unmount()));
+    for (const key of ["localStorage", "navigator", "document", "window", "IS_REACT_ACT_ENVIRONMENT"]) {
+      if (descriptors[key]) Object.defineProperty(globalThis, key, descriptors[key]);
+      else delete globalThis[key];
     }
   }
 });

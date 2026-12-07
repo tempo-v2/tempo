@@ -469,29 +469,63 @@ pub struct MissTarget {
     pub answer_version: String,
 }
 
+const MAX_MISS_ID_BYTES: usize = 128;
+const MAX_MISS_ANSWER_BYTES: usize = 1024;
+const MAX_MISS_FEN_BYTES: usize = 256;
+const ACTIVE_MISS_TARGET_SQL: &str =
+    "SELECT repertoire_id,color,position_id,answers,answer_version,fen FROM active_cards
+     WHERE id=?1 AND kind='opening' AND octet_length(answers)<=?2
+       AND octet_length(repertoire_id) BETWEEN 1 AND ?3
+       AND octet_length(position_id) BETWEEN 1 AND ?3
+       AND octet_length(answer_version) BETWEEN 1 AND ?3
+       AND octet_length(color)=5 AND color IN ('white','black')
+       AND octet_length(fen)<=?4";
+
+fn valid_miss_identity(value: &str) -> bool {
+    !value.is_empty() && value.len() <= MAX_MISS_ID_BYTES && !value.chars().any(char::is_control)
+}
+
 pub fn active_miss_target(db: &Connection, id: &str) -> Result<Option<MissTarget>> {
+    // Keep retained facts out of the result row until their byte lengths are checked.
+    // A miss uses exactly one canonical reply legal at the addressed Catalog position.
+    if !valid_miss_identity(id) {
+        return Ok(None);
+    }
     let row = db
         .query_row(
-            "SELECT repertoire_id,color,position_id,answers,answer_version FROM active_cards
-         WHERE id=?1 AND kind='opening'",
-            [id],
+            ACTIVE_MISS_TARGET_SQL,
+            params![id, MAX_MISS_ANSWER_BYTES, MAX_MISS_ID_BYTES, MAX_MISS_FEN_BYTES],
             |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
+                let decode = || {
+                    let text = |i| r.get_ref(i).ok()?.as_str().ok().map(str::to_owned);
+                    Some((text(0)?, text(1)?, text(2)?, text(3)?, text(4)?, text(5)?))
+                };
+                Ok(decode())
             },
         )
-        .optional()?;
-    let Some((repertoire_id, color, position_id, answers, answer_version)) = row else {
+        .optional()?
+        .flatten();
+    let Some((repertoire_id, color, position_id, answers, answer_version, fen)) = row else {
         return Ok(None);
     };
+    if ![&repertoire_id, &position_id, &answer_version].into_iter().all(|value| valid_miss_identity(value)) {
+        return Ok(None);
+    }
     let Ok([expected_uci]) = serde_json::from_str::<[String; 1]>(&answers) else {
         return Ok(None);
     };
+    let Ok(board) = chess::position(&fen) else {
+        return Ok(None);
+    };
+    let Ok(movement) = chess::parse_move(&board, &expected_uci) else {
+        return Ok(None);
+    };
+    if chess::uci(movement) != expected_uci
+        || chess::color_name(board.turn()) != color
+        || chess::position_id(&board) != position_id
+    {
+        return Ok(None);
+    }
     Ok(Some(MissTarget {
         card_id: id.to_owned(),
         repertoire_id,
@@ -505,13 +539,70 @@ pub fn active_miss_target(db: &Connection, id: &str) -> Result<Option<MissTarget
 pub fn active_miss_reply(
     db: &Connection,
     repertoire: &str,
+    color: &str,
     position: &str,
 ) -> Result<Option<MissTarget>> {
-    let found = current_opening_reply(db, repertoire, position)?;
-    match found.filter(|target| !target.quarantined) {
-        Some(target) => active_miss_target(db, &target.id),
+    if !valid_miss_identity(repertoire)
+        || !valid_miss_identity(position)
+        || !matches!(color, "white" | "black")
+    {
+        return Ok(None);
+    }
+    let card: Option<String> = db
+        .query_row(
+            "SELECT id FROM active_opening_position
+             WHERE (repertoire_id,color,position_id)=(?1,?2,?3)
+               AND octet_length(id) BETWEEN 1 AND ?4",
+            params![repertoire, color, position, MAX_MISS_ID_BYTES],
+            |row| Ok(row.get_ref(0)?.as_str().ok().map(str::to_owned)),
+        )
+        .optional()?
+        .flatten();
+    match card {
+        Some(card) => Ok(active_miss_target(db, &card)?.filter(|target| {
+            target.repertoire_id == repertoire && target.color == color && target.position_id == position
+        })),
         None => Ok(None),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn active_miss_sql_does_not_emit_oversized_metadata() -> Result<()> {
+    use rusqlite::types::ValueRef;
+    let root = tempfile::tempdir()?;
+    let db = crate::db::Database::init(&root.path().join("miss-column-bytes.sqlite3"))?;
+    save_opening(
+        &db,
+        &OpeningInput {
+            name: "Addressed reply".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: chess::parse_gap_pgn("1. e4 *")?.main,
+        },
+        None,
+    )?;
+    let card: String = db.query_row("SELECT id FROM active_cards", [], |row| row.get(0))?;
+    let emitted = || -> Result<Option<usize>> {
+        let mut stmt = db.prepare(ACTIVE_MISS_TARGET_SQL)?;
+        let mut rows = stmt.query(params![
+            &card, MAX_MISS_ANSWER_BYTES, MAX_MISS_ID_BYTES, MAX_MISS_FEN_BYTES,
+        ])?;
+        Ok(match rows.next()? {
+            Some(row) => match row.get_ref(4)? {
+                ValueRef::Text(raw) => Some(raw.len()),
+                _ => anyhow::bail!("Catalog should emit the addressed version as text"),
+            },
+            None => None,
+        })
+    };
+    assert!(emitted()?.is_some_and(|bytes| (1..=MAX_MISS_ID_BYTES).contains(&bytes)));
+    db.execute(
+        "UPDATE cards SET answer_version=printf('%*s',1048576,'x') WHERE id=?1",
+        [&card],
+    )?;
+    assert_eq!(emitted()?, None, "SQLite emitted an oversized reply version before decoding");
+    Ok(())
 }
 
 /// The route recorded when this reply was created. Its current authorship
@@ -532,6 +623,7 @@ pub struct ReplyContexts {
 
 /// Current authored routes for the requested reply versions in this repertoire.
 /// A missing route is conclusive only when the bounded search was exhausted.
+#[cfg(test)]
 pub fn reply_contexts(
     db: &Connection,
     repertoire: &str,
@@ -824,7 +916,7 @@ impl std::error::Error for OverBudget {}
 
 pub const ONLINE_WRITE_LIMIT: usize = 128;
 // Reply, catalog membership, prepared membership, availability stamp, and revisions.
-pub const OPENING_REPLY_WRITES: usize = 7;
+pub const OPENING_REPLY_WRITES: usize = 8;
 // Route payload, catalog membership, line and daily revisions, and a restored label.
 pub const OPENING_LINE_WRITES: usize = 6;
 
@@ -920,6 +1012,13 @@ fn visit_opening_replies(
 }
 
 pub fn prepare_opening(input: &OpeningInput) -> Result<OpeningPlan> {
+    prepare_opening_until(input, &|| false)
+}
+
+pub(crate) fn prepare_opening_until(
+    input: &OpeningInput,
+    stopped: &dyn Fn() -> bool,
+) -> Result<OpeningPlan> {
     let name = name(&input.name)?.to_owned();
     ensure!(
         matches!(input.color.as_str(), "white" | "black"),
@@ -931,6 +1030,7 @@ pub fn prepare_opening(input: &OpeningInput) -> Result<OpeningPlan> {
         input.start_at,
         &input.color,
         |board, prefix, movement, position, version| {
+            ensure!(!stopped(), "Opening preparation expired");
             cards.push(OpeningCard {
                 ply: board.fullmoves(),
                 position,
@@ -1111,6 +1211,24 @@ pub fn legacy_opening_id(plan: &OpeningPlan, inherited_book: Option<&str>) -> St
         &plan.moves,
         &plan.start_at.to_string(),
     ])
+}
+
+/// Resolve a completed predecessor batch line, including a retained
+/// archived or aliased row, by its original exact Catalog identity.
+pub(crate) fn retained_gap_line_id(
+    db: &Connection,
+    plan: &OpeningPlan,
+    repertoire: &str,
+) -> Result<String> {
+    let id = legacy_opening_id(plan, Some(repertoire));
+    let mut present = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM openings WHERE id=?1 AND repertoire_id=?2 AND color=?3)",
+    )?;
+    ensure!(
+        present.query_row((&id, repertoire, &plan.color), |row| row.get::<_, bool>(0))?,
+        "A completed Gaps line is missing from the predecessor checkpoint"
+    );
+    Ok(id)
 }
 
 pub(super) fn opening_destination(

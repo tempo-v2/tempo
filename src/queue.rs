@@ -7,6 +7,8 @@ pub const MAX_DAILY_NEW: u8 = 20;
 
 #[derive(Debug, Serialize)]
 pub struct NewOpeningSettings {
+    pub dataset: String,
+    pub revision: i64,
     pub paused: bool,
     pub ordering: NewOpeningOrder,
     pub opening_limit: u8,
@@ -16,6 +18,8 @@ pub struct NewOpeningSettings {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateNewOpeningSettings {
+    pub dataset: String,
+    pub revision: i64,
     pub paused: bool,
     pub ordering: NewOpeningOrder,
     // Legacy Settings forms never supplied these fields.

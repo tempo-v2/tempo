@@ -1,37 +1,64 @@
-use crate::db::Database;
+use crate::{
+    game_payload_store::{self, CHUNK, FILES, Kind, OutputProposal, Reclaim},
+    job_store,
+    writer::Writer,
+};
 use anyhow::{Result, ensure};
+use rusqlite::Connection;
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
-fn directory(db: &Path) -> PathBuf {
-    db.with_extension("uploads")
+pub(crate) use crate::game_payload_store::{MAX_PGN, Unavailable};
+
+const MANUAL_RETRY_MILLIS: i64 = 30_000;
+
+pub(crate) fn reclaim_payload(db: &mut Connection, live: &[String], now: i64) -> Result<bool> {
+    let tx = db.transaction()?;
+    let Reclaim::Progress { removed_output } = game_payload_store::reclaim(&tx, live, now)? else {
+        return Ok(false);
+    };
+    if let Some(job) = removed_output {
+        job_store::finish_reclaimed_output(&tx, job)?;
+    }
+    tx.commit()?;
+    Ok(true)
 }
 
-pub(crate) const MAX_PGN: usize = 64 * 1024 * 1024;
-const FILES: usize = 4;
-const BYTES: usize = 256 * 1024 * 1024;
-const WORKER_BYTES: usize = 32 * 1024 * 1024;
-const STARTUP_BATCH: usize = 32;
+#[derive(Clone)]
+pub(crate) struct ManualStaging {
+    staging: Staging,
+    writer: Writer,
+}
 
-#[derive(Debug)]
-pub struct Unavailable;
-
-impl std::fmt::Display for Unavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Games file staging is busy. Retry.")
+impl ManualStaging {
+    pub(crate) fn execute(
+        &self,
+        id: String,
+        pgn: &str,
+        deadline: Instant,
+        stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Staged> {
+        job_store::validate_manual_pgn(pgn, &*stopped)?;
+        #[cfg(test)]
+        if let Some(barrier) = &self.staging.before_manual_write {
+            barrier();
+        }
+        self.staging.stage(
+            &self.writer,
+            Kind::Pgn,
+            id,
+            pgn.as_bytes(),
+            deadline,
+            stopped,
+        )
     }
 }
 
-impl std::error::Error for Unavailable {}
-
-/// A writer proposal owns only this ID and its memory-only lease.
+/// Keep this provisional payload live through the command that attaches it.
 pub struct Staged {
     id: String,
     _lease: Arc<()>,
@@ -43,521 +70,763 @@ impl Staged {
     }
 }
 
-#[derive(Default)]
-struct Inventory {
-    initialized: bool,
-    reservations: HashMap<String, (usize, Weak<()>)>,
+struct WorkerOutput {
+    job: i64,
+    id: String,
+    bytes: Vec<u8>,
 }
 
-impl Inventory {
-    fn insert(&mut self, id: &str, bytes: usize, lease: Weak<()>) -> Result<()> {
-        let reserved: usize = self.reservations.values().map(|(size, _)| size).sum();
-        ensure!(
-            self.reservations.len() < FILES
-                && bytes <= BYTES - reserved
-                && !self.reservations.contains_key(id),
-            Unavailable
-        );
-        self.reservations.insert(id.to_owned(), (bytes, lease));
-        Ok(())
+#[derive(Default)]
+struct WorkerOutputs {
+    provider: Mutex<Option<WorkerOutput>>,
+    detector: Mutex<Option<WorkerOutput>>,
+    comparison: Mutex<Option<WorkerOutput>>,
+}
+
+impl WorkerOutputs {
+    fn slot(&self, kind: Kind) -> Result<&Mutex<Option<WorkerOutput>>> {
+        match kind {
+            Kind::Provider => Ok(&self.provider),
+            Kind::Detector => Ok(&self.detector),
+            Kind::Comparison => Ok(&self.comparison),
+            Kind::Pgn => anyhow::bail!("manual uploads have a separate staging operation"),
+        }
     }
 }
 
-#[derive(Default)]
-struct Startup {
-    entries: Option<fs::ReadDir>,
-    pending: Option<PathBuf>,
-}
-
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Staging {
-    database: Arc<PathBuf>,
-    inventory: Arc<Mutex<Inventory>>,
+    worker_outputs: Arc<WorkerOutputs>,
+    active: Arc<Mutex<HashMap<String, Weak<()>>>>,
+    #[cfg(test)]
+    before_manual_write: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Staging {
     #[cfg(test)]
-    pub fn start(database: &Path) -> Result<Self> {
-        let (_stop, shutdown) = tokio::sync::watch::channel(false);
-        Ok(Self::start_joinable(database, shutdown)?.0)
+    pub fn start(_database: &Path) -> Result<Self> {
+        Ok(Self::default())
     }
 
     #[cfg(test)]
     pub async fn wait_until_ready_for_test(&self) -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if self.inventory.lock().unwrap().initialized {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .map_err(|error| {
-            anyhow::Error::new(error).context("Games staging fixture did not initialize")
-        })?;
         Ok(())
     }
 
     pub fn start_joinable(
-        database: &Path,
+        _database: &Path,
+        writer: Writer,
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(Self, std::thread::JoinHandle<Result<()>>)> {
-        let staging = Self {
-            database: Arc::new(database.to_owned()),
-            inventory: Arc::new(Mutex::new(Inventory::default())),
-        };
-        let cleaner = staging.clone();
+        let staging = Self::default();
+        let leases = staging.active.clone();
+        let runtime = tokio::runtime::Handle::current();
         let thread = std::thread::Builder::new()
-            .name("tempo-staged-file-cleanup".into())
+            .name("tempo-games-payload-reclaim".into())
             .spawn(move || {
-                let mut startup = Startup::default();
-                let stopped = || *shutdown.borrow() || Arc::strong_count(&cleaner.inventory) == 1;
-                while !stopped() {
-                    if let Err(error) = cleaner.reconcile_until(&mut startup, &stopped) {
-                        eprintln!("Games file cleanup will retry: {error:#}");
-                    }
-                    if !stopped() {
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
+                let _runtime = runtime.enter();
+                while !*shutdown.borrow() {
+                    let active = leases.clone();
+                    let result = writer.recovery_until(
+                        Instant::now() + Duration::from_millis(250),
+                        &shutdown,
+                        move |db| {
+                            let live: Vec<_> = active
+                                .try_lock()
+                                .map_err(|_| Unavailable)?
+                                .iter()
+                                .filter(|(_, lease)| lease.strong_count() > 0)
+                                .map(|(id, _)| id.clone())
+                                .collect();
+                            reclaim_payload(
+                                db,
+                                &live,
+                                chrono::Utc::now().timestamp_millis(),
+                            )
+                        },
+                    );
+                    let wait = match result {
+                        Ok(true) => Duration::from_millis(20),
+                        Ok(false) => Duration::from_millis(250),
+                        Err(error) => {
+                            if !*shutdown.borrow()
+                                && !error.is::<crate::writer::Unavailable>()
+                                && !error.is::<Unavailable>()
+                            {
+                                eprintln!("Games payload reclamation will retry: {error:#}");
+                            }
+                            Duration::from_millis(250)
+                        }
+                    };
+                    let mut stop = shutdown.clone();
+                    runtime.block_on(async {
+                        let _ =
+                            tokio::time::timeout(wait, stop.wait_for(|stopping| *stopping)).await;
+                    });
                 }
                 Ok(())
             })?;
         Ok((staging, thread))
     }
 
-    pub fn manual(&self, pgn: &str) -> Result<Staged> {
-        ensure!(
-            !pgn.trim().is_empty() && pgn.len() <= MAX_PGN,
-            "enter PGN up to 64 MiB"
-        );
-        self.stage(pgn.as_bytes())
+    #[cfg(test)]
+    pub(crate) fn with_manual_barrier(
+        mut self,
+        barrier: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        self.before_manual_write = Some(Arc::new(barrier));
+        self
     }
 
-    pub fn worker(&self, bytes: &[u8]) -> Result<Staged> {
-        ensure!(bytes.len() <= WORKER_BYTES, "Games staging exceeds 32 MiB");
-        self.stage(bytes)
-    }
-
-    fn stage(&self, bytes: &[u8]) -> Result<Staged> {
-        let id = format!("{:032x}", rand::random::<u128>());
-        let lease = Arc::new(());
-        {
-            let mut inventory = self.inventory.lock().unwrap();
-            ensure!(inventory.initialized, Unavailable);
-            inventory.insert(&id, bytes.len(), Arc::downgrade(&lease))?;
+    pub(crate) fn manual_capability(&self, writer: Writer) -> ManualStaging {
+        ManualStaging {
+            staging: self.clone(),
+            writer,
         }
-        let dir = directory(&self.database);
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(&dir)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(dir.join(&id))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        File::open(dir)?.sync_all()?;
-        Ok(Staged { id, _lease: lease })
     }
 
-    pub fn open(&self, id: &str, deadline: Instant) -> Result<StagedInput> {
-        ensure!(Instant::now() < deadline, "Games turn timed out.");
-        Ok(StagedInput(
-            File::open(path(&self.database, id)?)?,
-            deadline,
-        ))
-    }
-
-    /// Hold this file in quota through the transaction that clears its job reference.
-    pub fn reserve_release(&self, id: &str) -> Result<Staged> {
-        ensure!(valid_id(id), "invalid upload identity");
-        let mut inventory = self.inventory.lock().unwrap();
-        ensure!(inventory.initialized, Unavailable);
-        let lease = match inventory.reservations.get(id) {
-            // An expired lease belongs to the cleaner until its check finishes.
-            Some((_, lease)) => lease.upgrade().ok_or(Unavailable)?,
+    /// Freeze a job-addressed proposal before computing or fetching bytes.
+    /// Keep one complete source buffer per output role across turns. On
+    /// restart, seal complete proposals without contacting the source and
+    /// retire incomplete proposals.
+    pub(crate) fn output_until(
+        &self,
+        writer: &Writer,
+        job: i64,
+        kind: Kind,
+        basis: &str,
+        deadline: Instant,
+        produce: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Option<String>> {
+        let mut pending = self.worker_outputs.slot(kind)?.try_lock().map_err(|_| Unavailable)?;
+        let proposal = writer.background_until(deadline, move |db| {
+            game_payload_store::recover_output(db, job, kind)
+        })?;
+        let id = match proposal {
+            Some(OutputProposal::Reclaiming) => return Err(Unavailable.into()),
+            Some(OutputProposal::Complete { id, basis: saved_basis }) if saved_basis == basis => {
+                if pending.as_ref().is_some_and(|buffer| buffer.job == job) {
+                    *pending = None;
+                }
+                return Ok(Some(id));
+            }
+            Some(OutputProposal::Partial { id, basis: saved_basis, size, written })
+                if saved_basis == basis && pending
+                    .as_ref().is_some_and(|buffer| buffer.job == job && buffer.id == id) =>
+            {
+                let buffer = pending.as_ref().unwrap();
+                if written == 0 && buffer.bytes.len() != size {
+                    let id = id.clone();
+                    let size = buffer.bytes.len();
+                    writer.background_until(deadline, move |db| {
+                        game_payload_store::size_output_reservation(db, &id, size)
+                    })?;
+                }
+                Self::append_output(writer, &id, &buffer.bytes, written, deadline)?;
+                *pending = None;
+                return Ok(Some(id));
+            }
+            Some(OutputProposal::Partial { id, .. } | OutputProposal::Complete { id, .. }) => {
+                if pending.as_ref().is_some_and(|buffer| buffer.job == job) {
+                    *pending = None;
+                }
+                writer.background_until(deadline, move |db| {
+                    game_payload_store::retire_output(db, job, &id)
+                })?;
+                return Err(Unavailable.into());
+            }
             None => {
-                let lease = Arc::new(());
-                inventory.insert(id, MAX_PGN, Arc::downgrade(&lease))?;
-                lease
+                ensure!(pending.is_none(), Unavailable);
+                let id = format!("{:032x}", rand::random::<u128>());
+                writer.background_until(deadline, {
+                    let id = id.clone();
+                    let basis = basis.to_owned();
+                    move |db| game_payload_store::reserve_output(db, job, &id, &basis, kind, kind.limit())
+                })?;
+                id
             }
         };
-        Ok(Staged {
-            id: id.to_owned(),
-            _lease: lease,
-        })
+        let bytes = produce()?;
+        ensure!(bytes.len() <= kind.limit(), "Games output exceeds its byte limit");
+        if bytes.is_empty() {
+            writer.background_until(deadline, move |db| {
+                game_payload_store::retire_output(db, job, &id)
+            })?;
+            return Ok(None);
+        }
+        *pending = Some(WorkerOutput { job, id: id.clone(), bytes });
+        let buffer = pending.as_ref().unwrap();
+        writer.background_until(deadline, {
+            let id = id.clone();
+            let size = buffer.bytes.len();
+            move |db| game_payload_store::size_output_reservation(db, &id, size)
+        })?;
+        Self::append_output(writer, &id, &buffer.bytes, 0, deadline)?;
+        *pending = None;
+        Ok(Some(id))
+    }
+
+    pub(crate) fn forget_worker_output(&self, job: i64) {
+        for kind in [Kind::Provider, Kind::Detector, Kind::Comparison] {
+            if let Ok(mut pending) = self.worker_outputs.slot(kind).and_then(|slot| {
+                slot.try_lock().map_err(|_| Unavailable.into())
+            }) && pending.as_ref().is_some_and(|output| output.job == job)
+            {
+                *pending = None;
+            }
+        }
     }
 
     #[cfg(test)]
-    fn reconcile(&self, startup: &mut Startup) -> Result<()> {
-        self.reconcile_until(startup, &|| false)
-    }
-
-    fn reconcile_until(&self, startup: &mut Startup, stopped: &impl Fn() -> bool) -> Result<()> {
-        let (initializing, released) = {
-            let inventory = self.inventory.lock().unwrap();
-            let released: Vec<_> = inventory
-                .reservations
-                .iter()
-                .filter(|(_, (_, lease))| lease.strong_count() == 0)
-                .map(|(id, _)| id.clone())
-                .collect();
-            (!inventory.initialized, released)
-        };
-        if stopped() || (!initializing && released.is_empty()) {
-            return Ok(());
-        }
-        let read = Database::read_with_busy_timeout(&self.database, Duration::ZERO)?;
-        let mut used =
-            read.prepare_cached("SELECT EXISTS(SELECT 1 FROM jobs WHERE upload_file=?1)")?;
-        // Try independent released leases even if one file cannot be removed.
-        let mut error = None;
-        for id in released {
-            if stopped() {
-                break;
-            }
-            match referenced(&mut used, &id).and_then(|referenced| {
-                if !referenced {
-                    unlink(&directory(&self.database).join(&id))?;
-                }
-                Ok(())
-            }) {
-                Ok(()) => {
-                    self.inventory.lock().unwrap().reservations.remove(&id);
-                }
-                Err(failure) => error = Some(failure),
-            }
-        }
-        if initializing && !stopped() {
-            self.reconcile_startup(startup, &mut used, stopped)?;
-        }
-        error.map_or(Ok(()), Err)
-    }
-
-    fn reconcile_startup(
+    pub(crate) fn hold_worker_output_for_test(
         &self,
-        startup: &mut Startup,
-        used: &mut rusqlite::Statement<'_>,
-        stopped: &impl Fn() -> bool,
+        kind: Kind,
+        job: i64,
+        id: String,
+        bytes: Vec<u8>,
     ) -> Result<()> {
-        if startup.entries.is_none() {
-            match fs::read_dir(directory(&self.database)) {
-                Ok(entries) => startup.entries = Some(entries),
-                Err(failure) if failure.kind() == io::ErrorKind::NotFound => {
-                    self.inventory.lock().unwrap().initialized = true;
-                    return Ok(());
-                }
-                Err(failure) => return Err(failure.into()),
-            }
-        }
-        for _ in 0..STARTUP_BATCH {
-            if stopped() {
-                break;
-            }
-            if startup.pending.is_none() {
-                match startup.entries.as_mut().unwrap().next() {
-                    Some(Ok(entry)) => startup.pending = Some(entry.path()),
-                    Some(Err(failure)) => {
-                        startup.entries = None;
-                        return Err(failure.into());
-                    }
-                    None => {
-                        startup.entries = None;
-                        self.inventory.lock().unwrap().initialized = true;
-                        return Ok(());
-                    }
-                }
-            }
-            self.reconcile_startup_file(startup.pending.as_ref().unwrap(), used)?;
-            startup.pending = None;
+        *self.worker_outputs.slot(kind)?.lock().unwrap() = Some(WorkerOutput { job, id, bytes });
+        Ok(())
+    }
+
+    fn append_output(
+        writer: &Writer,
+        id: &str,
+        bytes: &[u8],
+        written: usize,
+        deadline: Instant,
+    ) -> Result<()> {
+        let shutdown = writer.stopping();
+        for (ordinal, chunk) in bytes.chunks(CHUNK).enumerate().skip(written.div_ceil(CHUNK)) {
+            ensure!(Instant::now() < deadline && !*shutdown.borrow(), Unavailable);
+            let id = id.to_owned();
+            let chunk = chunk.to_vec();
+            writer.background_until(deadline, move |db| {
+                game_payload_store::append(db, &id, ordinal * CHUNK, &chunk)
+            })?;
         }
         Ok(())
     }
 
-    fn reconcile_startup_file(
+    fn stage(
         &self,
-        file: &Path,
-        used: &mut rusqlite::Statement<'_>,
-    ) -> Result<()> {
-        let Some(id) = file
-            .file_name()
-            .and_then(|name| name.to_str())
-            .filter(|id| valid_id(id))
-        else {
-            return Ok(());
-        };
-        let metadata = match file.symlink_metadata() {
-            Ok(metadata) => metadata,
-            Err(failure) if failure.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(failure) => return Err(failure.into()),
-        };
-        let tracked = self.inventory.lock().unwrap().reservations.contains_key(id);
-        if metadata.is_file()
-            && !tracked
-            && !referenced(used, id)?
-            && let Err(failure) = unlink(file)
+        writer: &Writer,
+        kind: Kind,
+        id: String,
+        bytes: &[u8],
+        deadline: Instant,
+        stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Staged> {
+        let (staged, written) =
+            self.reserve(writer, kind, id, bytes.len(), deadline, stopped.clone())?;
+        Self::append_all(writer, &staged, bytes, written, deadline, stopped)?;
+        Ok(staged)
+    }
+
+    fn reserve(
+        &self,
+        writer: &Writer,
+        kind: Kind,
+        id: String,
+        size: usize,
+        deadline: Instant,
+        stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<(Staged, usize)> {
+        ensure!(size <= kind.limit(), "Games payload exceeds its byte limit");
+        ensure!(!stopped(), Unavailable);
+        let lease = Arc::new(());
         {
-            // A known orphan can remain in service if it fits the existing quota.
-            self.inventory.lock().unwrap().insert(
-                id,
-                usize::try_from(metadata.len())?,
-                Weak::new(),
-            )?;
-            eprintln!("Games file cleanup will retry: {failure:#}");
+            let mut active = self.active.try_lock().map_err(|_| Unavailable)?;
+            active.retain(|_, lease| lease.strong_count() > 0);
+            ensure!(
+                active.len() < FILES && !active.contains_key(&id),
+                Unavailable
+            );
+            active.insert(id.clone(), Arc::downgrade(&lease));
         }
+        let written = writer.background_until(deadline, {
+            let id = id.clone();
+            let stopped = stopped.clone();
+            move |db| {
+                ensure!(!stopped(), Unavailable);
+                let reap_after = match kind {
+                    Kind::Pgn => chrono::Utc::now().timestamp_millis() + MANUAL_RETRY_MILLIS,
+                    _ => 0,
+                };
+                game_payload_store::reserve(db, &id, kind, size, reap_after)
+            }
+        })?;
+        Ok((Staged { id, _lease: lease }, written))
+    }
+
+    fn append_all(
+        writer: &Writer,
+        staged: &Staged,
+        bytes: &[u8],
+        written: usize,
+        deadline: Instant,
+        stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<()> {
+        for (ordinal, chunk) in bytes
+            .chunks(CHUNK)
+            .enumerate()
+            .skip(written.div_ceil(CHUNK))
+        {
+            ensure!(!stopped(), Unavailable);
+            let id = staged.id.clone();
+            let stopped = stopped.clone();
+            let chunk = chunk.to_vec();
+            writer.background_until(deadline, move |db| {
+                ensure!(!stopped(), Unavailable);
+                game_payload_store::append(db, &id, ordinal * CHUNK, &chunk)
+            })?;
+        }
+        ensure!(!stopped(), Unavailable);
         Ok(())
-    }
-}
-
-fn referenced(used: &mut rusqlite::Statement<'_>, id: &str) -> Result<bool> {
-    Ok(used.query_row([id], |row| row.get(0))?)
-}
-
-fn unlink(file: &Path) -> io::Result<()> {
-    match fs::remove_file(file) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
-fn valid_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn path(db: &Path, id: &str) -> Result<PathBuf> {
-    ensure!(valid_id(id), "invalid upload identity");
-    Ok(directory(db).join(id))
-}
-
-/// File reads during parsing observe the original monotonic turn deadline.
-pub struct StagedInput(File, Instant);
-
-impl Read for StagedInput {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.check()?;
-        let n = self.0.read(bytes)?;
-        self.check()?;
-        Ok(n)
-    }
-}
-
-impl Seek for StagedInput {
-    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.check()?;
-        let offset = self.0.seek(position)?;
-        self.check()?;
-        Ok(offset)
-    }
-}
-
-impl StagedInput {
-    fn check(&self) -> io::Result<()> {
-        if Instant::now() < self.1 {
-            Ok(())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Games turn timed out.",
-            ))
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::writer::Writer;
-
-    fn fixture(database: &Path) -> Staging {
-        Staging {
-            database: Arc::new(database.to_owned()),
-            inventory: Arc::new(Mutex::new(Inventory::default())),
-        }
-    }
+    use crate::{db::Database, job_store::UploadIdentity};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn startup_checks_a_bounded_page_and_keeps_referenced_files() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let database = directory.path().join("db");
-        let db = Database::init(&database)?;
-        let staging = fixture(&database);
-        let mut startup = Startup::default();
-        let files = super::directory(&database);
-        fs::create_dir(&files)?;
-        let retained = format!("{:032x}", STARTUP_BATCH);
-        for index in 0..=STARTUP_BATCH {
-            fs::write(files.join(format!("{index:032x}")), b"fixture")?;
-        }
-        db.execute(
-            "INSERT INTO jobs(provider,username,operation,status,upload_file)
-             VALUES ('pgn','Learner','upload','failed',?1)",
-            [&retained],
-        )?;
-        staging.reconcile(&mut startup)?;
-        assert!(
-            staging
-                .worker(b"fixture")
-                .err()
-                .unwrap()
-                .is::<Unavailable>()
-        );
-        assert!(files.join(&retained).is_file());
-        staging.reconcile(&mut startup)?;
-        assert_eq!(fs::read_dir(&files)?.count(), 1);
-        assert!(files.join(&retained).is_file());
-        assert!(staging.worker(b"fixture").is_ok());
-        Ok(())
-    }
+    fn reclaimed_output_checks_job_lifecycle_through_its_owner() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-    #[test]
-    fn job_release_holds_quota_until_commit_and_checks_only_its_file() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let database = directory.path().join("db");
+        let database = directory.path().join("reclaim-owner.sqlite3");
         let mut db = Database::init(&database)?;
-        let staging = fixture(&database);
-        let mut startup = Startup::default();
-        staging.reconcile(&mut startup)?;
-
-        let staged = staging.worker(b"fixture")?;
-        let id = staged.id().to_owned();
-        let file = path(&database, &id)?;
         db.execute(
-            "INSERT INTO jobs(provider,username,operation,status,upload_file)
-             VALUES ('pgn','Learner','upload','running',?1)",
-            [&id],
+            "INSERT INTO jobs(provider,username,operation,status) VALUES ('lichess','Learner','new','running')",
+            [],
         )?;
         let job = db.last_insert_rowid();
-        drop(staged);
-        staging.reconcile(&mut startup)?;
+        assert!(game_payload_store::admit_output(&db, job, "provider")?);
+        game_payload_store::reserve_output(&db, job, "partial", "window", Kind::Provider, CHUNK + 1)?;
+        game_payload_store::append(&mut db, "partial", 0, &vec![b'a'; CHUNK])?;
+        assert!(job_store::next(&mut db, Some(&job_store::FailedTurn {
+            job_id: job, message: "source failed".into(),
+        }), true)?.is_none());
 
-        {
-            let _release = staging.reserve_release(&id)?;
-            let tentative = db.transaction()?;
-            tentative.execute("UPDATE jobs SET upload_file=NULL WHERE id=?1", [job])?;
-            tentative.rollback()?;
-        }
-        staging.reconcile(&mut startup)?;
-        assert!(file.is_file());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        let _runtime = runtime.enter();
+        let writer = Writer::start(db, None)?;
+        writer.background_until(Instant::now() + Duration::from_secs(5), move |db| {
+            let denied = Arc::new(AtomicUsize::new(0));
+            let observed = denied.clone();
+            db.authorizer(Some(move |context: AuthContext<'_>| {
+                if context.accessor.is_some() && matches!(
+                    context.action,
+                    AuthAction::Read { table_name: "jobs", column_name: "status" | "deferred_intake" }
+                ) {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }));
 
-        let unrelated = path(&database, "00000000000000000000000000000000")?;
-        fs::write(
-            &unrelated,
-            b"a post-startup directory sweep would read this file",
-        )?;
-        let release = staging.reserve_release(&id)?;
-        crate::job_store::complete(&mut db, job, "pgn", "learner", None)?;
-        staging.reconcile(&mut startup)?;
-        assert!(file.is_file());
-        drop(release);
-        staging.reconcile(&mut startup)?;
-        assert!(!file.exists());
-        assert!(unrelated.is_file());
+            // A controlled reproduction of the removed Store-to-Job Store read.
+            db.execute_batch(
+                "CREATE TEMP TRIGGER reclaim_forbidden_job_read AFTER DELETE ON main.game_payload
+                 WHEN OLD.output_job IS NOT NULL BEGIN
+                     DELETE FROM game_output_lease WHERE job=OLD.output_job AND EXISTS(
+                         SELECT 1 FROM jobs WHERE id=OLD.output_job
+                           AND (status='failed' OR deferred_intake IS NOT NULL)
+                     );
+                 END;",
+            )?;
+            assert!(reclaim_payload(db, &[], 0).is_err());
+            assert!(denied.load(Ordering::Relaxed) > 0);
+            db.execute_batch("DROP TRIGGER reclaim_forbidden_job_read")?;
+
+            // Even after the physical delete, a failed lifecycle settlement
+            // rolls back chunk deletion, payload removal, and lease release.
+            db.execute_batch(
+                "CREATE TEMP TRIGGER reclaim_lease_abort BEFORE DELETE ON main.game_output_lease
+                 BEGIN SELECT RAISE(ABORT, 'reclaim test failure'); END;",
+            )?;
+            assert!(reclaim_payload(db, &[], 0).is_err());
+            assert_eq!(game_payload_store::read_chunk(db, "partial", 0)?.len(), CHUNK);
+            assert!(game_payload_store::output_held(db, job)?);
+            db.execute_batch("DROP TRIGGER reclaim_lease_abort")?;
+
+            denied.store(0, Ordering::Relaxed);
+            assert!(reclaim_payload(db, &[], 0)?);
+            assert_eq!(denied.load(Ordering::Relaxed), 0);
+            assert!(game_payload_store::read_chunk(db, "partial", 0).is_err());
+            assert!(!game_payload_store::output_held(db, job)?);
+            assert!(game_payload_store::output_available(db, "provider")?);
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            Ok(())
+        })?;
+        writer.close();
         Ok(())
     }
 
     #[test]
-    fn failed_reclamation_neither_owns_writer_nor_exceeds_staging_quota() -> Result<()> {
-        let dir = std::env::temp_dir().join(format!("tempo-stage-{:032x}", rand::random::<u128>()));
-        fs::create_dir(&dir)?;
-        let database = dir.join("fixture.sqlite3");
-        let result = (|| -> Result<()> {
-            let mut db = Database::init(&database)?;
-            let staging = fixture(&database);
-            let mut startup = Startup::default();
-            staging.reconcile(&mut startup)?;
-            let mut obstacles = Vec::new();
-            for _ in 0..FILES {
-                let file = staging.worker(b"fixture")?;
-                let name = path(&database, file.id())?;
-                fs::remove_file(&name)?;
-                fs::create_dir(&name)?;
-                // Dropping this lease must not attempt to unlink the file.
-                let tx = db.transaction()?;
-                drop(file);
-                tx.commit()?;
-                obstacles.push(name);
-                assert!(staging.reconcile(&mut startup).is_err());
-            }
-            assert!(
-                staging
-                    .worker(b"one too many")
-                    .err()
-                    .unwrap()
-                    .is::<Unavailable>()
-            );
-            let writer = Writer::start(db, None)?;
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            let accepted = runtime.block_on(async {
-                writer
-                    .submit(false, |connection| {
-                        let route = crate::chess::Route {
-                            fen: crate::chess::fen(&crate::chess::position("")?),
-                            moves: vec!["e2e4".into()],
-                        };
-                        let plan = crate::catalog::prepare_tactic(crate::catalog::TacticInput {
-                            name: "Fixture",
-                            route: &route,
-                            answers: &route.moves,
-                            source: None,
-                        })?;
-                        crate::catalog::apply_tactic(connection, &plan)?;
-                        crate::queue_store::seed_batch(connection)?;
-                        crate::daily_store::prepare_test_day(
-                            connection,
-                            chrono::Utc::now().timestamp(),
-                        )?;
-                        let attempt = crate::review::next(
-                            connection,
-                            crate::study::Next {
-                                after: None,
-                                dataset: None,
-                            },
-                        )?
-                        .unwrap();
-                        crate::review::answer(
-                            connection,
-                            crate::study::AnswerIntentV1 {
-                                attempt: attempt.attempt,
-                                dataset: attempt.dataset,
-                                action: crate::study::AnswerAction::Play("e2e4".into()),
-                            },
-                        )
-                    })?
-                    .wait()
-                    .await
-            })?;
-            assert_eq!(serde_json::to_value(accepted)?["rating"], "Good");
-            for obstacle in obstacles {
-                fs::remove_dir(obstacle)?;
-            }
-            staging.reconcile(&mut startup)?;
-            let live = staging.worker(b"retained")?;
-            let durable = live.id().to_owned();
-            runtime.block_on(async {
-                let referenced = durable.clone();
-                writer
-                    .submit(false, move |connection| {
-                        connection.execute(
-                            "INSERT INTO jobs(provider,username,operation,status,upload_file)
-                        VALUES ('pgn','Learner','upload','queued',?1)",
-                            [referenced],
-                        )?;
-                        Ok(())
-                    })?
-                    .wait()
-                    .await
-            })?;
-            drop(live);
-            staging.reconcile(&mut startup)?;
-            assert!(path(&database, &durable)?.is_file());
+    fn output_resume_preserves_live_prefix_and_recovers_complete_without_source() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("output-resume.sqlite3");
+        let mut db = Database::init(&database)?;
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status) VALUES ('lichess','Learner','new','running')",
+            [],
+        )?;
+        let job = db.last_insert_rowid();
+        assert!(game_payload_store::admit_output(&db, job, "provider")?);
+        let mut bytes = vec![b'a'; CHUNK];
+        bytes.extend_from_slice(b"tail");
+        game_payload_store::reserve_output(&db, job, "prefix", "window", Kind::Provider, bytes.len())?;
+        game_payload_store::append(&mut db, "prefix", 0, &bytes[..CHUNK])?;
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        let _runtime = runtime.enter();
+        let writer = Writer::start(db, None)?;
+        let staging = Staging::start(&database)?;
+        *staging.worker_outputs.slot(Kind::Provider)?.lock().unwrap() = Some(WorkerOutput {
+            job, id: "prefix".into(), bytes,
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(staging.output_until(&writer, job, Kind::Provider, "window", deadline, || {
+            panic!("source fetched twice after committed prefix")
+        })?.as_deref(), Some("prefix"));
+        let restarted = Staging::start(&database)?;
+        assert_eq!(restarted.output_until(&writer, job, Kind::Provider, "window", deadline, || {
+            panic!("complete proposal fetched its source after restart")
+        })?.as_deref(), Some("prefix"));
+        writer.background_until(deadline, move |db| {
+            assert_eq!(game_payload_store::read_chunk(db, "prefix", 0)?, vec![b'a'; CHUNK]);
+            assert_eq!(game_payload_store::read_chunk(db, "prefix", 1)?, b"tail");
+            crate::job_store::checkpoint_provider_window(db, job, "cursor", Some("prefix"), 0)?;
+            let job = crate::job_store::next(db, None, true)?.unwrap();
+            assert_eq!(job.window_offset, 0);
+            crate::job_store::checkpoint_provider_window(db, job.id, "next-cursor", None, 0)?;
+            assert!(reclaim_payload(db, &[], 0)?);
+            game_payload_store::reserve_output(db, job.id, "abandoned", "next-window", Kind::Provider, CHUNK + 1)?;
+            game_payload_store::append(db, "abandoned", 0, &vec![b'b'; CHUNK])?;
             Ok(())
-        })();
-        fs::remove_dir_all(dir)?;
-        result
+        })?;
+        assert!(restarted.output_until(&writer, job, Kind::Provider, "next-window", deadline, || {
+            panic!("replacement fetched before abandoned prefix retired")
+        }).unwrap_err().is::<Unavailable>());
+        writer.background_until(deadline, move |db| {
+            assert!(reclaim_payload(db, &[], 0)?);
+            assert!(game_payload_store::read_chunk(db, "abandoned", 0).is_err());
+            Ok(())
+        })?;
+        let replacement = restarted.output_until(&writer, job, Kind::Provider, "next-window", deadline, || {
+            Ok(b"fresh body".to_vec())
+        })?.unwrap();
+        writer.background_until(deadline, move |db| {
+            assert_eq!(game_payload_store::read_chunk(db, &replacement, 0)?, b"fresh body");
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn matching_upload_resumes_committed_prefix_after_interruption() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("resume.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = crate::db::dataset(&db)?;
+        let writer = Writer::start(db, None)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let _entered = runtime.enter();
+        let pgn = "e".repeat(CHUNK * 2 + 3);
+        let request = "aaaaaaaa-0000-4000-8000-000000000006".to_owned();
+        let identity =
+            UploadIdentity::new(dataset.clone(), request.clone(), "Learner", &pgn, &|| false)?;
+        let key = identity.provisional_key();
+        let staging = Staging::start(&database)?.manual_capability(writer.clone());
+        let checks = AtomicUsize::new(0);
+        let failure = staging.execute(
+            key.clone(),
+            &pgn,
+            Instant::now() + Duration::from_secs(3),
+            Arc::new(move || checks.fetch_add(1, Ordering::Relaxed) >= 4),
+        );
+        assert!(failure.err().is_some_and(|error| error.is::<Unavailable>()));
+        let db = Database::read(&database)?;
+        let written: usize = db.query_row(
+            "SELECT written FROM game_payload WHERE id=?1",
+            [&key],
+            |row| row.get(0),
+        )?;
+        assert_eq!(written, CHUNK);
+        assert_eq!(
+            game_payload_store::read_chunk(&db, &key, 0)?,
+            pgn.as_bytes()[..CHUNK]
+        );
+        assert!(identity.receipt(&db)?.is_none());
+        let changed = UploadIdentity::new(dataset, request, "Learner", "changed", &|| false)?;
+        assert_ne!(changed.provisional_key(), key);
+        let staging = Staging::start(&database)?.manual_capability(writer.clone());
+        let resumed = staging.execute(
+            key.clone(),
+            &pgn,
+            Instant::now() + Duration::from_secs(3),
+            Arc::new(|| false),
+        )?;
+        assert_eq!(resumed.id(), key);
+        assert_eq!(game_payload_store::read_chunk(&db, &key, 2)?, b"eee");
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM game_payload", [], |row| row
+                .get::<_, u32>(0))?,
+            1
+        );
+        Ok(())
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn maximum_upload_resumes_while_foreground_answer_commits() -> Result<()> {
+        use crate::{
+            catalog, chess, daily_store, queue_store, review,
+            study::{AnswerAction, AnswerIntentV1, Next},
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("maximum.sqlite3");
+        let mut db = Database::init(&database)?;
+        let dataset = crate::db::dataset(&db)?;
+        let route = chess::Route {
+            fen: chess::fen(&chess::position("")?),
+            moves: vec!["e2e4".into()],
+        };
+        let tactic = catalog::prepare_tactic(catalog::TacticInput {
+            name: "Fixture",
+            route: &route,
+            answers: &route.moves,
+            source: None,
+        })?;
+        catalog::apply_tactic(&mut db, &tactic)?;
+        queue_store::seed_batch(&mut db)?;
+        daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        let attempt = review::next(
+            &mut db,
+            Next {
+                after: None,
+                dataset: None,
+            },
+        )?
+        .unwrap()
+        .attempt;
+
+        let mut db_read = Database::read(&database)?;
+        let pinned = db_read.transaction()?;
+        pinned.query_row("SELECT count(*) FROM game_payload", [], |row| {
+            row.get::<_, i64>(0)
+        })?;
+
+        let observe_chunk = Arc::new(AtomicBool::new(false));
+        let measure_answer = Arc::new(AtomicBool::new(false));
+        let answer_marker = measure_answer.clone();
+        let chunk_marker = observe_chunk.clone();
+        let (in_commit, entered) = tokio::sync::oneshot::channel();
+        let (continue_commit, continue_chunk) = std::sync::mpsc::channel();
+        let (answer_commit, answer_in_commit) = tokio::sync::oneshot::channel();
+        let (mut chunk_started, mut answer_started) = (Some(in_commit), Some(answer_commit));
+        db.commit_hook(Some(move || {
+            if answer_marker.swap(false, Ordering::Relaxed) {
+                if let Some(entered) = answer_started.take() {
+                    let _ = entered.send(Instant::now());
+                }
+            } else if chunk_marker.swap(false, Ordering::Relaxed)
+                && let Some(entered) = chunk_started.take()
+            {
+                let _ = entered.send(());
+                return continue_chunk.recv_timeout(Duration::from_secs(3)).is_err();
+            }
+            false
+        }));
+        let writer = Writer::start(db, None)?;
+        let pgn = Arc::new("e".repeat(MAX_PGN));
+        let identity = UploadIdentity::new(
+            dataset.clone(),
+            "aaaaaaaa-0000-4000-8000-000000000005".into(),
+            "Learner",
+            &pgn,
+            &|| false,
+        )?;
+        let key = identity.provisional_key();
+        let start = Instant::now();
+        let checks = AtomicUsize::new(0);
+        let stopped = tokio::task::spawn_blocking({
+            let staging = Staging::start(&database)?.manual_capability(writer.clone());
+            let pgn = pgn.clone();
+            let key = key.clone();
+            move || {
+                staging.execute(
+                    key,
+                    &pgn,
+                    start + Duration::from_secs(10),
+                    Arc::new(move || checks.fetch_add(1, Ordering::Relaxed) >= 258),
+                )
+            }
+        })
+        .await?;
+        assert!(stopped.err().is_some_and(|error| error.is::<Unavailable>()));
+        let reader = Database::read(&database)?;
+        let progress: usize = reader.query_row(
+            "SELECT written FROM game_payload WHERE id=?1",
+            [&key],
+            |row| row.get(0),
+        )?;
+        assert_eq!(progress, MAX_PGN / 2);
+        assert!(identity.receipt(&reader)?.is_none());
+
+        let started_stage = Instant::now();
+        let resumed = tokio::task::spawn_blocking({
+            let staging = Staging::start(&database)?.manual_capability(writer.clone());
+            let key = key.clone();
+            let checks = AtomicUsize::new(0);
+            move || {
+                staging.execute(
+                    key,
+                    &pgn,
+                    started_stage + Duration::from_secs(10),
+                    Arc::new(move || {
+                        // Arm the physical writer hook on the first resumed chunk.
+                        if checks.fetch_add(1, Ordering::Relaxed) == 3 {
+                            observe_chunk.store(true, Ordering::Relaxed);
+                        }
+                        false
+                    }),
+                )
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), entered).await??;
+        let queued = Instant::now();
+        let (answer_entered, answer_in_sql) = tokio::sync::oneshot::channel();
+        let foreground = writer.submit(false, move |db| {
+            let _ = answer_entered.send(Instant::now());
+            measure_answer.store(true, Ordering::Relaxed);
+            review::answer(
+                db,
+                AnswerIntentV1 {
+                    dataset,
+                    attempt,
+                    action: AnswerAction::Play("e2e4".into()),
+                },
+            )
+        })?;
+        continue_commit.send(())?;
+        let result = foreground.wait().await?;
+        let answered = Instant::now();
+        let sql = tokio::time::timeout(Duration::from_secs(3), answer_in_sql).await??;
+        let commit = tokio::time::timeout(Duration::from_secs(3), answer_in_commit).await??;
+        assert_eq!(serde_json::to_value(result)?["rating"], "Good");
+        assert!(
+            !resumed.is_finished(),
+            "foreground Answer waited for the full upload"
+        );
+        let staged = resumed.await??;
+        let job = writer
+            .foreground(move |db| {
+                let result = crate::job_store::accept_upload(
+                    db,
+                    &identity,
+                    staged.id(),
+                    &crate::jobs::Admission::Enabled,
+                )?;
+                let first = result.id;
+                assert_eq!(
+                    crate::job_store::accept_upload(
+                        db,
+                        &identity,
+                        staged.id(),
+                        &crate::jobs::Admission::Unavailable
+                    )?
+                    .id,
+                    first
+                );
+                Ok(first)
+            })
+            .await?;
+        assert!(job > 0);
+        assert_eq!(
+            reader.query_row(
+                "SELECT count(*) FROM game_payload_chunk WHERE payload=?1",
+                [&key],
+                |row| row.get::<_, usize>(0)
+            )?,
+            256
+        );
+        assert_eq!(
+            reader.query_row("SELECT count(*) FROM game_upload_receipt", [], |row| row
+                .get::<_, usize>(
+                0
+            ))?,
+            1
+        );
+        eprintln!(
+            "64 MiB resumed stage+receipt {:?}; foreground Answer queue wait {:?}, SQL {:?}, commit+delivery {:?}",
+            started_stage.elapsed(),
+            sql.duration_since(queued),
+            commit.duration_since(sql),
+            answered.duration_since(commit)
+        );
+        pinned.commit()?;
+        Ok(())
+    }
+    #[test]
+    fn failed_accepted_uploads_stay_charged_and_replay_when_manual_intake_is_full() -> Result<()> {
+        use crate::{job_store, jobs::Admission};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("quota.sqlite3");
+        let mut db = Database::init(&path)?;
+        let dataset = crate::db::dataset(&db)?;
+        let pgn = "1. e4 *";
+        let mut jobs = Vec::new();
+        for index in 1..=4 {
+            let identity = UploadIdentity::new(
+                dataset.clone(),
+                format!("aaaaaaaa-0000-4000-8000-{index:012}"),
+                "Learner",
+                pgn,
+                &|| false,
+            )?;
+            let key = identity.provisional_key();
+            let reserved = game_payload_store::reserve(&db, &key, Kind::Pgn, pgn.len(), i64::MAX);
+            if index == 4 {
+                assert!(reserved.unwrap_err().is::<Unavailable>());
+                assert!(identity.receipt(&db)?.is_none());
+                break;
+            }
+            assert_eq!(reserved?, 0);
+            game_payload_store::append(&mut db, &key, 0, pgn.as_bytes())?;
+            let id = job_store::accept_upload(&mut db, &identity, &key, &Admission::Enabled)?.id;
+            assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, id);
+            assert!(
+                job_store::next(
+                    &mut db,
+                    Some(&job_store::FailedTurn {
+                        job_id: id,
+                        message: "retained fixture failure".into(),
+                    }),
+                    true
+                )?
+                .is_none()
+            );
+            jobs.push((identity, key, id));
+        }
+        let count: (usize, usize) =
+            db.query_row("SELECT files,bytes FROM game_payload_quota", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+        assert_eq!(count, (3, 3 * pgn.len()));
+        assert!(!reclaim_payload(&mut db, &[], i64::MAX)?);
+        for (identity, key, id) in jobs {
+            assert_eq!(
+                job_store::accept_upload(&mut db, &identity, &key, &Admission::Unavailable)?.id,
+                id
+            );
+        }
+        Ok(())
     }
 }

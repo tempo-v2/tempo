@@ -18,8 +18,13 @@ use chrono::{DateTime, Days, Local, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    future::{Future, poll_fn},
     path::Path,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context as PollContext, Poll, Waker},
     time::{Duration, Instant},
 };
 
@@ -28,6 +33,146 @@ const ANSWER_UNLOCK_BATCH: usize = 12;
 const WORKER_UNLOCK_BATCH: usize = 32;
 const READ_BUDGET: Duration = Duration::from_secs(15);
 const CAPTURE_BYTES: usize = 32 * 1024 * 1024;
+
+const LANE_QUANTUM: Duration = Duration::from_millis(40);
+const LANE_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+#[cfg(test)]
+thread_local! {
+    static SLOW_LANE_FIXTURE: RefCell<Option<(Lane, Arc<std::sync::atomic::AtomicUsize>)>> = const { RefCell::new(None) };
+    static DUE_CAPTURE_FIXTURE: RefCell<Option<Arc<std::sync::atomic::AtomicUsize>>> = const { RefCell::new(None) };
+    static SLOW_FOCUS_FIXTURE: RefCell<Option<(Instant, Arc<std::sync::atomic::AtomicUsize>)>> = const { RefCell::new(None) };
+    static LATE_FOCUS_FIXTURE: RefCell<Option<LateFocusFixture>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+async fn delay_focus_capture_for_test(quantum: &Quantum) {
+    if let Some((release, steps)) = SLOW_FOCUS_FIXTURE.with(|fixture| fixture.borrow().clone()) {
+        while Instant::now() < release {
+            std::thread::sleep(Duration::from_millis(10));
+            steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            quantum.checkpoint().await;
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+enum LateFocusFixture {
+    Slow(Instant, Arc<std::sync::atomic::AtomicUsize>),
+    Grouped(Instant, Arc<std::sync::atomic::AtomicUsize>),
+    Interrupt(Arc<std::sync::atomic::AtomicUsize>),
+}
+
+#[cfg(test)]
+async fn later_focus_capture_for_test(db: &Connection, quantum: &Quantum) {
+    let fixture = LATE_FOCUS_FIXTURE.with(|fixture| fixture.borrow().clone());
+    match fixture {
+        Some(LateFocusFixture::Slow(release, steps)) => {
+            while Instant::now() < release {
+                std::thread::sleep(Duration::from_millis(10));
+                steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                quantum.checkpoint().await;
+            }
+        }
+        Some(LateFocusFixture::Interrupt(steps)) => {
+            db.progress_handler(1, Some(move || {
+                steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            }));
+        }
+        Some(LateFocusFixture::Grouped(..)) | None => {}
+    }
+}
+
+#[cfg(test)]
+async fn delay_grouped_focus_for_test(quantum: &Quantum) {
+    let fixture = LATE_FOCUS_FIXTURE.with(|fixture| fixture.borrow().clone());
+    if let Some(LateFocusFixture::Grouped(release, steps)) = fixture {
+        while Instant::now() < release {
+            std::thread::sleep(Duration::from_millis(10));
+            steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            quantum.checkpoint().await;
+        }
+    }
+}
+
+/// A lane yields only at explicit checkpoints. The same thread resumes it
+/// after visiting the other lanes. No database callback runs another lane.
+#[derive(Default)]
+struct Quantum {
+    end: Cell<Option<Instant>>,
+    sql_end: Arc<Mutex<Option<Instant>>>,
+    #[cfg(test)]
+    delayed: Cell<bool>,
+}
+
+impl Quantum {
+    fn start(&self, _lane: Lane) {
+        #[cfg(test)]
+        self.delayed.set(SLOW_LANE_FIXTURE.with(|fixture| {
+            fixture.borrow().as_ref().is_some_and(|(lane, _)| *lane == _lane)
+        }));
+        let end = Some(Instant::now() + LANE_QUANTUM);
+        self.end.set(end);
+        *self.sql_end.lock().unwrap() = end;
+    }
+
+    fn expired(&self) -> bool {
+        self.end.get().is_some_and(|end| Instant::now() >= end)
+    }
+
+    fn limit_sql(
+        &self,
+        db: &Connection,
+        deadline: Instant,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) {
+        let sql_end = self.sql_end.clone();
+        let stop = stop.cloned();
+        db.progress_handler(
+            1000,
+            Some(move || {
+                let now = Instant::now();
+                now >= deadline
+                    || stop.as_ref().is_some_and(|stop| *stop.borrow())
+                    || sql_end.lock().unwrap().is_some_and(|end| now >= end)
+            }),
+        );
+    }
+
+    async fn checkpoint(&self) {
+        #[cfg(test)]
+        if self.delayed.get()
+            && let Some((_, steps)) = SLOW_LANE_FIXTURE.with(|fixture| fixture.borrow().clone())
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            while steps.load(SeqCst) < 150 {
+                std::thread::sleep(Duration::from_millis(10));
+                steps.fetch_add(1, SeqCst);
+                self.yield_if_expired().await;
+            }
+        }
+
+        self.yield_if_expired().await;
+    }
+
+    async fn yield_if_expired(&self) {
+        if self.expired() {
+            let mut yielded = false;
+            poll_fn(|_| {
+                if yielded {
+                    Poll::Ready(())
+                } else {
+                    yielded = true;
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+    }
+
+}
 
 #[derive(Debug)]
 pub struct Preparing;
@@ -287,28 +432,109 @@ pub fn refresh_parent(db: &Connection, card: &str, now: i64) -> Result<()> {
         crate::opening_priority::note_introduction(db, card)?;
         let day = day_at(now)?;
         if let Some(today) = self::day(db, &day)? {
-            if today.opening_head == 0 {
-                db.execute(
-                    "UPDATE daily_new SET waiting=waiting-1
-                     WHERE day=?1 AND generation=0 AND kind='opening' AND committed=0 AND waiting>0
-                       AND EXISTS(SELECT 1 FROM json_each(parents) WHERE value=?2)",
-                    (&day, card),
-                )?;
-            } else if today.openings_ready(&clock(db)?) {
-                let generation = today.opening_head;
-                if unlock_children(db, &day, generation, card, ANSWER_UNLOCK_BATCH)? {
-                    db.execute(
-                        "INSERT OR IGNORE INTO daily_new_unlock VALUES(?1,?2)",
-                        (generation, card),
-                    )?;
+            let mut needs_rebuild = false;
+            if today.openings_ready(&clock(db)?) {
+                if today.opening_head == 0 {
+                    needs_rebuild = !refresh_regular_parent(db, &day, card)?;
+                } else {
+                    let generation = today.opening_head;
+                    if unlock_children(db, &day, generation, card, ANSWER_UNLOCK_BATCH)? {
+                        db.execute(
+                            "INSERT OR IGNORE INTO daily_new_unlock VALUES(?1,?2)",
+                            (generation, card),
+                        )?;
+                    }
                 }
             }
-            db.execute(
-                "UPDATE daily_day SET commitments=commitments+1 WHERE day=?1",
-                [&day],
-            )?;
+            if needs_rebuild {
+                db.execute(
+                    "UPDATE daily_day SET commitments=commitments+1,openings_version=NULL WHERE day=?1",
+                    [&day],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE daily_day SET commitments=commitments+1 WHERE day=?1",
+                    [&day],
+                )?;
+            }
         }
     }
+    Ok(())
+}
+
+/// Generation zero keeps the regular-size lane inline. Seek at most one more
+/// row than that lane may publish, and read only bounded dependency payloads.
+/// An oversized retained lane is rebuilt by the worker after acceptance.
+fn refresh_regular_parent(db: &Connection, day: &str, parent: &str) -> Result<bool> {
+    const MAX_PARENT_BYTES: usize = 4 * 1024;
+    let limit = usize::from(crate::queue::MAX_DAILY_NEW);
+    let rows = {
+        let mut query = db.prepare_cached(
+            "SELECT card_id,waiting,CASE WHEN octet_length(parents)<=?2 THEN parents END
+             FROM daily_new INDEXED BY daily_new_lane
+             WHERE day=?1 AND kind='opening' AND generation=0 AND committed=0 LIMIT ?3",
+        )?;
+        query
+            .query_map((day, MAX_PARENT_BYTES, limit + 1), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, usize>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if rows.len() > limit {
+        return Ok(false);
+    }
+    let mut affected = Vec::new();
+    for (child, waiting, parents) in rows {
+        let Some(parents) = parents else {
+            return Ok(false);
+        };
+        if waiting != 0 {
+            let Ok(parents) = serde_json::from_str::<Vec<String>>(&parents) else {
+                return Ok(false);
+            };
+            if parents.iter().any(|id| id == parent) {
+                affected.push(child);
+            }
+        }
+    }
+    let mut update = db.prepare_cached(
+        "UPDATE daily_new SET waiting=waiting-1 WHERE day=?1 AND generation=0
+         AND card_id=?2 AND committed=0 AND waiting>0",
+    )?;
+    for child in affected {
+        update.execute((day, child))?;
+    }
+    Ok(true)
+}
+
+fn generation_zero_overflow(db: &Connection, day: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM daily_new INDEXED BY daily_new_lane
+         WHERE day=?1 AND kind='opening' AND generation=0 AND committed=0 LIMIT 1 OFFSET ?2)",
+        (day, crate::queue::MAX_DAILY_NEW),
+        |row| row.get(0),
+    )?)
+}
+
+fn trim_dirty_generation_zero(db: &mut Connection, day: &str) -> Result<()> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    let clock = clock(&tx)?;
+    if clock.current_day.as_deref() == Some(day)
+        && self::day(&tx, day)?
+            .is_some_and(|day| day.opening_head == 0 && !day.openings_ready(&clock))
+    {
+        tx.execute(
+            "DELETE FROM daily_new WHERE rowid IN (
+             SELECT rowid FROM daily_new INDEXED BY daily_new_lane
+             WHERE day=?1 AND kind='opening' AND generation=0 AND committed=0 LIMIT ?2)",
+            (day, WORKER_UNLOCK_BATCH),
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -516,59 +742,88 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
 #[derive(Clone)]
 struct Due {
     card: String,
-    kind: String,
     schedule: i64,
     group: Option<String>,
     slot: Option<i64>,
 }
 
+#[cfg(test)]
 fn due_rows(db: &Connection, day: &Day) -> Result<Vec<Due>> {
+    daily_plan::complete_inline(capture_due_rows(db, day, &Quantum::default()))
+}
+
+async fn capture_due_rows(db: &Connection, day: &Day, quantum: &Quantum) -> Result<Vec<Due>> {
+    #[cfg(test)]
+    DUE_CAPTURE_FIXTURE.with(|fixture| {
+        if let Some(captures) = fixture.borrow().as_ref() {
+            captures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
     let bank = crate::opening_rank::active_bank(db)?;
     let mut stmt = db.prepare(&format!(
-        "SELECT p.card_id,p.kind,p.schedule_version,p.scope_{bank},p.slot_{bank}
-        FROM prepared_queue p WHERE p.active=1 AND p.reserved=0 AND p.due_at<=?1
-          AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
-          AND p.schedule_version<=?2 AND p.availability_version<=?2
-          AND (p.tactic_source IS NOT 'games' OR p.game_played_day BETWEEN ?4 AND ?3)
-          AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?3))
-          AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)
-        ORDER BY p.due_at,p.card_id"
+        "WITH page AS MATERIALIZED (
+           SELECT card_id,due_at,schedule_version,availability_version,tactic_source,game_played_day,
+                  scope_{bank},slot_{bank}
+           FROM prepared_queue INDEXED BY prepared_due
+           WHERE active=1 AND reserved=0 AND kind=?1 AND due_at IS NOT NULL AND due_at<=?2
+             AND (due_at,card_id)>(?3,?4)
+           ORDER BY due_at,card_id LIMIT ?5
+         )
+         SELECT card_id,due_at,schedule_version,scope_{bank},slot_{bank},
+           (?1='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=page.card_id))
+           AND schedule_version<=?6 AND availability_version<=?6
+           AND (tactic_source IS NOT 'games' OR game_played_day BETWEEN ?8 AND ?7)
+           AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=page.card_id AND (h.until_day IS NULL OR h.until_day>?7))
+           AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=page.card_id)
+         FROM page ORDER BY due_at,card_id"
     ))?;
-    let rows = stmt.query_map(
-        (
-            day.cutoff,
-            day.high_water,
-            &day.key,
-            game_puzzle_start(&day.key)?,
-        ),
-        |r| {
-            Ok(Due {
-                card: r.get(0)?,
-                kind: r.get(1)?,
-                schedule: r.get(2)?,
-                group: r.get(3)?,
-                slot: r.get(4)?,
-            })
-        },
-    )?;
-    let mut items = Vec::new();
+    let game_start = game_puzzle_start(&day.key)?;
+    let mut streams = [std::collections::VecDeque::new(), std::collections::VecDeque::new()];
     let mut bytes = 0;
-    for row in rows {
-        let row = row?;
-        bytes += row.card.len()
-            + row.kind.len()
-            + row.group.as_ref().map_or(0, String::len)
-            + std::mem::size_of::<Due>();
-        ensure!(
-            bytes <= CAPTURE_BYTES,
-            "Daily due snapshot exceeds its byte budget"
-        );
-        items.push(row);
+    for (kind, stream) in ["opening", "tactic"].into_iter().zip(&mut streams) {
+        let mut after = (i64::MIN, String::new());
+        loop {
+            quantum.checkpoint().await;
+            let mut rows = stmt.query((
+                kind, day.cutoff, after.0, &after.1, BATCH, day.high_water, &day.key, &game_start,
+            ))?;
+            let mut scanned = 0;
+            while let Some(row) = rows.next()? {
+                let card: String = row.get(0)?;
+                let due: i64 = row.get(1)?;
+                after = (due, card.clone());
+                scanned += 1;
+                if row.get::<_, bool>(5)? {
+                    let group: Option<String> = row.get(3)?;
+                    bytes += card.len() + group.as_ref().map_or(0, String::len) + size_of::<Due>();
+                    ensure!(bytes <= CAPTURE_BYTES, "Daily due snapshot exceeds its byte budget");
+                    stream.push_back((due, Due {
+                        card, schedule: row.get(2)?, group, slot: row.get(4)?,
+                    }));
+                }
+            }
+            if scanned < BATCH {
+                break;
+            }
+        }
+    }
+    let mut items = Vec::with_capacity(streams.iter().map(|stream| stream.len()).sum());
+    loop {
+        quantum.checkpoint().await;
+        let stream = match (streams[0].front(), streams[1].front()) {
+            (None, None) => break,
+            (Some(_), None) => 0,
+            (None, Some(_)) => 1,
+            (Some((left_at, left)), Some((right_at, right))) =>
+                usize::from((right_at, &right.card) < (left_at, &left.card)),
+        };
+        items.push(streams[stream].pop_front().expect("nonempty due lane").1);
     }
     // The earliest outstanding due opening activates its Coverage group. Within it,
     // the report's saved slot wins. The tactic stream keeps chronological order.
     let mut groups: HashMap<String, BTreeMap<(i64, usize), usize>> = HashMap::new();
     for (index, due) in items.iter().enumerate() {
+        quantum.checkpoint().await;
         if let Some((group, slot)) = due.group.as_ref().zip(due.slot) {
             groups
                 .entry(group.clone())
@@ -580,6 +835,7 @@ fn due_rows(db: &Connection, day: &Day) -> Result<Vec<Due>> {
     let mut ordered = Vec::with_capacity(items.len());
     for index in 0..items.len() {
         while let Some(row) = &items[index] {
+            quantum.checkpoint().await;
             let head = row
                 .group
                 .as_ref()
@@ -592,6 +848,7 @@ fn due_rows(db: &Connection, day: &Day) -> Result<Vec<Due>> {
     Ok(ordered)
 }
 
+#[cfg(test)]
 fn stage_due(
     db: &mut Connection,
     day: &Day,
@@ -600,6 +857,54 @@ fn stage_due(
     rows: &[Due],
 ) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
+    write_due_rows(&tx, day, generation, start, rows)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn stage_current_due(
+    db: &mut Connection,
+    day: &Day,
+    basis: DueBasis,
+    start: usize,
+    rows: &[Due],
+    now: i64,
+) -> Result<bool> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    if !basis.current(&tx, &day.key, now)? {
+        return Ok(false);
+    }
+    write_due_rows(&tx, day, basis.generation, start, rows)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+#[derive(Clone, Copy)]
+struct DueBasis {
+    coverage: i64,
+    generation: i64,
+}
+
+impl DueBasis {
+    fn current(&self, db: &Connection, key: &str, now: i64) -> Result<bool> {
+        if day_at(now)? != key {
+            return Ok(false);
+        }
+        Ok(db.query_row(
+            "SELECT current_day=?1 AND coverage=?2 AND due_generation=?3 FROM daily_clock",
+            (key, self.coverage, self.generation),
+            |row| row.get(0),
+        )?)
+    }
+}
+
+fn write_due_rows(
+    tx: &Connection,
+    day: &Day,
+    generation: i64,
+    start: usize,
+    rows: &[Due],
+) -> Result<()> {
     let mut insert = tx.prepare_cached(
         "INSERT INTO daily_due
         SELECT ?1,?2,p.card_id,p.kind,?3,p.schedule_version FROM prepared_queue p
@@ -622,8 +927,6 @@ fn stage_due(
             game_start
         ])?;
     }
-    drop(insert);
-    tx.commit()?;
     Ok(())
 }
 
@@ -695,41 +998,54 @@ fn charged(db: &Connection, day: &Day, kind: &str) -> Result<usize> {
     )?)
 }
 
+#[cfg(test)]
 fn tactic_draft(db: &Connection, day: &Day, version: i64) -> Result<Draft> {
+    daily_plan::complete_inline(capture_tactic_draft(db, day, version, &Quantum::default()))
+}
+
+async fn capture_tactic_draft(
+    db: &Connection, day: &Day, version: i64, quantum: &Quantum,
+) -> Result<Draft> {
     let limit = day.tactic_limit.saturating_sub(charged(db, day, "tactic")?);
-    let mut query = db.prepare(
-        "SELECT p.card_id,p.availability_version
-         FROM prepared_queue p INDEXED BY prepared_ordinary_tactic
-         WHERE p.kind='tactic' AND p.active=1 AND p.reserved=0 AND p.due_at IS NULL
-           AND p.tactic_source IS NULL AND p.availability_version<=?1 AND p.schedule_version<=?1
-           AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?2))
-           AND NOT EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?2 AND n.generation=0 AND n.card_id=p.card_id AND n.committed=1)
-         ORDER BY p.card_id LIMIT ?3",
+    let mut query = db.prepare_cached(
+        "WITH page AS MATERIALIZED (
+           SELECT card_id,availability_version,schedule_version
+           FROM prepared_queue INDEXED BY prepared_ordinary_tactic
+           WHERE kind='tactic' AND active=1 AND reserved=0 AND due_at IS NULL
+             AND tactic_source IS NULL AND card_id>?1
+           ORDER BY card_id LIMIT ?2
+         )
+         SELECT card_id,availability_version,
+           availability_version<=?3 AND schedule_version<=?3
+           AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=page.card_id AND (h.until_day IS NULL OR h.until_day>?4))
+           AND NOT EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?4 AND n.generation=0 AND n.card_id=page.card_id AND n.committed=1)
+         FROM page ORDER BY card_id",
     )?;
-    let mut rows = Vec::new();
+    let mut selected = Vec::new();
+    let mut after = String::new();
     let mut bytes = 0;
-    for row in query.query_map(params![day.high_water, day.key, limit], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })? {
-        let (card, availability) = row?;
-        bytes += card.len() + size_of::<(Candidate, i64)>();
-        ensure!(
-            bytes <= CAPTURE_BYTES,
-            "Daily tactics exceed their capture budget"
-        );
-        rows.push((
-            Candidate {
-                card,
-                prerequisites: daily_plan::Prerequisites::NoneRequired,
-            },
-            availability,
-        ));
+    while selected.len() < limit {
+        quantum.checkpoint().await;
+        let page_size = BATCH.min(limit - selected.len());
+        let mut rows = query.query((&after, page_size, day.high_water, &day.key))?;
+        let mut scanned = 0;
+        while let Some(row) = rows.next()? {
+            let card: String = row.get(0)?;
+            after.clone_from(&card);
+            scanned += 1;
+            if row.get::<_, bool>(2)? {
+                bytes += card.len() + size_of::<(Selection, i64)>();
+                ensure!(bytes <= CAPTURE_BYTES, "Daily tactics exceed their capture budget");
+                selected.push((Selection { card, waiting_on: Vec::new() }, row.get(1)?));
+                if selected.len() == limit {
+                    break;
+                }
+            }
+        }
+        if scanned < page_size {
+            break;
+        }
     }
-    let (candidates, versions): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
-    let selected = daily_plan::pick(&candidates, &HashSet::new(), &HashSet::new(), limit)
-        .into_iter()
-        .zip(versions)
-        .collect();
     Ok(Draft {
         selected,
         kind: "tactic",
@@ -780,6 +1096,23 @@ impl AuthoredRows {
             keys: self.keys,
         })
     }
+
+    async fn compile_resumable(
+        self,
+        checkpoint: impl AsyncFn() -> bool,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Authored> {
+        let projection = daily_openings::compile_resumable(
+            &self.lines, &self.replies, self.projection, checkpoint, stopped,
+        ).await?;
+        Ok(Authored {
+            basis: self.basis,
+            projection,
+            replies: self.forecast_replies,
+            keys: self.keys,
+        })
+    }
+
 }
 
 #[cfg(test)]
@@ -794,6 +1127,20 @@ fn authored_rows(
     projection: Projection,
     scope: Option<&focus::Scope>,
 ) -> Result<AuthoredRows> {
+    daily_plan::complete_inline(capture_authored_rows(db, day, clock, projection, scope, async || false))
+}
+
+async fn capture_authored_rows(
+    db: &Connection,
+    day: &Day,
+    clock: &Clock,
+    projection: Projection,
+    scope: Option<&focus::Scope>,
+    stopped: impl AsyncFn() -> bool,
+) -> Result<AuthoredRows> {
+    if matches!(projection, Projection::Prerequisites) {
+        return capture_prerequisites(db, day, clock, scope, stopped).await;
+    }
     let include_forecast = matches!(projection, Projection::Forecast);
     let basis = format!("{}:{}:{}", db::dataset(db)?, day.key, clock.authoring);
     let mut bytes = 0;
@@ -804,9 +1151,10 @@ fn authored_rows(
     } else {
         ""
     };
+    let order = if include_forecast { " ORDER BY a.id" } else { "" };
     let mut stmt = db.prepare(&format!(
         "SELECT a.id,a.repertoire_id,a.color,a.start_at,octet_length(a.route)
-         FROM active_opening_routes a{route_filter} ORDER BY a.id",
+         FROM active_opening_routes a{route_filter}{order}",
     ))?;
     let mut load_route = db.prepare_cached(
         "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
@@ -816,8 +1164,12 @@ fn authored_rows(
         Some(scope) => stmt.query((&scope.repertoire, &scope.color))?,
         None => stmt.query([])?,
     };
-    while let Some(r) = rows.next()? {
+    loop {
+        ensure!(!stopped().await, OpeningProjectionExpired);
+        let Some(r) = rows.next()? else { break };
+
         let route_bytes: usize = r.get::<_, Option<_>>(4)?.ok_or(Preparing)?;
+        ensure!(route_bytes <= crate::catalog::MAX_PUBLISHED_ROUTE_BYTES, Preparing);
         bytes += route_bytes + r.get_ref(1)?.as_str()?.len() + std::mem::size_of::<SavedLine>();
         ensure!(bytes <= CAPTURE_BYTES, Preparing);
         let id = r.get_ref(0)?.as_str()?;
@@ -847,12 +1199,12 @@ fn authored_rows(
     let reply_query = if scope.is_some() {
         "SELECT c.id,c.repertoire_id,c.position_id,octet_length(c.answers),NULL,NULL
          FROM active_opening_position c CROSS JOIN cards payload ON payload.id=c.id
-         WHERE (c.repertoire_id,c.color)=(?1,?2) AND payload.retired=0 ORDER BY c.id"
+         WHERE (c.repertoire_id,c.color)=(?1,?2) AND payload.retired=0"
             .to_owned()
     } else {
         format!(
             "SELECT id,repertoire_id,position_id,octet_length(answers),{metadata_columns}
-             FROM active_cards WHERE kind='opening' ORDER BY id"
+             FROM active_cards a WHERE kind='opening'{order}"
         )
     };
     let mut stmt = db.prepare(&reply_query)?;
@@ -864,7 +1216,10 @@ fn authored_rows(
         Some(scope) => stmt.query((&scope.repertoire, &scope.color))?,
         None => stmt.query([])?,
     };
-    while let Some(r) = rows.next()? {
+    loop {
+        ensure!(!stopped().await, OpeningProjectionExpired);
+        let Some(r) = rows.next()? else { break };
+
         let card: String = r.get(0)?;
         let repertoire: String = r.get(1)?;
         let position_id: String = r.get(2)?;
@@ -924,6 +1279,129 @@ fn authored_rows(
     })
 }
 
+async fn capture_prerequisites(
+    db: &Connection,
+    day: &Day,
+    clock: &Clock,
+    scope: Option<&focus::Scope>,
+    stopped: impl AsyncFn() -> bool,
+) -> Result<AuthoredRows> {
+    PrerequisiteCapture::new(db, day, clock, scope)?
+        .resume(db, &stopped).await?.context(OpeningProjectionExpired)
+}
+
+struct PrerequisiteCapture {
+    rows: Option<AuthoredRows>,
+    scopes: VecDeque<(String, String)>,
+    last_scope: Option<(String, String)>,
+    scoped: bool,
+    scope: Option<(String, String)>,
+    cursor: String,
+    reading_routes: bool,
+    routes: VecDeque<crate::opening_catalog::daily_reads::RouteRow>,
+    replies: VecDeque<crate::opening_catalog::daily_reads::ReplyRow>,
+}
+
+impl PrerequisiteCapture {
+    fn new(db: &Connection, day: &Day, clock: &Clock, scope: Option<&focus::Scope>) -> Result<Self> {
+        Ok(Self {
+            rows: Some(AuthoredRows {
+                basis: format!("{}:{}:{}", db::dataset(db)?, day.key, clock.authoring),
+                lines: Vec::new(),
+                replies: Vec::new(),
+                forecast_replies: Vec::new(),
+                keys: Vec::new(),
+                projection: Projection::Prerequisites,
+                bytes: 0,
+            }),
+            scopes: scope.map(|scope| (scope.repertoire.clone(), scope.color.clone())).into_iter().collect(),
+            last_scope: None,
+            scoped: scope.is_some(),
+            scope: None,
+            cursor: String::new(),
+            reading_routes: true,
+            routes: VecDeque::new(),
+            replies: VecDeque::new(),
+        })
+    }
+
+    async fn resume(
+        &mut self,
+        db: &Connection,
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<Option<AuthoredRows>> {
+        use crate::opening_catalog::daily_reads;
+
+        while !stopped().await {
+            if self.scope.is_none() {
+                if self.scopes.is_empty() && !self.scoped {
+                    self.scopes = daily_reads::scopes_after(db, self.last_scope.as_ref())?.into();
+                    self.last_scope = self.scopes.back().cloned();
+                }
+                self.scope = self.scopes.pop_front();
+                if self.scope.is_none() {
+                    return Ok(self.rows.take());
+                }
+            }
+            let (repertoire, color) = self.scope.as_ref().unwrap();
+            let result = self.rows.as_mut().unwrap();
+            if self.reading_routes {
+                if self.routes.is_empty() {
+                    self.routes = daily_reads::routes_after(
+                        db, repertoire, color, &self.cursor, None, CAPTURE_BYTES - result.bytes,
+                    )?.into();
+                    if self.routes.is_empty() {
+                        self.cursor.clear();
+                        self.reading_routes = false;
+                    }
+                    continue;
+                }
+                let row = self.routes.pop_front().unwrap();
+                let route = row.route.ok_or(Preparing)?;
+                result.bytes += route.len() + repertoire.len() + color.len() + size_of::<SavedLine>();
+                ensure!(result.bytes <= CAPTURE_BYTES, Preparing);
+                result.lines.push(SavedLine {
+                    repertoire: repertoire.clone(),
+                    color: color.clone(),
+                    route: serde_json::from_str(&route)?,
+                    start_at: row.start_at,
+                });
+                self.cursor = row.line;
+            } else {
+                if self.replies.is_empty() {
+                    self.replies = daily_reads::replies_after(db, repertoire, color, &self.cursor)?.into();
+                    if self.replies.is_empty() {
+                        self.scope = None;
+                        self.cursor.clear();
+                        self.reading_routes = true;
+                    }
+                    continue;
+                }
+                let row = self.replies.pop_front().unwrap();
+                self.cursor = row.card.clone();
+                if !row.active {
+                    continue;
+                }
+                let answers = row.answers.ok_or(Preparing)?;
+                result.bytes += 2 * row.card.len() + row.position.len() + repertoire.len() + answers.len() + size_of::<Reply>();
+                ensure!(result.bytes <= CAPTURE_BYTES, Preparing);
+                if let Ok(answers) = serde_json::from_str::<Vec<String>>(&answers)
+                    && !answers.is_empty()
+                {
+                    result.replies.push(Reply {
+                        card: row.card.clone(),
+                        repertoire: repertoire.clone(),
+                        position_id: row.position,
+                        answers,
+                    });
+                }
+                result.keys.push(row.card);
+            }
+        }
+        Ok(None)
+    }
+}
+
 struct Openings<T = Authored> {
     authored: Option<T>,
     focus: Option<(focus::Scope, Vec<focus::FocusCard>)>,
@@ -954,6 +1432,31 @@ impl Openings<AuthoredRows> {
             saved_order: self.saved_order,
         })
     }
+
+    async fn compile_resumable(
+        self,
+        checkpoint: impl AsyncFn() -> bool,
+        stopped: impl Fn() -> bool,
+    ) -> Result<Openings> {
+        let authored = match self.authored {
+            Some(rows) => Some(rows.compile_resumable(checkpoint, stopped).await?),
+            None => None,
+        };
+        Ok(Openings {
+            authored,
+            focus: self.focus,
+            available: self.available,
+            priority_available: self.priority_available,
+            lifecycles: self.lifecycles,
+            schedule_held: self.schedule_held,
+            priority_generation: self.priority_generation,
+            introduced: self.introduced,
+            pinned: self.pinned,
+            limit: self.limit,
+            saved_order: self.saved_order,
+        })
+    }
+
 }
 
 #[cfg(test)]
@@ -962,137 +1465,179 @@ fn openings(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings> {
 }
 
 fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<AuthoredRows>> {
-    let mut focus = focus::scope(db, &day.key)?
-        .map(|scope| {
-            let cards = scope.cards(db)?;
-            Ok::<_, anyhow::Error>((scope, cards))
-        })
-        .transpose()?;
-    let focused: HashSet<_> = focus
-        .iter()
-        .flat_map(|(_, cards)| {
-            cards
-                .iter()
-                .filter(|entry| entry.teachable)
-                .map(|entry| entry.card.as_str())
-        })
-        .collect();
+    daily_plan::complete_inline(capture_opening_rows(
+        db, day, clock, async || false, &Quantum::default(),
+    ))
+}
+
+async fn capture_opening_rows(
+    db: &Connection,
+    day: &Day,
+    clock: &Clock,
+    stopped: impl AsyncFn() -> bool,
+    quantum: &Quantum,
+) -> Result<Openings<AuthoredRows>> {
+    let mut focus = match focus::scope(db, &day.key)? {
+        Some(scope) => {
+            let cards = scope.cards_resumable(db, quantum).await?;
+            Some((scope, cards))
+        }
+        None => None,
+    };
+    let mut focused = HashSet::new();
+    if let Some((_, cards)) = &focus {
+        for page in cards.chunks(BATCH) {
+            ensure!(!stopped().await, OpeningProjectionExpired);
+            focused.extend(page.iter().filter(|entry| entry.teachable).map(|entry| entry.card.as_str()));
+        }
+    }
     let authored = match &focus {
         Some((scope, _)) if scope.line.is_some() => None,
-        _ => Some(authored_rows(
+        _ => Some(capture_authored_rows(
             db,
             day,
             clock,
             Projection::Prerequisites,
             focus.as_ref().map(|(scope, _)| scope),
-        )?),
+            &stopped,
+        ).await?),
     };
     let priority = focus.is_none() && clock.priority != 0;
-    let mut available = HashMap::new();
-    let mut priority_available = HashMap::new();
-    let mut lifecycles = HashMap::new();
-    let mut schedule_held = HashSet::new();
+    let mut input = Openings::new_capture(clock);
     let mut bytes = authored.as_ref().map_or(0, |rows| rows.bytes);
-    let mut introduced = HashSet::new();
-    let mut pinned = HashSet::new();
     // Queue leases and released targets protect pending introductions during replanning.
-    let from = if focus.is_some() {
-        "json_each(?2) member CROSS JOIN prepared_queue p ON p.card_id=member.value"
-    } else {
-        "prepared_queue p"
-    };
-    let mut stmt = db.prepare(&format!("SELECT p.card_id,p.availability_version,p.schedule_version,
-            p.due_at IS NOT NULL,p.reserved,coalesce(n.committed,0),
-            EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id AND q.availability=p.availability_version)
-                OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id AND q.availability=p.availability_version),
-            NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
-        FROM {from} LEFT JOIN daily_new n ON n.day=?1 AND n.generation=0 AND n.card_id=p.card_id AND n.committed=1
-        WHERE p.kind='opening' AND p.active=1
-          AND EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id)"))?;
-    let mut rows = if let Some((_, cards)) = &focus {
-        let members =
-            serde_json::to_string(&cards.iter().map(|entry| &entry.card).collect::<Vec<_>>())?;
-        bytes += members.len()
-            + cards
-                .iter()
-                .map(|entry| entry.card.len() + size_of::<focus::FocusCard>())
-                .sum::<usize>();
-        ensure!(bytes <= CAPTURE_BYTES, Preparing);
-        stmt.query((&day.key, members))?
-    } else {
-        stmt.query([&day.key])?
-    };
-    while let Some(r) = rows.next()? {
-        let card: String = r.get(0)?;
-        let availability: i64 = r.get(1)?;
-        let schedule: i64 = r.get(2)?;
-        let learned: bool = r.get(3)?;
-        let reserved: bool = r.get(4)?;
-        let committed: bool = r.get(5)?;
-        let active: bool = r.get(6)?;
-        let eligible: bool = r.get(7)?;
-        if focus.is_some() {
-            bytes += 3 * (card.len() + size_of::<(String, i64)>());
-            ensure!(bytes <= CAPTURE_BYTES, Preparing);
-        }
-        if learned {
-            introduced.insert(card.clone());
-        }
-        if !learned && active {
-            pinned.insert(card.clone());
-        }
-        if priority {
-            bytes += 3 * (card.len() + size_of::<String>() + size_of::<i64>());
-            ensure!(
-                bytes <= CAPTURE_BYTES,
-                "Daily opening priority snapshot exceeds its byte budget"
-            );
-            lifecycles.insert(card.clone(), availability);
-            if !learned && schedule > day.high_water {
-                schedule_held.insert(card.clone());
+    let mut members = Vec::new();
+    match &focus {
+        Some((_, cards)) => {
+            for page in cards.chunks(BATCH) {
+                ensure!(!stopped().await, OpeningProjectionExpired);
+                bytes += page.iter().map(|entry| entry.card.len() + size_of::<focus::FocusCard>()).sum::<usize>();
+                ensure!(bytes <= CAPTURE_BYTES, Preparing);
+                members.extend(page.iter().map(|entry| &entry.card));
             }
         }
-        if eligible && schedule <= day.high_water && !learned && !reserved && !committed && !active
-        {
-            if availability <= day.high_water || focused.contains(card.as_str()) {
-                available.insert(card.clone(), availability);
-            }
-            if priority {
-                priority_available.insert(card, availability);
+        None => {
+            for page in authored.as_ref().expect("ordinary opening projection").keys.chunks(BATCH) {
+                ensure!(!stopped().await, OpeningProjectionExpired);
+                members.extend(page);
             }
         }
     }
+    for members in members.chunks(BATCH) {
+        ensure!(!stopped().await, OpeningProjectionExpired);
+        input.read_member_page(db, day, members, &focused, focus.is_some(), priority, &mut bytes)?;
+    }
     let saved_order = match &mut focus {
         Some((scope, cards)) if scope.line.is_none() => {
-            let order = saved_opening_order(db, day, clock, Some(scope), CAPTURE_BYTES - bytes)?;
-            cards.sort_unstable_by(|a, b| {
-                order
-                    .get(&a.card)
-                    .unwrap_or(&usize::MAX)
-                    .cmp(order.get(&b.card).unwrap_or(&usize::MAX))
-                    .then_with(|| a.card.cmp(&b.card))
-            });
+            let order = capture_saved_order(db, day, clock, Some(scope), CAPTURE_BYTES - bytes, &stopped).await?;
+            order_focus_cards(cards, &order, &stopped).await?;
             order
         }
         Some(_) => HashMap::new(),
-        None => saved_opening_order(db, day, clock, None, CAPTURE_BYTES)?,
+        None => capture_saved_order(db, day, clock, None, CAPTURE_BYTES, &stopped).await?,
     };
-    let limit = day
-        .opening_limit
-        .saturating_sub(charged(db, day, "opening")?);
-    Ok(Openings {
-        authored,
-        focus,
-        available,
-        priority_available,
-        lifecycles,
-        schedule_held,
-        priority_generation: clock.priority,
-        introduced,
-        pinned,
-        limit,
-        saved_order,
-    })
+    input.limit = day.opening_limit.saturating_sub(charged(db, day, "opening")?);
+    input.authored = authored;
+    input.focus = focus;
+    input.saved_order = saved_order;
+    Ok(input)
+}
+
+impl Openings<AuthoredRows> {
+    fn new_capture(clock: &Clock) -> Self {
+        Self {
+            authored: None,
+            focus: None,
+            available: HashMap::new(),
+            priority_available: HashMap::new(),
+            lifecycles: HashMap::new(),
+            schedule_held: HashSet::new(),
+            priority_generation: clock.priority,
+            introduced: HashSet::new(),
+            pinned: HashSet::new(),
+            limit: 0,
+            saved_order: HashMap::new(),
+        }
+    }
+
+    fn read_member_page(
+        &mut self,
+        db: &Connection,
+        day: &Day,
+        members: &[&String],
+        focused: &HashSet<&str>,
+        scoped: bool,
+        priority: bool,
+        bytes: &mut usize,
+    ) -> Result<()> {
+        let mut stmt = db.prepare_cached("SELECT p.card_id,p.availability_version,p.schedule_version,
+                p.due_at IS NOT NULL,p.reserved,coalesce(n.committed,0),
+                EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id AND q.availability=p.availability_version)
+                    OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id AND q.availability=p.availability_version),
+                NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
+            FROM json_each(?2) member CROSS JOIN prepared_queue p ON p.card_id=member.value LEFT JOIN daily_new n ON n.day=?1 AND n.generation=0 AND n.card_id=p.card_id AND n.committed=1
+            WHERE p.kind='opening' AND p.active=1
+              AND EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id)")?;
+        let page = serde_json::to_string(members)?;
+        let rows = stmt.query_map((&day.key, page), |row| {
+            Ok((
+                row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+                row.get::<_, bool>(3)?, row.get::<_, bool>(4)?, row.get::<_, bool>(5)?,
+                row.get::<_, bool>(6)?, row.get::<_, bool>(7)?,
+            ))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for (card, availability, schedule, learned, reserved, committed, active, eligible) in rows {
+            if scoped {
+                *bytes += 3 * (card.len() + size_of::<(String, i64)>());
+                ensure!(*bytes <= CAPTURE_BYTES, Preparing);
+            }
+            if learned {
+                self.introduced.insert(card.clone());
+            }
+            if !learned && active {
+                self.pinned.insert(card.clone());
+            }
+            if priority {
+                *bytes += 3 * (card.len() + size_of::<String>() + size_of::<i64>());
+                ensure!(
+                    *bytes <= CAPTURE_BYTES,
+                    "Daily opening priority snapshot exceeds its byte budget"
+                );
+                self.lifecycles.insert(card.clone(), availability);
+                if !learned && schedule > day.high_water {
+                    self.schedule_held.insert(card.clone());
+                }
+            }
+            if eligible && schedule <= day.high_water && !learned && !reserved && !committed && !active
+            {
+                if availability <= day.high_water || focused.contains(card.as_str()) {
+                    self.available.insert(card.clone(), availability);
+                }
+                if priority {
+                    self.priority_available.insert(card, availability);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn order_focus_cards(
+    cards: &mut Vec<focus::FocusCard>,
+    order: &HashMap<String, usize>,
+    stopped: impl AsyncFn() -> bool,
+) -> Result<()> {
+    let mut ranked = BTreeMap::new();
+    for card in cards.drain(..) {
+        ensure!(!stopped().await, OpeningProjectionExpired);
+        let rank = order.get(&card.card).copied().unwrap_or(usize::MAX);
+        ranked.insert((rank, card.card), card.teachable);
+    }
+    for ((_, card), teachable) in ranked {
+        ensure!(!stopped().await, OpeningProjectionExpired);
+        cards.push(focus::FocusCard { card, teachable });
+    }
+    Ok(())
 }
 
 fn saved_opening_order(
@@ -1102,38 +1647,86 @@ fn saved_opening_order(
     scope: Option<&focus::Scope>,
     budget: usize,
 ) -> Result<HashMap<String, usize>> {
+    daily_plan::complete_inline(capture_saved_order(db, day, clock, scope, budget, async || false))
+}
+
+async fn capture_saved_order(
+    db: &Connection,
+    day: &Day,
+    clock: &Clock,
+    scope: Option<&focus::Scope>,
+    budget: usize,
+    stopped: impl AsyncFn() -> bool,
+) -> Result<HashMap<String, usize>> {
     let mut saved_order = HashMap::new();
-    if day.mode == "maia"
-        && let Some(previous) = &clock.last_order
-    {
-        let query = if scope.is_some() {
-            "SELECT o.card_id,o.ordinal FROM daily_day d
-             CROSS JOIN active_opening_position c
-             CROSS JOIN daily_opening_order o ON (o.day,o.card_id)=(d.day,c.id)
-             WHERE d.day=?1 AND d.order_profile=?2 AND (c.repertoire_id,c.color)=(?3,?4)"
-        } else {
-            "SELECT o.card_id,o.ordinal FROM daily_opening_order o
-             JOIN daily_day d USING(day) WHERE o.day=?1 AND d.order_profile=?2"
-        };
-        let mut stmt = db.prepare(query)?;
-        let mut rows = match scope {
-            Some(scope) => stmt.query((
-                previous,
-                daily_forecast::PROFILE,
-                &scope.repertoire,
-                &scope.color,
-            ))?,
-            None => stmt.query((previous, daily_forecast::PROFILE))?,
-        };
-        let mut bytes = 0;
-        while let Some(row) = rows.next()? {
-            let key: String = row.get(0)?;
-            bytes += key.len() + size_of::<(String, usize)>();
-            ensure!(bytes <= budget, Preparing);
-            saved_order.insert(key, row.get(1)?);
+    let Some(previous) = saved_rank_day(db, day, clock)? else {
+        return Ok(saved_order);
+    };
+    let mut bytes = 0;
+    let mut after = String::new();
+    let mut insert = |key: String, ordinal: usize| -> Result<()> {
+        bytes += key.len() + size_of::<(String, usize)>();
+        ensure!(bytes <= budget, Preparing);
+        saved_order.insert(key, ordinal);
+        Ok(())
+    };
+    if let Some(scope) = scope {
+        let mut rank = db.prepare_cached(
+            "SELECT ordinal FROM daily_opening_order WHERE (day,card_id)=(?1,?2)",
+        )?;
+        loop {
+            ensure!(!stopped().await, OpeningProjectionExpired);
+            let page = crate::opening_catalog::daily_reads::scope_cards_after(
+                db, &scope.repertoire, &scope.color, &after,
+            )?;
+            if page.is_empty() {
+                break;
+            }
+            for (key, published) in page {
+                after = key.clone();
+                if published
+                    && let Some(ordinal) = rank.query_row((previous, &key), |row| row.get(0)).optional()?
+                {
+                    insert(key, ordinal)?;
+                }
+            }
+        }
+    } else {
+        loop {
+            ensure!(!stopped().await, OpeningProjectionExpired);
+            let page = saved_rank_page(db, previous, &after)?;
+            let exhausted = page.len() < BATCH;
+            for (key, ordinal) in page {
+                after = key.clone();
+                insert(key, ordinal)?;
+            }
+            if exhausted {
+                break;
+            }
         }
     }
     Ok(saved_order)
+}
+
+fn saved_rank_day<'a>(db: &Connection, day: &Day, clock: &'a Clock) -> Result<Option<&'a str>> {
+    let Some(previous) = clock.last_order.as_ref().filter(|_| day.mode == "maia") else {
+        return Ok(None);
+    };
+    let matches_profile: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM daily_day WHERE day=?1 AND order_profile=?2)",
+        (previous, daily_forecast::PROFILE),
+        |row| row.get(0),
+    )?;
+    Ok(matches_profile.then_some(previous.as_str()))
+}
+
+fn saved_rank_page(db: &Connection, previous: &str, after: &str) -> Result<Vec<(String, usize)>> {
+    let mut query = db.prepare_cached(
+        "SELECT card_id,ordinal FROM daily_opening_order
+         WHERE day=?1 AND card_id>?2 ORDER BY card_id LIMIT ?3",
+    )?;
+    Ok(query.query_map((previous, after, BATCH), |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 fn order_openings(
@@ -1175,7 +1768,7 @@ impl Openings {
         }
     }
 
-    fn saved_order_until(&self, stopped: impl Fn() -> bool) -> Option<Vec<String>> {
+    async fn saved_order_resumable(&self, stopped: impl AsyncFn() -> bool) -> Option<Vec<String>> {
         let mut ordered = std::collections::BTreeSet::new();
         if self.focus.is_some() {
             return Some(Vec::new());
@@ -1186,7 +1779,7 @@ impl Openings {
             .expect("ordinary opening projection")
             .keys
         {
-            if stopped() {
+            if stopped().await {
                 return None;
             }
             ordered.insert((
@@ -1196,7 +1789,7 @@ impl Openings {
         }
         let mut cards = Vec::with_capacity(ordered.len());
         for (_, card) in ordered {
-            if stopped() {
+            if stopped().await {
                 return None;
             }
             cards.push(card.clone());
@@ -1240,13 +1833,24 @@ impl Openings {
         prefix: &[crate::opening_priority::Proof],
         expired: impl Fn() -> bool,
     ) -> Option<Draft> {
+        daily_plan::complete_inline(self.draft_resumable(version, ordered, source, prefix, async || expired()))
+    }
+
+    async fn draft_resumable(
+        &self,
+        version: i64,
+        ordered: &[String],
+        source: &'static str,
+        prefix: &[crate::opening_priority::Proof],
+        expired: impl AsyncFn() -> bool,
+    ) -> Option<Draft> {
         let mut candidates = Vec::new();
         if let Some((scope, cards)) = &self.focus {
             let mut preceding = Vec::new();
             let members: HashSet<_> = cards.iter().map(|entry| &entry.card).collect();
             for entry in cards {
                 let card = &entry.card;
-                if expired() {
+                if expired().await {
                     return None;
                 }
                 if entry.teachable && self.available.contains_key(card) {
@@ -1295,7 +1899,7 @@ impl Openings {
                 prerequisites: Prerequisites::Routes(vec![proof.parents.clone()]),
             }));
             for card in ordered {
-                if expired() {
+                if expired().await {
                     return None;
                 }
                 if self.available.contains_key(card) && !priority_ids.contains(card.as_str()) {
@@ -1314,13 +1918,13 @@ impl Openings {
                 }
             }
         }
-        let selected = daily_plan::pick_until(
+        let selected = daily_plan::pick_resumable(
             &candidates,
             &self.introduced,
             &self.pinned,
             self.limit,
             expired,
-        )?
+        ).await?
         .into_iter()
         .map(|selection| {
             let availability = self
@@ -1375,21 +1979,31 @@ impl Preparation<'_> {
         deadline: Instant,
         apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        #[cfg(test)]
+        let apply = tests::guard_scheduler_write(apply);
         match self {
             Self::Required(writer, stop) => writer.recovery_until(deadline, stop, apply),
             Self::Forecast(writer, stop) => writer.forecast(deadline, stop, apply),
         }
     }
+
+    async fn write_resumable<T: Send + 'static>(
+        self,
+        deadline: Instant,
+        apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        #[cfg(test)]
+        let apply = tests::guard_scheduler_write(apply);
+        match self {
+            Self::Required(writer, stop) => writer.recovery_async(deadline, stop, apply).await,
+            Self::Forecast(writer, stop) => writer.forecast(deadline, stop, apply),
+        }
+    }
+
 }
 
-fn allocate_stage(
-    preparation: Preparation<'_>,
-    day: &Day,
-    kind: &'static str,
-    deadline: Instant,
-) -> Result<i64> {
-    let day_key = day.key.clone();
-    preparation.write(deadline, move |db| {
+fn stage_allocation(day_key: String, kind: &'static str) -> impl FnMut(&mut Connection) -> Result<i64> {
+    move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
         let generation: i64 = tx.query_row(
             "UPDATE daily_clock SET new_generation=new_generation+1 RETURNING new_generation",
@@ -1402,7 +2016,21 @@ fn allocate_stage(
         )?;
         tx.commit()?;
         Ok(generation)
-    })
+    }
+}
+
+
+async fn stage_write<T: Send + 'static>(
+    preparation: Preparation<'_>,
+    resumable: bool,
+    deadline: Instant,
+    apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    if resumable {
+        preparation.write_resumable(deadline, apply).await
+    } else {
+        preparation.write(deadline, apply)
+    }
 }
 
 fn stage_new(
@@ -1411,18 +2039,28 @@ fn stage_new(
     draft: &mut Draft,
     deadline: Instant,
 ) -> Result<()> {
+    daily_plan::complete_inline(stage_new_resumable(preparation, day, draft, deadline, false))
+}
+
+async fn stage_new_resumable(
+    preparation: Preparation<'_>,
+    day: &Day,
+    draft: &mut Draft,
+    deadline: Instant,
+    resumable: bool,
+) -> Result<()> {
     let kind = draft.kind;
-    let generation = allocate_stage(preparation, day, kind, deadline)?;
+    let generation = stage_write(preparation, resumable, deadline, stage_allocation(day.key.clone(), kind)).await?;
     // Each slot also updates its generation's count row.
     for (batch, rows) in draft.selected.chunks(BATCH).enumerate() {
         let rows = rows.to_vec();
         let day = day.key.clone();
-        preparation.write(deadline, move |db| {
+        stage_write(preparation, resumable, deadline, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             insert_slots(&tx, &day, kind, generation, batch * BATCH, &rows)?;
             tx.commit()?;
             Ok(())
-        })?;
+        }).await?;
     }
     if kind == "opening" {
         let mut dependencies = draft.selected.iter().flat_map(|(child, _)| {
@@ -1440,7 +2078,7 @@ fn stage_new(
             if batch.is_empty() {
                 break;
             }
-            preparation.write(deadline, move |db| {
+            stage_write(preparation, resumable, deadline, move |db| {
                 let tx = db.transaction_with_behavior(Immediate)?;
                 let mut insert =
                     tx.prepare_cached("INSERT INTO daily_new_parent VALUES(?1,?2,?3)")?;
@@ -1450,7 +2088,7 @@ fn stage_new(
                 drop(insert);
                 tx.commit()?;
                 Ok(())
-            })?;
+            }).await?;
         }
     }
     draft.staged = Some(generation);
@@ -1572,11 +2210,12 @@ fn publish_slots(tx: &Connection, day: &Day, draft: &Draft) -> Result<bool> {
     Ok(true)
 }
 
-fn replace_with_staging_if_needed(
+async fn stage_if_needed(
     preparation: Preparation<'_>,
     day: &Day,
     draft: &mut Draft,
     deadline: Instant,
+    resumable: bool,
 ) -> Result<()> {
     let regular_max = usize::from(crate::queue::MAX_DAILY_NEW);
     let limit = if draft.kind == "opening" {
@@ -1585,7 +2224,7 @@ fn replace_with_staging_if_needed(
         day.tactic_limit
     };
     if limit > regular_max || draft.kind == "opening" && day.opening_head != 0 {
-        stage_new(preparation, day, draft, deadline)?;
+        stage_new_resumable(preparation, day, draft, deadline, resumable).await?;
     }
     Ok(())
 }
@@ -1602,6 +2241,8 @@ fn capture_before(
     );
     let db = Database::read_with_busy_timeout(path, Duration::ZERO)?;
     limit_capture(&db, deadline, stop);
+    #[cfg(test)]
+    tests::install_worker_read_guard(&db);
     Ok(db)
 }
 
@@ -1697,7 +2338,7 @@ fn prune_new_stages(db: &mut Connection, day: &str, now: i64) -> Result<()> {
     Ok(())
 }
 
-fn prune(db: &Connection, day: &str) -> Result<()> {
+fn prune(db: &Connection, day: &str, after_day: Option<&str>) -> Result<Option<String>> {
     // Reservation clears interrupted builds before allocating a new generation.
     // Periodic cleanup can retire generations below the published head.
     db.execute(
@@ -1736,24 +2377,49 @@ fn prune(db: &Connection, day: &str) -> Result<()> {
          WHERE s.day<date(?1,'-1 day') AND s.total=0 LIMIT 8)",
         [day],
     )?;
-    db.execute("DELETE FROM daily_day WHERE day IN (SELECT d.day FROM daily_day d WHERE day<date(?1,'-1 day')
-       AND day IS NOT (SELECT last_order_day FROM daily_clock)
-       AND NOT EXISTS(SELECT 1 FROM daily_new WHERE day=d.day)
-       AND NOT EXISTS(SELECT 1 FROM daily_due WHERE day=d.day)
-       AND NOT EXISTS(SELECT 1 FROM daily_opening_order WHERE day=d.day)
-       AND NOT EXISTS(SELECT 1 FROM daily_new_size WHERE day=d.day)
-       AND NOT EXISTS(SELECT 1 FROM daily_new_stage WHERE day=d.day) LIMIT 16)", [day])?;
-    Ok(())
+    prune_old_days(db, day, after_day)
 }
 
-#[derive(Clone, Copy, Debug)]
+fn prune_old_days(db: &Connection, day: &str, after: Option<&str>) -> Result<Option<String>> {
+    const PAGE: usize = 16;
+    // Page before checking children so an arbitrarily long retained history
+    // cannot turn a zero-delete cleanup into a writer-wide scan.
+    let days = {
+        let mut query = db.prepare_cached(
+            "SELECT day FROM daily_day WHERE day>?1 AND day<date(?2,'-1 day')
+             ORDER BY day LIMIT ?3",
+        )?;
+        query
+            .query_map((after.unwrap_or_default(), day, PAGE), |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut delete = db.prepare_cached(
+        "DELETE FROM daily_day WHERE day=?1
+           AND day IS NOT (SELECT current_day FROM daily_clock)
+           AND day IS NOT (SELECT last_order_day FROM daily_clock)
+           AND NOT EXISTS(SELECT 1 FROM daily_new WHERE day=?1)
+           AND NOT EXISTS(SELECT 1 FROM daily_due WHERE day=?1)
+           AND NOT EXISTS(SELECT 1 FROM daily_due_size WHERE day=?1)
+           AND NOT EXISTS(SELECT 1 FROM daily_opening_order WHERE day=?1)
+           AND NOT EXISTS(SELECT 1 FROM daily_new_size WHERE day=?1)
+           AND NOT EXISTS(SELECT 1 FROM daily_new_stage WHERE day=?1)",
+    )?;
+    for candidate in &days {
+        delete.execute([candidate])?;
+    }
+    Ok(if days.len() == PAGE { days.into_iter().last() } else { None })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Lane {
     Day,
     Due,
     Tactics,
     Openings,
     AddNew,
+    TacticAddNew,
     Order,
+    Cleanup,
 }
 
 #[cfg(test)]
@@ -1762,34 +2428,65 @@ fn turn(
     writer: &Writer,
     now: i64,
     lane: Lane,
-    priority: &mut Option<priority::Pass>,
+    priority: &mut Option<priority::Work>,
 ) -> Result<bool> {
     let (_running, stop) = tokio::sync::watch::channel(false);
-    turn_controlled(
-        path,
-        Preparation::Required(writer, &stop),
-        now,
-        lane,
-        priority,
-    )
+    let active = RefCell::new(priority.take());
+    let old_day_after = RefCell::new(None);
+    let quantum = Quantum::default();
+    let result = {
+        let mut work = std::pin::pin!(turn_controlled(
+            path,
+            Preparation::Required(writer, &stop),
+            now,
+            lane,
+            &active,
+            &old_day_after,
+            &quantum,
+        ));
+        loop {
+            match work.as_mut().poll(&mut PollContext::from_waker(Waker::noop())) {
+                Poll::Ready(result) => break result,
+                Poll::Pending => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+    };
+    *priority = active.into_inner();
+    result
 }
 
-fn turn_controlled(
+async fn turn_controlled(
     path: &Path,
     preparation: Preparation<'_>,
     now: i64,
     lane: Lane,
-    priority: &mut Option<priority::Pass>,
+    priority: &RefCell<Option<priority::Work>>,
+    old_day_after: &RefCell<Option<String>>,
+    quantum: &Quantum,
 ) -> Result<bool> {
     let key = day_at(now)?;
     let deadline = Instant::now() + Duration::from_secs(60);
-    let read_deadline = Instant::now() + READ_BUDGET;
+    let read_budget = READ_BUDGET;
+    #[cfg(test)]
+    let read_budget = if matches!(lane, Lane::Openings) {
+        crate::opening_priority::PRIORITY_TEST_BUDGET.with(|budget| budget.get().unwrap_or(read_budget))
+    } else {
+        read_budget
+    };
+    let read_deadline = Instant::now() + read_budget;
+    if matches!(lane, Lane::Cleanup) {
+        reclaim_preparation(preparation, key, now, old_day_after).await;
+        return Ok(false);
+    }
     let read = capture_before(path, read_deadline, preparation.shutdown())?;
-    if matches!(lane, Lane::AddNew) {
-        return add_new::turn(&read, preparation, now);
+    quantum.limit_sql(&read, read_deadline, preparation.shutdown());
+    match lane {
+        Lane::AddNew => return add_new::turn(&read, preparation, now, add_new::Kind::Opening, quantum).await,
+        Lane::TacticAddNew => return add_new::turn(&read, preparation, now, add_new::Kind::Tactic, quantum).await,
+        _ => {}
     }
     if matches!(lane, Lane::Order) {
-        return order::prepare(&read, preparation, &key, read_deadline, deadline);
+        return order::prepare(&read, preparation, &key, read_deadline, deadline, quantum).await;
     }
     let tx = read.unchecked_transaction()?;
     let clock = clock(&tx)?;
@@ -1799,16 +2496,16 @@ fn turn_controlled(
                 return Ok(false);
             }
             tx.commit()?;
-            preparation.write(deadline, |db| {
+            preparation.write_resumable(deadline, |db| {
                 crate::queue_store::release_tactic_holds(db, &day_at(Utc::now().timestamp())?)
-            })?;
+            }).await?;
             return Ok(true);
         }
         tx.commit()?;
-        preparation.write(deadline, |db| {
+        preparation.write_resumable(deadline, |db| {
             let admitted_at = Utc::now().timestamp();
             open_day(db, &day_at(admitted_at)?, admitted_at)
-        })?;
+        }).await?;
         return Ok(true);
     }
     let Some(day) = day(&tx, &key)? else {
@@ -1820,57 +2517,52 @@ fn turn_controlled(
     if matches!(lane, Lane::Due)
         && (day.due_head.is_none() || day.due_coverage != Some(clock.coverage))
     {
-        let rows = due_rows(&tx, &day)?;
         tx.commit()?;
-
         let reserve_day = key.clone();
         let Some(generation) =
-            preparation.write(deadline, move |db| reserve_due_generation(db, &reserve_day))?
+            preparation.write_resumable(deadline, move |db| {
+                if day_at(Utc::now().timestamp())? != reserve_day
+                    || self::clock(db)?.current_day.as_deref() != Some(reserve_day.as_str())
+                {
+                    return Ok(None);
+                }
+                reserve_due_generation(db, &reserve_day)
+            }).await?
         else {
             return Ok(true);
         };
+        // The interrupted generation must be reclaimed before expensive
+        // capture. Sample the replacement rows and their basis together.
+        let snapshot = read.unchecked_transaction()?;
+        let coverage = self::clock(&snapshot)?.coverage;
+        let basis = DueBasis { generation, coverage };
+        let Some(day) = self::day(&snapshot, &key)? else {
+            return Ok(false);
+        };
+        if day.due_head.is_some() && day.due_coverage == Some(coverage)
+            || !basis.current(&snapshot, &key, Utc::now().timestamp())?
+        {
+            return Ok(false);
+        }
+        let rows = capture_due_rows(&snapshot, &day, quantum).await?;
+        snapshot.commit()?;
         for (batch, rows) in rows.chunks(BATCH).enumerate() {
             let draft = day.clone();
             let rows = rows.to_vec();
-            preparation.write(deadline, move |db| {
-                stage_due(db, &draft, generation, batch * BATCH, &rows)
-            })?;
-        }
-        let Some(order) = order::StagedOrder::stage(
-            path,
-            preparation,
-            &key,
-            order::LaneReplacement::Due(generation),
-            deadline,
-        )?
-        else {
-            return Ok(true);
-        };
-        let coverage = clock.coverage;
-        preparation.write(deadline, move |db| {
-            let tx = db.transaction_with_behavior(Immediate)?;
-            if day_at(Utc::now().timestamp())? != key
-                || !order.current(&tx, &key)?
-                || !tx.query_row(
-                    "SELECT current_day=?1 AND coverage=?2 AND due_generation=?3 FROM daily_clock",
-                    (&key, coverage, generation),
-                    |row| row.get(0),
-                )?
-            {
-                return Ok(());
+            let staged = preparation.write_resumable(deadline, move |db| {
+                stage_current_due(db, &draft, basis, batch * BATCH, &rows, Utc::now().timestamp())
+            }).await?;
+            if !staged {
+                return Ok(false);
             }
-            activate_due(&tx, &key, generation, coverage)?;
-            order.activate(&tx, &key)?;
-            tx.commit()?;
-            Ok(())
-        })?;
-        return Ok(true);
+        }
+        return order::replace_due(path, preparation, key, generation, coverage, deadline, quantum).await;
     }
     if matches!(lane, Lane::Tactics) && day.tactics != Some(clock.tactics) {
-        let mut draft = tactic_draft(&tx, &day, clock.tactics)?;
+        let mut draft = capture_tactic_draft(&tx, &day, clock.tactics, quantum).await?;
         tx.commit()?;
-        replace_with_staging_if_needed(preparation, &day, &mut draft, deadline)?;
-        preparation.write(deadline, move |db| activate_new(db, &day, &draft))?;
+        stage_if_needed(preparation, &day, &mut draft, deadline, true).await?;
+        preparation.write_resumable(deadline, move |db| activate_new(db, &day, &draft)).await?;
         return Ok(true);
     }
     if matches!(lane, Lane::Openings)
@@ -1878,45 +2570,56 @@ fn turn_controlled(
         && let Some(parent) = pending_unlock(&tx, day.opening_head)?
     {
         tx.commit()?;
-        preparation.write(deadline, move |db| {
+        preparation.write_resumable(deadline, move |db| {
             drain_unlock(db, &day.key, day.opening_head, &parent)
-        })?;
+        }).await?;
         return Ok(true);
     }
-    if matches!(lane, Lane::Openings) && clock.priority != 0 && focus::scope(&tx, &key)?.is_none() {
-        return priority::turn(&read, tx, preparation, day, clock, priority, read_deadline);
+    if matches!(lane, Lane::Openings)
+        && day.opening_head == 0
+        && !day.openings_ready(&clock)
+        && generation_zero_overflow(&tx, &day.key)?
+    {
+        tx.commit()?;
+        preparation.write_resumable(deadline, move |db| trim_dirty_generation_zero(db, &day.key)).await?;
+        return Ok(true);
     }
-    if matches!(lane, Lane::Openings) && !day.openings_ready(&clock) {
-        let mut draft = if day.opening_limit > 0 || has_unseen_opening_commitment(&tx)? {
-            let input =
-                opening_rows(&tx, &day, &clock)?.compile(|| preparation.stopped(read_deadline))?;
-            let source = input.source(&day);
-            let stopped = || preparation.stopped(read_deadline);
-            let order = input
-                .saved_order_until(stopped)
-                .context(OpeningProjectionExpired)?;
-            input
-                .draft_until(clock.openings, &order, source, &[], stopped)
-                .context(OpeningProjectionExpired)?
-        } else {
-            Draft {
+    if matches!(lane, Lane::Openings) && (clock.priority != 0 || !day.openings_ready(&clock)) {
+        let scope = focus::scope(&tx, &key)?;
+        if clock.priority != 0 && scope.is_none() {
+            return priority::turn(&read, tx, preparation, day, clock, &mut priority.borrow_mut(), read_deadline, quantum).await;
+        }
+        if !day.openings_ready(&clock) {
+            if day.opening_limit > 0 || has_unseen_opening_commitment(&tx)? {
+                return priority::turn_ordinary(tx, preparation, day, clock, scope, &mut priority.borrow_mut(), read_deadline, quantum).await;
+            }
+            let mut draft = Draft {
                 selected: Vec::new(),
                 kind: "opening",
                 version: clock.openings,
                 priority: clock.priority,
                 staged: None,
                 source: "standard",
-            }
-        };
-        tx.commit()?;
-        replace_with_staging_if_needed(preparation, &day, &mut draft, deadline)?;
-        preparation.write(deadline, move |db| activate_new(db, &day, &draft))?;
-        return Ok(true);
+            };
+            tx.commit()?;
+            stage_if_needed(preparation, &day, &mut draft, deadline, true).await?;
+            preparation.write_resumable(deadline, move |db| activate_new(db, &day, &draft)).await?;
+            *priority.borrow_mut() = None;
+            return Ok(true);
+        }
+    }
+    if matches!(lane, Lane::Openings) {
+        *priority.borrow_mut() = None;
     }
     Ok(false)
 }
 
-fn reclaim_preparation(preparation: Preparation<'_>, day: String, now: i64) {
+async fn reclaim_preparation(
+    preparation: Preparation<'_>,
+    day: String,
+    now: i64,
+    old_day_after: &RefCell<Option<String>>,
+) {
     let stage_day = day.clone();
     let observe = |outcome: Result<()>| {
         if let Err(error) = outcome
@@ -1926,17 +2629,26 @@ fn reclaim_preparation(preparation: Preparation<'_>, day: String, now: i64) {
         }
     };
     let deadline = || Instant::now() + Duration::from_secs(2);
-    observe(preparation.write(deadline(), move |db| prune(db, &day)));
-    observe(preparation.write(deadline(), move |db| prune_new_stages(db, &stage_day, now)));
-    observe(preparation.write(deadline(), |db| order::prune(db)));
+    let cursor = old_day_after.borrow().clone();
+    match preparation
+        .write_resumable(deadline(), move |db| prune(db, &day, cursor.as_deref()))
+        .await
+    {
+        Ok(next) => *old_day_after.borrow_mut() = next,
+        Err(error) => observe(Err(error)),
+    }
+    observe(preparation.write_resumable(deadline(), move |db| prune_new_stages(db, &stage_day, now)).await);
+    observe(preparation.write_resumable(deadline(), |db| order::prune(db)).await);
+}
+
+fn interrupted(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<rusqlite::Error>()
+        .and_then(rusqlite::Error::sqlite_error_code)
+        == Some(rusqlite::ErrorCode::OperationInterrupted)
 }
 
 fn finish_stopping_lane(lane: Lane, error: anyhow::Error) -> Result<()> {
-    let interrupted = error
-        .downcast_ref::<rusqlite::Error>()
-        .and_then(rusqlite::Error::sqlite_error_code)
-        == Some(rusqlite::ErrorCode::OperationInterrupted);
-    if interrupted
+    if interrupted(&error)
         || error.is::<crate::writer::Unavailable>()
         || error.is::<OpeningProjectionExpired>()
         || error.is::<Preparing>()
@@ -1952,48 +2664,86 @@ pub fn run(
     writer: Writer,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let mut last_cleanup = Instant::now();
+    type Work<'a> = Pin<Box<dyn Future<Output = Result<bool>> + 'a>>;
     let preparation = Preparation::Required(&writer, &shutdown);
-    let mut priority = None;
+    let priority = RefCell::new(None);
+    let old_day_after = RefCell::new(None);
+    let quantum = Quantum::default();
     let mut lanes = [
         Lane::Day,
         Lane::Due,
         Lane::Tactics,
         Lane::Openings,
         Lane::AddNew,
+        Lane::TacticAddNew,
         Lane::Order,
+        Lane::Cleanup,
     ]
-    .map(|lane| (lane, Instant::now()));
-    while !*shutdown.borrow() {
+    .map(|lane| {
+        let delay = if matches!(lane, Lane::Cleanup) { Duration::from_secs(15) } else { Duration::ZERO };
+        (lane, Instant::now() + delay, None::<Work<'_>>)
+    });
+    let mut offset = 0;
+    let mut stopping_failure = None;
+    loop {
         let now = Utc::now().timestamp();
         let mut progressed = false;
-        for (lane, retry) in &mut lanes {
-            if *shutdown.borrow() {
-                return Ok(());
-            }
-            if Instant::now() < *retry {
+        for index in 0..lanes.len() {
+            let position = (offset + index) % lanes.len();
+            let (lane, retry, active) = &mut lanes[position];
+            #[cfg(test)]
+            if !matches!(lane, Lane::Openings) && priority::holds_unrelated_writer_submissions() {
                 continue;
             }
-            match turn_controlled(path, preparation, now, *lane, &mut priority) {
-                Ok(work) => progressed |= work,
-                Err(error) if *shutdown.borrow() => return finish_stopping_lane(*lane, error),
-                Err(error) => {
-                    eprintln!("Daily Study {lane:?} preparation: {error:#}");
-                    *retry = Instant::now() + Duration::from_secs(2);
+            if active.is_none() {
+                if *shutdown.borrow() || Instant::now() < *retry {
+                    continue;
+                }
+                *active = Some(Box::pin(turn_controlled(
+                    path, preparation, now, *lane, &priority, &old_day_after, &quantum,
+                )));
+            }
+            #[cfg(test)]
+            let _guard = tests::guard_scheduler_lane(*lane);
+            quantum.start(*lane);
+            match active.as_mut().unwrap().as_mut().poll(&mut PollContext::from_waker(Waker::noop())) {
+                Poll::Pending => continue,
+                Poll::Ready(result) => {
+                    *active = None;
+                    match result {
+                        Ok(work) => {
+                            progressed |= work;
+                            if matches!(lane, Lane::Cleanup) {
+                                *retry = Instant::now() + Duration::from_secs(15);
+                            }
+                        }
+                        Err(error) if *shutdown.borrow() => {
+                            if let Err(error) = finish_stopping_lane(*lane, error) {
+                                stopping_failure.get_or_insert(error);
+                            }
+                        }
+                        Err(error) => {
+                            let delay = if interrupted(&error) {
+                                LANE_QUANTUM
+                            } else {
+                                eprintln!("Daily Study {lane:?} preparation: {error:#}");
+                                Duration::from_secs(2)
+                            };
+                            *retry = Instant::now() + delay;
+                        }
+                    }
                 }
             }
         }
-        if last_cleanup.elapsed() >= Duration::from_secs(15) {
-            if let Ok(day) = day_at(now) {
-                reclaim_preparation(preparation, day, now);
-            }
-            last_cleanup = Instant::now();
+        offset = (offset + 1) % lanes.len();
+        let active = lanes.iter().any(|(_, _, work)| work.is_some());
+        if *shutdown.borrow() && !active {
+            return stopping_failure.map_or(Ok(()), Err);
         }
         if !progressed {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(if active { LANE_POLL_INTERVAL } else { Duration::from_millis(250) });
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2011,7 +2761,7 @@ fn prepare_test_due(db: &mut Connection, day: &Day, clock: &Clock) -> Result<()>
 }
 
 #[cfg(test)]
-pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
+fn prepare_test_tactic_lanes(db: &mut Connection, now: i64) -> Result<(Day, Clock)> {
     let key = day_at(now)?;
     open_day(db, &key, now)?;
     let day = day(db, &key)?.unwrap();
@@ -2019,9 +2769,36 @@ pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
     prepare_test_due(db, &day, &clock)?;
     let tactics = tactic_draft(db, &day, clock.tactics)?;
     activate_new(db, &day, &tactics)?;
+    Ok((day, clock))
+}
+
+#[cfg(test)]
+pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
+    let (day, clock) = prepare_test_tactic_lanes(db, now)?;
     let input = openings(db, &day, &clock)?;
     let draft = input.draft(clock.openings, &input.ordered(None), "standard");
     activate_new(db, &day, &draft)?;
+    order::prepare_test(db, now)
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_tactic_repair_fixture_day(db: &mut Connection, now: i64) -> Result<()> {
+    anyhow::ensure!(
+        !db.query_row("SELECT EXISTS(SELECT 1 FROM cards WHERE kind='opening')", [], |row| row.get::<_, bool>(0))?,
+        "The tactic repair fixture must contain only tactics"
+    );
+    let (day, clock) = prepare_test_tactic_lanes(db, now)?;
+    // The retained schema predates authored Catalog generations. Publish its
+    // known-empty opening lane without installing any future schema objects.
+    let empty_openings = Draft {
+        selected: Vec::new(),
+        kind: "opening",
+        version: clock.openings,
+        source: "standard",
+        priority: clock.priority,
+        staged: None,
+    };
+    activate_new(db, &day, &empty_openings)?;
     order::prepare_test(db, now)
 }
 
@@ -2051,6 +2828,2264 @@ mod tests {
             )?;
         }
         Ok(())
+    }
+
+    use std::sync::{Arc as GuardArc, Mutex};
+
+    #[derive(Default)]
+    struct WorkerSqlObservation {
+        denied: Vec<String>,
+        reader_checks: usize,
+        writer_checks: usize,
+        accessed: Vec<(Lane, bool)>,
+        due_focus_pending_read: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct WorkerSqlGuard(GuardArc<Mutex<WorkerSqlObservation>>);
+
+    thread_local! {
+        static WORKER_READ_GUARD: RefCell<Option<(Lane, WorkerSqlGuard)>> = const { RefCell::new(None) };
+    }
+
+    thread_local! {
+        static SCHEDULER_SQL_GUARD: RefCell<Option<WorkerSqlGuard>> = const { RefCell::new(None) };
+    }
+
+    pub(super) struct SchedulerLaneGuard(bool);
+
+    impl Drop for SchedulerLaneGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                WORKER_READ_GUARD.with(|current| current.replace(None));
+            }
+        }
+    }
+
+    pub(super) fn guard_scheduler_lane(lane: Lane) -> SchedulerLaneGuard {
+        let guard = SCHEDULER_SQL_GUARD.with(|current| current.borrow().clone());
+        if let Some(guard) = guard {
+            WORKER_READ_GUARD.with(|current| current.replace(Some((lane, guard))));
+            SchedulerLaneGuard(true)
+        } else {
+            SchedulerLaneGuard(false)
+        }
+    }
+
+    pub(super) fn guard_scheduler_write<T>(
+        mut apply: impl FnMut(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> impl FnMut(&mut Connection) -> Result<T> + Send + 'static {
+        let guard = SCHEDULER_SQL_GUARD.with(|current| current.borrow().is_some())
+            .then(|| WORKER_READ_GUARD.with(|current| current.borrow().clone()))
+            .flatten();
+        move |db| {
+            if let Some((lane, guard)) = &guard {
+                install_worker_guard(db, *lane, guard.clone(), true);
+                let result = apply(db);
+                db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                db.flush_prepared_statement_cache();
+                result
+            } else {
+                apply(db)
+            }
+        }
+    }
+
+    pub(super) fn install_worker_read_guard(db: &Connection) {
+        WORKER_READ_GUARD.with(|current| {
+            if let Some((lane, guard)) = current.borrow().clone() {
+                install_worker_guard(db, lane, guard, false);
+            }
+        });
+    }
+
+    // Day claims a local day and carries Queue reservations. Openings captures
+    // current Catalog routes and Queue eligibility, then changes only its lane.
+    // Tactics reads available Queue work and publishes only its introduction lane.
+    // Due replaces its addressed generation alongside an Order that can use it.
+    // Add New reads its inbox and captures the proposed Queue lane. Staging
+    // validates published availability and the final write switches only its
+    // own lane head and allowance while settling the addressed receipt.
+    // Order captures its prepared inputs and publishes order rows. Catalog
+    // views and SQLite foreign keys account for the named underlying reads.
+    fn allowed_worker_read_columns(
+        lane: Lane,
+        writer: bool,
+        table: &str,
+    ) -> &'static [&'static str] {
+        match (lane, writer, table) {
+            (Lane::AddNew | Lane::TacticAddNew, true, "study_add_new") => &["outcome", "request"],
+            (Lane::AddNew | Lane::TacticAddNew, false, "study_add_new") => &["ROWID", "day", "expires", "kind", "opening_focus", "outcome", "quantity", "request"],
+            (Lane::AddNew, false, "daily_clock") => &["authoring", "coverage", "current_day", "introduction_reset", "last_order_day", "openings", "priority", "sequence", "tactics"],
+            (Lane::TacticAddNew, false, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "openings", "priority", "sequence", "tactics"],
+            (Lane::AddNew, true, "daily_clock") => &["authoring", "coverage", "current_day", "introduction_reset", "last_order_day", "new_generation", "openings", "priority", "sequence", "tactics"],
+            (Lane::TacticAddNew, true, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "new_generation", "openings", "priority", "sequence", "tactics"],
+            (Lane::AddNew | Lane::TacticAddNew, _, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_charged", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_charged", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
+            (Lane::AddNew | Lane::TacticAddNew, _, "new_opening_settings") => &["paused"],
+            (Lane::AddNew | Lane::TacticAddNew, false, "daily_new") => &["card_id", "committed", "day", "generation"],
+            (Lane::AddNew | Lane::TacticAddNew, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "schedule_version", "tactic_source"],
+            (Lane::AddNew | Lane::TacticAddNew, _, "study_card_holds") => &["card", "until_day"],
+            // Catalog-owned prerequisites and the published Queue availability
+            // of their exact card addresses are needed only for opening intake.
+            (Lane::AddNew, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
+            (Lane::AddNew, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
+            (Lane::AddNew, false, "json_each") => &["value"],
+            (Lane::AddNew, _, "metadata") => &["dataset"],
+            (Lane::AddNew, false, "opening_catalog_line") => &["color", "generation", "line", "repertoire"],
+            // Focus admits one extra slot only for the addressed current request.
+            (Lane::AddNew, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire", "request"],
+            // Priority uses only the published reply epoch and Queue-owned
+            // goal/completion facts for the proposed allowance.
+            (Lane::AddNew, false, "current_opening_catalog_reply") => &["card", "epoch"],
+            (Lane::AddNew, false, "opening_priority") => &["completion_cards", "id", "reply_epoch", "state", "summary", "target"],
+            (Lane::AddNew, false, "opening_priority_introduction") => &["authoring", "card_id", "introduction_reset", "schedule_version"],
+            (Lane::AddNew, true, "opening_priority") => &["id", "state"],
+            (Lane::AddNew, true, "opening_priority_projection") => &["revision", "singleton"],
+            (Lane::AddNew, false, "openings") => &["canonical_route", "id", "start_at"],
+            (Lane::AddNew, false, "queue_issued" | "queue_pending") => &["availability", "card_id"],
+            // Slot validation uses active_cards and expands its underlying
+            // Catalog views. Even tactic staging prepares the same statement.
+            (Lane::AddNew, false, "cards") | (Lane::AddNew | Lane::TacticAddNew, true, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::AddNew, false, "catalog_visible_cards") | (Lane::AddNew | Lane::TacticAddNew, true, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::AddNew, false, "active_cards") | (Lane::AddNew | Lane::TacticAddNew, true, "active_cards") => &["id"],
+            (Lane::AddNew, false, "opening_catalog_head") | (Lane::AddNew | Lane::TacticAddNew, true, "opening_catalog_head") => &["color", "generation", "repertoire"],
+            (Lane::AddNew, false, "opening_catalog_reply") => &["card", "color", "context", "epoch", "generation", "position", "quarantined", "repertoire", "title"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "opening_catalog_reply") => &["card", "color", "context", "generation", "quarantined", "repertoire", "title"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "tactic_source"],
+            // Publication checks stage completeness and updates the lane
+            // counters and order revision through the named Queue triggers.
+            (Lane::AddNew | Lane::TacticAddNew, true, "daily_new") => &["committed", "day", "generation", "kind", "waiting"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "daily_new_size") => &["day", "generation", "kind", "ready", "total"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "daily_new_stage") => &["day", "expires", "generation", "kind"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "study_order_state") => &["basis", "captured_revision", "revision", "singleton"],
+            (Lane::Day, false, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "openings", "priority", "sequence", "tactics"],
+            (Lane::Day, false, "prepared_queue") => &["tactic_hold_until"],
+            (Lane::Day, true, "active_cards") => &["id"],
+            (Lane::Day, true, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Day, true, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Day, true, "daily_clock") => &["current_day", "cutover_day", "openings", "personal_tactics", "sequence", "tactics"],
+            (Lane::Day, true, "daily_day") => &["day", "opening_charged", "opening_new_head", "tactic_charged", "tactic_new_head"],
+            (Lane::Day, true, "daily_due") => &["day"],
+            (Lane::Day, true, "daily_due_size") => &["day"],
+            (Lane::Day, true, "daily_new") => &["committed", "day", "generation", "kind", "waiting"],
+            (Lane::Day, true, "daily_new_size") => &["day", "generation", "kind", "ready", "total"],
+            (Lane::Day, true, "daily_new_stage") => &["day"],
+            (Lane::Day, true, "daily_opening_order") => &["day"],
+            (Lane::Day, true, "forecast_claim") => &["day"],
+            (Lane::Day, true, "new_opening_settings") => &["opening_limit", "ordering", "tactic_limit"],
+            (Lane::Day, true, "opening_catalog_head") => &["color", "generation", "repertoire"],
+            (Lane::Day, true, "opening_catalog_reply") => &["card", "color", "context", "generation", "quarantined", "repertoire", "title"],
+            (Lane::Day, true, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "tactic_source"],
+            (Lane::Day, true, "study_order_state") => &["basis", "captured_revision", "revision", "singleton"],
+            (Lane::Due, false, "active_cards") => &["color", "id", "kind", "repertoire_id"],
+            (Lane::Due, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
+            (Lane::Due, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
+            (Lane::Due, false, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Due, false, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Due, false, "daily_clock") => &["authoring", "coverage", "current_day", "due_generation", "last_order_day", "openings", "priority", "sequence", "tactics"],
+            (Lane::Due, false, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
+            (Lane::Due, false, "daily_due") => &["card_id", "day", "generation", "kind", "ordinal", "schedule_version"],
+            (Lane::Due, false, "daily_due_size") => &["day", "generation", "remaining"],
+            (Lane::Due, false, "daily_new") => &["availability_version", "card_id", "committed", "day", "generation", "kind", "ordinal", "waiting"],
+            (Lane::Due, false, "daily_new_size") => &["day", "generation", "kind", "ready", "total"],
+            (Lane::Due, false, "daily_new_unlock") => &["generation", "parent"],
+            (Lane::Due, false, "forecast_order_state") => &["bank", "singleton"],
+            // Due's replacement Order can match bounded Catalog answers and
+            // join the resulting teachable IDs to exact Focus pending work.
+            // Its whole exact route is capped at MAX_PLIES and 32 KiB, and
+            // Catalog reply payloads at 16 KiB each under CAPTURE_BYTES.
+            (Lane::Due, false, "json_each") => &["value"],
+            (Lane::Due, false, "learning") => &["card_id"],
+            (Lane::Due, false, "new_opening_settings") => &["paused"],
+            (Lane::Due, false, "opening_catalog_head") => &["color", "generation", "repertoire"],
+            (Lane::Due, false, "opening_catalog_line") => &["color", "generation", "line", "repertoire"],
+            (Lane::Due, false, "opening_catalog_reply") => &["card", "color", "context", "generation", "position", "quarantined", "repertoire", "title"],
+            (Lane::Due, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire", "request"],
+            (Lane::Due, false, "openings") => &["canonical_route", "id", "start_at"],
+            (Lane::Due, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "game_played_day", "kind", "reserved", "schedule_version", "scope_a", "slot_a", "tactic_hold_until", "tactic_source"],
+            (Lane::Due, false, "prepared_queue_state") => &["ready", "singleton"],
+            (Lane::Due, false, "queue_issued") => &["card_id"],
+            (Lane::Due, false, "queue_pending") => &["accepted_at", "availability", "available_after", "card_id", "kind", "obligation", "opening_focus"],
+            (Lane::Due, false, "queue_state") => &["last_kind", "selected", "singleton"],
+            (Lane::Due, false, "study_card_holds") => &["card", "until_day"],
+            (Lane::Due, false, "study_order_state") => &["revision", "singleton"],
+            // Due stages addressed Queue rows and checks current Catalog existence and holds.
+            (Lane::Due, true, "active_cards") => &["id"],
+            (Lane::Due, true, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Due, true, "prepared_queue") => &["active", "availability_version", "card_id", "game_played_day", "kind", "reserved", "schedule_version", "tactic_source"],
+            (Lane::Due, true, "queue_issued") => &["card_id"],
+            (Lane::Due, true, "study_card_holds") => &["card", "until_day"],
+            (Lane::Due, true, "daily_clock") => &["authoring", "coverage", "current_day", "due_generation", "last_order_day", "openings", "priority", "sequence", "tactics"],
+            (Lane::Due, true, "daily_day") => &["day", "due_head"],
+            (Lane::Due, true, "daily_due") => &["ROWID", "day", "generation"],
+            (Lane::Due, true, "daily_due_size") => &["day", "generation", "remaining"],
+            (Lane::Due, true, "queue_state") => &["selected", "singleton"],
+            (Lane::Due, true, "study_order_entry") => &["generation"],
+            (Lane::Due, true, "study_order_state") => &["authored_prefix_ready", "basis", "captured_revision", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "required_stage", "revision", "singleton", "size"],
+            (Lane::Openings, false, "active_cards") => &["id"],
+            (Lane::Openings, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
+            (Lane::Openings, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
+            (Lane::Openings, false, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Openings, false, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Openings, false, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "openings", "priority", "sequence", "tactics"],
+            (Lane::Openings, false, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_charged", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_charged", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
+            (Lane::Openings, false, "daily_new") => &["card_id", "committed", "day", "generation", "kind"],
+            // The opening worker drains an addressed deferred parent for its current generation.
+            (Lane::Openings, false, "daily_new_unlock") => &["generation", "parent"],
+            (Lane::Openings, false, "json_each") => &["value"],
+            (Lane::Openings, false, "metadata") => &["dataset"],
+            (Lane::Openings, false, "new_opening_settings") => &["paused"],
+            (Lane::Openings, false, "opening_catalog_head") => &["color", "generation", "repertoire"],
+            (Lane::Openings, false, "opening_catalog_line") => &["color", "generation", "line", "repertoire"],
+            (Lane::Openings, false, "opening_catalog_reply") => &["card", "color", "context", "generation", "position", "quarantined", "repertoire", "title"],
+            (Lane::Openings, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire"],
+            (Lane::Openings, false, "openings") => &["canonical_route", "id", "start_at"],
+            (Lane::Openings, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "schedule_version"],
+            (Lane::Openings, false, "queue_issued") => &["availability", "card_id"],
+            (Lane::Openings, false, "queue_pending") => &["availability", "card_id"],
+            (Lane::Openings, false, "study_card_holds") => &["card", "until_day"],
+            (Lane::Openings, true, "active_cards") => &["id"],
+            (Lane::Openings, true, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Openings, true, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Openings, true, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "openings", "priority", "sequence", "tactics"],
+            (Lane::Openings, true, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_charged", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_charged", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
+            // Bounded generation-zero reclaim deletes by rowid in its selected lane.
+            (Lane::Openings, true, "daily_new") => &["ROWID", "committed", "day", "generation", "kind", "waiting"],
+            (Lane::Openings, true, "daily_new_size") => &["day", "generation", "kind", "ready", "total"],
+            // The final opening publication fences the retained dataset and Focus scope.
+            (Lane::Openings, true, "metadata") => &["dataset"],
+            (Lane::Openings, true, "opening_study_focus") => &["active", "color", "day", "line", "repertoire"],
+            (Lane::Openings, true, "new_opening_settings") => &["paused"],
+            (Lane::Openings, true, "opening_catalog_head") => &["color", "generation", "repertoire"],
+            (Lane::Openings, true, "opening_catalog_reply") => &["card", "color", "context", "generation", "quarantined", "repertoire", "title"],
+            (Lane::Openings, true, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "tactic_source"],
+            (Lane::Openings, true, "study_card_holds") => &["card", "until_day"],
+            (Lane::Openings, true, "study_order_state") => &["basis", "captured_revision", "revision", "singleton"],
+            (Lane::Order, false, "active_cards") => &["color", "id", "kind", "repertoire_id"],
+            (Lane::Order, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
+            (Lane::Order, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
+            (Lane::Order, false, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Order, false, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Order, false, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "openings", "priority", "sequence", "tactics"],
+            (Lane::Order, false, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
+            (Lane::Order, false, "daily_due") => &["card_id", "day", "generation", "kind", "ordinal", "schedule_version"],
+            (Lane::Order, false, "daily_due_size") => &["day", "generation", "remaining"],
+            (Lane::Order, false, "daily_new") => &["availability_version", "card_id", "committed", "day", "generation", "kind", "ordinal", "waiting"],
+            // Order assesses ready/total counters for the current candidate lane.
+            (Lane::Order, false, "daily_new_size") => &["day", "generation", "kind", "ready", "total"],
+            (Lane::Order, false, "daily_new_unlock") => &["generation", "parent"],
+            (Lane::Order, false, "json_each") => &["value"],
+            (Lane::Order, false, "learning") => &["card_id"],
+            (Lane::Order, false, "new_opening_settings") => &["paused"],
+            (Lane::Order, false, "opening_catalog_head") => &["color", "generation", "repertoire"],
+            (Lane::Order, false, "opening_catalog_line") => &["color", "generation", "line", "repertoire"],
+            (Lane::Order, false, "opening_catalog_reply") => &["card", "color", "context", "generation", "position", "quarantined", "repertoire", "title"],
+            (Lane::Order, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire", "request"],
+            (Lane::Order, false, "openings") => &["canonical_route", "id", "start_at"],
+            (Lane::Order, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "game_played_day", "kind", "reserved", "schedule_version", "tactic_hold_until", "tactic_source"],
+            (Lane::Order, false, "prepared_queue_state") => &["ready", "singleton"],
+            (Lane::Order, false, "queue_pending") => &["accepted_at", "availability", "available_after", "card_id", "kind", "obligation", "opening_focus"],
+            (Lane::Order, false, "queue_state") => &["last_kind", "selected", "singleton"],
+            (Lane::Order, false, "study_card_holds") => &["card", "until_day"],
+            (Lane::Order, false, "study_order_state") => &["authored_prefix_ready", "basis", "complete", "cursor", "day", "grouped_ready", "head", "revision", "singleton", "size"],
+            (Lane::Order, true, "daily_clock") => &["current_day"],
+            (Lane::Order, true, "queue_state") => &["selected", "singleton"],
+            (Lane::Order, true, "study_order_entry") => &["generation", "ordinal"],
+            (Lane::Order, true, "study_order_state") => &["authored_prefix_ready", "basis", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "required_stage", "revision", "singleton", "size"],
+            (Lane::Tactics, false, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "openings", "priority", "sequence", "tactics"],
+            (Lane::Tactics, false, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_charged", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_charged", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
+            (Lane::Tactics, false, "daily_new") => &["card_id", "committed", "day", "generation"],
+            (Lane::Tactics, false, "new_opening_settings") => &["paused"],
+            (Lane::Tactics, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "schedule_version", "tactic_source"],
+            (Lane::Tactics, false, "study_card_holds") => &["card", "until_day"],
+            (Lane::Tactics, true, "active_cards") => &["id"],
+            (Lane::Tactics, true, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Due, true, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Tactics, true, "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
+            (Lane::Tactics, true, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "openings", "priority", "sequence", "tactics"],
+            (Lane::Tactics, true, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_charged", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_charged", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
+            (Lane::Tactics, true, "daily_new") => &["committed", "day", "generation", "kind", "waiting"],
+            (Lane::Tactics, true, "daily_new_size") => &["day", "generation", "kind", "ready", "total"],
+            (Lane::Tactics, true, "new_opening_settings") => &["paused"],
+            (Lane::Due, true, "opening_catalog_head") => &["color", "generation", "repertoire"],
+            (Lane::Tactics, true, "opening_catalog_head") => &["color", "generation", "repertoire"],
+            (Lane::Due, true, "opening_catalog_reply") => &["card", "color", "context", "generation", "quarantined", "repertoire", "title"],
+            (Lane::Tactics, true, "opening_catalog_reply") => &["card", "color", "context", "generation", "quarantined", "repertoire", "title"],
+            (Lane::Tactics, true, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "tactic_source"],
+            (Lane::Tactics, true, "study_card_holds") => &["card", "until_day"],
+            (Lane::Tactics, true, "study_order_state") => &["basis", "captured_revision", "revision", "singleton"],
+            _ => &[],
+        }
+    }
+
+    fn allowed_worker_update_columns(
+        lane: Lane,
+        writer: bool,
+        table: &str,
+    ) -> &'static [&'static str] {
+        match (lane, writer, table) {
+            (Lane::AddNew | Lane::TacticAddNew, true, "study_add_new") => &["added", "outcome"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "daily_clock") => &["new_generation"],
+            // The shared trigger updates charge counters and the shared
+            // allowance statement uses CASE to leave the other lane intact.
+            (Lane::AddNew, true, "daily_day") => &["opening_charged", "opening_extra", "opening_new_head", "opening_order", "openings_version", "tactic_charged", "tactic_extra"],
+            (Lane::TacticAddNew, true, "daily_day") => &["opening_charged", "opening_extra", "tactic_charged", "tactic_extra", "tactic_new_head", "tactics_version"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "daily_new_size") => &["ready", "total"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "daily_new_stage") => &["expires"],
+            (Lane::AddNew | Lane::TacticAddNew, true, "study_order_state") => &["revision"],
+            (Lane::AddNew, true, "opening_priority") => &["completion_cards", "state", "summary"],
+            (Lane::AddNew, true, "opening_priority_projection") => &["allowance", "commitments", "day", "openings", "paused", "prefix", "prefix_generation", "priority", "processed_through", "revision"],
+            (Lane::Day, true, "daily_clock") => &["current_day"],
+            (Lane::Day, true, "daily_day") => &["opening_charged", "tactic_charged"],
+            (Lane::Day, true, "daily_new_size") => &["ready", "total"],
+            (Lane::Day, true, "study_order_state") => &["revision"],
+            (Lane::Due, true, "daily_clock") => &["due_generation"],
+            (Lane::Due, true, "daily_day") => &["due_coverage", "due_head"],
+            (Lane::Due, true, "daily_due_size") => &["remaining"],
+            (Lane::Due, true, "study_order_state") => &["authored_prefix_ready", "basis", "captured_revision", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "required_stage", "revision", "size"],
+            (Lane::Openings, true, "daily_day") => &["opening_charged", "opening_new_head", "opening_order", "openings_version", "tactic_charged"],
+            (Lane::Openings, true, "daily_new_size") => &["ready", "total"],
+            (Lane::Openings, true, "study_order_state") => &["revision"],
+            (Lane::Order, true, "study_order_state") => &["authored_prefix_ready", "basis", "captured_revision", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "required_stage", "size"],
+            (Lane::Tactics, true, "daily_day") => &["opening_charged", "tactic_charged", "tactic_new_head", "tactics_version"],
+            (Lane::Tactics, true, "daily_new_size") => &["ready", "total"],
+            (Lane::Tactics, true, "study_order_state") => &["revision"],
+            _ => &[],
+        }
+    }
+
+    fn worker_sql_allowed(lane: Lane, writer: bool, event: AuthContext<'_>) -> bool {
+        if !matches!(event.database_name, None | Some("main")) {
+            return false;
+        }
+        match event.action {
+            AuthAction::Read {
+                table_name,
+                column_name,
+            } => {
+                if (lane, writer, table_name, column_name) == (Lane::AddNew, false, "opening_catalog_head", "study_label") {
+                    // SQLite expands the reply epoch view's unused label.
+                    // The priority query itself is authorized only for card and epoch.
+                    return event.accessor == Some("current_opening_catalog_reply");
+                }
+                // SQLite expands Catalog's eligibility view even when the
+                // worker selects only its card ID. An unrelated trigger or
+                // view must not inherit the metadata read.
+                let add_new = matches!(lane, Lane::AddNew | Lane::TacticAddNew);
+                let catalog_expansion = if add_new {
+                    let allowed = match (table_name, column_name) {
+                        ("catalog_visible_cards", column) if column != "id" => {
+                            event.accessor == Some("active_cards")
+                        }
+                        ("opening_catalog_reply", "title" | "context") => {
+                            event.accessor == Some("catalog_visible_cards")
+                        }
+                        _ => true,
+                    };
+                    if !allowed {
+                        return false;
+                    }
+                    event.accessor == Some("catalog_visible_cards")
+                } else {
+                    event.accessor.is_some()
+                };
+                let restricted_card_read = table_name == "cards" && !catalog_expansion;
+                // Catalog's opening_reply_page reads bounded authored answers.
+                // The issued-position witness reads only the selected card's
+                // bounded FEN. Due uses this same Order proof when it publishes
+                // its replacement together with the order.
+                let published_content = matches!(
+                    (lane, writer, column_name),
+                    (Lane::Openings | Lane::AddNew, false, "answers") | (Lane::Order | Lane::Due, false, "fen")
+                );
+                (!restricted_card_read
+                    || published_content
+                    || matches!(
+                        column_name,
+                        "id" | "kind"
+                            | "color"
+                            | "repertoire_id"
+                            | "position_id"
+                            | "quarantined"
+                            | "retired"
+                            | "answer_version"
+                    ))
+                    && allowed_worker_read_columns(lane, writer, table_name).contains(&column_name)
+            }
+            AuthAction::Update {
+                table_name,
+                column_name,
+            } => {
+                let allowed = allowed_worker_update_columns(lane, writer, table_name).contains(&column_name);
+                if !matches!(lane, Lane::AddNew | Lane::TacticAddNew) {
+                    return allowed;
+                }
+                allowed && match (table_name, column_name) {
+                    ("daily_day", "opening_charged" | "tactic_charged") => event.accessor == Some("daily_new_insert"),
+                    ("study_order_state", "revision") => matches!(event.accessor, Some("study_order_lanes" | "study_order_insertion" | "study_order_removal")),
+                    _ => true,
+                }
+            }
+            AuthAction::Insert { table_name: name } => match (lane, writer) {
+                (Lane::Day, true) => matches!(name, "daily_day" | "daily_new" | "daily_new_size"),
+                (Lane::AddNew, true) => matches!(name, "daily_new" | "daily_new_parent" | "daily_new_size" | "daily_new_stage" | "opening_priority_projection"),
+                (Lane::TacticAddNew, true) => matches!(name, "daily_new" | "daily_new_size" | "daily_new_stage"),
+                (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size" | "study_order_entry"),
+                (Lane::Openings, true) => matches!(name, "daily_new" | "daily_new_size"),
+                (Lane::Order, true) => matches!(name, "study_order_entry"),
+                (Lane::Tactics, true) => matches!(name, "daily_new" | "daily_new_size"),
+                _ => false,
+            },
+            AuthAction::Delete { table_name: name } => match (lane, writer) {
+                (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size"),
+                (Lane::Openings | Lane::AddNew | Lane::TacticAddNew, true) => matches!(name, "daily_new"),
+                (Lane::Order, true) => matches!(name, "study_order_entry"),
+                (Lane::Tactics, true) => matches!(name, "daily_new"),
+                _ => false,
+            },
+            AuthAction::Function {
+                function_name: name,
+            } => match (lane, writer) {
+                (Lane::Day, true) => matches!(name, "coalesce" | "row_number"),
+                (Lane::Due, false) => matches!(name, "coalesce" | "octet_length"),
+                (Lane::Due, true) => matches!(name, "coalesce" | "count"),
+                (Lane::Openings | Lane::AddNew, false) => matches!(name, "coalesce" | "octet_length"),
+                (Lane::Openings, true) => matches!(name, "coalesce"),
+                (Lane::Order, false) => matches!(name, "coalesce" | "octet_length"),
+                (Lane::Order, true) => matches!(name, "count"),
+                (Lane::Tactics | Lane::AddNew | Lane::TacticAddNew, true) => matches!(name, "coalesce"),
+                _ => false,
+            },
+            AuthAction::Select | AuthAction::Transaction { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn install_worker_guard(db: &Connection, lane: Lane, guard: WorkerSqlGuard, writer: bool) {
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(move |event: AuthContext<'_>| {
+            let mut observed = guard.0.lock().unwrap();
+            if writer {
+                observed.writer_checks += 1;
+            } else {
+                observed.reader_checks += 1;
+            }
+            if !observed.accessed.contains(&(lane, writer)) {
+                observed.accessed.push((lane, writer));
+            }
+            if worker_sql_allowed(lane, writer, event) {
+                if matches!((lane, writer, event.action), (Lane::Due, false, AuthAction::Read {
+                    table_name: "queue_pending", column_name: "opening_focus",
+                })) {
+                    observed.due_focus_pending_read = true;
+                }
+                Authorization::Allow
+            } else {
+                observed
+                    .denied
+                    .push(format!("{lane:?} writer={writer}: {event:?}"));
+                Authorization::Deny
+            }
+        }));
+    }
+
+    fn assert_worker_guard(guard: &WorkerSqlGuard) {
+        let observed = guard.0.lock().unwrap();
+        assert!(observed.reader_checks > 0 && observed.writer_checks > 0);
+        assert!(
+            observed.denied.is_empty(),
+            "Unexpected worker SQL: {:?}",
+            observed.denied
+        );
+    }
+
+    async fn guarded_worker_turn(
+        path: &Path,
+        writer: &Writer,
+        now: i64,
+        lane: Lane,
+        pass: &mut Option<priority::Work>,
+        guard: &WorkerSqlGuard,
+    ) -> Result<bool> {
+        let deadline = || Instant::now() + Duration::from_secs(2);
+        let observing = guard.clone();
+        writer
+            .submit_before(false, deadline(), None, move |db| {
+                install_worker_guard(db, lane, observing, true);
+                Ok(())
+            })?
+            .wait()
+            .await?;
+        let result = tokio::task::block_in_place(|| {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    WORKER_READ_GUARD.with(|guard| *guard.borrow_mut() = None);
+                }
+            }
+            let _reset = Reset;
+            WORKER_READ_GUARD.with(|current| *current.borrow_mut() = Some((lane, guard.clone())));
+            turn(path, writer, now, lane, pass)
+        });
+        writer
+            .submit_before(false, deadline(), None, |db| {
+                db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+                Ok(())
+            })?
+            .wait()
+            .await?;
+        let observed = guard.0.lock().unwrap();
+        ensure!(
+            observed.denied.is_empty(),
+            "Unexpected worker SQL: {:?}",
+            observed.denied
+        );
+        result
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guarded_add_new_publishes_opening_and_tactic_allowances_without_study_state() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("guarded-add-new.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let today = day_at(now)?;
+        let dataset = db::dataset(&db)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0", [])?;
+        opening(&db, "Two opening moves", &["e2e4", "e7e5", "g1f3"])?;
+        tactic(&db, "additional-tactic", None)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let initial = day(&db, &today)?.context("Missing guarded Study day")?;
+        let opening_request = "ad000000000000000000000000000001";
+        let tactic_request = "ad000000000000000000000000000002";
+        for (request, kind, quantity) in [
+            (opening_request, "opening", 2),
+            (tactic_request, "tactic", 1),
+        ] {
+            let command = serde_json::from_value(json!({
+                "dataset":dataset, "day":today, "request":request, "kind":kind, "quantity":quantity
+            }))?;
+            assert!(matches!(add_new::submit(&mut db, command, now)?, add_new::Reply::Pending));
+        }
+        let writer = Writer::start(db, None)?;
+        let mut priority = None;
+        let read = Database::read(&path)?;
+        // Exercise the actual staging statement. The controlled trigger
+        // cannot read private Study or use a view as a back door to titles.
+        for (lane, table, sql) in [
+            (Lane::AddNew, "study_work", "SELECT work FROM study_work WHERE attempt=1"),
+            (Lane::AddNew, "cards", "SELECT title FROM cards LIMIT 1"),
+            (Lane::TacticAddNew, "catalog_visible_cards", "SELECT title FROM catalog_visible_cards LIMIT 1"),
+        ] {
+            writer.foreground(move |db| {
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER test_forbidden_add_new_read AFTER INSERT ON daily_new BEGIN {sql}; END;"
+                ))?;
+                Ok(())
+            }).await?;
+            let negative = WorkerSqlGuard::default();
+            let denied = guarded_worker_turn(&path, &writer, now, lane, &mut priority, &negative)
+                .await.expect_err("Add New staging must reject unrelated reads");
+            assert!(
+                negative.0.lock().unwrap().denied.iter().any(|event|
+                    event.contains(&format!("table_name: {table:?}")) && event.contains("test_forbidden_add_new_read")),
+                "expected the forbidden {table} access through the {lane:?} worker: {denied:#}",
+            );
+            let after_denial = day(&read, &today)?.context("Missing guarded Study day")?;
+            assert_eq!((after_denial.opening_limit, after_denial.tactic_limit), (0, 0));
+            for (kind, request) in [("opening", opening_request), ("tactic", tactic_request)] {
+                assert_eq!(after_denial.head(kind), initial.head(kind));
+                assert!(matches!(add_new::status(&read, request, &dataset)?, add_new::Reply::Pending));
+            }
+            writer.foreground(|db| {
+                db.execute_batch("DROP TRIGGER test_forbidden_add_new_read;")?;
+                Ok(())
+            }).await?;
+        }
+
+        let positive = WorkerSqlGuard::default();
+        for (lane, request, kind, quantity, allowances) in [
+            (Lane::AddNew, opening_request, "opening", 2, (2, 0)),
+            (Lane::TacticAddNew, tactic_request, "tactic", 1, (2, 1)),
+        ] {
+            assert!(guarded_worker_turn(&path, &writer, now, lane, &mut priority, &positive).await?);
+            let active = day(&read, &today)?.context("Missing guarded Study day")?;
+            assert_eq!((active.opening_limit, active.tactic_limit), allowances);
+            assert_ne!(active.head(kind), initial.head(kind));
+            assert_eq!(lane_size(&read, &active, kind)?.0, quantity as i64);
+            assert!(matches!(add_new::status(&read, request, &dataset)?, add_new::Reply::Added { added } if added == quantity));
+        }
+        assert_worker_guard(&positive);
+        let observed = positive.0.lock().unwrap();
+        for lane in [Lane::AddNew, Lane::TacticAddNew] {
+            assert!(observed.accessed.contains(&(lane, false)));
+            assert!(observed.accessed.contains(&(lane, true)));
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guarded_production_scheduler_rolls_over_and_recovers_a_grouped_retry() -> Result<()> {
+        use crate::{review, study::Next};
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("scheduler-authorizer.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let previous = now - 86_400;
+        let today = day_at(now)?;
+        let book = catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Grouped opening","color":"white","route":{"fen":"","moves":["e2e4","e7e5","g1f3"]}
+            }))?,
+            None,
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        db.execute("UPDATE new_opening_settings SET tactic_limit=0", [])?;
+        prepare_test_day(&mut db, previous)?;
+        let dataset = crate::db::dataset(&db)?;
+        let next = Next { after: None, dataset: Some(dataset.clone()) };
+        let issued = serde_json::to_value(review::next_at(&mut db, next, previous)?.unwrap())?;
+        let command = |view: &serde_json::Value, action| serde_json::from_value(json!({
+            "dataset":dataset,
+            "run":view["opening"]["run"],
+            "revision":view["opening"]["revision"],
+            "action":action
+        }));
+        let again = review::opening_command_at(&mut db, command(&issued, json!({"kind":"reveal"}))?, previous)?;
+        assert_eq!(again["view"]["opening"]["feedback"]["rating"], "Again");
+        review::opening_command_at(&mut db, command(&again["view"], json!({"kind":"leave"}))?, previous)?;
+        let retry: (String, i64) = db.query_row(
+            "SELECT card_id,obligation FROM queue_pending WHERE obligation IS NOT NULL",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        // Seed only the predecessor state. Today's real scheduler must carry
+        // both this still-issued ungraded lease and the separate accepted Again.
+        let other_book = catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Another retained opening","color":"white","route":{"fen":"","moves":["d2d4"]}
+            }))?,
+            None,
+        )?;
+        focus::apply(&mut db, serde_json::from_value(json!({
+            "action":"start","dataset":dataset,"day":day_at(previous)?,
+            "request":"f1000000000000000000000000000006",
+            "expected":0,"repertoire":other_book,"line":other_book,"color":"white"
+        }))?, previous)?;
+        prepare_test_day(&mut db, previous)?;
+        let retained = serde_json::to_value(review::next_at(
+            &mut db,
+            Next { after: None, dataset: Some(dataset.clone()) },
+            previous,
+        )?.context("Missing predecessor's ungraded lease")?)?;
+        let retained_lease: (i64, String) = db.query_row(
+            "SELECT work,card_id FROM queue_issued",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_ne!(retained_lease.1, retry.0);
+        tactic(&db, "due-tactic", Some(previous - 60))?;
+        tactic(&db, "fresh-tactic", None)?;
+        let add_request = "f1000000000000000000000000000007";
+        let submitted = add_new::submit(&mut db, serde_json::from_value(json!({
+            "request":add_request,"day":day_at(previous)?,"dataset":dataset,
+            "kind":"tactic","quantity":1
+        }))?, previous)?;
+        assert!(matches!(submitted, add_new::Reply::Pending));
+        db.execute("UPDATE new_opening_settings SET tactic_limit=3", [])?;
+        let writer = Writer::start(db, None)?;
+        let guard = WorkerSqlGuard::default();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::task::spawn_blocking({
+            let path = path.clone();
+            let writer = writer.clone();
+            let guard = guard.clone();
+            move || {
+                SCHEDULER_SQL_GUARD.with(|current| current.replace(Some(guard)));
+                let result = run(&path, writer, shutdown);
+                SCHEDULER_SQL_GUARD.with(|current| current.replace(None));
+                result
+            }
+        });
+        let verify = async {
+            let read = Database::read(&path)?;
+            let until_ready = || async {
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    loop {
+                        let available = (|| -> Result<bool> {
+                            let Some(plan) = self::day(&read, &today)? else { return Ok(false) };
+                            let basis = clock(&read)?;
+                            let current_order: bool = read.query_row(
+                                "SELECT day=?1 AND basis=revision FROM study_order_state",
+                                [&today],
+                                |row| row.get::<_, Option<bool>>(0),
+                            )?.unwrap_or(false);
+                            Ok(plan.openings_ready(&basis) && plan.tactics == Some(basis.tactics)
+                                && plan.due_coverage == Some(basis.coverage) && current_order)
+                        })();
+                        if matches!(available, Ok(true)) {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }).await.context("Guarded production scheduler never published today's order")
+            };
+            until_ready().await?;
+            let staged_due: usize = read.query_row(
+                "SELECT count(*) FROM daily_due q JOIN daily_day d
+                   ON d.day=q.day AND d.due_head=q.generation
+                 WHERE q.day=?1 AND q.card_id='due-tactic'",
+                [&today],
+                |row| row.get(0),
+            )?;
+            ensure!(staged_due == 1, "Due worker did not publish the scheduled tactic");
+            tokio::time::timeout(Duration::from_secs(4), async {
+                loop {
+                    if matches!(add_new::status(&read, add_request, &dataset)?, add_new::Reply::Expired) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.context("Add New worker did not settle the predecessor request")??;
+            let obligation = read.query_row(
+                "SELECT obligation FROM queue_pending WHERE card_id=?1",
+                [&retry.0],
+                |row| row.get::<_, i64>(0),
+            )?;
+            ensure!(obligation == retry.1, "The rollover lost the retained Again obligation");
+            let active: (i64, String) = read.query_row(
+                "SELECT work,card_id FROM queue_issued",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            ensure!(active == retained_lease, "The rollover changed an active ungraded lease");
+            let ungraded_card = retained_lease.1.clone();
+            let leave = command(&retained, json!({"kind":"leave"}))?;
+            writer.foreground(move |db| {
+                let accepted = review::opening_command_at(db, leave, now)?;
+                ensure!(accepted["view"].is_null(), "The retained lease did not close");
+                let learned: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM learning WHERE card_id=?1)",
+                    [&ungraded_card],
+                    |row| row.get(0),
+                )?;
+                ensure!(!learned, "Leaving an ungraded retained lease created Learning evidence");
+                Ok(())
+            }).await?;
+            until_ready().await?;
+            let focus_revision = serde_json::to_value(focus::status(&read, now)?)?["revision"].clone();
+            let focus = serde_json::from_value(json!({
+                "action":"start","dataset":dataset,"day":today,"request":"f1000000000000000000000000000005",
+                "expected":focus_revision,"repertoire":book,"line":book,"color":"white"
+            }))?;
+            let focus_day = today.clone();
+            writer.foreground(move |db| {
+                focus::apply(db, focus, now)?;
+                ensure!(!self::day(db, &focus_day)?.unwrap().openings_ready(&clock(db)?));
+                Ok(())
+            }).await?;
+            until_ready().await?;
+            let previous_due = self::day(&read, &today)?.unwrap().due_head;
+            writer.foreground(|db| opening_catalog_changed(db)).await?;
+            until_ready().await?;
+            let replacement_due = self::day(&read, &today)?.unwrap().due_head;
+            ensure!(replacement_due.is_some() && replacement_due != previous_due);
+            let replacement_contains_tactic: bool = read.query_row(
+                "SELECT EXISTS(SELECT 1 FROM daily_due
+                 WHERE day=?1 AND generation=?2 AND card_id='due-tactic')",
+                (&today, replacement_due),
+                |row| row.get(0),
+            )?;
+            ensure!(replacement_contains_tactic, "Due replacement dropped the scheduled tactic");
+            let focus_request = "f1000000000000000000000000000005";
+            let stop_focus = serde_json::from_value(json!({
+                "action":"stop","dataset":dataset,"request":focus_request
+            }))?;
+            let child: String = read.query_row(
+                "SELECT id FROM cards WHERE repertoire_id=?1 AND answers=json_array('g1f3')",
+                [&book],
+                |row| row.get(0),
+            )?;
+            let selected = writer.foreground(move |db| {
+                let selected = queue_store::select(db, now)?.context("No opening after the focused replan")?;
+                queue_store::finish(db, selected.work, false, now)?;
+                focus::apply(db, stop_focus, now)?;
+                Ok(selected)
+            }).await?;
+            ensure!(selected.kind == "opening" && selected.card == child
+                && selected.opening_pass.as_ref().is_some_and(|pass| pass.targets.iter().any(|(_, card)| card == &child)),
+                "Focused order did not offer the exact grouped child: {selected:?}");
+            // Drain competing offers through the ordered consumer. The retained Again
+            // may become ready at its saved ordinal, or win once other offers run out.
+            let target = retry.0.clone();
+            let mut delivered = None;
+            for _ in 0..8 {
+                until_ready().await?;
+                let target = target.clone();
+                let result = writer.foreground(move |db| {
+                    let selected = queue_store::select(db, now)?.context("No offer before the retained Again")?;
+                    if selected.card != target {
+                        queue_store::finish(db, selected.work, true, now)?;
+                        return Ok(None);
+                    }
+                    let obligation = db.query_row(
+                        "SELECT obligation FROM queue_issued WHERE work=?1",
+                        [selected.work],
+                        |row| row.get::<_, Option<i64>>(0),
+                    )?;
+                    Ok(Some((selected, obligation)))
+                }).await?;
+                if result.is_some() {
+                    delivered = result;
+                    break;
+                }
+            }
+            let (selected, obligation) = delivered.context("The production order never issued the retained Again")?;
+            ensure!(obligation == Some(retry.1)
+                && selected.opening_pass.as_ref().is_some_and(|pass| pass.targets.iter().any(|(_, card)| card == &retry.0)),
+                "The grouped retry lost its exact original target or obligation: {selected:?}, {obligation:?}");
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        assert_worker_guard(&guard);
+        verify?;
+        let observed = guard.0.lock().unwrap();
+        for lane in [Lane::Day, Lane::Due, Lane::Tactics, Lane::Openings, Lane::Order] {
+            assert!(observed.accessed.contains(&(lane, false)), "Missing reader: {lane:?}");
+            assert!(observed.accessed.contains(&(lane, true)), "Missing writer: {lane:?}");
+        }
+        assert!(observed.accessed.contains(&(Lane::AddNew, false)));
+        assert!(observed.accessed.contains(&(Lane::AddNew, true)));
+        assert!(observed.due_focus_pending_read, "Due replacement skipped exact Focus pending capture");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guarded_daily_worker_rolls_over_an_interrupted_opening_lease() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("guarded-rollover.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let previous = now - 86_400;
+        let today = day_at(now)?;
+        opening(&db, "Retained opening", &["e2e4"])?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, previous)?;
+        let selected = queue_store::select(&db, previous)?.unwrap();
+        queue_store::finish(&db, selected.work, false, previous)?;
+        let writer = Writer::start(db, None)?;
+        let guard = WorkerSqlGuard::default();
+        let mut pass = None;
+        guarded_worker_turn(&path, &writer, now, Lane::Day, &mut pass, &guard).await?;
+        assert_worker_guard(&guard);
+        let db = Database::read(&path)?;
+        assert_eq!(clock(&db)?.current_day.as_deref(), Some(today.as_str()));
+        assert!(db.query_row(
+            "SELECT committed FROM daily_new WHERE day=?1 AND card_id=?2 AND generation=0",
+            (&today, &selected.card),
+            |row| row.get::<_, bool>(0),
+        )?);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM queue_pending WHERE card_id=?1",
+                [&selected.card],
+                |row| row.get::<_, usize>(0),
+            )?,
+            1
+        );
+        drop(db);
+        // Prepare the unrelated lanes through their own production entry
+        // points before checking guarded opening/retry order publication.
+        for lane in [Lane::Due, Lane::Tactics] {
+            tokio::task::block_in_place(|| turn(&path, &writer, now, lane, &mut pass))?;
+        }
+        guarded_worker_turn(&path, &writer, now, Lane::Openings, &mut pass, &guard).await?;
+        guarded_worker_turn(&path, &writer, now, Lane::Order, &mut pass, &guard).await?;
+        let resumed = writer
+            .submit_before(false, Instant::now() + Duration::from_secs(2), None, move |db| {
+                Ok(queue_store::select(db, now)?.expect("retained opening offered after rollover"))
+            })?
+            .wait()
+            .await?;
+        assert_eq!(resumed.card, selected.card);
+        assert_ne!(resumed.work, selected.work);
+        assert_worker_guard(&guard);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retained_generation_zero_answer_is_bounded_and_rebuilds_before_next() -> Result<()> {
+        use crate::{review, study::Next};
+        use serde_json::{Value, json};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+
+        async fn measure(noise: usize) -> Result<usize> {
+            let files = tempfile::tempdir()?;
+            let path = files.path().join("retained-opening-lane.sqlite3");
+            let mut db = Database::predecessor(&path, 78)?;
+            let now = Utc::now().timestamp();
+            let key = day_at(now)?;
+            opening(&db, "Addressed dependency", &["e2e4", "e7e5", "g1f3"])?;
+            while !queue_store::seed_batch(&mut db)? {}
+            prepare_test_day(&mut db, now)?;
+            let dataset = crate::db::dataset(&db)?;
+            let next = || Next {
+                after: None,
+                dataset: Some(dataset.clone()),
+            };
+            let issued = serde_json::to_value(review::next_at(&mut db, next(), now)?.unwrap())?;
+            let command = json!({
+                "dataset":dataset, "run":issued["opening"]["run"], "revision":issued["opening"]["revision"],
+                "action":{"kind":"play","movement":"e2e4"},
+            });
+            let fen = chess::fen(&chess::position("")?);
+            db.execute(
+                "WITH RECURSIVE i(n) AS (SELECT 0 UNION ALL SELECT n+1 FROM i WHERE n<?1)
+                 INSERT INTO cards(id,kind,title,color,fen,position_id,answers,opening_retired)
+                 SELECT printf('retained-%05d',n),'opening','Retained','white',?2,printf('retained-%05d',n),'[]',1 FROM i",
+                (noise, fen),
+            )?;
+            db.execute(
+                "INSERT INTO daily_new(day,card_id,kind,ordinal,availability_version,parents,waiting,committed,generation)
+                 SELECT ?1,id,'opening',100,0,'[\"unrelated-parent\"]',1,(id='retained-00000'),0
+                 FROM cards WHERE id GLOB 'retained-*'",
+                [&key],
+            )?;
+            drop(db);
+            Database::migrate_games(&path)?;
+            let mut db = Database::init(&path)?;
+            let retained = self::day(&db, &key)?.unwrap();
+            assert_eq!(retained.opening_head, 0);
+            assert!(retained.openings_ready(&clock(&db)?));
+
+            let steps = Arc::new(AtomicUsize::new(0));
+            let count = steps.clone();
+            db.progress_handler(
+                1,
+                Some(move || {
+                    count.fetch_add(1, Relaxed);
+                    false
+                }),
+            );
+            let accepted =
+                review::opening_command_at(&mut db, serde_json::from_value(command.clone())?, now)?;
+            db.progress_handler(0, None::<fn() -> bool>);
+            assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+            let measured = steps.load(Relaxed);
+            eprintln!(
+                "Retained opening Answer with {noise} unrelated rows took {measured} VM steps"
+            );
+            if noise == 0 {
+                assert!(self::day(&db, &key)?.unwrap().openings_ready(&clock(&db)?));
+                return Ok(measured);
+            }
+            assert!(!self::day(&db, &key)?.unwrap().openings_ready(&clock(&db)?));
+            assert_eq!(
+                db.query_row(
+                    "SELECT count(*) FROM daily_new WHERE card_id GLOB 'retained-*'",
+                    [],
+                    |row| row.get::<_, usize>(0)
+                )?,
+                noise + 1,
+            );
+
+            let leave = json!({
+                "dataset":dataset, "run":accepted["view"]["opening"]["run"],
+                "revision":accepted["view"]["opening"]["revision"], "action":{"kind":"leave"},
+            });
+            review::opening_command_at(&mut db, serde_json::from_value(leave)?, now)?;
+            assert!(
+                matches!(review::next_at(&mut db, next(), now), Err(error) if error.is::<Preparing>())
+            );
+
+            let charge = |db: &Connection| -> Result<(i64, i64)> {
+                Ok(db.query_row(
+                    "SELECT opening_charged,commitments FROM daily_day WHERE day=?1",
+                    [&key],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            };
+            let before_rebuild = charge(&db)?;
+            let child: String = db.query_row(
+                "SELECT id FROM active_cards WHERE answers='[\"g1f3\"]'",
+                [],
+                |row| row.get(0),
+            )?;
+            let writer = Writer::start(db, None)?;
+            let read = Database::read(&path)?;
+            let mut pass = None;
+            let guard = WorkerSqlGuard::default();
+            for _ in 0..(noise / WORKER_UNLOCK_BATCH + 4) {
+                if self::day(&read, &key)?
+                    .unwrap()
+                    .openings_ready(&clock(&read)?)
+                {
+                    break;
+                }
+                guarded_worker_turn(&path, &writer, now, Lane::Openings, &mut pass, &guard).await?;
+            }
+            assert!(
+                self::day(&read, &key)?
+                    .unwrap()
+                    .openings_ready(&clock(&read)?)
+            );
+            guarded_worker_turn(&path, &writer, now, Lane::Order, &mut pass, &guard).await?;
+            assert_worker_guard(&guard);
+            assert_eq!(
+                read.query_row("SELECT count(*) FROM daily_new WHERE card_id GLOB 'retained-*' AND committed=0", [], |row| row.get::<_, usize>(0))?,
+                0,
+            );
+            assert_eq!(
+                read.query_row("SELECT committed FROM daily_new WHERE card_id='retained-00000' AND generation=0", [], |row| row.get::<_, bool>(0))?,
+                true,
+            );
+            assert_eq!(charge(&read)?, before_rebuild);
+            assert_eq!(
+                read.query_row(
+                    "SELECT count(*) FROM daily_new n JOIN daily_day d ON d.day=n.day
+                 WHERE n.day=?1 AND n.card_id=?2 AND n.generation=d.opening_new_head
+                   AND n.committed=0 AND n.waiting=0",
+                    (&key, &child),
+                    |row| row.get::<_, usize>(0),
+                )?,
+                1
+            );
+            let continuation = next();
+            writer
+                .submit_before(
+                    false,
+                    Instant::now() + Duration::from_secs(2),
+                    None,
+                    move |db| {
+                        let before = db.total_changes();
+                        let replay: Value =
+                            review::opening_command_at(db, serde_json::from_value(command)?, now)?;
+                        assert_eq!(replay, accepted);
+                        assert_eq!(db.total_changes(), before);
+                        let view = review::next_at(db, continuation, now)?.unwrap();
+                        assert_eq!(view.kind, "opening");
+                        let selected: String = db.query_row(
+                            "SELECT target FROM opening_session_run WHERE id=?1",
+                            [view.attempt],
+                            |row| row.get(0),
+                        )?;
+                        assert_eq!(selected, child);
+                        Ok(())
+                    },
+                )?
+                .wait()
+                .await?;
+            Ok(measured)
+        }
+
+        let small = measure(0).await?;
+        let large = measure(2_048).await?;
+        eprintln!(
+            "Retained generation-zero opening Answer: {small} baseline and {large} with 2,048 unrelated rows"
+        );
+        assert!(
+            large <= small + 1_000,
+            "Answer work grew across the retained lane"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn single_daily_statement_is_interrupted_within_its_lane_quantum() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        let quantum = Quantum::default();
+        quantum.start(Lane::Openings);
+        quantum.limit_sql(&db, Instant::now() + READ_BUDGET, None);
+        let started = Instant::now();
+        let result = db.query_row(
+            "WITH RECURSIVE work(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM work WHERE x<500000000)
+             SELECT max(x) FROM work",
+            [],
+            |row| row.get::<_, i64>(0),
+        );
+        assert_eq!(
+            result.unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted),
+        );
+        let elapsed = started.elapsed();
+        eprintln!("Oversized SQLite statement yielded its lane after {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(250));
+        quantum.start(Lane::Openings);
+        assert_eq!(db.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))?, 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_rotates_tactics_and_order_during_live_opening_capture() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("daily-fairness.sqlite3");
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        let mut db = Database::init(&path)?;
+        save_test_opening(&db, "Captured opening", "e2e4")?;
+        tactic(&db, "independent-tactic", None)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        open_day(&mut db, &key, now)?;
+        let current = day(&db, &key)?.context("Missing fixture day")?;
+        let basis = clock(&db)?;
+        prepare_test_due(&mut db, &current, &basis)?;
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let steps = Arc::new(AtomicUsize::new(0));
+        let worker = tokio::task::spawn_blocking({
+            let fixture = steps.clone();
+            let writer = writer.clone();
+            let path = path.clone();
+            move || {
+                SLOW_LANE_FIXTURE.with(|delay| delay.replace(Some((Lane::Openings, fixture))));
+                let outcome = run(&path, writer, shutdown);
+                SLOW_LANE_FIXTURE.with(|delay| delay.replace(None));
+                outcome
+            }
+        });
+        let verify = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while steps.load(SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.context("Opening work never entered its first slice")?;
+            let (captured_openings, revision) = writer.foreground(|db| {
+                let captured = clock(db)?.openings;
+                save_test_opening(db, "Newer opening basis", "d2d4")?;
+                db.execute("UPDATE daily_day SET tactics_version=NULL", [])?;
+                let revision: i64 = db.query_row(
+                    "UPDATE study_order_state SET revision=revision+1 RETURNING revision",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((captured, revision))
+            }).await?;
+            let started = Instant::now();
+            let (clocked, order_basis, progress) = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let db = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let current = day(&db, &key)?.context("Missing Study day")?;
+                    let basis: Option<i64> = db.query_row("SELECT basis FROM study_order_state", [], |r| r.get(0))?;
+                    let clock = clock(&db)?;
+                    let next = match order::head(&db, &key) {
+                        Err(error) if error.is::<Preparing>() => None,
+                        outcome => outcome?,
+                    };
+                    if current.tactics == Some(clock.tactics) && basis.is_some_and(|value| value >= revision)
+                        && next.is_some_and(|entry| entry.card == "independent-tactic")
+                    {
+                        break Ok::<_, anyhow::Error>((clock.openings, basis, steps.load(SeqCst)));
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.context("Tactics and prepared order did not advance within one second")??;
+            let elapsed = started.elapsed();
+            eprintln!("Tactics and prepared order advanced in {elapsed:?} during opening step {progress}/150");
+            ensure!(elapsed < Duration::from_secs(1), "Tactics and Order exceeded the one-second target");
+            ensure!(clocked > captured_openings, "fixture did not update the captured opening basis");
+            ensure!(order_basis.is_some_and(|value| value >= revision), "the observed order predates the fixture update");
+            ensure!((1..150).contains(&progress), "Opening must still be performing work");
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let db = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let current = day(&db, &key)?.context("Missing Study day")?;
+                    ensure!(current.openings != Some(captured_openings), "the captured stale basis cannot publish");
+                    if current.openings_ready(&clock(&db)?) {
+                        break Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.context("The opening lane did not finish from its fresh basis")??;
+            ensure!(steps.load(SeqCst) == 150, "the slow lane did not finish all fixture steps");
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        writer.close();
+        verify
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_rotates_tactics_and_order_during_retained_priority_proof() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("priority-proof-fairness.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        save_test_opening(&db, "Priority opening", "e2e4")?;
+        tactic(&db, "independent-tactic", None)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        open_day(&mut db, &key, now)?;
+        let current = day(&db, &key)?.context("Missing Study day")?;
+        let basis = clock(&db)?;
+        prepare_test_due(&mut db, &current, &basis)?;
+        let (card, epoch): (String, i64) = db.query_row(
+            "SELECT card,epoch FROM current_opening_catalog_reply",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let (goal, _) = crate::opening_priority::join(&db, &card, epoch)?;
+        db.execute(
+            "INSERT INTO opening_priority_introduction
+             SELECT ?1,authoring,introduction_reset,1 FROM daily_clock",
+            [&card],
+        )?;
+        db.execute(
+            "UPDATE opening_priority SET summary=(
+                SELECT json_object('completion_basis',json_object('authoring',authoring,
+                    'introduction_reset',introduction_reset,'schedule_floor',0)) FROM daily_clock
+             ), completion_cards=?2 WHERE id=?1",
+            (goal, serde_json::to_vec(&vec![card; 150])?),
+        )?;
+
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let steps = Arc::new(AtomicUsize::new(0));
+        let worker = tokio::task::spawn_blocking({
+            let fixture = steps.clone();
+            let writer = writer.clone();
+            let path = path.clone();
+            move || {
+                crate::opening_priority::PRIORITY_PROOF_FIXTURE.with(|slot| slot.replace(Some(fixture)));
+                let outcome = run(&path, writer, shutdown);
+                crate::opening_priority::PRIORITY_PROOF_FIXTURE.with(|slot| slot.replace(None));
+                outcome
+            }
+        });
+        let verify = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while steps.load(SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.context("The retained opening priority proof was not read")?;
+            let (old_openings, revision) = writer.foreground(|db| {
+                let old_openings = clock(db)?.openings;
+                save_test_opening(db, "Fresh opening basis", "d2d4")?;
+                db.execute("UPDATE daily_day SET tactics_version=NULL", [])?;
+                let revision: i64 = db.query_row(
+                    "UPDATE study_order_state SET revision=revision+1 RETURNING revision",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((old_openings, revision))
+            }).await?;
+            let started = Instant::now();
+            let during = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let current = day(&read, &key)?.context("Missing Study day")?;
+                    ensure!(current.openings != Some(old_openings), "A stale opening proof published");
+                    let published: bool = read.query_row(
+                        "SELECT basis>=?1 FROM study_order_state WHERE singleton=1",
+                        [revision],
+                        |row| Ok(row.get::<_, Option<bool>>(0)?.unwrap_or(false)),
+                    )?;
+                    if current.tactics == Some(clock(&read)?.tactics)
+                        && published
+                        && matches!(order::head(&read, &key), Ok(Some(entry)) if entry.card == "independent-tactic")
+                    {
+                        break Ok::<_, anyhow::Error>(steps.load(SeqCst));
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.context("Tactics and Order did not advance within one second of priority proof validation")??;
+            ensure!((1..150).contains(&during), "Tactics and Order waited for priority proof validation");
+            eprintln!("Tactics and Order advanced in {:?} during priority proof row {during}/150", started.elapsed());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let current = day(&read, &key)?.context("Missing Study day")?;
+                    ensure!(current.openings != Some(old_openings), "A stale opening proof published");
+                    if current.openings_ready(&clock(&read)?) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.context("The opening lane did not publish its fresh basis")??;
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        writer.close();
+        verify
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_resumes_retained_priority_witness_across_deadlines() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("priority-proof-resume.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        save_test_opening(&db, "Retained priority goal", "e2e4")?;
+        while !queue_store::seed_batch(&mut db)? {}
+        open_day(&mut db, &key, now)?;
+        let current = day(&db, &key)?.context("Missing Study day")?;
+        let initial = clock(&db)?;
+        prepare_test_due(&mut db, &current, &initial)?;
+        let (card, epoch): (String, i64) = db.query_row(
+            "SELECT card,epoch FROM current_opening_catalog_reply", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let (goal, _) = crate::opening_priority::join(&db, &card, epoch)?;
+        let basis = crate::opening_priority::Basis::current(&db)?.context("Missing priority basis")?;
+        db.execute(
+            "INSERT INTO opening_priority_introduction
+             SELECT ?1,authoring,introduction_reset,1 FROM daily_clock",
+            [&card],
+        )?;
+        db.execute(
+            "UPDATE opening_priority SET state='pending', summary=(
+                SELECT json_object('completion_basis',json_object('authoring',authoring,
+                    'introduction_reset',introduction_reset,'schedule_floor',0)) FROM daily_clock
+             ), completion_cards=?2 WHERE id=?1",
+            (goal, serde_json::to_vec(&vec![card; 100])?),
+        )?;
+
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let steps = Arc::new(AtomicUsize::new(0));
+        let deadlines = Arc::new(AtomicUsize::new(0));
+        let worker = tokio::task::spawn_blocking({
+            let fixture = steps.clone();
+            let expiries = deadlines.clone();
+            let writer = writer.clone();
+            let path = path.clone();
+            move || {
+                crate::opening_priority::PRIORITY_PROOF_FIXTURE.with(|slot| slot.replace(Some(fixture)));
+                crate::opening_priority::PRIORITY_TEST_BUDGET.with(|slot| slot.set(Some(Duration::from_millis(500))));
+                crate::opening_priority::PRIORITY_TEST_EXPIRIES.with(|slot| slot.replace(Some(expiries)));
+                run(&path, writer, shutdown)
+            }
+        });
+        let verify = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    ensure!(crate::opening_priority::Basis::current(&read)?.as_ref() == Some(&basis));
+                    let state: String = read.query_row(
+                        "SELECT state FROM opening_priority WHERE id=?1", [goal], |row| row.get(0),
+                    )?;
+                    if state == "fulfilled" {
+                        ensure!(deadlines.load(SeqCst) >= 2, "The proof did not span multiple deadlines");
+                        ensure!((100..125).contains(&steps.load(SeqCst)), "The proof repeated addressed checks");
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.context("The retained priority witness never completed on its stable basis")?
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        writer.close();
+        verify
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_publishes_priority_head_and_slots_after_staging_deadlines() -> Result<()> {
+        assert_staged_priority_publication(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_retries_priority_publication_while_expired_claim_retains_draft() -> Result<()> {
+        assert_staged_priority_publication(true).await
+    }
+
+    async fn assert_staged_priority_publication(hold_final_writer: bool) -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("priority-publication-resume.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        opening(&db, "Priority staged opening", &["d2d4", "d7d5", "c2c4", "e7e6", "b1c3"])?;
+        while !queue_store::seed_batch(&mut db)? {}
+        let (current, _) = prepare_test_tactic_lanes(&mut db, now)?;
+        db.execute("UPDATE daily_day SET opening_extra=21 WHERE day=?1", [&key])?;
+        let (target, epoch) = db.query_row(
+            "SELECT r.card,r.epoch FROM current_opening_catalog_reply r JOIN cards c ON c.id=r.card
+             WHERE c.answers='[\"b1c3\"]'", [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        let (goal, _) = crate::opening_priority::join(&db, &target, epoch)?;
+        let basis = crate::opening_priority::Basis::current(&db)?.context("Missing priority basis")?;
+
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let expiries = Arc::new(AtomicUsize::new(0));
+        let final_writer = Arc::new(AtomicUsize::new(0));
+        let worker = tokio::task::spawn_blocking({
+            let fixture = expiries.clone();
+            let final_fixture = final_writer.clone();
+            let writer = writer.clone();
+            let path = path.clone();
+            move || {
+                crate::opening_priority::PRIORITY_TEST_BUDGET.with(|slot| slot.set(Some(Duration::from_millis(420))));
+                priority::STAGE_EXPIRY_FIXTURE.with(|slot| slot.replace(Some(fixture)));
+                if hold_final_writer {
+                    priority::FINAL_WRITER_FIXTURE.with(|slot| slot.replace(Some(final_fixture)));
+                }
+                run(&path, writer, shutdown)
+            }
+        });
+        let verify = async {
+            let mut staged_before_publication = None;
+            if hold_final_writer {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while final_writer.load(SeqCst) < 1 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.context("The priority stage never reached final admission")?;
+                let staged = Database::read(&path)?;
+                staged_before_publication = Some(staged.query_row(
+                    "SELECT generation FROM daily_new_prefix LIMIT 1", [], |row| row.get::<_, i64>(0),
+                )?);
+                let (entered, waiting) = tokio::sync::oneshot::channel();
+                let (release, gate) = std::sync::mpsc::channel();
+                let held = writer.submit(false, move |_| {
+                    let _ = entered.send(());
+                    gate.recv_timeout(Duration::from_secs(10))?;
+                    Ok(())
+                })?;
+                tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+                final_writer.store(2, SeqCst);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while final_writer.load(SeqCst) < 4 {
+                        ensure!(!worker.is_finished(), "Priority worker stopped before retrying its expired writer claim");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }).await.context("Priority did not retry while the expired writer claim remained queued")??;
+                ensure!(day(&staged, &key)?.unwrap().opening_head == current.opening_head);
+                release.send(())?;
+                held.wait().await?;
+            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let snapshot = read.unchecked_transaction()?;
+                    let observed = day(&snapshot, &key)?.context("Missing Study day")?;
+                    ensure!(crate::opening_priority::Basis::current(&snapshot)?.as_ref() == Some(&basis));
+                    let (allocated, chunks): (i64, i64) = snapshot.query_row(
+                        "SELECT count(DISTINCT generation),count(*) FROM daily_new_prefix", [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    ensure!(allocated <= 1, "Priority staging abandoned a partially staged generation");
+                    if chunks > 0 && observed.opening_head == current.opening_head {
+                        let generation = snapshot.query_row(
+                            "SELECT generation FROM daily_new_prefix LIMIT 1", [], |row| row.get::<_, i64>(0),
+                        )?;
+                        staged_before_publication = Some(generation);
+                    }
+                    if observed.openings_ready(&clock(&snapshot)?) {
+                        ensure!(expiries.load(SeqCst) >= 2, "Publication did not span multiple staging deadlines");
+                        ensure!(observed.opening_head > 0 && staged_before_publication == Some(observed.opening_head));
+                        let prefix = crate::opening_priority::published_prefix(&snapshot, &basis)?
+                            .context("Missing completed priority projection")?;
+                        ensure!(prefix.len() == 3 && prefix.last().unwrap().card == target);
+                        ensure!(crate::opening_priority::published_through(&snapshot, &basis)? == Some(goal));
+                        let selected: Vec<String> = snapshot.prepare(
+                            "SELECT card_id FROM daily_new WHERE day=?1 AND generation=?2 AND committed=0 ORDER BY ordinal",
+                        )?.query_map((&key, observed.opening_head), |row| row.get(0))?
+                            .collect::<rusqlite::Result<_>>()?;
+                        ensure!(selected == prefix.iter().map(|entry| entry.card.clone()).collect::<Vec<_>>());
+                        if matches!(order::head(&snapshot, &key), Ok(Some(entry)) if entry.card == selected[0]) {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.context("The stable priority projection never published its staged head and slots")?
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        writer.close();
+        verify
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_resumes_ordinary_opening_across_expiry_and_basis_change() -> Result<()> {
+        assert_resumable_ordinary_openings(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_resumes_repertoire_focus_across_expiry_and_basis_change() -> Result<()> {
+        assert_resumable_ordinary_openings(true).await
+    }
+
+    async fn assert_resumable_ordinary_openings(focused: bool) -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("opening-input-resume.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=2", [])?;
+        let position = chess::board_at(&chess::Route {
+            fen: String::new(), moves: vec!["e2e4".into()],
+        }, 1)?;
+        let mut repertoire = None;
+        for (index, reply) in chess::legal(&position).into_iter().take(12).enumerate() {
+            let mut board = position.clone();
+            let movement = chess::parse_move(&board, &reply)?;
+            use pgn_reader::shakmaty::Position;
+            board.play_unchecked(movement);
+            let saved = catalog::save_opening(&db, &catalog::OpeningInput {
+                name: format!("Opening scope {index}"), color: "white".into(),
+                route: chess::Route { fen: chess::fen(&board), moves: vec!["g1f3".into()] },
+                start_at: 0,
+            }, repertoire.as_deref())?;
+            if focused && repertoire.is_none() {
+                repertoire = Some(saved);
+            }
+        }
+        opening(&db, "Unrelated authored opening", &["c2c4"])?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_tactic_lanes(&mut db, now)?;
+        if let Some(repertoire) = &repertoire {
+            let dataset = crate::db::dataset(&db)?;
+            focus::apply(&mut db, focus::Command::Start {
+                dataset, request: "0123456789abcdef0123456789abcdef".into(),
+                day: key.clone(), expected: 0,
+                scope: focus::Scope { repertoire: repertoire.clone(), color: "white".into(), line: None },
+            }, now)?;
+        }
+        let mut expected: HashSet<String> = db.prepare(
+            "SELECT id FROM active_cards WHERE kind='opening' AND (?1 IS NULL OR repertoire_id=?1)",
+        )?.query_map([&repertoire], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        ensure!(expected.len() == if focused { 12 } else { 13 });
+        let held = expected.iter().min().unwrap().clone();
+        expected.remove(&held);
+        let basis = clock(&db)?.openings;
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let expiry = Arc::new(priority::InputExpiryFixture::default());
+        let worker = tokio::task::spawn_blocking({
+            let fixture = expiry.clone();
+            let writer = writer.clone();
+            let path = path.clone();
+            move || {
+                priority::INPUT_EXPIRY_FIXTURE.with(|slot| slot.replace(Some(fixture)));
+                run(&path, writer, shutdown)
+            }
+        });
+        let verify = async {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while expiry.expiries.load(SeqCst) < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.context("The opening consumer did not span multiple read expiries")?;
+            let fresh = writer.foreground(move |db| {
+                db.execute("UPDATE daily_day SET opening_extra=21 WHERE day=(SELECT current_day FROM daily_clock)", [])?;
+                queue_store::hold_card(db, &held, "opening", None)?;
+                Ok(clock(db)?.openings)
+            }).await?;
+            ensure!(basis != fresh);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let snapshot = read.unchecked_transaction()?;
+                    let current = day(&snapshot, &key)?.context("Missing Study day")?;
+                    ensure!(current.openings != Some(basis), "An expired opening basis published");
+                    if current.openings == Some(fresh) {
+                        ensure!(current.opening_head > 0);
+                        ensure!(expiry.expiries.load(SeqCst) >= 4, "Fresh basis did not cross multiple expiries");
+                        let selected: HashSet<String> = snapshot.prepare(
+                            "SELECT card_id FROM daily_new WHERE day=?1 AND generation=?2 AND committed=0",
+                        )?.query_map((&key, current.opening_head), |row| row.get(0))?
+                            .collect::<rusqlite::Result<_>>()?;
+                        ensure!(selected == expected, "Published slots diverged from the fresh opening scope");
+                        if matches!(order::head(&snapshot, &key), Ok(Some(entry)) if expected.contains(&entry.card)) {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }).await.context("Opening input repeatedly expired before publishing the fresh head")?
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        writer.close();
+        verify
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_resumes_exact_focus_mid_route_and_discards_replaced_scope() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("exact-focus-resume.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        let save = |db: &Connection, name: &str, moves: [&str; 4]| {
+            catalog::save_opening(db, &catalog::OpeningInput {
+                name: name.into(), color: "white".into(), start_at: 0,
+                route: chess::Route {
+                    fen: String::new(),
+                    moves: moves.into_iter().cycle().take(128).map(str::to_owned).collect(),
+                },
+            }, None)
+        };
+        let old = save(&db, "Exact Focus before switch", ["g1f3", "g8f6", "f3g1", "f6g8"])?;
+        let new = save(&db, "Exact Focus after switch", ["b1c3", "b8c6", "c3b1", "c6b8"])?;
+        let card = |answer: &str| -> Result<String> {
+            Ok(db.query_row(
+                "SELECT id FROM active_cards WHERE repertoire_id=?1 AND answers=json_array(?2)",
+                (&new, answer), |row| row.get(0),
+            )?)
+        };
+        let first = card("b1c3")?;
+        let second = card("c3b1")?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_tactic_lanes(&mut db, now)?;
+        db.execute("UPDATE daily_day SET opening_extra=21 WHERE day=?1", [&key])?;
+        let dataset = crate::db::dataset(&db)?;
+        focus::apply(&mut db, focus::Command::Start {
+            dataset: dataset.clone(), request: "123456789abcdef0123456789abcdef0".into(),
+            day: key.clone(), expected: 0, scope: focus::Scope {
+                repertoire: old.clone(), line: Some(old.clone()), color: "white".into(),
+            },
+        }, now)?;
+        ensure!(focus::scope(&db, &key)?.and_then(|scope| scope.line).as_ref() == Some(&old));
+        let old_version = clock(&db)?.openings;
+
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let fixture = Arc::new(priority::InputExpiryFixture {
+            held_exact_scope: Some(old.clone()),
+            ..priority::InputExpiryFixture::default()
+        });
+        let worker = tokio::task::spawn_blocking({
+            let fixture = fixture.clone();
+            let writer = writer.clone();
+            let path = path.clone();
+            move || {
+                priority::INPUT_EXPIRY_FIXTURE.with(|slot| slot.replace(Some(fixture)));
+                run(&path, writer, shutdown)
+            }
+        });
+        let verify = async {
+            let old_plies = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let observed: Vec<_> = fixture.exact_expiries.lock().unwrap().iter()
+                        .filter_map(|(line, ply)| (line == &old).then_some(*ply)).collect();
+                    if observed.len() == 2 {
+                        break observed;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.context("The old exact Focus never expired mid-route twice")?;
+            ensure!(old_plies[0] > 0 && old_plies[0] < old_plies[1] && old_plies[1] < 128,
+                "Exact Focus repeated route plies after expiry: {old_plies:?}");
+
+            let new_version = writer.foreground({
+                let key = key.clone();
+                let new = new.clone();
+                move |db| {
+                    ensure!(day(db, &key)?.context("Missing Study day")?.openings != Some(old_version));
+                    let status = serde_json::to_value(focus::status(db, now)?)?;
+                    let expected = status["revision"].as_i64().context("Missing Focus revision")?;
+                    focus::apply(db, focus::Command::Start {
+                        dataset, request: "fedcba9876543210fedcba9876543210".into(),
+                        day: key.clone(), expected, scope: focus::Scope {
+                            repertoire: new.clone(), line: Some(new.clone()), color: "white".into(),
+                        },
+                    }, now)?;
+                    ensure!(focus::scope(db, &key)?.and_then(|scope| scope.line).as_ref() == Some(&new));
+                    Ok(clock(db)?.openings)
+                }
+            }).await?;
+            ensure!(new_version != old_version);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let snapshot = read.unchecked_transaction()?;
+                    let current = day(&snapshot, &key)?.context("Missing Study day")?;
+                    ensure!(current.openings != Some(old_version), "The replaced exact Focus published");
+                    if current.openings == Some(new_version) {
+                        ensure!(current.opening_head > 0);
+                        let slots: Vec<(String, i64, String)> = snapshot.prepare(
+                            "SELECT card_id,waiting,parents FROM daily_new
+                             WHERE day=?1 AND generation=?2 AND committed=0 ORDER BY ordinal",
+                        )?.query_map((&key, current.opening_head), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                            .collect::<rusqlite::Result<_>>()?;
+                        ensure!(slots == vec![
+                            (first.clone(), 0, "[]".into()),
+                            (second.clone(), 1, serde_json::to_string(&[&first])?),
+                        ], "The published slots did not match the replacement exact route");
+                        let new_plies: Vec<_> = fixture.exact_expiries.lock().unwrap().iter()
+                            .filter_map(|(line, ply)| (line == &new).then_some(*ply)).collect();
+                        ensure!(new_plies.len() >= 2 && new_plies[0] <= 12
+                            && new_plies.windows(2).all(|pair| pair[0] < pair[1]),
+                            "The replacement route did not start fresh and advance: {new_plies:?}");
+                        if matches!(order::head(&snapshot, &key), Ok(Some(entry)) if entry.card == first) {
+                            eprintln!("Exact Focus expired at old plies {old_plies:?}, replacement plies {new_plies:?}");
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }).await.context("The replacement exact Focus never published its order")?
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        writer.close();
+        verify
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_resumes_priority_authored_input_across_expiry_and_basis_change() -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("priority-authoring-resume.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        opening(&db, "Priority authored target", &["d2d4", "d7d5", "c2c4", "e7e6", "b1c3"])?;
+        for index in 0..10 {
+            opening(&db, &format!("Ordinary scope {index}"), &["e2e4"])?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_tactic_lanes(&mut db, now)?;
+        let (target, epoch): (String, i64) = db.query_row(
+            "SELECT r.card,r.epoch FROM current_opening_catalog_reply r JOIN cards c ON c.id=r.card
+             WHERE c.answers='[\"b1c3\"]'", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        crate::opening_priority::join(&db, &target, epoch)?;
+        let basis = crate::opening_priority::Basis::current(&db)?.context("Missing priority basis")?;
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let expiries = Arc::new(priority::InputExpiryFixture::default());
+        let worker = tokio::task::spawn_blocking({
+            let fixture = expiries.clone();
+            let writer = writer.clone();
+            let path = path.clone();
+            move || {
+                priority::INPUT_EXPIRY_FIXTURE.with(|slot| slot.replace(Some(fixture)));
+                run(&path, writer, shutdown)
+            }
+        });
+        let verify = async {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while expiries.expiries.load(SeqCst) < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.context("The authored input did not span two read expiries")?;
+            let (fresh, added, final_goal) = writer.foreground(|db| {
+                let first: String = db.query_row(
+                    "SELECT repertoire FROM opening_catalog_head ORDER BY repertoire,color LIMIT 1",
+                    [], |row| row.get(0),
+                )?;
+                let mut input = catalog::OpeningInput {
+                    name: String::new(), color: "white".into(),
+                    route: chess::Route { fen: String::new(), moves: vec!["g1f3".into()] },
+                    start_at: 0,
+                };
+                // The new scope precedes every pre-change scope. A stale
+                // keyset cursor would skip it even while finishing its scan.
+                let mut found = false;
+                for serial in 0..4096 {
+                    input.name = format!("Fresh authored scope {serial}");
+                    if catalog::legacy_opening_id(&catalog::prepare_opening(&input)?, None) < first {
+                        found = true;
+                        break;
+                    }
+                }
+                ensure!(found, "Fixture could not create a scope before the captured keyset");
+                let repertoire = catalog::save_opening(db, &input, None)?;
+                let (card, epoch): (String, i64) = db.query_row(
+                    "SELECT card,epoch FROM current_opening_catalog_reply
+                     WHERE card IN (SELECT id FROM cards WHERE repertoire_id=?1)",
+                    [&repertoire], |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let (goal, _) = crate::opening_priority::join(db, &card, epoch)?;
+                let fresh = crate::opening_priority::Basis::current(db)?.context("Missing fresh priority basis")?;
+                Ok((fresh, card, goal))
+            }).await?;
+            ensure!(fresh != basis);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let snapshot = read.unchecked_transaction()?;
+                    let current = day(&snapshot, &key)?.context("Missing Study day")?;
+                    ensure!(current.openings != Some(basis.openings), "An expired old authored basis published");
+                    if current.openings_ready(&clock(&snapshot)?)
+                        && let Some(prefix) = crate::opening_priority::published_prefix(&snapshot, &fresh)?
+                    {
+                        ensure!(expiries.expiries.load(SeqCst) >= 4, "Fresh authored input did not span multiple expiries");
+                        ensure!(expiries.compile_expiries.load(SeqCst) >= 2,
+                            "Authored prerequisite compilation did not span multiple expiries");
+                        ensure!(prefix.len() == 4 && prefix[2].card == target && prefix[3].card == added);
+                        ensure!(crate::opening_priority::published_through(&snapshot, &fresh)? == Some(final_goal));
+                        let published: usize = snapshot.query_row(
+                            "SELECT count(*) FROM daily_new WHERE day=?1 AND generation=?2 AND committed=0
+                             AND card_id IN (SELECT value FROM json_each(?3))",
+                            (&key, current.opening_head,
+                                serde_json::to_string(&prefix.iter().map(|entry| &entry.card).collect::<Vec<_>>())?),
+                            |row| row.get(0),
+                        )?;
+                        ensure!(published == prefix.len(), "The priority proof did not publish its exact slots");
+                        if matches!(order::head(&snapshot, &key), Ok(Some(entry)) if entry.card == prefix[0].card) {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            }).await.context("Priority initial authored capture restarted without publishing its order")?
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        writer.close();
+        verify
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_rotates_tactics_during_live_due_capture() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("due-fairness.sqlite3");
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        let mut db = Database::init(&path)?;
+        tactic(&db, "due-tactic", Some(now - 60))?;
+        tactic(&db, "independent-tactic", None)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        open_day(&mut db, &key, now)?;
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let steps = Arc::new(AtomicUsize::new(0));
+        let worker = tokio::task::spawn_blocking({
+            let fixture = steps.clone();
+            let writer = writer.clone();
+            let path = path.clone();
+            move || {
+                SLOW_LANE_FIXTURE.with(|delay| delay.replace(Some((Lane::Due, fixture))));
+                let outcome = run(&path, writer, shutdown);
+                SLOW_LANE_FIXTURE.with(|delay| delay.replace(None));
+                outcome
+            }
+        });
+        let verify = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while steps.load(SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.context("Due work never entered its first slice")?;
+            writer.foreground(|db| {
+                db.execute("UPDATE daily_day SET tactics_version=NULL", [])?;
+                Ok(())
+            }).await?;
+            let started = Instant::now();
+            let progress = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let db = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let current = day(&db, &key)?.context("Missing Study day")?;
+                    if current.tactics == Some(clock(&db)?.tactics) {
+                        ensure!(current.due_head.is_none(), "Due's captured plan should still be preparing");
+                        break Ok::<_, anyhow::Error>(steps.load(SeqCst));
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.context("Tactics did not advance within one second during Due work")??;
+            eprintln!("Tactics advanced in {:?} during due step {progress}/150", started.elapsed());
+            ensure!((1..150).contains(&progress), "Due must still be performing work");
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let db = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let current = day(&db, &key)?.context("Missing Study day")?;
+                    if current.due_head.is_some() {
+                        break Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.context("The Due lane did not finish")??;
+            ensure!(steps.load(SeqCst) == 150, "the slow lane did not finish all fixture steps");
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        writer.close();
+        verify
+    }
+
+    #[test]
+    fn due_staging_abandons_the_old_day_between_chunks_without_publishing_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("due-rollover.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        for index in 0..65 {
+            tactic(&db, &format!("rollover-{index:02}"), Some(now - 86_400))?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let today = day(&db, &key)?.context("Missing prepared day")?;
+        let original = today.due_head;
+        let coverage = clock(&db)?.coverage;
+        let rows = due_rows(&db, &today)?;
+        assert_eq!(rows.len(), 65);
+        let generation = reserve_due_generation(&mut db, &key)?.context("Missing Due stage")?;
+        let basis = DueBasis { coverage, generation };
+        assert!(stage_current_due(&mut db, &today, basis, 0, &rows[..BATCH], now)?);
+        let tomorrow = now + 86_400;
+        let before = db.total_changes();
+        assert!(!stage_current_due(&mut db, &today, basis, BATCH, &rows[BATCH..], tomorrow)?);
+        assert_eq!(db.total_changes(), before);
+        open_day(&mut db, &day_at(tomorrow)?, tomorrow)?;
+        let before = db.total_changes();
+        assert!(!stage_current_due(&mut db, &today, basis, BATCH, &rows[BATCH..], now)?);
+        assert_eq!(db.total_changes(), before);
+        assert_eq!(day(&db, &key)?.context("Missing retained day")?.due_head, original);
+        let written: usize = db.query_row(
+            "SELECT count(*) FROM daily_due WHERE day=?1 AND generation=?2",
+            (&key, generation), |row| row.get(0),
+        )?;
+        assert_eq!(written, BATCH);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_reclaims_abandoned_due_before_capture_and_outlives_poisoned_focus() -> Result<()> {
+        due_recovery_with_unavailable_focus(FocusFailure::OversizedRoute).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_publishes_due_before_slow_focus_finishes() -> Result<()> {
+        due_recovery_with_unavailable_focus(FocusFailure::SlowExactCards).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_publishes_due_during_slow_later_exact_focus_reads() -> Result<()> {
+        due_recovery_with_unavailable_focus(FocusFailure::SlowExactPending).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_publishes_due_when_repertoire_focus_pending_sql_interrupts() -> Result<()> {
+        due_recovery_with_unavailable_focus(FocusFailure::InterruptedRepertoirePending).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_publishes_due_through_oversized_repeated_legal_replies() -> Result<()> {
+        due_recovery_with_unavailable_focus(FocusFailure::RepeatedLegalReplies).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_fences_late_grouping_before_publishing_due() -> Result<()> {
+        due_recovery_with_unavailable_focus(FocusFailure::SlowGrouped).await
+    }
+
+    #[derive(Clone, Copy)]
+    enum FocusFailure {
+        OversizedRoute,
+        SlowExactCards,
+        SlowExactPending,
+        InterruptedRepertoirePending,
+        RepeatedLegalReplies,
+        SlowGrouped,
+    }
+
+    async fn due_recovery_with_unavailable_focus(failure: FocusFailure) -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let fixture = tempfile::tempdir()?;
+        let path = fixture.path().join("due-focus-recovery.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        save_test_opening(&db, "Focused line", "e2e4")?;
+        let (line, repertoire): (String, String) = db.query_row(
+            "SELECT id,repertoire_id FROM active_opening_routes",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        for index in 0..130 {
+            tactic(&db, &format!("due-{index:03}"), Some(now - 86_400))?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let original = day(&db, &key)?.context("Missing fixture day")?;
+        let rows = due_rows(&db, &original)?;
+        assert_eq!(rows.len(), 130);
+        let abandoned = reserve_due_generation(&mut db, &key)?.context("Missing abandoned stage")?;
+        for (index, batch) in rows.chunks(BATCH).enumerate() {
+            stage_due(&mut db, &original, abandoned, index * BATCH, batch)?;
+        }
+        let dataset = crate::db::dataset(&db)?;
+        focus::apply(
+            &mut db,
+            focus::Command::Start {
+                dataset,
+                request: "0123456789abcdef0123456789abcdef".into(),
+                day: key.clone(),
+                expected: 0,
+                scope: focus::Scope {
+                    repertoire,
+                    color: "white".into(),
+                    line: (!matches!(
+                        failure,
+                        FocusFailure::InterruptedRepertoirePending | FocusFailure::RepeatedLegalReplies
+                    )).then_some(line.clone()),
+                },
+            },
+            now,
+        )?;
+        assert!(focus::scope(&db, &key)?.is_some());
+        if matches!(failure, FocusFailure::OversizedRoute) {
+            db.execute(
+                "UPDATE openings SET canonical_route=printf('%*s',?2,'')||canonical_route WHERE id=?1",
+                (&line, catalog::MAX_PUBLISHED_ROUTE_BYTES + 1),
+            )?;
+        }
+        if matches!(failure, FocusFailure::RepeatedLegalReplies) {
+            let answers = format!("[{}\"e2e4\"]", "\"e2e4\",".repeat(65_536));
+            db.execute("UPDATE cards SET answers=?1 WHERE kind='opening'", [&answers])?;
+            // Keep the existing addressed Order input eligible. The injected
+            // legacy bytes must reach grouping, independently of recomputing intake.
+            db.execute_batch(
+                "UPDATE daily_new SET availability_version=(
+                    SELECT availability_version FROM prepared_queue WHERE card_id=daily_new.card_id
+                 ) WHERE kind='opening';
+                 UPDATE daily_day SET openings_version=(SELECT openings FROM daily_clock);",
+            )?;
+        }
+        if matches!(failure, FocusFailure::SlowGrouped) {
+            db.execute("UPDATE daily_day SET openings_version=(SELECT openings FROM daily_clock)", [])?;
+        }
+        db.execute("UPDATE daily_clock SET coverage=coverage+1", [])?;
+
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let captures = Arc::new(AtomicUsize::new(0));
+        let focus_steps = Arc::new(AtomicUsize::new(0));
+        let focus_release = Instant::now() + Duration::from_secs(5);
+        let worker = tokio::task::spawn_blocking({
+            let captures = captures.clone();
+            let focus_steps = focus_steps.clone();
+            let path = path.clone();
+            let writer = writer.clone();
+            move || {
+                DUE_CAPTURE_FIXTURE.with(|fixture| fixture.replace(Some(captures)));
+                match failure {
+                    FocusFailure::SlowExactCards => {
+                        SLOW_FOCUS_FIXTURE.with(|fixture| fixture.replace(Some((focus_release, focus_steps))));
+                    }
+                    FocusFailure::SlowExactPending => {
+                        LATE_FOCUS_FIXTURE.with(|fixture| fixture.replace(Some(LateFocusFixture::Slow(focus_release, focus_steps))));
+                    }
+                    FocusFailure::InterruptedRepertoirePending => {
+                        LATE_FOCUS_FIXTURE.with(|fixture| fixture.replace(Some(LateFocusFixture::Interrupt(focus_steps))));
+                    }
+                    FocusFailure::SlowGrouped => {
+                        LATE_FOCUS_FIXTURE.with(|fixture| fixture.replace(Some(LateFocusFixture::Grouped(focus_release, focus_steps))));
+                    }
+                    FocusFailure::OversizedRoute | FocusFailure::RepeatedLegalReplies => {}
+                }
+                let outcome = run(&path, writer, shutdown);
+                DUE_CAPTURE_FIXTURE.with(|fixture| fixture.replace(None));
+                SLOW_FOCUS_FIXTURE.with(|fixture| fixture.replace(None));
+                LATE_FOCUS_FIXTURE.with(|fixture| fixture.replace(None));
+                outcome
+            }
+        });
+        let verify = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                let snapshot = read.unchecked_transaction()?;
+                let current = day(&snapshot, &key)?.context("Missing Study day")?;
+                ensure!(current.due_head != Some(abandoned), "an abandoned stage became visible");
+                if current.due_coverage == Some(clock(&snapshot)?.coverage) {
+                    let published = current.due_head.context("Missing replacement Due head")?;
+                    ensure!(published > abandoned, "Due did not publish a replacement generation");
+                    let due_rows: usize = snapshot.query_row(
+                        "SELECT count(*) FROM daily_due WHERE day=?1 AND generation=?2",
+                        (&key, published),
+                        |row| row.get(0),
+                    )?;
+                    ensure!(due_rows == rows.len(), "replacement Due omitted captured rows");
+                    let order = order::published_order(&snapshot, &key)?.context("Missing replacement Order")?;
+                    ensure!(order.unavailable_openings && order.empty, "unavailable Focus published offers");
+                    ensure!(matches!(
+                        order::head(&snapshot, &key),
+                        Err(error) if error.is::<Preparing>()
+                    ), "unavailable Focus did not report Preparing");
+                    if !matches!(failure, FocusFailure::OversizedRoute | FocusFailure::RepeatedLegalReplies) {
+                        ensure!(focus_steps.load(Relaxed) > 0 && Instant::now() < focus_release,
+                            "the Due head must publish while Focus capture is delayed or interrupted");
+                    }
+                    break;
+                }
+                drop(snapshot);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if matches!(failure, FocusFailure::SlowExactPending | FocusFailure::SlowGrouped) {
+                // The artificial input delay exceeds Due's optional budget.
+                // Ordinary Order must still recover this valid Focus itself.
+                loop {
+                    let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    if let Ok(Some(entry)) = order::head(&read, &key)
+                        && entry.kind == "opening"
+                        && entry.opening_pass.is_some()
+                    {
+                        ensure!(Instant::now() >= focus_release);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            if matches!(failure, FocusFailure::RepeatedLegalReplies) {
+                writer.foreground(|db| {
+                    db.execute("UPDATE cards SET answers=json_array('e2e4','d2d4') WHERE kind='opening'", [])?;
+                    Ok(())
+                }).await?;
+                loop {
+                    let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    if let Ok(Some(entry)) = order::head(&read, &key)
+                        && entry.kind == "opening"
+                        && entry.opening_pass.is_some()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                writer.foreground(move |db| {
+                    let view = review::next_at(db, Next { after: None, dataset: None }, now)?
+                        .context("Missing recovered focused exercise")?;
+                    let command = serde_json::from_value(serde_json::json!({
+                        "dataset": view.dataset, "run": view.attempt, "revision": 0,
+                        "action": {"kind": "play", "movement": "d2d4"}
+                    }))?;
+                    let receipt = review::opening_command_at(db, command, now)?;
+                    ensure!(
+                        receipt["view"]["opening"]["feedback"]["rating"] == "Good",
+                        "a valid authored alternative was lost"
+                    );
+                    Ok(())
+                }).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        }).await;
+        stop.send_replace(true);
+        worker.await??;
+        writer.close();
+        verify.context("Due did not publish during unavailable Focus")??;
+        assert_eq!(captures.load(Relaxed), 1, "stale cleanup repeated the Due capture");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_publishes_current_order_during_slow_due_and_refills_its_window() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("due-order-fairness.sqlite3");
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        let mut db = Database::init(&path)?;
+        for index in 0..65 {
+            tactic(&db, &format!("due-{index:02}"), Some(now - 86_400))?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let original_due = day(&db, &key)?.context("Missing prepared day")?.due_head;
+        db.execute("UPDATE daily_clock SET coverage=coverage+1", [])?;
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let steps = Arc::new(AtomicUsize::new(0));
+        let worker = tokio::task::spawn_blocking({
+            let fixture = steps.clone();
+            let writer = writer.clone();
+            let path = path.clone();
+            move || {
+                SLOW_LANE_FIXTURE.with(|delay| delay.replace(Some((Lane::Due, fixture))));
+                let outcome = run(&path, writer, shutdown);
+                SLOW_LANE_FIXTURE.with(|delay| delay.replace(None));
+                outcome
+            }
+        });
+
+        let verify = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while steps.load(SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.context("Due capture never entered its first slice")?;
+            let revision: i64 = writer.foreground(|db| {
+                let settings = queue_store::new_opening_settings(db)?;
+                queue_store::save_new_opening_settings(db, crate::queue::UpdateNewOpeningSettings {
+                    dataset: settings.dataset,
+                    revision: settings.revision,
+                    paused: !settings.paused,
+                    ordering: settings.ordering,
+                    opening_limit: None,
+                    tactic_limit: None,
+                })?;
+                db.query_row("SELECT revision FROM study_order_state", [], |row| row.get(0)).map_err(Into::into)
+            }).await?;
+            let start = Instant::now();
+            let progress = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let db = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let basis: Option<i64> = db.query_row("SELECT basis FROM study_order_state", [], |row| row.get(0))?;
+                    if basis.is_some_and(|basis| basis >= revision) {
+                        assert_eq!(day(&db, &key)?.context("Missing Study day")?.due_head, original_due);
+                        assert_eq!(order::head(&db, &key)?.context("Missing independent order")?.card, "due-00");
+                        break Ok::<_, anyhow::Error>(steps.load(SeqCst));
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.context("Order did not advance within one second while Due was active")??;
+            ensure!((1..150).contains(&progress), "Due must still be performing work");
+            eprintln!("Order advanced in {:?} during Due slice {progress}/150", start.elapsed());
+
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let db = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let day = day(&db, &key)?.context("Missing Study day")?;
+                    if day.due_head != original_due && day.due_coverage == Some(clock(&db)?.coverage) {
+                        break Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.context("Replacement Due snapshot did not publish")??;
+            for index in 0..65 {
+                let selected = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let issued = writer.foreground(move |db| {
+                            let selection = match queue_store::select(&db, now) {
+                                Err(error) if error.is::<Preparing>() => return Ok(None),
+                                result => result?,
+                            };
+                            let selection = selection.context("Published window reported false empty")?;
+                            queue_store::finish(&db, selection.work, true, now)?;
+                            Ok(Some(selection.card))
+                        }).await?;
+                        if let Some(card) = issued { break Ok::<_, anyhow::Error>(card) }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.context("Prepared order did not refill")??;
+                assert_eq!(selected, format!("due-{index:02}"));
+            }
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        verify
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2220,11 +5255,12 @@ mod tests {
         let (writer, thread) = Writer::start_joinable(db, None, stop.clone())?;
         let cleanup_writer = writer.clone();
         let cleanup = tokio::task::spawn_blocking(move || {
-            reclaim_preparation(
+            tokio::runtime::Handle::current().block_on(reclaim_preparation(
                 Preparation::Required(&cleanup_writer, &stop),
                 "2024-01-04".into(),
                 0,
-            );
+                &RefCell::new(None),
+            ));
         });
 
         let claimed = tokio::time::timeout(Duration::from_secs(3), async {
@@ -2841,7 +5877,7 @@ mod tests {
                     false
                 }),
             );
-            let result = prune(&db, CLEANUP_DAY);
+            let result = prune(&db, CLEANUP_DAY, None);
             db.progress_handler(0, None::<fn() -> bool>);
             result?;
             assert_eq!(db.total_changes(), before);
@@ -2867,6 +5903,94 @@ mod tests {
         assert_protected_cleanup_is_bounded(
             "INSERT INTO daily_opening_order SELECT '2026-11-25',id,rowid FROM cards",
         )
+    }
+
+    #[tokio::test]
+    async fn old_day_cleanup_pages_blocked_history_and_releases_writer_for_answer() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let mut vm_steps = Vec::new();
+        let mut cursors = Vec::new();
+        for size in [32, 2_048] {
+            let root = tempfile::tempdir()?;
+            let path = root.path().join("old-day-cleanup.sqlite3");
+            let mut db = Database::init(&path)?;
+            let now = Utc::now().timestamp();
+            tactic(&db, "cleanup-tactic", None)?;
+            open_day(&mut db, &day_at(now)?, now)?;
+            db.execute(
+                "WITH RECURSIVE days(n) AS (
+                   SELECT 0 UNION ALL SELECT n+1 FROM days WHERE n+1<?1
+                 )
+                 INSERT INTO daily_day(day,cutoff,high_water,opening_limit,tactic_limit,mode)
+                 SELECT date('2000-01-01','+'||n||' days'),0,0,0,0,'standard' FROM days",
+                [size],
+            )?;
+            db.execute(
+                "INSERT INTO daily_new_stage(generation,day,kind)
+                 SELECT rowid,day,'opening' FROM daily_day WHERE day<'2010-01-01'",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO daily_day(day,cutoff,high_water,opening_limit,tactic_limit,mode)
+                 VALUES('2010-01-01',0,0,0,0,'standard')",
+                [],
+            )?;
+            crate::study_store::issue(&db, Some(("cleanup-tactic", "tactic")))?;
+            let attempt = crate::study_store::current(&db)?.context("Missing issued tactic")?;
+            let writer = Writer::start(db, None)?;
+            let cleanup = writer.submit(false, |db| {
+                let before = db.total_changes();
+                let count = Arc::new(AtomicUsize::new(0));
+                let meter = count.clone();
+                db.progress_handler(1, Some(move || {
+                    meter.fetch_add(1, Relaxed);
+                    false
+                }));
+                let after = prune(db, CLEANUP_DAY, None);
+                db.progress_handler(0, None::<fn() -> bool>);
+                Ok((after?, count.load(Relaxed), db.total_changes() - before))
+            })?;
+            let accepted = writer.foreground(move |db| {
+                review::answer(db, AnswerIntentV1 {
+                    attempt: attempt.attempt,
+                    dataset: attempt.dataset,
+                    action: AnswerAction::Play("e2e4".into()),
+                })
+            }).await?;
+            assert_eq!(serde_json::to_value(accepted)?["rating"], "Good");
+            let (after, steps, writes) = cleanup.wait().await?;
+            vm_steps.push(steps);
+            cursors.push((after, writes));
+
+            if size == 32 && let Some(after) = cursors.last().and_then(|(after, _)| after.clone()) {
+                writer.foreground(move |db| {
+                    let persisted = |day: &str| -> Result<bool> {
+                        Ok(db.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM daily_day WHERE day=?1)",
+                            [day],
+                            |row| row.get(0),
+                        )?)
+                    };
+                    assert!(persisted("2010-01-01")?);
+                    let next = prune(db, CLEANUP_DAY, Some(&after))?.context("Missing second page")?;
+                    assert_eq!(next, "2000-02-01");
+                    assert!(prune(db, CLEANUP_DAY, Some(&next))?.is_none());
+                    assert!(!persisted("2010-01-01")?);
+                    assert!(persisted("2000-01-01")?);
+                    assert_eq!(
+                        db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get::<_, i64>(0))?,
+                        0
+                    );
+                    Ok(())
+                }).await?;
+            }
+            writer.close();
+        }
+        eprintln!("Old-day Cleanup SQLite VM steps for 32 and 2,048 blocked days: {vm_steps:?}");
+        assert!(vm_steps[1] <= vm_steps[0] + 64, "{vm_steps:?}");
+        assert_eq!(cursors, vec![(Some("2000-01-16".into()), 0); 2]);
+        Ok(())
     }
 
     fn retained_cleanup_rows(db: &Connection) -> Result<Vec<String>> {
@@ -2920,7 +6044,7 @@ mod tests {
         for expected in [[96, 126], [72, 102], [60, 90], [60, 90]] {
             let before = cleanup_counts(&db)?;
             let writes = db.total_changes();
-            prune(&db, CLEANUP_DAY)?;
+            prune(&db, CLEANUP_DAY, None)?;
             let after = cleanup_counts(&db)?;
             assert_eq!(&after[..2], &expected);
             assert!(before.into_iter().zip(after).all(|(a, b)| a - b <= 24));
@@ -2930,9 +6054,9 @@ mod tests {
         assert_eq!(cleanup_counts(&db)?, [60, 90, 0, 3]);
 
         db.execute("UPDATE daily_clock SET last_order_day=NULL", [])?;
-        prune(&db, CLEANUP_DAY)?;
+        prune(&db, CLEANUP_DAY, None)?;
         assert_eq!(cleanup_counts(&db)?, [60, 66, 0, 3]);
-        prune(&db, CLEANUP_DAY)?;
+        prune(&db, CLEANUP_DAY, None)?;
         assert_eq!(cleanup_counts(&db)?, [60, 60, 0, 2]);
         Ok(())
     }
@@ -2954,7 +6078,7 @@ mod tests {
 
         let first = reserve_due_generation(&mut db, CLEANUP_DAY)?.unwrap();
         stage_due(&mut db, &draft, first, 0, &rows[..BATCH])?;
-        prune(&db, CLEANUP_DAY)?;
+        prune(&db, CLEANUP_DAY, None)?;
         assert_eq!(cleanup_counts(&db)?[0], BATCH as u64);
         assert_eq!(day(&db, CLEANUP_DAY)?.unwrap().due_head, None);
         stage_due(&mut db, &draft, first, BATCH, &rows[BATCH..])?;
@@ -2976,7 +6100,7 @@ mod tests {
                 |row| row.get(0),
             )?)
         };
-        prune(&db, CLEANUP_DAY)?;
+        prune(&db, CLEANUP_DAY, None)?;
         assert_eq!(generation_count(&db, first)?, BATCH + 1);
         assert_eq!(generation_count(&db, abandoned)?, BATCH + 1);
         assert_eq!(reserve_due_generation(&mut db, CLEANUP_DAY)?, None);
@@ -2987,14 +6111,14 @@ mod tests {
         let replacement = reserve_due_generation(&mut db, CLEANUP_DAY)?.unwrap();
         assert!(replacement > abandoned);
         stage_due(&mut db, &draft, replacement, 0, &rows[..BATCH])?;
-        prune(&db, CLEANUP_DAY)?;
+        prune(&db, CLEANUP_DAY, None)?;
         assert_eq!(generation_count(&db, first)?, BATCH + 1);
         assert_eq!(generation_count(&db, replacement)?, BATCH);
         stage_due(&mut db, &draft, replacement, BATCH, &rows[BATCH..])?;
         activate_due(&db, CLEANUP_DAY, replacement, coverage + 1)?;
         assert_eq!(day(&db, CLEANUP_DAY)?.unwrap().due_head, Some(replacement));
         for _ in 0..3 {
-            prune(&db, CLEANUP_DAY)?;
+            prune(&db, CLEANUP_DAY, None)?;
         }
         assert_eq!(generation_count(&db, first)?, 0);
         assert_eq!(generation_count(&db, replacement)?, BATCH + 1);
@@ -3047,9 +6171,9 @@ mod tests {
         let tx = db.transaction()?;
         let initial = tx.total_changes();
         tx.execute(
-            "INSERT INTO opening_priority(target,availability)
-                    SELECT card_id,availability_version FROM prepared_queue
-                    WHERE card_id LIKE 'unknown-%' ORDER BY card_id",
+            "INSERT INTO opening_priority(target,reply_epoch)
+                    SELECT card,epoch FROM current_opening_catalog_reply
+                    WHERE card LIKE 'unknown-%' ORDER BY card",
             [],
         )?;
         assert_eq!(tx.total_changes() - initial, 64);
@@ -3057,12 +6181,8 @@ mod tests {
             tx.query_row("SELECT id FROM cards WHERE answers='[\"b1c3\"]'", [], |r| {
                 r.get(0)
             })?;
-        let availability: i64 = tx.query_row(
-            "SELECT availability_version FROM prepared_queue WHERE card_id=?1",
-            [&target],
-            |r| r.get(0),
-        )?;
-        let (goal, created) = opening_priority::join(&tx, &target, availability)?;
+        let epoch = crate::opening_catalog::reply_epoch(&tx, &target)?.unwrap();
+        let (goal, created) = opening_priority::join(&tx, &target, epoch)?;
         assert!(created);
         assert_eq!(goal, 65);
         tx.commit()?;
@@ -3300,8 +6420,8 @@ mod tests {
         let worker_path = path.clone();
         let worker = writer.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
-            assert!(turn(&worker_path, &worker, now, Lane::AddNew, &mut None)?);
-            assert!(turn(&worker_path, &worker, now, Lane::AddNew, &mut None)?);
+            assert!(turn(&worker_path, &worker, now, Lane::TacticAddNew, &mut None)?);
+            assert!(turn(&worker_path, &worker, now, Lane::TacticAddNew, &mut None)?);
             Ok(())
         })
         .await??;
@@ -3426,7 +6546,7 @@ mod tests {
                 .contains_key(&late)
         );
         let (goal_card, version): (String, i64) = db.query_row(
-            "SELECT c.id,p.availability_version FROM active_cards c JOIN prepared_queue p ON p.card_id=c.id
+            "SELECT c.id,r.epoch FROM active_cards c JOIN current_opening_catalog_reply r ON r.card=c.id
              WHERE c.repertoire_id=?1 AND c.answers=json_array('d2d4')",
             [&unrelated], |r| Ok((r.get(0)?,r.get(1)?)),
         )?;
@@ -3501,8 +6621,10 @@ mod tests {
         );
         let writer = Writer::start(db, None)?;
         let mut pass = None;
-        tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::Openings, &mut pass))?;
-        tokio::task::block_in_place(|| turn(&path, &writer, now, Lane::Order, &mut pass))?;
+        let guard = WorkerSqlGuard::default();
+        guarded_worker_turn(&path, &writer, now, Lane::Openings, &mut pass, &guard).await?;
+        guarded_worker_turn(&path, &writer, now, Lane::Order, &mut pass, &guard).await?;
+        assert_worker_guard(&guard);
         writer
             .foreground(move |db| {
                 assert!(open_study(db)?.is_none());
@@ -4166,7 +7288,51 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn guarded_add_new_publishes_one_slot_for_the_addressed_focus() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("guarded-focus-addition.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let today = day_at(now)?;
+        let dataset = db::dataset(&db)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0", [])?;
+        opening(&db, "Early unrelated line", &["d2d4"])?;
+        let repertoire = catalog::save_opening(
+            &db,
+            &serde_json::from_value(json!({
+                "name":"Exact focus","color":"white","route":{"fen":"","moves":["e2e4","e7e5","g1f3"]}
+            }))?,
+            None,
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        let focus_request = "ab000000000000000000000000000010";
+        let addition_request = "ab000000000000000000000000000011";
+        focus::apply(&mut db, serde_json::from_value(json!({
+            "action":"start", "dataset":dataset, "day":today, "request":focus_request,
+            "expected":0, "repertoire":repertoire, "line":repertoire, "color":"white"
+        }))?, now)?;
+        prepare_test_day(&mut db, now)?;
+        assert!(matches!(add_new::submit(&mut db, serde_json::from_value(json!({
+            "dataset":dataset, "day":today, "request":addition_request, "kind":"opening",
+            "quantity":1, "opening_focus":focus_request
+        }))?, now)?, add_new::Reply::Pending));
+        let writer = Writer::start(db, None)?;
+        let guard = WorkerSqlGuard::default();
+        assert!(guarded_worker_turn(&path, &writer, now, Lane::AddNew, &mut None, &guard).await?);
+        assert_worker_guard(&guard);
+
+        let mut readback = Database::open(&path)?;
+        let day = day(&readback, &today)?.context("Missing focused Study day")?;
+        assert_eq!(day.opening_limit, 1);
+        assert_eq!(lane_size(&readback, &day, "opening")?, (1, 1));
+        assert!(matches!(add_new::status(&readback, addition_request, &dataset)?, add_new::Reply::Added { added: 1 }));
+        let issued = open_study(&mut readback)?.context("The added slot must offer the addressed focus")?;
+        assert_eq!(introduction(&serde_json::to_value(issued)?), "e2e4");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn extra_opening_priority_saves_completion_evidence_before_next() -> Result<()> {
         use crate::opening_priority::{self, Basis};
         let root = tempfile::tempdir()?;
@@ -4184,12 +7350,16 @@ mod tests {
             &["d2d4", "d7d5", "c2c4", "e7e6", "b1c3"],
         )?;
         let (target, version): (String, i64) = db.query_row(
-            "SELECT id,availability_version FROM cards JOIN prepared_queue ON card_id=id
+            "SELECT id,epoch FROM cards JOIN current_opening_catalog_reply ON card=id
              WHERE answers='[\"b1c3\"]'",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         let (goal, _) = opening_priority::join(&db, &target, version)?;
+        db.execute_batch(
+            "CREATE TRIGGER test_priority_reads_private_study AFTER UPDATE ON opening_priority
+             BEGIN SELECT work FROM study_work WHERE attempt=1; END;",
+        )?;
         let writer = Writer::start(db, None)?;
         let input = serde_json::from_value::<add_new::Command>(json!({
             "request":"0123456789abcdef0123456789abcdef","day":today,"dataset":dataset,
@@ -4199,12 +7369,31 @@ mod tests {
             .submit(false, move |db| add_new::submit(db, input, now))?
             .wait()
             .await?;
-        let worker_path = path.clone();
-        let worker = writer.clone();
-        tokio::task::spawn_blocking(move || {
-            turn(&worker_path, &worker, now, Lane::AddNew, &mut None)
-        })
-        .await??;
+        let refusal = WorkerSqlGuard::default();
+        let denied = guarded_worker_turn(&path, &writer, now, Lane::AddNew, &mut None, &refusal)
+            .await
+            .expect_err("priority goal publication must reject private Study access");
+        assert!(
+            refusal.0.lock().unwrap().denied.iter().any(|event|
+                event.contains("study_work") && event.contains("test_priority_reads_private_study")),
+            "expected denial in the real priority goal update: {denied:#}",
+        );
+        let probe = Database::read(&path)?;
+        assert!(matches!(
+            add_new::status(&probe, "0123456789abcdef0123456789abcdef", &dataset)?,
+            add_new::Reply::Pending
+        ));
+        assert_eq!(day(&probe, &today)?.unwrap().opening_limit, 0);
+        assert!(opening_priority::published_prefix(&probe, &Basis::current(&probe)?.unwrap())?.is_none());
+        drop(probe);
+        writer.foreground(|db| {
+            db.execute_batch("DROP TRIGGER test_priority_reads_private_study;")?;
+            Ok(())
+        }).await?;
+
+        let guard = WorkerSqlGuard::default();
+        assert!(guarded_worker_turn(&path, &writer, now, Lane::AddNew, &mut None, &guard).await?);
+        assert_worker_guard(&guard);
 
         let mut db = Database::open(&path)?;
         let basis = Basis::current(&db)?.unwrap();
@@ -4354,7 +7543,7 @@ mod tests {
 
     #[test]
     fn personal_tactics_are_due_without_using_daily_allocations() -> Result<()> {
-        use crate::{full_line::Move, study_summary::SummaryBucket, tactic_capture, tactic_import};
+        use crate::{full_line::Move, tactic_capture, tactic_import};
 
         let root = tempfile::tempdir()?;
         let path = root.path().join("immediate-tactics.sqlite3");
@@ -4475,7 +7664,6 @@ mod tests {
         assert_eq!(status["immediate"], 2);
 
         let captured = open_study(&mut db)?.unwrap();
-        assert_eq!(captured.summary_bucket, Some(SummaryBucket::Immediate));
         assert_eq!(
             crate::study_store::test_attempt_card(&db, captured.attempt)?,
             first
@@ -4496,7 +7684,6 @@ mod tests {
         assert!(crate::db::prior_review(&db, &first)?.is_none());
         let resumed = open_study(&mut db)?.unwrap();
         assert_eq!(resumed.attempt, captured.attempt);
-        assert_eq!(resumed.summary_bucket, captured.summary_bucket);
         let completed =
             review::move_full_line(&mut db, move_at(2, "h4h5"), review::FullLineSurface::Study)?;
         assert!(matches!(
@@ -4522,16 +7709,7 @@ mod tests {
             ordinary_card.as_str(),
             "ordinary-new" | "ordinary-review"
         ));
-        assert_eq!(
-            ordinary.summary_bucket,
-            Some(if ordinary_card == "ordinary-new" {
-                SummaryBucket::New
-            } else {
-                SummaryBucket::Reviews
-            }),
-        );
         let game_review = answer_and_next(&mut db, ordinary, "e2e4")?.unwrap();
-        assert_eq!(game_review.summary_bucket, Some(SummaryBucket::Immediate));
         assert_eq!(
             crate::study_store::test_attempt_card(&db, game_review.attempt)?,
             game
@@ -4561,14 +7739,6 @@ mod tests {
         let mut remaining = HashSet::from([ordinary_card]);
         while let Some(issued) = next {
             let card = crate::study_store::unanswered_card(&db)?.unwrap();
-            assert_eq!(
-                issued.summary_bucket,
-                Some(if card == "ordinary-new" {
-                    SummaryBucket::New
-                } else {
-                    SummaryBucket::Reviews
-                }),
-            );
             remaining.insert(card);
             next = answer_and_next(&mut db, issued, "e2e4")?;
         }
@@ -4597,7 +7767,6 @@ mod tests {
             crate::study_store::test_attempt_card(&db, scheduled_game.attempt)?,
             game
         );
-        assert_eq!(scheduled_game.summary_bucket, Some(SummaryBucket::Reviews));
         Ok(())
     }
 

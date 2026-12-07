@@ -1,7 +1,6 @@
 use crate::{
     daily_store::{self, Preparing, opening_pass},
     queue::{self, NewOpeningOrder, NewOpeningSettings, UpdateNewOpeningSettings},
-    study_summary::SummaryBucket,
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -9,11 +8,56 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use daily_store::{MaintenanceOrder, order::ReadyGeneration};
 
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+    use crate::db::Database;
+
+    fn request(dataset: &str, revision: i64, opening: u8, tactic: u8) -> UpdateNewOpeningSettings {
+        UpdateNewOpeningSettings { dataset: dataset.into(), revision, paused: false,
+            ordering: NewOpeningOrder::Maia, opening_limit: Some(opening), tactic_limit: Some(tactic) }
+    }
+
+    #[test]
+    fn stale_settings_conflict_and_old_requests_cannot_revert_newer_values() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::init(&dir.path().join("settings.sqlite3"))?;
+        let initial = new_opening_settings(&db)?;
+        let first = save_new_opening_settings(&db, request(&initial.dataset, initial.revision, 5, 20))?;
+        assert_eq!(first.revision, initial.revision + 1);
+        let stale = save_new_opening_settings(&db, request(&initial.dataset, initial.revision, 10, 15)).unwrap_err();
+        assert!(stale.downcast_ref::<SettingsConflict>().is_some());
+        let second = save_new_opening_settings(&db, request(&first.dataset, first.revision, 5, 15))?;
+        assert_eq!((second.opening_limit, second.tactic_limit), (5, 15));
+        assert!(save_new_opening_settings(&db, request(&initial.dataset, initial.revision, 5, 20)).is_err());
+        assert!(save_new_opening_settings(&db, request("another-dataset", second.revision, 1, 1)).is_err());
+        let final_value = new_opening_settings(&db)?;
+        assert_eq!((final_value.opening_limit, final_value.tactic_limit, final_value.revision), (5, 15, second.revision));
+        Ok(())
+    }
+
+    #[test]
+    fn settings_revision_migrates_schema_77_without_changing_preferences() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("predecessor.sqlite3");
+        let db = Database::predecessor(&path, 77)?;
+        db.execute("UPDATE new_opening_settings SET paused=1,opening_limit=5,tactic_limit=15", [])?;
+        let dataset = crate::db::dataset(&db)?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        let value = new_opening_settings(&db)?;
+        assert_eq!((value.dataset, value.revision, value.paused, value.opening_limit, value.tactic_limit),
+            (dataset, 0, true, 5, 15));
+        Ok(())
+    }
+}
+
 pub fn new_opening_settings(db: &Connection) -> Result<NewOpeningSettings> {
-    let (paused, ordering, opening_limit, tactic_limit): (bool, String, u8, u8) = db.query_row(
-        "SELECT paused,ordering,opening_limit,tactic_limit FROM new_opening_settings WHERE singleton=1",
+    let (paused, ordering, opening_limit, tactic_limit, revision): (bool, String, u8, u8, i64) = db.query_row(
+        "SELECT paused,ordering,opening_limit,tactic_limit,revision FROM new_opening_settings WHERE singleton=1",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     )?;
     let ordering = match ordering.as_str() {
         "maia" => NewOpeningOrder::Maia,
@@ -21,6 +65,8 @@ pub fn new_opening_settings(db: &Connection) -> Result<NewOpeningSettings> {
         _ => anyhow::bail!("Unknown new opening order"),
     };
     Ok(NewOpeningSettings {
+        dataset: crate::db::dataset(db)?,
+        revision,
         paused,
         ordering,
         opening_limit,
@@ -28,12 +74,27 @@ pub fn new_opening_settings(db: &Connection) -> Result<NewOpeningSettings> {
     })
 }
 
+#[derive(Debug)]
+pub struct SettingsConflict(pub NewOpeningSettings);
+
+impl std::fmt::Display for SettingsConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Daily queue settings changed. Review your draft and the current settings before saving.")
+    }
+}
+impl std::error::Error for SettingsConflict {}
+
 pub fn save_new_opening_settings(
     db: &Connection,
     update: UpdateNewOpeningSettings,
 ) -> Result<NewOpeningSettings> {
     let saved = new_opening_settings(db)?;
+    if update.dataset != saved.dataset || update.revision != saved.revision {
+        return Err(SettingsConflict(saved).into());
+    }
     let preferences = NewOpeningSettings {
+        dataset: saved.dataset,
+        revision: saved.revision,
         paused: update.paused,
         ordering: update.ordering,
         opening_limit: update.opening_limit.unwrap_or(saved.opening_limit),
@@ -49,7 +110,7 @@ pub fn save_new_opening_settings(
         "UPDATE new_opening_settings SET paused=?1,ordering=?2,opening_limit=?3,tactic_limit=?4 WHERE singleton=1",
         params![preferences.paused, preferences.ordering.as_str(), preferences.opening_limit, preferences.tactic_limit],
     )?;
-    Ok(preferences)
+    new_opening_settings(db)
 }
 
 /// A Queue-owned lease. Selection provenance never crosses this boundary.
@@ -353,28 +414,48 @@ fn issue(
     })
 }
 
-/// Queue rejected a published head and recorded a rebuild marker. The caller
-/// must commit the marker while returning Preparing to Study.
+/// Queue recorded an addressed repair. Commit it while returning Preparing.
 #[derive(Debug)]
-pub(crate) struct RejectedPublishedHead;
+pub(crate) struct RecoveredQueueSelection;
 
-impl std::fmt::Display for RejectedPublishedHead {
+impl std::fmt::Display for RecoveredQueueSelection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Rejected published Study queue head")
+        f.write_str("Recovered Study queue selection")
     }
 }
-impl std::error::Error for RejectedPublishedHead {}
+impl std::error::Error for RecoveredQueueSelection {}
+
+/// Study calls a selector only when it has no active attempt. A retained
+/// opening lease without a prepared witness can return to Queue as pending
+/// work, preserving its exact accepted obligation and current reservation.
+fn resumable_selection(db: &Connection, now: i64) -> Result<Option<Selected>> {
+    let Some(lease) = current(db)? else {
+        return Ok(None);
+    };
+    if lease.kind != "opening" || lease.opening_pass.is_some() {
+        return Ok(Some(lease));
+    }
+    finish(db, lease.work, false, now)?;
+    db.execute("DELETE FROM queue_opening_pass WHERE singleton=1 AND work=?1", [lease.work])?;
+    db.execute(
+        "UPDATE study_order_state SET revision=revision+1
+         WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
+        [],
+    )?;
+    Err(RecoveredQueueSelection.into())
+}
 
 /// Select one actual target and acquire its lease atomically. Every source uses
 /// this same return type and consumer path: fresh work, released work, or retry.
 /// A stale daily plan is Preparing, never an invitation to query Study state.
 pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
+    if let Some(lease) = resumable_selection(db, now)? {
+        return Ok(Some(lease));
+    }
     db.execute_batch("SAVEPOINT queue_select")?;
     let mut rejected_head = None;
     let selected = (|| {
-        if let Some(current) = current(db)? {
-            return Ok(Some(current));
-        }
+
         // A withdrawn/replaced target cannot strand the single Queue lease.
         // This is addressed Queue/content validation, never a Study-state check.
         db.execute("DELETE FROM queue_issued", [])?;
@@ -385,16 +466,24 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
         };
         if let Some(data) = &entry.opening_pass {
             let pass: opening_pass::Pass = serde_json::from_str(data)?;
-            let selected = match pass.members.first() {
-                Some(first) => issue_pass_member(
-                    db,
-                    &key,
-                    first,
-                    now,
-                    pass.exhausted_focus_repeat && pass.members.len() == 1,
-                    pass.focus.as_deref(),
-                )?,
-                None => None,
+            let single = pass.members.len() == 1 && pass.focus.is_none();
+            let selected = if single {
+                daily_store::commit_slot(db, &entry.card, now)?;
+                let selected = issue(db, &entry, now, None)?;
+                daily_store::order::advance(db, &key, &entry)?;
+                Some(selected)
+            } else {
+                match pass.members.first() {
+                    Some(first) => issue_pass_member(
+                        db,
+                        &key,
+                        first,
+                        now,
+                        pass.exhausted_focus_repeat && pass.members.len() == 1,
+                        pass.focus.as_deref(),
+                    )?,
+                    None => None,
+                }
             };
             let Some(mut selected) = selected else {
                 rejected_head = Some(entry);
@@ -408,7 +497,7 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
             )?;
             // A pass changes which slot is consumed now. Its successors must
             // be rebuilt from the actual counters rather than patched by rank.
-            if let Some(balance) = pass.balances.first().copied().flatten() {
+            if !single && let Some(balance) = pass.balances.first().copied().flatten() {
                 db.execute(
                     "UPDATE daily_day SET mix_balance=?2 WHERE day=?1",
                     (&key, balance),
@@ -416,6 +505,10 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
             }
             selected.opening_pass = Some(pass.into());
             return Ok(Some(selected));
+        }
+        if entry.kind == "opening" {
+            rejected_head = Some(entry);
+            return Err(Preparing.into());
         }
         daily_store::commit_slot(db, &entry.card, now)?;
         let selected = issue(db, &entry, now, None)?;
@@ -431,11 +524,23 @@ pub fn select(db: &Connection, now: i64) -> Result<Option<Selected>> {
             db.execute_batch("ROLLBACK TO queue_select; RELEASE queue_select")?;
             if let Some(entry) = rejected_head {
                 daily_store::order::invalidate_head(db, &entry)?;
-                return Err(RejectedPublishedHead.into());
+                return Err(RecoveredQueueSelection.into());
             }
             Err(error)
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn issue_predecessor_opening(db: &Connection, now: i64) -> Result<Selected> {
+    let day = daily_store::day_at(now)?;
+    let head = daily_store::order::head(db, &day)?.unwrap();
+    assert_eq!(head.kind, "opening");
+    assert!(head.opening_pass.is_none());
+    daily_store::commit_slot(db, &head.card, now)?;
+    let selected = issue(db, &head, now, None)?;
+    daily_store::order::advance(db, &day, &head)?;
+    Ok(selected)
 }
 
 /// An explicit Tactics request. Ordinary Next still consumes the daily order.
@@ -468,7 +573,7 @@ pub(crate) fn select_tactic(
     now: i64,
     source: TacticSource,
 ) -> Result<Option<Selected>> {
-    if let Some(current) = current(db)? {
+    if let Some(current) = resumable_selection(db, now)? {
         return Ok(Some(current));
     }
     anyhow::ensure!(prepared(db)?, Preparing);
@@ -699,24 +804,6 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
             Err(error)
         }
     }
-}
-
-/// Classify the addressed issued contribution to the summary using the same
-/// schedule and personal-puzzle facts as daily_store::counts.
-pub(crate) fn summary_bucket(db: &Connection, work: i64) -> Result<Option<SummaryBucket>> {
-    Ok(db
-        .query_row(
-            "SELECT p.due_at IS NOT NULL,p.tactic_source IS NOT NULL
-         FROM queue_issued q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-         WHERE q.work=?1 AND p.availability_version=q.availability",
-            [work],
-            |row| match (row.get::<_, bool>(0)?, row.get::<_, bool>(1)?) {
-                (true, _) => Ok(SummaryBucket::Reviews),
-                (false, true) => Ok(SummaryBucket::Immediate),
-                (false, false) => Ok(SummaryBucket::New),
-            },
-        )
-        .optional()?)
 }
 
 pub fn counts(db: &Connection, now: i64) -> Result<Option<serde_json::Value>> {
@@ -1029,8 +1116,15 @@ mod tests {
     fn forbid_study(context: AuthContext<'_>) -> Authorization {
         match context.action {
             AuthAction::Read { table_name, .. }
+            | AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name }
                 if table_name == "study"
                     || table_name == "attempts"
+                    || table_name == "study_work"
+                    || table_name == "opening_pass_issued"
+                    || table_name == "opening_command_archive"
+                    || table_name == "opening_study_play_boundary"
                     || table_name.starts_with("study_opening")
                     || table_name.starts_with("opening_line")
                     || table_name.starts_with("opening_root")
@@ -1041,6 +1135,182 @@ mod tests {
             }
             _ => Authorization::Allow,
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum QueueOperation {
+        Prepare,
+        Address,
+    }
+
+    fn opening_queue_access(operation: QueueOperation, event: AuthContext<'_>) -> bool {
+        use AuthAction::{Delete, Function, Insert, Read, Savepoint, Select, Transaction, Update};
+
+        if !matches!(event.database_name, None | Some("main")) {
+            return false;
+        }
+        // Both operations use Queue's projections and addressed Catalog
+        // identities. Opening day preparation also reads bounded authored routes,
+        // Learning availability and published rank state. SQLite checks foreign
+        // keys on forecast_claim.day when preparing daily_day writes.
+        match event.action {
+            Read {
+                table_name,
+                column_name,
+            } => match table_name {
+                "active_cards" => {
+                    matches!(column_name, "id")
+                        || matches!(operation, QueueOperation::Prepare)
+                            && matches!(
+                                column_name,
+                                "answers" | "color" | "kind" | "position_id" | "repertoire_id"
+                            )
+                }
+                "cards" => {
+                    // SQLite authorizes the full expanded view even when the
+                    // consumer only requests its addressed identity column.
+                    // Prepare also calls Catalog's issued-position check,
+                    // which reads at most 256 FEN bytes for the addressed card.
+                    matches!(
+                        event.accessor,
+                        Some("active_cards" | "catalog_visible_cards")
+                    ) || matches!(
+                        column_name,
+                        "id" | "kind" | "retired" | "quarantined" | "color" | "repertoire_id"
+                    ) || matches!(operation, QueueOperation::Prepare)
+                        && matches!(column_name, "answers" | "answer_version" | "position_id" | "fen")
+                }
+                "current_opening_catalog_reply" => column_name == "card",
+                "forecast_claim" => {
+                    matches!(operation, QueueOperation::Prepare) && column_name == "day"
+                }
+                "catalog_visible_cards"
+                | "daily_clock"
+                | "daily_day"
+                | "daily_due"
+                | "daily_due_size"
+                | "daily_new"
+                | "daily_new_size"
+                | "metadata"
+                | "new_opening_settings"
+                | "opening_catalog_head"
+                | "opening_catalog_reply"
+                | "opening_study_focus"
+                | "prepared_queue"
+                | "prepared_queue_state"
+                | "queue_issued"
+                | "queue_opening_pass"
+                | "queue_pending"
+                | "queue_state"
+                | "study_card_holds"
+                | "study_order_entry"
+                | "study_order_state" => true,
+                // Prepare binds its own bounded Catalog target IDs, never a stored
+                // Study payload. Opening capture binds at most 64 IDs per page.
+                "json_each" => {
+                    matches!(operation, QueueOperation::Prepare) && column_name == "value"
+                }
+                "pending" => matches!(operation, QueueOperation::Address), // counts CTE
+                "active_opening_position"
+                | "active_opening_routes"
+                | "daily_new_stage"
+                | "daily_new_unlock"
+                | "daily_opening_order"
+                | "forecast_order_state"
+                | "learning"
+                | "opening_catalog_line"
+                | "openings" => {
+                    matches!(operation, QueueOperation::Prepare)
+                }
+                _ => false,
+            },
+            Insert { table_name } => match operation {
+                QueueOperation::Prepare => matches!(
+                    table_name,
+                    "daily_day" | "daily_new" | "daily_new_size" | "study_order_entry"
+                ),
+                QueueOperation::Address => matches!(
+                    table_name,
+                    "queue_issued" | "queue_opening_pass" | "queue_pending"
+                ),
+            },
+            Update { table_name, .. } => match operation {
+                QueueOperation::Prepare => matches!(
+                    table_name,
+                    "daily_clock"
+                        | "daily_day"
+                        | "daily_due_size"
+                        | "daily_new_size"
+                        | "prepared_queue_state"
+                        | "study_order_state"
+                ),
+                QueueOperation::Address => matches!(
+                    table_name,
+                    "daily_day"
+                        | "daily_due_size"
+                        | "daily_new"
+                        | "daily_new_size"
+                        | "prepared_queue"
+                        | "queue_opening_pass"
+                        | "queue_state"
+                        | "study_order_state"
+                ),
+            },
+            Delete { table_name } => match operation {
+                QueueOperation::Prepare => {
+                    matches!(table_name, "daily_due" | "daily_due_size" | "daily_new")
+                }
+                QueueOperation::Address => matches!(
+                    table_name,
+                    "daily_due" | "daily_due_size" | "queue_issued" | "queue_pending"
+                ),
+            },
+            Function {
+                function_name: "coalesce" | "count",
+            }
+            | Select => true,
+            Function {
+                function_name: "octet_length" | "row_number",
+            }
+            | Transaction { .. } => {
+                matches!(operation, QueueOperation::Prepare)
+            }
+            Function {
+                function_name: "sum",
+            }
+            | Savepoint { .. } => {
+                matches!(operation, QueueOperation::Address)
+            }
+            _ => false,
+        }
+    }
+
+    fn guard_queue_operation<T>(
+        db: &mut Connection,
+        operation: QueueOperation,
+        run: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<T> {
+        use std::sync::{Arc, Mutex};
+
+        let denials = Arc::new(Mutex::new(Vec::new()));
+        let observed = denials.clone();
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(move |event: AuthContext<'_>| {
+            if opening_queue_access(operation, event) {
+                Authorization::Allow
+            } else {
+                observed.lock().unwrap().push(format!("{event:?}"));
+                Authorization::Deny
+            }
+        }));
+        let result = run(db);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let denials = denials.lock().unwrap();
+        anyhow::ensure!(
+            denials.is_empty(),
+            "Unexpected {operation:?} SQL capability: {denials:?}"
+        );
+        result
     }
 
     fn tactic_selection_access(context: AuthContext<'_>) -> Authorization {
@@ -1445,7 +1715,7 @@ mod tests {
 
     #[test]
     fn opening_daily_preparation_and_selection_cannot_read_study_state() -> Result<()> {
-        let (_directory, mut db, now) = fixture()?;
+        let (directory, db, now) = fixture()?;
         let plan = crate::catalog::prepare_opening(&crate::catalog::OpeningInput {
             name: "Context is owned by Study".into(),
             color: "white".into(),
@@ -1456,22 +1726,32 @@ mod tests {
             },
         })?;
         crate::catalog::apply_opening(&db, &plan, None, false)?;
-        db.flush_prepared_statement_cache();
-        db.authorizer(Some(forbid_study));
-        prepare(&mut db, now)?;
-        let selected = select(&db, now)?.unwrap();
-        assert_eq!(selected.kind, "opening");
-        assert_eq!(counts(&db, now)?.unwrap()["new"], 2);
+        drop(db);
+        let mut db = Database::init(&directory.path().join("queue.sqlite3"))?;
+        guard_queue_operation(&mut db, QueueOperation::Prepare, |db| prepare(db, now))?;
+        let selected = guard_queue_operation(&mut db, QueueOperation::Address, |db| {
+            let selected = select(db, now)?.unwrap();
+            assert_eq!(selected.kind, "opening");
+            assert_eq!(counts(db, now)?.unwrap()["new"], 2);
+            Ok(selected)
+        })?;
+
         // A pending introduction stays pinned during a real replan. Its
-        // existence comes from Queue's lease, never a Study controller phase.
-        prepare(&mut db, now)?;
-        assert_eq!(select(&db, now)?, Some(selected.clone()));
-        finish(&db, selected.work, false, now)?;
-        daily_store::order::prepare_test(&mut db, now)?;
-        let released = select(&db, now)?.unwrap();
-        assert_eq!(released.card, selected.card);
-        assert_ne!(released.work, selected.work);
-        Ok(())
+        // existence comes from Queue's lease.
+        guard_queue_operation(&mut db, QueueOperation::Prepare, |db| prepare(db, now))?;
+        guard_queue_operation(&mut db, QueueOperation::Address, |db| {
+            assert_eq!(select(db, now)?, Some(selected.clone()));
+            finish(db, selected.work, false, now)
+        })?;
+        guard_queue_operation(&mut db, QueueOperation::Prepare, |db| {
+            daily_store::order::prepare_test(db, now)
+        })?;
+        guard_queue_operation(&mut db, QueueOperation::Address, |db| {
+            let released = select(db, now)?.unwrap();
+            assert_eq!(released.card, selected.card);
+            assert_ne!(released.work, selected.work);
+            Ok(())
+        })
     }
 
     #[test]

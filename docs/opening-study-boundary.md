@@ -1,15 +1,17 @@
 # Queue-independent opening Study
 
-Every selected opening target enters one contextual exercise. Queue returns
-`Selected { work, card, kind }`; `work` is an opaque completion ticket. The
+Every selected opening target enters one contextual exercise. Queue returns an
+opaque completion ticket and an `OpeningRoute`: an authored line and version,
+its route, and an ordered set of target addresses on that route. The
 application calls the same opening builder for fresh work, pending work,
 same-day retries and work retained over a day boundary. There is no source flag,
 direct-position opening consumer, singleton exception or compatibility runner.
 
 ## User behavior
 
-The exercise starts at the selected card's saved context root and ends with its
-selected answer. It never asks an authored suffix beyond that target. A learned
+The exercise starts at the authored route's saved context root and proceeds
+through its issued ordered targets. It never asks an authored suffix beyond
+the last issued target. A learned
 prefix move is recalled on its first contextual encounter that day. The opponent
 replies automatically. Later encounters replay exact position/reply versions
 already covered that day, including transpositions. The scheduled target is
@@ -32,12 +34,17 @@ alternative leaves the saved route, the route move is shown before continuing.
 
 | Owner | Inputs and responsibilities |
 | --- | --- |
-| Queue | Selects one target, owns its lease, introduction accounting and pending retries. It cannot query Study attempts, phases, cursors or run tables. |
-| Opening content adapter | Reads the addressed saved context, canonical positions, exact reply versions, Learning introduction facts and daily Study coverage. It snapshots one target-limited exercise. It cannot query daily plans, prepared queue, reservations or retry tables. |
+| Queue | Selects addressed targets and their authored route, owns the opaque lease, introduction accounting and pending retries. It cannot query Study attempts, phases, cursors or run tables. |
+| Opening content adapter | Reads the addressed authored route and version, canonical positions, exact reply versions, Learning introduction facts and daily Study coverage. It snapshots the ordered targets and exercise. It cannot query daily plans, prepared queue, reservations or retry tables. |
 | `opening-study` crate | Pure progression over steps, actions and coverage facts. Its only dependency is serde; it cannot obtain a database connection, Queue handle or application callback. |
 | Application transaction | Delivers the command, persists its exact receipt, accepts any Learning intent and completes the addressed opaque ticket atomically. |
 | Learning | Stores accepted schedules and content-versioned next-day obligations. Correct contextual recall never receives Good. |
 | Browser | Delivers immutable commands and renders prompt, correction and feedback through the shared board. It does not infer grades from Queue policy. |
+
+Study receives no Queue ranking, focus implementation, spacing, generation or
+reservation provenance. Later target issuance uses an explicit Queue-owned
+capability and current authoritative facts; an unavailable target must not be
+graded or clear unrelated work, and earlier accepted receipts remain valid.
 
 Again stores only the failed target's pending obligation and a saved spacing draw.
 It never preselects filler or consumes unrelated introductions. Spacing counts

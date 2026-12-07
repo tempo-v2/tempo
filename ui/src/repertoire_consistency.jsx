@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api, readView, visibleRead } from "./api.js";
+import { api, commandAttempt, readView, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { ChessBoard } from "./board.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
@@ -28,10 +28,13 @@ function pendingSave(dataset) {
 
 async function journalSave(dataset, change) {
   return navigator.locks.request(journal + dataset, () => {
-    const next = change(pendingSave(dataset));
+    const current = pendingSave(dataset);
+    const next = change(current);
+    if (current === next) return false;
     if (next) localStorage.setItem(journal + dataset, JSON.stringify(next));
     else localStorage.removeItem(journal + dataset);
     window.dispatchEvent(new Event(saveEvent));
+    return true;
   });
 }
 
@@ -207,6 +210,11 @@ export function RepertoireConsistency() {
   const scanRequest = useRef(null);
   const engineRequest = useRef(null);
   const savingRef = useRef(false);
+  const activeDataset = useRef(dataset);
+  useLayoutEffect(() => {
+    activeDataset.current = dataset;
+    return () => { activeDataset.current = null; };
+  }, [dataset]);
 
   useEffect(() => visibleRead(async signal => {
     setContextError("");
@@ -313,33 +321,38 @@ export function RepertoireConsistency() {
   }
 
   async function save(command) {
-    if (savingRef.current) return;
+    if (!dataset || savingRef.current) return;
     savingRef.current = true;
     setSaving(true);
     setError("");
     try {
+      const serialized = JSON.stringify(command);
+      const matches = current => JSON.stringify(current) === serialized;
+      const currentDataset = () => activeDataset.current === dataset;
+      const settle = () => journalSave(dataset, current => matches(current) ? null : current);
       await journalSave(dataset, current => {
-        if (current && current.command !== command.command) {
+        if (current && !matches(current)) {
           throw new Error("Resolve the existing repertoire save before confirming another edit.");
         }
-        return command;
+        return current ?? command;
       });
+      if (!currentDataset()) return;
       let accepted;
       try {
-        accepted = await api(endpoint + "save", command, undefined, { requireJson: true });
+        accepted = await commandAttempt(endpoint + "save", command);
       } catch (failure) {
         if (terminalSaveErrors.has(failure.code)) {
-          await journalSave(dataset, current => current?.command === command.command ? null : current);
-          clearReport();
+          if (await settle() && currentDataset()) clearReport();
         }
         throw failure;
       }
       if (accepted?.command !== command.command) throw new Error("Save confirmation was incomplete. Retry the same save.");
-      await journalSave(dataset, current => current?.command === command.command ? null : current);
-      clearReport();
-      notify("Repertoire change saved. Scan again to see the updated replies.");
+      if (await settle() && currentDataset()) {
+        clearReport();
+        notify("Repertoire change saved. Scan again to see the updated replies.");
+      }
     } catch (failure) {
-      setError(failure.message);
+      if (activeDataset.current === dataset) setError(failure.message);
     } finally {
       savingRef.current = false;
       setSaving(false);

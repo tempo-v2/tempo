@@ -1,6 +1,6 @@
 //! Named application operations for the HTTP routes. Connection and writer
 //! handles stay in application composition and the persistence owners.
-use super::{ApiError, ApiResult, GamesUpload, PackCursor, Page, SaveOpening, ViewResult, prepare};
+use super::{ApiError, ApiResult, GamesUpload, PackCursor, Page, SaveOpening, ViewResult, prepare_before};
 use crate::{
     book_miss, catalog, daily_store, db, full_line, full_line_store, game_feedback, games,
     job_store, jobs, lichess_catalog, lichess_play, opening_engine, opening_miss, opening_playback,
@@ -18,10 +18,11 @@ use db::interactive::{Command, Query, commands, queries, study as study_storage}
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::{path::PathBuf, sync::Arc, time::Instant};
+use std::{path::PathBuf, sync::Arc, time::{Duration, Instant}};
 use tokio::sync::Semaphore;
 
 const GAMES_UPLOAD_SLOT_COUNT: u32 = 2;
+const CONTENT_PREPARATION_SLOT_COUNT: u32 = 2;
 
 static LICHESS_CAPTURE: Semaphore = Semaphore::const_new(1);
 
@@ -32,6 +33,7 @@ pub(super) struct Runtime {
     pub(super) drill: crate::drill::Service,
     opening_engine: Option<opening_engine::Endpoint>,
     shutdown: tokio::sync::watch::Sender<bool>,
+    study_preparation: Option<tokio::sync::watch::Receiver<()>>,
     writer: writer::Writer,
     staging: Option<uploads::Staging>,
     game_jobs: jobs::Admission,
@@ -39,6 +41,9 @@ pub(super) struct Runtime {
     opening_patterns: Option<crate::opening_patterns::Wake>,
     content_preparation: Arc<Semaphore>,
     games_upload_staging: Arc<Semaphore>,
+    games_upload_receipts: Arc<Semaphore>,
+    #[cfg(test)]
+    upload_decode_checkpoint: Option<Arc<dyn Fn() + Send + Sync>>,
     games_pgn_receive: Arc<Semaphore>,
     tactics_pgn_receive: Arc<Semaphore>,
 }
@@ -55,6 +60,7 @@ impl Runtime {
             database,
             opening_engine: None,
             shutdown: tokio::sync::watch::channel(false).0,
+            study_preparation: None,
             writer,
             game_jobs: if staging.is_some() {
                 jobs::Admission::Enabled
@@ -64,8 +70,11 @@ impl Runtime {
             opening_reply_worker: None,
             opening_patterns: None,
             staging,
-            content_preparation: Arc::new(Semaphore::new(2)),
+            content_preparation: Arc::new(Semaphore::new(CONTENT_PREPARATION_SLOT_COUNT as usize)),
             games_upload_staging: Arc::new(Semaphore::new(GAMES_UPLOAD_SLOT_COUNT as usize)),
+            games_upload_receipts: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            upload_decode_checkpoint: None,
             games_pgn_receive: Arc::new(Semaphore::new(1)),
             tactics_pgn_receive: Arc::new(Semaphore::new(1)),
         }
@@ -123,6 +132,18 @@ impl Runtime {
         (self, handoff)
     }
 
+    pub(super) fn with_study_preparation(
+        mut self,
+        preparation: tokio::sync::watch::Receiver<()>,
+    ) -> Self {
+        self.study_preparation = Some(preparation);
+        self
+    }
+
+    pub(super) fn study_preparation(&self) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.study_preparation.clone()
+    }
+
     pub(super) fn games_pgn_receive(&self) -> Arc<Semaphore> {
         self.games_pgn_receive.clone()
     }
@@ -133,11 +154,23 @@ impl Runtime {
 
     pub(super) fn drain_game_uploads(&self) -> impl Future<Output = ()> + use<> {
         let slots = self.games_upload_staging.clone();
+        let receipts = self.games_upload_receipts.clone();
         async move {
-            // A timed-out delivery may have left physical staging in progress.
-            // With HTTP drained both permits are available only after it exits.
-            let _ = slots.acquire_many(GAMES_UPLOAD_SLOT_COUNT).await;
+            // A timed-out delivery can leave a physical decoder or stage active.
+            let _receipt = receipts.acquire().await;
+            let _staging = slots.acquire_many(GAMES_UPLOAD_SLOT_COUNT).await;
         }
+    }
+
+    pub(super) async fn drain_content_preparation(&self) {
+        let _content = self.content_preparation.acquire_many(CONTENT_PREPARATION_SLOT_COUNT).await;
+        let _tactic = TACTIC_PARSE.acquire().await;
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_shutdown(mut self, shutdown: tokio::sync::watch::Sender<bool>) -> Self {
+        self.shutdown = shutdown;
+        self
     }
 
     #[cfg(test)]
@@ -157,6 +190,15 @@ impl Runtime {
     }
 
     #[cfg(test)]
+    pub(super) fn with_upload_decode_checkpoint(
+        mut self,
+        checkpoint: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        self.upload_decode_checkpoint = Some(Arc::new(checkpoint));
+        self
+    }
+
+    #[cfg(test)]
     pub(super) fn test_upload_slots(&self) -> Arc<Semaphore> {
         self.games_upload_staging.clone()
     }
@@ -168,13 +210,7 @@ fn command_json(value: impl Serialize) -> ApiResult {
     ))
 }
 
-pub(super) fn json_view(bytes: Vec<u8>) -> axum::response::Response {
-    (
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        bytes,
-    )
-        .into_response()
-}
+use crate::json_view::json_view;
 
 // Each extractor constructs exactly the resources used by one route. The
 // transport module can invoke the operation through its typed method.
@@ -332,6 +368,7 @@ pub(super) struct EditOpeningOperation {
     worker: Option<opening_reply_job::Wake>,
     source: commands::EditOpeningPreparation,
     content_preparation: Arc<Semaphore>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 impl FromRef<App> for EditOpeningOperation {
@@ -342,6 +379,7 @@ impl FromRef<App> for EditOpeningOperation {
             worker: app.opening_reply_worker.clone(),
             source: commands::EditOpeningPreparation::new(app.database.clone()),
             content_preparation: app.content_preparation.clone(),
+            shutdown: app.shutdown.subscribe(),
         }
     }
 }
@@ -363,26 +401,27 @@ pub(super) enum OpeningEdit {
 
 impl EditOpeningOperation {
     pub(super) async fn edit_opening(self, input: OpeningEditInput) -> Result<Response, ApiError> {
+        let deadline = Instant::now() + Duration::from_secs(10);
         let busy = || ApiError(writer::Unavailable.into());
         match input {
             OpeningEditInput::Predecessor(input) => {
-                let receipt = prepare(&self.content_preparation, busy, move || {
-                    self.source.replay_predecessor(input)
+                let receipt = prepare_before(&self.content_preparation, busy, deadline, Some(self.shutdown.clone()), move |stopped| {
+                    self.source.replay_predecessor(input, stopped)
                 })
                 .await?;
                 Ok(Json(receipt).into_response())
             }
             OpeningEditInput::Current(OpeningEdit::EditRoute(input)) => {
                 use crate::opening_edit::{RouteEditDelivery, route_edit_receipt};
-                let delivery = prepare(&self.content_preparation, busy, move || {
-                    self.source.execute(input)
+                let delivery = prepare_before(&self.content_preparation, busy, deadline, Some(self.shutdown.clone()), move |stopped| {
+                    self.source.execute(input, stopped)
                 })
                 .await?;
                 let receipt = match delivery {
                     RouteEditDelivery::Replay(receipt) => receipt,
                     RouteEditDelivery::Prepared(prepared) => {
                         let scope = prepared.repertoire_scope();
-                        route_edit_receipt(self.save.execute(prepared).await.map_err(ApiError)?, scope)
+                        route_edit_receipt(self.save.execute_before(prepared, deadline).await.map_err(ApiError)?, scope)
                     }
                 };
                 Ok(Json(receipt).into_response())
@@ -432,6 +471,7 @@ impl EditOpeningOperation {
 pub(super) struct SaveOpeningOperation {
     save: Command<commands::OpeningSave, catalog::SavedOpening>,
     content_preparation: Arc<Semaphore>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
     database: PathBuf,
 }
 
@@ -441,12 +481,14 @@ impl FromRef<App> for SaveOpeningOperation {
             save: commands::save_opening(app.writer.clone()),
             database: app.database.clone(),
             content_preparation: app.content_preparation.clone(),
+            shutdown: app.shutdown.subscribe(),
         }
     }
 }
 
 impl SaveOpeningOperation {
     pub(super) async fn save_opening(&self, input: SaveOpening) -> ApiResult {
+        let deadline = Instant::now() + Duration::from_secs(10);
         let identity = input.identity().map_err(ApiError)?;
         let receipt_checked = if let Some(identity) = identity.clone() {
             match crate::optional_read::read_value(
@@ -464,11 +506,13 @@ impl SaveOpeningOperation {
         } else {
             true
         };
-        let plan = prepare(
+        let plan = prepare_before(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
-            move || {
-                catalog::prepare_opening(&input.opening).map_err(|error| {
+            deadline,
+            Some(self.shutdown.clone()),
+            move |stopped| {
+                catalog::prepare_opening_until(&input.opening, &*stopped).map_err(|error| {
                     if receipt_checked {
                         db::interactive::opening_authoring::InvalidSave(error.to_string()).into()
                     } else {
@@ -485,7 +529,7 @@ impl SaveOpeningOperation {
             dataset: input.dataset,
             identity,
         };
-        command_json(self.save.execute(request).await.map_err(ApiError)?)
+        command_json(self.save.execute_before(request, deadline).await.map_err(ApiError)?)
     }
 }
 
@@ -501,6 +545,7 @@ pub(super) struct AcceptOpeningMiss {
     save: Command<Box<opening_miss::Apply>, Value>,
     preparation: commands::OpeningMissPreparation,
     content_preparation: Arc<Semaphore>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 impl FromRef<App> for AcceptOpeningMiss {
@@ -509,23 +554,27 @@ impl FromRef<App> for AcceptOpeningMiss {
             save: commands::apply_opening_miss(app.writer.clone()),
             preparation: commands::OpeningMissPreparation::new(app.database.clone()),
             content_preparation: app.content_preparation.clone(),
+            shutdown: app.shutdown.subscribe(),
         }
     }
 }
 
 impl AcceptOpeningMiss {
     pub(super) async fn accept_opening_miss(&self, command: opening_miss::Command) -> ApiResult {
+        let deadline = Instant::now() + Duration::from_secs(10);
         let preparation = self.preparation.clone();
-        let prepared = prepare(
+        let prepared = prepare_before(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
-            move || preparation.execute(command),
+            deadline,
+            Some(self.shutdown.clone()),
+            move |stopped| preparation.execute(command, stopped),
         )
         .await?;
         match prepared {
             opening_miss::Prepared::Replay(value) => Ok(Json(value)),
             opening_miss::Prepared::Apply(apply) => {
-                command_json(self.save.execute(apply).await.map_err(ApiError)?)
+                command_json(self.save.execute_before(apply, deadline).await.map_err(ApiError)?)
             }
         }
     }
@@ -611,48 +660,38 @@ impl Tactics {
     }
 }
 
-static TACTIC_PARSE: Semaphore = Semaphore::const_new(1);
+static TACTIC_PARSE: std::sync::LazyLock<Arc<Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(Semaphore::new(1)));
 
 pub(super) async fn prepare_tactic<T: Send + 'static>(
     deadline: tokio::time::Instant,
-    work: impl FnOnce() -> Result<T> + Send + 'static,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    work: impl FnOnce(
+        Arc<dyn Fn() -> bool + Send + Sync>,
+        &std::sync::atomic::AtomicBool,
+    ) -> Result<T> + Send + 'static,
 ) -> Result<T, ApiError> {
-    let unavailable = || {
-        ApiError(
-            tactic_import::Rejection::unavailable(
-                "Puzzle verification is busy or timed out. Retry the same draft.",
+    crate::prepare_controlled_before(
+        &TACTIC_PARSE,
+        || {
+            ApiError(
+                tactic_import::Rejection::unavailable(
+                    "Puzzle verification is busy or timed out. Retry the same draft.",
+                )
+                .into(),
             )
-            .into(),
-        )
-    };
-    let permit = TACTIC_PARSE.try_acquire().map_err(|_| unavailable())?;
-    let task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            tactic_import::Rejection::unavailable(
-                "Puzzle verification timed out. Retry the same draft."
-            )
-        );
-        let result = work();
-        anyhow::ensure!(
-            tokio::time::Instant::now() < deadline,
-            tactic_import::Rejection::unavailable(
-                "Puzzle verification timed out. Retry the same draft."
-            )
-        );
-        result
-    });
-    tokio::time::timeout_at(deadline, task)
-        .await
-        .map_err(|_| unavailable())?
-        .map_err(|_| unavailable())?
-        .map_err(ApiError)
+        },
+        deadline.into_std(),
+        shutdown,
+        work,
+    )
+    .await
 }
 
 pub(super) struct SaveTactic {
     save: Command<tactic_import::Prepared, Value>,
     engine: Option<opening_engine::Endpoint>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 impl FromRef<App> for SaveTactic {
@@ -660,6 +699,7 @@ impl FromRef<App> for SaveTactic {
         Self {
             save: commands::save_tactic(app.writer.clone()),
             engine: app.opening_engine.clone(),
+            shutdown: app.shutdown.subscribe(),
         }
     }
 }
@@ -671,17 +711,17 @@ impl SaveTactic {
         started: Instant,
     ) -> ApiResult {
         let deadline = (started + tactic_import::VERIFICATION_TIME).into();
-        let parsed = prepare_tactic(deadline, move || {
-            Ok(tactic_import::parse(input, true).map_err(tactic_import::Rejection::invalid)?)
+        let parsed = prepare_tactic(deadline, Some(self.shutdown.clone()), move |_, cancelled| {
+            Ok(tactic_import::parse_before(input, true, Some(deadline.into_std()), Some(cancelled)).map_err(tactic_import::Rejection::invalid)?)
         })
         .await?;
         let decision = parsed
             .check(self.engine.as_ref(), deadline)
             .await
             .map_err(|error| ApiError(error.into()))?;
-        let prepared = prepare_tactic(deadline, move || {
+        let prepared = prepare_tactic(deadline, Some(self.shutdown.clone()), move |stopped, _| {
             Ok(parsed
-                .prepared(decision, None)
+                .prepared_before(decision, None, &*stopped)
                 .map_err(tactic_import::Rejection::invalid)?)
         })
         .await?;
@@ -726,6 +766,7 @@ pub(super) struct SavePgnCapture {
     save: Command<commands::Capture, Value>,
     receipts: commands::CaptureReceipts,
     engine: Option<opening_engine::Endpoint>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 impl FromRef<App> for SavePgnCapture {
@@ -734,6 +775,7 @@ impl FromRef<App> for SavePgnCapture {
             save: commands::capture(app.writer.clone()),
             receipts: commands::CaptureReceipts::new(app.database.clone()),
             engine: app.opening_engine.clone(),
+            shutdown: app.shutdown.subscribe(),
         }
     }
 }
@@ -746,12 +788,12 @@ impl SavePgnCapture {
     ) -> ApiResult {
         let deadline = (started + tactic_import::VERIFICATION_TIME).into();
         let receipts = self.receipts.clone();
-        let pending = prepare_tactic(deadline, move || {
+        let pending = prepare_tactic(deadline, Some(self.shutdown.clone()), move |stopped, cancelled| {
             let key = command.key("capture-pgn-v1")?;
-            if let Some(reply) = receipts.delivered(&key)? {
+            if let Some(reply) = receipts.delivered_until(&key, stopped)? {
                 return Ok(Err(reply));
             }
-            let parsed = tactic_import::parse(command.input, false)
+            let parsed = tactic_import::parse_before(command.input, false, Some(deadline.into_std()), Some(cancelled))
                 .map_err(tactic_import::Rejection::invalid)?;
             Ok(Ok((key, parsed)))
         })
@@ -764,9 +806,9 @@ impl SavePgnCapture {
             .check(self.engine.as_ref(), deadline)
             .await
             .map_err(|error| ApiError(error.into()))?;
-        let capture = prepare_tactic(deadline, move || {
+        let capture = prepare_tactic(deadline, Some(self.shutdown.clone()), move |stopped, _| {
             let puzzle = parsed
-                .prepared(decision, Some(key.request()))
+                .prepared_before(decision, Some(key.request()), &*stopped)
                 .map_err(tactic_import::Rejection::invalid)?;
             Ok(commands::Capture {
                 key,
@@ -794,6 +836,7 @@ pub(super) struct ReplacePersonalTactic {
     >,
     database: PathBuf,
     engine: Option<opening_engine::Endpoint>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 impl FromRef<App> for ReplacePersonalTactic {
@@ -802,6 +845,7 @@ impl FromRef<App> for ReplacePersonalTactic {
             save: study_storage::replace_tactic(app.writer.clone()),
             database: app.database.clone(),
             engine: app.opening_engine.clone(),
+            shutdown: app.shutdown.subscribe(),
         }
     }
 }
@@ -814,11 +858,12 @@ impl ReplacePersonalTactic {
     ) -> ApiResult {
         let deadline = (started + tactic_import::VERIFICATION_TIME).into();
         let database = self.database.clone();
-        let prepared = prepare_tactic(deadline, move || {
+        let prepared = prepare_tactic(deadline, Some(self.shutdown.clone()), move |stopped, cancelled| {
             let read =
                 crate::db::Database::read_with_busy_timeout(&database, std::time::Duration::ZERO)?;
+            read.progress_handler(1000, Some(move || stopped()));
             let tx = read.unchecked_transaction()?;
-            input.prepare(&tx)
+            input.prepare(&tx, Some(deadline.into_std()), Some(cancelled))
         })
         .await?;
         let (key, change) = match prepared {
@@ -834,9 +879,9 @@ impl ReplacePersonalTactic {
                     .check(self.engine.as_ref(), deadline)
                     .await
                     .map_err(|e| ApiError(e.into()))?;
-                prepare_tactic(deadline, move || {
+                prepare_tactic(deadline, Some(self.shutdown.clone()), move |stopped, _| {
                     let prepared = parsed
-                        .prepared(decision, Some(&key.request))
+                        .prepared_before(decision, Some(&key.request), &*stopped)
                         .map_err(tactic_import::Rejection::invalid)?;
                     Ok((key, card_actions::TacticEditChange::Replace(prepared)))
                 })
@@ -856,6 +901,7 @@ pub(super) struct SaveLichessCapture {
     save: Command<commands::Capture, Value>,
     receipts: commands::CaptureReceipts,
     content_preparation: Arc<Semaphore>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 impl FromRef<App> for SaveLichessCapture {
@@ -864,6 +910,7 @@ impl FromRef<App> for SaveLichessCapture {
             save: commands::capture(app.writer.clone()),
             receipts: commands::CaptureReceipts::new(app.database.clone()),
             content_preparation: app.content_preparation.clone(),
+            shutdown: app.shutdown.subscribe(),
         }
     }
 }
@@ -879,11 +926,13 @@ impl SaveLichessCapture {
         let deadline = Instant::now() + tactic_capture::LOOKUP_DEADLINE;
         let key = command.key("capture-lichess-id-v1").map_err(ApiError)?;
         let receipts = self.receipts.clone();
-        let (key, reply) = prepare(
+        let (key, reply) = prepare_before(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
-            move || {
-                let reply = receipts.delivered(&key)?;
+            deadline,
+            Some(self.shutdown.clone()),
+            move |stopped| {
+                let reply = receipts.delivered_until(&key, stopped)?;
                 Ok((key, reply))
             },
         )
@@ -908,7 +957,7 @@ impl SaveLichessCapture {
             puzzle,
             permit: Some(permit),
         };
-        command_json(self.save.execute(capture).await.map_err(ApiError)?)
+        command_json(self.save.execute_before(capture, deadline).await.map_err(ApiError)?)
     }
 }
 
@@ -1382,44 +1431,90 @@ impl StartJob {
 }
 
 pub(super) struct UploadGames {
-    command: Command<(String, uploads::Staged, jobs::Admission), Value>,
+    command: Command<(job_store::UploadIdentity, uploads::Staged, jobs::Admission), Value>,
+    receipts: commands::GameUploadReceipts,
     game_jobs: jobs::Admission,
-    staging: Option<uploads::Staging>,
+    staging: Option<uploads::ManualStaging>,
     games_upload_staging: Arc<Semaphore>,
+    games_upload_receipts: Arc<Semaphore>,
+    #[cfg(test)]
+    upload_decode_checkpoint: Option<Arc<dyn Fn() + Send + Sync>>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 impl FromRef<App> for UploadGames {
     fn from_ref(app: &App) -> Self {
         Self {
             command: commands::upload_games(app.writer.clone()),
+            receipts: commands::GameUploadReceipts::new(app.database.clone()),
             game_jobs: app.game_jobs.clone(),
-            staging: app.staging.clone(),
+            staging: app.staging.as_ref().map(|staging| staging.manual_capability(app.writer.clone())),
             games_upload_staging: app.games_upload_staging.clone(),
+            games_upload_receipts: app.games_upload_receipts.clone(),
+            #[cfg(test)]
+            upload_decode_checkpoint: app.upload_decode_checkpoint.clone(),
+            shutdown: app.shutdown.subscribe(),
         }
     }
 }
 
 impl UploadGames {
-    pub(super) async fn upload_games(&self, input: GamesUpload) -> ApiResult {
-        self.game_jobs
-            .check()
-            .map_err(|error| ApiError(error.into()))?;
-        let username = jobs::valid_user(&input.username)
-            .map_err(ApiError)?
-            .to_owned();
-        let staging = self
-            .staging
-            .clone()
-            .ok_or_else(|| ApiError(jobs::WorkerUnavailable.into()))?;
-        let staged = prepare(
+    pub(super) async fn upload_games(&self, body: axum::body::Bytes, deadline: Instant) -> ApiResult {
+        let receipts = self.receipts.clone();
+        #[cfg(test)]
+        let checkpoint = self.upload_decode_checkpoint.clone();
+        let receipt = prepare_before(
+            &self.games_upload_receipts,
+            || ApiError(uploads::Unavailable.into()),
+            deadline,
+            Some(self.shutdown.clone()),
+            move |stopped| {
+                #[cfg(test)]
+                let input = GamesUpload::decode(&body, &|| {
+                    if let Some(checkpoint) = checkpoint.as_ref() {
+                        checkpoint();
+                    }
+                    stopped()
+                })?;
+                #[cfg(not(test))]
+                let input = GamesUpload::decode(&body, &*stopped)?;
+                let (Some(dataset), Some(request)) = (input.dataset, input.request) else {
+                    return Err(job_store::UploadIdentityRequired.into());
+                };
+                let identity = match job_store::UploadIdentity::new(
+                    dataset, request, &input.username, &input.pgn, &*stopped,
+                ) {
+                    Ok(identity) => identity,
+                    Err(error) => match error.downcast::<job_store::InvalidUploadPayload>() {
+                        Ok(rejection) => return Err(receipts.confirm_rejection(rejection, stopped)?.into()),
+                        Err(error) => return Err(error),
+                    },
+                };
+                if let Some(receipt) = receipts.replay(&identity, stopped.clone())? {
+                    return Ok(Err(receipt));
+                }
+                Ok(Ok((identity, input.pgn)))
+            },
+        )
+        .await?;
+        let (identity, pgn) = match receipt {
+            Ok(pending) => pending,
+            Err(prior) => return command_json(prior),
+        };
+        self.game_jobs.check().map_err(|error| ApiError(error.into()))?;
+        let staging = self.staging.clone().ok_or_else(|| ApiError(jobs::WorkerUnavailable.into()))?;
+        let stage_key = identity.provisional_key();
+        let staged = prepare_before(
             &self.games_upload_staging,
             || ApiError(uploads::Unavailable.into()),
-            move || staging.manual(&input.pgn),
+            deadline,
+            Some(self.shutdown.clone()),
+            move |stopped| staging.execute(stage_key, &pgn, deadline, stopped),
         )
         .await?;
         command_json(
             self.command
-                .execute((username, staged, self.game_jobs.clone()))
+                .execute_before((identity, staged, self.game_jobs.clone()), deadline)
                 .await
                 .map_err(ApiError)?,
         )
@@ -1601,15 +1696,47 @@ impl StudyCounts {
     }
 }
 
-store_capability!(AddStudyNew, study_storage::Command<daily_store::add_new::Command, daily_store::add_new::Reply>, study_storage::add_new, writer);
+pub(super) struct AddStudyNew {
+    command: study_storage::AddNew,
+    preparation: Option<tokio::sync::watch::Receiver<()>>,
+}
 
-impl AddStudyNew {
-    pub(super) async fn add_study_new(&self, command: daily_store::add_new::Command) -> ApiResult {
-        command_json(self.0.execute(command).await.map_err(ApiError)?)
+impl FromRef<App> for AddStudyNew {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            command: study_storage::AddNew::new(app.writer.clone()),
+            preparation: app.study_preparation(),
+        }
     }
 }
 
-store_capability!(StudyAddNewStatus, study_storage::Query<(String, String), daily_store::add_new::Reply>, study_storage::addition_status, database);
+impl AddStudyNew {
+    pub(super) async fn add_study_new(&self, command: daily_store::add_new::Command) -> ApiResult {
+        let preparation = self.preparation.clone();
+        let reply = self.command
+            .execute(command, move || preparation_availability(&preparation))
+            .await
+            .map_err(addition_error)?;
+        command_json(reply.with_preparation(preparation_availability(&self.preparation)).map_err(addition_error)?)
+    }
+}
+
+pub(super) struct StudyAddNewStatus {
+    query: study_storage::Query<
+        (String, String, daily_store::add_new::PreparationAvailability),
+        daily_store::add_new::Reply,
+    >,
+    preparation: Option<tokio::sync::watch::Receiver<()>>,
+}
+
+impl FromRef<App> for StudyAddNewStatus {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            query: study_storage::addition_status(app.database.clone()),
+            preparation: app.study_preparation(),
+        }
+    }
+}
 
 impl StudyAddNewStatus {
     pub(super) async fn study_add_new_status(
@@ -1618,13 +1745,32 @@ impl StudyAddNewStatus {
         dataset: String,
     ) -> axum::response::Response {
         let response = self
-            .0
-            .execute((request, dataset))
+            .query
+            .execute((request, dataset, preparation_availability(&self.preparation)))
             .await
+            .map_err(addition_error)
             .map(json_view)
-            .map_err(ApiError)
             .into_response();
         ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
+    }
+}
+
+fn preparation_availability(
+    preparation: &Option<tokio::sync::watch::Receiver<()>>,
+) -> daily_store::add_new::PreparationAvailability {
+    use daily_store::add_new::PreparationAvailability;
+    if preparation.as_ref().is_some_and(|signal| signal.has_changed().is_err()) {
+        PreparationAvailability::Unavailable
+    } else {
+        PreparationAvailability::Ready
+    }
+}
+
+fn addition_error(error: anyhow::Error) -> ApiError {
+    if error.is::<daily_store::add_new::PreparationUnavailable>() {
+        ApiError(StudyPreparationUnavailable.into())
+    } else {
+        ApiError(error)
     }
 }
 
@@ -1659,15 +1805,33 @@ impl OpeningStudyFocusStatus {
     }
 }
 
-store_capability!(
-    NextReview,
-    study_storage::Command<
+#[derive(Debug)]
+pub(super) struct StudyPreparationUnavailable;
+
+impl std::fmt::Display for StudyPreparationUnavailable {
+    fn fmt(&self, format: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        format.write_str("Study preparation is unavailable.")
+    }
+}
+
+impl std::error::Error for StudyPreparationUnavailable {}
+
+pub(super) struct NextReview {
+    command: study_storage::Command<
         (study::Next, Option<crate::queue_store::TacticSource>),
         Option<study::Review>,
     >,
-    study_storage::next,
-    writer
-);
+    preparation: Option<tokio::sync::watch::Receiver<()>>,
+}
+
+impl FromRef<App> for NextReview {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            command: study_storage::next(app.writer.clone()),
+            preparation: app.study_preparation(),
+        }
+    }
+}
 
 impl NextReview {
     pub(super) async fn next_review(
@@ -1675,7 +1839,16 @@ impl NextReview {
         input: study::Next,
         source: Option<crate::queue_store::TacticSource>,
     ) -> ApiResult {
-        command_json(self.0.execute((input, source)).await.map_err(ApiError)?)
+        let review = self.command.execute((input, source)).await.map_err(|error| {
+            if error.is::<crate::review::Preparing>()
+                && !preparation_availability(&self.preparation).is_ready()
+            {
+                ApiError(StudyPreparationUnavailable.into())
+            } else {
+                ApiError(error)
+            }
+        })?;
+        command_json(review)
     }
 }
 
@@ -1713,8 +1886,7 @@ owned_operation!(ListOpeningVariants { database: PathBuf }, crate::opening_varia
 owned_operation!(CreateOpeningVariant { writer: writer::Writer }, crate::opening_variants::create, (input: crate::opening_variants::Create) -> ApiResult);
 owned_operation!(PreviewVariantEdit { database: PathBuf }, crate::variant_authoring::preview, (input: crate::variant_authoring::Draft) -> ApiResult);
 owned_operation!(CompareVariantEdit { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::variant_authoring::compare, (input: crate::variant_authoring::Compare) -> ApiResult);
-owned_operation!(SaveVariantEdit { database: PathBuf, writer: writer::Writer }, crate::variant_authoring::save, (input: crate::variant_authoring::Save) -> ApiResult);
-owned_operation!(CoverageReport { database: PathBuf }, crate::coverage::read, (id: String, page: crate::coverage::Page) -> ViewResult);
+owned_operation!(SaveVariantEdit { database: PathBuf, writer: writer::Writer }, crate::variant_authoring::save, (input: crate::variant_authoring::SaveDelivery) -> ApiResult);
 owned_operation!(CoverageGaps { database: PathBuf }, crate::coverage::gaps, (id: String, page: crate::coverage::Page) -> ViewResult);
 owned_operation!(CoverageStudied { database: PathBuf }, crate::coverage::studied, (id: String) -> ViewResult);
 owned_operation!(ApplyCoverage { database: PathBuf, writer: writer::Writer }, crate::coverage::apply, (id: String, input: crate::coverage::Apply) -> ApiResult);
@@ -1741,9 +1913,9 @@ impl StartCoverage {
 }
 
 owned_operation!(ReviewGap { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::coverage::review::review, (address: crate::coverage::review::Address) -> Result<Json<crate::coverage::review::Reply>, ApiError>);
-owned_operation!(PreviewGapEdit { database: PathBuf, content_preparation: Arc<Semaphore> }, crate::gap_edit::preview, (input: crate::gap_edit::Preview) -> ApiResult);
+owned_operation!(PreviewGapEdit { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> }, crate::gap_edit::preview, (input: crate::gap_edit::Preview) -> ApiResult);
 owned_operation!(ReplaceGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::gap_edit::replace, (input: crate::gap_edit::Replace) -> ApiResult);
-owned_operation!(CorrectGap { database: PathBuf, content_preparation: Arc<Semaphore> }, crate::gap_edit::correct, (input: crate::gap_edit::Correct) -> ApiResult);
+owned_operation!(CorrectGap { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> }, crate::gap_edit::correct, (input: crate::gap_edit::Correct) -> ApiResult);
 owned_operation!(SaveGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::gap_edit::save, (input: crate::gap_edit::Save) -> ApiResult);
 owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> crate::ViewResult);
 owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest) -> ViewResult);

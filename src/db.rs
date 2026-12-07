@@ -9,7 +9,15 @@ const STUDY_ORDER_FENCE_SCHEMA: i32 = 74;
 const OPENING_STUDY_FOCUS_SCHEMA: i32 = 75;
 const MOVE_GLYPH_SCHEMA: i32 = 76;
 const CANONICAL_OPENING_ROUTE_SCHEMA: i32 = 77;
-pub(crate) const SCHEMA: i32 = CANONICAL_OPENING_ROUTE_SCHEMA;
+const QUEUE_SETTINGS_REVISION_SCHEMA: i32 = 78;
+const OPENING_MISS_AUTHORITY_SCHEMA: i32 = 79;
+const GAME_UPLOAD_RECEIPT_SCHEMA: i32 = 80;
+const OPENING_WITNESS_FENCE_SCHEMA: i32 = 81;
+const GAME_PAYLOAD_SCHEMA: i32 = 82;
+// A stopped payload conversion is not a servable schema. Older binaries also
+// reject this sentinel, and no normal read depends on Games-owned state.
+pub(crate) const GAME_PAYLOAD_INCOMPLETE: i32 = 83;
+pub(crate) const SCHEMA: i32 = GAME_PAYLOAD_SCHEMA;
 pub(crate) const STUDY_SUMMARY_BUCKET: &str =
     "ALTER TABLE attempts ADD COLUMN summary_bucket TEXT;";
 const GAME_SOURCE_BASIS: &str = include_str!("game_source_basis.sql");
@@ -53,6 +61,12 @@ impl Database {
     }
 
     pub fn open_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<Connection> {
+        let db = Self::open_for_migration(path, busy_timeout)?;
+        Self::require_complete_schema(&db)?;
+        Ok(db)
+    }
+
+    fn open_for_migration(path: &Path, busy_timeout: Duration) -> Result<Connection> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.busy_timeout(busy_timeout)?;
         Self::configure_connection_policies(&db)?;
@@ -71,7 +85,16 @@ impl Database {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(busy_timeout)?;
         Self::configure_connection_policies(&db)?;
+        Self::require_complete_schema(&db)?;
         Ok(db)
+    }
+
+    fn require_complete_schema(db: &Connection) -> Result<()> {
+        let version = Self::version(db)?;
+        ensure!(version != GAME_PAYLOAD_INCOMPLETE,
+            "Database migration is incomplete; stop Tempo and resume migrate-games");
+        ensure!(version <= SCHEMA, "this Tempo database requires a newer release");
+        Ok(())
     }
 
     pub fn init(path: &Path) -> Result<Connection> {
@@ -85,6 +108,15 @@ impl Database {
             ensure!(
                 version == SCHEMA,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
+            );
+            ensure!(
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
+                        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?,
+                "stop Tempo and run tempo migrate-games DATABASE before serving this earlier candidate database"
             );
             return Ok(db);
         }
@@ -414,6 +446,26 @@ impl Database {
         if version >= CANONICAL_OPENING_ROUTE_SCHEMA {
             db.execute_batch(include_str!("canonical_opening_routes.sql"))?;
         }
+        if version >= QUEUE_SETTINGS_REVISION_SCHEMA {
+            db.execute_batch(include_str!("queue_settings_revision.sql"))?;
+        }
+        if version >= OPENING_MISS_AUTHORITY_SCHEMA {
+            db.execute_batch(include_str!("opening_miss_authority.sql"))?;
+        }
+        if version >= GAME_UPLOAD_RECEIPT_SCHEMA {
+            db.execute_batch(include_str!("game_upload_receipt.sql"))?;
+        }
+        if version >= OPENING_WITNESS_FENCE_SCHEMA {
+            db.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
+        }
+        if version >= GAME_PAYLOAD_SCHEMA {
+            db.execute_batch(include_str!("priority_slot_ordinal.sql"))?;
+            db.execute_batch(include_str!("coverage_apply_receipt.sql"))?;
+            db.execute_batch(include_str!("game_fork_review.sql"))?;
+            db.execute_batch(include_str!("game_payload_store.sql"))?;
+            db.execute_batch(include_str!("opening_book_authority.sql"))?;
+            db.execute("UPDATE game_payload_migration SET ready=1 WHERE singleton=1", [])?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -425,14 +477,39 @@ impl Database {
 
     /// The caller holds the same exclusive file lock as the running service.
     pub fn migrate_games(path: &Path) -> Result<()> {
-        let mut db = Self::open(path)?;
+        let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
         ensure!(
-            version <= SCHEMA,
+            version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if version == SCHEMA {
-            return Ok(());
+        if version == SCHEMA || version == GAME_PAYLOAD_INCOMPLETE {
+            // Earlier, unpublished candidates could already have created the
+            // payload tables. Fix their owner boundaries before resuming
+            // the same stopped migration, without touching accepted rows.
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            ensure!(
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_payload_migration')
+                       AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_fork_review')
+                       AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='daily_new_priority_ordinal')
+                       AND EXISTS(SELECT 1 FROM pragma_table_info('applied_forecast') WHERE name='cards')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?,
+                "this earlier candidate layout is unsupported; use a supported predecessor for stopped migration"
+            );
+            let book_owns_epoch: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')",
+                [],
+                |row| row.get(0),
+            )?;
+            if !book_owns_epoch {
+                tx.execute_batch(include_str!("opening_book_authority.sql"))?;
+            }
+            tx.execute_batch("DROP TRIGGER IF EXISTS game_output_reclaimed")?;
+            tx.commit()?;
+            return crate::game_payload_migration::complete(&mut db, path, SCHEMA);
         }
         if version >= 7 {
             // The ordinal cursor changes job interpretation, not the table layout.
@@ -567,7 +644,7 @@ impl Database {
             }
             if version < 47 {
                 tx.execute_batch(include_str!("archived_capture_positions.sql"))?;
-                crate::game_pipeline::recover_capture_positions(&tx)?;
+                crate::games::recover_capture_positions(&tx)?;
             }
             if version < 48 {
                 tx.execute_batch(include_str!("repertoire_names.sql"))?;
@@ -659,10 +736,31 @@ impl Database {
             if version < MOVE_GLYPH_SCHEMA {
                 tx.execute_batch(include_str!("move_glyphs.sql"))?;
             }
-            tx.execute_batch(include_str!("canonical_opening_routes.sql"))?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            if version < CANONICAL_OPENING_ROUTE_SCHEMA {
+                tx.execute_batch(include_str!("canonical_opening_routes.sql"))?;
+            }
+            if version < QUEUE_SETTINGS_REVISION_SCHEMA {
+                tx.execute_batch(include_str!("queue_settings_revision.sql"))?;
+            }
+            if version < OPENING_MISS_AUTHORITY_SCHEMA {
+                tx.execute_batch(include_str!("opening_miss_authority.sql"))?;
+            }
+            if version < GAME_UPLOAD_RECEIPT_SCHEMA {
+                tx.execute_batch(include_str!("game_upload_receipt.sql"))?;
+            }
+            if version < OPENING_WITNESS_FENCE_SCHEMA {
+                tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
+            }
+            if version < GAME_PAYLOAD_SCHEMA {
+                tx.execute_batch(include_str!("priority_slot_ordinal.sql"))?;
+                tx.execute_batch(include_str!("coverage_apply_receipt.sql"))?;
+                tx.execute_batch(include_str!("game_fork_review.sql"))?;
+                tx.execute_batch(include_str!("game_payload_store.sql"))?;
+                tx.execute_batch(include_str!("opening_book_authority.sql"))?;
+            }
+            tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
-            return Ok(());
+            return crate::game_payload_migration::complete(&mut db, path, SCHEMA);
         }
         // Replace the referenced parent table without cascading child rows.
         // Check the complete replacement before committing the upgrade.
@@ -674,7 +772,7 @@ impl Database {
         }
         if version < 2 {
             tx.execute_batch(include_str!("game_pipeline.sql"))?;
-            crate::game_pipeline::recover_legacy(&tx)?;
+            crate::job_store::recover_legacy(&tx)?;
         }
         if version < 3 {
             tx.execute_batch(include_str!("prepared_queue.sql"))?;
@@ -739,7 +837,7 @@ impl Database {
         tx.execute_batch(include_str!("study_order.sql"))?;
         tx.execute_batch(include_str!("fork_findings.sql"))?;
         tx.execute_batch(include_str!("archived_capture_positions.sql"))?;
-        crate::game_pipeline::recover_capture_positions(&tx)?;
+        crate::games::recover_capture_positions(&tx)?;
         tx.execute_batch(include_str!("repertoire_names.sql"))?;
         tx.execute_batch(include_str!("fork_review.sql"))?;
         upgrade_opening_catalog(&tx)?;
@@ -772,10 +870,19 @@ impl Database {
         tx.execute_batch(include_str!("opening_study_focus.sql"))?;
         tx.execute_batch(include_str!("move_glyphs.sql"))?;
         tx.execute_batch(include_str!("canonical_opening_routes.sql"))?;
-        tx.pragma_update(None, "user_version", SCHEMA)?;
+        tx.execute_batch(include_str!("queue_settings_revision.sql"))?;
+        tx.execute_batch(include_str!("opening_miss_authority.sql"))?;
+        tx.execute_batch(include_str!("game_upload_receipt.sql"))?;
+        tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
+        tx.execute_batch(include_str!("priority_slot_ordinal.sql"))?;
+        tx.execute_batch(include_str!("coverage_apply_receipt.sql"))?;
+        tx.execute_batch(include_str!("game_fork_review.sql"))?;
+        tx.execute_batch(include_str!("game_payload_store.sql"))?;
+        tx.execute_batch(include_str!("opening_book_authority.sql"))?;
+        tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(())
+        crate::game_payload_migration::complete(&mut db, path, SCHEMA)
     }
 
     fn configure(db: &Connection) -> Result<()> {
@@ -853,7 +960,7 @@ fn upgrade_game_mates(tx: &rusqlite::Transaction<'_>) -> Result<()> {
             [tx.last_insert_rowid()],
         )?;
     }
-    let through = crate::job_store::archive_end(tx)?;
+    let through = crate::games::archive_end(tx)?;
     if through != 0 {
         let cursor = serde_json::json!({"v2":{
             "through":through,"after_ordinal":0,"legacy_after_id":null
@@ -872,9 +979,9 @@ fn upgrade_study_order_grade(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn upgrade_qualified_game_forks(db: &Connection) -> Result<()> {
-    db.execute_batch(include_str!("qualified_game_forks.sql"))?;
-    crate::capture_publication::recover_better_captures(db)
+fn upgrade_qualified_game_forks(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("qualified_game_forks.sql"))?;
+    crate::capture_publication::recover_better_captures(tx)
 }
 
 fn upgrade_opening_catalog(db: &Connection) -> Result<()> {
@@ -1531,7 +1638,7 @@ mod tests {
 
     #[test]
     fn retained_archives_recover_only_verified_detector_roots_for_fork_review() -> Result<()> {
-        for version in [47, 48, 49] {
+        for version in [47, 48, 49, 81] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("predecessor.sqlite3");
             let db = Database::create(&path, version)?;

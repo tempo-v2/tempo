@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, fileText, readView, visibleRead } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, visibleRead } from "./api.js";
+import { clearGameUpload, readGameUpload, retainGameUpload, saveGameUpload } from "./game-upload-journal.js";
 import { useBoardDetails } from "./exercise_layout.jsx";
 import { play, position, Replay } from "./board.jsx";
 import { BetterCaptures } from "./better_captures.jsx";
@@ -76,10 +77,14 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const [repertoire, setRepertoire] = useState(null);
   const [username, setUsername] = useState("");
   const [pgn, setPgn] = useState("");
+  const [pendingUpload, setPendingUpload] = useState(null);
+  const uploadScope = useRef({ revision: 0, dataset: null });
   const importDetails = useRef(null);
   const importInteracted = useRef(false);
   const [jobs, setJobs] = useState([]);
   const [jobsError, setJobsError] = useState("");
+  const [jobCommandError, setJobCommandError] = useState("");
+  const [jobPending, setJobPending] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const refreshJobs = useRef(null);
@@ -216,10 +221,119 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     });
   }
   async function job(path, body) {
-    setBusy(true); setError("");
-    try { await api(path, body); refreshJobs.current?.(); }
-    catch (error) { setError(error.message); }
-    finally { setBusy(false); }
+    setJobPending(true);
+    setJobCommandError("");
+    const unknown = "Could not confirm the game job request. Check Recent jobs before trying again.";
+    try {
+      const receipt = await commandAttempt(path, body);
+      if (!Number.isSafeInteger(receipt?.id) || receipt.id <= 0) throw new Error(unknown);
+    } catch (error) {
+      setJobCommandError(error.status ? error.message : unknown);
+    } finally {
+      setJobPending(false);
+      refreshJobs.current?.();
+    }
+  }
+  async function uploadDataset() {
+    const revision = uploadScope.current.revision + 1;
+    uploadScope.current = { revision, dataset: null };
+    const reply = await readView("context");
+    if (!reply.dataset) throw new Error("The games dataset could not be identified.");
+    if (uploadScope.current.revision !== revision) return null;
+    const scope = { revision, dataset: reply.dataset };
+    uploadScope.current = scope;
+    return scope;
+  }
+  function showPendingUpload(command, scope) {
+    if (uploadScope.current !== scope || command.dataset !== scope.dataset) return false;
+    setPendingUpload(command);
+    setUsername(command.username);
+    setPgn(command.pgn);
+    return true;
+  }
+  function releaseUpload(command, clearFields) {
+    setPendingUpload(prior => prior?.dataset === command.dataset && prior.request === command.request ? null : prior);
+    if (clearFields) {
+      setUsername(value => value === command.username ? "" : value);
+      setPgn(value => value === command.pgn ? "" : value);
+    }
+  }
+  async function restoreUpload(event) {
+    if (!event.currentTarget.open || busy) return;
+    try {
+      const scope = await uploadDataset();
+      if (!scope) return;
+      const saved = await readGameUpload(scope.dataset);
+      if (uploadScope.current !== scope) return;
+      if (saved) showPendingUpload(saved, scope);
+      else if (pendingUpload && pendingUpload.dataset !== scope.dataset) releaseUpload(pendingUpload, true);
+    } catch (error) {
+      setError(error.message);
+    }
+  }
+  async function submitUpload(event) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    let scope;
+    let command;
+    try {
+      scope = await uploadDataset();
+      if (!scope) return;
+      if (pendingUpload && pendingUpload.dataset !== scope.dataset) {
+        releaseUpload(pendingUpload, true);
+        const saved = await readGameUpload(scope.dataset);
+        if (saved) showPendingUpload(saved, scope);
+        throw new Error("The games dataset changed.");
+      }
+      const uploadUsername = pendingUpload?.username ?? username.trim();
+      if (!pendingUpload) {
+        if (!/^[a-zA-Z0-9_-]{1,80}$/.test(uploadUsername)) throw new Error("Enter a valid PGN player name.");
+        if (!pgn.trim() || new Blob([pgn]).size > 64 * 1024 * 1024) throw new Error("Enter games PGN up to 64 MiB.");
+      }
+      command = pendingUpload
+        ? await retainGameUpload(pendingUpload)
+        : await saveGameUpload(scope.dataset, uploadUsername, pgn);
+      if (!showPendingUpload(command, scope)) return;
+      if ((pendingUpload && command.request !== pendingUpload.request) ||
+          command.username !== uploadUsername || command.pgn !== pgn) {
+        throw new Error("A previous PGN upload is awaiting confirmation. Retry it first.");
+      }
+      const receipt = await commandAttempt("games/uploads", command, AUTHORING_ATTEMPT_MS);
+      if (!Number.isSafeInteger(receipt?.id) || receipt.id <= 0 ||
+          receipt.request !== command.request || receipt.dataset !== command.dataset) {
+        throw new Error("The games upload outcome is unknown. Retry to confirm.");
+      }
+      await clearGameUpload(command);
+      if (uploadScope.current === scope) {
+        releaseUpload(command, true);
+        refreshJobs.current?.();
+      }
+    } catch (error) {
+      if (!scope || uploadScope.current === scope) {
+        if (command && error.code === "game_dataset_changed") releaseUpload(command, true);
+        const refused = command && error.status === 422 && error.code === "game_upload_payload_rejected" &&
+          error.dataset === command.dataset && error.request === command.request;
+        if (command && (error.code === "game_upload_conflict" || refused)) {
+          try {
+            await clearGameUpload(command);
+            if (uploadScope.current === scope) releaseUpload(command, false);
+          } catch (cleanupError) {
+            error = cleanupError;
+          }
+        }
+        if (!scope || uploadScope.current === scope) setError(error.message);
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+  function chooseUploadFile(event) {
+    const revision = uploadScope.current.revision;
+    fileText(event, text => {
+      if (uploadScope.current.revision === revision) setPgn(text);
+    }, setError);
+    event.target.value = "";
   }
   function clearReplay() {
     setAnalysisIntent(null);
@@ -300,7 +414,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
         <div className="controls" aria-label="Archive motif">
           <button aria-pressed={mode === "games"} onClick={() => chooseArchive("games")}>All games</button>
           <button aria-pressed={mode === "forks"} onClick={() => chooseArchive("forks")}>Forks</button>
-          <button disabled={busy} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
+          <button disabled={jobPending} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
         </div>
         {scan && <p role="status">{scan.status === "done" ? `Archive scan complete · ${scan.added} games scanned`
           : scan.status === "failed" ? "Archive scan failed. See Recent jobs."
@@ -336,24 +450,25 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
             }} />}
           <More list={list} />
         </>}
-        <details ref={importDetails} onPointerDownCapture={preserveImportDisclosure}
+        <details ref={importDetails} onToggle={restoreUpload} onPointerDownCapture={preserveImportDisclosure}
           onFocusCapture={preserveImportDisclosure} onClickCapture={preserveImportDisclosure}>
           <summary>Import games</summary>
           {openBoard && <p><button type="button" onClick={openBoard}>Review a game before importing</button></p>}
           {["chesscom", "lichess"].map((provider) => <div key={provider} className="provider">
             <strong>{labels[provider]}</strong>
-            <button disabled={busy} onClick={() => job("games/jobs", { provider, operation: "all" })}>Import all games</button>
-            <button disabled={busy} onClick={() => job("games/jobs", { provider, operation: "new" })}>Import new games</button>
+            <button disabled={jobPending} onClick={() => job("games/jobs", { provider, operation: "all" })}>Import all games</button>
+            <button disabled={jobPending} onClick={() => job("games/jobs", { provider, operation: "new" })}>Import new games</button>
           </div>)}
           <button onClick={settings}>Set provider usernames</button>
-          <form onSubmit={(e) => { e.preventDefault(); job("games/uploads", { username, pgn }); }}>
-            <label>PGN player name<input required value={username} onChange={(e) => setUsername(e.target.value)} /></label>
-            <label>Games PGN<textarea required value={pgn} onChange={(e) => setPgn(e.target.value)} /></label>
-            <label>Upload games PGN<input type="file" accept=".pgn,text/plain" onChange={(e) => fileText(e, setPgn, setError)} /></label>
-            <button className="primary" disabled={busy}>Import PGN</button>
+          <form onSubmit={submitUpload}>
+            <label>PGN player name<input required readOnly={busy || !!pendingUpload} value={username} onInput={(e) => setUsername(e.target.value)} /></label>
+            <label>Games PGN<textarea required readOnly={busy || !!pendingUpload} value={pgn} onInput={(e) => setPgn(e.target.value)} /></label>
+            <label>Upload games PGN<input type="file" disabled={busy || !!pendingUpload} accept=".pgn,text/plain" onChange={chooseUploadFile} /></label>
+            <button className="primary" disabled={busy}>{pendingUpload ? "Retry PGN import" : "Import PGN"}</button>
           </form>
         </details>
         {error && <p className="error" role="alert">{error}</p>}
+        {jobCommandError && <p className="error" role="alert">{jobCommandError}</p>}
         {jobsError && <p className="error" role="alert">{jobsError}</p>}
         {jobs.length > 0 && <details><summary>Recent jobs</summary>
           <TempoDataTable label="Recent jobs" rows={jobs} rowKey={row => row.id}
@@ -366,7 +481,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
                 {row.error && <p className="error">{row.error}</p>}
               </> },
               action: { label: "Action", render: row => row.status === "failed" &&
-                <button type="button" disabled={busy} onClick={() => job(`games/jobs/${row.id}/retry`, {})}>Retry</button> },
+                <button type="button" disabled={jobPending} onClick={() => job(`games/jobs/${row.id}/retry`, {})}>Retry</button> },
             }} />
         </details>}
       </div>

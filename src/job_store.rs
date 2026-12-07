@@ -1,4 +1,4 @@
-use crate::{providers::Provider, scanner::Detector};
+use crate::{game_payload_store, providers::Provider, scanner::Detector};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,217 @@ pub struct StartJob {
 
 pub enum NewJob {
     Command(StartJob),
-    Upload { username: String, file: String },
+}
+
+#[derive(Debug)]
+pub(crate) struct UploadIdentityRequired;
+
+impl std::fmt::Display for UploadIdentityRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Reload Tempo before uploading games.")
+    }
+}
+
+impl std::error::Error for UploadIdentityRequired {}
+
+#[derive(Debug)]
+pub(crate) struct UploadConflict;
+
+impl std::fmt::Display for UploadConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("This upload request already belongs to a different PGN or player.")
+    }
+}
+
+impl std::error::Error for UploadConflict {}
+
+#[derive(Debug)]
+pub(crate) struct UploadDatasetChanged;
+
+impl std::fmt::Display for UploadDatasetChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The game archive changed. Reloading archive context.")
+    }
+}
+
+impl std::error::Error for UploadDatasetChanged {}
+
+#[derive(Debug)]
+struct InvalidManualPgn;
+
+impl std::fmt::Display for InvalidManualPgn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("enter PGN up to 64 MiB")
+    }
+}
+
+impl std::error::Error for InvalidManualPgn {}
+
+pub(crate) fn validate_manual_pgn(pgn: &str, stopped: &dyn Fn() -> bool) -> Result<()> {
+    const VALIDATION_INTERVAL: usize = 16 * 1024;
+    ensure!(pgn.len() <= game_payload_store::MAX_PGN, InvalidManualPgn);
+    let mut next_check = 0;
+    for (offset, character) in pgn.char_indices() {
+        if offset >= next_check {
+            ensure!(!stopped(), game_payload_store::Unavailable);
+            next_check = offset + VALIDATION_INTERVAL;
+        }
+        if !character.is_whitespace() {
+            return Ok(());
+        }
+    }
+    Err(InvalidManualPgn.into())
+}
+
+#[derive(Debug)]
+pub(crate) struct InvalidUploadPayload {
+    dataset: String,
+    request: String,
+    message: &'static str,
+}
+
+impl std::fmt::Display for InvalidUploadPayload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+
+impl std::error::Error for InvalidUploadPayload {}
+
+impl InvalidUploadPayload {
+    pub(crate) fn confirm(self, db: &Connection) -> Result<ConfirmedUploadRejection> {
+        ensure!(crate::db::dataset(db)? == self.dataset, UploadDatasetChanged);
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM game_upload_receipt WHERE request=?1)",
+            [&self.request],
+            |row| row.get(0),
+        )?;
+        // Without a valid payload fingerprint, an existing receipt cannot
+        // confirm this command or prove that it is safe to replace locally.
+        ensure!(!exists, "A saved upload receipt may exist. Retry the original PGN request.");
+        Ok(ConfirmedUploadRejection(self))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ConfirmedUploadRejection(InvalidUploadPayload);
+
+impl std::fmt::Display for ConfirmedUploadRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for ConfirmedUploadRejection {}
+
+impl ConfirmedUploadRejection {
+    pub(crate) fn dataset(&self) -> &str { &self.0.dataset }
+    pub(crate) fn request(&self) -> &str { &self.0.request }
+}
+
+pub(crate) struct UploadIdentity {
+    dataset: String,
+    request: String,
+    username: String,
+    fingerprint: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct UploadReceipt<'a> {
+    pub id: i64,
+    pub request: &'a str,
+    pub dataset: &'a str,
+}
+
+impl UploadIdentity {
+    pub(crate) fn new(
+        dataset: String,
+        request: String,
+        username: &str,
+        pgn: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        ensure!(!dataset.is_empty() && dataset.len() <= 64, UploadIdentityRequired);
+        ensure!(request.len() == 36 && request.bytes().enumerate().all(|(i, byte)| {
+            if matches!(i, 8 | 13 | 18 | 23) { byte == b'-' } else { byte.is_ascii_hexdigit() }
+        }), UploadIdentityRequired);
+        let request = request.to_ascii_lowercase();
+        let username = match valid_user(username) {
+            Ok(username) => username.to_owned(),
+            Err(_) => return Err(InvalidUploadPayload {
+                dataset, request, message: "Enter a valid PGN player name.",
+            }.into()),
+        };
+        if let Err(error) = validate_manual_pgn(pgn, stopped) {
+            if error.is::<InvalidManualPgn>() {
+                return Err(InvalidUploadPayload {
+                    dataset, request, message: "Enter games PGN up to 64 MiB.",
+                }.into());
+            }
+            return Err(error);
+        }
+        let mut fingerprint = blake3::Hasher::new();
+        fingerprint.update(b"games-upload-v1\0");
+        fingerprint.update(username.as_bytes());
+        fingerprint.update(b"\0");
+        for chunk in pgn.as_bytes().chunks(256 * 1024) {
+            ensure!(!stopped(), game_payload_store::Unavailable);
+            fingerprint.update(chunk);
+        }
+        Ok(Self {
+            dataset,
+            request,
+            username,
+            fingerprint: fingerprint.finalize().to_hex().to_string(),
+        })
+    }
+
+    pub(crate) fn provisional_key(&self) -> String {
+        let mut key = blake3::Hasher::new();
+        key.update(b"games-upload-provisional-v1\0");
+        key.update(self.dataset.as_bytes());
+        key.update(b"\0");
+        key.update(self.request.as_bytes());
+        key.update(b"\0");
+        key.update(self.fingerprint.as_bytes());
+        key.finalize().to_hex().to_string()
+    }
+
+    pub(crate) fn receipt<'a>(&'a self, db: &Connection) -> Result<Option<UploadReceipt<'a>>> {
+        ensure!(crate::db::dataset(db)? == self.dataset, UploadDatasetChanged);
+        let prior: Option<(String, i64)> = db.query_row(
+            "SELECT fingerprint,job FROM game_upload_receipt WHERE request=?1",
+            [&self.request], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let Some((fingerprint, id)) = prior else { return Ok(None) };
+        ensure!(fingerprint == self.fingerprint, UploadConflict);
+        Ok(Some(self.response(id)))
+    }
+
+    fn response(&self, id: i64) -> UploadReceipt<'_> {
+        UploadReceipt { id, request: &self.request, dataset: &self.dataset }
+    }
+}
+
+pub(crate) fn accept_upload<'a>(
+    db: &mut Connection,
+    identity: &'a UploadIdentity,
+    file: &str,
+    admission: &Admission,
+) -> Result<UploadReceipt<'a>> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if let Some(prior) = identity.receipt(&tx)? {
+        return Ok(prior);
+    }
+    admission.check()?;
+    check_user_job_capacity(&tx)?;
+    let id = enqueue_import(&tx, "pgn", &identity.username, "upload", Some(file))?;
+    tx.execute(
+        "INSERT INTO game_upload_receipt(request,fingerprint,job) VALUES (?1,?2,?3)",
+        params![identity.request, identity.fingerprint, id],
+    )?;
+    tx.commit()?;
+    Ok(identity.response(id))
 }
 
 #[derive(Serialize)]
@@ -222,10 +432,10 @@ pub fn views(db: &Connection) -> Result<Vec<JobView>> {
         "WITH visible(id) AS (
             SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_visible_latest
-                WHERE operation NOT IN ('compare_all','capture_all','fork_all','compare_game') AND operation!='mate_all' ORDER BY id DESC LIMIT 12
+                WHERE intake_visible=1 AND operation NOT IN ('compare_all','capture_all','fork_all','compare_game') AND operation!='mate_all' ORDER BY id DESC LIMIT 12
             ) UNION SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_visible_failed
-                WHERE status='failed' AND operation NOT IN ('compare_all','capture_all','fork_all','compare_game') AND operation!='mate_all'
+                WHERE intake_visible=1 AND status='failed' AND operation NOT IN ('compare_all','capture_all','fork_all','compare_game') AND operation!='mate_all'
                 ORDER BY id DESC LIMIT 12
             ) UNION SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_active_user
@@ -234,7 +444,9 @@ pub fn views(db: &Connection) -> Result<Vec<JobView>> {
                 LIMIT 4
             )
          )
-         SELECT j.id,j.provider,j.operation,j.status,j.added,j.existing,j.rejected,j.found,j.error
+         SELECT j.id,j.provider,j.operation,
+           CASE WHEN j.deferred_intake IS NOT NULL THEN 'done' ELSE j.status END,
+           j.added,j.existing,j.rejected,j.found,j.error
          FROM visible v JOIN jobs j ON j.id=v.id ORDER BY j.id DESC",
     )?;
     let rows = q.query_map([], |r| {
@@ -294,7 +506,7 @@ pub fn start(db: &mut Connection, input: NewJob, admission: &Admission) -> Resul
     if ready.is_ok() {
         check_user_job_capacity(&tx)?;
     }
-    let (provider, operation, username, upload) = match input {
+    let (provider, operation, username) = match input {
         NewJob::Command(input) => {
             let username = match (input.provider.as_str(), input.operation.as_str()) {
                 ("archive", "scan") => String::new(),
@@ -311,13 +523,15 @@ pub fn start(db: &mut Connection, input: NewJob, admission: &Admission) -> Resul
             if let Some(job) = active_user_job(&tx, &input.provider, &input.operation, &username)? {
                 return Ok(job);
             }
-            (input.provider, input.operation, username, None)
+            (input.provider, input.operation, username)
         }
-        NewJob::Upload { username, file } => ("pgn".into(), "upload".into(), username, Some(file)),
     };
     ready?;
     admission.check()?;
-    let id = enqueue_import(&tx, &provider, &username, &operation, upload.as_deref())?;
+    let id = enqueue_import(&tx, &provider, &username, &operation, None)?;
+    if Provider::named(&provider).is_some() {
+        ensure!(game_payload_store::admit_output(&tx, id, "provider")?, game_payload_store::Unavailable);
+    }
     tx.commit()?;
     Ok(id)
 }
@@ -330,7 +544,7 @@ fn enqueue_import(
     upload: Option<&str>,
 ) -> Result<i64> {
     db.execute(
-        "INSERT INTO jobs(provider,username,operation,upload_file,status) VALUES (?1,?2,?3,?4,'queued')",
+        "INSERT INTO jobs(provider,username,operation,game_payload_id,status) VALUES (?1,?2,?3,?4,'queued')",
         params![provider, username, operation, upload],
     )?;
     Ok(db.last_insert_rowid())
@@ -376,7 +590,12 @@ pub fn admit_daily_sync(db: &mut Connection, day: chrono::NaiveDate) -> Result<(
             {
                 continue;
             }
-            enqueue_import(&tx, &provider, &username, "new", None)?
+            if !game_payload_store::output_available(&tx, "provider")? {
+                continue;
+            }
+            let job = enqueue_import(&tx, &provider, &username, "new", None)?;
+            ensure!(game_payload_store::admit_output(&tx, job, "provider")?);
+            job
         };
         tx.execute(
             "INSERT INTO daily_game_sync VALUES (?1,?2,?3,?4)
@@ -393,7 +612,7 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
     let user_batch = tx
         .query_row(
             "SELECT parent_id IS NULL AND operation NOT IN ('publish','compare_game','mate_audit','mate_backfill')
-             FROM jobs WHERE id=?1",
+             FROM jobs WHERE id=?1 AND deferred_intake IS NULL",
             [id],
             |r| r.get::<_, bool>(0),
         )
@@ -401,6 +620,14 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
         .unwrap_or(false);
     if user_batch {
         check_user_job_capacity(&tx)?;
+    }
+    let provider_retry: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='failed'
+                        AND provider IN ('lichess','chesscom') AND operation IN ('all','new'))",
+        [id], |row| row.get(0),
+    )?;
+    if provider_retry {
+        ensure!(game_payload_store::admit_output(&tx, id, "provider")?, game_payload_store::Unavailable);
     }
     let comparison_lane: Option<i64> = tx
         .query_row(
@@ -428,7 +655,7 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
     } else {
         ensure!(
             tx.execute(
-                "UPDATE jobs SET status='queued',error=NULL WHERE id=?1 AND status='failed'
+                "UPDATE jobs SET status='queued',error=NULL WHERE id=?1 AND status='failed' AND deferred_intake IS NULL
                  AND operation NOT IN ('compare_all','capture_all','fork_all','compare_game') AND operation!='mate_all'",
                 [id],
             )? == 1,
@@ -479,27 +706,57 @@ pub fn next(
         )?;
         refresh_scan_parent(&tx, failed.job_id)?;
     }
-    // Only the two fixed migration jobs can be skipped by this admission.
-    let job = tx
-        .query_row(
-            "SELECT id,provider,username,operation,window_offset,window_rejected,replay_upload
-         FROM jobs INDEXED BY jobs_ready_order WHERE status='queued'
+    let ready = tx.query_row(
+        "SELECT ready_order,id FROM jobs INDEXED BY jobs_ready_order
+         WHERE status='queued' AND deferred_intake IS NULL
            AND (?1 OR operation NOT IN ('mate_audit','mate_backfill'))
          ORDER BY ready_order,id LIMIT 1",
-            [allow_mate_maintenance],
-            |r| {
-                Ok(Job {
-                    id: r.get(0)?,
-                    provider: r.get(1)?,
-                    username: r.get(2)?,
-                    operation: r.get(3)?,
-                    window_offset: r.get(4)?,
-                    window_rejected: r.get(5)?,
-                    replay_upload: r.get(6)?,
-                })
-            },
-        )
-        .optional()?;
+        [allow_mate_maintenance],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+    ).optional()?;
+    // Seek only the first member of each eligible optional lane. Blocked
+    // production never delays a job which already owns its output capacity.
+    let mut candidate = ready.map(|key| (key, None));
+    for kind in ["detector", "feeder"] {
+        if !game_payload_store::output_available(&tx, kind)? {
+            continue;
+        }
+        let intent = tx.query_row(
+            "SELECT ready_order,id FROM jobs INDEXED BY jobs_deferred_order
+             WHERE status='queued' AND deferred_intake=?1 AND deferred_intake IS NOT NULL
+             ORDER BY ready_order,id LIMIT 1",
+            [kind],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        ).optional()?;
+        if let Some(key) = intent
+            && candidate.is_none_or(|(head, _)| key < head)
+            && !game_payload_store::output_held(&tx, key.1)?
+        {
+            candidate = Some((key, Some(kind)));
+        }
+    }
+    let job = if let Some(((_, id), kind)) = candidate {
+        if let Some(kind) = kind {
+            ensure!(game_payload_store::admit_output(&tx, id, kind)?);
+            tx.execute("UPDATE jobs SET deferred_intake=NULL,intake_visible=1 WHERE id=?1", [id])?;
+        }
+        Some(tx.query_row(
+            "SELECT id,provider,username,operation,window_offset,window_rejected,replay_upload
+             FROM jobs WHERE id=?1",
+            [id],
+            |r| Ok(Job {
+                id: r.get(0)?,
+                provider: r.get(1)?,
+                username: r.get(2)?,
+                operation: r.get(3)?,
+                window_offset: r.get(4)?,
+                window_rejected: r.get(5)?,
+                replay_upload: r.get(6)?,
+            }),
+        )?)
+    } else {
+        None
+    };
     if let Some(job) = &job {
         tx.execute("UPDATE jobs SET status='running' WHERE id=?1", [job.id])?;
     }
@@ -532,7 +789,7 @@ pub fn complete(
             params![provider,username,through])?;
     }
     tx.execute(
-        "UPDATE jobs SET status='done',payload=NULL,upload_file=NULL,error=NULL,
+        "UPDATE jobs SET status='done',game_payload_id=NULL,error=NULL,
           rejected=CASE WHEN replay_upload=1 THEN window_rejected ELSE max(rejected,?2) END,
           replay_upload=0,window_offset=0,window_rejected=0 WHERE id=?1",
         params![id, checkpoint.map_or(0, |(_, rejected)| rejected)],
@@ -575,7 +832,7 @@ pub fn checkpoint_provider_window(
     let tx = db.transaction()?;
     ensure!(
         tx.execute(
-            "UPDATE jobs SET upload_file=?2,window_offset=0,window_rejected=0
+            "UPDATE jobs SET game_payload_id=?2,window_offset=0,window_rejected=0
              WHERE id=?1 AND status='running'",
             params![id, upload],
         )? == 1,
@@ -605,62 +862,393 @@ pub fn reject_staged_record(db: &mut Connection, id: i64, next: u64) -> Result<(
     Ok(())
 }
 
-/// The staged bytes are durable before replacing the old inline representation.
-pub fn stage_inline_upload(db: &mut Connection, id: i64, file: &str) -> Result<()> {
-    let tx = db.transaction()?;
+pub(crate) enum ComparisonState {
+    Queued,
+    Running,
+    Failed,
+    Complete,
+}
+
+pub(crate) fn comparison_state(
+    db: &Connection,
+    job: i64,
+) -> Result<(ComparisonState, Option<String>)> {
+    let (status, error): (String, Option<String>) = db.query_row(
+        "SELECT status,substr(error,1,512) FROM jobs WHERE id=?1 AND operation='compare_game'",
+        [job],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let status = match status.as_str() {
+        "queued" => ComparisonState::Queued,
+        "running" => ComparisonState::Running,
+        "failed" => ComparisonState::Failed,
+        "done" => ComparisonState::Complete,
+        _ => bail!("unknown comparison job status"),
+    };
+    Ok((status, error))
+}
+
+pub(crate) fn comparison_capacity(tx: &Transaction<'_>) -> Result<bool> {
+    let full: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs INDEXED BY jobs_active_feedback
+         WHERE operation='compare_game' AND status IN ('queued','running') LIMIT 1 OFFSET 3)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(!full)
+}
+
+pub(crate) fn retry_comparison(tx: &Transaction<'_>, job: i64) -> Result<bool> {
+    if !game_payload_store::admit_output(tx, job, "comparison")? {
+        return Ok(false);
+    }
     ensure!(
         tx.execute(
-            "UPDATE jobs SET upload_file=?2,payload=NULL
-             WHERE id=?1 AND status='running' AND upload_file IS NULL AND payload IS NOT NULL",
-            params![id, file],
+            "UPDATE jobs SET status='queued',error=NULL
+             WHERE id=?1 AND operation='compare_game' AND status IN ('done','failed')",
+            [job],
         )? == 1,
-        "the inline upload is no longer active"
+        "comparison job changed"
     );
-    yield_turn(&tx, id, None, 0)?;
-    tx.commit()?;
+    Ok(true)
+}
+
+pub(crate) fn enqueue_comparison(tx: &Transaction<'_>, version: i64) -> Result<Option<i64>> {
+    if !game_payload_store::output_available(tx, "comparison")? {
+        return Ok(None);
+    }
+    tx.execute(
+        "INSERT INTO jobs(provider,username,operation,status,detector_version)
+         VALUES ('archive','','compare_game','queued',?1)",
+        [version],
+    )?;
+    let job = tx.last_insert_rowid();
+    ensure!(game_payload_store::admit_output(tx, job, "comparison")?);
+    Ok(Some(job))
+}
+
+pub(crate) struct ComparisonCheckpoint<'a> {
+    pub job: i64,
+    pub game: &'a str,
+    pub file: &'a str,
+    pub before: usize,
+    pub next: Option<usize>,
+    pub version: i64,
+}
+
+pub(crate) fn advance_comparison(
+    tx: &Transaction<'_>,
+    checkpoint: ComparisonCheckpoint<'_>,
+) -> Result<()> {
+    ensure!(
+        tx.execute(
+            "UPDATE jobs SET window_offset=coalesce(?5,0),
+                game_payload_id=CASE WHEN ?5 IS NULL THEN NULL ELSE game_payload_id END,
+                detector_game=CASE WHEN ?5 IS NULL THEN NULL ELSE detector_game END,
+                status=CASE WHEN ?5 IS NULL THEN 'done' ELSE status END
+             WHERE id=?1 AND detector_game=?2 AND game_payload_id=?3 AND window_offset=?4
+               AND operation='compare_game' AND status='running' AND detector_version=?6",
+            params![checkpoint.job, checkpoint.game, checkpoint.file, checkpoint.before,
+                    checkpoint.next, checkpoint.version],
+        )? == 1,
+        "comparison checkpoint changed"
+    );
     Ok(())
 }
 
-pub const ARCHIVE_RESUME_PAGE: u8 = 64;
-
-pub struct ArchiveGame {
-    pub ordinal: i64,
-    pub id: String,
-}
-
-pub fn archive_end(db: &Connection) -> Result<i64> {
-    Ok(
-        db.query_row("SELECT coalesce(max(ordinal),0) FROM games", [], |row| {
-            row.get(0)
-        })?,
-    )
-}
-
-pub fn archive_page(
-    db: &Connection,
-    after: i64,
-    through: i64,
-    limit: u8,
-) -> Result<Vec<ArchiveGame>> {
+pub(crate) fn fail_damaged_comparison(tx: &Transaction<'_>, job: i64, file: &str) -> Result<()> {
     ensure!(
-        (1..=ARCHIVE_RESUME_PAGE).contains(&limit),
-        "invalid archive page size"
+        tx.execute(
+            "UPDATE jobs SET game_payload_id=NULL,detector_game=NULL,window_offset=0,
+                status='failed',error='Could not read the saved comparison. Retry to recompute it.'
+             WHERE id=?1 AND game_payload_id=?2 AND status='running' AND operation='compare_game'",
+            (job, file),
+        )? == 1,
+        "comparison checkpoint changed"
     );
-    let mut query = db.prepare_cached(
-        "SELECT ordinal,id FROM games
-             WHERE ordinal>?1 AND ordinal<=?2 ORDER BY ordinal LIMIT ?3",
+    Ok(())
+}
+
+pub(crate) fn cursor(db: &Connection, id: i64) -> Result<Option<String>> {
+    Ok(db.query_row("SELECT cursor FROM jobs WHERE id=?1", [id], |row| row.get(0))?)
+}
+
+pub(crate) fn upload(db: &Connection, id: i64) -> Result<Option<String>> {
+    Ok(db.query_row("SELECT game_payload_id FROM jobs WHERE id=?1", [id], |row| row.get(0))?)
+}
+
+pub(crate) fn provider_checkpoint(db: &Connection, provider: &str, user: &str) -> Result<Option<i64>> {
+    Ok(db.query_row(
+        "SELECT through_at FROM provider_checkpoint WHERE provider=?1 AND username=?2",
+        params![provider, user],
+        |row| row.get(0),
+    ).optional()?)
+}
+
+pub(crate) fn detector_checkpoint(
+    db: &Connection,
+    job: i64,
+) -> Result<(i64, Option<(String, String)>)> {
+    let (version, game, file): (i64, Option<String>, Option<String>) = db.query_row(
+        "SELECT detector_version,detector_game,game_payload_id FROM jobs WHERE id=?1",
+        [job],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    let rows = query.query_map(params![after, through, limit], |row| {
-        Ok(ArchiveGame {
-            ordinal: row.get(0)?,
-            id: row.get(1)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    ensure!(game.is_some() == file.is_some(), "incomplete sealed detector checkpoint");
+    Ok((version, game.zip(file)))
+}
+
+pub(crate) fn finish_reclaimed_output(tx: &Transaction<'_>, job: i64) -> Result<()> {
+    let release = tx
+        .query_row(
+            "SELECT CASE WHEN status='done' OR deferred_intake IS NOT NULL THEN 0
+                         WHEN status='failed' THEN 1 END
+             FROM jobs WHERE id=?1",
+            [job],
+            |row| row.get::<_, Option<bool>>(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(fresh_provider_or_comparison_only) = release {
+        game_payload_store::release_empty_output(tx, job, fresh_provider_or_comparison_only)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn stage(db: &Connection, parent: i64, operation: &str) -> Result<i64> {
+    if let Some((detector, _)) = scan_detector(operation) {
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status,parent_id,detector_version,deferred_intake,intake_visible)
+             VALUES ('archive','',?1,'queued',?2,?3,?4,0) ON CONFLICT(parent_id,operation) DO NOTHING",
+            params![operation, parent, detector.current_version(),
+                    if detector == Detector::Repertoire { "feeder" } else { "detector" }],
+        )?;
+    } else {
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status,parent_id)
+             VALUES ('archive','',?1,'queued',?2) ON CONFLICT(parent_id,operation) DO NOTHING",
+            params![operation, parent],
+        )?;
+    }
+    Ok(db.query_row(
+        "SELECT id FROM jobs WHERE parent_id=?1 AND operation=?2",
+        params![parent, operation],
+        |r| r.get(0),
+    )?)
+}
+
+fn enqueue(db: &Connection, parent: i64, operation: &str, game: &str) -> Result<()> {
+    let job = stage(db, parent, operation)?;
+    if db.execute(
+        "INSERT OR IGNORE INTO job_games(job_id,game_id) VALUES (?1,?2)",
+        params![job, game],
+    )? == 1
+    {
+        // An unfinished parent can resume after its earlier child batch completed.
+        db.execute(
+            "UPDATE jobs SET status='queued',deferred_intake=?2 WHERE id=?1 AND status='done'",
+            params![job, scan_detector(operation).map(|(detector, _)| {
+                if detector == Detector::Repertoire { "feeder" } else { "detector" }
+            })],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn record_archive_result(
+    tx: &Transaction<'_>,
+    job: i64,
+    game_id: &str,
+    added: bool,
+) -> Result<()> {
+    if tx.execute(
+        "INSERT OR IGNORE INTO job_games(job_id,game_id,scanned) VALUES (?1,?2,1)",
+        params![job, game_id],
+    )? == 1
+    {
+        tx.execute(
+            "UPDATE jobs SET added=added+?1,existing=existing+?2 WHERE id=?3",
+            params![added, !added, job],
+        )?;
+        if added {
+            for detector in [Detector::Repertoire, Detector::Capture, Detector::Fork, Detector::Mate] {
+                enqueue(tx, job, scan_operation(detector, false), game_id)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn start_archive_scan(tx: &Transaction<'_>, job: i64, cursor: &str) -> Result<()> {
+    for detector in [
+        Detector::Repertoire,
+        Detector::Capture,
+        Detector::Fork,
+        Detector::Mate,
+    ] {
+        let child = stage(tx, job, scan_operation(detector, true))?;
+        tx.execute(
+            "UPDATE jobs SET cursor=?2 WHERE id=?1",
+            params![child, cursor],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn seal_detector(tx: &Transaction<'_>, job: i64, game: &str, file: &str) -> Result<()> {
+    ensure!(
+        tx.execute(
+            "UPDATE jobs SET detector_game=?2,game_payload_id=?3,window_offset=0
+             WHERE id=?1 AND status='running' AND game_payload_id IS NULL",
+            params![job, game, file],
+        )? == 1,
+        "detector claim changed"
+    );
+    yield_turn(tx, job, None, 0)?;
+    Ok(())
+}
+
+pub(crate) struct DetectorCheckpoint<'a> {
+    pub job: i64,
+    pub detector: Detector,
+    pub version: i64,
+    pub game: &'a str,
+    pub file: Option<&'a str>,
+    pub before: u64,
+    pub after: u64,
+    pub finished: bool,
+    pub archive: bool,
+}
+
+pub(crate) fn advance_detector_window(
+    tx: &Transaction<'_>,
+    batch: &DetectorCheckpoint<'_>,
+) -> Result<()> {
+    let sealed_game = batch.file.map(|_| batch.game);
+    ensure!(
+        tx.execute(
+            "UPDATE jobs SET window_offset=?6,
+                game_payload_id=CASE WHEN ?7 THEN NULL ELSE game_payload_id END,
+                detector_game=CASE WHEN ?7 THEN NULL ELSE detector_game END
+             WHERE id=?1 AND detector_game IS ?2 AND game_payload_id IS ?3
+               AND window_offset=?4 AND detector_version=?5 AND status='running'
+               AND (operation=?8 OR (?8='mate_all' AND operation='mate_backfill')
+                                 OR (?8='mate_new' AND operation='mate_audit'))",
+            params![
+                batch.job,
+                sealed_game,
+                batch.file,
+                batch.before,
+                batch.version,
+                batch.after,
+                batch.finished,
+                scan_operation(batch.detector, batch.archive),
+            ],
+        )? == 1,
+        "detector checkpoint changed"
+    );
+    Ok(())
+}
+
+pub(crate) fn settle_detector_window(
+    tx: &Transaction<'_>,
+    batch: &DetectorCheckpoint<'_>,
+    found: usize,
+    cursor: Option<&str>,
+) -> Result<()> {
+    if found != 0 {
+        tx.execute(
+            "UPDATE jobs SET found=found+?1 WHERE id=?2",
+            params![found, batch.job],
+        )?;
+        if batch.archive {
+            tx.execute(
+                "UPDATE jobs SET found=found+?1 WHERE id=(SELECT parent_id FROM jobs WHERE id=?2)",
+                params![found, batch.job],
+            )?;
+        }
+    }
+    if batch.finished {
+        complete_scan_game(tx, batch.job, batch.game, batch.archive)?;
+        if batch.detector == Detector::Mate {
+            tx.execute(
+                "UPDATE jobs SET added=added+1 WHERE id=?1 AND parent_id IS NULL",
+                [batch.job],
+            )?;
+        }
+    }
+    let cursor = cursor.filter(|_| batch.finished);
+    yield_turn(tx, batch.job, cursor, 0)?;
+    Ok(())
+}
+
+pub(crate) fn mark_scanned(db: &Connection, job: i64, game: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO job_games(job_id,game_id,scanned) VALUES (?1,?2,1)
+         ON CONFLICT(job_id,game_id) DO UPDATE SET scanned=1",
+        params![job, game],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn complete_scan_game(db: &Transaction<'_>, job: i64, game: &str, archive: bool) -> Result<()> {
+    mark_scanned(db, job, game)?;
+    if archive {
+        db.execute(
+            "UPDATE jobs SET added=added+1 WHERE id=(SELECT parent_id FROM jobs WHERE id=?1)
+             AND NOT EXISTS (
+                SELECT 1 FROM jobs sibling
+                WHERE sibling.parent_id=jobs.id AND sibling.id<>?1
+                  AND sibling.operation IN ('compare_all','capture_all','fork_all','mate_all')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM job_games done WHERE done.job_id=sibling.id
+                      AND done.game_id=?2 AND done.scanned=1
+                  )
+             )",
+            params![job, game],
+        )?;
+    }
+    Ok(())
+}
+
+/// Transfer unfinished pre-split work in the schema upgrade transaction.
+pub fn recover_legacy(db: &Connection) -> Result<()> {
+    let mut query = db.prepare(
+        "SELECT j.id,jg.game_id FROM job_games jg JOIN jobs j ON j.id=jg.job_id
+         WHERE j.provider!='archive' AND jg.scanned=0 ORDER BY j.id,jg.game_id",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        enqueue(db, row.get(0)?, "scan_new", row.get_ref(1)?.as_str()?)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manual_upload_cancels_during_whitespace_validation() -> anyhow::Result<()> {
+        let checks = std::cell::Cell::new(0);
+        let stopped = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 3
+        };
+        let pgn = format!("{}1. e4 *", "\u{2003}".repeat(32 * 1024));
+        let upload = || ("dataset".to_owned(), "01234567-89ab-cdef-0123-456789abcdef".to_owned());
+        let (dataset, request) = upload();
+        let cancelled = UploadIdentity::new(dataset, request, "Learner", &pgn, &stopped);
+        assert!(
+            matches!(cancelled, Err(error) if error.is::<game_payload_store::Unavailable>()),
+            "Upload validation did not stop inside the whitespace prefix"
+        );
+        let (dataset, request) = upload();
+        let identity = UploadIdentity::new(dataset, request, "Learner", &pgn, &|| false)?;
+        let (dataset, request) = upload();
+        let trimmed = UploadIdentity::new(dataset, request, "Learner", pgn.trim(), &|| false)?;
+        assert_ne!(identity.fingerprint, trimmed.fingerprint);
+        Ok(())
+    }
+
     fn start(db: &mut Connection, input: NewJob) -> Result<i64> {
         super::start(db, input, &crate::jobs::Admission::Enabled)
     }
@@ -669,71 +1257,55 @@ mod tests {
     use crate::db::Database;
 
     #[test]
-    fn archive_page_work_is_independent_of_games_past_the_cutoff() -> Result<()> {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering::Relaxed},
-        };
+    fn upload_receipt_migration_preserves_predecessor_jobs_and_inline_payloads() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("retained.sqlite3");
+        let db = crate::Database::predecessor(&path, 79)?;
+        let dataset = crate::db::dataset(&db)?;
+        db.execute_batch("
+            INSERT INTO jobs(id,provider,username,operation,status,payload,cursor)
+            VALUES (41,'pgn','Learner','upload','running','1. e4 *','19');
+            INSERT INTO jobs(id,provider,username,operation,status,upload_file,window_offset)
+            VALUES (42,'pgn','Learner','upload','queued','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',43);
+        ")?;
+        drop(db);
+        let uploads = path.with_extension("uploads");
+        std::fs::create_dir(&uploads)?;
+        let sidecar = uploads.join("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let source_bytes = b"[White \"Learner\"]\n[Black \"Other\"]\n\n1. e4 *";
+        std::fs::write(&sidecar, source_bytes)?;
+        crate::Database::migrate_games(&path)?;
+        assert_eq!(std::fs::read(&sidecar)?, source_bytes);
 
-        let db = Connection::open_in_memory()?;
-        db.execute_batch(include_str!("game_ir.sql"))?;
-        db.execute_batch(
-            "ALTER TABLE games_v7 RENAME TO games;
-             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<65)
-             INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-             SELECT printf('z%06d',i),'w','b','white',zeroblob(8),'[]','*' FROM n",
+        let mut db = crate::Database::init(&path)?;
+        let retained: (String, String, String) = db.query_row(
+            "SELECT status,game_payload_id,cursor FROM jobs WHERE id=41", [],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
         )?;
-        let operations = [(0, 65, 1), (65, 65, 1), (0, 65, ARCHIVE_RESUME_PAGE)];
-        let mut baseline = Vec::new();
-        for with_new_games in [false, true] {
-            if with_new_games {
-                db.execute_batch(
-                    "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
-                     INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-                     SELECT printf('a%06d',i),'w','b','white',zeroblob(8),'[]','*' FROM n",
-                )?;
-            }
-            let steps = Arc::new(AtomicUsize::new(0));
-            let count = steps.clone();
-            db.progress_handler(
-                1,
-                Some(move || {
-                    count.fetch_add(1, Relaxed);
-                    false
-                }),
-            );
-            for (index, (after, through, limit)) in operations.into_iter().enumerate() {
-                let page = archive_page(&db, after, through, limit)?;
-                let work = steps.swap(0, Relaxed);
-                let actual: Vec<_> = page
-                    .into_iter()
-                    .map(|game| (game.ordinal, game.id))
-                    .collect();
-                let expected: Vec<_> = ((after + 1)..=through)
-                    .take(usize::from(limit))
-                    .map(|ordinal| (ordinal, format!("z{ordinal:06}")))
-                    .collect();
-                assert_eq!(actual, expected);
-                assert!(work <= if limit == 1 { 128 } else { 1_000 }, "{work} steps");
-                if with_new_games {
-                    assert!(
-                        work <= baseline[index] + 8,
-                        "VM work grew from {} to {work}",
-                        baseline[index]
-                    );
-                } else {
-                    baseline.push(work);
-                }
-                eprintln!(
-                    "archive page after {after}, limit {limit}, new games {with_new_games}: {work} steps"
-                );
-            }
-            db.progress_handler(0, None::<fn() -> bool>);
-        }
-        let page = archive_page(&db, 65, 66, 1)?;
-        assert_eq!(page.len(), 1);
-        let game = &page[0];
-        assert_eq!((game.ordinal, game.id.as_str()), (66, "a000001"));
+        assert_eq!(retained, ("running".into(),"legacy-41".into(),"19".into()));
+        let staged: (String, i64) = db.query_row(
+            "SELECT game_payload_id,window_offset FROM jobs WHERE id=42", [],
+            |row| Ok((row.get(0)?,row.get(1)?)),
+        )?;
+        assert_eq!(staged, ("legacy-42".into(),43));
+        assert_eq!(crate::game_payload_store::read_chunk(&db, "legacy-41", 0)?, b"1. e4 *");
+        assert_eq!(crate::game_payload_store::read_chunk(&db, "legacy-42", 0)?, source_bytes);
+        let identity = UploadIdentity::new(
+            dataset, "aaaaaaaa-0000-4000-8000-000000000006".into(),
+            "Learner", "1. c4 *", &|| false,
+        )?;
+        assert!(identity.receipt(&db)?.is_none());
+        crate::game_payload_store::stage_fixture(
+            &mut db, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", crate::game_payload_store::Kind::Pgn, b"1. c4 *",
+        )?;
+        let receipt = accept_upload(&mut db, &identity, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", &Admission::Enabled)?;
+        assert!(receipt.id > 42);
+        assert_eq!(
+            accept_upload(&mut db, &identity, "cccccccccccccccccccccccccccccccc", &Admission::Unavailable)?.id,
+            receipt.id,
+        );
+        let count: i64 = db.query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))?;
+        assert_eq!(count, 3);
         Ok(())
     }
 
@@ -766,6 +1338,7 @@ mod tests {
         db.execute_batch(include_str!("fork_findings.sql"))?;
         db.execute_batch(include_str!("archived_capture_positions.sql"))?;
         db.execute_batch(include_str!("game_mates.sql"))?;
+        db.execute_batch(include_str!("game_payload_store.sql"))?;
         assert_eq!(recover_running(&mut db)?, 1);
 
         assert_eq!(next(&mut db, None, true)?.unwrap().id, 1);
