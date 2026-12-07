@@ -1213,6 +1213,24 @@ pub fn legacy_opening_id(plan: &OpeningPlan, inherited_book: Option<&str>) -> St
     ])
 }
 
+/// Resolve a completed predecessor batch line, including a retained
+/// archived or aliased row, by its original exact Catalog identity.
+pub(crate) fn retained_gap_line_id(
+    db: &Connection,
+    plan: &OpeningPlan,
+    repertoire: &str,
+) -> Result<String> {
+    let id = legacy_opening_id(plan, Some(repertoire));
+    let mut present = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM openings WHERE id=?1 AND repertoire_id=?2 AND color=?3)",
+    )?;
+    ensure!(
+        present.query_row((&id, repertoire, &plan.color), |row| row.get::<_, bool>(0))?,
+        "A completed Gaps line is missing from the predecessor checkpoint"
+    );
+    Ok(id)
+}
+
 pub(super) fn opening_destination(
     db: &Connection,
     plan: &OpeningPlan,

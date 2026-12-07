@@ -161,6 +161,8 @@ case "${1:-develop}" in
     check_boundary writer::tests::claimed_background_unavailable_is_not_retried
     check_boundary db::interactive::tests::claimed_tactic_save_delivers_its_receipt_after_the_admission_deadline
     check_boundary gap_edit::tests::preview_batches_restored_replies_and_resumes_after_checkpoint
+    check_boundary gap_edit::tests::predecessor_gap_resume_only_reads_its_checkpoint_and_owned_catalog_fact
+    check_boundary gap_edit::tests::batch_checkpoint_and_receipt_follow_committed_opening_rows
     check_boundary preview_tests::study_preparation_exit_is_reported_while_other_endpoints_stay_available
     check_boundary preview_tests::writer_exit_stops_serving_with_a_failure_without_an_operator_signal
     check_boundary preview_tests::writer_panic_signals_its_cause_before_managed_failure

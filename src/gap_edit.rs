@@ -939,20 +939,10 @@ fn predecessor_prefix(db: &Connection, edit: &Edit) -> Result<Vec<String>> {
         line < edit.plans.len(),
         "Invalid predecessor Gaps line checkpoint"
     );
-    let mut ids = Vec::with_capacity(line);
-    let mut present = db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM openings WHERE id=?1 AND repertoire_id=?2 AND color=?3)",
-    )?;
-    for plan in &edit.plans[..line] {
-        let id = catalog::legacy_opening_id(plan, Some(&edit.repertoire));
-        ensure!(
-            present.query_row((&id, &edit.repertoire, &plan.color), |row| row
-                .get::<_, bool>(0))?,
-            "A completed Gaps line is missing from the predecessor checkpoint"
-        );
-        ids.push(id);
-    }
-    Ok(ids)
+    edit.plans[..line]
+        .iter()
+        .map(|plan| catalog::retained_gap_line_id(db, plan, &edit.repertoire))
+        .collect()
 }
 
 fn checkpoint(c: &Connection, edit: &Edit, predecessor_prefix: &[String]) -> Result<Option<Batch>> {
@@ -1536,12 +1526,43 @@ mod tests {
     }
 
     #[test]
+    fn predecessor_gap_resume_only_reads_its_checkpoint_and_owned_catalog_fact() {
+        let (_, tail) = include_str!("gap_edit.rs")
+            .split_once("fn predecessor_prefix(")
+            .unwrap();
+        let (predecessor, _) = tail.split_once("fn checkpoint(").unwrap();
+        let compact: String = predecessor.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let methods: Vec<_> = compact
+            .match_indices('.')
+            .filter_map(|(offset, _)| {
+                let suffix = &compact[offset + 1..];
+                let end = suffix.find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')?;
+                (end != 0 && suffix[end..].starts_with('(')).then_some(&suffix[..end])
+            })
+            .collect();
+        assert_eq!(methods, ["query_row", "get", "optional", "len", "iter", "map", "collect"]);
+        // The only Connection uses are its declaration, the addressed
+        // checkpoint read, and the call into the Catalog owner.
+        let connection_mentions = predecessor
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .filter(|token| *token == "db")
+            .count();
+        assert_eq!(connection_mentions, 3);
+        assert!(compact.contains(
+            "db.query_row(\"SELECTlineFROMgap_batchWHEREcommand=?1ANDresolved_linesISNULL\",[&edit.command],"
+        ));
+        assert!(compact.contains("catalog::retained_gap_line_id(db,plan,&edit.repertoire)"));
+    }
+
+    #[test]
     fn batch_checkpoint_and_receipt_follow_committed_opening_rows() -> Result<()> {
         let directory =
             std::env::temp_dir().join(format!("tempo-gap-{:x}", rand::random::<u128>()));
         std::fs::create_dir(&directory)?;
-        let path = directory.join("fixture.db");
-        let result = test_checkpoints(&path);
+        let result = (|| {
+            test_checkpoints(&directory.join("fixture.db"), false)?;
+            test_checkpoints(&directory.join("archived.db"), true)
+        })();
         std::fs::remove_dir_all(directory)?;
         result
     }
@@ -1809,7 +1830,7 @@ mod tests {
         Ok(())
     }
 
-    fn test_checkpoints(path: &std::path::Path) -> Result<()> {
+    fn test_checkpoints(path: &std::path::Path, archived: bool) -> Result<()> {
         let previous = Database::predecessor(path, 43)?;
         let opening = |name: &str, moves: &[&str]| catalog::OpeningInput {
             name: name.into(),
@@ -1821,21 +1842,27 @@ mod tests {
             start_at: 0,
         };
         let repertoire = catalog::save_opening(&previous, &opening("Original", &["e2e4"]), None)?;
-        let first = catalog::prepare_opening(&opening("First", &["e2e4", "e7e5", "g1f3"]))?;
-        let second = catalog::prepare_opening(&opening("Second", &["e2e4", "c7c5", "g1f3"]))?;
-        let edit = Edit {
-            dataset: crate::db::dataset(&previous)?,
-            revision: coverage::revision(&previous, &repertoire)?,
-            repertoire,
-            command: "fixture".into(),
-            plans: vec![first, second],
-            batched: true,
-            has_conflicts: false,
-            preview: Value::Null,
-            anchor: String::new(),
-            recorded_moves: None,
-            conflicts: BTreeMap::new(),
+        let dataset = crate::db::dataset(&previous)?;
+        let revision = coverage::revision(&previous, &repertoire)?;
+        let make_edit = || -> Result<Edit> {
+            Ok(Edit {
+                dataset: dataset.clone(),
+                revision,
+                repertoire: repertoire.clone(),
+                command: "fixture".into(),
+                plans: vec![
+                    catalog::prepare_opening(&opening("First", &["e2e4", "e7e5", "g1f3"]))?,
+                    catalog::prepare_opening(&opening("Second", &["e2e4", "c7c5", "g1f3"]))?,
+                ],
+                batched: true,
+                has_conflicts: false,
+                preview: Value::Null,
+                anchor: String::new(),
+                recorded_moves: None,
+                conflicts: BTreeMap::new(),
+            })
         };
+        let edit = make_edit()?;
         // The predecessor persisted the first finished line and a cursor
         // without a list of accepted line IDs.
         let current_id =
@@ -1843,34 +1870,56 @@ mod tests {
         let predecessor_id = catalog::legacy_opening_id(&edit.plans[0], Some(&edit.repertoire));
         assert_ne!(current_id, predecessor_id);
         previous.execute(
-            "UPDATE openings SET id=?1 WHERE id=?2",
-            (&predecessor_id, current_id),
+            "UPDATE openings SET id=?1,archived=?2 WHERE id=?3",
+            (&predecessor_id, archived, current_id),
         )?;
+        let retained_revision = coverage::revision(&previous, &edit.repertoire)?;
         previous.execute(
             "INSERT INTO gap_batch(command,revision,line,card,total,resolved_lines)
              VALUES(?1,?2,1,0,2,NULL)",
             (
                 &edit.command,
-                coverage::revision(&previous, &edit.repertoire)?,
+                retained_revision,
             ),
         )?;
         drop(previous);
         Database::migrate_games(path)?;
-        let mut c = Database::init(path)?;
+        let c = Database::init(path)?;
+        assert_eq!(
+            c.query_row("SELECT archived FROM openings WHERE id=?1", [&predecessor_id], |row| {
+                row.get::<_, bool>(0)
+            })?,
+            archived
+        );
         assert!(receipt(&c, &edit.command)?.is_none());
-        let prefix = predecessor_prefix(&c, &edit)?;
-        assert_eq!(prefix.as_slice(), std::slice::from_ref(&predecessor_id));
+        assert_eq!(
+            predecessor_prefix(&c, &edit)?.as_slice(),
+            std::slice::from_ref(&predecessor_id)
+        );
+        let deadline = || std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()?;
+        let _enter = runtime.enter();
+        let (_stop, stopping) = tokio::sync::watch::channel(false);
+        let start_writer = || {
+            crate::writer::Writer::start_joinable(Database::open(path)?, None, stopping.clone())
+        };
+        let (writer, thread) = start_writer()?;
         c.execute_batch(
             "CREATE TRIGGER reject_gap_receipt BEFORE INSERT ON gap_save_receipt
             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
         )?;
-        assert!(batch_turn(&mut c, &edit, &prefix).is_err());
-        assert_eq!(checkpoint(&c, &edit, &prefix)?.unwrap().line, 1);
-        assert_eq!(coverage::revision(&c, &edit.repertoire)?, edit.revision + 1);
+        let error = apply_batches(&writer, path, make_edit()?, deadline()).unwrap_err();
+        assert!(error.to_string().contains("interrupted"));
+        assert_eq!(checkpoint(&c, &edit, &[predecessor_id.clone()])?.unwrap().line, 1);
+        assert_eq!(coverage::revision(&c, &edit.repertoire)?, retained_revision);
         c.execute_batch("DROP TRIGGER reject_gap_receipt;")?;
-        drop(c);
-        let mut c = Database::open(path)?;
-        let accepted = batch_turn(&mut c, &edit, &prefix)?.unwrap();
+        writer.close();
+        thread.join().expect("predecessor fixture writer")?;
+        let (writer, thread) = start_writer()?;
+        let accepted = apply_batches(&writer, path, make_edit()?, deadline())?;
         assert_eq!(accepted["lines"][0], predecessor_id);
         let persisted_suffix: String =
             c.query_row("SELECT id FROM openings WHERE name='Second'", [], |r| {
@@ -1879,8 +1928,10 @@ mod tests {
         assert_eq!(accepted["lines"][1], persisted_suffix);
         assert_eq!(receipt(&c, &edit.command)?, Some(accepted.clone()));
         assert!(checkpoint(&c, &edit, &[])?.is_none());
-        assert_eq!(batch_turn(&mut c, &edit, &[])?, Some(accepted));
-        assert_eq!(coverage::revision(&c, &edit.repertoire)?, edit.revision + 2);
+        assert_eq!(apply_batches(&writer, path, make_edit()?, deadline())?, accepted);
+        assert_eq!(coverage::revision(&c, &edit.repertoire)?, retained_revision + 1);
+        writer.close();
+        thread.join().expect("reopened fixture writer")?;
         Ok(())
     }
 }
