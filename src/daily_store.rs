@@ -3375,8 +3375,8 @@ mod tests {
         // cannot read private Study or use a view as a back door to titles.
         for (lane, table, sql) in [
             (Lane::AddNew, "study_work", "SELECT work FROM study_work WHERE attempt=1"),
-            (Lane::AddNew, "cards", "SELECT title FROM cards WHERE id=new.card_id"),
-            (Lane::TacticAddNew, "catalog_visible_cards", "SELECT title FROM catalog_visible_cards WHERE id=new.card_id"),
+            (Lane::AddNew, "cards", "SELECT title FROM cards LIMIT 1"),
+            (Lane::TacticAddNew, "catalog_visible_cards", "SELECT title FROM catalog_visible_cards LIMIT 1"),
         ] {
             writer.foreground(move |db| {
                 db.execute_batch(&format!(
