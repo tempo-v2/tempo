@@ -10,8 +10,11 @@ use std::{
     time::Instant,
 };
 
-const MAX_ROUTE_BYTES: usize = 32768;
 const MAX_PASS_BYTES: usize = 262144;
+// One board has at most 64 pieces and a single piece has at most 27
+// destinations (including promotion alternatives and castling). A compact
+// JSON array of every distinct legal UCI move fits within this limit.
+pub(super) const MAX_ANSWER_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Pass {
@@ -124,7 +127,7 @@ fn planner_parents(
     serde_json::from_slice(parents).map_err(|_| Preparing.into())
 }
 
-pub(super) fn prepare(
+pub(super) async fn prepare(
     db: &Connection,
     day: &Day,
     focus: Option<&super::focus::Scope>,
@@ -132,6 +135,7 @@ pub(super) fn prepare(
     selected: i64,
     remaining: &mut usize,
     deadline: Instant,
+    quantum: &super::Quantum,
 ) -> Result<()> {
     let mut scopes = BTreeMap::<(String, String), Vec<usize>>::new();
     let mut scope = db.prepare_cached(
@@ -172,15 +176,22 @@ pub(super) fn prepare(
             introductions,
             remaining,
             deadline,
-        )?;
+            quantum,
+        ).await?;
         for (index, pass) in best {
             entries[index].opening_pass = Some(pass.data);
         }
     }
     ensure!(
-        focus.is_none() || entries.iter().all(|entry| entry.opening_pass.is_some()),
+        entries
+            .iter()
+            .all(|entry| entry.kind != "opening" || entry.opening_pass.is_some()),
         Preparing
     );
+    #[cfg(test)]
+    if focus.is_some() && !entries.is_empty() {
+        super::delay_grouped_focus_for_test(quantum).await;
+    }
     Ok(())
 }
 
@@ -190,7 +201,7 @@ struct Candidate {
     line: String,
 }
 
-fn prepare_scope(
+async fn prepare_scope(
     db: &Connection,
     day: &Day,
     entries: &[Entry],
@@ -203,6 +214,7 @@ fn prepare_scope(
     introductions: bool,
     remaining: &mut usize,
     deadline: Instant,
+    quantum: &super::Quantum,
 ) -> Result<HashMap<usize, Candidate>> {
     let focus_request = if focus.is_some() {
         Some(super::focus::active_request(db, &day.key)?.ok_or(Preparing)?)
@@ -210,27 +222,6 @@ fn prepare_scope(
         None
     };
     let exact_line = focus.and_then(|scope| scope.line.as_deref());
-    let route_filter = if exact_line.is_some() {
-        " AND id=?3"
-    } else {
-        ""
-    };
-    let mut stmt = db.prepare_cached(&format!(
-        "SELECT id,octet_length(route),start_at
-         FROM active_opening_routes
-         WHERE (repertoire_id,color)=(?1,?2){route_filter}",
-    ))?;
-    let mut rows = if let Some(line) = exact_line {
-        stmt.query((repertoire, color, line))?
-    } else {
-        stmt.query((repertoire, color))?
-    };
-    // Read only route metadata from the scope cursor. The addressed projection
-    // below uses the remaining budget after processing each preceding route.
-    let mut load_route = db.prepare_cached(
-        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
-         FROM active_opening_routes WHERE id=?1",
-    )?;
     let mut best = HashMap::<usize, Candidate>::new();
     let anchor_ids: HashSet<_> = anchors.iter().map(|&i| entries[i].card.as_str()).collect();
     let mut reply = db.prepare_cached(
@@ -239,90 +230,103 @@ fn prepare_scope(
          FROM active_opening_position c
          WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
     )?;
-    while let Some(row) = rows.next()? {
+    let mut after = String::new();
+    loop {
+        quantum.checkpoint().await;
         ensure!(Instant::now() < deadline, Preparing);
-        let route_bytes = row.get::<_, Option<usize>>(1)?.ok_or(Preparing)?;
-        let allowance = MAX_ROUTE_BYTES.min(*remaining);
-        ensure!(route_bytes <= allowance, Preparing);
-        let line: String = row.get(0)?;
-        let mut route_rows = load_route.query((&line, allowance))?;
-        let route_row = route_rows.next()?.ok_or(Preparing)?;
-        let ValueRef::Text(route) = route_row.get_ref(0)? else {
-            return Err(Preparing.into());
-        };
-        ensure!(route.len() == route_bytes, Preparing);
-        *remaining -= route_bytes;
-        let version = chess::id(&[std::str::from_utf8(route).map_err(|_| Preparing)?]);
-        let route: chess::Route = serde_json::from_slice(route).map_err(|_| Preparing)?;
-        let start_at: usize = row.get(2)?;
+        let page = crate::opening_catalog::daily_reads::routes_after(
+            db, repertoire, color, &after, exact_line, *remaining,
+        )?;
+        if page.is_empty() {
+            break;
+        }
+        for row in page {
+            quantum.checkpoint().await;
+            let line = row.line;
+            after = line.clone();
+            let raw = row.route.ok_or(Preparing)?;
+            ensure!(raw.len() <= *remaining, Preparing);
+            *remaining -= raw.len();
+            let version = chess::id(&[&raw]);
+            let route: chess::Route = serde_json::from_str(&raw).map_err(|_| Preparing)?;
+            let start_at = row.start_at;
         let mut occurrences = Vec::new();
         let mut seen = HashSet::new();
         let mut learned_context = HashSet::new();
-        chess::visit_route(&route, |ply, board, movement| {
+        ensure!(route.moves.len() <= chess::MAX_PLIES, Preparing);
+        let mut board = chess::position(&route.fen)?;
+        for (ply, token) in route.moves.iter().enumerate() {
+            quantum.checkpoint().await;
             ensure!(Instant::now() < deadline, Preparing);
-            if chess::color_name(board.turn()) != color {
-                return Ok(());
-            }
-            let mut replies =
-                reply.query((repertoire, color, chess::position_id(board), *remaining))?;
-            let Some(row) = replies.next()? else {
-                return Ok(());
-            };
-            let ValueRef::Text(answers) = row.get_ref(2)? else {
-                return Err(Preparing.into());
-            };
-            ensure!(answers.len() <= *remaining, Preparing);
-            *remaining -= answers.len();
-            let answers: Vec<String> = serde_json::from_slice(answers).map_err(|_| Preparing)?;
-            if answers.contains(&chess::uci(movement)) {
-                let card: String = row.get(0)?;
-                let learned = row.get(1)?;
-                let authored = if ply >= start_at {
-                    true
-                } else {
-                    // Match complete canonical move tokens from the same root.
-                    // A matching position reached by another path is insufficient.
-                    crate::catalog::published_authorizes_prefix(
-                        db, repertoire, color, &route.fen, &route.moves[..=ply],
-                    )?
-                };
-                if authored && seen.insert(card.clone()) {
-                    occurrences.push((ply, card, learned));
-                } else if !authored && learned {
-                    learned_context.insert(card);
+            let movement = chess::parse_move(&board, token)?;
+            if chess::color_name(board.turn()) == color {
+                let position = chess::position_id(&board);
+                let mut replies = reply.query((repertoire, color, &position, (*remaining).min(MAX_ANSWER_BYTES)))?;
+                if let Some(row) = replies.next()? {
+                    let ValueRef::Text(answers) = row.get_ref(2)? else {
+                        return Err(Preparing.into());
+                    };
+                    ensure!(answers.len() <= *remaining, Preparing);
+                    *remaining -= answers.len();
+                    let answers: Vec<String> = serde_json::from_slice(answers).map_err(|_| Preparing)?;
+                    if answers.contains(&chess::uci(movement)) {
+                        let card: String = row.get(0)?;
+                        let learned = row.get(1)?;
+                        let authored = if ply >= start_at {
+                            true
+                        } else {
+                            // Match complete canonical move tokens from the same root.
+                            // A matching position reached by another path is insufficient.
+                            crate::catalog::published_authorizes_prefix(
+                                db, repertoire, color, &route.fen, &route.moves[..=ply],
+                            )?
+                        };
+                        if authored
+                            && !seen.contains(&card)
+                            && crate::opening_catalog::daily_reads::issued_position_available(
+                                db, &card, &position, color,
+                            )?
+                            && legal_alternatives(&board, &answers, deadline, quantum).await?
+                        {
+                            seen.insert(card.clone());
+                            occurrences.push((ply, card, learned));
+                        } else if !authored && learned {
+                            learned_context.insert(card);
+                        }
+                    }
                 }
             }
-            Ok(())
-        })?;
+            board.play_unchecked(movement);
+        }
         if !occurrences
             .iter()
             .any(|(_, card, _)| anchor_ids.contains(card.as_str()))
         {
             continue;
         }
-        let work = occurrences
-            .into_iter()
-            .map(|(ply, card, learned)| {
-                let eligible =
-                    eligible(db, day, &card, ply, introductions, focus_request.as_deref())?.filter(
-                        |work| {
-                            focus.is_none()
-                                || work.member.introduction
-                                || work.member.pending_after.is_some()
-                        },
-                    );
-                let parents = if eligible
-                    .as_ref()
-                    .is_some_and(|work| work.waiting > 0 && work.member.pending_after.is_none())
-                {
-                    planner_parents(db, day, &card, remaining)?
-                } else {
-                    Vec::new()
-                };
-                Ok((card, learned, eligible, parents))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut work = Vec::with_capacity(occurrences.len());
+        for (ply, card, learned) in occurrences {
+            quantum.checkpoint().await;
+            let eligible =
+                eligible(db, day, &card, ply, introductions, focus_request.as_deref())?.filter(
+                    |work| {
+                        focus.is_none()
+                            || work.member.introduction
+                            || work.member.pending_after.is_some()
+                    },
+                );
+            let parents = if eligible
+                .as_ref()
+                .is_some_and(|work| work.waiting > 0 && work.member.pending_after.is_none())
+            {
+                planner_parents(db, day, &card, remaining)?
+            } else {
+                Vec::new()
+            };
+            work.push((card, learned, eligible, parents));
+        }
         for (card, _, _, _) in &work {
+            quantum.checkpoint().await;
             let Some(&index) = ranks.get(card) else {
                 continue;
             };
@@ -334,12 +338,10 @@ fn prepare_scope(
             // Queue can shorten spacing for a lone exhausted anchor. It keeps
             // that selection as one card rather than extending the exception.
             let exhausted_repeat = anchor.pending_after.is_some_and(|after| after > selected);
-            if exhausted_repeat && focus.is_none() {
-                continue;
-            }
             let mut introduced: HashSet<_> = learned_context.iter().collect();
             let mut members = Vec::new();
             for (card, learned, work, parents) in &work {
+                quantum.checkpoint().await;
                 if *learned {
                     introduced.insert(card);
                 }
@@ -363,7 +365,7 @@ fn prepare_scope(
                     members.push(work.member.clone());
                 }
             }
-            if (focus.is_none() && members.len() < 2) || !members.iter().any(|m| m.anchor(anchor)) {
+            if !members.iter().any(|m| m.anchor(anchor)) {
                 continue;
             }
             let mut priority: Vec<_> = members
@@ -392,7 +394,7 @@ fn prepare_scope(
                     members,
                     balances,
                     focus: focus_request.clone(),
-                    exhausted_focus_repeat: exhausted_repeat,
+                    exhausted_focus_repeat: focus.is_some() && exhausted_repeat,
                 })?;
                 if let Some(old) = best.get(&index) {
                     *remaining += old.data.len();
@@ -412,8 +414,33 @@ fn prepare_scope(
                 );
             }
         }
+        }
+        if exact_line.is_some() {
+            break;
+        }
     }
     Ok(best)
+}
+
+async fn legal_alternatives(
+    board: &pgn_reader::shakmaty::Chess,
+    answers: &[String],
+    deadline: Instant,
+    quantum: &super::Quantum,
+) -> Result<bool> {
+    let mut seen = HashSet::new();
+    for chunk in answers.chunks(32) {
+        quantum.checkpoint().await;
+        ensure!(Instant::now() < deadline, Preparing);
+        for answer in chunk {
+            if seen.insert(answer.as_str())
+                && !chess::parse_move(board, answer).is_ok_and(|movement| chess::uci(movement) == *answer)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn projected_balances(day: &str, anchor: &Entry, members: &[Member]) -> Vec<Option<i64>> {

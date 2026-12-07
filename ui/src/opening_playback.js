@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, readView } from "./api.js";
+import { commandAttempt, readView } from "./api.js";
 
 const path = "settings/opening-playback";
 export const openingPause = { min: 100, max: 750, step: 25 };
@@ -63,7 +63,7 @@ export function useOpeningPlayback(page) {
     setSaving(true);
     read.current?.abort();
     try {
-      const saved = decodeDelay(await api(path, { delay_ms: next }, undefined, { requireJson: true }));
+      const saved = decodeDelay(await commandAttempt(path, { delay_ms: next }));
       setDelay(saved);
       setReadError("");
     } catch (error) {

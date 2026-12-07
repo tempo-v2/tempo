@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, fileText, readView } from "./api.js";
+import { api, AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView } from "./api.js";
 import { ToastOutlet, useNotifications } from "./notifications.jsx";
 import {
   editableTacticCapture, pendingTacticCapture, resolveTacticCapture, saveEditableTacticCapture, saveTacticCapture,
@@ -218,7 +218,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
           oversized.code = "pgn_payload_too_large";
           throw oversized;
         }
-        result = await api(endpoint, command, undefined, { requireJson: true }).catch(async (failure) => {
+        result = await commandAttempt(endpoint, command, AUTHORING_ATTEMPT_MS).catch(async (failure) => {
           if (failure.code !== "pgn_payload_too_large") throw failure;
           const receipt = await readView(receiptPath);
           if (receipt === null) throw failure;

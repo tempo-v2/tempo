@@ -5,6 +5,7 @@ export async function api(path, data, signal, { requireJson = data === undefined
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
+  signal?.throwIfAborted();
   const body = await response.json().catch((error) => {
     if (response.ok && requireJson) throw error;
     return null;
@@ -16,6 +17,7 @@ export async function api(path, data, signal, { requireJson = data === undefined
     error.status = response.status;
     error.code = body?.code;
     error.verification = body?.verification;
+    error.current = body?.current;
     if (error.code === "card_answer_hidden") {
       error.activity = body?.activity;
       error.authorization = body?.authorization;
@@ -24,6 +26,46 @@ export async function api(path, data, signal, { requireJson = data === undefined
     throw error;
   }
   return body;
+}
+
+// A transport timeout says nothing about whether the server committed. Callers
+// retain journaled intent and retry the exact command; selection has its own
+// retry rules. Both budgets include headers and complete JSON decoding.
+const COMMAND_ATTEMPT_MS = 5000;
+const SELECTION_ATTEMPT_MS = 3000;
+// Authored commands can consume the server's ten-second request budget.
+export const AUTHORING_ATTEMPT_MS = 15000;
+
+async function attemptApi(path, data, timeoutMs, timeoutMessage, requireJson, parentSignal) {
+  parentSignal?.throwIfAborted();
+  const controller = new AbortController();
+  const signal = parentSignal ? AbortSignal.any([parentSignal, controller.signal]) : controller.signal;
+  const timer = setTimeout(() => controller.abort(new DOMException(timeoutMessage, "TimeoutError")), timeoutMs);
+  let stop;
+  const expired = new Promise((_, reject) => {
+    stop = () => reject(signal.reason);
+    signal.addEventListener("abort", stop, { once: true });
+  });
+  try {
+    return await Promise.race([api(path, data, signal, { requireJson }), expired]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", stop);
+  }
+}
+
+export function commandAttempt(path, data, timeoutMs = COMMAND_ATTEMPT_MS, signal) {
+  // Command callers validate the addressed receipt. Treat malformed success as
+  // missing so their confirmation error never exposes an untrusted body.
+  return attemptApi(path, data, timeoutMs, "The request timed out. Its outcome is unknown. Retry to confirm.", false, signal);
+}
+
+export function selectionAttempt(path, data, timeoutMs = SELECTION_ATTEMPT_MS) {
+  return attemptApi(path, data, timeoutMs, "Study selection timed out. Retry to continue.", true);
+}
+
+export function disposableAttempt(path, data, signal, timeoutMs = 1000) {
+  return attemptApi(path, data, timeoutMs, "The request timed out. Try again.", true, signal);
 }
 
 export function fileText(event, setter, setError, signal, maxMiB = 64) {
@@ -39,8 +81,7 @@ export function fileText(event, setter, setError, signal, maxMiB = 64) {
 
 // Only disposable reads use this deadline. Durable commands keep their recovery rules.
 export function readView(path, signal, timeoutMs = 1000) {
-  const deadline = AbortSignal.timeout(timeoutMs);
-  return api(path, undefined, signal ? AbortSignal.any([signal, deadline]) : deadline);
+  return disposableAttempt(path, undefined, signal, timeoutMs);
 }
 
 export async function readViewWithRetry(path, signal) {

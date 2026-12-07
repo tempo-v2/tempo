@@ -212,6 +212,7 @@ struct Repair<'a> {
     reply: &'a str,
     trims: Vec<Trim>,
     changes: usize,
+    stopped: &'a dyn Fn() -> bool,
 }
 
 impl Repair<'_> {
@@ -225,6 +226,7 @@ impl Repair<'_> {
         let mut parent = parent;
         let mut board = board;
         loop {
+            ensure!(!(self.stopped)(), crate::writer::Unavailable);
             let node = &self.doc.nodes[parent];
             let original_position = chess::position_id(&node.board);
             reached |= original_position == self.anchor
@@ -237,6 +239,7 @@ impl Repair<'_> {
                 && chess::position_id(&board) == self.position;
             let mut legal = Vec::new();
             for &index in &node.children {
+                ensure!(!(self.stopped)(), crate::writer::Unavailable);
                 let original = &self.doc.nodes[index];
                 let played = if replace {
                     self.reply
@@ -301,9 +304,10 @@ impl Repair<'_> {
 
 // The PGN visitor reports brace comments only. Represent line comments as
 // temporary brace comments so the same visitor can attach them to the right move.
-fn capture_line_comments(source: &str) -> (String, String, Vec<String>) {
+fn capture_line_comments(source: &str, stopped: &dyn Fn() -> bool) -> Result<(String, String, Vec<String>)> {
     let mut prefix = "TempoLineComment".to_owned();
     while source.contains(&prefix) {
+        ensure!(!stopped(), crate::writer::Unavailable);
         prefix.push('_');
     }
     let mut normalized = String::with_capacity(source.len());
@@ -312,6 +316,7 @@ fn capture_line_comments(source: &str) -> (String, String, Vec<String>) {
     let mut quoted = false;
     let mut braced = false;
     while let Some((i, ch)) = input.next() {
+        ensure!(!stopped(), crate::writer::Unavailable);
         match ch {
             '\\' if quoted => {
                 normalized.push(ch);
@@ -345,24 +350,52 @@ fn capture_line_comments(source: &str) -> (String, String, Vec<String>) {
             _ => normalized.push(ch),
         }
     }
-    (normalized, format!("{{{prefix}"), comments)
+    Ok((normalized, format!("{{{prefix}"), comments))
 }
 
-pub fn correct(
+#[cfg(test)]
+fn correct(
     pgn: &str,
     anchor: &str,
     recorded_moves: Option<&[String]>,
     position: &str,
     reply: &str,
 ) -> Result<Correction> {
-    let (with_comments, marker, comments) = capture_line_comments(pgn);
-    let doc = Reader::new(with_comments.as_bytes())
+    correct_until(pgn, anchor, recorded_moves, position, reply, &|| false)
+}
+
+struct CorrectionInput<'a> {
+    bytes: &'a [u8],
+    stopped: &'a dyn Fn() -> bool,
+}
+
+impl std::io::Read for CorrectionInput<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if (self.stopped)() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::io::Read::read(&mut self.bytes, buffer)
+    }
+}
+
+pub(crate) fn correct_until(
+    pgn: &str,
+    anchor: &str,
+    recorded_moves: Option<&[String]>,
+    position: &str,
+    reply: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Correction> {
+    ensure!(!stopped(), crate::writer::Unavailable);
+    let (with_comments, marker, comments) = capture_line_comments(pgn, stopped)?;
+    let doc = Reader::new(CorrectionInput { bytes: with_comments.as_bytes(), stopped })
         .read_game(&mut ReadDocument)?
         .context("PGN has no games")??;
     let recorded_nodes = recorded_moves
         .map(|moves| {
             let mut nodes = vec![0];
             for movement in moves {
+                ensure!(!stopped(), crate::writer::Unavailable);
                 let mut next = Vec::new();
                 for parent in nodes {
                     let node = &doc.nodes[parent];
@@ -387,6 +420,7 @@ pub fn correct(
         reply,
         trims: vec![],
         changes: 0,
+        stopped,
     };
     let mut output = String::new();
     for (name, value) in &doc.tags {
@@ -409,6 +443,7 @@ pub fn correct(
     let mut segments = output.split(&marker);
     restored.push_str(segments.next().unwrap_or_default());
     for segment in segments {
+        ensure!(!stopped(), crate::writer::Unavailable);
         let (index, text) = segment
             .split_once('}')
             .context("Invalid PGN comment marker")?;
@@ -420,7 +455,7 @@ pub fn correct(
         pgn.len() <= 128 * 1024,
         "The corrected PGN exceeds 128 KiB. Edit the draft directly."
     );
-    chess::parse_gap_pgn(&pgn)?;
+    chess::read_gap_pgn(CorrectionInput { bytes: pgn.as_bytes(), stopped })?;
     Ok(Correction {
         pgn,
         trims: repair.trims,
@@ -430,6 +465,25 @@ pub fn correct(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correction_stops_inside_its_second_pgn_pass() -> Result<()> {
+        let pgn = "1. e4 e5 2. Nf3 Nc6 *";
+        let root = chess::position_id(&chess::position("")?);
+        let calls = std::cell::Cell::new(0);
+        let stopped = || {
+            calls.set(calls.get() + 1);
+            calls.get() > pgn.chars().count() + 1
+        };
+        let error = correct_until(pgn, &root, None, &root, "d2d4", &stopped)
+            .err()
+            .expect("the physical PGN reader must stop");
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().map(std::io::Error::kind),
+            Some(std::io::ErrorKind::TimedOut)
+        );
+        Ok(())
+    }
 
     #[test]
     fn correction_preserves_an_earlier_visit_in_the_recorded_lead_in() -> Result<()> {

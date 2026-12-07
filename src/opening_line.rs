@@ -78,14 +78,31 @@ pub struct Assessment {
     pub card: String,
     pub version: String,
     pub day: String,
-    pub answers: Vec<String>,
-    pub action: AnswerAction,
+    answers: Vec<String>,
+    action: AnswerAction,
     pub rating: Rating,
 }
 
 pub struct Applied {
     pub reply: Value,
     pub finished: Option<(i64, bool)>,
+}
+
+/// A Study transition carries values to the transaction coordinator, never a
+/// capability to invoke Learning or Queue. The coordinator accepts the
+/// assessment before finalization and settles the returned work in the same transaction.
+pub enum Transition {
+    Replay(Value),
+    Pending(PendingTransition),
+}
+
+pub struct PendingTransition {
+    input: Command,
+    run: Run,
+    action: Action,
+    graded_play: bool,
+    pub assessment: Option<Assessment>,
+    finished: Option<(i64, bool)>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -1065,9 +1082,8 @@ pub fn apply(
     db: &Connection,
     input: Command,
     now: i64,
-    assess: fn(&Connection, Assessment, i64) -> Result<()>,
     next_work: Option<Option<Issuance>>,
-) -> Result<Applied> {
+) -> Result<Transition> {
     ensure!(
         !db.is_autocommit(),
         "Opening command requires the application transaction"
@@ -1075,10 +1091,7 @@ pub fn apply(
     ensure!(input.run > 0 && input.revision >= 0, Conflict::Attempt);
     study::check_dataset(Some(&input.dataset), &db::dataset(db)?)?;
     if let Some(reply) = replay(db, &input)? {
-        return Ok(Applied {
-            reply,
-            finished: None,
-        });
+        return Ok(Transition::Replay(reply));
     }
     let mut run = load(db, false)?
         .filter(|run| run.id == input.run && run.state.revision == input.revision)
@@ -1088,6 +1101,7 @@ pub fn apply(
     let day = learning::day_at(now)?;
     let mut finished = None;
     let mut graded_play = false;
+    let mut assessment = None;
     let next = run.state.index + usize::from(matches!(action, Action::Advance));
     let valid = matches!(action, Action::Leave)
         || run.day == day
@@ -1161,20 +1175,16 @@ pub fn apply(
                 Action::Reveal => AnswerAction::Reveal,
                 _ => unreachable!("assessment is an answer"),
             };
-            assess(
-                db,
-                Assessment {
-                    attempt,
-                    work: step.target.then_some(run.work),
-                    card: content.card.clone(),
-                    version: content.version.clone(),
-                    day: run.day.clone(),
-                    answers: content.answers.clone(),
-                    action: answer_action,
-                    rating: rating(correct),
-                },
-                now,
-            )?;
+            assessment = Some(Assessment {
+                attempt,
+                work: step.target.then_some(run.work),
+                card: content.card.clone(),
+                version: content.version.clone(),
+                day: run.day.clone(),
+                answers: content.answers.clone(),
+                action: answer_action,
+                rating: rating(correct),
+            });
             run.assessment = Some(attempt);
             graded_play = matches!(action, Action::Play { .. });
         }
@@ -1196,6 +1206,57 @@ pub fn apply(
             finished = Some((run.work, effects.target_answered));
             run.settled = true;
         }
+    }
+    Ok(Transition::Pending(PendingTransition {
+        input,
+        run,
+        action,
+        graded_play,
+        assessment,
+        finished,
+    }))
+}
+
+/// Complete the Study projection and immutable receipt in the same transaction
+/// as the coordinator's accepted Learning and Queue effects.
+pub fn finalize(
+    db: &Connection,
+    pending: PendingTransition,
+    repeat: Option<study::RepeatDisposition>,
+) -> Result<Applied> {
+    ensure!(
+        !db.is_autocommit(),
+        "Opening finalization requires the application transaction"
+    );
+    let PendingTransition {
+        input,
+        run,
+        action,
+        graded_play,
+        assessment,
+        finished,
+    } = pending;
+    match (assessment, repeat) {
+        (Some(assessment), Some(repeat)) => {
+            let receipt = study::AnswerReceipt::Versioned {
+                v1: study::AnswerResultV1 {
+                    feedback_title: None,
+                    action: assessment.action,
+                    rating: assessment.rating,
+                    repeat,
+                    answers: assessment.answers,
+                },
+            };
+            ensure!(
+                db.execute(
+                    "UPDATE attempts SET result=?2 WHERE id=?1 AND result IS NULL",
+                    (assessment.attempt, serde_json::to_string(&receipt)?),
+                )? == 1,
+                Conflict::Attempt
+            );
+        }
+        (None, None) => {}
+        _ => anyhow::bail!("Opening transition requires an outcome for its assessment"),
     }
     db.execute(
         "UPDATE opening_session_run SET state=?2,assessment=?3,settled=?4,

@@ -1,6 +1,6 @@
 import { useCallback } from "react";
 import { retryOpeningCleanup, settleOpeningJournal, useOpeningJournal } from "./opening_journal.js";
-import { api } from "./api.js";
+import { commandAttempt } from "./api.js";
 
 export function repertoirePath({ id, color }) {
   return "openings/repertoires/" + encodeURIComponent(id) + "/" + encodeURIComponent(color);
@@ -48,7 +48,7 @@ export async function deliverRename(entry) {
     localStorage.setItem(key, serialized);
     window.dispatchEvent(new Event(event));
   });
-  const result = await api(repertoirePath(entry), command, undefined, { requireJson: true });
+  const result = await commandAttempt(repertoirePath(entry), command);
   const named = ["saved", "changed"].includes(result?.status);
   if (named ? typeof result.name !== "string" || !Number.isSafeInteger(result.revision)
     : !["unavailable", "invalid"].includes(result?.status)) {

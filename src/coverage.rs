@@ -15,8 +15,8 @@ pub struct Scan {
     pub color: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
-    // An admission fence for variant scans. The report ID already binds the
-    // authoritative dataset, and the forecast worker does not consume it.
+    // An admission fence for browser scans. The report ID binds the actual
+    // dataset, and the forecast worker does not consume this request field.
     #[serde(default, skip_serializing)]
     dataset: Option<String>,
     pub(crate) route: chess::Route,
@@ -207,6 +207,35 @@ fn scan_metadata(db: &Connection, id: &str) -> Result<(Scan, i64)> {
     Ok((serde_json::from_str(&request)?, rev))
 }
 
+fn base_report_id(dataset: &str, revision: i64, scan: &Scan) -> Result<String> {
+    Ok(chess::id(&[
+        CURRENT_MODEL,
+        dataset,
+        &revision.to_string(),
+        &serde_json::to_string(scan)?,
+    ]))
+}
+
+pub(crate) fn check_command_dataset(
+    db: &Connection,
+    expected: Option<&str>,
+    report: &str,
+) -> Result<String> {
+    let dataset = crate::db::dataset(db)?;
+    if let Some(expected) = expected {
+        ensure!(dataset == expected, crate::db::DatasetMismatch);
+    } else {
+        // Older browser journals did not carry a dataset. The original base
+        // report identity attests its origin, including after a database copy.
+        let (scan, revision) = scan_metadata(db, report).map_err(|_| crate::db::DatasetMismatch)?;
+        ensure!(
+            scan.variant.is_none() && base_report_id(&dataset, revision, &scan)? == report,
+            crate::db::DatasetMismatch
+        );
+    }
+    Ok(dataset)
+}
+
 pub(crate) fn fresh(db: &Connection, id: &str, scan: &Scan, rev: i64) -> Result<bool> {
     let Some(variant) = &scan.variant else {
         return Ok(revision(db, &scan.repertoire)? == rev);
@@ -272,6 +301,11 @@ fn page_view(db: &Connection, id: &str, offset: usize) -> Result<Value> {
     if let Some(variant) = &scan.variant {
         header["variant_name"] = json!(crate::opening_variants::name(db, variant)?);
     }
+    let dataset = crate::db::dataset(db)?;
+    if scan.variant.is_none() && base_report_id(&dataset, rev, &scan)? == id {
+        header["verified_dataset"] = json!(dataset);
+    }
+    header["dataset"] = json!(dataset);
     header["id"] = json!(id);
     header["scan"] = serde_json::to_value(scan)?;
     header["gaps"] = serde_json::to_value(gaps)?;
@@ -300,27 +334,59 @@ fn studied_coverage(db: &Connection, id: &str) -> Result<f64> {
         .sum())
 }
 
-pub async fn read(database: std::path::PathBuf, id: String, page: Page) -> ViewResult {
-    crate::optional_read::read(optional_read::Reader::Coverage, database, move |c| {
-        let tx = c.transaction()?;
-        let mut view = page_view(&tx, &id, page.offset)?;
-        if view["scan"]["variant"].is_null() {
-            view["studied"] = json!(studied_coverage(&tx, &id)?);
+fn allow_gap_page_reads(db: &Connection) {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name: "metadata",
+            column_name: "dataset",
         }
-        Ok(view)
-    })
-    .await
-    .map(crate::application::json_view)
-    .map_err(crate::ApiError)
+        | AuthAction::Read {
+            table_name: "coverage_report",
+            column_name: "id" | "request" | "revision",
+        }
+        | AuthAction::Read {
+            table_name: "coverage_view",
+            column_name: "report_id" | "header" | "model_id",
+        }
+        | AuthAction::Read {
+            table_name: "coverage_gap_page",
+            column_name: "report_id" | "page" | "gaps",
+        }
+        | AuthAction::Read {
+            table_name: "coverage_variant_report",
+            column_name: "report" | "variant" | "base_lines" | "variant_revision",
+        }
+        | AuthAction::Read {
+            table_name: "opening_variant",
+            column_name: "id" | "base" | "color" | "name" | "revision",
+        }
+        | AuthAction::Read {
+            table_name: "coverage_revision" | "opening_line_revision",
+            column_name: "repertoire" | "revision",
+        }
+        | AuthAction::Read {
+            table_name: "repertoire_choices",
+            column_name: "repertoire_id" | "color",
+        }
+        | AuthAction::Function {
+            function_name: "coalesce",
+        }
+        | AuthAction::Select
+        | AuthAction::Transaction { .. } => Authorization::Allow,
+        _ => Authorization::Deny,
+    }));
 }
 
 pub async fn gaps(database: std::path::PathBuf, id: String, page: Page) -> ViewResult {
     crate::optional_read::read(optional_read::Reader::CoverageGaps, database, move |c| {
+        allow_gap_page_reads(c);
         let tx = c.transaction()?;
         page_view(&tx, &id, page.offset)
     })
     .await
-    .map(crate::application::json_view)
+    .map(crate::json_view::json_view)
     .map_err(crate::ApiError)
 }
 
@@ -336,7 +402,7 @@ pub async fn studied(database: std::path::PathBuf, id: String) -> ViewResult {
         Ok(json!({"id":id,"studied":studied_coverage(&tx, &id)?}))
     })
     .await
-    .map(crate::application::json_view)
+    .map(crate::json_view::json_view)
     .map_err(crate::ApiError)
 }
 
@@ -358,6 +424,7 @@ pub fn recorded_lead_in(scan: &Scan, gap: &Gap) -> chess::Route {
 #[derive(Deserialize)]
 pub struct Apply {
     command: String,
+    dataset: Option<String>,
 }
 
 pub async fn apply(
@@ -370,47 +437,60 @@ pub async fn apply(
     let permit = APPLY
         .try_acquire()
         .map_err(|_| ApiError(crate::writer::Unavailable.into()))?;
-    let reply = tokio::task::spawn_blocking(move || -> Result<Value> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let reply = crate::dispatch_before(deadline, move || -> Result<Value> {
         let _permit = permit;
         ensure!(
             input.command.len() == 36 && input.command.is_ascii(),
             "Invalid apply command"
         );
-        let mut db = Database::read(&database)?;
-        let tx = db.transaction()?;
-        let prior: Option<(String,usize)> = tx.query_row(
-            "SELECT a.report,i.card_count FROM applied_forecast a JOIN coverage_rank_input i ON i.report_id=a.report WHERE command=?1",
-            [&input.command], |row| Ok((row.get(0)?,row.get(1)?))
-        ).optional()?;
-        if let Some((prior,count))=prior {
-            ensure!(prior == id, "Apply identity already used");
-            return Ok(json!({"id":id,"command":input.command,"cards":count}));
-        }
-        let (scan,rev)=scan_metadata(&tx,&id)?;
-        ensure!(scan.variant.is_none(), "Variant coverage does not publish a Study order.");
-        let (model,reach):(String,String)=tx.query_row(
-            "SELECT v.model_id,i.reach FROM coverage_view v JOIN coverage_rank_input i USING(report_id) WHERE report_id=?1",
-            [&id],|row| Ok((row.get(0)?,row.get(1)?)))?;
-        ensure!(serde_json::from_str::<ForecastModel>(&model)?.is_current(), SupersededModel);
-        ensure!(revision(&tx,&scan.repertoire)?==rev,crate::catalog::Stale);
-        let reach: HashMap<String,f64>=serde_json::from_str(&reach)?;
-        let reply=json!({"id":id,"command":input.command,"cards":reach.len()});
-        let order=crate::opening_rank::StagedOrder::prepare(&tx,&id,&reach)?;
-        tx.commit()?;
-        let bank = order.stage(&writer)?;
-        writer.background(move |c| {
+        let shutdown = writer.stopping();
+        let stopped = move || std::time::Instant::now() >= deadline || *shutdown.borrow();
+        ensure!(!stopped(), crate::writer::Unavailable);
+        let prepared = (|| {
+            let mut db = Database::read_with_busy_timeout(&database, std::time::Duration::ZERO)?;
+            let interrupt = stopped.clone();
+            db.progress_handler(1000, Some(interrupt));
+            let tx = db.transaction()?;
+            let dataset = check_command_dataset(&tx, input.dataset.as_deref(), &id)?;
+            let prior: Option<(String, usize)> = tx.query_row(
+                "SELECT a.report,i.card_count FROM applied_forecast a JOIN coverage_rank_input i ON i.report_id=a.report WHERE command=?1",
+                [&input.command],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            if let Some((prior, count)) = prior {
+                ensure!(prior == id, "Apply identity already used");
+                return Ok(Err(json!({"id":id,"command":input.command,"cards":count})));
+            }
+            let (scan, revision) = scan_metadata(&tx, &id)?;
+            ensure!(scan.variant.is_none(), "Variant coverage does not publish a Study order.");
+            let (model, reach): (String, String) = tx.query_row(
+                "SELECT v.model_id,i.reach FROM coverage_view v JOIN coverage_rank_input i USING(report_id) WHERE report_id=?1",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            ensure!(serde_json::from_str::<ForecastModel>(&model)?.is_current(), SupersededModel);
+            ensure!(self::revision(&tx, &scan.repertoire)? == revision, crate::catalog::Stale);
+            let reach: HashMap<String, f64> = serde_json::from_str(&reach)?;
+            let reply = json!({"id":id,"command":input.command,"cards":reach.len()});
+            let order = crate::opening_rank::StagedOrder::prepare_until(&tx, &id, &reach, &stopped)?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(Ok((scan.repertoire, revision, order, reply, dataset)))
+        })();
+        ensure!(!stopped(), crate::writer::Unavailable);
+        let (repertoire, rev, order, reply, dataset) = match prepared? {
+            Ok(plan) => plan,
+            Err(prior) => return Ok(prior),
+        };
+        let staged = order.stage(&writer, deadline, &dataset)?;
+        writer.background_until(deadline, move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            crate::db::check_dataset(&tx, &dataset)?;
             ensure!(
-                revision(&tx, &scan.repertoire)? == rev,
+                revision(&tx, &repertoire)? == rev,
                 crate::catalog::Stale
             );
-            ensure!(
-                tx.execute(
-                    "UPDATE forecast_order_state SET bank=?1 WHERE singleton=1 AND bank<>?1",
-                    [bank],
-                )? == 1,
-                "Opening order changed during Apply"
-            );
+            staged.publish(&tx)?;
             tx.execute(
                 "INSERT INTO applied_forecast VALUES(?1,?2)",
                 (&input.command, &id),
@@ -420,9 +500,7 @@ pub async fn apply(
         })?;
         Ok(reply)
     })
-    .await
-    .map_err(|e| ApiError(e.into()))?
-    .map_err(ApiError)?;
+    .await?;
     Ok(Json(reply))
 }
 
@@ -432,10 +510,49 @@ mod tests {
     use axum::{body::to_bytes, response::IntoResponse};
 
     #[test]
-    fn coverage_pages_do_not_read_learning_or_forecast_and_summary_is_current() -> Result<()> {
-        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    fn predecessor_report_proves_only_its_original_dataset() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let db = Database::init(&directory.path().join("views.sqlite"))?;
+        let original = Database::init(&directory.path().join("original.sqlite"))?;
+        let replacement = Database::init(&directory.path().join("replacement.sqlite"))?;
+        let dataset = crate::db::dataset(&original)?;
+        let wrong_dataset = crate::db::dataset(&replacement)?;
+        assert_ne!(dataset, wrong_dataset);
+        let scan = Scan {
+            repertoire: "copied-repertoire".into(),
+            color: "white".into(),
+            variant: None,
+            dataset: None,
+            route: chess::parse_gap_pgn("1. e4 *")?.main,
+            through: 10,
+        };
+        let revision = 3;
+        let id = base_report_id(&dataset, revision, &scan)?;
+        let snapshot = serde_json::to_string(&scan)?;
+        for db in [&original, &replacement] {
+            db.execute(
+                "INSERT INTO coverage_report VALUES(?1,?2,?3,?4,'{}')",
+                (&id, &scan.repertoire, revision, &snapshot),
+            )?;
+        }
+        assert_eq!(check_command_dataset(&original, None, &id)?, dataset);
+        assert!(
+            check_command_dataset(&replacement, None, &id)
+                .unwrap_err()
+                .is::<crate::db::DatasetMismatch>()
+        );
+        assert!(
+            check_command_dataset(&replacement, Some(&dataset), &id)
+                .unwrap_err()
+                .is::<crate::db::DatasetMismatch>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn coverage_pages_do_not_read_learning_or_forecast_and_summary_is_current() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("views.sqlite");
+        let db = Database::init(&database)?;
         let scan = Scan {
             variant: None,
             dataset: None,
@@ -474,31 +591,19 @@ mod tests {
             ),
         )?;
         backfill_views(&db)?;
-        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read {
-                table_name: "learning",
-                ..
-            }
-            | AuthAction::Read {
-                table_name: "coverage_report",
-                column_name: "report",
-            }
-            | AuthAction::Read {
-                table_name: "coverage_view",
-                column_name: "studied_input",
-            } => Authorization::Deny,
-            _ => Authorization::Allow,
-        }));
+        let gap_reader = Database::read(&database)?;
+        allow_gap_page_reads(&gap_reader);
         for (offset, length) in [(0, 30), (29, 30), (60, 5), (65, 0)] {
-            let page = page_view(&db, "fixture", offset)?;
+            let page = page_view(&gap_reader, "fixture", offset)?;
             let gaps = page["gaps"].as_array().unwrap();
             assert_eq!(gaps.len(), length);
             for (index, gap) in gaps.iter().enumerate() {
                 assert_eq!(gap["fen"], (offset + index).to_string());
             }
         }
-        assert_eq!(selected(&db, "fixture", 64)?.2.fen, "64");
-        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(selected(&gap_reader, "fixture", 64)?.2.fen, "64");
+        // The old combined route made this read before returning the page.
+        assert!(studied_coverage(&gap_reader, "fixture").is_err());
         assert_eq!(studied_coverage(&db, "fixture")?, 0.0);
         for card in ["first", "second", "unrelated"] {
             db.execute(
@@ -557,7 +662,7 @@ mod tests {
         })?;
         let mut report = json!({
             "gaps": [{"fen":chess::fen(&gap), "moves":["e2e4","e7e5"],"probability":1.0}],
-            "reach": {card: 1.0}, "paths":[], "ended":0., "conflict":0., "unresolved":0.
+            "reach": {card.clone(): 1.0}, "paths":[], "ended":0., "conflict":0., "unresolved":0.
         });
         for id in ["old", "new"] {
             if id == "new" {
@@ -580,6 +685,44 @@ mod tests {
         let accepted = "11111111-1111-4111-8111-111111111111";
         let next = "22222222-2222-4222-8222-222222222222";
         c.execute("INSERT INTO applied_forecast VALUES (?1,'old')", [accepted])?;
+        let dataset = crate::db::dataset(&c)?;
+        let wrong = Database::init(&directory.path().join("wrong.sqlite3"))?;
+        wrong.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES(?1,'tactic','Copied row','white',?2,?1,'[]')",
+            (&card, chess::fen(&start)),
+        )?;
+        assert_eq!(
+            wrong.execute(
+                "UPDATE prepared_queue SET rank_a=7 WHERE card_id=?1",
+                [&card]
+            )?,
+            1
+        );
+        let wrong_writes = wrong.total_changes();
+        let wrong_writer = crate::writer::Writer::start(wrong, None)?;
+        let error = apply(
+            database.clone(),
+            wrong_writer.clone(),
+            "new".into(),
+            Apply {
+                dataset: Some(dataset.clone()),
+                command: next.into(),
+            },
+        )
+        .await
+        .expect_err("a mismatched writer staged Coverage ranks");
+        assert!(error.0.is::<crate::db::DatasetMismatch>(), "{:#}", error.0);
+        let after = wrong_writer
+            .submit_before(
+                false,
+                std::time::Instant::now() + std::time::Duration::from_secs(2),
+                None,
+                |db| Ok(db.total_changes()),
+            )?
+            .wait()
+            .await?;
+        assert_eq!(after, wrong_writes);
         let app = std::sync::Arc::new(crate::Runtime::new(
             database.clone(),
             crate::writer::Writer::start(c, None)?,
@@ -590,12 +733,13 @@ mod tests {
                 State(axum::extract::FromRef::from_ref(&app)),
                 Path(id.into()),
                 Json(Apply {
+                    dataset: Some(dataset.clone()),
                     command: command.into(),
                 }),
             )
         };
         for (id, superseded) in [("old", true), ("new", false)] {
-            let response = crate::http_analysis::coverage_report(
+            let response = crate::http_analysis::coverage_gaps(
                 State(axum::extract::FromRef::from_ref(&app)),
                 Path(id.into()),
                 axum::extract::Query(Page::default()),
@@ -626,7 +770,7 @@ mod tests {
         )
         .await
         .map_err(|error| error.0)?;
-        let save = json!({"draft":draft,"command":preview["command"]});
+        let save = json!({"draft":draft,"command":preview["command"],"dataset":dataset});
         let submit = || {
             crate::http_analysis::save_gap(
                 State(axum::extract::FromRef::from_ref(&app)),

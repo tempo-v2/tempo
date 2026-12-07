@@ -4018,6 +4018,7 @@ mod tests {
                     [],
                 )?;
                 let overlapping = db.last_insert_rowid();
+                crate::game_payload_store::create_legacy(&db, "overlap", crate::game_payload_store::Kind::Detector, 0)?;
                 crate::game_pipeline::seal_detector(&mut db, overlapping, game_id, "overlap")?;
                 drop(db);
                 db = Database::init(&path)?;

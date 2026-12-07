@@ -218,7 +218,11 @@ impl Edit {
             .ok_or_else(|| Rejected::Superseded.into())
     }
 
-    pub(crate) fn prepare_or_replay(self, db: &Connection) -> Result<RouteEditDelivery> {
+    pub(crate) fn prepare_or_replay(
+        self,
+        db: &Connection,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<RouteEditDelivery> {
         let snapshot = db.unchecked_transaction()?;
         ensure!(db::dataset(&snapshot)? == self.dataset, Rejected::OtherDataset);
         let command = self.command_id("saved-line-route-edit-v2")?;
@@ -230,10 +234,15 @@ impl Edit {
             )?;
             return Ok(RouteEditDelivery::Replay(route_edit_receipt(receipt, scope)));
         }
-        Ok(RouteEditDelivery::Prepared(self.prepare_route(&snapshot)?))
+        Ok(RouteEditDelivery::Prepared(self.prepare_route_until(&snapshot, stopped)?))
     }
 
-    pub fn prepare_route(self, db: &Connection) -> Result<Prepared> {
+    #[cfg(test)]
+    fn prepare_route(self, db: &Connection) -> Result<Prepared> {
+        self.prepare_route_until(db, &|| false)
+    }
+
+    fn prepare_route_until(self, db: &Connection, stopped: &dyn Fn() -> bool) -> Result<Prepared> {
         ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
         let command = self.command_id("saved-line-route-edit-v2")?;
         let (repertoire, name, color, route, start_at) = db
@@ -264,10 +273,10 @@ impl Edit {
             self.moves.get(..input.start_at) == input.route.moves.get(..input.start_at),
             Rejected::Invalid("Keep the starting moves of this continuation.".into())
         );
-        reject_reply_change(&input, &self.moves)?;
-        let old = catalog::prepare_opening(&input)?;
+        reject_reply_change(&input, &self.moves, stopped)?;
+        let old = catalog::prepare_opening_until(&input, stopped)?;
         input.route.moves = self.moves;
-        let next = catalog::prepare_opening(&input)
+        let next = catalog::prepare_opening_until(&input, stopped)
             .map_err(|problem| Rejected::Invalid(problem.to_string()))?;
         let replies: BTreeMap<_, _> = next
             .cards
@@ -276,6 +285,7 @@ impl Edit {
             .collect();
         let mut removed = BTreeSet::new();
         for card in &old.cards {
+            ensure!(!stopped(), crate::writer::Unavailable);
             let id = card.id(&repertoire);
             match replies.get(card.position.as_str()) {
                 Some(reply) if reply != &id => {
@@ -302,9 +312,14 @@ impl Edit {
     }
 }
 
-fn reject_reply_change(input: &catalog::OpeningInput, proposed: &[String]) -> Result<()> {
+fn reject_reply_change(
+    input: &catalog::OpeningInput,
+    proposed: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
     let mut board = chess::position(&input.route.fen)?;
     for (ply, (saved, played)) in input.route.moves.iter().zip(proposed).enumerate() {
+        ensure!(!stopped(), crate::writer::Unavailable);
         let saved = chess::parse_move(&board, saved)?;
         let matches = chess::parse_move(&board, played).is_ok_and(|played| played == saved);
         if !matches {
@@ -434,6 +449,38 @@ mod tests {
             moves: moves.split_whitespace().map(str::to_string).collect(),
         }
         .prepare_route(db)
+    }
+
+    #[test]
+    fn route_edit_stops_during_saved_route_validation() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let db = db::Database::init(&files.path().join("route-edit-stop.db"))?;
+        let moves = "e2e4 e7e5 g1f3 b8c6 f1b5";
+        let line = authored(&db, "Fixture", moves, None)?;
+        let command = || -> Result<Edit> {
+            Ok(Edit {
+                dataset: db::dataset(&db)?,
+                revision: opening_replacement::revision(&db, &line)?,
+                line_id: line.clone(),
+                moves: moves.split_whitespace().map(str::to_owned).collect(),
+            })
+        };
+        let before = db.total_changes();
+        let checks = std::cell::Cell::new(0);
+        let cancelled = command()?.prepare_or_replay(&db, &|| {
+            checks.set(checks.get() + 1);
+            checks.get() == 3
+        });
+        assert!(
+            matches!(cancelled, Err(error) if error.is::<crate::writer::Unavailable>()),
+            "Saved route edit did not stop during move validation"
+        );
+        assert!(matches!(
+            command()?.prepare_or_replay(&db, &|| false)?,
+            RouteEditDelivery::Prepared(_)
+        ));
+        assert_eq!(db.total_changes(), before);
+        Ok(())
     }
 
     #[test]

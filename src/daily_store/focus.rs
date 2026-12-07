@@ -275,6 +275,14 @@ pub(super) struct FocusCard {
 
 impl Scope {
     pub(super) fn cards(&self, db: &Connection) -> Result<Vec<FocusCard>> {
+        crate::daily_plan::complete_inline(self.cards_resumable(db, &super::Quantum::default()))
+    }
+
+    pub(super) async fn cards_resumable(
+        &self,
+        db: &Connection,
+        quantum: &super::Quantum,
+    ) -> Result<Vec<FocusCard>> {
         if let Some(line) = &self.line {
             let content = db
                 .query_row(
@@ -303,60 +311,57 @@ impl Scope {
                     octet_length(c.answers)
                  FROM active_opening_position c WHERE (c.repertoire_id,c.color,c.position_id)=(?1,?2,?3)",
             )?;
-            chess::visit_route(&route, |ply, board, movement| {
-                if !complete || chess::color_name(board.turn()) != self.color {
-                    return Ok(());
-                }
-                let current = reply
-                    .query_row(
-                        (
-                            &self.repertoire,
-                            &self.color,
-                            chess::position_id(board),
-                            chess::uci(movement),
-                            remaining,
-                        ),
-                        |row| {
-                            Ok((
-                                row.get::<_, String>(0)?,
-                                row.get::<_, Option<bool>>(1)?,
-                                row.get::<_, usize>(2)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
-                let current = current
-                    .map(|(card, matching, answer_bytes)| {
-                        let matching = matching.ok_or(Preparing)?;
-                        remaining = remaining
-                            .checked_sub(answer_bytes + card.len())
-                            .ok_or(Preparing)?;
-                        Ok::<_, Preparing>((card, matching))
-                    })
-                    .transpose()?;
-                match current {
-                    Some((card, true)) => {
-                        let occurrence = occurrences.entry(card).or_insert((ply, false));
-                        if occurrence.1 {
-                            return Ok(());
-                        }
-                        if ply >= start_at
-                            || catalog::published_authorizes_prefix(
-                                db,
+            ensure!(route.moves.len() <= chess::MAX_PLIES, "invalid route length");
+            let mut board = chess::position(&route.fen)?;
+            for (ply, token) in route.moves.iter().enumerate() {
+                quantum.checkpoint().await;
+                let movement = chess::parse_move(&board, token)?;
+                if complete && chess::color_name(board.turn()) == self.color {
+                    let current = reply
+                        .query_row(
+                            (
                                 &self.repertoire,
                                 &self.color,
-                                &route.fen,
-                                &route.moves[..=ply],
-                            )?
-                        {
-                            *occurrence = (ply, true);
+                                chess::position_id(&board),
+                                chess::uci(movement),
+                                remaining.min(super::opening_pass::MAX_ANSWER_BYTES),
+                            ),
+                            |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, Option<bool>>(1)?,
+                                    row.get::<_, usize>(2)?,
+                                ))
+                            },
+                        )
+                        .optional()?;
+                    let current = current
+                        .map(|(card, matching, answer_bytes)| {
+                            let matching = matching.ok_or(Preparing)?;
+                            remaining = remaining
+                                .checked_sub(answer_bytes + card.len())
+                                .ok_or(Preparing)?;
+                            Ok::<_, Preparing>((card, matching))
+                        })
+                        .transpose()?;
+                    match current {
+                        Some((card, true)) => {
+                            let occurrence = occurrences.entry(card).or_insert((ply, false));
+                            if !occurrence.1
+                                && (ply >= start_at
+                                    || catalog::published_authorizes_prefix(
+                                        db, &self.repertoire, &self.color, &route.fen, &route.moves[..=ply],
+                                    )?)
+                            {
+                                *occurrence = (ply, true);
+                            }
                         }
+                        Some((_, false)) => complete = false,
+                        None => complete = ply < start_at,
                     }
-                    Some((_, false)) => complete = false,
-                    None => complete = ply < start_at,
                 }
-                Ok(())
-            })?;
+                board.play_unchecked(movement);
+            }
             // Keep the first authorized occurrence in route order. A card with
             // no authorized occurrence keeps its first place as a prerequisite.
             let mut ordered: Vec<_> = occurrences.into_iter().collect();
@@ -366,23 +371,29 @@ impl Scope {
                 .map(|(card, (_, teachable))| FocusCard { card, teachable })
                 .collect())
         } else {
-            let mut cards = db.prepare(
-                "SELECT id FROM active_opening_position WHERE (repertoire_id,color)=(?1,?2) ORDER BY id",
-            )?;
-            let mut rows = cards.query((&self.repertoire, &self.color))?;
+            let mut after = String::new();
             let mut result = Vec::new();
             let mut bytes = 0;
-            while let Some(row) = rows.next()? {
-                let id: String = row.get(0)?;
-                bytes += id.len() + std::mem::size_of::<String>();
-                ensure!(
-                    bytes <= super::CAPTURE_BYTES / 4,
-                    "Opening study scope exceeds its budget"
-                );
-                result.push(FocusCard {
-                    card: id,
-                    teachable: true,
-                });
+            loop {
+                quantum.checkpoint().await;
+                let page = crate::opening_catalog::daily_reads::scope_cards_after(
+                    db, &self.repertoire, &self.color, &after,
+                )?;
+                if page.is_empty() {
+                    break;
+                }
+                for (id, published) in page {
+                    after = id.clone();
+                    if !published {
+                        continue;
+                    }
+                    bytes += id.len() + std::mem::size_of::<String>();
+                    ensure!(
+                        bytes <= super::CAPTURE_BYTES / 4,
+                        "Opening study scope exceeds its budget"
+                    );
+                    result.push(FocusCard { card: id, teachable: true });
+                }
             }
             Ok(result)
         }

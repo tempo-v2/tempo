@@ -9,7 +9,15 @@ const STUDY_ORDER_FENCE_SCHEMA: i32 = 74;
 const OPENING_STUDY_FOCUS_SCHEMA: i32 = 75;
 const MOVE_GLYPH_SCHEMA: i32 = 76;
 const CANONICAL_OPENING_ROUTE_SCHEMA: i32 = 77;
-pub(crate) const SCHEMA: i32 = CANONICAL_OPENING_ROUTE_SCHEMA;
+const QUEUE_SETTINGS_REVISION_SCHEMA: i32 = 78;
+const OPENING_MISS_AUTHORITY_SCHEMA: i32 = 79;
+const GAME_UPLOAD_RECEIPT_SCHEMA: i32 = 80;
+const OPENING_WITNESS_FENCE_SCHEMA: i32 = 81;
+const GAME_PAYLOAD_SCHEMA: i32 = 82;
+// A stopped payload conversion is not a servable schema. Older binaries also
+// reject this sentinel, and no normal read depends on Games-owned state.
+const GAME_PAYLOAD_INCOMPLETE: i32 = 83;
+pub(crate) const SCHEMA: i32 = GAME_PAYLOAD_SCHEMA;
 pub(crate) const STUDY_SUMMARY_BUCKET: &str =
     "ALTER TABLE attempts ADD COLUMN summary_bucket TEXT;";
 const GAME_SOURCE_BASIS: &str = include_str!("game_source_basis.sql");
@@ -53,6 +61,12 @@ impl Database {
     }
 
     pub fn open_with_busy_timeout(path: &Path, busy_timeout: Duration) -> Result<Connection> {
+        let db = Self::open_for_migration(path, busy_timeout)?;
+        Self::require_complete_schema(&db)?;
+        Ok(db)
+    }
+
+    fn open_for_migration(path: &Path, busy_timeout: Duration) -> Result<Connection> {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         db.busy_timeout(busy_timeout)?;
         Self::configure_connection_policies(&db)?;
@@ -71,7 +85,16 @@ impl Database {
         let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(busy_timeout)?;
         Self::configure_connection_policies(&db)?;
+        Self::require_complete_schema(&db)?;
         Ok(db)
+    }
+
+    fn require_complete_schema(db: &Connection) -> Result<()> {
+        let version = Self::version(db)?;
+        ensure!(version != GAME_PAYLOAD_INCOMPLETE,
+            "Database migration is incomplete; stop Tempo and resume migrate-games");
+        ensure!(version <= SCHEMA, "this Tempo database requires a newer release");
+        Ok(())
     }
 
     pub fn init(path: &Path) -> Result<Connection> {
@@ -414,6 +437,22 @@ impl Database {
         if version >= CANONICAL_OPENING_ROUTE_SCHEMA {
             db.execute_batch(include_str!("canonical_opening_routes.sql"))?;
         }
+        if version >= QUEUE_SETTINGS_REVISION_SCHEMA {
+            db.execute_batch(include_str!("queue_settings_revision.sql"))?;
+        }
+        if version >= OPENING_MISS_AUTHORITY_SCHEMA {
+            db.execute_batch(include_str!("opening_miss_authority.sql"))?;
+        }
+        if version >= GAME_UPLOAD_RECEIPT_SCHEMA {
+            db.execute_batch(include_str!("game_upload_receipt.sql"))?;
+        }
+        if version >= OPENING_WITNESS_FENCE_SCHEMA {
+            db.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
+        }
+        if version >= GAME_PAYLOAD_SCHEMA {
+            db.execute_batch(include_str!("game_payload_store.sql"))?;
+            db.execute("UPDATE game_payload_migration SET ready=1 WHERE singleton=1", [])?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -425,14 +464,14 @@ impl Database {
 
     /// The caller holds the same exclusive file lock as the running service.
     pub fn migrate_games(path: &Path) -> Result<()> {
-        let mut db = Self::open(path)?;
+        let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
         ensure!(
-            version <= SCHEMA,
+            version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if version == SCHEMA {
-            return Ok(());
+        if version == SCHEMA || version == GAME_PAYLOAD_INCOMPLETE {
+            return crate::game_payload_migration::complete(&mut db, path, SCHEMA);
         }
         if version >= 7 {
             // The ordinal cursor changes job interpretation, not the table layout.
@@ -659,10 +698,27 @@ impl Database {
             if version < MOVE_GLYPH_SCHEMA {
                 tx.execute_batch(include_str!("move_glyphs.sql"))?;
             }
-            tx.execute_batch(include_str!("canonical_opening_routes.sql"))?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            if version < CANONICAL_OPENING_ROUTE_SCHEMA {
+                tx.execute_batch(include_str!("canonical_opening_routes.sql"))?;
+            }
+            if version < QUEUE_SETTINGS_REVISION_SCHEMA {
+                tx.execute_batch(include_str!("queue_settings_revision.sql"))?;
+            }
+            if version < OPENING_MISS_AUTHORITY_SCHEMA {
+                tx.execute_batch(include_str!("opening_miss_authority.sql"))?;
+            }
+            if version < GAME_UPLOAD_RECEIPT_SCHEMA {
+                tx.execute_batch(include_str!("game_upload_receipt.sql"))?;
+            }
+            if version < OPENING_WITNESS_FENCE_SCHEMA {
+                tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
+            }
+            if version < GAME_PAYLOAD_SCHEMA {
+                tx.execute_batch(include_str!("game_payload_store.sql"))?;
+            }
+            tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
-            return Ok(());
+            return crate::game_payload_migration::complete(&mut db, path, SCHEMA);
         }
         // Replace the referenced parent table without cascading child rows.
         // Check the complete replacement before committing the upgrade.
@@ -772,10 +828,15 @@ impl Database {
         tx.execute_batch(include_str!("opening_study_focus.sql"))?;
         tx.execute_batch(include_str!("move_glyphs.sql"))?;
         tx.execute_batch(include_str!("canonical_opening_routes.sql"))?;
-        tx.pragma_update(None, "user_version", SCHEMA)?;
+        tx.execute_batch(include_str!("queue_settings_revision.sql"))?;
+        tx.execute_batch(include_str!("opening_miss_authority.sql"))?;
+        tx.execute_batch(include_str!("game_upload_receipt.sql"))?;
+        tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
+        tx.execute_batch(include_str!("game_payload_store.sql"))?;
+        tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
-        Ok(())
+        crate::game_payload_migration::complete(&mut db, path, SCHEMA)
     }
 
     fn configure(db: &Connection) -> Result<()> {

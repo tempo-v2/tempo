@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, readView } from "./api.js";
+import { commandAttempt, readView } from "./api.js";
 
 const maximumNoteBytes = 4096;
 const requestPattern = /^[a-f0-9]{32}$/;
@@ -122,7 +122,7 @@ export function PositionNote({ address, onClose, onOpenGame }) {
         sessionStorage.setItem(key, JSON.stringify(payload));
         setSaved(payload);
       }
-      const result = decodeNote(await api(notePath(note), payload, undefined, { requireJson: true }), note);
+      const result = decodeNote(await commandAttempt(notePath(note), payload), note);
       if (result.revision !== payload.revision + 1 || result.text !== payload.text) {
         throw new Error("The position note response did not confirm the save. Retry.");
       }

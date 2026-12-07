@@ -114,10 +114,11 @@ async fn games_archive_and_comparison_progress_during_held_and_failed_book_captu
     let recovery = recovery.context("Book recovery did not start")?;
     let archive_and_compare = async |opponent: &str| -> Result<()> {
         let upload_deadline = Instant::now() + Duration::from_secs(3);
+        let request = format!("00000000-0000-4000-8000-{:012x}", rand::random::<u64>() & 0xffffffffffff);
         let job: Value = loop {
             let response = client
                 .post(url("games/uploads"))
-                .json(&json!({"username":"Learner", "pgn":pgn(opponent)}))
+                .json(&json!({"dataset":dataset,"request":request,"username":"Learner","pgn":pgn(opponent)}))
                 .send()
                 .await?;
             if response.status() == StatusCode::SERVICE_UNAVAILABLE

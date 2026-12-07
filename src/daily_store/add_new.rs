@@ -3,12 +3,12 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-const PENDING_LIMIT: usize = 8;
+const PENDING_LIMIT_PER_KIND: usize = 8;
 const REQUEST_LIFETIME: i64 = 60;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Kind {
+pub(super) enum Kind {
     Opening,
     Tactic,
 }
@@ -128,11 +128,17 @@ pub fn submit(db: &mut Connection, command: Command, now: i64) -> Result<Reply> 
             |row| row.get::<_, bool>(0),
         )?;
     if !slot_remains {
+        // Independent lanes retain eight pending requests each. The partial
+        // day index visits at most sixteen current-day requests; settled
+        // receipts and earlier days do not enter this admission budget.
         let pending: usize = tx.query_row(
-            "SELECT count(*) FROM (SELECT 1 FROM study_add_new WHERE day=?1 AND outcome IS NULL LIMIT ?2)",
-            (&command.day, PENDING_LIMIT), |row| row.get(0),
+            "SELECT count(*) FROM (
+                SELECT 1 FROM study_add_new INDEXED BY study_add_new_pending
+                WHERE day=?1 AND outcome IS NULL AND kind=?2 LIMIT ?3
+             )",
+            (&command.day, command.kind.name(), PENDING_LIMIT_PER_KIND), |row| row.get(0),
         )?;
-        ensure!(pending < PENDING_LIMIT, crate::writer::Unavailable);
+        ensure!(pending < PENDING_LIMIT_PER_KIND, crate::writer::Unavailable);
     }
     let outcome = slot_remains.then_some("added");
     let added = slot_remains.then_some(0);
@@ -174,14 +180,33 @@ fn finish(db: &Connection, request: &str, outcome: &str, added: Option<usize>) -
     Ok(())
 }
 
-pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> Result<bool> {
+pub(super) async fn turn(
+    db: &Connection,
+    preparation: Preparation<'_>,
+    now: i64,
+    kind: Kind,
+    quantum: &Quantum,
+) -> Result<bool> {
     let deadline = Instant::now() + READ_BUDGET;
+    let today = day_at(now)?;
     let tx = db.unchecked_transaction()?;
+    // The opening lane also settles requests outside the current day. The
+    // tactic lane seeks directly to today's inbox, with at most twice
+    // PENDING_LIMIT_PER_KIND same-day requests admitted across the two kinds.
+    let inbox = match kind {
+        Kind::Opening => "SELECT request,day,kind,quantity,expires,opening_focus
+             FROM study_add_new INDEXED BY study_add_new_pending
+             WHERE outcome IS NULL AND (day<>?1 OR kind=?2)
+             ORDER BY day,expires,rowid LIMIT 1",
+        Kind::Tactic => "SELECT request,day,kind,quantity,expires,opening_focus
+             FROM study_add_new INDEXED BY study_add_new_pending
+             WHERE outcome IS NULL AND day=?1 AND kind=?2
+             ORDER BY day,expires,rowid LIMIT 1",
+    };
     let Some(request) = tx
         .query_row(
-            "SELECT request,day,kind,quantity,expires,opening_focus FROM study_add_new
-         WHERE outcome IS NULL ORDER BY day,expires,rowid LIMIT 1",
-            [],
+            inbox,
+            (&today, kind.name()),
             |row| {
                 Ok(Pending {
                     request: row.get(0)?,
@@ -197,7 +222,6 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
     else {
         return Ok(false);
     };
-    let today = day_at(now)?;
     if request.day != today || request.expires <= now {
         let outcome = if request.day != today {
             "expired"
@@ -205,9 +229,9 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
             "unavailable"
         };
         tx.commit()?;
-        preparation.write(deadline, move |db| {
+        preparation.write_resumable(deadline, move |db| {
             finish(db, &request.request, outcome, None)
-        })?;
+        }).await?;
         return Ok(true);
     }
     let Some(day) = day(&tx, &today)? else {
@@ -221,9 +245,9 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
         && (request.quantity != 1 || !super::focus::owns_request(&tx, &request.day, focus)?)
     {
         tx.commit()?;
-        preparation.write(deadline, move |db| {
+        preparation.write_resumable(deadline, move |db| {
             finish(db, &request.request, "unavailable", None)
-        })?;
+        }).await?;
         return Ok(true);
     }
     let opening = request.kind == "opening";
@@ -234,9 +258,9 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
         } else {
             "paused"
         };
-        preparation.write(deadline, move |db| {
+        preparation.write_resumable(deadline, move |db| {
             finish(db, &request.request, outcome, None)
-        })?;
+        }).await?;
         return Ok(true);
     }
 
@@ -250,7 +274,7 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
         && old_limit > used
     {
         tx.commit()?;
-        return preparation.write(deadline, move |db| {
+        return preparation.write_resumable(deadline, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             let now = Utc::now().timestamp();
             if now >= request.expires || day_at(now)? != request.day {
@@ -268,7 +292,7 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
             }
             tx.commit()?;
             Ok(true)
-        });
+        }).await;
     }
     let baseline = old_limit.max(used);
     let ceiling = baseline
@@ -279,13 +303,18 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
         proposed.opening_limit = ceiling;
         let stopped = || preparation.stopped(deadline);
         if request.opening_focus.is_some() {
-            let input = super::opening_rows(&tx, &proposed, &clock)?.compile(stopped)?;
+            let checkpoint = async || {
+                quantum.checkpoint().await;
+                stopped()
+            };
+            let input = capture_opening_rows(&tx, &proposed, &clock, &checkpoint, quantum).await?
+                .compile_resumable(&checkpoint, stopped).await?;
             let draft = input
-                .draft_until(clock.openings, &[], input.source(&proposed), &[], stopped)
+                .draft_resumable(clock.openings, &[], input.source(&proposed), &[], checkpoint).await
                 .context(crate::daily_openings::OpeningProjectionExpired)?;
             (draft, None)
         } else {
-            let extension = priority::extended_draft(&tx, &proposed, &clock, stopped)?;
+            let extension = priority::extended_draft(&tx, &proposed, &clock, stopped, quantum).await?;
             (
                 extension.draft,
                 (clock.priority != 0).then_some((
@@ -298,27 +327,27 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
         }
     } else {
         proposed.tactic_limit = ceiling;
-        (tactic_draft(&tx, &proposed, clock.tactics)?, None)
+        (capture_tactic_draft(&tx, &proposed, clock.tactics, quantum).await?, None)
     };
     let added = draft.selected.len().saturating_sub(baseline - used);
     tx.commit()?;
     let mut prepared_overlay = None;
     if added != 0 {
-        stage_new(preparation, &day, &mut draft, deadline)?;
+        stage_new_resumable(preparation, &day, &mut draft, deadline, true).await?;
         if let Some((prefix, through, basis, updates)) = overlay {
             prepared_overlay = Some((
-                priority::prepare_prefix(preparation, &day, draft.staged, &prefix, deadline)?,
+                priority::prepare_prefix(preparation, &day, draft.staged, &prefix, deadline).await?,
                 through,
             ));
             // Keep the completion evidence durable before any of these cards
             // can be introduced, even when the next priority turn has not run.
-            if !priority::save_updates(preparation, &basis, &updates, deadline)? {
+            if !priority::save_updates(preparation, &basis, &updates, deadline).await? {
                 return Ok(false);
             }
         }
     }
 
-    let checked = preparation.write(deadline, move |db| {
+    let checked = preparation.write_resumable(deadline, move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
         let now = Utc::now().timestamp();
         if day_at(now)? != request.day || now >= request.expires {
@@ -360,14 +389,105 @@ pub(super) fn turn(db: &Connection, preparation: Preparation<'_>, now: i64) -> R
         finish(&tx, &request.request, "added", Some(added))?;
         tx.commit()?;
         Ok(true)
-    })?;
+    }).await?;
     Ok(checked)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{catalog, queue_store, review, study::Next};
+    use crate::{catalog, chess, queue_store, review, study::Next};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unavailable_opening_add_new_does_not_block_tactic_add_new() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("add-new-fairness.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let day = day_at(now)?;
+        let dataset = db::dataset(&db)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0", [])?;
+        catalog::save_opening(&db, &serde_json::from_value(json!({
+            "name":"Unavailable route","color":"white","route":{"fen":"","moves":["e2e4"]}
+        }))?, None)?;
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('new-tactic','tactic','New tactic','white',?1,'new-tactic',json_array('e2e4'))",
+            [chess::fen(&chess::position("")?)],
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        // The published route still exists but its reply exceeds the Catalog
+        // intake envelope. Opening Add New retries without settling its receipt.
+        db.execute(
+            "UPDATE cards SET answers=json_array(?1) WHERE kind='opening'",
+            ["x".repeat(catalog::MAX_PUBLISHED_ROUTE_BYTES + 1)],
+        )?;
+        let openings: Vec<_> = (1..=PENDING_LIMIT_PER_KIND)
+            .map(|index| format!("{index:032x}"))
+            .collect();
+        let tactic = "78000000000000000000000000000001";
+        let command = |request: &str, kind| {
+            serde_json::from_value(json!({
+                "request":request,"day":day,"dataset":dataset,"kind":kind,"quantity":1
+            }))
+        };
+        for opening in &openings {
+            assert!(matches!(submit(&mut db, command(opening, "opening")?, now)?, Reply::Pending));
+        }
+        let excess = "78000000000000000000000000000002";
+        assert!(submit(&mut db, command(excess, "opening")?, now)
+            .err().unwrap().is::<crate::writer::Unavailable>());
+        assert!(matches!(status(&db, excess, &dataset)?, Reply::Missing));
+        assert!(matches!(submit(&mut db, command(&openings[0], "opening")?, now)?, Reply::Pending));
+        assert!(matches!(submit(&mut db, command(tactic, "tactic")?, now)?, Reply::Pending));
+        let opening_request = |db: &Connection, request: &str| -> rusqlite::Result<String> {
+            db.query_row(
+                "SELECT json_array(day,kind,quantity,expires,opening_focus,outcome,added)
+                 FROM study_add_new WHERE request=?1",
+                [request],
+                |row| row.get(0),
+            )
+        };
+        let original_opening_requests = openings.iter()
+            .map(|opening| opening_request(&db, opening))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let started = Instant::now();
+        let worker = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || run(&path, writer, shutdown)
+        });
+        let observed = async {
+            let read = Database::read(&path)?;
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if matches!(status(&read, tactic, &dataset)?, Reply::Added { added: 1 }) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.context("The unavailable opening request blocked the tactic allocation")??;
+            let latency = started.elapsed();
+            assert!(latency <= Duration::from_secs(1), "Tactic allocation took {latency:?}");
+            eprintln!("Tactic allocation with an unavailable opening: {latency:?}");
+            for (opening, original) in openings.iter().zip(&original_opening_requests) {
+                ensure!(matches!(status(&read, opening, &dataset)?, Reply::Pending));
+                ensure!(&opening_request(&read, opening)? == original);
+            }
+            let allowance: (i64, i64) = read.query_row(
+                "SELECT opening_extra,tactic_extra FROM daily_day WHERE day=?1",
+                [&day],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            ensure!(allowance == (0, 1));
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        observed
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn focused_slot_request_stays_fulfilled_at_zero_after_next_uses_the_slot() -> Result<()> {

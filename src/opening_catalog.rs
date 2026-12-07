@@ -2,9 +2,9 @@
 //! durable route, card and accepted Study identities remain immutable.
 use crate::catalog::{self, OpeningCard, OpeningPlan};
 use anyhow::Result;
-use rusqlite::Connection;
-#[cfg(test)]
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
+
+pub(crate) mod daily_reads;
 
 pub(crate) fn head(db: &Connection, repertoire: &str, color: &str) -> Result<i64> {
     Ok(db.query_row(
@@ -28,7 +28,6 @@ pub(crate) fn reserve(db: &Connection, repertoire: &str, color: &str) -> Result<
     )?)
 }
 
-#[cfg(test)]
 pub(crate) fn reply_epoch(db: &Connection, card: &str) -> Result<Option<i64>> {
     Ok(db
         .query_row(

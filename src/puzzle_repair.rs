@@ -478,7 +478,7 @@ mod tests {
     fn stage_study(db: &mut Connection, incident: &Incident<'_>) -> Result<study::Review> {
         let now = chrono::Utc::now().timestamp();
         while !queue_store::seed_batch(db)? {}
-        crate::daily_store::prepare_test_day(db, now)?;
+        crate::daily_store::prepare_tactic_repair_fixture_day(db, now)?;
         db.execute(
             "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
              SELECT card_id,kind,availability_version,0,0,NULL FROM prepared_queue WHERE card_id=?1",
@@ -618,6 +618,12 @@ mod tests {
             "ALTER TABLE lichess_plays DROP COLUMN branch;
                           ALTER TABLE lichess_versions DROP COLUMN branches;",
         )?;
+        assert_eq!(Database::version(&db)?, INCIDENT_SCHEMA);
+        assert!(!db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='opening_catalog_head')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?);
         drop(db);
         Database::migrate_games(&path)?;
         Database::migrate_games(&path)?;

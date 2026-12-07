@@ -81,13 +81,23 @@ pub fn compile_openings(
     projection: Projection,
     stop: impl Fn() -> bool,
 ) -> Result<OpeningProjection> {
+    crate::daily_plan::complete_inline(compile_resumable(lines, replies, projection, async || stop(), &stop))
+}
+
+pub(crate) async fn compile_resumable(
+    lines: &[SavedLine],
+    replies: &[Reply],
+    projection: Projection,
+    checkpoint: impl AsyncFn() -> bool,
+    stop: impl Fn() -> bool,
+) -> Result<OpeningProjection> {
     let include_forecast = !matches!(projection, Projection::Prerequisites);
     let include_prerequisites = !matches!(projection, Projection::Forecast);
     let mut current = HashMap::new();
     let mut alternatives = HashMap::new();
     let mut cards = HashSet::new();
     for reply in replies {
-        ensure!(!stop(), OpeningProjectionExpired);
+        ensure!(!checkpoint().await, OpeningProjectionExpired);
         ensure!(
             current
                 .insert(
@@ -108,7 +118,7 @@ pub fn compile_openings(
 
     let mut routes = Vec::new();
     for line in lines {
-        ensure!(!stop(), OpeningProjectionExpired);
+        ensure!(!checkpoint().await, OpeningProjectionExpired);
         ensure!(
             matches!(line.color.as_str(), "white" | "black")
                 && line.start_at < line.route.moves.len()
@@ -126,11 +136,13 @@ pub fn compile_openings(
         let mut parents = BTreeSet::<&str>::new();
         let mut recorded = HashSet::new();
         let mut complete = true;
-        chess::visit_route(&line.route, |ply, board, movement| {
-            ensure!(!stop(), OpeningProjectionExpired);
+        let mut board = start;
+        for (ply, token) in line.route.moves.iter().enumerate() {
+            ensure!(!checkpoint().await && !stop(), OpeningProjectionExpired);
+            let movement = chess::parse_move(&board, token)?;
             let canonical = chess::uci(movement);
             if chess::color_name(board.turn()) == line.color {
-                let position = chess::position_id(board);
+                let position = chess::position_id(&board);
                 let reply = current.get(&(line.repertoire.as_str(), position.as_str()));
                 if let Some(reply) = reply.filter(|reply| reply.answers.contains(&canonical)) {
                     if let Some(route) = &mut route
@@ -166,27 +178,25 @@ pub fn compile_openings(
             if let Some(route) = &mut route {
                 route.moves.push(canonical);
             }
-            Ok(())
-        })?;
+            board.play_unchecked(movement);
+        }
         if let Some(route) = route {
             routes.push(route);
         }
     }
 
-    ensure!(!stop(), OpeningProjectionExpired);
-    let prerequisites = alternatives
-        .into_iter()
-        .map(|(card, routes)| {
-            let status = if routes.is_empty() {
-                Prerequisites::Unknown
-            } else if routes.first().is_some_and(Vec::is_empty) {
-                Prerequisites::NoneRequired
-            } else {
-                Prerequisites::Routes(routes.into_iter().collect())
-            };
-            (card, status)
-        })
-        .collect();
+    let mut prerequisites = HashMap::with_capacity(alternatives.len());
+    for (card, routes) in alternatives {
+        ensure!(!checkpoint().await, OpeningProjectionExpired);
+        let status = if routes.is_empty() {
+            Prerequisites::Unknown
+        } else if routes.first().is_some_and(Vec::is_empty) {
+            Prerequisites::NoneRequired
+        } else {
+            Prerequisites::Routes(routes.into_iter().collect())
+        };
+        prerequisites.insert(card, status);
+    }
     Ok(OpeningProjection {
         prerequisites,
         routes,

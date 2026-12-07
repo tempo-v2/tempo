@@ -1,4 +1,4 @@
-import { api } from "./api.js";
+import { commandAttempt } from "./api.js";
 import { acknowledgeCardAction, cardActionScope, pendingCardAction, saveCardAction } from "./answer-journal.js";
 
 const deliveries = new Map();
@@ -82,7 +82,7 @@ export function deliverCardAction(command) {
     try {
       const { target, name, pgn } = command.action;
       const input = replacement ? { dataset: command.dataset, request: command.request, target, name, pgn } : command;
-      receipt = await api(replacement ? "tactics/replace" : "study/card-action", input);
+      receipt = await commandAttempt(replacement ? "tactics/replace" : "study/card-action", input);
     } catch (error) {
       if (cardActionRejected(error, command.action.kind)) await acknowledgeCardAction(command).catch(() => {});
       throw error;

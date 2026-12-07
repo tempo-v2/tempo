@@ -99,3 +99,174 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     delete globalThis.document;
   }
 });
+
+test("mounted Games journals a held upload across reload and fences dataset and storage failures", async t => {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  const entries = new Map();
+  let denied = false;
+  const indexedDB = { open() {
+    const opening = {};
+    queueMicrotask(() => {
+      if (denied) {
+        opening.error = new Error("storage denied");
+        opening.onerror();
+        return;
+      }
+      opening.result = {
+        close() {},
+        transaction() {
+          const transaction = { objectStore() {
+            return {
+              get(key) {
+                const lookup = {};
+                queueMicrotask(() => {
+                  lookup.result = structuredClone(entries.get(key));
+                  lookup.onsuccess();
+                  transaction.oncomplete();
+                });
+                return lookup;
+              },
+              add(value, key) {
+                assert.equal(entries.has(key), false);
+                entries.set(key, structuredClone(value));
+              },
+              delete(key) { entries.delete(key); },
+            };
+          }};
+          return transaction;
+        },
+      };
+      opening.onsuccess();
+    });
+    return opening;
+  }};
+  Object.assign(globalThis, { document, window, indexedDB, IS_REACT_ACT_ENVIRONMENT: true });
+  const firstHost = document.querySelector("main");
+  const firstRoot = createRoot(firstHost);
+  let host = firstHost;
+  let root = firstRoot;
+  let release;
+  const response = new Promise(resolve => { release = resolve; });
+  const sent = [];
+  let dataset = "games-a";
+  let uploadFailure;
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    switch (new URL(path, "http://tempo.test").pathname) {
+      case "/api/context": return Response.json({ dataset });
+      case "/api/games": return Response.json([], { headers: { "x-tempo-archive-basis": "empty" } });
+      case "/api/games/jobs": return Response.json([]);
+      case "/api/games/uploads": {
+        const command = JSON.parse(options.body);
+        assert.deepEqual(entries.get(command.dataset), command, "upload starts after the journal commits");
+        sent.push(command);
+        if (sent.length === 1) return response;
+        if (uploadFailure) return Response.json(uploadFailure, { status: uploadFailure.status ?? 409 });
+        return Response.json({ id: 1, dataset: command.dataset, request: command.request });
+      }
+      default: assert.fail("Unexpected Games request " + path);
+    }
+  });
+  const form = () => host.querySelector("form");
+  const submit = () => act(async () => {
+    form().dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+  });
+  const restore = () => act(async () => {
+    form().closest("details").open = true;
+    form().closest("details").dispatchEvent(new window.Event("toggle"));
+  });
+  const fill = pgn => act(async () => {
+    for (const [field, value] of [[form().querySelector("input"), "Learner"], [form().querySelector("textarea"), pgn]]) {
+      field.value = value;
+      field.dispatchEvent(new window.Event("input", { bubbles: true }));
+    }
+  });
+  const pgn = '[White "Learner"]\n\n1. e4 *';
+  try {
+    const Games = await gamesComponent();
+    await act(async () => root.render(createElement(Games)));
+    await fill(pgn);
+    await submit();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].pgn, pgn);
+
+    const secondHost = document.createElement("main");
+    document.body.append(secondHost);
+    host = secondHost;
+    root = createRoot(secondHost);
+    await act(async () => root.render(createElement(Games)));
+    await restore();
+    assert.equal(form().querySelector("textarea").value, pgn);
+    dataset = "games-b";
+    await submit();
+    assert.equal(sent.length, 1);
+    assert.match(document.querySelector('[role="alert"]').textContent, /dataset changed/);
+    assert.equal(form().querySelector("textarea").value, "");
+    assert.equal(form().querySelector("textarea").hasAttribute("readonly"), false);
+    assert.deepEqual(entries.get("games-a"), sent[0]);
+
+    dataset = "games-a";
+    await restore();
+    assert.equal(form().querySelector("textarea").value, pgn);
+    denied = true;
+    await submit();
+    assert.equal(sent.length, 1);
+    assert.match(document.querySelector('[role="alert"]').textContent, /saved games upload/);
+    denied = false;
+    await submit();
+    assert.deepEqual(sent, [sent[0], sent[0]]);
+    assert.equal(entries.size, 0);
+    assert.equal(form().querySelector("input").value, "");
+    assert.equal(form().querySelector("textarea").value, "");
+    await submit();
+    assert.equal(sent.length, 2, "a second submit after receipt cannot create a duplicate");
+
+    await act(async () => release(Response.json({ code: "staging_unavailable" }, { status: 503 })));
+    host = firstHost;
+    assert.equal(form().querySelector("textarea").value, pgn);
+    await submit();
+    assert.deepEqual(sent, [sent[0], sent[0], sent[0]], "the live first tab retries its displayed identity after the second tab clears the journal");
+    assert.equal(entries.size, 0);
+    host = secondHost;
+
+    await fill(pgn);
+    uploadFailure = { code: "game_dataset_changed", error: "The games dataset changed." };
+    await submit();
+    assert.equal(sent.length, 4);
+    assert.deepEqual(entries.get("games-a"), sent[3], "a stale dataset response preserves the old dataset's exact intent");
+    assert.equal(form().querySelector("textarea").hasAttribute("readonly"), false);
+    dataset = "games-b";
+    await restore();
+    await fill(pgn);
+    for (const rejected of [
+      { status: 413, error: "Request too large." },
+      { status: 422, error: "Request validation failed." },
+      { status: 400, code: "game_upload_identity_required", error: "Reload Tempo before uploading games." },
+    ]) {
+      uploadFailure = rejected;
+      await submit();
+      assert.deepEqual(entries.get("games-b"), sent[4], "a rejected delivery cannot disprove earlier acceptance");
+      assert.deepEqual(sent.at(-1), sent[4]);
+      assert.equal(form().querySelector("button").textContent, "Retry PGN import");
+    }
+    uploadFailure = { code: "game_upload_conflict", error: "The upload identity already belongs to another PGN." };
+    await submit();
+    assert.equal(sent.length, 8);
+    assert.equal(sent[4].dataset, "games-b");
+    assert.deepEqual(sent.at(-1), sent[4]);
+    assert.equal(entries.has("games-b"), false);
+    assert.equal(form().querySelector("textarea").value, pgn);
+    assert.equal(form().querySelector("textarea").hasAttribute("readonly"), false);
+    assert.match(host.querySelector('[role="alert"]').textContent, /another PGN/);
+  } finally {
+    await act(async () => {
+      release(Response.json({ code: "staging_unavailable" }, { status: 503 }));
+      root.unmount();
+      if (root !== firstRoot) firstRoot.unmount();
+    });
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    delete globalThis.indexedDB;
+    delete globalThis.window;
+    delete globalThis.document;
+  }
+});

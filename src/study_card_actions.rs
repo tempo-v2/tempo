@@ -761,6 +761,8 @@ impl TacticEdit {
     pub(crate) fn prepare(
         self,
         db: &Connection,
+        deadline: Option<std::time::Instant>,
+        cancelled: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Result<(TacticEditKey, TacticEditChange<tactic_import::Parsed>), Receipt>> {
         validate_identity(db, &self.dataset, &self.request)?;
         self.target.validate()?;
@@ -787,7 +789,7 @@ impl TacticEdit {
             &route_positions,
             chrono::Utc::now().timestamp(),
         )?;
-        let parsed = tactic_import::parse(
+        let parsed = tactic_import::parse_before(
             tactic_import::Input {
                 name: Some(self.name),
                 format: Some(tactic_import::Format::GenericPgn),
@@ -799,6 +801,8 @@ impl TacticEdit {
                 },
             },
             false,
+            deadline,
+            cancelled,
         )
         .map_err(tactic_import::Rejection::invalid)?;
         let change = match parsed.title_for_unchanged_route(&route) {
@@ -1436,7 +1440,7 @@ mod tests {
                     name: "Edited puzzle".into(),
                     pgn: if replace { "1. d4 *" } else { "1. e4 *" }.into(),
                 }
-                .prepare(&snapshot)?
+                .prepare(&snapshot, None, None)?
                 .expect("unaccepted edit");
                 let change = match change {
                     TacticEditChange::Rename { name, route } => {

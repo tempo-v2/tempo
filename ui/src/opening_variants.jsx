@@ -1,10 +1,17 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api, readView, visibleRead } from "./api.js";
+import { api, AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, visibleRead } from "./api.js";
 
 const pendingKey = "tempo-lean-variant-save-v1";
 const journalChanged = pendingKey + ".changed";
 const savedNotice = "Saved. Run a new scan to see the updated coverage.";
+
+function variantJournalLock(key, action) {
+  return navigator.locks.request(key, { ifAvailable: true }, lock => {
+    if (!lock) throw new Error("Another tab is using this save. Retry shortly.");
+    return action();
+  });
+}
 
 function stored(key) {
   try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
@@ -33,6 +40,12 @@ function matchesOutcome(reply, payload) {
     && outcome.destination === expected.destination && sameAddress(expected.address, outcome.address);
 }
 
+function matchesDiscard(reply, payload) {
+  return reply?.discarded === true && reply.destination === undefined && reply.command === payload.command &&
+    reply.dataset === payload.expected.dataset && reply.draft === payload.expected.draft &&
+    sameAddress(payload.draft.address, reply.address);
+}
+
 function journalFor(dataset) {
   const key = pendingKey + ":" + encodeURIComponent(dataset);
   const acceptedKey = key + ".accepted";
@@ -45,12 +58,12 @@ function journalFor(dataset) {
 
 export function useVariantSave(onSaved) {
   const [journal, setJournal] = useState(null);
-  const [saving, setSaving] = useState(false);
+  const [savingDatasets, setSavingDatasets] = useState(() => new Set());
   const [failure, setFailure] = useState(null);
   const [contextError, setContextError] = useState("");
   const [generation, refresh] = useState(0);
   const active = useRef(null);
-  const sending = useRef(false);
+  const sending = useRef(new Set());
   const callback = useRef(onSaved);
   const observed = useRef(null);
   useEffect(() => { callback.current = onSaved; }, [onSaved]);
@@ -116,58 +129,69 @@ export function useVariantSave(onSaved) {
     refresh(value => value + 1);
   }
 
-  async function save(payload) {
+  async function save(payload, discard = false) {
     const dataset = payload.expected?.dataset;
-    if (!dataset || dataset !== active.current || sending.current) return;
+    if (!dataset || dataset !== active.current || sending.current.has(dataset)) return;
     const { key, acceptedKey } = journalFor(dataset);
-    sending.current = true;
-    setSaving(true);
+    sending.current.add(dataset);
+    setSavingDatasets(previous => new Set(previous).add(dataset));
     setFailure(null);
+    let command;
     try {
-      await navigator.locks.request(key, async () => {
-        if (dataset !== active.current) return;
+      // The journal lock protects only the claim. A peer may retry the exact
+      // same intent, but cannot replace unresolved work while delivery waits.
+      command = await variantJournalLock(key, () => {
+        if (dataset !== active.current) return null;
         const { pending, saved } = journalFor(dataset);
-        if (matchesOutcome(saved, payload)) return;
-        if (pending && pending.command !== payload.command) throw new Error("Retry the pending save first.");
-        const command = pending ?? payload;
-        localStorage.setItem(key, JSON.stringify(command));
-        window.dispatchEvent(new window.Event(journalChanged));
-        try {
-          const { draft, command: id } = command;
-          const reply = await api("coverage/variants/save", { draft, command: id, dataset }, undefined, { requireJson: true });
-          if (!matchesOutcome(reply, command)) throw new Error("Retry this save to confirm the result.");
-          localStorage.setItem(acceptedKey, JSON.stringify(addressedOutcome(reply, draft)));
-        } catch (error) {
-          if (error.code === "variant_dataset_changed") {
-            if (dataset === active.current) retryContext();
-          } else if (error.code === "stale_gap" || [400, 413, 422].includes(error.status)) {
-            localStorage.removeItem(key);
-            window.dispatchEvent(new window.Event(journalChanged));
-            if (dataset === active.current) onSaved(false);
-          }
-          throw error;
-        }
-        try {
-          localStorage.removeItem(key);
-        } finally {
-          // The accepted outcome still owns the command if local cleanup fails.
-          window.dispatchEvent(new window.Event(journalChanged));
-        }
+        if (matchesOutcome(saved, payload)) return null;
+        if (pending && JSON.stringify(pending) !== JSON.stringify(payload)) throw new Error("Retry the pending save first.");
+        if (pending) return pending;
+        if (discard) return null;
+        localStorage.setItem(key, JSON.stringify(payload));
+        return payload;
       });
+      if (!command) return;
+      window.dispatchEvent(new window.Event(journalChanged));
+      const { draft, command: id } = command;
+      const request = { draft, command: id, dataset };
+      const reply = await commandAttempt("coverage/variants/save", discard ? { discard: request } : request, AUTHORING_ATTEMPT_MS);
+      const discarded = matchesDiscard(reply, command);
+      if (!discarded && !matchesOutcome(reply, command)) throw new Error("Retry this save to confirm the result.");
+      try {
+        const settled = await variantJournalLock(key, () => {
+          if (JSON.stringify(journalFor(dataset).pending) !== JSON.stringify(command)) return false;
+          if (!discarded) localStorage.setItem(acceptedKey, JSON.stringify(addressedOutcome(reply, command.draft)));
+          localStorage.removeItem(key);
+          return true;
+        });
+        if (settled && discarded && dataset === active.current) {
+          setFailure({ dataset, message: "Pending variant save discarded. Preview a new edit to continue." });
+        }
+      } finally {
+        window.dispatchEvent(new window.Event(journalChanged));
+      }
     } catch (error) {
-      if (dataset === active.current && !matchesOutcome(journalFor(dataset).saved, payload)) {
+      if (error.code === "variant_dataset_changed") {
+        if (dataset === active.current) retryContext();
+      }
+      // Another tab's identical attempt may still commit after this response.
+      // Only an addressed receipt can settle shared durable intent.
+      const { saved, pending } = journalFor(dataset);
+      if (dataset === active.current && !matchesOutcome(saved, payload)
+          && (!command || JSON.stringify(pending) === JSON.stringify(command))) {
         setFailure({ dataset, message: error.message });
       }
     } finally {
-      sending.current = false;
-      setSaving(false);
+      sending.current.delete(dataset);
+      setSavingDatasets(previous => { const next = new Set(previous); next.delete(dataset); return next; });
     }
   }
 
   const dataset = journal?.dataset;
   const pending = journal?.pending ?? null;
   const notice = failure?.dataset === dataset ? failure?.message : (!pending && journal?.saved ? savedNotice : null);
-  return { dataset, pending, saving, notice, save, contextError, retryContext };
+  return { dataset, pending, saving: savingDatasets.has(dataset), notice, save,
+    discard: payload => save(payload, true), contextError, retryContext };
 }
 
 export function useVariantChoices(book, dataset) {
@@ -214,7 +238,8 @@ export function useVariantChoices(book, dataset) {
 export function VariantPicker({ book, variant, onSelect, disabled, dataset, retryContext, choices }) {
   const [name, setName] = useState("");
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busyScope, setBusyScope] = useState(null);
+  const busy = busyScope === choices.scope;
   const mounted = useRef(false);
   const activeScope = useRef(null);
   useLayoutEffect(() => {
@@ -226,12 +251,13 @@ export function VariantPicker({ book, variant, onSelect, disabled, dataset, retr
 
   async function create() {
     if (!choices.scope || choices.scope !== activeScope.current || !name.trim() || busy) return;
-    setBusy(true);
+    const scope = choices.scope;
+    setBusyScope(scope);
     setError("");
     try {
-      const created = await api("coverage/variants", {
+      const created = await commandAttempt("coverage/variants", {
         base: book.id, color: book.color, name, dataset,
-      }, undefined, { requireJson: true });
+      }, AUTHORING_ATTEMPT_MS);
       if (choices.scope !== activeScope.current) return;
       if (created?.dataset !== dataset || typeof created.id !== "string" || !created.id || typeof created.name !== "string") {
         throw new Error("Create acknowledgement was incomplete. Reload variants.");
@@ -244,7 +270,7 @@ export function VariantPicker({ book, variant, onSelect, disabled, dataset, retr
       if (error.code === "variant_dataset_changed") retryContext();
       else setError(error.message);
     } finally {
-      if (mounted.current) setBusy(false);
+      if (mounted.current) setBusyScope(current => current === scope ? null : current);
     }
   }
 
@@ -287,9 +313,18 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
   const previewRequest = useRef(null);
   const comparisonRequest = useRef(null);
   const lastDataset = useRef(dataset);
-  useEffect(() => () => {
-    previewRequest.current?.abort();
-    comparisonRequest.current?.abort();
+  useEffect(() => {
+    const hide = () => {
+      if (!document.hidden) return;
+      cancelPreview();
+      clearComparison();
+    };
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      document.removeEventListener("visibilitychange", hide);
+      previewRequest.current?.abort();
+      comparisonRequest.current?.abort();
+    };
   }, []);
 
   const choices = override ? plyOptions(pgn, override.color) : [];
@@ -303,10 +338,19 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
     setComparison(null);
   }
 
+  function cancelPreview() {
+    previewRequest.current?.abort();
+    previewRequest.current = null;
+    setBusy(false);
+  }
+
   const previewDataset = preview?.expected.dataset;
   const comparisonBlocked = Boolean(dataset && dataset !== previewDataset);
   useLayoutEffect(() => {
-    if (lastDataset.current !== dataset && (lastDataset.current || comparisonBlocked)) clearComparison();
+    if (lastDataset.current !== dataset && (lastDataset.current || comparisonBlocked)) {
+      cancelPreview();
+      clearComparison();
+    }
     lastDataset.current = dataset;
   }, [dataset, comparisonBlocked]);
 
@@ -319,14 +363,17 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
     setPreview(null);
     setError("");
     try {
-      const preview = await api("coverage/variants/preview", draft, controller.signal, { requireJson: true });
+      const preview = await disposableAttempt("coverage/variants/preview", draft, controller.signal, 3000);
       const expected = addressedOutcome(preview, draft);
       if (!expected) throw new Error("Preview was incomplete. Try again.");
-      setPreview({ ...preview, expected });
+      if (previewRequest.current === controller) setPreview({ ...preview, expected });
     } catch (error) {
       if (!controller.signal.aborted) setError(error.message);
     } finally {
-      if (!controller.signal.aborted) setBusy(false);
+      if (previewRequest.current === controller) {
+        previewRequest.current = null;
+        setBusy(false);
+      }
     }
   }
 
@@ -337,7 +384,7 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
     comparisonRequest.current = controller;
     setComparison({ pending: true });
     try {
-      const result = await api("coverage/variants/compare", { draft, command, dataset }, controller.signal, { requireJson: true });
+      const result = await disposableAttempt("coverage/variants/compare", { draft, command, dataset }, controller.signal, 7000);
       if (comparisonRequest.current !== controller) return;
       if (result?.command !== command || result.dataset !== dataset) {
         throw new Error("Comparison no longer matches this preview. Try Preview again.");
@@ -351,6 +398,7 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
   }
 
   function change(action) {
+    cancelPreview();
     setPreview(null);
     clearComparison();
     setError("");
@@ -451,7 +499,7 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
         address: { kind: "remove", ...address, dataset, position: row.position, alternate: row.alternate },
         pgn: "",
       };
-      const result = await api("coverage/variants/preview", draft, controller.signal, { requireJson: true });
+      const result = await disposableAttempt("coverage/variants/preview", draft, controller.signal, 3000);
       const expected = addressedOutcome(result, draft);
       if (!expected || expected.dataset !== dataset || !Number.isSafeInteger(result.removes) || result.removes < 0) {
         throw new Error("Removal preview no longer matches this replacement. Try again.");
@@ -468,7 +516,10 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
         setError(error.message);
       }
     } finally {
-      if (!controller.signal.aborted) setBusy(false);
+      if (request.current === controller) {
+        request.current = null;
+        setBusy(false);
+      }
     }
   }
 

@@ -1,7 +1,7 @@
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api, readView, visibleRead } from "./api.js";
+import { commandAttempt, readView, visibleRead } from "./api.js";
 import {
   acknowledgeOpeningLeave, hasOpeningLeave, hasPendingOpeningAction, hasPendingOpeningLeave, isMove,
   resolveOpeningAction,
@@ -174,7 +174,7 @@ function openingReceipt(body, { version, intent, issued }) {
 
 async function postOpeningAction(entry) {
   try {
-    const body = await api("study/opening-line", entry.intent, undefined, { requireJson: true });
+    const body = await commandAttempt("study/opening-line", entry.intent);
     return openingReceipt(body, entry);
   } catch (error) {
     if (!terminal.includes(error.code)) throw error;

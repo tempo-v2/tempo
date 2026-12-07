@@ -26,6 +26,16 @@ case "${1:-develop}" in
     check_boundary move_glyph_batch::tests::schema_74_adds_glyphs_without_refencing_study_order
     check_boundary move_glyph_batch::tests::schema_75_adds_glyphs_and_preserves_focused_study
     check_boundary preview_tests::authored_pgn_import_normalizes_then_uses_the_existing_study_card
+    check_boundary preview_tests::preparation_slots_keep_preview_staging_and_commands_independent
+    check_boundary preview_tests::tactic_preparation_shutdown_reaches_the_parser_before_releasing_its_slot
+    check_boundary gap_pgn::tests::correction_stops_inside_its_second_pgn_pass
+    check_boundary gap_edit::tests::preview_and_replace_transposed_reply_preserves_history_and_replays
+    check_boundary tactic_import::tests::post_verification_provenance_stops_during_encoding_and_keeps_receipt_bytes
+    check_boundary job_store::tests::manual_upload_cancels_during_whitespace_validation
+    check_boundary preview_tests::disconnected_upload_holds_its_decode_slot_until_the_worker_exits
+    check_boundary preview_tests::invalid_games_upload_json_preserves_axum_rejections
+    check_boundary opening_replacement::tests::conflict_sweep_observes_cancellation_while_filtering_unrelated_decisions
+    check_boundary opening_edit::tests::route_edit_stops_during_saved_route_validation
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation
@@ -114,6 +124,7 @@ case "${1:-develop}" in
     check_boundary review::tests::schema_58_opening_prompt_and_accepted_receipt_survive_grouping_migration
     check_boundary review::tests::schema_59_evans_prepared_order_rebuilds_and_issued_run_stays_pinned
     check_boundary review::tests::grouped_study_requires_the_canonical_route_but_replays_accepted_commands
+    check_boundary review::tests::missing_authored_witness_does_not_issue_legacy_context_or_block_tactics
     check_boundary opening_miss::tests::acceptance_is_independent_of_active_study
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order
@@ -129,6 +140,56 @@ case "${1:-develop}" in
     check_boundary opening_reply_job::tests::schema_52_reclaims_only_unpublished_queue_rows_from_saved_reply_jobs
     check_boundary preview_tests::direct_opening_edit_tags_current_http_receipt_and_preserves_legacy_replay
     check_boundary queue_store::tests::opening_daily_preparation_and_selection_cannot_read_study_state
+    check_boundary queue_store::settings_tests::stale_settings_conflict_and_old_requests_cannot_revert_newer_values
+    check_boundary queue_store::settings_tests::settings_revision_migrates_schema_77_without_changing_preferences
+    check_boundary review::tests::opening_queue_failure_rolls_back_accepted_assessment_and_receipt
+    check_boundary opening_miss::tests::preview_and_unseen_acceptance_do_not_consult_prepared_queue
+    check_boundary opening_miss::tests::oversized_legacy_reply_blocks_only_its_new_miss
+    check_boundary catalog::active_miss_sql_does_not_emit_oversized_metadata
+    check_boundary opening_miss::tests::invalid_retained_miss_metadata_is_unavailable_without_affecting_replay
+    check_boundary review::tests::schema_80_rejects_unhydratable_witnesses_without_gating_tactics_or_replay
+    check_boundary review::tests::retained_orphan_opening_lease_is_released_for_a_witnessed_retry
+    check_boundary opening_miss::tests::retired_and_restored_reply_or_reset_rejects_an_unaccepted_preview
+    check_boundary opening_miss::tests::schema_78_miss_receipt_and_pending_tokens_survive_authority_migration
+    check_boundary opening_line::tests::opening_adapter_stages_assessment_without_writing_learning_or_queue
+    check_boundary writer::tests::claimed_background_unavailable_is_not_retried
+    check_boundary db::interactive::tests::claimed_tactic_save_delivers_its_receipt_after_the_admission_deadline
+    check_boundary gap_edit::tests::preview_batches_restored_replies_and_resumes_after_checkpoint
+    check_boundary preview_tests::study_preparation_exit_is_reported_while_other_endpoints_stay_available
+    check_boundary preview_tests::writer_exit_stops_serving_with_a_failure_without_an_operator_signal
+    check_boundary preview_tests::writer_panic_signals_its_cause_before_managed_failure
+    check_boundary preview_tests::disconnected_upload_keeps_its_staging_slot_until_exit_without_accepting_a_job
+    check_boundary preview_tests::game_upload_replays_one_job_after_disconnect_and_rejects_changed_payload
+    check_boundary jobs::tests::expired_and_stopping_staging_keep_the_admitted_job_recoverable
+    check_boundary jobs::tests::sqlite_busy_and_locked_feedback_claims_requeue_the_same_checkpoint
+    check_boundary jobs::tests::provider_capacity_precedes_download_and_manual_pressure_cannot_take_worker_slot
+    check_boundary uploads::tests::failed_accepted_uploads_stay_charged_and_replay_when_manual_intake_is_full
+    check_boundary game_pipeline::tests::game_acceptance_defers_detector_until_a_failed_lease_is_recovered
+    check_boundary game_pipeline::tests::archive_parent_retries_admitted_lane_and_waits_for_deferred_siblings
+    check_boundary game_feedback::tests::damaged_partial_comparison_retries_a_fresh_generation_after_reopen
+    check_boundary uploads::tests::output_resume_preserves_live_prefix_and_recovers_complete_without_source
+    check_boundary game_payload_migration::tests::legacy_provider_without_spool_keeps_exact_capacity_across_windows
+    check_boundary game_payload_migration::tests::missing_predecessor_sidecar_fences_schema_until_resumed
+    check_boundary game_payload_migration::tests::stopped_migration_preserves_each_payload_role_and_existing_receipt
+    check_boundary game_payload_store::tests::sealed_reader_rejects_same_length_change_before_copying_bytes
+    check_boundary job_store::tests::upload_receipt_migration_preserves_predecessor_jobs_and_inline_payloads
+    check_boundary daily_store::tests::daily_worker_rotates_tactics_and_order_during_live_opening_capture
+    check_boundary daily_store::tests::daily_worker_rotates_tactics_during_live_due_capture
+    check_boundary daily_store::tests::daily_worker_publishes_current_order_during_slow_due_and_refills_its_window
+    check_boundary daily_store::order::tests::dirty_order_replacement_due_fences_mutations_during_worker_capture
+    check_boundary daily_store::order::tests::maximum_due_order_publication_records_foreground_answer_wait
+    check_boundary daily_store::tests::due_staging_abandons_the_old_day_between_chunks_without_publishing_it
+    check_boundary daily_store::tests::daily_worker_publishes_due_before_slow_focus_finishes
+    check_boundary daily_store::tests::daily_worker_publishes_due_during_slow_later_exact_focus_reads
+    check_boundary daily_store::tests::daily_worker_publishes_due_when_repertoire_focus_pending_sql_interrupts
+    check_boundary daily_store::tests::daily_worker_publishes_due_through_oversized_repeated_legal_replies
+    check_boundary daily_store::tests::daily_worker_fences_late_grouping_before_publishing_due
+    check_boundary daily_store::tests::old_day_cleanup_pages_blocked_history_and_releases_writer_for_answer
+    check_boundary daily_store::tests::daily_worker_reclaims_abandoned_due_before_capture_and_outlives_poisoned_focus
+    check_boundary daily_store::tests::retained_generation_zero_answer_is_bounded_and_rebuilds_before_next
+    check_boundary daily_store::tests::single_daily_statement_is_interrupted_within_its_lane_quantum
+    check_boundary coverage::tests::predecessor_report_proves_only_its_original_dataset
+    check_boundary coverage::tests::old_report_preserves_commands_but_cannot_set_a_new_order
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots
     check_boundary review::tests::pending_next_and_again_work_stays_bounded_as_catalog_grows
     check_boundary db::interactive::study::name_deadline_witness::issued_current_survives_a_slow_optional_catalog_name
@@ -145,7 +206,10 @@ case "${1:-develop}" in
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
     check_boundary drill::tests::selected_line_recalls_its_own_branch_without_writing_learning
     check_boundary daily_store::add_new::tests::focused_slot_request_stays_fulfilled_at_zero_after_next_uses_the_slot
+    check_boundary daily_store::add_new::tests::unavailable_opening_add_new_does_not_block_tactic_add_new
     check_boundary daily_store::tests::focused_line_uses_ordinary_intake_and_preserves_competing_moves
+    check_boundary daily_store::tests::guarded_daily_worker_rolls_over_an_interrupted_opening_lease
+    check_boundary daily_store::tests::guarded_production_scheduler_rolls_over_and_recovers_a_grouped_retry
     check_boundary preview_tests::study_addition_receipts_stay_with_the_original_dataset
     check_boundary preview_tests::opening_focus_reads_require_the_observed_dataset
     check_boundary daily_store::tests::focused_repertoire_preserves_its_saved_rank_when_unrelated_routes_are_unavailable

@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { parseHTML } from "linkedom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+
+test("mounted Coverage parks predecessor work and retries it only in its confirmed dataset", async t => {
+  const directory = fileURLToPath(new URL(".", import.meta.url));
+  const { outputFiles: [bundle] } = await build({
+    stdin: { contents: 'export { Gaps } from "./src/gaps.jsx"; export { Notifications } from "./src/notifications.jsx";', resolveDir: directory },
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], write: false,
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { Gaps, Notifications } = module.exports;
+  const previous = Object.getOwnPropertyDescriptors(globalThis);
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { get: () => hidden });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const journal = "tempo-lean-gap-draft-v1";
+  const pending = { report: "old-report", command: "old-order" };
+  const predecessor = JSON.stringify(pending);
+  const values = new Map([[journal + ".apply", predecessor]]);
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  } });
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
+    locks: { request: async (_, options, callback) => (callback ?? options)({}) },
+  } });
+  const root = createRoot(document.querySelector("main"));
+  let dataset = "B";
+  const mutations = [];
+  const scans = [];
+  const report = id => ({
+    id, dataset, ...(dataset === "A" ? { verified_dataset: "A" } : {}),
+    scan: { repertoire: "italian", color: "white", through: 10, route: {
+      fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", moves: [],
+    } },
+    model: "Maia", total: 0, gaps: [], authored: 0, unresolved: 0, ended: 0, conflict: 0,
+  });
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/context") return Response.json({ dataset });
+    if (path === "/api/openings/repertoires") {
+      return Response.json([{ id: "italian", color: "white", example_line: "Italian" }]);
+    }
+    if (path === "/api/coverage/variants/italian/white") return Response.json({ dataset, variants: [] });
+    if (path === "/api/coverage/old-report/gaps") return Response.json(report("old-report"));
+    if (path === "/api/coverage/b-report/gaps") return Response.json(report("b-report"));
+    if (path.endsWith("/studied")) return Response.json({ id: path.split("/")[3], studied: 0 });
+    if (path === "/api/coverage") {
+      scans.push(JSON.parse(request.body));
+      return Response.json({ id: "b-report" });
+    }
+    if (path === "/api/coverage/save") {
+      mutations.push(JSON.parse(request.body));
+      return Response.json({ error: "Writer unavailable" }, { status: 503 });
+    }
+    if (path === "/api/coverage/old-report/apply") {
+      const body = JSON.parse(request.body);
+      mutations.push(body);
+      return Response.json({ id: pending.report, command: body.command, cards: 1 });
+    }
+    throw new Error("Unexpected request: " + path);
+  });
+  const button = title => [...document.querySelectorAll("button")].find(row => row.textContent.trim() === title);
+  const click = title => act(async () => {
+    assert.equal(button(title)?.disabled, false, title + ": " + document.body.textContent);
+    button(title).click();
+  });
+  try {
+    await act(async () => root.render(createElement(Notifications, null, createElement(Gaps))));
+    await click("Recover previous Coverage order");
+    assert.equal(values.get(journal + ".apply"), predecessor, "a copied report cannot rebind the predecessor");
+    assert.equal(button("Retry applying order"), undefined);
+    assert.deepEqual(mutations, []);
+    await click("Scan repertoire");
+    assert.equal(scans[0].dataset, "B");
+    assert.equal(values.get(journal + ".apply"), predecessor);
+
+    const switchDataset = next => act(async () => {
+      hidden = true;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+      dataset = next;
+      hidden = false;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    await switchDataset("A");
+    await click("Recover previous Coverage order");
+    assert.equal(values.has(journal + ".apply"), false);
+    assert.deepEqual(JSON.parse(values.get(journal + ":A.apply")), { ...pending, dataset: "A" });
+    await switchDataset("B");
+    assert.equal(button("Retry applying order"), undefined);
+    assert.equal(button("Scan repertoire")?.disabled, false);
+    assert.deepEqual(JSON.parse(values.get(journal + ":A.apply")), { ...pending, dataset: "A" });
+    await switchDataset("A");
+    await click("Retry applying order");
+    assert.deepEqual(mutations, [{ command: pending.command, dataset: "A" }]);
+    assert.equal(values.has(journal + ":A.apply"), false);
+    const previousSave = { command: "old-save", draft: { report: "old-report", gap: 0, pgn: "1. e4" } };
+    await act(async () => {
+      values.set(journal + ".save", JSON.stringify(previousSave));
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: journal + ".save" });
+      window.dispatchEvent(event);
+    });
+    await click("Recover previous Coverage save");
+    await click("Retry same save");
+    assert.deepEqual(mutations.at(-1), { ...previousSave, dataset: "A" });
+    assert.deepEqual(JSON.parse(values.get(journal + ":A.save")), { ...previousSave, dataset: "A" });
+
+  } finally {
+    await act(async () => root.unmount());
+    for (const key of ["document", "window", "localStorage", "navigator", "IS_REACT_ACT_ENVIRONMENT"]) {
+      if (previous[key]) Object.defineProperty(globalThis, key, previous[key]);
+      else delete globalThis[key];
+    }
+  }
+});

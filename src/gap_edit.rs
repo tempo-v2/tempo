@@ -2,8 +2,7 @@ use crate::catalog::Stale;
 use crate::db::interactive::opening_authoring;
 use crate::opening_replacement::receipt;
 use crate::{
-    ApiError, ApiResult, Database, catalog, chess, coverage, gap_pgn, opening_replacement, prepare,
-    writer,
+    ApiError, ApiResult, Database, catalog, chess, coverage, gap_pgn, opening_replacement, writer,
 };
 use anyhow::{Result, ensure};
 use axum::Json;
@@ -31,6 +30,7 @@ enum DraftAnchor {
 }
 
 struct Edit {
+    dataset: String,
     repertoire: String,
     revision: i64,
     command: String,
@@ -43,14 +43,36 @@ struct Edit {
     conflicts: BTreeMap<String, Conflict>,
 }
 
+struct GapPgnInput<'a> {
+    bytes: &'a [u8],
+    stopped: &'a dyn Fn() -> bool,
+}
+
+impl std::io::Read for GapPgnInput<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if (self.stopped)() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        std::io::Read::read(&mut self.bytes, buffer)
+    }
+}
+
 fn build(c: &Connection, draft: Draft) -> Result<Edit> {
+    build_until(c, draft, &|| false)
+}
+
+fn build_until(c: &Connection, draft: Draft, stopped: &dyn Fn() -> bool) -> Result<Edit> {
+    ensure!(!stopped(), writer::Unavailable);
     ensure!(
         draft.pgn.len() <= 128 * 1024,
         "Paste one PGN up to 128 KiB."
     );
     let command = chess::id(&["gap-save-v1", &serde_json::to_string(&draft)?]);
     let (scan, revision, gap) = coverage::selected(c, &draft.report, draft.gap)?;
-    ensure!(scan.variant.is_none(), "Use the destination shown by the variant editor.");
+    ensure!(
+        scan.variant.is_none(),
+        "Use the destination shown by the variant editor."
+    );
     let target = chess::position_id(&chess::position(&gap.fen)?);
     let prefix = draft
         .anchor
@@ -62,7 +84,11 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
             "The recorded lead-in does not reach this gap."
         );
     }
-    let game = chess::parse_gap_pgn(&draft.pgn).map_err(|error| {
+    let game = chess::read_gap_pgn(GapPgnInput {
+        bytes: draft.pgn.as_bytes(),
+        stopped,
+    })
+    .map_err(|error| {
         if error.is::<chess::ExpandedPgn>() {
             anyhow::anyhow!(
                 "This PGN expands to too many variations. Split it into smaller continuations."
@@ -74,6 +100,7 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
     let mut plans = vec![];
     let mut included = HashSet::new();
     for route in std::iter::once(game.main).chain(game.variations) {
+        ensure!(!stopped(), writer::Unavailable);
         let anchor = match &prefix {
             Some(prefix) => {
                 let ply = prefix.moves.len();
@@ -96,12 +123,15 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
         if !included.insert((route.fen.clone(), route.moves.clone())) {
             continue;
         }
-        let plan = catalog::prepare_opening(&catalog::OpeningInput {
-            name: "Gap continuation".into(),
-            color: scan.color.clone(),
-            route,
-            start_at,
-        })?;
+        let plan = catalog::prepare_opening_until(
+            &catalog::OpeningInput {
+                name: "Gap continuation".into(),
+                color: scan.color.clone(),
+                route,
+                start_at,
+            },
+            stopped,
+        )?;
         plans.push(plan);
     }
     ensure!(
@@ -114,6 +144,7 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
     );
     let mut responses = BTreeMap::<String, Vec<&catalog::OpeningCard>>::new();
     for card in plans.iter().flat_map(|plan| &plan.cards) {
+        ensure!(!stopped(), writer::Unavailable);
         responses
             .entry(card.position.clone())
             .or_default()
@@ -125,6 +156,7 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
     let mut new_responses = 0;
     let mut reply_writes: usize = 0;
     for (position, cards) in responses {
+        ensure!(!stopped(), writer::Unavailable);
         let prior = catalog::current_opening_reply(c, &scan.repertoire, &position)?;
         let unanimous = cards.iter().all(|card| card.version == cards[0].version);
         let status = match &prior {
@@ -154,10 +186,16 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
             json!({"move":first_reply(&cards[0].answers)?,"status":status,"position":position}),
         );
     }
-    let mut contexts = catalog::reply_contexts(c, &scan.repertoire, &scan.color, wanted_contexts)?;
+    let check = || {
+        ensure!(!stopped(), writer::Unavailable);
+        Ok(())
+    };
+    let mut contexts =
+        catalog::reply_contexts_until(c, &scan.repertoire, &scan.color, wanted_contexts, &check)?;
     let conflicts = pending_conflicts
         .into_iter()
         .map(|(position, saved, cards)| {
+            ensure!(!stopped(), writer::Unavailable);
             let current_route = contexts.routes.remove(&position);
             let missing_current = current_route.is_none();
             let saved_route = match (&saved, current_route) {
@@ -187,6 +225,7 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
         "new_replies":new_responses, "conflicts":conflicts.values().collect::<Vec<_>>(),
     });
     Ok(Edit {
+        dataset: crate::db::dataset(c)?,
         repertoire: scan.repertoire,
         revision,
         command,
@@ -323,23 +362,34 @@ fn describe_conflict(
     })
 }
 
-async fn prepare_edit(
-    database: &std::path::Path,
-    content_preparation: &std::sync::Arc<tokio::sync::Semaphore>,
-    draft: Draft,
-) -> Result<Edit, ApiError> {
-    let path = database.to_path_buf();
-    prepare(
-        content_preparation,
+async fn prepare_gap<T: Send + 'static>(
+    database: std::path::PathBuf,
+    slots: &std::sync::Arc<tokio::sync::Semaphore>,
+    deadline: std::time::Instant,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    work: impl FnOnce(&Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+) -> Result<T, ApiError> {
+    crate::prepare_before(
+        slots,
         || ApiError(writer::Unavailable.into()),
-        move || {
-            let mut c = Database::read(&path)?;
-            let tx = c.transaction()?;
-            build(&tx, draft)
+        deadline,
+        shutdown,
+        move |stopped| {
+            let mut connection =
+                Database::read_with_busy_timeout(&database, std::time::Duration::ZERO)?;
+            let interrupt = stopped.clone();
+            connection.progress_handler(1000, Some(move || interrupt()));
+            let snapshot = connection.transaction()?;
+            work(&snapshot, &*stopped)
         },
     )
     .await
 }
+
+fn preparation_deadline() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(10)
+}
+
 #[derive(Deserialize)]
 pub struct Preview {
     #[serde(flatten)]
@@ -351,27 +401,44 @@ pub struct Preview {
 pub async fn preview(
     database: std::path::PathBuf,
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    shutdown: tokio::sync::watch::Sender<bool>,
     input: Preview,
 ) -> ApiResult {
+    let deadline = preparation_deadline();
     if input.replacements.is_empty() {
-        let edit = prepare_edit(&database, &content_preparation, input.draft).await?;
-        check_fresh(&database, edit.repertoire, edit.revision).await?;
+        let edit = prepare_gap(
+            database.clone(),
+            &content_preparation,
+            deadline,
+            Some(shutdown.subscribe()),
+            move |snapshot, stopped| build_until(snapshot, input.draft, stopped),
+        )
+        .await?;
+        check_fresh(
+            database,
+            &content_preparation,
+            deadline,
+            edit.repertoire,
+            edit.revision,
+            None,
+            shutdown.subscribe(),
+        )
+        .await?;
         return Ok(Json(edit.preview));
     }
-    let path = database.to_path_buf();
-    let (repertoire, revision, line_revision, view) = prepare(
+    let (repertoire, revision, line_revision, view) = prepare_gap(
+        database.clone(),
         &content_preparation,
-        || ApiError(writer::Unavailable.into()),
-        move || {
-            let mut c = Database::read(&path)?;
-            let tx = c.transaction()?;
-            let mut edit = build(&tx, input.draft.clone())?;
-            let line_revision = opening_replacement::revision(&tx, &edit.repertoire)?;
+        deadline,
+        Some(shutdown.subscribe()),
+        move |tx, stopped| {
+            let mut edit = build_until(tx, input.draft.clone(), stopped)?;
+            let line_revision = opening_replacement::revision(tx, &edit.repertoire)?;
             let staged = stage(&mut edit, &input.replacements);
             edit.preview["conflicts"] = json!(edit.conflicts.values().collect::<Vec<_>>());
             edit.preview["staged"] = json!(staged);
             if !edit.has_conflicts && staged.iter().all(|choice| choice.valid) {
-                let replacement = plan_replacement(&tx, &input, &edit)?;
+                let replacement = plan_replacement(tx, &input, &edit, stopped)?;
                 let identity = replacement_id(
                     &input.draft,
                     &input.replacements,
@@ -379,7 +446,7 @@ pub async fn preview(
                     line_revision,
                 )?;
                 let over_budget = !opening_authoring::replacement_fits(
-                    &tx,
+                    tx,
                     &replacement,
                     catalog::ONLINE_WRITE_LIMIT,
                 )?;
@@ -395,17 +462,16 @@ pub async fn preview(
         },
     )
     .await?;
-    check_fresh(&database, repertoire.clone(), revision).await?;
-    let path = database.to_path_buf();
-    let current = tokio::task::spawn_blocking(move || {
-        opening_replacement::revision(&Database::read(&path)?, &repertoire)
-    })
-    .await
-    .map_err(|e| ApiError(e.into()))?
-    .map_err(ApiError)?;
-    if current != line_revision {
-        return Err(ApiError(Stale.into()));
-    }
+    check_fresh(
+        database,
+        &content_preparation,
+        deadline,
+        repertoire,
+        revision,
+        Some(line_revision),
+        shutdown.subscribe(),
+    )
+    .await?;
     Ok(Json(view))
 }
 
@@ -447,14 +513,19 @@ fn plan_replacement(
     c: &Connection,
     input: &Preview,
     edit: &Edit,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<opening_replacement::Replacement> {
     let (scan, _, _) = coverage::selected(c, &input.draft.report, input.draft.gap)?;
-    opening_replacement::plan(
+    opening_replacement::plan_until(
         c,
         &edit.repertoire,
         &scan.color,
         &input.replacements,
         &edit.plans,
+        &|| {
+            ensure!(!stopped(), writer::Unavailable);
+            Ok(())
+        },
     )
 }
 
@@ -476,6 +547,7 @@ fn replacement_id(
 #[derive(Deserialize)]
 pub struct Replace {
     draft: Draft,
+    dataset: Option<String>,
     replacements: opening_replacement::Choices,
     command: String,
     revision: i64,
@@ -500,33 +572,25 @@ pub async fn replace(
             "Preview and confirm the replacement before saving."
         )));
     }
-    let path = database.to_path_buf();
-    let key = identity.clone();
-    let prior = tokio::task::spawn_blocking(move || receipt(&Database::read(&path)?, &key))
-        .await
-        .map_err(|e| ApiError(e.into()))?
-        .map_err(ApiError)?;
-    if let Some(prior) = prior {
-        return Ok(Json(prior));
-    }
-    let path = database.to_path_buf();
-    let prepared = prepare(
+    let deadline = preparation_deadline();
+    let prepared = prepare_gap(
+        database,
         &content_preparation,
-        || ApiError(writer::Unavailable.into()),
-        move || {
-            let mut c = Database::read(&path)?;
-            let tx = c.transaction()?;
-            if let Some(prior) = receipt(&tx, &identity)? {
+        deadline,
+        Some(writer.stopping()),
+        move |tx, stopped| {
+            coverage::check_command_dataset(tx, input.dataset.as_deref(), &input.draft.report)?;
+            if let Some(prior) = receipt(tx, &identity)? {
                 return Ok(Err(prior));
             }
             let preview = Preview {
                 draft: input.draft,
                 replacements: input.replacements,
             };
-            let mut edit = build(&tx, preview.draft.clone())?;
+            let mut edit = build_until(tx, preview.draft.clone(), stopped)?;
             ensure!(
                 edit.revision == input.revision
-                    && opening_replacement::revision(&tx, &edit.repertoire)? == input.line_revision,
+                    && opening_replacement::revision(tx, &edit.repertoire)? == input.line_revision,
                 Stale
             );
             let staged = stage(&mut edit, &preview.replacements);
@@ -534,7 +598,7 @@ pub async fn replace(
                 !edit.has_conflicts && staged.iter().all(|choice| choice.valid),
                 Conflicts
             );
-            let replacement = plan_replacement(&tx, &preview, &edit)?;
+            let replacement = plan_replacement(tx, &preview, &edit, stopped)?;
             edit.command = identity;
             Ok(Ok((edit, replacement)))
         },
@@ -542,7 +606,7 @@ pub async fn replace(
     .await?;
     match prepared {
         Ok((edit, replacement)) => writer
-            .foreground(move |c| commit_replacement(c, edit, replacement))
+            .foreground_until(deadline, move |c| commit_replacement(c, edit, replacement))
             .await
             .map(Json)
             .map_err(ApiError),
@@ -556,6 +620,7 @@ fn commit_replacement(
     replacement: opening_replacement::Replacement,
 ) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::db::check_dataset(&tx, &edit.dataset)?;
     if let Some(prior) = receipt(&tx, &edit.command)? {
         return Ok(prior);
     }
@@ -581,21 +646,28 @@ fn commit_replacement(
 }
 
 async fn check_fresh(
-    database: &std::path::Path,
+    database: std::path::PathBuf,
+    slots: &std::sync::Arc<tokio::sync::Semaphore>,
+    deadline: std::time::Instant,
     repertoire: String,
     revision: i64,
+    line_revision: Option<i64>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ApiError> {
-    let path = database.to_path_buf();
-    let current = tokio::task::spawn_blocking(move || {
-        coverage::revision(&Database::read(&path)?, &repertoire)
+    prepare_gap(database, slots, deadline, Some(shutdown), move |snapshot, _| {
+        ensure!(
+            coverage::revision(snapshot, &repertoire)? == revision,
+            Stale
+        );
+        if let Some(line_revision) = line_revision {
+            ensure!(
+                opening_replacement::revision(snapshot, &repertoire)? == line_revision,
+                Stale
+            );
+        }
+        Ok(())
     })
     .await
-    .map_err(|e| ApiError(e.into()))?
-    .map_err(ApiError)?;
-    if current != revision {
-        return Err(ApiError(Stale.into()));
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -608,17 +680,18 @@ pub struct Correct {
 pub async fn correct(
     database: std::path::PathBuf,
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
+    shutdown: tokio::sync::watch::Sender<bool>,
     input: Correct,
 ) -> ApiResult {
     use anyhow::Context;
-    let path = database.to_path_buf();
-    let (repertoire, revision, result) = prepare(
+    let deadline = preparation_deadline();
+    let (repertoire, revision, result) = prepare_gap(
+        database.clone(),
         &content_preparation,
-        || ApiError(writer::Unavailable.into()),
-        move || -> Result<_> {
-            let mut c = Database::read(&path)?;
-            let tx = c.transaction()?;
-            let edit = build(&tx, input.draft.clone())?;
+        deadline,
+        Some(shutdown.subscribe()),
+        move |tx, stopped| -> Result<_> {
+            let edit = build_until(tx, input.draft.clone(), stopped)?;
             let conflict = edit
                 .conflicts
                 .get(&input.position)
@@ -644,25 +717,36 @@ pub async fn correct(
                     trims: vec![],
                 }
             } else {
-                gap_pgn::correct(
+                gap_pgn::correct_until(
                     &input.draft.pgn,
                     &edit.anchor,
                     edit.recorded_moves.as_deref(),
                     &input.position,
                     &reply.movement,
+                    stopped,
                 )?
             };
             Ok((edit.repertoire, edit.revision, json!(correction)))
         },
     )
     .await?;
-    check_fresh(&database, repertoire, revision).await?;
+    check_fresh(
+        database,
+        &content_preparation,
+        deadline,
+        repertoire,
+        revision,
+        None,
+        shutdown.subscribe(),
+    )
+    .await?;
     Ok(Json(result))
 }
 
 #[derive(Deserialize)]
 pub struct Save {
     draft: Draft,
+    dataset: Option<String>,
     command: String,
 }
 
@@ -672,6 +756,7 @@ pub async fn save(
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     input: Save,
 ) -> ApiResult {
+    let deadline = preparation_deadline();
     let identity = chess::id(&[
         "gap-save-v1",
         &serde_json::to_string(&input.draft).map_err(|e| ApiError(e.into()))?,
@@ -679,19 +764,31 @@ pub async fn save(
     if input.command != identity {
         return Err(ApiError(anyhow::anyhow!("Preview this PGN before saving.")));
     }
-    let path = database.to_path_buf();
-    let key = identity.clone();
-    let prior = tokio::task::spawn_blocking(move || receipt(&Database::read(&path)?, &key))
-        .await
-        .map_err(|e| ApiError(e.into()))?
-        .map_err(ApiError)?;
-    if let Some(prior) = prior {
-        return Ok(Json(prior));
-    }
-    let edit = prepare_edit(&database, &content_preparation, input.draft).await?;
+    let prepared = prepare_gap(
+        database.clone(),
+        &content_preparation,
+        deadline,
+        Some(writer.stopping()),
+        move |snapshot, stopped| {
+            coverage::check_command_dataset(
+                snapshot,
+                input.dataset.as_deref(),
+                &input.draft.report,
+            )?;
+            if let Some(prior) = receipt(snapshot, &identity)? {
+                return Ok(Err(prior));
+            }
+            build_until(snapshot, input.draft, stopped).map(Ok)
+        },
+    )
+    .await?;
+    let edit = match prepared {
+        Ok(edit) => edit,
+        Err(prior) => return Ok(Json(prior)),
+    };
     if !edit.batched {
         return writer
-            .foreground(move |c| commit(c, edit, true))
+            .foreground_until(deadline, move |c| commit(c, edit, true))
             .await
             .map(Json)
             .map_err(ApiError);
@@ -700,13 +797,11 @@ pub async fn save(
     let permit = BATCH_SLOT
         .try_acquire()
         .map_err(|_| ApiError(writer::Unavailable.into()))?;
-    let reply = tokio::task::spawn_blocking(move || {
+    let reply = crate::dispatch_before(deadline, move || {
         let _permit = permit;
-        apply_batches(&writer, &database, edit)
+        apply_batches(&writer, &database, edit, deadline)
     })
-    .await
-    .map_err(|error| ApiError(error.into()))?
-    .map_err(ApiError)?;
+    .await?;
     Ok(Json(reply))
 }
 
@@ -729,6 +824,7 @@ pub fn import(c: &mut Connection, input: Save) -> Result<Value> {
 
 fn commit(c: &mut Connection, edit: Edit, online: bool) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::db::check_dataset(&tx, &edit.dataset)?;
     if let Some(prior) = receipt(&tx, &edit.command)? {
         return Ok(prior);
     }
@@ -869,13 +965,30 @@ fn checkpoint(c: &Connection, edit: &Edit, predecessor_prefix: &[String]) -> Res
     }))
 }
 
-fn apply_batches(writer: &writer::Writer, path: &std::path::Path, edit: Edit) -> Result<Value> {
-    let prefix = std::sync::Arc::new(predecessor_prefix(&Database::read(path)?, &edit)?);
+fn apply_batches(
+    writer: &writer::Writer,
+    path: &std::path::Path,
+    edit: Edit,
+    deadline: std::time::Instant,
+) -> Result<Value> {
+    let shutdown = writer.stopping();
+    let stopped = move || std::time::Instant::now() >= deadline || *shutdown.borrow();
+    ensure!(!stopped(), writer::Unavailable);
+    let prefix = {
+        let reader = Database::read_with_busy_timeout(path, std::time::Duration::ZERO)?;
+        let interrupt = stopped.clone();
+        reader.progress_handler(1000, Some(interrupt));
+        let result = predecessor_prefix(&reader, &edit);
+        ensure!(!stopped(), writer::Unavailable);
+        std::sync::Arc::new(result?)
+    };
     let edit = std::sync::Arc::new(edit);
     loop {
         let edit = edit.clone();
         let prefix = prefix.clone();
-        if let Some(reply) = writer.background(move |c| batch_turn(c, &edit, &prefix))? {
+        if let Some(reply) =
+            writer.background_until(deadline, move |c| batch_turn(c, &edit, &prefix))?
+        {
             return Ok(reply);
         }
     }
@@ -887,6 +1000,7 @@ fn batch_turn(
     predecessor_prefix: &[String],
 ) -> Result<Option<Value>> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::db::check_dataset(&tx, &edit.dataset)?;
     if let Some(prior) = receipt(&tx, &edit.command)? {
         return Ok(Some(prior));
     }
@@ -964,7 +1078,7 @@ pub async fn progress(database: std::path::PathBuf, command: String) -> crate::V
         .optional()?)
     })
     .await
-    .map(crate::application::json_view)
+    .map(crate::json_view::json_view)
     .map_err(crate::ApiError)
 }
 
@@ -1114,6 +1228,42 @@ mod tests {
             ),
         )?;
         coverage::backfill_views(&c)?;
+        let cancelled_draft = draft.clone();
+        let cancelled = prepare_gap(
+            database.clone(),
+            &std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            preparation_deadline(),
+            None,
+            move |snapshot, stopped| {
+                use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+                use std::{cell::Cell, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+
+                let searching = Arc::new(AtomicBool::new(false));
+                let observed = searching.clone();
+                snapshot.authorizer(Some(move |event: AuthContext<'_>| {
+                    if matches!(event.action, AuthAction::Read {
+                        table_name: "active_opening_routes", column_name: "start_at",
+                    }) {
+                        observed.store(true, Ordering::Relaxed);
+                    }
+                    Authorization::Allow
+                }));
+                let checks = Cell::new(0);
+                let cancelled = || {
+                    if searching.load(Ordering::Relaxed) {
+                        checks.set(checks.get() + 1);
+                    }
+                    // Cancel during the saved-route replay. A post-search
+                    // conflict check alone cannot reach this checkpoint.
+                    stopped() || checks.get() >= 3
+                };
+                build_until(snapshot, cancelled_draft, &cancelled).map(|_| ())
+            },
+        ).await;
+        assert!(
+            matches!(cancelled, Err(error) if error.0.is::<writer::Unavailable>()),
+            "Gap preparation did not stop during saved-route replay"
+        );
         let candidate = build(&c, draft.clone())?;
         assert_eq!(candidate.conflicts.len(), 1);
         assert!(candidate.conflicts[&old_position].transposition);
@@ -1170,6 +1320,37 @@ mod tests {
         assert_eq!(alternatives.conflicts[&old_position].proposed.len(), 2);
 
         let choices = opening_replacement::Choices::from([(old_position.clone(), "d2d4".into())]);
+        let replacement_input = Preview { draft: draft.clone(), replacements: choices.clone() };
+        let cancelled = prepare_gap(
+            database.clone(),
+            &std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
+            preparation_deadline(),
+            None,
+            move |snapshot, stopped| {
+                use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+                use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+                let mut edit = build_until(snapshot, replacement_input.draft.clone(), stopped)?;
+                assert!(stage(&mut edit, &replacement_input.replacements)[0].valid);
+                let reading_sources = Arc::new(AtomicBool::new(false));
+                let observed = reading_sources.clone();
+                snapshot.authorizer(Some(move |event: AuthContext<'_>| {
+                    if matches!(event.action, AuthAction::Read {
+                        table_name: "authored_openings", column_name: "start_at",
+                    }) {
+                        observed.store(true, Ordering::Relaxed);
+                    }
+                    Authorization::Allow
+                }));
+                let cancelled = || stopped() || reading_sources.load(Ordering::Relaxed);
+                plan_replacement(snapshot, &replacement_input, &edit, &cancelled).map(|_| ())
+            },
+        ).await;
+        assert!(
+            matches!(cancelled, Err(error) if error.0.is::<writer::Unavailable>()),
+            "Gap preparation did not stop during replacement source capture"
+        );
+
         let mut edition = build(&c, draft.clone())?;
         assert!(stage(&mut edition, &choices)[0].valid);
         let replacement =
@@ -1182,7 +1363,7 @@ mod tests {
         )?);
         let before = edition.revision;
         edition.command = replacement_id(&draft, &choices, before, replacement.line_revision)?;
-        let confirmation = json!({"draft":draft,"replacements":choices,"command":edition.command,"revision":before,"line_revision":replacement.line_revision});
+        let confirmation = json!({"draft":draft,"dataset":dataset,"replacements":choices,"command":edition.command,"revision":before,"line_revision":replacement.line_revision});
 
         let line_revision = opening_replacement::revision(&c, &repertoire)?;
         let equivalent = catalog::save_opening(
@@ -1241,7 +1422,7 @@ mod tests {
         .map_err(|e| e.0)?
         .0;
         assert_eq!(view["replacement"]["impact"].as_array().unwrap().len(), 3);
-        let confirmed = json!({"draft":draft,"replacements":choices,"command":view["replacement"]["command"],"revision":view["replacement"]["revision"],"line_revision":view["replacement"]["line_revision"]});
+        let confirmed = json!({"draft":draft,"dataset":dataset,"replacements":choices,"command":view["replacement"]["command"],"revision":view["replacement"]["revision"],"line_revision":view["replacement"]["line_revision"]});
         let first = crate::http_analysis::replace_gap(
             State(axum::extract::FromRef::from_ref(&app)),
             Json(request(confirmed.clone())),
@@ -1386,6 +1567,22 @@ mod tests {
         let initial = checkpoint(&db, &edit, &[])?.unwrap();
         assert!((1..15).contains(&initial.card));
         drop(db);
+        {
+            let db = Database::init(&path)?;
+            let resumed = build(&db, draft.clone())?;
+            let command = resumed.command.clone();
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            let _entered = runtime.enter();
+            let writer = writer::Writer::start(db, None)?;
+            let expired = apply_batches(&writer, &path, resumed, std::time::Instant::now());
+            assert!(expired.unwrap_err().is::<writer::Unavailable>());
+            let db = Database::read(&path)?;
+            let retained = build(&db, draft.clone())?;
+            assert_eq!(checkpoint(&db, &retained, &[])?.unwrap().card, initial.card);
+            assert!(receipt(&db, &command)?.is_none());
+        }
         let mut db = Database::init(&path)?;
         let resumed = build(&db, draft)?;
         let receipt = loop {
@@ -1443,6 +1640,7 @@ mod tests {
         );
         assert_eq!(db.total_changes(), baseline);
         let edit = Edit {
+            dataset: crate::db::dataset(&db)?,
             revision: coverage::revision(&db, &repertoire)?,
             repertoire,
             command: "large-batch".into(),
@@ -1455,6 +1653,7 @@ mod tests {
             conflicts: BTreeMap::new(),
         };
         let mut turns = Vec::new();
+        let mut checkpoints = Vec::new();
         let receipt = loop {
             let before = db.total_changes();
             let outcome = batch_turn(&mut db, &edit, &[])?;
@@ -1462,17 +1661,18 @@ mod tests {
             if let Some(receipt) = outcome {
                 break receipt;
             }
-            let checkpoint = checkpoint(&db, &edit, &[])?.unwrap();
-            assert_eq!(checkpoint.card, 17 * turns.len());
+            checkpoints.push(checkpoint(&db, &edit, &[])?.unwrap().card);
         };
-        assert_eq!(turns.len(), 3);
-        assert_eq!(&turns[..2], &[120, 120]);
+        assert_eq!(checkpoints, [14, 28, 42], "writes per turn: {turns:?}");
+        assert_eq!(turns, [113, 113, 113, 39]);
         assert!(
             turns
                 .into_iter()
                 .all(|writes| writes <= catalog::ONLINE_WRITE_LIMIT as u64)
         );
+        let before = db.total_changes();
         assert_eq!(batch_turn(&mut db, &edit, &[])?, Some(receipt));
+        assert_eq!(db.total_changes(), before);
         Ok(())
     }
 
@@ -1522,6 +1722,7 @@ mod tests {
             Database::migrate_games(&path)?;
             let mut db = Database::init(&path)?;
             let edit = Edit {
+                dataset: crate::db::dataset(&db)?,
                 repertoire,
                 revision: initial_revision,
                 command: "pending".into(),
@@ -1592,6 +1793,7 @@ mod tests {
         let first = catalog::prepare_opening(&opening("First", &["e2e4", "e7e5", "g1f3"]))?;
         let second = catalog::prepare_opening(&opening("Second", &["e2e4", "c7c5", "g1f3"]))?;
         let edit = Edit {
+            dataset: crate::db::dataset(&previous)?,
             revision: coverage::revision(&previous, &repertoire)?,
             repertoire,
             command: "fixture".into(),

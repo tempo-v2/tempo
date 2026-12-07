@@ -3,7 +3,7 @@ use crate::{
     catalog::{self, MissTarget},
     db,
     game_feedback::{self, MissBasis, Pair},
-    games, review,
+    games, opening_catalog, opening_learning_store, review,
 };
 use anyhow::{Result, ensure};
 use chrono::Utc;
@@ -24,7 +24,8 @@ fn record_assessment(db: &Connection, card: &str) -> Result<i64> {
     )?)
 }
 
-const CONTRACT: u8 = 1;
+const LEGACY_CONTRACT: u8 = 1;
+const CONTRACT: u8 = 2;
 pub(crate) const WRITE_LIMIT: u64 = 128;
 const VM_LIMIT: u64 = 2_000_000;
 
@@ -221,12 +222,84 @@ enum LearningState {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Expected {
+struct LegacyExpected {
     availability_version: i64,
     reply_revision: i64,
     authoring_revision: i64,
     learning_state: LearningState,
     schedule_version: i64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CurrentExpected {
+    reply_epoch: i64,
+    reply_revision: i64,
+    learning_state: LearningState,
+    schedule_version: i64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum Expected {
+    Current(CurrentExpected),
+    Legacy(LegacyExpected),
+}
+
+impl Expected {
+    fn contract(&self) -> u8 {
+        match self {
+            Self::Current(_) => CONTRACT,
+            Self::Legacy(_) => LEGACY_CONTRACT,
+        }
+    }
+
+    fn learning(&self) -> (LearningState, i64) {
+        match self {
+            Self::Current(expected) => (expected.learning_state, expected.schedule_version),
+            Self::Legacy(expected) => (expected.learning_state, expected.schedule_version),
+        }
+    }
+
+    fn set_schedule_version(&mut self, version: i64) {
+        match self {
+            Self::Current(expected) => expected.schedule_version = version,
+            Self::Legacy(expected) => expected.schedule_version = version,
+        }
+    }
+
+    fn check_content(&self, db: &Connection, card: &str, actual: &CurrentExpected) -> Result<()> {
+        let reply_revision = match self {
+            Self::Current(expected) => {
+                ensure!(
+                    expected.reply_epoch == actual.reply_epoch,
+                    Rejected::TargetChanged
+                );
+                expected.reply_revision
+            }
+            Self::Legacy(expected) => {
+                let original = db
+                    .query_row(
+                        "SELECT authoring FROM opening_miss_legacy_basis
+                     WHERE card=?1 AND epoch=?2 AND availability=?3",
+                        (card, actual.reply_epoch, expected.availability_version),
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .ok_or(Rejected::TargetChanged)?;
+                ensure!(
+                    expected.authoring_revision == original,
+                    Rejected::AuthoringChanged
+                );
+                expected.reply_revision
+            }
+        };
+        ensure!(
+            actual.reply_revision == reply_revision,
+            Rejected::AuthoringChanged
+        );
+        Ok(())
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -333,23 +406,13 @@ pub fn receipt(db: &Connection, dataset: &str, request: &str) -> Result<Value> {
         .wrap(&request, false))
 }
 
-fn current_expected(db: &Connection, target: &MissTarget) -> Result<Expected> {
-    let (availability_version, schedule_version, introduced, authoring_revision) = db
-        .query_row(
-            "SELECT p.availability_version,p.schedule_version,
-          EXISTS(SELECT 1 FROM learning WHERE card_id=p.card_id),c.authoring
-         FROM prepared_queue p CROSS JOIN daily_clock c
-         WHERE p.card_id=?1 AND p.active=1 AND p.kind='opening'
-           AND EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id)",
-            [&target.card_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?, r.get(3)?)),
-        )
-        .optional()?
-        .ok_or(Rejected::TargetChanged)?;
-    Ok(Expected {
-        availability_version,
+fn current_expected(db: &Connection, target: &MissTarget) -> Result<CurrentExpected> {
+    let reply_epoch =
+        opening_catalog::reply_epoch(db, &target.card_id)?.ok_or(Rejected::TargetChanged)?;
+    let (introduced, schedule_version) = opening_learning_store::basis(db, &target.card_id)?;
+    Ok(CurrentExpected {
+        reply_epoch,
         schedule_version,
-        authoring_revision,
         reply_revision: catalog::authored_reply_revision(db, &target.repertoire_id)?,
         learning_state: if introduced {
             LearningState::Introduced
@@ -366,7 +429,7 @@ fn verified_game(
 ) -> Result<(MissTarget, Value)> {
     let (color, decision) =
         game_feedback::miss_decision(db, &source.pair, source.basis, position, source.plies)?;
-    let target = catalog::active_miss_reply(db, &source.pair.repertoire, position)?
+    let target = catalog::active_miss_reply(db, &source.pair.repertoire, &color, position)?
         .filter(|t| {
             t.color == color
                 && t.expected_uci == decision.expected_uci
@@ -407,18 +470,16 @@ pub fn preview(db: &mut Connection, input: Preview) -> Result<Value> {
         ),
     };
     let expected = current_expected(&snapshot, &target)?;
-    let planning = crate::opening_priority::preview_status(
-        &snapshot,
-        &target.card_id,
-        expected.availability_version,
-    )?;
+    let planning =
+        crate::opening_priority::preview_status(&snapshot, &target.card_id, expected.reply_epoch)
+            .unwrap_or(Value::Null);
     let command = Command {
         contract_version: CONTRACT,
         dataset: input.dataset,
         request_id,
         source: input.source,
         target,
-        expected,
+        expected: Expected::Current(expected),
         provenance: input.provenance,
     };
     Ok(json!({"delivery":"preview","command":command,"evidence":evidence,"priority":planning}))
@@ -441,7 +502,7 @@ pub struct Apply {
 impl Command {
     pub fn prepare(mut self, db: &mut Connection) -> Result<Prepared> {
         ensure!(
-            self.contract_version == CONTRACT && uuid(&self.request_id),
+            self.contract_version == self.expected.contract() && uuid(&self.request_id),
             Rejected::Invalid
         );
         self.source.validate()?;
@@ -521,7 +582,7 @@ pub(crate) fn prepare_book(
         contract_version: CONTRACT,
         dataset: db::dataset(db)?,
         request_id,
-        expected: current_expected(db, &target)?,
+        expected: Expected::Current(current_expected(db, &target)?),
         source,
         target,
         provenance: Provenance::default(),
@@ -548,46 +609,21 @@ pub(crate) fn prepare_book(
 
 impl Apply {
     pub(crate) fn book_expectation(&self) -> (&str, i64, bool) {
+        let (learning_state, schedule_version) = self.command.expected.learning();
         (
             &self.command.target.card_id,
-            self.command.expected.schedule_version,
-            self.command.expected.learning_state == LearningState::Introduced,
+            schedule_version,
+            learning_state == LearningState::Introduced,
         )
     }
 
     pub(crate) fn set_book_schedule(&mut self, version: i64) -> Result<()> {
-        self.command.expected.schedule_version = version;
+        self.command.expected.set_schedule_version(version);
         self.fingerprint = blake3::hash(&serde_json::to_vec(&self.command)?)
             .to_hex()
             .to_string();
         Ok(())
     }
-}
-
-#[derive(Serialize)]
-struct Memory {
-    stability: f64,
-    difficulty: f64,
-    last_at: i64,
-    due_at: i64,
-    schedule_version: i64,
-}
-
-fn memory(db: &Connection, target: &str) -> Result<Memory> {
-    Ok(db.query_row(
-        "SELECT l.stability,l.difficulty,l.last_at,l.due_at,p.schedule_version
-         FROM learning l JOIN prepared_queue p ON p.card_id=l.card_id WHERE l.card_id=?1",
-        [target],
-        |r| {
-            Ok(Memory {
-                stability: r.get(0)?,
-                difficulty: r.get(1)?,
-                last_at: r.get(2)?,
-                due_at: r.get(3)?,
-                schedule_version: r.get(4)?,
-            })
-        },
-    )?)
 }
 
 impl Apply {
@@ -668,33 +704,26 @@ impl Apply {
         );
         let actual = current_expected(tx, target)?;
         let expected = &command.expected;
-        ensure!(
-            actual.availability_version == expected.availability_version,
-            Rejected::TargetChanged
-        );
-        ensure!(
-            actual.reply_revision == expected.reply_revision
-                && actual.authoring_revision == expected.authoring_revision,
-            Rejected::AuthoringChanged
-        );
+        expected.check_content(tx, &target.card_id, &actual)?;
         if let Some(source) = command.source.archived() {
             ensure!(
                 game_feedback::check_miss_basis(tx, &source.pair, source.basis)? == target.color,
                 Rejected::TargetChanged
             );
         }
+        let (learning_state, schedule_version) = expected.learning();
         ensure!(
-            actual.learning_state == expected.learning_state,
+            actual.learning_state == learning_state,
             Rejected::EligibilityChanged
         );
         ensure!(
-            actual.schedule_version == expected.schedule_version,
+            actual.schedule_version == schedule_version,
             Rejected::LearningChanged
         );
         let introduced = actual.learning_state == LearningState::Introduced;
         let now = Utc::now().timestamp();
         let (assessment, rating, repeat) = if introduced {
-            let prior = memory(tx, &target.card_id)?;
+            let prior = opening_learning_store::memory(tx, &target.card_id)?;
             let assessment = record_assessment(tx, &target.card_id)?;
             // Keep 12 trigger-inclusive writes for deferral, goal, generation and receipt.
             let repeat = review::external_again(
@@ -705,7 +734,7 @@ impl Apply {
                 now,
                 before + WRITE_LIMIT - 12,
             )?;
-            let after = memory(tx, &target.card_id)?;
+            let after = opening_learning_store::memory(tx, &target.card_id)?;
             (
                 Some(assessment),
                 json!({"before":prior,"after":after}),
@@ -715,10 +744,10 @@ impl Apply {
             (None, Value::Null, Value::Null)
         };
         let (goal, created) =
-            crate::opening_priority::join(tx, &target.card_id, actual.availability_version)?;
+            crate::opening_priority::join(tx, &target.card_id, actual.reply_epoch)?;
         let receipt = json!({
             "request_id":request,"event":serde_json::from_str::<Value>(&self.event)?,
-            "dataset":command.dataset,"contract_version":CONTRACT,"accepted_at":now,
+            "dataset":command.dataset,"contract_version":command.contract_version,"accepted_at":now,
             "source":command.source,"target":target,"expected":expected,
             "provenance":command.provenance,"evidence":self.evidence,
             "learning_effect":if introduced { "again" } else { "none_unseen" },
@@ -824,6 +853,299 @@ mod tests {
 
     fn count(db: &Connection, table: &str) -> Result<usize> {
         Ok(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
+    }
+
+    #[test]
+    fn preview_and_unseen_acceptance_do_not_consult_prepared_queue() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering::Relaxed},
+        };
+
+        let (dir, db, card) = fixture()?;
+        drop(db);
+        let mut db = Database::init(&dir.path().join("miss.sqlite3"))?;
+        db.flush_prepared_statement_cache();
+        let forbidden = Arc::new(AtomicUsize::new(0));
+        let observed = forbidden.clone();
+        db.authorizer(Some(move |event: AuthContext<'_>| match event.action {
+            AuthAction::Read {
+                table_name: "prepared_queue" | "study_order_entry",
+                ..
+            } => {
+                observed.fetch_add(1, Relaxed);
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        let pending = manual(&mut db, &card, 1, 1)?;
+        let receipt = submit(&mut db, &pending)?["receipt"].clone();
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(forbidden.load(Relaxed), 0);
+        assert_eq!(receipt["learning_effect"], "none_unseen");
+        assert_eq!(count(&db, "learning")?, 0);
+        let goal = receipt["priority"]["goal_id"].as_i64().unwrap();
+        let held = manual(&mut db, &card, 2, 2)?;
+        let now = Utc::now().timestamp();
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        crate::daily_store::prepare_test_day(&mut db, now + 86_400)?;
+        let subsequent = manual(&mut db, &card, 3, 3)?;
+        assert_eq!(subsequent["expected"], held["expected"]);
+        let accepted = submit(&mut db, &held)?;
+        assert_eq!(accepted["receipt"]["priority"]["goal_id"], goal);
+        assert_eq!(accepted["receipt"]["priority"]["intent"], "joined_existing");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_retained_miss_metadata_is_unavailable_without_affecting_replay() -> Result<()> {
+        let (_dir, mut db, card) = fixture()?;
+        let accepted = manual(&mut db, &card, 1, 1)?;
+        let receipt = submit(&mut db, &accepted)?["receipt"].clone();
+        let pending = manual(&mut db, &card, 2, 2)?;
+        let target = catalog::active_miss_target(&db, &card)?.unwrap();
+        let fen: String = db.query_row("SELECT fen FROM cards WHERE id=?1", [&card], |r| r.get(0))?;
+        let oversized = "x".repeat(1024 * 1024);
+        for (column, poisoned, original) in [
+            ("answer_version", oversized.as_str(), target.answer_version.as_str()),
+            ("position_id", oversized.as_str(), target.position_id.as_str()),
+            ("fen", oversized.as_str(), fen.as_str()),
+            ("answers", r#"["a1a2"]"#, r#"["c2c4"]"#),
+        ] {
+            let sql = format!("UPDATE cards SET {column}=?1 WHERE id=?2");
+            db.execute(&sql, (poisoned, &card))?;
+            db.flush_prepared_statement_cache();
+            let before = db.total_changes();
+            // The use of an invalid retained fact must reject both Catalog
+            // entry points before an external miss can be minted or accepted.
+            assert!(matches!(
+                manual(&mut db, &card, 3, 3).unwrap_err().downcast_ref(),
+                Some(Rejected::TargetChanged)
+            ));
+            assert!(catalog::active_miss_reply(&db, &target.repertoire_id,
+                &target.color, &target.position_id)?.is_none());
+            assert!(matches!(
+                submit(&mut db, &pending).unwrap_err().downcast_ref(),
+                Some(Rejected::TargetChanged)
+            ));
+            assert_eq!(submit(&mut db, &accepted)?["receipt"], receipt);
+            assert_eq!(db.total_changes(), before);
+            db.execute(&sql, (original, &card))?;
+            assert_eq!(catalog::active_miss_target(&db, &card)?.as_ref(), Some(&target));
+        }
+        db.execute(
+            "UPDATE cards SET answer_version=CAST(zeroblob(1048576)||X'FF' AS TEXT) WHERE id=?1",
+            [&card],
+        )?;
+        let before = db.total_changes();
+        assert!(matches!(
+            manual(&mut db, &card, 3, 3).unwrap_err().downcast_ref(),
+            Some(Rejected::TargetChanged)
+        ));
+        assert_eq!(submit(&mut db, &accepted)?["receipt"], receipt);
+        assert_eq!(db.total_changes(), before);
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_legacy_reply_blocks_only_its_new_miss() -> Result<()> {
+        let (dir, mut db, card) = fixture()?;
+        let accepted = manual(&mut db, &card, 1, 1)?;
+        let receipt = submit(&mut db, &accepted)?["receipt"].clone();
+        let pending = manual(&mut db, &card, 2, 2)?;
+        let target = catalog::active_miss_target(&db, &card)?.unwrap();
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('tactic','tactic','Tactic','white',?1,'tactic',json_array('e2e4'))",
+            [chess::fen(&chess::position("")?)],
+        )?;
+        study_store::issue(&db, Some(("tactic", "tactic")))?;
+        let tactic = study_store::current(&db)?.unwrap();
+        db.execute(
+            "UPDATE cards SET answers=printf('%*s',1048576,'')||answers WHERE id=?1",
+            [&card],
+        )?;
+        drop(db);
+        let mut db = Database::init(&dir.path().join("miss.sqlite3"))?;
+        let writes = db.total_changes();
+        assert!(
+            catalog::active_miss_reply(
+                &db,
+                &target.repertoire_id,
+                &target.color,
+                &target.position_id,
+            )?
+            .is_none(),
+            "the archived-miss lookup accepted the oversized legacy reply"
+        );
+        assert!(matches!(
+            submit(&mut db, &pending).unwrap_err().downcast_ref(),
+            Some(Rejected::TargetChanged)
+        ));
+        assert_eq!(submit(&mut db, &accepted)?["receipt"], receipt);
+        assert_eq!(db.total_changes(), writes);
+        let result = review::answer(
+            &mut db,
+            study::AnswerIntentV1 {
+                attempt: tactic.attempt,
+                dataset: tactic.dataset,
+                action: study::AnswerAction::Play("e2e4".into()),
+            },
+        )?;
+        assert_eq!(serde_json::to_value(result)?["rating"], "Good");
+        Ok(())
+    }
+
+    #[test]
+    fn retired_and_restored_reply_or_reset_rejects_an_unaccepted_preview() -> Result<()> {
+        let (_dir, mut db, card) = fixture()?;
+        let now = Utc::now().timestamp();
+        review::record_rating(&db, &card, 100, None, Rating::Good, now, None)?;
+        let learning = manual(&mut db, &card, 1, 1)?;
+        db::reset_review(&db, &card)?;
+        assert!(matches!(
+            submit(&mut db, &learning).unwrap_err().downcast_ref(),
+            Some(Rejected::EligibilityChanged)
+        ));
+        review::record_rating(&db, &card, 101, None, Rating::Good, now, None)?;
+        assert!(matches!(
+            submit(&mut db, &learning).unwrap_err().downcast_ref(),
+            Some(Rejected::LearningChanged)
+        ));
+
+        let content = manual(&mut db, &card, 2, 2)?;
+        // Exercise the actual Catalog retirement/restoration triggers with the
+        // same card, answer and Learning state across the two incarnations.
+        db.execute("UPDATE cards SET opening_retired=1 WHERE id=?1", [&card])?;
+        db.execute("UPDATE cards SET opening_retired=0 WHERE id=?1", [&card])?;
+        let restored = manual(&mut db, &card, 3, 3)?;
+        assert_eq!(restored["target"], content["target"]);
+        assert_ne!(
+            restored["expected"]["reply_epoch"],
+            content["expected"]["reply_epoch"]
+        );
+        assert!(matches!(
+            submit(&mut db, &content).unwrap_err().downcast_ref(),
+            Some(Rejected::TargetChanged)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn schema_78_miss_receipt_and_pending_tokens_survive_authority_migration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("legacy-miss.sqlite3");
+        let db = Database::predecessor(&path, 78)?;
+        let repertoire = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "One move".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::parse_gap_pgn("1. e4 *")?.main,
+            },
+            None,
+        )?;
+        let now = Utc::now().timestamp();
+        let card: String = db.query_row("SELECT id FROM active_cards", [], |row| row.get(0))?;
+        let schedule = learning::schedule(Rating::Good, None, now)?;
+        db::save_review(&db, &card, now, schedule)?;
+        let (availability_version, authoring_revision, schedule_version) = db.query_row(
+            "SELECT p.availability_version,d.authoring,p.schedule_version
+             FROM prepared_queue p CROSS JOIN daily_clock d WHERE p.card_id=?1",
+            [&card],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let legacy = |request: usize, event: usize| -> Result<Command> {
+            Ok(Command {
+                contract_version: LEGACY_CONTRACT,
+                dataset: db::dataset(&db)?,
+                request_id: format!("12345678-1234-1234-1234-{request:012}"),
+                source: serde_json::from_value(json!({
+                    "kind":"manual","event_id":format!("87654321-1234-1234-1234-{event:012}")
+                }))?,
+                target: catalog::active_miss_target(&db, &card)?.unwrap(),
+                expected: Expected::Legacy(LegacyExpected {
+                    availability_version,
+                    reply_revision: catalog::authored_reply_revision(&db, &repertoire)?,
+                    authoring_revision,
+                    learning_state: LearningState::Introduced,
+                    schedule_version,
+                }),
+                provenance: Provenance::default(),
+            })
+        };
+        let mut accepted = legacy(1, 1)?;
+        let Expected::Legacy(expected) = &mut accepted.expected else {
+            unreachable!("legacy command fixture");
+        };
+        expected.learning_state = LearningState::Unseen;
+        expected.schedule_version = 0;
+        let pending = serde_json::to_value(legacy(2, 2)?)?;
+        let request = &accepted.request_id;
+        let event = accepted
+            .source
+            .event(&accepted.dataset, &accepted.target.position_id);
+        let fingerprint = blake3::hash(&serde_json::to_vec(&accepted)?)
+            .to_hex()
+            .to_string();
+        let goal: i64 = db.query_row(
+            "INSERT INTO opening_priority(target,availability) VALUES(?1,?2) RETURNING id",
+            (&card, availability_version),
+            |row| row.get(0),
+        )?;
+        let receipt = json!({
+            "request_id": request,
+            "event": serde_json::from_str::<Value>(&event)?,
+            "dataset": accepted.dataset,
+            "contract_version": LEGACY_CONTRACT,
+            "accepted_at": now - 1,
+            "source": accepted.source,
+            "target": accepted.target,
+            "expected": accepted.expected,
+            "provenance": accepted.provenance,
+            "evidence": Value::Null,
+            "learning_effect": "none_unseen",
+            "assessment_id": Value::Null,
+            "rating": Value::Null,
+            "repeat": Value::Null,
+            "priority": {"goal_id": goal, "intent": "recorded"},
+        });
+        let original_receipt = serde_json::to_string(&receipt)?;
+        db.execute(
+            "INSERT INTO opening_miss_receipts(request,event,goal,receipt) VALUES(?1,?2,?3,?4)",
+            (request, event, goal, &original_receipt),
+        )?;
+        db.execute(
+            "INSERT INTO opening_miss_requests VALUES(?1,?2,?1)",
+            (request, fingerprint),
+        )?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        let writes = db.total_changes();
+        let replayed = submit(&mut db, &serde_json::to_value(&accepted)?)?;
+        assert_eq!(replayed["delivery"], "replayed");
+        assert_eq!(replayed["receipt"], receipt);
+        assert_eq!(db.total_changes(), writes);
+        let accepted_after_migration = submit(&mut db, &pending)?;
+        let accepted_writes = db.total_changes() - writes;
+        assert!(accepted_writes <= WRITE_LIMIT);
+        eprintln!("Migrated introduced miss acceptance wrote {accepted_writes} rows");
+        let new_receipt = &accepted_after_migration["receipt"];
+        assert_eq!(new_receipt["contract_version"], LEGACY_CONTRACT);
+        assert_eq!(
+            new_receipt["rating"]["before"]["schedule_version"],
+            schedule_version
+        );
+        assert_eq!(new_receipt["priority"]["goal_id"], goal);
+        let stored: String = db.query_row(
+            "SELECT receipt FROM opening_miss_receipts WHERE request=?1",
+            [request],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stored, original_receipt);
+        Ok(())
     }
 
     #[test]
@@ -1048,7 +1370,7 @@ mod tests {
         let (_dir, mut db, card) = fixture()?;
         let now = Utc::now().timestamp();
         review::record_rating(&db, &card, 100, None, Rating::Good, now, None)?;
-        let prior = serde_json::to_value(memory(&db, &card)?)?;
+        let prior = serde_json::to_value(opening_learning_store::memory(&db, &card)?)?;
         let command = manual(&mut db, &card, 1, 1)?;
         let Prepared::Apply(prepared) =
             serde_json::from_value::<Command>(command.clone())?.prepare(&mut db)?
@@ -1063,7 +1385,10 @@ mod tests {
             Some(rusqlite::ErrorCode::OperationInterrupted)
         );
         assert!(db.is_autocommit());
-        assert_eq!(serde_json::to_value(memory(&db, &card)?)?, prior);
+        assert_eq!(
+            serde_json::to_value(opening_learning_store::memory(&db, &card)?)?,
+            prior
+        );
         assert_eq!(count(&db, "opening_miss_receipts")?, 0);
         assert_eq!(submit(&mut db, &command)?["delivery"], "accepted");
         Ok(())
@@ -1074,14 +1399,17 @@ mod tests {
         let (_dir, mut db, card) = fixture()?;
         let now = Utc::now().timestamp();
         review::record_rating(&db, &card, 100, None, Rating::Good, now, None)?;
-        let prior = serde_json::to_value(memory(&db, &card)?)?;
+        let prior = serde_json::to_value(opening_learning_store::memory(&db, &card)?)?;
         let command = manual(&mut db, &card, 1, 1)?;
         db.execute_batch(
             "CREATE TEMP TRIGGER reject_miss BEFORE INSERT ON opening_miss_receipts
             BEGIN SELECT raise(ABORT,'injected receipt write failure'); END;",
         )?;
         assert!(submit(&mut db, &command).is_err());
-        assert_eq!(serde_json::to_value(memory(&db, &card)?)?, prior);
+        assert_eq!(
+            serde_json::to_value(opening_learning_store::memory(&db, &card)?)?,
+            prior
+        );
         for table in [
             "attempts",
             "queue_pending",

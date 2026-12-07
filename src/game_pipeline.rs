@@ -20,9 +20,10 @@ use rusqlite::{Connection, TransactionBehavior::Immediate, params};
 fn stage(db: &Connection, parent: i64, operation: &str) -> Result<i64> {
     if let Some((detector, _)) = job_store::scan_detector(operation) {
         db.execute(
-            "INSERT INTO jobs(provider,username,operation,status,parent_id,detector_version)
-             VALUES ('archive','',?1,'queued',?2,?3) ON CONFLICT(parent_id,operation) DO NOTHING",
-            params![operation, parent, detector.current_version()],
+            "INSERT INTO jobs(provider,username,operation,status,parent_id,detector_version,deferred_intake,intake_visible)
+             VALUES ('archive','',?1,'queued',?2,?3,?4,0) ON CONFLICT(parent_id,operation) DO NOTHING",
+            params![operation, parent, detector.current_version(),
+                    if detector == Detector::Repertoire { "feeder" } else { "detector" }],
         )?;
     } else {
         db.execute(
@@ -47,8 +48,10 @@ fn enqueue(db: &Connection, parent: i64, operation: &str, game: &str) -> Result<
     {
         // An unfinished parent can resume after its earlier child batch completed.
         db.execute(
-            "UPDATE jobs SET status='queued' WHERE id=?1 AND status='done'",
-            [job],
+            "UPDATE jobs SET status='queued',deferred_intake=?2 WHERE id=?1 AND status='done'",
+            params![job, job_store::scan_detector(operation).map(|(detector, _)| {
+                if detector == Detector::Repertoire { "feeder" } else { "detector" }
+            })],
         )?;
     }
     Ok(())
@@ -206,8 +209,8 @@ pub fn seal_detector(db: &mut Connection, job: i64, game: &str, file: &str) -> R
     let tx = db.transaction_with_behavior(Immediate)?;
     ensure!(
         tx.execute(
-            "UPDATE jobs SET detector_game=?2,upload_file=?3,window_offset=0
-             WHERE id=?1 AND status='running' AND upload_file IS NULL",
+            "UPDATE jobs SET detector_game=?2,game_payload_id=?3,window_offset=0
+             WHERE id=?1 AND status='running' AND game_payload_id IS NULL",
             params![job, game, file],
         )? == 1,
         "detector claim changed"
@@ -263,9 +266,9 @@ pub(crate) fn apply_detector_in(
     ensure!(
         tx.execute(
             "UPDATE jobs SET window_offset=?6,
-                upload_file=CASE WHEN ?7 THEN NULL ELSE upload_file END,
+                game_payload_id=CASE WHEN ?7 THEN NULL ELSE game_payload_id END,
                 detector_game=CASE WHEN ?7 THEN NULL ELSE detector_game END
-             WHERE id=?1 AND detector_game IS ?2 AND upload_file IS ?3
+             WHERE id=?1 AND detector_game IS ?2 AND game_payload_id IS ?3
                AND window_offset=?4 AND detector_version=?5 AND status='running'
                AND (operation=?8 OR (?8='mate_all' AND operation='mate_backfill')
                                  OR (?8='mate_new' AND operation='mate_audit'))",
@@ -529,32 +532,127 @@ pub fn recover_legacy(db: &Connection) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use super::*;
-
-    fn initialize_fixture(db: &Connection) -> Result<()> {
-        db.execute_batch(include_str!("schema.sql"))?;
-        db.execute_batch(include_str!("opening_policy.sql"))?;
-        db.execute_batch(include_str!("game_pipeline.sql"))?;
-        db.execute_batch(include_str!("opening_order.sql"))?;
-        db.execute_batch(include_str!("prepared_queue.sql"))?;
-        db.execute_batch(include_str!("lichess_packs.sql"))?;
-        db.execute_batch(include_str!("job_turns.sql"))?;
-        db.execute_batch(include_str!("operation_bounds.sql"))?;
-        db.execute_batch(include_str!("job_admission.sql"))?;
-        games::upgrade(db)?;
-        db.execute_batch(include_str!("detectors.sql"))?;
-        db.execute_batch(include_str!("card_availability.sql"))?;
-        db.execute_batch(include_str!("tactic_qualification.sql"))?;
-        db.execute_batch(include_str!("capture_status.sql"))?;
-        db.execute_batch(include_str!("game_feedback.sql"))?;
-        db.execute_batch(include_str!("fork_findings.sql"))?;
-        db.execute_batch(include_str!("archived_capture_positions.sql"))?;
-        db.execute_batch(include_str!("fork_review.sql"))?;
-        db.execute_batch(include_str!("game_mates.sql"))?;
-        db.execute_batch(include_str!("fork_payoff_recheck.sql"))?;
-        db.execute("INSERT INTO metadata VALUES ('fixture')", [])?;
+    #[test]
+    fn archive_parent_retries_admitted_lane_and_waits_for_deferred_siblings() -> Result<()> {
+        use crate::job_store::{Admission, NewJob, StartJob};
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("archive-parent.sqlite3"))?;
+        let parent = job_store::start(
+            &mut db,
+            NewJob::Command(StartJob { provider: "archive".into(), operation: "scan".into() }),
+            &Admission::Enabled,
+        )?;
+        assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, parent);
+        start_scan(&mut db, parent, r#"{"v2":{"through":0,"after_ordinal":0}}"#)?;
+        let feeder = job_store::next(&mut db, None, true)?.unwrap();
+        assert_eq!(feeder.operation, "compare_all");
+        job_store::complete(&mut db, feeder.id, "archive", "", None)?;
+        let lane = job_store::next(&mut db, None, true)?.unwrap();
+        assert_eq!(lane.operation, "capture_all");
+        assert!(job_store::next(&mut db, Some(&job_store::FailedTurn {
+            job_id: lane.id, message: "retry this detector".into(),
+        }), true)?.is_none());
+        assert_eq!(job_store::views(&db)?[0].status, "failed");
+        job_store::retry(&mut db, parent)?;
+        assert_eq!(job_store::views(&db)?[0].status, "running");
+        assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, lane.id);
+        job_store::complete(&mut db, lane.id, "archive", "", None)?;
+        for operation in ["fork_all", "mate_all"] {
+            assert_eq!(job_store::views(&db)?[0].status, "running");
+            let sibling = job_store::next(&mut db, None, true)?.unwrap();
+            assert_eq!(sibling.operation, operation);
+            job_store::complete(&mut db, sibling.id, "archive", "", None)?;
+        }
+        let views = job_store::views(&db)?;
+        assert_eq!((views[0].id, views[0].status.as_str()), (parent, "done"));
         Ok(())
     }
+
+    #[test]
+    fn game_acceptance_defers_detector_until_a_failed_lease_is_recovered() -> Result<()> {
+        use crate::game_payload_store::{self, Kind};
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("deferred.sqlite3"))?;
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status)
+             VALUES ('archive','','capture_new','running')", [],
+        )?;
+        let blocked = db.last_insert_rowid();
+        assert!(game_payload_store::admit_output(&db, blocked, "detector")?);
+        game_payload_store::reserve_output(&db, blocked, "retained", "game", Kind::Detector, 1)?;
+        game_payload_store::append(&mut db, "retained", 0, b"x")?;
+        db.execute("UPDATE jobs SET game_payload_id='retained' WHERE id=?1", [blocked])?;
+        assert!(job_store::next(&mut db, Some(&job_store::FailedTurn {
+            job_id: blocked, message: "stored detector failure".into(),
+        }), true)?.is_none());
+
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','running')",
+            [],
+        )?;
+        let import = db.last_insert_rowid();
+        let text = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+        let archived = games::archive_game(chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;
+        archive_upload(&mut db, &archived, import, text.len() as u64)?;
+        let (child, state): (i64, String) = db.query_row(
+            "SELECT id,deferred_intake FROM jobs WHERE parent_id=?1 AND operation='capture_new'",
+            [import], |row| Ok((row.get(0)?,row.get(1)?)),
+        )?;
+        assert_eq!(state, "detector");
+        assert!(job_store::views(&db)?.iter().all(|view| view.id != child));
+        assert_eq!(db.query_row("SELECT count(*) FROM games", [], |row| row.get::<_, usize>(0))?, 1);
+        let lead = job_store::next(&mut db, None, true)?.unwrap();
+        assert_eq!(lead.operation, "compare_new");
+        job_store::complete(&mut db, lead.id, "archive", "", None)?;
+
+        let choose_import = |db: &mut Connection| -> Result<()> {
+            let saved = job_store::next(db, None, true)?.unwrap();
+            ensure!(saved.id == import, "worker took an unreserved detector ahead of the import");
+            Ok(())
+        };
+        // Recreate the pre-reservation dispatch state in the real worker
+        // selector. The older child immediately comes ahead of the import.
+        db.execute("UPDATE jobs SET deferred_intake=NULL,intake_visible=1 WHERE id=?1", [child])?;
+        assert_eq!(
+            choose_import(&mut db).unwrap_err().to_string(),
+            "worker took an unreserved detector ahead of the import"
+        );
+        assert_eq!(db.execute(
+            "UPDATE jobs SET status='queued',deferred_intake='detector',intake_visible=0
+             WHERE id=?1 AND status='running'",
+            [child],
+        )?, 1);
+        choose_import(&mut db)?;
+        job_store::complete(&mut db, import, "pgn", "Learner", None)?;
+        assert!(job_store::next(&mut db, None, true)?.is_none());
+
+        job_store::retry(&mut db, blocked)?;
+        let retry = job_store::next(&mut db, None, true)?.unwrap();
+        assert_eq!(retry.id, blocked);
+        assert_eq!(game_payload_store::read_chunk(&db, "retained", 0)?, b"x");
+        job_store::complete(&mut db, blocked, "archive", "", None)?;
+        assert!(job_store::next(&mut db, None, true)?.is_none());
+        assert!(game_payload_store::reclaim(&mut db, &[], 0)?);
+        let admitted = job_store::next(&mut db, None, true)?.unwrap();
+        assert_eq!(admitted.id, child);
+        assert!(job_store::views(&db)?.iter().any(|view| view.id == child));
+        game_payload_store::reserve_output(&db, child, "done-spool", "game", Kind::Detector, 1)?;
+        game_payload_store::append(&mut db, "done-spool", 0, b"x")?;
+        db.execute("UPDATE jobs SET game_payload_id='done-spool' WHERE id=?1", [child])?;
+        job_store::complete(&mut db, child, "archive", "", None)?;
+        db.execute("UPDATE jobs SET status='running' WHERE id=?1", [import])?;
+        let another = text.replace("e4 e5", "d4 d5");
+        let archived = games::archive_game(chess::parse_pgn(&another, false, 1)?.remove(0)?, "Learner")?;
+        archive_upload(&mut db, &archived, import, (text.len() + another.len()) as u64)?;
+        assert!(db.query_row(
+            "SELECT deferred_intake='detector' FROM jobs WHERE id=?1", [child], |row| row.get::<_, bool>(0),
+        )?);
+        let previous = job_store::views(&db)?.into_iter().find(|view| view.id == child).unwrap();
+        assert_eq!(previous.status, "done");
+        Ok(())
+    }
+
+    use super::*;
 
     #[test]
     fn retained_capture_reconstruction_preserves_the_original_finding() -> Result<()> {
@@ -619,8 +717,9 @@ pub(crate) mod tests {
             .into_iter::<Observation>()
             .collect::<std::result::Result<Vec<_>, _>>()?;
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
-        let file = (!findings.is_empty()).then(|| "mate-fixture".to_owned());
+        let file = (!findings.is_empty()).then(|| format!("mate-fixture-{scan}-{}", db.total_changes()));
         if let Some(file) = &file {
+            crate::game_payload_store::stage_fixture(db, file, crate::game_payload_store::Kind::Detector, bytes)?;
             seal_detector(db, scan, game, file)?;
             db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
         }
@@ -877,7 +976,9 @@ pub(crate) mod tests {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         assert!(matches!(findings.as_slice(), [Observation::Fork { .. }]));
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
-        seal_detector(db, scan, game, "fixture")?;
+        let file = format!("fork-fixture-{scan}");
+        crate::game_payload_store::stage_fixture(db, &file, crate::game_payload_store::Kind::Detector, &bytes)?;
+        seal_detector(db, scan, game, &file)?;
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
         apply_detector(
             db,
@@ -886,7 +987,7 @@ pub(crate) mod tests {
                 game: game.to_owned(),
                 version: 1,
                 detector: Detector::Fork,
-                file: Some("fixture".into()),
+                file: Some(file),
                 before: 0,
                 after: bytes.len() as u64,
                 findings,
@@ -1202,9 +1303,8 @@ pub(crate) mod tests {
 
     #[test]
     fn final_capture_turn_counts_index_trigger_and_progress_writes_in_the_budget() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        initialize_fixture(&db)?;
-        let mut db = db;
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("row-budget.sqlite3"))?;
         let game = games::archive_game(
             chess::parse_pgn(
                 "[White \"Learner\"]\n[Black \"Opponent\"]\n\n1. e4 e5 1-0",
@@ -1232,6 +1332,7 @@ pub(crate) mod tests {
         )?;
         complete(&db, comparison, &game)?;
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [capture])?;
+        crate::game_payload_store::create_legacy(&db, "fixture", crate::game_payload_store::Kind::Detector, 0)?;
         seal_detector(&mut db, capture, &game, "fixture")?;
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [capture])?;
         let findings = (0..MAX_FINDINGS_PER_APPLY)
@@ -1291,6 +1392,7 @@ pub(crate) mod tests {
             .into_iter::<Observation>()
             .collect::<std::result::Result<Vec<_>, _>>()?;
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
+        crate::game_payload_store::stage_fixture(&mut db, "fixture", crate::game_payload_store::Kind::Detector, &bytes)?;
         seal_detector(&mut db, scan, &game.game.id, "fixture")?;
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [scan])?;
         let batch = DetectorBatch {
@@ -1351,6 +1453,7 @@ pub(crate) mod tests {
             "UPDATE jobs SET status='running',detector_version=2 WHERE id=?1",
             [second],
         )?;
+        crate::game_payload_store::stage_fixture(&mut db, "replacement", crate::game_payload_store::Kind::Detector, &bytes)?;
         seal_detector(&mut db, second, &game.game.id, "replacement")?;
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [second])?;
         apply_detector(

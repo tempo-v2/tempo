@@ -1,7 +1,7 @@
 import { authorizeCardEditor } from "./study_card_actions.js";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
-import { api, readView, readViewWithRetry, visibleRead } from "./api.js";
+import { commandAttempt, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { useDesktopBoard } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
@@ -188,7 +188,7 @@ export async function deliverLineEdit(entry, originActive) {
   if (originActive && !originActive()) return { kind: "retained" };
   if (known) return { kind: "pending", command: known };
   try {
-    const result = await api("openings/edit", command);
+    const result = await commandAttempt("openings/edit", command);
     if (stagedLineEdit(command) && result?.kind === "pending" && typeof result.command === "string"
         && /^[a-f0-9]{64}$/.test(result.command)) {
       await editJournal(entry, ({ status, current, serialized, announce }) => {

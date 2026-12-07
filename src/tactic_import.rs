@@ -3,9 +3,9 @@ use crate::{catalog, chess, opening_engine, tactic_worker_protocol as wire};
 use anyhow::{Context, Result, ensure};
 use pgn_reader::{SanPlus, shakmaty::Position};
 use reqwest::Url;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io::Read, time::Duration};
+use std::{collections::BTreeMap, io::{self, Read, Write}, time::Duration};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -87,21 +87,83 @@ pub struct Prepared {
     decision: String,
 }
 
+// Preserve the existing JSON field order and decision identity while encoding
+// expanded branches directly, without building a second tree of their moves.
+struct Decision<'a> {
+    fields: &'a serde_json::Map<String, Value>,
+    branches: Option<&'a [chess::Route]>,
+}
+
+impl Serialize for Decision<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.fields.len()))?;
+        for (key, value) in self.fields {
+            match self.branches {
+                Some(branches) if key == "original_branches" => map.serialize_entry(key, branches)?,
+                _ => map.serialize_entry(key, value)?,
+            }
+        }
+        map.end()
+    }
+}
+
+struct DecisionOutput<'a> {
+    bytes: Vec<u8>,
+    next_check: usize,
+    stopped: &'a dyn Fn() -> bool,
+}
+
+impl Write for DecisionOutput<'_> {
+    fn write(&mut self, value: &[u8]) -> io::Result<usize> {
+        if self.bytes.len() >= self.next_check {
+            if (self.stopped)() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            self.next_check = self.bytes.len() + 4096;
+        }
+        if value.len() > MAX_PGN - self.bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Import provenance exceeds the 1 MiB publication limit.",
+            ));
+        }
+        self.bytes.extend_from_slice(value);
+        Ok(value.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl Prepared {
     fn new(
         plan: catalog::TacticPlan,
         source_url: Option<String>,
+        decision: Value,
+        capture_request: Option<&str>,
+    ) -> Result<Self> {
+        Self::new_before(plan, source_url, decision, capture_request, None, &|| false)
+    }
+
+    fn new_before(
+        plan: catalog::TacticPlan,
+        source_url: Option<String>,
         mut decision: Value,
         capture_request: Option<&str>,
+        branches: Option<&[chess::Route]>,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<Self> {
         decision["normalized_id"] = json!(plan.id());
         decision["source_url"] = json!(source_url);
         decision["capture_request"] = json!(capture_request);
-        let decision = serde_json::to_string(&decision)?;
-        ensure!(
-            decision.len() <= MAX_PGN,
-            "Import provenance exceeds the 1 MiB publication limit."
-        );
+        let mut output = DecisionOutput { bytes: Vec::new(), next_check: 0, stopped };
+        serde_json::to_writer(&mut output, &Decision {
+            fields: decision.as_object().context("Expected tactic decision fields")?,
+            branches,
+        })?;
+        ensure!(!stopped(), crate::writer::Unavailable);
+        let decision = String::from_utf8(output.bytes)?;
         let decision_id = blake3::hash(decision.as_bytes()).to_hex().to_string();
         Ok(Self {
             plan,
@@ -318,8 +380,12 @@ pub fn options(pgn: impl Read, puzzle_url: Option<&str>) -> Result<Options> {
     Ok(resolve(&chess::read_pgn_tags(pgn)?, puzzle_url))
 }
 
-pub fn start_options(input: &OptionsInput, deadline: std::time::Instant) -> Result<StartOptions> {
-    let puzzle = chess::parse_tactic_pgn_before(&input.pgn, Some(deadline))?;
+pub fn start_options(
+    input: &OptionsInput,
+    deadline: std::time::Instant,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<StartOptions> {
+    let puzzle = chess::parse_tactic_pgn_controlled(&input.pgn, Some(deadline), Some(cancelled))?;
     let options = resolve(&puzzle.tags, input.puzzle_url.as_deref());
     let mut starts = Vec::with_capacity(2);
     for setup in [false, true] {
@@ -382,6 +448,17 @@ fn interpretation(
     branches: &[chess::Route],
     setup: bool,
 ) -> Result<Option<Interpretation>> {
+    interpretation_before(main, branches, setup, None, None)
+}
+
+fn interpretation_before(
+    main: &chess::Route,
+    branches: &[chess::Route],
+    setup: bool,
+    deadline: Option<std::time::Instant>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Option<Interpretation>> {
+    chess::check_pgn_deadline(deadline, cancelled)?;
     let Some(start) = solver_start(main, setup)? else {
         return Ok(None);
     };
@@ -394,6 +471,7 @@ fn interpretation(
     let mut answers = vec![route.moves[0].clone()];
     let mut mated = solver_mated(&route)?;
     for branch in branches {
+        chess::check_pgn_deadline(deadline, cancelled)?;
         let Some(moves) = branch.moves.strip_prefix(&main.moves[..skip]) else {
             continue;
         };
@@ -417,9 +495,19 @@ fn interpretation(
 
 /// The legacy HTTP authoring and CLI inputs default to solver-first. A detected
 /// link remains provenance and a backlink on those surfaces.
-pub fn parse(input: Input, legacy: bool) -> Result<Parsed> {
+#[cfg(test)]
+fn parse(input: Input, legacy: bool) -> Result<Parsed> {
+    parse_before(input, legacy, None, None)
+}
+
+pub(crate) fn parse_before(
+    input: Input,
+    legacy: bool,
+    deadline: Option<std::time::Instant>,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Parsed> {
     ensure_pgn_size(&input.source.pgn)?;
-    let puzzle = chess::parse_tactic_pgn(&input.source.pgn)?;
+    let puzzle = chess::parse_tactic_pgn_controlled(&input.source.pgn, deadline, cancelled)?;
     let detected = resolve(&puzzle.tags, input.source.puzzle_url.as_deref());
     let format = input.format.unwrap_or(if legacy {
         Format::GenericPgn
@@ -478,9 +566,9 @@ pub fn parse(input: Input, legacy: bool) -> Result<Parsed> {
     } else {
         &puzzle.variations
     };
-    let h0 = interpretation(&puzzle.main, solver_branches, false)?
+    let h0 = interpretation_before(&puzzle.main, solver_branches, false, deadline, cancelled)?
         .context("A puzzle needs a solution move.")?;
-    let h1 = interpretation(&puzzle.main, solver_branches, true)?;
+    let h1 = interpretation_before(&puzzle.main, solver_branches, true, deadline, cancelled)?;
     Ok(Parsed {
         name,
         detected,
@@ -791,11 +879,13 @@ impl Parsed {
         Ok([Some(coverage(&self.h0, first)?), None])
     }
 
-    pub fn prepared(
+    pub(crate) fn prepared_before(
         self,
         verified: Verification,
         capture_request: Option<&str>,
+        stopped: &dyn Fn() -> bool,
     ) -> Result<Prepared> {
+        ensure!(!stopped(), crate::writer::Unavailable);
         let start = self
             .candidate(verified.setup)
             .expect("verified interpretation");
@@ -803,7 +893,7 @@ impl Parsed {
         let selected_start = start.start.clone();
         let mut decision = json!({
                 "verdict": Verdict::Verified, "policy": POLICY,
-                "original_route": self.source_route, "original_branches": self.branches,
+                "original_route": self.source_route, "original_branches": null,
                 "detected_format": self.detected.format, "explicit_format": self.explicit_format,
                 "explicit_setup": self.explicit_setup, "selected_setup": self.selected,
                 "link_default": self.link_default,
@@ -816,7 +906,14 @@ impl Parsed {
             decision["setup_default"] = json!(SetupDefault::MainLineParity);
             decision["inferred_setup"] = json!(setup);
         }
-        Prepared::new(plan, self.detected.source_url, decision, capture_request)
+        Prepared::new_before(
+            plan,
+            self.detected.source_url,
+            decision,
+            capture_request,
+            Some(&self.branches),
+            stopped,
+        )
     }
 }
 
@@ -1031,12 +1128,13 @@ pub(crate) fn fixture(input: Input) -> Result<Prepared> {
 #[cfg(test)]
 impl Parsed {
     pub(crate) fn verified_fixture(self) -> Result<Prepared> {
-        self.prepared(
+        self.prepared_before(
             Verification {
                 setup: false,
                 evidence: [None, None],
             },
             None,
+            &|| false,
         )
     }
 }
@@ -1057,6 +1155,40 @@ mod tests {
             first_move_is_setup: choice,
             setup_default: None,
         }
+    }
+
+    #[test]
+    fn post_verification_provenance_stops_during_encoding_and_keeps_receipt_bytes() -> Result<()> {
+        use std::cell::Cell;
+
+        // Preserve a sizable authored branch list. The main line and every
+        // variation are parsed by the same path as a capture request.
+        let pgn = format!("1. e4 {} *", "(1. d4) ".repeat(512));
+        let verified = || Verification { setup: false, evidence: [None, None] };
+        let checks = Cell::new(0);
+        let stop_during_encoding = || {
+            checks.set(checks.get() + 1);
+            // Pass admission and the first serializer checkpoint before
+            // stopping on the first completed output interval.
+            checks.get() >= 3
+        };
+        let cancelled = parse(input(&pgn, Some(false)), false)?
+            .prepared_before(verified(), Some("fixture-request"), &stop_during_encoding);
+        assert!(matches!(
+            cancelled,
+            Err(error) if error.downcast_ref::<serde_json::Error>()
+                .and_then(serde_json::Error::io_error_kind) == Some(io::ErrorKind::TimedOut)
+        ));
+
+        let parsed = parse(input(&pgn, Some(false)), false)?;
+        let original_branches = serde_json::to_value(&parsed.branches)?;
+        let saved = parsed.prepared_before(verified(), Some("fixture-request"), &|| false)?;
+        let decoded: Value = serde_json::from_str(&saved.decision)?;
+        assert_eq!(decoded["original_branches"], original_branches);
+        assert_eq!(decoded["capture_request"], "fixture-request");
+        assert_eq!(serde_json::to_string(&decoded)?, saved.decision);
+        assert_eq!(blake3::hash(saved.decision.as_bytes()).to_hex().as_str(), saved.decision_id);
+        Ok(())
     }
 
     fn complete(start: &Interpretation, white: impl Fn(&str) -> i32) -> Result<Coverage> {

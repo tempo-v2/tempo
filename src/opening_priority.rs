@@ -14,27 +14,27 @@ pub const ROOTS: usize = 64;
 const MAX_CARDS: usize = 4096;
 const MAX_ALTERNATIVES: usize = 8192;
 
-pub fn join(db: &Connection, card: &str, availability: i64) -> Result<(i64, bool)> {
-    if let Some(goal) = active_goal(db, card, availability)? {
+pub fn join(db: &Connection, card: &str, reply_epoch: i64) -> Result<(i64, bool)> {
+    if let Some(goal) = active_goal(db, card, reply_epoch)? {
         return Ok((goal, false));
     }
     let id = db.query_row(
-        "INSERT INTO opening_priority(target,availability) VALUES(?1,?2) RETURNING id",
-        (card, availability),
+        "INSERT INTO opening_priority(target,reply_epoch) VALUES(?1,?2) RETURNING id",
+        (card, reply_epoch),
         |r| r.get(0),
     )?;
     invalidate(db)?;
     Ok((id, true))
 }
 
-fn active_goal(db: &Connection, card: &str, availability: i64) -> Result<Option<i64>> {
+fn active_goal(db: &Connection, card: &str, reply_epoch: i64) -> Result<Option<i64>> {
     Ok(db
         .query_row(
             &format!(
                 "SELECT id FROM opening_priority
-         WHERE target=?1 AND availability=?2 AND state IN {ACTIVE}"
+         WHERE target=?1 AND reply_epoch=?2 AND reply_epoch>=0 AND state IN {ACTIVE}"
             ),
-            (card, availability),
+            (card, reply_epoch),
             |r| r.get(0),
         )
         .optional()?)
@@ -106,14 +106,15 @@ impl Basis {
 }
 
 pub fn status(db: &Connection, id: i64) -> Result<Option<Value>> {
-    let row: Option<(String, i64, String, Option<String>)> = db
+    let row: Option<(String, Option<i64>, Option<i64>, String, Option<String>)> = db
         .query_row(
-            "SELECT target,availability,state,summary FROM opening_priority WHERE id=?1",
+            "SELECT target,legacy_availability,nullif(reply_epoch,-1),state,summary
+             FROM opening_priority WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((target, availability, mut state, summary)) = row else {
+    let Some((target, availability, reply_epoch, mut state, summary)) = row else {
         return Ok(None);
     };
     let mut detail = summary
@@ -147,12 +148,12 @@ pub fn status(db: &Connection, id: i64) -> Result<Option<Value>> {
     )?;
     Ok(Some(
         json!({"goal_id":id,"target_card_id":target,"target_availability_version":availability,
-        "target_introduced":introduced,"state":state,"progress":detail}),
+        "target_reply_epoch":reply_epoch, "target_introduced":introduced,"state":state,"progress":detail}),
     ))
 }
 
-pub fn preview_status(db: &Connection, card: &str, availability: i64) -> Result<Value> {
-    if let Some(goal) = active_goal(db, card, availability)? {
+pub fn preview_status(db: &Connection, card: &str, reply_epoch: i64) -> Result<Value> {
+    if let Some(goal) = active_goal(db, card, reply_epoch)? {
         return Ok(status(db, goal)?.unwrap_or(Value::Null));
     }
     let facts = db.query_row(
@@ -194,7 +195,7 @@ pub fn note_introduction(db: &Connection, card: &str) -> Result<()> {
 pub struct Goal {
     pub id: i64,
     pub target: String,
-    pub availability: i64,
+    pub current: bool,
     pub witnessed: bool,
 }
 
@@ -220,8 +221,9 @@ struct WitnessCard {
 
 pub fn roots(db: &Connection, after: i64) -> Result<Vec<Goal>> {
     let mut query = db.prepare(&format!(
-        "SELECT id,target,availability,summary,completion_cards FROM opening_priority
-         WHERE id>?1 AND state IN {ACTIVE} ORDER BY id LIMIT ?2"
+        "SELECT id,target,EXISTS(SELECT 1 FROM current_opening_catalog_reply
+                     WHERE card=g.target AND epoch=g.reply_epoch),summary,completion_cards
+         FROM opening_priority g WHERE id>?1 AND state IN {ACTIVE} ORDER BY id LIMIT ?2"
     ))?;
     let mut rows = query.query((after, ROOTS))?;
     let mut result = Vec::new();
@@ -261,7 +263,7 @@ pub fn roots(db: &Connection, after: i64) -> Result<Vec<Goal>> {
         result.push(Goal {
             id: row.get(0)?,
             target: row.get(1)?,
-            availability: row.get(2)?,
+            current: row.get(2)?,
             witnessed,
         });
     }

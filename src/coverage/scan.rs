@@ -1,4 +1,6 @@
-use super::{CURRENT_MODEL, Forecast, Projection, Scan, revision};
+#[cfg(test)]
+use super::CURRENT_MODEL;
+use super::{Forecast, Projection, Scan, revision};
 use crate::{ApiError, ApiResult, Database, catalog, chess, db};
 use anyhow::{Context, Result, ensure};
 use axum::{Json, http::StatusCode};
@@ -92,6 +94,8 @@ fn check_dataset(scan: &Scan, actual: &str) -> Result<()> {
             scan.dataset.as_deref() == Some(actual),
             crate::opening_variants::DatasetChanged
         );
+    } else if let Some(expected) = &scan.dataset {
+        ensure!(expected == actual, crate::db::DatasetMismatch);
     }
     Ok(())
 }
@@ -112,12 +116,7 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
         .as_ref()
         .map(|id| crate::opening_variants::basis(&tx, &scan.repertoire, &scan.color, id))
         .transpose()?;
-    let mut id = chess::id(&[
-        CURRENT_MODEL,
-        &dataset,
-        &revision.to_string(),
-        &serde_json::to_string(scan)?,
-    ]);
+    let mut id = super::base_report_id(&dataset, revision, scan)?;
     if let Some(basis) = &variant_basis {
         id = chess::id(&["variant-coverage-v2", &id, &serde_json::to_string(basis)?]);
     }
@@ -313,9 +312,7 @@ fn run(
     let reply = writer.submit(false, move |c: &mut Connection| {
         life.check()?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if scan.variant.is_some() {
-            check_dataset(&scan, &db::dataset(&tx)?)?;
-        }
+        check_dataset(&scan, &db::dataset(&tx)?)?;
         ensure!(
             revision(&tx, &scan.repertoire)? == expected,
             crate::catalog::Stale

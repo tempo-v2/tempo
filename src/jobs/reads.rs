@@ -22,6 +22,11 @@ impl JobReads {
         )?))
     }
 
+    #[cfg(test)]
+    pub(super) fn from_connection_for_test(db: Connection) -> Self {
+        Self(db)
+    }
+
     pub fn within_turn<T>(&self, deadline: Instant, work: impl FnOnce() -> Result<T>) -> Result<T> {
         self.0.busy_timeout(Duration::ZERO)?;
         self.0
@@ -29,6 +34,22 @@ impl JobReads {
         let result = work();
         self.0.progress_handler(0, None::<fn() -> bool>);
         result
+    }
+
+    #[cfg(test)]
+    pub(super) fn interrupt_prefix_query(&self) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}};
+
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let prefix_read = interrupted.clone();
+        self.0.authorizer(Some(move |event: AuthContext<'_>| {
+            if matches!(event.action, AuthAction::Read { table_name: "games", column_name: "game_ir" }) {
+                prefix_read.store(true, Relaxed);
+            }
+            Authorization::Allow
+        }));
+        self.0.progress_handler(1, Some(move || interrupted.load(Relaxed)));
     }
 
     pub fn cursor(&self, id: i64) -> Result<Option<String>> {
@@ -42,17 +63,13 @@ impl JobReads {
     pub fn upload(&self, id: i64) -> Result<Option<String>> {
         Ok(self
             .0
-            .query_row("SELECT upload_file FROM jobs WHERE id=?1", [id], |row| {
+            .query_row("SELECT game_payload_id FROM jobs WHERE id=?1", [id], |row| {
                 row.get(0)
             })?)
     }
 
-    pub fn inline_upload(&self, id: i64) -> Result<Option<String>> {
-        Ok(self
-            .0
-            .query_row("SELECT payload FROM jobs WHERE id=?1", [id], |row| {
-                row.get(0)
-            })?)
+    pub fn payload<'a>(&'a self, id: &'a str, deadline: Instant) -> Result<crate::game_payload_store::Input<'a>> {
+        crate::game_payload_store::open(&self.0, id, deadline)
     }
 
     pub fn checkpoint(&self, provider: &str, user: &str) -> Result<Option<i64>> {
@@ -136,9 +153,13 @@ impl JobReads {
         game_feedback::prepare(&self.0, pair, deadline)
     }
 
+    pub fn output_basis(&self, job: i64) -> Result<Option<String>> {
+        crate::game_payload_store::output_basis(&self.0, job)
+    }
+
     pub fn detector_checkpoint(&self, job: i64) -> Result<(i64, Option<(String, String)>)> {
         let (version, game, file): (i64, Option<String>, Option<String>) = self.0.query_row(
-            "SELECT detector_version,detector_game,upload_file FROM jobs WHERE id=?1",
+            "SELECT detector_version,detector_game,game_payload_id FROM jobs WHERE id=?1",
             [job],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;

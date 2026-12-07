@@ -1122,6 +1122,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await openReplacementDraft();
     holdConflictRead = true;
     await click("Review reply replacement");
+    assert.equal(button("Add line").disabled, false, "manual Save remains available during the optional preview");
     await click("Browse moves");
     holdConflictRead = false;
     await act(async () => releaseConflictRead());
@@ -1135,6 +1136,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       replies: { saved: "d4", proposed: "e4" } }, { status: 409 });
     await submit("Add line");
     assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null, "definite add rejection settles before optional preview");
+    assert.equal(button("Add line").disabled, false, "post-rejection preview leaves manual Save available");
     await click("Browse moves");
     holdConflictRead = false;
     await act(async () => releaseConflictRead());

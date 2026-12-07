@@ -161,6 +161,9 @@ test("mounted Study delivers the same opening commands and effects for every tit
     }
   }
 
+  const armTimer = globalThis.setTimeout;
+  const attemptTimers = t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) =>
+    armTimer(callback, delay === 3000 || delay === 5000 ? 25 : delay, ...args));
   try {
     for (const { miss, nudge } of [{}, { miss: true }, { nudge: true }]) {
       let baseline;
@@ -214,7 +217,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               const next = JSON.parse(options.body);
               assert.deepEqual(next, { dataset, after: null });
               trace.next.push(next);
-              if (trace.next.length === 1) throw new TypeError("Next delivery interrupted");
+              if (trace.next.length === 1) return new Promise(() => {});
               return Response.json(null);
             }
             case "/api/study/opening-line": {
@@ -237,7 +240,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               const receipt = { ...intent, view };
               if ((miss && action.kind === "reveal") || (nudge && view?.opening.repertoire_nudge)) {
                 lostReviewReceipt = receipt;
-                throw new TypeError("Assessment receipt lost after acceptance");
+                return { ok: true, json: () => new Promise(() => {}) };
               }
               if (nudge && action.kind === "advance" && !malformedAdvanceReceipt) {
                 malformedAdvanceReceipt = receipt;
@@ -265,7 +268,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
             await act(async () => click("Reveal answer"));
             await until(() => button("Retry") || button("Play shown move"), "uncertain answer can recover");
             assert.equal(trace.next.length, 0);
-            if (!button("Play shown move")) await act(async () => click("Retry"));
+            if (!button("Play shown move")) {
+              assert.match(document.querySelector("main").textContent, /outcome is unknown/);
+              await act(async () => click("Retry"));
+            }
             await until(() => button("Play shown move"), "Again produces guided correction");
             assert.match(document.querySelector("main").textContent, /Marked for review/);
             assert.equal(underlinedCount(), "1 review");
@@ -300,6 +306,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           await move(["ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
           await until(() => trace.next.length === 1 && button("Retry"),
             "accepted Teach and Leave lead to the interrupted Next");
+          assert.match(document.querySelector("main").textContent, /selection timed out/i);
           assert.equal(trace.commands.length, steps.length);
           assert.equal(globalThis.openingJournal.pending, null);
           assert.deepEqual(trace.effects, [[21, miss ? "Again" : "Good"], [22, "Good"]]);
@@ -455,6 +462,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
       http.mock.restore();
     }
   } finally {
+    attemptTimers.mock.restore();
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete globalThis[key];
       else globalThis[key] = value;

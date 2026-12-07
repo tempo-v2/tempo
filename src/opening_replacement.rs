@@ -236,45 +236,54 @@ fn stop_at_reachable_conflicts(
         visits_left = visits_left
             .checked_sub(3 * decisions)
             .ok_or(PreviewUnavailable::WorkLimit)?;
-        let candidates = continuations
-            .iter()
-            .flat_map(|line| &line.decisions)
-            .filter(|reply| is_new(reply));
-        let potential = disagreements(candidates);
+        let potential = disagreements(continuations, &is_new, None, check)?;
         if potential.is_empty() {
             return Ok(());
         }
-        let first_reached = continuations.iter().flat_map(|line| {
-            line.decisions
-                .iter()
-                .filter(|reply| potential.contains(reply.position.as_str()))
-                .scan(None, |earliest, reply| {
-                    let position = reply.position.as_str();
-                    (*earliest.get_or_insert(position) == position).then_some(reply)
-                })
-        });
-        let reachable: BTreeSet<String> = disagreements(first_reached)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let reachable: BTreeSet<String> =
+            disagreements(continuations, &|_| true, Some(&potential), check)?
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
         ensure!(!reachable.is_empty(), PreviewUnavailable::CyclicReplies);
         for line in continuations.iter_mut() {
+            check()?;
             line.stop_before(|reply| reachable.contains(reply.position.as_str()));
         }
     }
 }
 
-fn disagreements<'a>(replies: impl Iterator<Item = &'a ContinuationReply>) -> BTreeSet<&'a str> {
+fn disagreements<'a>(
+    continuations: &'a [Rewritten],
+    include: &dyn Fn(&ContinuationReply) -> bool,
+    only_first: Option<&BTreeSet<&str>>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<BTreeSet<&'a str>> {
     let mut first = BTreeMap::new();
     let mut competing = BTreeSet::new();
-    for reply in replies {
-        let position = reply.position.as_str();
-        let movement = reply.movement.as_str();
-        if *first.entry(position).or_insert(movement) != movement {
-            competing.insert(position);
+    for line in continuations {
+        let mut earliest = None;
+        for reply in &line.decisions {
+            check()?;
+            let position = reply.position.as_str();
+            if !include(reply) {
+                continue;
+            }
+            if let Some(positions) = only_first {
+                if !positions.contains(position) {
+                    continue;
+                }
+                if *earliest.get_or_insert(position) != position {
+                    break;
+                }
+            }
+            let movement = reply.movement.as_str();
+            if *first.entry(position).or_insert(movement) != movement {
+                competing.insert(position);
+            }
         }
     }
-    competing
+    Ok(competing)
 }
 
 fn authored(input: &catalog::OpeningInput) -> Result<Option<catalog::OpeningPlan>> {
@@ -304,6 +313,7 @@ fn format_route(route: &chess::Route) -> Result<String> {
     )
 }
 
+#[cfg(test)]
 pub fn plan(
     db: &Connection,
     repertoire: &str,
@@ -311,10 +321,22 @@ pub fn plan(
     selected: &Choices,
     incoming: &[catalog::OpeningPlan],
 ) -> Result<Replacement> {
+    plan_until(db, repertoire, color, selected, incoming, &|| Ok(()))
+}
+
+pub(crate) fn plan_until(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    selected: &Choices,
+    incoming: &[catalog::OpeningPlan],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<Replacement> {
     let proposed = incoming
         .iter()
         .flat_map(|plan| &plan.cards)
         .map(|card| {
+            check()?;
             let answer: Vec<String> = serde_json::from_str(&card.answers)?;
             Ok((
                 card.position.clone(),
@@ -336,7 +358,7 @@ pub fn plan(
         incoming,
         &proposed,
         None,
-        &|| Ok(()),
+        check,
     )
 }
 
@@ -571,6 +593,38 @@ pub fn record_receipt(db: &Connection, command: &str, reply: &Value) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn conflict_sweep_observes_cancellation_while_filtering_unrelated_decisions() {
+        let mut branches = [Rewritten {
+            moves: Vec::new(),
+            decisions: (0..512)
+                .map(|ply| ContinuationReply {
+                    ply,
+                    position: format!("position-{ply}"),
+                    movement: "e2e4".into(),
+                    label: "e4".into(),
+                })
+                .collect(),
+            stopped_at: None,
+        }];
+        let visited = std::cell::Cell::new(0);
+        let ignored = |_: &ContinuationReply| {
+            visited.set(visited.get() + 1);
+            false
+        };
+        let check = || {
+            ensure!(visited.get() < 17, crate::writer::Unavailable);
+            Ok(())
+        };
+        let result = stop_at_reachable_conflicts(&mut branches, ignored, &check);
+        assert!(
+            matches!(result, Err(error) if error.is::<crate::writer::Unavailable>()),
+            "Replacement sweep did not stop while filtering decisions"
+        );
+        assert_eq!(visited.get(), 17);
+        assert_eq!(branches[0].decisions.len(), 512);
+    }
+
     use super::*;
 
     #[tokio::test]

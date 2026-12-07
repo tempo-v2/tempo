@@ -67,9 +67,11 @@ pub fn prefixes(
         end < crate::chess::MAX_PLIES,
         "Invalid archived mismatch ply"
     );
-    let bytes: Vec<u8> = db.query_row("SELECT game_ir FROM games WHERE id=?1", [game], |row| {
-        row.get(0)
-    })?;
+    let bytes: Vec<u8> = db.query_row(
+        "SELECT game_ir FROM games WHERE id=?1 AND octet_length(game_ir)<=?2",
+        params![game, Mainline::MAX_ENCODED_BYTES],
+        |row| row.get(0),
+    )?;
     let game = Mainline::decode(&bytes)?;
     let mut hash = prefix_key(game.start(), std::iter::empty::<&str>());
     for (ply, movement) in game.moves().enumerate().take(end + 1) {
