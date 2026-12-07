@@ -2889,6 +2889,103 @@ mod preview_tests {
     }
 
     #[tokio::test]
+    async fn study_addition_worker_loss_preserves_receipts_and_fences_waiting_admission() -> Result<()> {
+        async fn send<S>(mut router: S, mut request: Request) -> Result<(StatusCode, Value)>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            request.headers_mut().insert("host", "127.0.0.1:0".parse()?);
+            let response = router.call(request).await?;
+            let status = response.status();
+            let value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 4096).await?)?;
+            Ok((status, value))
+        }
+
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("study.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        let day = daily_store::day_at(now)?;
+        let settled = "abcd0000000000000000000000000001";
+        let pending = "abcd0000000000000000000000000002";
+        let rejected = "abcd0000000000000000000000000003";
+        db.execute(
+            "INSERT INTO study_add_new(request,day,kind,quantity,expires,outcome,added)
+             VALUES(?1,?2,'tactic',1,?3,'added',1)",
+            (settled, &day, now + 60),
+        )?;
+        let writer = writer::Writer::start(db, None)?;
+        let (worker, preparation) = tokio::sync::watch::channel(());
+        let app = Arc::new(Runtime::new(database, writer.clone(), None).with_study_preparation(preparation));
+        let routes = router(root.path(), 0, app);
+        let add = |request| {
+            Ok::<_, anyhow::Error>(axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/study/add-new")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(json!({
+                    "dataset":dataset, "day":day, "request":request, "kind":"tactic", "quantity":1
+                }).to_string()))?)
+        };
+        let status = |request| {
+            Ok::<_, anyhow::Error>(axum::http::Request::builder()
+                .uri(format!("/api/study/add-new/{request}?dataset={dataset}"))
+                .body(axum::body::Body::empty())?)
+        };
+        assert_eq!(
+            send(routes.clone(), add(pending)?).await?,
+            (StatusCode::OK, json!({"status":"pending"})),
+        );
+
+        let (claimed, writing) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let blocker = writer.submit(false, move |_| {
+            let _ = claimed.send(());
+            held.recv_timeout(Duration::from_secs(3))?;
+            Ok(())
+        })?;
+        writing.await?;
+        let waiting = tokio::spawn(send(routes.clone(), add(rejected)?));
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while writer.queued_foreground() == 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await?;
+        drop(worker);
+        release.send(())?;
+        blocker.wait().await?;
+
+        for (code, response) in [
+            waiting.await??,
+            send(routes.clone(), status(pending)?).await?,
+            send(routes.clone(), add(pending)?).await?,
+        ] {
+            assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response["code"], "study_preparation_unavailable");
+        }
+        for request in [status(settled)?, add(settled)?] {
+            assert_eq!(
+                send(routes.clone(), request).await?,
+                (StatusCode::OK, json!({"status":"added","added":1})),
+            );
+        }
+        assert_eq!(
+            send(routes, status(rejected)?).await?,
+            (StatusCode::OK, json!({"status":"missing"})),
+        );
+        assert_eq!(
+            writer.foreground(move |db| Ok(db.query_row(
+                "SELECT COUNT(*) FROM study_add_new WHERE outcome IS NULL AND request=?1",
+                [pending], |row| row.get::<_, u32>(0),
+            )?)).await?,
+            1,
+            "worker loss must leave the addressed pending request intact",
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn writer_exit_stops_serving_with_a_failure_without_an_operator_signal() -> Result<()> {
         let root = tempfile::tempdir()?;
         let database = root.path().join("study.sqlite3");

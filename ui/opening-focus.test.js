@@ -47,6 +47,8 @@ test("mounted Opening study settles the original start before starting a differe
       recoverAddition: "post", names: ["First line", "Second line"] },
     { label: "an admitted addition retains its journal when a receipt poll crosses profiles",
       recoverAddition: "poll", names: ["First line", "Second line"] },
+    { label: "an admitted addition stops showing preparation when its worker exits",
+      recoverAddition: "worker", names: ["First line", "Second line"] },
     { label: "a conflict from the owning dataset settles the addition",
       recoverAddition: "conflict", names: ["First line", "Second line"] },
     { label: "a profile switch during the start basis read cannot journal or start a new focus",
@@ -231,7 +233,7 @@ test("mounted Opening study settles the original start before starting a differe
               }
               additions.push(intent);
               additionReceipt = { body: options.body, reply: { status: "added", added: 1 } };
-              additionDataset = "replacement";
+              if (scenario.recoverAddition !== "worker") additionDataset = "replacement";
               if (scenario.recoverAddition === "post") throw new TypeError("Addition committed, reply lost");
               return Response.json({ status: "pending" });
             }
@@ -251,11 +253,14 @@ test("mounted Opening study settles the original start before starting a differe
             return Response.json({ code: "drill_session_expired", error: "Session expired." }, { status: 409 });
           case "/api/drill/stop": return Response.json(null);
           default:
-            if (url.pathname.startsWith("/api/study/add-new/") && scenario.recoverAddition === "poll") {
+            if (url.pathname.startsWith("/api/study/add-new/") && ["poll", "worker"].includes(scenario.recoverAddition)) {
               const addressDataset = url.searchParams.get("dataset");
               additionDeliveries.push({ method: "GET", path, servedBy: additionDataset });
               const request = JSON.parse(additionReceipt.body).request;
               assert.equal(url.pathname, "/api/study/add-new/" + request);
+              if (scenario.recoverAddition === "worker") {
+                return Response.json({ code: "study_preparation_unavailable" }, { status: 503 });
+              }
               if (addressDataset && addressDataset !== additionDataset) return stale();
               // Both profiles may have the same request ID. The unscoped URL would read B's row.
               return Response.json(additionReceipt.reply);
@@ -476,6 +481,20 @@ test("mounted Opening study settles the original start before starting a differe
           const intent = JSON.parse(saved);
           assert.equal(intent.opening_focus, started.request);
           assert.equal(intent.dataset, "original");
+          if (scenario.recoverAddition === "worker") {
+            await visibilityChange();
+            await until(() => button(retry), "worker loss offers retry");
+            const text = document.querySelector("main").textContent;
+            assert.match(text, /Study preparation is unavailable\. Your request is saved for retry\./);
+            assert.doesNotMatch(text, /Preparing additional cards/);
+            assert.equal(session.get(journal), saved);
+            await click(retry);
+            await until(() => !session.has(journal), "retry settles the original receipt");
+            assert.deepEqual(additionDeliveries.at(-1), { method: "POST", body: saved, servedBy: "original" });
+            assert.deepEqual(additions, [intent]);
+            assert.deepEqual(unexpected, []);
+            return;
+          }
           if (scenario.recoverAddition === "post") {
             await until(() => button(retry), "the lost acceptance can be retried");
             assert.equal(contextDataset, null, "the last observed context still identifies A");

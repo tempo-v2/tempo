@@ -1473,7 +1473,7 @@ mod tests {
             assert!(listener.accept().unwrap_err().kind() == ErrorKind::WouldBlock);
         }
         writer.background_until(Instant::now() + CLAIM_WAIT, |db| {
-            assert!(game_payload_store::reclaim(db, &[], 0)?);
+            assert!(crate::uploads::reclaim_payload(db, &[], 0)?);
             Ok(())
         })?;
         let held_outputs = writer.background_until(Instant::now() + CLAIM_WAIT, |db| {
@@ -1547,7 +1547,7 @@ mod tests {
             for (job, payload) in held_jobs {
                 game_payload_store::retire_output(db, job, &payload)?;
                 job_store::complete(db, job, "archive", "", None)?;
-                assert!(game_payload_store::reclaim(db, &[], 0)?);
+                assert!(crate::uploads::reclaim_payload(db, &[], 0)?);
             }
             Ok(())
         })?;

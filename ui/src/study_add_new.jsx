@@ -112,7 +112,11 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
           const profileChanged = error.status === 409 && error.code === "stale_dataset";
           if (profileChanged) needsDatasetCheck.current = true;
           setFailed(true);
-          setStatus(profileChanged ? profileMessage : error.name === "TimeoutError" ? error.message : "The addition could not be confirmed.");
+          if (error.code === "study_preparation_unavailable") {
+            setStatus("Study preparation is unavailable. Your request is saved for retry.");
+          } else {
+            setStatus(profileChanged ? profileMessage : error.name === "TimeoutError" ? error.message : "The addition could not be confirmed.");
+          }
         }
       } finally {
         inFlight = false;

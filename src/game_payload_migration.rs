@@ -561,7 +561,7 @@ mod tests {
         assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, fresh);
         assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, 21);
         job_store::checkpoint_provider_window(&mut db, 21, "second-window", None, 0)?;
-        assert!(game_payload_store::reclaim(&mut db, &[], 0)?);
+        assert!(crate::uploads::reclaim_payload(&mut db, &[], 0)?);
         assert!(!game_payload_store::output_available(&db, "provider")?);
         assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, 21);
         game_payload_store::reserve_output(&db, 21, "legacy-second", "second", Kind::Provider, 1)?;

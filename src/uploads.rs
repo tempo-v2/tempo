@@ -1,8 +1,10 @@
 use crate::{
-    game_payload_store::{self, CHUNK, FILES, Kind, OutputProposal},
+    game_payload_store::{self, CHUNK, FILES, Kind, OutputProposal, Reclaim},
+    job_store,
     writer::Writer,
 };
 use anyhow::{Result, ensure};
+use rusqlite::Connection;
 use std::{
     collections::HashMap,
     path::Path,
@@ -13,6 +15,18 @@ use std::{
 pub(crate) use crate::game_payload_store::{MAX_PGN, Unavailable};
 
 const MANUAL_RETRY_MILLIS: i64 = 30_000;
+
+pub(crate) fn reclaim_payload(db: &mut Connection, live: &[String], now: i64) -> Result<bool> {
+    let tx = db.transaction()?;
+    let Reclaim::Progress { removed_output } = game_payload_store::reclaim(&tx, live, now)? else {
+        return Ok(false);
+    };
+    if let Some(job) = removed_output {
+        job_store::finish_reclaimed_output(&tx, job)?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
 
 pub(crate) fn validate_manual_pgn(pgn: &str, stopped: &dyn Fn() -> bool) -> Result<()> {
     const VALIDATION_INTERVAL: usize = 16 * 1024;
@@ -140,7 +154,7 @@ impl Staging {
                                 .filter(|(_, lease)| lease.strong_count() > 0)
                                 .map(|(id, _)| id.clone())
                                 .collect();
-                            game_payload_store::reclaim(
+                            reclaim_payload(
                                 db,
                                 &live,
                                 chrono::Utc::now().timestamp_millis(),
@@ -395,6 +409,81 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
+    fn reclaimed_output_checks_job_lifecycle_through_its_owner() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("reclaim-owner.sqlite3");
+        let mut db = Database::init(&database)?;
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status) VALUES ('lichess','Learner','new','running')",
+            [],
+        )?;
+        let job = db.last_insert_rowid();
+        assert!(game_payload_store::admit_output(&db, job, "provider")?);
+        game_payload_store::reserve_output(&db, job, "partial", "window", Kind::Provider, CHUNK + 1)?;
+        game_payload_store::append(&mut db, "partial", 0, &vec![b'a'; CHUNK])?;
+        assert!(job_store::next(&mut db, Some(&job_store::FailedTurn {
+            job_id: job, message: "source failed".into(),
+        }), true)?.is_none());
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        let _runtime = runtime.enter();
+        let writer = Writer::start(db, None)?;
+        writer.background_until(Instant::now() + Duration::from_secs(5), move |db| {
+            let denied = Arc::new(AtomicUsize::new(0));
+            let observed = denied.clone();
+            db.authorizer(Some(move |context: AuthContext<'_>| {
+                if context.accessor.is_some() && matches!(
+                    context.action,
+                    AuthAction::Read { table_name: "jobs", column_name: "status" | "deferred_intake" }
+                ) {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }));
+
+            // A controlled reproduction of the removed Store-to-Job Store read.
+            db.execute_batch(
+                "CREATE TEMP TRIGGER reclaim_forbidden_job_read AFTER DELETE ON main.game_payload
+                 WHEN OLD.output_job IS NOT NULL BEGIN
+                     DELETE FROM game_output_lease WHERE job=OLD.output_job AND EXISTS(
+                         SELECT 1 FROM jobs WHERE id=OLD.output_job
+                           AND (status='failed' OR deferred_intake IS NOT NULL)
+                     );
+                 END;",
+            )?;
+            assert!(reclaim_payload(db, &[], 0).is_err());
+            assert!(denied.load(Ordering::Relaxed) > 0);
+            db.execute_batch("DROP TRIGGER reclaim_forbidden_job_read")?;
+
+            // Even after the physical delete, a failed lifecycle settlement
+            // rolls back chunk deletion, payload removal, and lease release.
+            db.execute_batch(
+                "CREATE TEMP TRIGGER reclaim_lease_abort BEFORE DELETE ON main.game_output_lease
+                 BEGIN SELECT RAISE(ABORT, 'reclaim test failure'); END;",
+            )?;
+            assert!(reclaim_payload(db, &[], 0).is_err());
+            assert_eq!(game_payload_store::read_chunk(db, "partial", 0)?.len(), CHUNK);
+            assert!(game_payload_store::output_held(db, job)?);
+            db.execute_batch("DROP TRIGGER reclaim_lease_abort")?;
+
+            denied.store(0, Ordering::Relaxed);
+            assert!(reclaim_payload(db, &[], 0)?);
+            assert_eq!(denied.load(Ordering::Relaxed), 0);
+            assert!(game_payload_store::read_chunk(db, "partial", 0).is_err());
+            assert!(!game_payload_store::output_held(db, job)?);
+            assert!(game_payload_store::output_available(db, "provider")?);
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            Ok(())
+        })?;
+        writer.close();
+        Ok(())
+    }
+
+    #[test]
     fn output_resume_preserves_live_prefix_and_recovers_complete_without_source() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("output-resume.sqlite3");
@@ -431,7 +520,7 @@ mod tests {
             let job = crate::job_store::next(db, None, true)?.unwrap();
             assert_eq!(job.window_offset, 0);
             crate::job_store::checkpoint_provider_window(db, job.id, "next-cursor", None, 0)?;
-            assert!(game_payload_store::reclaim(db, &[], 0)?);
+            assert!(reclaim_payload(db, &[], 0)?);
             game_payload_store::reserve_output(db, job.id, "abandoned", "next-window", Kind::Provider, CHUNK + 1)?;
             game_payload_store::append(db, "abandoned", 0, &vec![b'b'; CHUNK])?;
             Ok(())
@@ -440,7 +529,7 @@ mod tests {
             panic!("replacement fetched before abandoned prefix retired")
         }).unwrap_err().is::<Unavailable>());
         writer.background_until(deadline, move |db| {
-            assert!(game_payload_store::reclaim(db, &[], 0)?);
+            assert!(reclaim_payload(db, &[], 0)?);
             assert!(game_payload_store::read_chunk(db, "abandoned", 0).is_err());
             Ok(())
         })?;
@@ -747,7 +836,7 @@ mod tests {
                 Ok((row.get(0)?, row.get(1)?))
             })?;
         assert_eq!(count, (3, 3 * pgn.len()));
-        assert!(!game_payload_store::reclaim(&mut db, &[], i64::MAX)?);
+        assert!(!reclaim_payload(&mut db, &[], i64::MAX)?);
         for (identity, key, id) in jobs {
             assert_eq!(
                 job_store::accept_upload(&mut db, &identity, &key, &Admission::Unavailable)?.id,

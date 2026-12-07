@@ -164,6 +164,7 @@ case "${1:-develop}" in
     check_boundary gap_edit::tests::predecessor_gap_resume_only_reads_its_checkpoint_and_owned_catalog_fact
     check_boundary gap_edit::tests::batch_checkpoint_and_receipt_follow_committed_opening_rows
     check_boundary preview_tests::study_preparation_exit_is_reported_while_other_endpoints_stay_available
+    check_boundary preview_tests::study_addition_worker_loss_preserves_receipts_and_fences_waiting_admission
     check_boundary preview_tests::writer_exit_stops_serving_with_a_failure_without_an_operator_signal
     check_boundary preview_tests::writer_panic_signals_its_cause_before_managed_failure
     check_boundary preview_tests::disconnected_upload_keeps_its_staging_slot_until_exit_without_accepting_a_job
@@ -193,6 +194,8 @@ case "${1:-develop}" in
     check_boundary game_payload_migration::tests::missing_predecessor_sidecar_fences_schema_until_resumed
     check_boundary game_payload_migration::tests::stopped_migration_preserves_each_payload_role_and_existing_receipt
     check_boundary game_payload_store::tests::sealed_reader_rejects_same_length_change_before_copying_bytes
+    check_boundary uploads::tests::reclaimed_output_checks_job_lifecycle_through_its_owner
+    check_boundary game_departure::tests::migration_uses_each_verified_games_basis_and_the_latest_compatible_date
     check_boundary job_store::tests::upload_receipt_migration_preserves_predecessor_jobs_and_inline_payloads
     check_boundary daily_store::tests::daily_worker_rotates_tactics_and_order_during_live_opening_capture
     check_boundary daily_store::tests::daily_worker_rotates_tactics_and_order_during_retained_priority_proof

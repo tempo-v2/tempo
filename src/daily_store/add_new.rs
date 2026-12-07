@@ -45,6 +45,43 @@ pub enum Reply {
     Conflict,
 }
 
+impl Reply {
+    pub(crate) fn with_preparation(self, availability: PreparationAvailability) -> Result<Self> {
+        if matches!(self, Self::Pending) {
+            availability.require()?;
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PreparationAvailability {
+    Ready,
+    Unavailable,
+}
+
+impl PreparationAvailability {
+    pub(crate) fn is_ready(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    fn require(self) -> Result<()> {
+        ensure!(self.is_ready(), PreparationUnavailable);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PreparationUnavailable;
+
+impl std::fmt::Display for PreparationUnavailable {
+    fn fmt(&self, format: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        format.write_str("Study preparation is unavailable.")
+    }
+}
+
+impl std::error::Error for PreparationUnavailable {}
+
 fn valid_request(request: &str) -> bool {
     request.len() == 32 && request.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -75,7 +112,17 @@ pub fn status(db: &Connection, request: &str, dataset: &str) -> Result<Reply> {
         .unwrap_or(Reply::Missing))
 }
 
+#[cfg(test)]
 pub fn submit(db: &mut Connection, command: Command, now: i64) -> Result<Reply> {
+    submit_with_preparation(db, command, now, PreparationAvailability::Ready)
+}
+
+pub(crate) fn submit_with_preparation(
+    db: &mut Connection,
+    command: Command,
+    now: i64,
+    preparation: PreparationAvailability,
+) -> Result<Reply> {
     ensure!(
         valid_request(&command.request),
         "Invalid Study addition request ID"
@@ -128,6 +175,7 @@ pub fn submit(db: &mut Connection, command: Command, now: i64) -> Result<Reply> 
             |row| row.get::<_, bool>(0),
         )?;
     if !slot_remains {
+        preparation.require()?;
         // Independent lanes retain eight pending requests each. The partial
         // day index visits at most sixteen current-day requests; settled
         // receipts and earlier days do not enter this admission budget.

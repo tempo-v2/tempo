@@ -55,24 +55,32 @@ fn check_predecessor(version: i32) -> Result<()> {
     drop(db);
     Database::migrate_games(&path)?;
     Database::migrate_games(&path)?;
-    let db = Database::open(&path)?;
+    let mut db = Database::open(&path)?;
     // The old recovery window day is independent of the source chronology.
     db.execute(
         "UPDATE book_miss_item SET day='2026-11-26' WHERE ordinal=1",
         [],
     )?;
-    let cue = latest(&db, "card", "position", "v")?.unwrap();
+    // Canonical route migration advances authoring. The older verified
+    // facts survive, but cannot be shown for the replacement basis.
+    assert!(opening_book::revision(&db)? > book);
+    assert!(latest(&db, "card", "position", "v")?.is_none());
+
+    // Observe the migrated facts under the exact predecessor basis.
+    let predecessor_basis = db.transaction()?;
+    predecessor_basis.execute("UPDATE daily_clock SET authoring=?1", [book])?;
+    let cue = latest(&predecessor_basis, "card", "position", "v")?.unwrap();
     assert_eq!(
         (cue.day.as_str(), cue.movement.as_str()),
         ("2026-11-25", "d2d4")
     );
     assert_eq!(
-        db.query_row("SELECT count(*) FROM verified_game_departure", [], |r| r
+        predecessor_basis.query_row("SELECT count(*) FROM verified_game_departure", [], |r| r
             .get::<_, i64>(0))?,
         29
     );
-    assert!(latest(&db, "card", "position", "older-answer")?.is_none());
-    db.execute("UPDATE daily_clock SET authoring=authoring+1", [])?;
+    assert!(latest(&predecessor_basis, "card", "position", "older-answer")?.is_none());
+    predecessor_basis.rollback()?;
     assert!(latest(&db, "card", "position", "v")?.is_none());
     Ok(())
 }

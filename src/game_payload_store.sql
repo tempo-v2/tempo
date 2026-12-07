@@ -192,18 +192,6 @@ BEGIN
     ) AND (NEW.status='done' OR (grandfathered=0 AND kind IN ('provider','comparison')));
 END;
 
-CREATE TRIGGER game_output_reclaimed AFTER DELETE ON game_payload
-WHEN OLD.output_job IS NOT NULL
-BEGIN
-    DELETE FROM game_output_lease WHERE job=OLD.output_job AND EXISTS(
-        SELECT 1 FROM jobs WHERE id=OLD.output_job AND (
-            status='done' OR deferred_intake IS NOT NULL
-            OR (status='failed' AND game_output_lease.grandfathered=0
-                 AND game_output_lease.kind IN ('provider','comparison'))
-        )
-    );
-END;
-
 -- A failed comparison resumes the exact accepted generation and offset.
 ALTER TABLE repertoire_feedback ADD COLUMN checkpoint_damaged INTEGER NOT NULL DEFAULT 0
     CHECK(checkpoint_damaged IN (0,1));

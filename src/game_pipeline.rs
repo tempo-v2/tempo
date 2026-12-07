@@ -476,7 +476,7 @@ pub(crate) mod tests {
         assert_eq!(game_payload_store::read_chunk(&db, "retained", 0)?, b"x");
         job_store::complete(&mut db, blocked, "archive", "", None)?;
         assert!(job_store::next(&mut db, None, true)?.is_none());
-        assert!(game_payload_store::reclaim(&mut db, &[], 0)?);
+        assert!(crate::uploads::reclaim_payload(&mut db, &[], 0)?);
         let admitted = job_store::next(&mut db, None, true)?.unwrap();
         assert_eq!(admitted.id, child);
         assert!(job_store::views(&db)?.iter().any(|view| view.id == child));

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, visibleRead } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, visibleRead } from "./api.js";
 import { clearGameUpload, readGameUpload, retainGameUpload, saveGameUpload } from "./game-upload-journal.js";
 import { useBoardDetails } from "./exercise_layout.jsx";
 import { play, position, Replay } from "./board.jsx";
@@ -83,6 +83,8 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const importInteracted = useRef(false);
   const [jobs, setJobs] = useState([]);
   const [jobsError, setJobsError] = useState("");
+  const [jobCommandError, setJobCommandError] = useState("");
+  const [jobPending, setJobPending] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const refreshJobs = useRef(null);
@@ -219,10 +221,18 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     });
   }
   async function job(path, body) {
-    setBusy(true); setError("");
-    try { await api(path, body); refreshJobs.current?.(); }
-    catch (error) { setError(error.message); }
-    finally { setBusy(false); }
+    setJobPending(true);
+    setJobCommandError("");
+    const unknown = "Could not confirm the game job request. Check Recent jobs before trying again.";
+    try {
+      const receipt = await commandAttempt(path, body);
+      if (!Number.isSafeInteger(receipt?.id) || receipt.id <= 0) throw new Error(unknown);
+    } catch (error) {
+      setJobCommandError(error.status ? error.message : unknown);
+    } finally {
+      setJobPending(false);
+      refreshJobs.current?.();
+    }
   }
   async function uploadDataset() {
     const revision = uploadScope.current.revision + 1;
@@ -399,7 +409,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
         <div className="controls" aria-label="Archive motif">
           <button aria-pressed={mode === "games"} onClick={() => chooseArchive("games")}>All games</button>
           <button aria-pressed={mode === "forks"} onClick={() => chooseArchive("forks")}>Forks</button>
-          <button disabled={busy} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
+          <button disabled={jobPending} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
         </div>
         {scan && <p role="status">{scan.status === "done" ? `Archive scan complete · ${scan.added} games scanned`
           : scan.status === "failed" ? "Archive scan failed. See Recent jobs."
@@ -441,8 +451,8 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           {openBoard && <p><button type="button" onClick={openBoard}>Review a game before importing</button></p>}
           {["chesscom", "lichess"].map((provider) => <div key={provider} className="provider">
             <strong>{labels[provider]}</strong>
-            <button disabled={busy} onClick={() => job("games/jobs", { provider, operation: "all" })}>Import all games</button>
-            <button disabled={busy} onClick={() => job("games/jobs", { provider, operation: "new" })}>Import new games</button>
+            <button disabled={jobPending} onClick={() => job("games/jobs", { provider, operation: "all" })}>Import all games</button>
+            <button disabled={jobPending} onClick={() => job("games/jobs", { provider, operation: "new" })}>Import new games</button>
           </div>)}
           <button onClick={settings}>Set provider usernames</button>
           <form onSubmit={submitUpload}>
@@ -453,6 +463,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           </form>
         </details>
         {error && <p className="error" role="alert">{error}</p>}
+        {jobCommandError && <p className="error" role="alert">{jobCommandError}</p>}
         {jobsError && <p className="error" role="alert">{jobsError}</p>}
         {jobs.length > 0 && <details><summary>Recent jobs</summary>
           <TempoDataTable label="Recent jobs" rows={jobs} rowKey={row => row.id}
@@ -465,7 +476,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
                 {row.error && <p className="error">{row.error}</p>}
               </> },
               action: { label: "Action", render: row => row.status === "failed" &&
-                <button type="button" disabled={busy} onClick={() => job(`games/jobs/${row.id}/retry`, {})}>Retry</button> },
+                <button type="button" disabled={jobPending} onClick={() => job(`games/jobs/${row.id}/retry`, {})}>Retry</button> },
             }} />
         </details>}
       </div>

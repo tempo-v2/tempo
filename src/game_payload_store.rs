@@ -1,5 +1,5 @@
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Read, Seek, SeekFrom},
@@ -81,6 +81,20 @@ pub(crate) fn output_held(db: &Connection, job: i64) -> Result<bool> {
         [job],
         |row| row.get(0),
     )?)
+}
+
+pub(crate) fn release_empty_output(
+    tx: &Transaction<'_>,
+    job: i64,
+    fresh_provider_or_comparison_only: bool,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM game_output_lease WHERE job=?1
+           AND NOT EXISTS (SELECT 1 FROM game_payload WHERE output_job=?1)
+           AND (NOT ?2 OR (grandfathered=0 AND kind IN ('provider','comparison')))",
+        params![job, fresh_provider_or_comparison_only],
+    )?;
+    Ok(())
 }
 
 pub(crate) enum OutputProposal {
@@ -233,9 +247,13 @@ pub(crate) fn append(db: &mut Connection, id: &str, offset: usize, bytes: &[u8])
     Ok(())
 }
 
-pub(crate) fn reclaim(db: &mut Connection, live: &[String], now: i64) -> Result<bool> {
+pub(crate) enum Reclaim {
+    Idle,
+    Progress { removed_output: Option<i64> },
+}
+
+pub(crate) fn reclaim(tx: &Transaction<'_>, live: &[String], now: i64) -> Result<Reclaim> {
     ensure!(live.len() <= FILES);
-    let tx = db.transaction()?;
     let retired: Option<(i64, String)> = tx
         .query_row(
             "SELECT rowid,id FROM game_payload INDEXED BY game_payload_reclaim
@@ -262,7 +280,7 @@ pub(crate) fn reclaim(db: &mut Connection, live: &[String], now: i64) -> Result<
     // An abandoned manual upload and detached worker outputs share the same
     // reclamation bound. Later worker arrivals cannot starve an older upload.
     let id = retired.into_iter().chain(expired).min_by_key(|(age, _)| *age).map(|(_, id)| id);
-    let Some(id) = id else { return Ok(false) };
+    let Some(id) = id else { return Ok(Reclaim::Idle) };
     // Once reclamation starts a later delivery must allocate a fresh payload.
     tx.execute(
         "UPDATE game_payload SET state=2 WHERE id=?1 AND state=0",
@@ -273,13 +291,16 @@ pub(crate) fn reclaim(db: &mut Connection, live: &[String], now: i64) -> Result<
           (SELECT ordinal FROM game_payload_chunk WHERE payload=?1 ORDER BY ordinal LIMIT ?2)",
         params![id, RECLAIM_CHUNKS],
     )?;
-    tx.execute(
-        "DELETE FROM game_payload WHERE id=?1 AND NOT EXISTS
-          (SELECT 1 FROM game_payload_chunk WHERE payload=?1)",
-        [&id],
-    )?;
-    tx.commit()?;
-    Ok(true)
+    let removed_output = tx
+        .query_row(
+            "DELETE FROM game_payload WHERE id=?1 AND NOT EXISTS
+               (SELECT 1 FROM game_payload_chunk WHERE payload=?1) RETURNING output_job",
+            [&id],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(Reclaim::Progress { removed_output })
 }
 
 pub(crate) fn pending(db: &Connection, id: &str, kind: Kind, size: usize) -> Result<Option<usize>> {
@@ -446,7 +467,7 @@ pub(crate) fn stage_fixture(db: &mut Connection, id: &str, kind: Kind, bytes: &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Database;
+    use crate::{db::Database, uploads::reclaim_payload};
     use std::time::Duration;
 
     #[test]
@@ -503,7 +524,7 @@ mod tests {
         }
         append(&mut db, "live", CHUNK * 4, b"end")?;
         db.execute(attach, [])?;
-        assert!(!reclaim(&mut db, &[], 0)?);
+        assert!(!reclaim_payload(&mut db, &[], 0)?);
         let mut input = open(&db, "live", Instant::now() + Duration::from_secs(1))?;
         input.seek(SeekFrom::Start(CHUNK as u64 - 2))?;
         let mut boundary = [0; 5];
@@ -516,23 +537,23 @@ mod tests {
             [],
         )?;
         failed.rollback()?;
-        assert!(!reclaim(&mut db, &[], 0)?);
+        assert!(!reclaim_payload(&mut db, &[], 0)?);
         db.execute(
             "UPDATE jobs SET game_payload_id=NULL WHERE game_payload_id='live'",
             [],
         )?;
-        assert!(reclaim(&mut db, &[], 0)?);
+        assert!(reclaim_payload(&mut db, &[], 0)?);
         assert_eq!(
             db.query_row("SELECT count(*) FROM game_payload_chunk", [], |row| row
                 .get::<_, u32>(0))?,
             1
         );
-        assert!(reclaim(&mut db, &[], 0)?);
-        assert!(!reclaim(&mut db, &[], 0)?);
+        assert!(reclaim_payload(&mut db, &[], 0)?);
+        assert!(!reclaim_payload(&mut db, &[], 0)?);
         let active = "held".to_owned();
         reserve(&db, &active, Kind::Pgn, 1, 0)?;
-        assert!(!reclaim(&mut db, &[active], 0)?);
-        assert!(reclaim(&mut db, &[], 0)?);
+        assert!(!reclaim_payload(&mut db, &[active], 0)?);
+        assert!(reclaim_payload(&mut db, &[], 0)?);
         Ok(())
     }
 }

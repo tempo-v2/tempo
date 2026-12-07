@@ -1690,15 +1690,47 @@ impl StudyCounts {
     }
 }
 
-store_capability!(AddStudyNew, study_storage::Command<daily_store::add_new::Command, daily_store::add_new::Reply>, study_storage::add_new, writer);
+pub(super) struct AddStudyNew {
+    command: study_storage::AddNew,
+    preparation: Option<tokio::sync::watch::Receiver<()>>,
+}
 
-impl AddStudyNew {
-    pub(super) async fn add_study_new(&self, command: daily_store::add_new::Command) -> ApiResult {
-        command_json(self.0.execute(command).await.map_err(ApiError)?)
+impl FromRef<App> for AddStudyNew {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            command: study_storage::AddNew::new(app.writer.clone()),
+            preparation: app.study_preparation(),
+        }
     }
 }
 
-store_capability!(StudyAddNewStatus, study_storage::Query<(String, String), daily_store::add_new::Reply>, study_storage::addition_status, database);
+impl AddStudyNew {
+    pub(super) async fn add_study_new(&self, command: daily_store::add_new::Command) -> ApiResult {
+        let preparation = self.preparation.clone();
+        let reply = self.command
+            .execute(command, move || preparation_availability(&preparation))
+            .await
+            .map_err(addition_error)?;
+        command_json(reply.with_preparation(preparation_availability(&self.preparation)).map_err(addition_error)?)
+    }
+}
+
+pub(super) struct StudyAddNewStatus {
+    query: study_storage::Query<
+        (String, String, daily_store::add_new::PreparationAvailability),
+        daily_store::add_new::Reply,
+    >,
+    preparation: Option<tokio::sync::watch::Receiver<()>>,
+}
+
+impl FromRef<App> for StudyAddNewStatus {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            query: study_storage::addition_status(app.database.clone()),
+            preparation: app.study_preparation(),
+        }
+    }
+}
 
 impl StudyAddNewStatus {
     pub(super) async fn study_add_new_status(
@@ -1707,13 +1739,32 @@ impl StudyAddNewStatus {
         dataset: String,
     ) -> axum::response::Response {
         let response = self
-            .0
-            .execute((request, dataset))
+            .query
+            .execute((request, dataset, preparation_availability(&self.preparation)))
             .await
+            .map_err(addition_error)
             .map(json_view)
-            .map_err(ApiError)
             .into_response();
         ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
+    }
+}
+
+fn preparation_availability(
+    preparation: &Option<tokio::sync::watch::Receiver<()>>,
+) -> daily_store::add_new::PreparationAvailability {
+    use daily_store::add_new::PreparationAvailability;
+    if preparation.as_ref().is_some_and(|signal| signal.has_changed().is_err()) {
+        PreparationAvailability::Unavailable
+    } else {
+        PreparationAvailability::Ready
+    }
+}
+
+fn addition_error(error: anyhow::Error) -> ApiError {
+    if error.is::<daily_store::add_new::PreparationUnavailable>() {
+        ApiError(StudyPreparationUnavailable.into())
+    } else {
+        ApiError(error)
     }
 }
 
@@ -1784,7 +1835,7 @@ impl NextReview {
     ) -> ApiResult {
         let review = self.command.execute((input, source)).await.map_err(|error| {
             if error.is::<crate::review::Preparing>()
-                && self.preparation.as_ref().is_some_and(|signal| signal.has_changed().is_err())
+                && !preparation_availability(&self.preparation).is_ready()
             {
                 ApiError(StudyPreparationUnavailable.into())
             } else {

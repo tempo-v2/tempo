@@ -694,7 +694,7 @@ fn damaged_partial_comparison_retries_a_fresh_generation_after_reopen() -> Resul
     assert!(initial.status.current);
     let initial_report = serde_json::to_vec(&initial.report.unwrap())?;
     writer.background_until(deadline(), |db| {
-        assert!(crate::game_payload_store::reclaim(db, &[], 0)?);
+        assert!(crate::uploads::reclaim_payload(db, &[], 0)?);
         Ok(())
     })?;
 
@@ -740,7 +740,7 @@ fn damaged_partial_comparison_retries_a_fresh_generation_after_reopen() -> Resul
     change_expected_move(&db, &pair.repertoire, "d2d4", "g1f3")?;
     assert!(run(&mut db).unwrap_err().to_string().contains("Retry to recompute it"));
     writer.background_until(deadline(), |db| {
-        assert!(crate::game_payload_store::reclaim(db, &[], 0)?);
+        assert!(crate::uploads::reclaim_payload(db, &[], 0)?);
         Ok(())
     })?;
     drop(db);

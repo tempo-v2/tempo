@@ -100,7 +100,7 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
   }
 });
 
-test("mounted Games journals a held upload across reload and fences dataset and storage failures", async t => {
+test("mounted Games journals an upload across reload independently of an unconfirmed archive scan", async t => {
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
   const entries = new Map();
@@ -149,13 +149,22 @@ test("mounted Games journals a held upload across reload and fences dataset and 
   let release;
   const response = new Promise(resolve => { release = resolve; });
   const sent = [];
+  let scans = 0;
+  let scanSignal;
   let dataset = "games-a";
   let uploadFailure;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     switch (new URL(path, "http://tempo.test").pathname) {
       case "/api/context": return Response.json({ dataset });
       case "/api/games": return Response.json([], { headers: { "x-tempo-archive-basis": "empty" } });
-      case "/api/games/jobs": return Response.json([]);
+      case "/api/games/jobs":
+        if (options.method !== "POST") return Response.json([]);
+        assert.deepEqual(JSON.parse(options.body), { provider: "archive", operation: "scan" });
+        if (++scans === 1) {
+          scanSignal = options.signal;
+          return new Promise(() => {});
+        }
+        return Response.json({ id: 31 });
       case "/api/games/uploads": {
         const command = JSON.parse(options.body);
         assert.deepEqual(entries.get(command.dataset), command, "upload starts after the journal commits");
@@ -184,11 +193,26 @@ test("mounted Games journals a held upload across reload and fences dataset and 
   const pgn = '[White "Learner"]\n\n1. e4 *';
   try {
     const Games = await gamesComponent();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
     await act(async () => root.render(createElement(Games)));
+    const scan = () => [...firstHost.querySelectorAll("button")].find(button => button.textContent === "Scan archive");
+    await act(async () => scan().click());
+    assert.equal(scans, 1);
+    assert.equal(scan().disabled, true);
+    assert.equal(form().querySelector("textarea").hasAttribute("readonly"), false);
+    assert.equal(form().querySelector('button.primary').disabled, false);
     await fill(pgn);
     await submit();
     assert.equal(sent.length, 1);
     assert.equal(sent[0].pgn, pgn);
+    await act(async () => { t.mock.timers.tick(5000); });
+    assert.equal(scanSignal.aborted, true);
+    assert.equal(scan().disabled, false);
+    assert.match(firstHost.querySelector('[role="alert"]').textContent, /check recent jobs/i);
+    assert.equal(form().querySelector('button.primary').disabled, true, "the scan timeout does not clear the upload's pending state");
+    await act(async () => scan().click());
+    assert.equal(scans, 2);
+    assert.equal(firstHost.querySelector('[role="alert"]'), null);
 
     const secondHost = document.createElement("main");
     document.body.append(secondHost);

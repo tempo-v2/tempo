@@ -901,6 +901,23 @@ pub(crate) fn detector_checkpoint(
     Ok((version, game.zip(file)))
 }
 
+pub(crate) fn finish_reclaimed_output(tx: &Transaction<'_>, job: i64) -> Result<()> {
+    let release = tx
+        .query_row(
+            "SELECT CASE WHEN status='done' OR deferred_intake IS NOT NULL THEN 0
+                         WHEN status='failed' THEN 1 END
+             FROM jobs WHERE id=?1",
+            [job],
+            |row| row.get::<_, Option<bool>>(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(fresh_provider_or_comparison_only) = release {
+        game_payload_store::release_empty_output(tx, job, fresh_provider_or_comparison_only)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn stage(db: &Connection, parent: i64, operation: &str) -> Result<i64> {
     if let Some((detector, _)) = scan_detector(operation) {
         db.execute(
