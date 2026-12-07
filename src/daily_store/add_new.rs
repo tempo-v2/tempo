@@ -336,7 +336,7 @@ pub(super) async fn turn(
         stage_new_resumable(preparation, &day, &mut draft, deadline, true).await?;
         if let Some((prefix, through, basis, updates)) = overlay {
             prepared_overlay = Some((
-                priority::prepare_prefix(preparation, &day, draft.staged, &prefix, deadline).await?,
+                priority::prepare_prefix(preparation, &day, draft.staged, &prefix, deadline, quantum).await?,
                 through,
             ));
             // Keep the completion evidence durable before any of these cards

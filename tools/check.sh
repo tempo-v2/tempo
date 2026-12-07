@@ -174,6 +174,13 @@ case "${1:-develop}" in
     check_boundary game_payload_store::tests::sealed_reader_rejects_same_length_change_before_copying_bytes
     check_boundary job_store::tests::upload_receipt_migration_preserves_predecessor_jobs_and_inline_payloads
     check_boundary daily_store::tests::daily_worker_rotates_tactics_and_order_during_live_opening_capture
+    check_boundary daily_store::tests::daily_worker_rotates_tactics_and_order_during_retained_priority_proof
+    check_boundary daily_store::tests::daily_worker_resumes_retained_priority_witness_across_deadlines
+    check_boundary daily_store::tests::daily_worker_publishes_priority_head_and_slots_after_staging_deadlines
+    check_boundary daily_store::tests::daily_worker_retries_priority_publication_while_expired_claim_retains_draft
+    check_boundary daily_store::priority::tests::waiting_priority_slot_comparison_seeks_by_ordinal_on_fresh_and_upgraded_databases
+    check_boundary daily_store::priority::tests::solved_priority_proof_keeps_partial_observation_private_across_deadlines
+    check_boundary daily_store::priority::tests::published_priority_prefix_resumes_chunks_and_json_tokens_across_deadlines
     check_boundary daily_store::tests::daily_worker_rotates_tactics_during_live_due_capture
     check_boundary daily_store::tests::daily_worker_publishes_current_order_during_slow_due_and_refills_its_window
     check_boundary daily_store::order::tests::dirty_order_replacement_due_fences_mutations_during_worker_capture
@@ -190,6 +197,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::single_daily_statement_is_interrupted_within_its_lane_quantum
     check_boundary coverage::tests::predecessor_report_proves_only_its_original_dataset
     check_boundary coverage::tests::old_report_preserves_commands_but_cannot_set_a_new_order
+    check_boundary coverage::tests::apply_receipt_migration_preserves_count_and_rejects_inconsistent_sources
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots
     check_boundary review::tests::pending_next_and_again_work_stays_bounded_as_catalog_grows
     check_boundary db::interactive::study::name_deadline_witness::issued_current_survives_a_slow_optional_catalog_name

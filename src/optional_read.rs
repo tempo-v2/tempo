@@ -46,6 +46,7 @@ pub enum Reader {
     Coverage,
     CoverageGaps,
     CoverageStudied,
+    CoverageApplyReceipt,
     VariantList,
     VariantReplacements,
     VariantPreview,

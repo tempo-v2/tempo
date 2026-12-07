@@ -1,16 +1,21 @@
 use super::{
     BATCH, Clock, Day, Draft, Openings, Preparation, Quantum, capture_opening_rows, publish_slots,
-    stage_allocation, stage_if_needed,
+    insert_slots, stage_allocation,
 };
 use crate::daily_openings::OpeningProjectionExpired;
 use crate::opening_priority::{
-    self as goals, Basis, Goal, Graph, Proof, Resolution, Resolver, Update,
+    self as goals, Basis, Goal, Graph, PrefixScan, Proof, Resolution, Resolver, RootScan, Update,
 };
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, Transaction, TransactionBehavior::Immediate};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate};
 use serde_json::json;
 use std::{
     collections::{HashSet, VecDeque},
+    future::{Future, poll_fn},
+    pin::Pin,
+    rc::Rc,
+    sync::Arc,
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -18,20 +23,26 @@ use std::{
 /// lets optional rank publication reuse the selected dependencies.
 pub(super) struct Pass {
     basis: Basis,
-    input: Openings,
+    input: Rc<Openings>,
     pinned: HashSet<String>,
     cursor: i64,
     roots: VecDeque<Goal>,
     resolver: Resolver,
-    prefix: Vec<Proof>,
+    root_scan: RootScan,
+    observation: Option<Observation>,
+    prefix: Rc<Vec<Proof>>,
     allocated: HashSet<String>,
     done: bool,
-    published: Option<Vec<Proof>>,
+    published: Option<usize>,
+    prefix_scan: Option<PrefixScan>,
     published_through: i64,
     pending_updates: Vec<Update>,
     fresh_order: bool,
     schedule_floor: i64,
     base_order: Option<Vec<String>>,
+    update_cursor: usize,
+    publication: Option<Publication>,
+    exhausted: bool,
 }
 
 impl Pass {
@@ -40,34 +51,33 @@ impl Pass {
         input: Openings,
         fresh_order: bool,
         schedule_floor: i64,
-        published: Option<Vec<Proof>>,
+        published: Option<usize>,
         published_through: i64,
     ) -> Self {
         let pinned = input.pinned.clone();
         Self {
             basis,
-            input,
+            input: Rc::new(input),
             allocated: pinned.clone(),
             pinned,
             cursor: 0,
             roots: VecDeque::new(),
             resolver: Resolver::default(),
-            prefix: Vec::new(),
+            root_scan: RootScan::default(),
+            observation: None,
+            prefix: Rc::default(),
             done: false,
             published,
+            prefix_scan: None,
             published_through,
             pending_updates: Vec::new(),
             fresh_order,
             schedule_floor,
             base_order: None,
+            update_cursor: 0,
+            publication: None,
+            exhausted: false,
         }
-    }
-
-    async fn base_order(&mut self, stopped: impl AsyncFn() -> bool) -> Option<&[String]> {
-        if self.base_order.is_none() {
-            self.base_order = self.input.saved_order_resumable(stopped).await;
-        }
-        self.base_order.as_deref()
     }
 
     async fn advance(
@@ -82,7 +92,12 @@ impl Pass {
             if stopped() {
                 break;
             }
-            let update = if goal.witnessed {
+            let update = if self.observation.is_some() {
+                let Some(update) = self.observe(&goal, &stopped, quantum).await? else {
+                    break;
+                };
+                update
+            } else if goal.witnessed {
                 Update {
                     id: goal.id,
                     state: "fulfilled",
@@ -118,7 +133,17 @@ impl Pass {
                         completion_cards: None,
                     },
                     Resolution::Complete(proof) => {
-                        self.observe(goal.id, &goal.target, proof, zero_allowance)?
+                        if proof.is_empty() {
+                            Update {
+                                id: goal.id,
+                                state: "fulfilled",
+                                summary: json!({"remaining":0,"next":[]}),
+                                completion_cards: None,
+                            }
+                        } else {
+                            self.observation = Some(Observation::new(self, &goal.target, proof, zero_allowance));
+                            continue;
+                        }
                     }
                 }
             };
@@ -130,129 +155,434 @@ impl Pass {
         Ok(updates)
     }
 
-    fn observe(
+    async fn observe(
         &mut self,
-        id: i64,
-        target: &str,
-        proof: Vec<Proof>,
-        zero_allowance: bool,
-    ) -> Result<Update> {
-        if proof.is_empty() {
-            return Ok(Update {
-                id,
-                state: "fulfilled",
-                summary: json!({"remaining":0,"next":[]}),
-                completion_cards: None,
-            });
+        goal: &Goal,
+        stopped: impl Fn() -> bool,
+        quantum: &Quantum,
+    ) -> Result<Option<Update>> {
+        let observation = self.observation.as_mut().unwrap();
+        while !observation.entries.is_empty() {
+            quantum.checkpoint().await;
+            if stopped() {
+                return Ok(None);
+            }
+            let entry = observation.entries.pop_front().unwrap();
+            if observation.remaining != observation.entries.len() + 1 {
+                observation.hash.update(b",");
+            }
+            serde_json::to_writer(&mut observation.hash, &entry)?;
+            if let Some(cards) = observation.completion_cards.as_mut() {
+                if cards.len() > 1 {
+                    cards.push(b',');
+                }
+                serde_json::to_writer(&mut *cards, &entry.card)?;
+                ensure!(cards.len() < 512 * 1024, "Opening priority witness exceeds its byte budget");
+            }
+            if self.prefix.len() + observation.selected.len() < self.input.limit
+                && !self.allocated.contains(&entry.card)
+                && !observation.allocated.contains(&entry.card)
+                && self.input.priority_available.contains_key(&entry.card)
+                && entry.parents.iter().all(|parent| {
+                    self.allocated.contains(parent) || observation.allocated.contains(parent)
+                })
+            {
+                observation.allocated.insert(entry.card.clone());
+                observation.selected.push(entry);
+            }
         }
-        let mut hash = blake3::Hasher::new();
-        serde_json::to_writer(&mut hash, &proof)?;
-        let next: Vec<_> = proof.iter().take(20).map(|entry| json!({
-            "card_id":entry.card,"role":if entry.card == target { "target" } else { "parent" }
-        })).collect();
+        let mut observation = self.observation.take().unwrap();
+        observation.hash.update(b"]");
+        if let Some(cards) = observation.completion_cards.as_mut() {
+            cards.push(b']');
+        }
+        self.allocated.extend(observation.allocated);
+        Rc::get_mut(&mut self.prefix).unwrap().append(&mut observation.selected);
+        Ok(Some(Update {
+            id: goal.id,
+            state: "pending",
+            summary: json!({
+                "remaining":observation.remaining,"next":observation.next,
+                "prefix":observation.completion_cards.is_some(),
+                "proof_fingerprint":observation.hash.finalize().to_hex().to_string(),
+                "reason":observation.reason,
+                "completion_basis": {"authoring":self.basis.authoring,
+                    "introduction_reset":self.basis.introduction_reset,
+                    "schedule_floor":self.schedule_floor},
+            }),
+            completion_cards: observation.completion_cards,
+        }))
+    }
+}
+
+struct Observation {
+    entries: VecDeque<Proof>,
+    remaining: usize,
+    hash: blake3::Hasher,
+    completion_cards: Option<Vec<u8>>,
+    next: Vec<serde_json::Value>,
+    reason: &'static str,
+    allocated: HashSet<String>,
+    selected: Vec<Proof>,
+}
+
+impl Observation {
+    fn new(pass: &Pass, target: &str, proof: Vec<Proof>, zero_allowance: bool) -> Self {
         let first = &proof[0].card;
-        let reason = if self.basis.paused {
+        let reason = if pass.basis.paused {
             "opening_paused"
         } else if zero_allowance {
             "zero_daily_allowance"
-        } else if self.input.limit == 0 {
+        } else if pass.input.limit == 0 {
             "allowance_exhausted"
-        } else if self.input.schedule_held.contains(first) {
+        } else if pass.input.schedule_held.contains(first) {
             "waiting_next_day_schedule_cutoff"
-        } else if self.pinned.contains(first) {
+        } else if pass.pinned.contains(first) {
             "already_active_or_committed"
         } else if first != target {
             "awaiting_parents"
         } else {
             "awaiting_study"
         };
-        let remaining = proof.len();
-        let completion_cards = (remaining > next.len())
-            .then(|| {
-                let cards: Vec<_> = proof.iter().map(|entry| &entry.card).collect();
-                serde_json::to_vec(&cards)
-            })
-            .transpose()?;
-        ensure!(
-            completion_cards
-                .as_ref()
-                .is_none_or(|data| data.len() <= 512 * 1024),
-            "Opening priority witness exceeds its byte budget"
-        );
-        for entry in proof {
-            if self.prefix.len() == self.input.limit {
-                break;
-            }
-            if !self.allocated.contains(&entry.card)
-                && self.input.priority_available.contains_key(&entry.card)
-                && entry
-                    .parents
-                    .iter()
-                    .all(|parent| self.allocated.contains(parent))
-            {
-                self.allocated.insert(entry.card.clone());
-                self.prefix.push(entry);
-            }
+        let next = proof.iter().take(20).map(|entry| json!({
+            "card_id":entry.card,"role":if entry.card == target { "target" } else { "parent" }
+        })).collect();
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"[");
+        Self {
+            remaining: proof.len(),
+            completion_cards: (proof.len() > 20).then(|| vec![b'[']),
+            entries: proof.into(),
+            hash,
+            next,
+            reason,
+            allocated: HashSet::new(),
+            selected: Vec::new(),
         }
-        Ok(Update {
-            id,
-            state: "pending",
-            summary: json!({
-                "remaining":remaining,"next":next,"prefix":remaining>next.len(),
-                "proof_fingerprint":hash.finalize().to_hex().to_string(),"reason":reason,
-                "completion_basis": {"authoring":self.basis.authoring,
-                    "introduction_reset":self.basis.introduction_reset,
-                    "schedule_floor":self.schedule_floor},
-            }),
-            completion_cards,
-        })
     }
 }
 
 /// A progress refresh can change the witness without changing any slot in
 /// the current lane. Preserve that lane if its exact ordered dependencies agree.
-fn same_opening_slots(
-    db: &Connection,
-    day: &Day,
-    clock: &Clock,
-    draft: &Draft,
-    introduced: &HashSet<String>,
-    stopped: impl Fn() -> bool,
-) -> Result<bool> {
-    if day.opening_head == 0 || !day.openings_ready(clock) || draft.source != day.source {
-        return Ok(false);
-    }
-    let mut query = db.prepare_cached(
-        "SELECT card_id,availability_version,parents FROM daily_new
-         WHERE day=?1 AND generation=?2 AND kind='opening' AND committed=0 ORDER BY ordinal",
-    )?;
-    let mut existing = query.query((&day.key, day.opening_head))?;
-    for (selected, availability) in &draft.selected {
-        ensure!(!stopped(), OpeningProjectionExpired);
-        let Some(row) = existing.next()? else {
-            return Ok(false);
-        };
-        let card: String = row.get(0)?;
-        let version: i64 = row.get(1)?;
-        if card != selected.card || version != *availability {
-            return Ok(false);
-        }
-        let parents = serde_json::from_str::<Vec<String>>(&row.get::<_, String>(2)?)?;
-        let pending: HashSet<_> = parents
-            .iter()
-            .filter(|parent| !introduced.contains(*parent))
-            .collect();
-        if pending.len() != selected.waiting_on.len()
-            || selected
-                .waiting_on
-                .iter()
-                .any(|parent| !pending.contains(parent))
-        {
-            return Ok(false);
-        }
-    }
-    Ok(existing.next()?.is_none())
+const COMPARE_SLOT_SQL: &str = "SELECT ordinal,card_id,availability_version,parents FROM daily_new
+ WHERE day=?1 AND generation=?2 AND generation>0 AND kind='opening' AND committed=0
+   AND (ordinal,card_id)>(?3,?4) ORDER BY ordinal,card_id LIMIT 1";
+
+struct SlotComparison {
+    ordinal: i64,
+    card: String,
+    selected: usize,
+    unchanged: Option<bool>,
 }
+
+impl Default for SlotComparison {
+    fn default() -> Self {
+        Self { ordinal: i64::MIN, card: String::new(), selected: 0, unchanged: None }
+    }
+}
+
+impl SlotComparison {
+    async fn resume(
+        &mut self,
+        db: &Connection,
+        day: &Day,
+        clock: &Clock,
+        draft: &Draft,
+        introduced: &HashSet<String>,
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<Option<bool>> {
+        if day.opening_head == 0 || !day.openings_ready(clock) || draft.source != day.source {
+            return Ok(Some(false));
+        }
+        let mut query = db.prepare_cached(COMPARE_SLOT_SQL)?;
+        while !stopped().await {
+            let row = query.query_row((&day.key, day.opening_head, self.ordinal, &self.card), |row|
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?, row.get::<_, String>(3)?))
+            ).optional()?;
+            match (row, draft.selected.get(self.selected)) {
+                (None, None) => return Ok(Some(true)),
+                (Some((ordinal, card, version, parents)), Some((selected, availability)))
+                    if card == selected.card && version == *availability =>
+                {
+                    let parents = serde_json::from_str::<Vec<String>>(&parents)?;
+                    let pending: HashSet<_> = parents.iter()
+                        .filter(|parent| !introduced.contains(*parent)).collect();
+                    if pending.len() != selected.waiting_on.len()
+                        || selected.waiting_on.iter().any(|parent| !pending.contains(parent))
+                    {
+                        return Ok(Some(false));
+                    }
+                    self.ordinal = ordinal;
+                    self.card = card;
+                    self.selected += 1;
+                }
+                _ => return Ok(Some(false)),
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static STAGE_EXPIRY_FIXTURE: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(super) static FINAL_WRITER_FIXTURE: std::cell::RefCell<Option<Arc<std::sync::atomic::AtomicUsize>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn holds_unrelated_writer_submissions() -> bool {
+    FINAL_WRITER_FIXTURE.with(|slot| slot.borrow().as_ref().is_some_and(|fixture| {
+        // A submission sweeps cancelled claims. Isolate the held interval
+        // so this test exercises a retry before that normal mailbox sweep.
+        (1..=3).contains(&fixture.load(std::sync::atomic::Ordering::SeqCst))
+    }))
+}
+
+type DraftWork = Pin<Box<dyn Future<Output = (Vec<String>, Draft)>>>;
+
+struct Publication {
+    build: Option<DraftWork>,
+    draft: Option<Arc<Draft>>,
+    comparison: SlotComparison,
+    generation: Option<i64>,
+    slot: usize,
+    dependency_slot: usize,
+    dependency_index: usize,
+    proof_index: usize,
+    payload: Vec<u8>,
+    encoded: bool,
+    prefix_offset: usize,
+    opening_head: i64,
+}
+
+impl Publication {
+    fn new(pass: &mut Pass, day: &Day, clock: &Clock) -> Self {
+        let input = pass.input.clone();
+        let prefix = pass.prefix.clone();
+        let order = pass.base_order.take();
+        let version = clock.openings;
+        let source = if day.fresh {
+            "maia"
+        } else if input.saved_order.is_empty() {
+            "standard"
+        } else {
+            "saved"
+        };
+        let build = Box::pin(async move {
+            // Return control to the worker after a bounded batch without
+            // dropping the draft's selector/candidate cursors.
+            let steps = std::cell::Cell::new(0);
+            let checkpoint = async || {
+                let next = steps.get() + 1;
+                steps.set(next % 32);
+                if next == 32 {
+                    let mut pending = true;
+                    poll_fn(|_| {
+                        if std::mem::take(&mut pending) { Poll::Pending } else { Poll::Ready(()) }
+                    }).await;
+                }
+                false
+            };
+            let order = match order {
+                Some(order) => order,
+                None => input.saved_order_resumable(&checkpoint).await.unwrap(),
+            };
+            let draft = input.draft_resumable(version, &order, source, &prefix, &checkpoint).await.unwrap();
+            (order, draft)
+        });
+        Self {
+            build: Some(build), draft: None, comparison: SlotComparison::default(),
+            generation: None, slot: 0, dependency_slot: 0, dependency_index: 0,
+            proof_index: 0, payload: vec![b'['], encoded: false, prefix_offset: 0,
+            opening_head: day.opening_head,
+        }
+    }
+    async fn stage(
+        &mut self,
+        preparation: Preparation<'_>,
+        day: &Day,
+        basis: &Basis,
+        proof: &[Proof],
+        deadline: Instant,
+        quantum: &Quantum,
+    ) -> Result<bool> {
+        let stopped = || preparation.stopped(deadline);
+        let checkpoint = async || {
+            quantum.checkpoint().await;
+            stopped()
+        };
+        while self.proof_index < proof.len() {
+            if checkpoint().await {
+                return Ok(false);
+            }
+            if self.proof_index != 0 {
+                self.payload.push(b',');
+            }
+            serde_json::to_writer(&mut self.payload, &proof[self.proof_index])?;
+            ensure!(self.payload.len() < super::CAPTURE_BYTES,
+                "Opening priority prefix exceeds its byte budget");
+            self.proof_index += 1;
+        }
+        if !self.encoded {
+            self.payload.push(b']');
+            self.encoded = true;
+        }
+        let use_slots = !self.comparison.unchanged.unwrap()
+            && (day.opening_limit > usize::from(crate::queue::MAX_DAILY_NEW)
+                || day.opening_head != 0);
+        let chunk_bytes = 32 * 1024;
+        #[cfg(test)]
+        let chunk_bytes = STAGE_EXPIRY_FIXTURE.with(|slot| {
+            if slot.borrow().is_some() { 64 } else { chunk_bytes }
+        });
+        let use_prefix = self.payload.len() > chunk_bytes;
+        if !use_slots && !use_prefix {
+            return Ok(true);
+        }
+        if checkpoint().await {
+            return Ok(false);
+        }
+        let generation = match self.generation {
+            Some(value) => value,
+            None => {
+                let mut allocate = stage_allocation(day.key.clone(), "opening");
+                let basis = basis.clone();
+                let head = day.opening_head;
+                let fresh = day.fresh;
+                let generation = preparation.write_resumable(deadline, move |db| {
+                    ensure!(publication_current(db, &basis, head, fresh)?, PublicationStale);
+                    allocate(db)
+                }).await?;
+                if use_slots {
+                    // Attach the inactive generation before a final writer
+                    // proposal can share this draft, even if it later expires.
+                    Arc::get_mut(self.draft.as_mut().unwrap())
+                        .context("Opening draft was shared before staging")?
+                        .staged = Some(generation);
+                }
+                self.generation = Some(generation);
+                generation
+            }
+        };
+        if use_slots {
+            let draft = self.draft.as_ref().unwrap().clone();
+            while self.slot < draft.selected.len() {
+                if checkpoint().await {
+                    return Ok(false);
+                }
+                let offset = self.slot;
+                let end = (offset + BATCH - 1).min(draft.selected.len());
+                let batch = draft.selected[offset..end].to_vec();
+                let key = day.key.clone();
+                self.stage_write(preparation, day, basis, deadline, move |db| {
+                    insert_slots(db, &key, "opening", generation, offset, &batch)
+                }).await?;
+                self.slot = end;
+            }
+            while self.dependency_slot < draft.selected.len() {
+                if checkpoint().await {
+                    return Ok(false);
+                }
+                let mut child = self.dependency_slot;
+                let mut edge = self.dependency_index;
+                let mut batch = Vec::new();
+                for _ in 0..BATCH {
+                    let Some((slot, _)) = draft.selected.get(child) else { break; };
+                    if let Some(parent) = slot.waiting_on.get(edge) {
+                        batch.push((parent.clone(), slot.card.clone()));
+                        edge += 1;
+                    } else {
+                        child += 1;
+                        edge = 0;
+                    }
+                }
+                if !batch.is_empty() {
+                    self.stage_write(preparation, day, basis, deadline, move |db| {
+                        let mut insert = db.prepare_cached("INSERT INTO daily_new_parent VALUES(?1,?2,?3)")?;
+                        for (parent, child) in &batch {
+                            insert.execute((generation, parent, child))?;
+                        }
+                        Ok(())
+                    }).await?;
+                }
+                self.dependency_slot = child;
+                self.dependency_index = edge;
+            }
+        }
+        while use_prefix && self.prefix_offset < self.payload.len() {
+            #[cfg(test)]
+            if STAGE_EXPIRY_FIXTURE.with(|slot| slot.borrow().is_some()) {
+                std::thread::sleep(Duration::from_millis(125));
+            }
+            if checkpoint().await {
+                #[cfg(test)]
+                STAGE_EXPIRY_FIXTURE.with(|slot| {
+                    if let Some(expiries) = slot.borrow().as_ref() {
+                        expiries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+                return Ok(false);
+            }
+            let offset = self.prefix_offset;
+            let end = (offset + chunk_bytes).min(self.payload.len());
+            let chunk = self.payload[offset..end].to_vec();
+            self.stage_write(preparation, day, basis, deadline, move |db| {
+                db.execute("INSERT INTO daily_new_prefix VALUES(?1,?2,?3)",
+                    (generation, offset / chunk_bytes, &chunk))?;
+                Ok(())
+            }).await?;
+            self.prefix_offset = end;
+        }
+        Ok(true)
+    }
+
+    async fn stage_write(
+        &self,
+        preparation: Preparation<'_>,
+        day: &Day,
+        basis: &Basis,
+        deadline: Instant,
+        mut write: impl FnMut(&Connection) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let basis = basis.clone();
+        let head = day.opening_head;
+        let fresh = day.fresh;
+        let generation = self.generation.unwrap();
+        preparation.write_resumable(deadline, move |db| {
+            let tx = db.transaction_with_behavior(Immediate)?;
+            ensure!(publication_current(&tx, &basis, head, fresh)?, PublicationStale);
+            let now = chrono::Utc::now().timestamp();
+            let before = tx.total_changes();
+            ensure!(tx.execute("UPDATE daily_new_stage SET expires=?3
+                WHERE generation=?1 AND expires>?2", (generation, now, now + 120))? == 1, PublicationStale);
+            write(&tx)?;
+            ensure!(tx.total_changes() - before <= 128, "Priority opening stage exceeds write bound");
+            tx.commit()?;
+            Ok(())
+        }).await
+    }
+}
+
+#[derive(Debug)]
+struct PublicationStale;
+
+impl std::fmt::Display for PublicationStale {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opening priority publication basis or staging generation expired")
+    }
+}
+
+impl std::error::Error for PublicationStale {}
+
+fn publication_current(db: &Connection, basis: &Basis, head: i64, fresh: bool) -> Result<bool> {
+    Ok(super::day_at(chrono::Utc::now().timestamp())? == basis.day
+        && Basis::current(db)?.as_ref() == Some(basis)
+        && super::day(db, &basis.day)?.is_some_and(|day| day.opening_head == head && day.fresh == fresh))
+}
+
 
 pub(super) async fn turn(
     db: &Connection,
@@ -272,112 +602,158 @@ pub(super) async fn turn(
     let basis = Basis::current(&tx)?.context("Missing opening priority basis")?;
     let reuse = active
         .as_ref()
-        .is_some_and(|pass| pass.basis == basis && pass.fresh_order == day.fresh);
+        .is_some_and(|pass| pass.basis == basis && pass.fresh_order == day.fresh
+            && pass.publication.as_ref().is_none_or(|publication| publication.opening_head == day.opening_head));
     if reuse && active.as_ref().is_some_and(|pass| pass.done) {
         return Ok(false);
     }
-    let unfinished = reuse
-        && active
-            .as_ref()
-            .is_some_and(|pass| !pass.roots.is_empty() || !pass.pending_updates.is_empty());
-    let page = if unfinished {
-        None
-    } else {
-        Some(goals::roots(
-            &tx,
-            if reuse {
-                active.as_ref().unwrap().cursor
-            } else {
-                0
-            },
-        )?)
-    };
-    let capture = if reuse {
-        None
-    } else {
-        Some((
-            capture_opening_rows(&tx, &day, &clock, &checkpoint, quantum).await?,
-            goals::published_prefix(&tx, &basis)?,
-            goals::compatible_frontier(&tx, &basis)?.unwrap_or_default(),
-        ))
-    };
-    tx.commit()?;
-
-    if let Some((rows, published, through)) = capture {
-        *active = Some(Pass::new(
+    if !reuse {
+        let rows = capture_opening_rows(&tx, &day, &clock, &checkpoint, quantum).await?;
+        let through = goals::compatible_frontier(&tx, &basis)?.unwrap_or_default();
+        let mut pass = Pass::new(
             basis.clone(),
             rows.compile_resumable(&checkpoint, stopped).await?,
             day.fresh,
             clock.sequence,
-            published,
+            None,
             through,
-        ));
+        );
+        pass.prefix_scan = Some(PrefixScan::default());
+        *active = Some(pass);
     }
     let pass = active.as_mut().unwrap();
-    let exhausted = page.as_ref().is_some_and(Vec::is_empty);
-    if let Some(page) = page {
+    if let Some(scan) = pass.prefix_scan.as_mut() {
+        let Some(published) = scan.resume(&tx, &basis, &checkpoint).await? else {
+            return Ok(true);
+        };
+        pass.published = published.map(|entries| entries.len());
+        pass.prefix_scan = None;
+    }
+    if pass.publication.is_none() && pass.roots.is_empty() && pass.pending_updates.is_empty() {
+        let Some(page) = pass.root_scan.resume(&tx, pass.cursor, &checkpoint).await? else {
+            return Ok(true);
+        };
+        pass.exhausted = page.is_empty();
         pass.roots = page.into();
     }
-    if pass.pending_updates.is_empty() {
-        pass.pending_updates = pass.advance(stopped, quantum, day.opening_limit == 0).await?;
+    tx.commit()?;
+    if pass.publication.is_none() && pass.pending_updates.is_empty() {
+        match pass.advance(stopped, quantum, day.opening_limit == 0).await {
+            Ok(updates) => pass.pending_updates = updates,
+            Err(error) => {
+                *active = None;
+                return Err(error);
+            }
+        }
     }
     if stopped() {
         return Ok(true);
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let write_deadline = || Instant::now() + Duration::from_secs(2);
     // Save the completion proof before Study can consume newly published slots.
-    if !save_updates(preparation, &basis, &pass.pending_updates, deadline).await? {
+    if !save_updates_from(preparation, &basis, &pass.pending_updates, &mut pass.update_cursor, write_deadline()).await? {
         *active = None;
         return Ok(true);
     }
     pass.pending_updates.clear();
+    pass.update_cursor = 0;
     // A newer commitment snapshot can lose the exact proof stamp without
     // invalidating the lane's order. Revisit the covered goals before a
     // partial reconstruction is allowed to replace their selected slots.
-    if pass.published.is_none() && pass.cursor < pass.published_through && !exhausted {
+    if pass.published.is_none() && pass.cursor < pass.published_through && !pass.exhausted {
         return Ok(true);
     }
     // Reconstructing after restart or a fresh rank must never replace a valid
     // later-page prefix with a shorter locally recomputed prefix.
     if pass
         .published
-        .as_ref()
-        .is_none_or(|old| old.len() < pass.prefix.len())
+        .is_none_or(|old| old < pass.prefix.len())
     {
-        if pass.base_order(&checkpoint).await.is_none() {
-            return Ok(true);
+        if pass.publication.is_none() {
+            pass.publication = Some(Publication::new(pass, &day, &clock));
         }
-        let source = if day.fresh {
-            "maia"
-        } else if pass.input.saved_order.is_empty() {
-            "standard"
-        } else {
-            "saved"
-        };
-        let Some(mut draft) = pass.input.draft_resumable(
-            clock.openings,
-            pass.base_order.as_deref().unwrap(),
-            source,
-            &pass.prefix,
-            &checkpoint,
-        ).await else {
-            return Ok(true);
-        };
+        let publication = pass.publication.as_mut().unwrap();
+        if let Some(build) = publication.build.as_mut() {
+            while !checkpoint().await {
+                match build.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                    Poll::Pending => continue,
+                    Poll::Ready((order, draft)) => {
+                        pass.base_order = Some(order);
+                        publication.draft = Some(Arc::new(draft));
+                        break;
+                    }
+                }
+            }
+            if publication.draft.is_none() {
+                return Ok(true);
+            }
+            publication.build = None;
+        }
+        if publication.comparison.unchanged.is_none() {
+            let result = publication.comparison.resume(
+                db, &day, &clock, publication.draft.as_ref().unwrap(),
+                &pass.input.introduced, &checkpoint,
+            ).await?;
+            if result.is_none() {
+                return Ok(true);
+            }
+            publication.comparison.unchanged = result;
+        }
+        let unchanged = publication.comparison.unchanged.unwrap();
+        #[cfg(test)]
+        if FINAL_WRITER_FIXTURE.with(|slot| slot.borrow().as_ref().is_some_and(|fixture|
+            fixture.load(std::sync::atomic::Ordering::SeqCst) == 3
+        )) {
+            assert!(Arc::strong_count(publication.draft.as_ref().unwrap()) > 1,
+                "Expired writer callback did not hold the staged draft at retry");
+        }
+        match publication.stage(preparation, &day, &basis, &pass.prefix, read_deadline, quantum).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(true),
+            Err(error) if error.is::<PublicationStale>() => {
+                *active = None;
+                return Ok(true);
+            }
+            Err(error) => return Err(error),
+        }
         if stopped() {
             return Ok(true);
         }
-        let unchanged =
-            same_opening_slots(db, &day, &clock, &draft, &pass.input.introduced, stopped)?;
-        if !unchanged {
-            stage_if_needed(preparation, &day, &mut draft, read_deadline, true).await?;
+        #[cfg(test)]
+        let final_fixture = FINAL_WRITER_FIXTURE.with(|slot| slot.borrow().clone());
+        #[cfg(test)]
+        if let Some(fixture) = &final_fixture {
+            use std::sync::atomic::Ordering::SeqCst;
+            let _ = fixture.compare_exchange(0, 1, SeqCst, SeqCst);
+            let _ = fixture.compare_exchange(3, 4, SeqCst, SeqCst);
+            while fixture.load(SeqCst) == 1 {
+                if preparation.stopped(read_deadline) {
+                    return Ok(true);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
         }
-        let (inline, generation) =
-            prepare_prefix(preparation, &day, draft.staged, &pass.prefix, read_deadline).await?;
+        let (inline, generation) = if publication.prefix_offset == 0 {
+            (String::from_utf8(publication.payload.clone())?, 0)
+        } else {
+            ("[]".into(), publication.generation.unwrap())
+        };
+        let draft = publication.draft.as_ref().unwrap().clone();
         let draft_version = draft.version;
+        let stage = publication.generation;
         let draft = (!unchanged).then_some(draft);
         let published_basis = basis.clone();
         let through = pass.cursor.max(pass.published_through);
-        if !preparation.write_resumable(deadline, move |db| {
+        let final_deadline = write_deadline();
+        #[cfg(test)]
+        let final_deadline = if final_fixture.as_ref().is_some_and(|fixture| {
+            fixture.load(std::sync::atomic::Ordering::SeqCst) == 2
+        }) {
+            Instant::now() + Duration::from_millis(100)
+        } else {
+            final_deadline
+        };
+        let outcome = preparation.write_resumable(final_deadline, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             if super::day_at(chrono::Utc::now().timestamp())? != day.key
                 || Basis::current(&tx)?.as_ref() != Some(&published_basis)
@@ -388,6 +764,15 @@ pub(super) async fn turn(
                 })
             {
                 return Ok(false);
+            }
+            if let Some(stage) = stage {
+                let live: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM daily_new_stage WHERE generation=?1 AND expires>?2)",
+                    (stage, chrono::Utc::now().timestamp()), |row| row.get(0),
+                )?;
+                if !live {
+                    return Ok(false);
+                }
             }
             let before = tx.total_changes();
             if let Some(draft) = &draft
@@ -402,15 +787,24 @@ pub(super) async fn turn(
             );
             tx.commit()?;
             Ok(true)
-        }).await? {
+        }).await;
+        #[cfg(test)]
+        if let Some(fixture) = &final_fixture
+            && outcome.as_ref().is_err_and(|error| error.is::<crate::writer::Unavailable>())
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let _ = fixture.compare_exchange(2, 3, SeqCst, SeqCst);
+        }
+        if !outcome? {
             *active = None;
             return Ok(true);
         }
-        pass.published = Some(pass.prefix.clone());
+        pass.publication = None;
+        pass.published = Some(pass.prefix.len());
         pass.published_through = through;
     } else if pass.cursor > pass.published_through {
         let through = pass.cursor;
-        if !preparation.write_resumable(deadline, move |db| {
+        if !preparation.write_resumable(write_deadline(), move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             if Basis::current(&tx)?.as_ref() != Some(&basis) {
                 return Ok(false);
@@ -424,7 +818,7 @@ pub(super) async fn turn(
         }
         pass.published_through = through;
     }
-    pass.done = exhausted;
+    pass.done = pass.exhausted;
     Ok(true)
 }
 
@@ -434,8 +828,18 @@ pub(super) async fn save_updates(
     updates: &[Update],
     deadline: Instant,
 ) -> Result<bool> {
-    let mut remaining = updates;
-    while !remaining.is_empty() {
+    save_updates_from(preparation, basis, updates, &mut 0, deadline).await
+}
+
+async fn save_updates_from(
+    preparation: Preparation<'_>,
+    basis: &Basis,
+    updates: &[Update],
+    cursor: &mut usize,
+    deadline: Instant,
+) -> Result<bool> {
+    while *cursor < updates.len() {
+        let remaining = &updates[*cursor..];
         let mut bytes = 0;
         let count = remaining
             .iter()
@@ -463,7 +867,7 @@ pub(super) async fn save_updates(
         }).await? {
             return Ok(false);
         }
-        remaining = &remaining[count..];
+        *cursor += count;
     }
     Ok(true)
 }
@@ -474,12 +878,22 @@ pub(super) async fn prepare_prefix(
     staged: Option<i64>,
     prefix: &[Proof],
     deadline: Instant,
+    quantum: &Quantum,
 ) -> Result<(String, i64)> {
-    let payload = serde_json::to_vec(prefix)?;
-    ensure!(
-        payload.len() <= super::CAPTURE_BYTES,
-        "Opening priority prefix exceeds its byte budget"
-    );
+    let mut payload = vec![b'['];
+    for (index, proof) in prefix.iter().enumerate() {
+        quantum.checkpoint().await;
+        ensure!(!preparation.stopped(deadline), OpeningProjectionExpired);
+        if index != 0 {
+            payload.push(b',');
+        }
+        serde_json::to_writer(&mut payload, proof)?;
+        ensure!(
+            payload.len() < super::CAPTURE_BYTES,
+            "Opening priority prefix exceeds its byte budget"
+        );
+    }
+    payload.push(b']');
     if payload.len() <= 32 * 1024 {
         return Ok((String::from_utf8(payload)?, 0));
     }
@@ -529,7 +943,7 @@ pub(super) async fn extended_draft(
     let mut update_bytes = 0;
     while clock.priority != 0 && pass.prefix.len() < pass.input.limit {
         ensure!(!stopped(), OpeningProjectionExpired);
-        pass.roots = goals::roots(db, pass.cursor)?.into();
+        pass.roots = goals::roots_resumable(db, pass.cursor, &checkpoint).await?.into();
         if pass.roots.is_empty() {
             break;
         }
@@ -561,9 +975,195 @@ pub(super) async fn extended_draft(
         .context(OpeningProjectionExpired)?;
     Ok(Extension {
         draft,
-        prefix: pass.prefix,
+        prefix: Rc::try_unwrap(pass.prefix).unwrap(),
         through: pass.cursor,
         basis,
         updates,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[tokio::test]
+    async fn waiting_priority_slot_comparison_seeks_by_ordinal_on_fresh_and_upgraded_databases() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let files = tempfile::tempdir()?;
+        for upgraded in [false, true] {
+            let path = files.path().join(if upgraded { "prior.sqlite3" } else { "fresh.sqlite3" });
+            if upgraded {
+                let predecessor = crate::Database::predecessor(&path, 81)?;
+                predecessor.execute_batch(
+                    "CREATE INDEX daily_new_priority_ordinal ON daily_new(card_id);",
+                )?;
+                drop(predecessor);
+                ensure!(crate::Database::migrate_games(&path).is_err(), "Expected index setup failure");
+                let predecessor = Connection::open(&path)?;
+                assert_eq!(crate::Database::version(&predecessor)?, 81);
+                ensure!(!predecessor.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='game_payload_migration')",
+                    [], |row| row.get::<_, bool>(0),
+                )?);
+                predecessor.execute_batch("DROP INDEX daily_new_priority_ordinal")?;
+                drop(predecessor);
+                crate::Database::migrate_games(&path)?;
+            }
+            let mut db = crate::Database::init(&path)?;
+            let now = chrono::Utc::now().timestamp();
+            let key = super::super::day_at(now)?;
+            super::super::open_day(&mut db, &key, now)?;
+            let clock = super::super::clock(&db)?;
+            db.execute("UPDATE daily_day SET opening_new_head=99,openings_version=?2,opening_order='standard'
+                WHERE day=?1", (&key, clock.openings))?;
+            let day = super::super::day(&db, &key)?.context("Missing Study day")?;
+            let seed = |first: usize, last: usize, fixed_ordinal: Option<usize>| -> Result<()> {
+                db.execute(
+                    "WITH RECURSIVE ids(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM ids WHERE i<?2)
+                     INSERT INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,answer_version)
+                     SELECT 'comparison-'||i,'opening','Waiting','white','','position-'||i,'[]','fixture','v' FROM ids",
+                    (first, last),
+                )?;
+                db.execute(
+                    "WITH RECURSIVE ids(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM ids WHERE i<?2)
+                     INSERT INTO daily_new SELECT ?3,'comparison-'||i,'opening',coalesce(?4,i),1,
+                         '[\"parent\"]',1,0,99 FROM ids",
+                    (first, last, &key, fixed_ordinal),
+                )?;
+                Ok(())
+            };
+            seed(5000, 5001, Some(5000))?;
+            let draft = Draft {
+                selected: (5000..=5001).map(|index| (super::super::Selection {
+                    card: format!("comparison-{index}"), waiting_on: vec!["parent".into()],
+                }, 1)).collect(),
+                kind: "opening", version: clock.openings, source: "standard",
+                priority: clock.priority, staged: None,
+            };
+            if upgraded {
+                db.execute(
+                    "INSERT INTO daily_new
+                     SELECT day,card_id,kind,ordinal,availability_version,parents,waiting,committed,0
+                     FROM daily_new WHERE day=?1 AND generation=99",
+                    [&key],
+                )?;
+                db.execute("UPDATE daily_day SET opening_new_head=0 WHERE day=?1", [&key])?;
+                let legacy = crate::Database::read(&path)?;
+                let retained = super::super::day(&legacy, &key)?.context("Missing retained Study day")?;
+                assert_eq!(retained.opening_head, 0);
+                assert!(retained.openings_ready(&clock));
+                legacy.authorizer(Some(|event: AuthContext<'_>| match event.action {
+                    AuthAction::Read { table_name: "daily_new", .. } => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }));
+                assert_eq!(SlotComparison::default()
+                    .resume(&legacy, &retained, &clock, &draft, &HashSet::new(), &async || false)
+                    .await?, Some(false));
+                db.execute("UPDATE daily_day SET opening_new_head=99 WHERE day=?1", [&key])?;
+            }
+            let measure = async || -> Result<usize> {
+                let mut scan = SlotComparison { ordinal: 4999, ..SlotComparison::default() };
+                let calls = Arc::new(AtomicUsize::new(0));
+                let meter = calls.clone();
+                db.progress_handler(1, Some(move || { meter.fetch_add(1, Relaxed); false }));
+                let result = scan.resume(&db, &day, &clock, &draft, &HashSet::new(), &async || false).await;
+                db.progress_handler(0, None::<fn() -> bool>);
+                assert_eq!(result?, Some(true));
+                assert_eq!(scan.selected, 2);
+                Ok(calls.load(Relaxed))
+            };
+            let initial = measure().await?;
+            seed(0, 2047, None)?;
+            let grown = measure().await?;
+            eprintln!("{} waiting slot comparison VM: {initial} to {grown}",
+                if upgraded { "Upgraded" } else { "Fresh" });
+            ensure!(grown <= initial + 40 && grown <= 250, "Waiting slot comparison grew with unrelated rows");
+            let plan = db.prepare(&format!("EXPLAIN QUERY PLAN {COMPARE_SLOT_SQL}"))?
+                .query_map((&key, 99, 4999, ""), |row| row.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ensure!(plan.iter().any(|step| step.contains("daily_new_priority_ordinal")), "{plan:?}");
+            ensure!(plan.iter().all(|step| !step.contains("TEMP B-TREE")), "{plan:?}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn published_priority_prefix_resumes_chunks_and_json_tokens_across_deadlines() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&files.path().join("prefix.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let key = super::super::day_at(now)?;
+        super::super::open_day(&mut db, &key, now)?;
+        let basis = Basis::current(&db)?.context("Missing priority basis")?;
+        let generation = stage_allocation(key, "opening")(&mut db)?;
+        let expected = vec![Proof { card: "quoted \" and ☃".into(), parents: vec!["required".into()] }; 6];
+        for (ordinal, chunk) in serde_json::to_vec(&expected)?.chunks(7).enumerate() {
+            db.execute("INSERT INTO daily_new_prefix VALUES(?1,?2,?3)", (generation, ordinal, chunk))?;
+        }
+        goals::publish_prefix(&db, &basis, "[]", generation, 3)?;
+        let mut scan = PrefixScan::default();
+        for round in 0..100 {
+            let work = Cell::new(0);
+            let tx = db.unchecked_transaction()?;
+            assert_eq!(Basis::current(&tx)?.as_ref(), Some(&basis));
+            let result = scan.resume(&tx, &basis, &async || {
+                work.set(work.get() + 1);
+                work.get() > 3
+            }).await?;
+            tx.commit()?;
+            if let Some(prefix) = result {
+                assert!(round > 2);
+                assert_eq!(prefix, Some(expected));
+                return Ok(());
+            }
+        }
+        anyhow::bail!("The retained prefix failed to advance across read deadlines");
+    }
+
+    #[tokio::test]
+    async fn solved_priority_proof_keeps_partial_observation_private_across_deadlines() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&files.path().join("proof.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let key = super::super::day_at(now)?;
+        super::super::open_day(&mut db, &key, now)?;
+        let day = super::super::day(&db, &key)?.context("Missing Study day")?;
+        let clock = super::super::clock(&db)?;
+        let input = super::super::openings(&db, &day, &clock)?;
+        let basis = Basis::current(&db)?.context("Missing priority basis")?;
+        let mut pass = Pass::new(basis, input, day.fresh, clock.sequence, None, 0);
+        let proof: Vec<_> = (0..25).map(|index| Proof {
+            card: format!("proof-{index}"),
+            parents: (index != 0).then(|| format!("proof-{}", index - 1)).into_iter().collect(),
+        }).collect();
+        Rc::get_mut(&mut pass.input).unwrap().limit = proof.len();
+        for entry in &proof {
+            Rc::get_mut(&mut pass.input).unwrap().priority_available.insert(entry.card.clone(), 1);
+        }
+        let target = proof.last().unwrap().card.clone();
+        let expected_hash = blake3::hash(&serde_json::to_vec(&proof)?).to_hex().to_string();
+        let expected_cards = serde_json::to_vec(&proof.iter().map(|entry| &entry.card).collect::<Vec<_>>())?;
+        pass.roots.push_back(Goal { id: 7, target: target.clone(), current: true, witnessed: false });
+        pass.observation = Some(Observation::new(&pass, &target, proof.clone(), false));
+        let quantum = Quantum::default();
+        for _ in 0..3 {
+            let work = Cell::new(0);
+            let updates = pass.advance(|| { work.set(work.get() + 1); work.get() > 7 }, &quantum, false).await?;
+            assert!(updates.is_empty());
+            assert!(pass.prefix.is_empty());
+            assert_eq!(pass.cursor, 0);
+        }
+        let updates = pass.advance(|| false, &quantum, false).await?;
+        let [update] = updates.as_slice() else {
+            anyhow::bail!("Expected one completed observation");
+        };
+        assert_eq!(update.summary["proof_fingerprint"], expected_hash);
+        assert_eq!(update.completion_cards.as_deref(), Some(expected_cards.as_slice()));
+        assert_eq!(*pass.prefix, proof);
+        assert_eq!(pass.cursor, 7);
+        Ok(())
+    }
 }

@@ -2407,7 +2407,14 @@ async fn turn_controlled(
 ) -> Result<bool> {
     let key = day_at(now)?;
     let deadline = Instant::now() + Duration::from_secs(60);
-    let read_deadline = Instant::now() + READ_BUDGET;
+    let read_budget = READ_BUDGET;
+    #[cfg(test)]
+    let read_budget = if matches!(lane, Lane::Openings) {
+        crate::opening_priority::PRIORITY_TEST_BUDGET.with(|budget| budget.get().unwrap_or(read_budget))
+    } else {
+        read_budget
+    };
+    let read_deadline = Instant::now() + read_budget;
     if matches!(lane, Lane::Cleanup) {
         reclaim_preparation(preparation, key, now, old_day_after).await;
         return Ok(false);
@@ -2630,6 +2637,10 @@ pub fn run(
         for index in 0..lanes.len() {
             let position = (offset + index) % lanes.len();
             let (lane, retry, active) = &mut lanes[position];
+            #[cfg(test)]
+            if !matches!(lane, Lane::Openings) && priority::holds_unrelated_writer_submissions() {
+                continue;
+            }
             if active.is_none() {
                 if *shutdown.borrow() || Instant::now() < *retry {
                     continue;
@@ -3768,6 +3779,309 @@ mod tests {
             }).await.context("The opening lane did not finish from its fresh basis")??;
             ensure!(steps.load(SeqCst) == 150, "the slow lane did not finish all fixture steps");
             Ok::<_, anyhow::Error>(())
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        writer.close();
+        verify
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_rotates_tactics_and_order_during_retained_priority_proof() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("priority-proof-fairness.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        save_test_opening(&db, "Priority opening", "e2e4")?;
+        tactic(&db, "independent-tactic", None)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        open_day(&mut db, &key, now)?;
+        let current = day(&db, &key)?.context("Missing Study day")?;
+        let basis = clock(&db)?;
+        prepare_test_due(&mut db, &current, &basis)?;
+        let (card, epoch): (String, i64) = db.query_row(
+            "SELECT card,epoch FROM current_opening_catalog_reply",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let (goal, _) = crate::opening_priority::join(&db, &card, epoch)?;
+        db.execute(
+            "INSERT INTO opening_priority_introduction
+             SELECT ?1,authoring,introduction_reset,1 FROM daily_clock",
+            [&card],
+        )?;
+        db.execute(
+            "UPDATE opening_priority SET summary=(
+                SELECT json_object('completion_basis',json_object('authoring',authoring,
+                    'introduction_reset',introduction_reset,'schedule_floor',0)) FROM daily_clock
+             ), completion_cards=?2 WHERE id=?1",
+            (goal, serde_json::to_vec(&vec![card; 150])?),
+        )?;
+
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let steps = Arc::new(AtomicUsize::new(0));
+        let worker = tokio::task::spawn_blocking({
+            let fixture = steps.clone();
+            let writer = writer.clone();
+            let path = path.clone();
+            move || {
+                crate::opening_priority::PRIORITY_PROOF_FIXTURE.with(|slot| slot.replace(Some(fixture)));
+                let outcome = run(&path, writer, shutdown);
+                crate::opening_priority::PRIORITY_PROOF_FIXTURE.with(|slot| slot.replace(None));
+                outcome
+            }
+        });
+        let verify = async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while steps.load(SeqCst) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.context("The retained opening priority proof was not read")?;
+            let (old_openings, revision) = writer.foreground(|db| {
+                let old_openings = clock(db)?.openings;
+                save_test_opening(db, "Fresh opening basis", "d2d4")?;
+                db.execute("UPDATE daily_day SET tactics_version=NULL", [])?;
+                let revision: i64 = db.query_row(
+                    "UPDATE study_order_state SET revision=revision+1 RETURNING revision",
+                    [],
+                    |row| row.get(0),
+                )?;
+                Ok((old_openings, revision))
+            }).await?;
+            let started = Instant::now();
+            let during = tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let current = day(&read, &key)?.context("Missing Study day")?;
+                    ensure!(current.openings != Some(old_openings), "A stale opening proof published");
+                    let published: bool = read.query_row(
+                        "SELECT basis>=?1 FROM study_order_state WHERE singleton=1",
+                        [revision],
+                        |row| Ok(row.get::<_, Option<bool>>(0)?.unwrap_or(false)),
+                    )?;
+                    if current.tactics == Some(clock(&read)?.tactics)
+                        && published
+                        && matches!(order::head(&read, &key), Ok(Some(entry)) if entry.card == "independent-tactic")
+                    {
+                        break Ok::<_, anyhow::Error>(steps.load(SeqCst));
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.context("Tactics and Order did not advance within one second of priority proof validation")??;
+            ensure!((1..150).contains(&during), "Tactics and Order waited for priority proof validation");
+            eprintln!("Tactics and Order advanced in {:?} during priority proof row {during}/150", started.elapsed());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let current = day(&read, &key)?.context("Missing Study day")?;
+                    ensure!(current.openings != Some(old_openings), "A stale opening proof published");
+                    if current.openings_ready(&clock(&read)?) {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.context("The opening lane did not publish its fresh basis")??;
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        writer.close();
+        verify
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_resumes_retained_priority_witness_across_deadlines() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("priority-proof-resume.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        save_test_opening(&db, "Retained priority goal", "e2e4")?;
+        while !queue_store::seed_batch(&mut db)? {}
+        open_day(&mut db, &key, now)?;
+        let current = day(&db, &key)?.context("Missing Study day")?;
+        let initial = clock(&db)?;
+        prepare_test_due(&mut db, &current, &initial)?;
+        let (card, epoch): (String, i64) = db.query_row(
+            "SELECT card,epoch FROM current_opening_catalog_reply", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let (goal, _) = crate::opening_priority::join(&db, &card, epoch)?;
+        let basis = crate::opening_priority::Basis::current(&db)?.context("Missing priority basis")?;
+        db.execute(
+            "INSERT INTO opening_priority_introduction
+             SELECT ?1,authoring,introduction_reset,1 FROM daily_clock",
+            [&card],
+        )?;
+        db.execute(
+            "UPDATE opening_priority SET state='pending', summary=(
+                SELECT json_object('completion_basis',json_object('authoring',authoring,
+                    'introduction_reset',introduction_reset,'schedule_floor',0)) FROM daily_clock
+             ), completion_cards=?2 WHERE id=?1",
+            (goal, serde_json::to_vec(&vec![card; 100])?),
+        )?;
+
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let steps = Arc::new(AtomicUsize::new(0));
+        let deadlines = Arc::new(AtomicUsize::new(0));
+        let worker = tokio::task::spawn_blocking({
+            let fixture = steps.clone();
+            let expiries = deadlines.clone();
+            let writer = writer.clone();
+            let path = path.clone();
+            move || {
+                crate::opening_priority::PRIORITY_PROOF_FIXTURE.with(|slot| slot.replace(Some(fixture)));
+                crate::opening_priority::PRIORITY_TEST_BUDGET.with(|slot| slot.set(Some(Duration::from_millis(500))));
+                crate::opening_priority::PRIORITY_TEST_EXPIRIES.with(|slot| slot.replace(Some(expiries)));
+                run(&path, writer, shutdown)
+            }
+        });
+        let verify = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    ensure!(crate::opening_priority::Basis::current(&read)?.as_ref() == Some(&basis));
+                    let state: String = read.query_row(
+                        "SELECT state FROM opening_priority WHERE id=?1", [goal], |row| row.get(0),
+                    )?;
+                    if state == "fulfilled" {
+                        ensure!(deadlines.load(SeqCst) >= 2, "The proof did not span multiple deadlines");
+                        ensure!((100..125).contains(&steps.load(SeqCst)), "The proof repeated addressed checks");
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.context("The retained priority witness never completed on its stable basis")?
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        writer.close();
+        verify
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_publishes_priority_head_and_slots_after_staging_deadlines() -> Result<()> {
+        assert_staged_priority_publication(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_worker_retries_priority_publication_while_expired_claim_retains_draft() -> Result<()> {
+        assert_staged_priority_publication(true).await
+    }
+
+    async fn assert_staged_priority_publication(hold_final_writer: bool) -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("priority-publication-resume.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        opening(&db, "Priority staged opening", &["d2d4", "d7d5", "c2c4", "e7e6", "b1c3"])?;
+        while !queue_store::seed_batch(&mut db)? {}
+        let (current, _) = prepare_test_tactic_lanes(&mut db, now)?;
+        db.execute("UPDATE daily_day SET opening_extra=21 WHERE day=?1", [&key])?;
+        let (target, epoch) = db.query_row(
+            "SELECT r.card,r.epoch FROM current_opening_catalog_reply r JOIN cards c ON c.id=r.card
+             WHERE c.answers='[\"b1c3\"]'", [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        let (goal, _) = crate::opening_priority::join(&db, &target, epoch)?;
+        let basis = crate::opening_priority::Basis::current(&db)?.context("Missing priority basis")?;
+
+        let writer = Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let expiries = Arc::new(AtomicUsize::new(0));
+        let final_writer = Arc::new(AtomicUsize::new(0));
+        let worker = tokio::task::spawn_blocking({
+            let fixture = expiries.clone();
+            let final_fixture = final_writer.clone();
+            let writer = writer.clone();
+            let path = path.clone();
+            move || {
+                crate::opening_priority::PRIORITY_TEST_BUDGET.with(|slot| slot.set(Some(Duration::from_millis(420))));
+                priority::STAGE_EXPIRY_FIXTURE.with(|slot| slot.replace(Some(fixture)));
+                if hold_final_writer {
+                    priority::FINAL_WRITER_FIXTURE.with(|slot| slot.replace(Some(final_fixture)));
+                }
+                run(&path, writer, shutdown)
+            }
+        });
+        let verify = async {
+            let mut staged_before_publication = None;
+            if hold_final_writer {
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while final_writer.load(SeqCst) < 1 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.context("The priority stage never reached final admission")?;
+                let staged = Database::read(&path)?;
+                staged_before_publication = Some(staged.query_row(
+                    "SELECT generation FROM daily_new_prefix LIMIT 1", [], |row| row.get::<_, i64>(0),
+                )?);
+                let (entered, waiting) = tokio::sync::oneshot::channel();
+                let (release, gate) = std::sync::mpsc::channel();
+                let held = writer.submit(false, move |_| {
+                    let _ = entered.send(());
+                    gate.recv_timeout(Duration::from_secs(10))?;
+                    Ok(())
+                })?;
+                tokio::time::timeout(Duration::from_secs(5), waiting).await??;
+                final_writer.store(2, SeqCst);
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while final_writer.load(SeqCst) < 4 {
+                        ensure!(!worker.is_finished(), "Priority worker stopped before retrying its expired writer claim");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                }).await.context("Priority did not retry while the expired writer claim remained queued")??;
+                ensure!(day(&staged, &key)?.unwrap().opening_head == current.opening_head);
+                release.send(())?;
+                held.wait().await?;
+            }
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+                    let snapshot = read.unchecked_transaction()?;
+                    let observed = day(&snapshot, &key)?.context("Missing Study day")?;
+                    ensure!(crate::opening_priority::Basis::current(&snapshot)?.as_ref() == Some(&basis));
+                    let (allocated, chunks): (i64, i64) = snapshot.query_row(
+                        "SELECT count(DISTINCT generation),count(*) FROM daily_new_prefix", [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    ensure!(allocated <= 1, "Priority staging abandoned a partially staged generation");
+                    if chunks > 0 && observed.opening_head == current.opening_head {
+                        let generation = snapshot.query_row(
+                            "SELECT generation FROM daily_new_prefix LIMIT 1", [], |row| row.get::<_, i64>(0),
+                        )?;
+                        staged_before_publication = Some(generation);
+                    }
+                    if observed.openings_ready(&clock(&snapshot)?) {
+                        ensure!(expiries.load(SeqCst) >= 2, "Publication did not span multiple staging deadlines");
+                        ensure!(observed.opening_head > 0 && staged_before_publication == Some(observed.opening_head));
+                        let prefix = crate::opening_priority::published_prefix(&snapshot, &basis)?
+                            .context("Missing completed priority projection")?;
+                        ensure!(prefix.len() == 3 && prefix.last().unwrap().card == target);
+                        ensure!(crate::opening_priority::published_through(&snapshot, &basis)? == Some(goal));
+                        let selected: Vec<String> = snapshot.prepare(
+                            "SELECT card_id FROM daily_new WHERE day=?1 AND generation=?2 AND committed=0 ORDER BY ordinal",
+                        )?.query_map((&key, observed.opening_head), |row| row.get(0))?
+                            .collect::<rusqlite::Result<_>>()?;
+                        ensure!(selected == prefix.iter().map(|entry| entry.card.clone()).collect::<Vec<_>>());
+                        if matches!(order::head(&snapshot, &key), Ok(Some(entry)) if entry.card == selected[0]) {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.context("The stable priority projection never published its staged head and slots")?
         }.await;
         stop.send_replace(true);
         worker.await??;

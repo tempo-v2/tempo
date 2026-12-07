@@ -450,6 +450,8 @@ impl Database {
             db.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         }
         if version >= GAME_PAYLOAD_SCHEMA {
+            db.execute_batch(include_str!("priority_slot_ordinal.sql"))?;
+            db.execute_batch(include_str!("coverage_apply_receipt.sql"))?;
             db.execute_batch(include_str!("game_payload_store.sql"))?;
             db.execute("UPDATE game_payload_migration SET ready=1 WHERE singleton=1", [])?;
         }
@@ -714,6 +716,8 @@ impl Database {
                 tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             }
             if version < GAME_PAYLOAD_SCHEMA {
+                tx.execute_batch(include_str!("priority_slot_ordinal.sql"))?;
+                tx.execute_batch(include_str!("coverage_apply_receipt.sql"))?;
                 tx.execute_batch(include_str!("game_payload_store.sql"))?;
             }
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
@@ -832,6 +836,8 @@ impl Database {
         tx.execute_batch(include_str!("opening_miss_authority.sql"))?;
         tx.execute_batch(include_str!("game_upload_receipt.sql"))?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
+        tx.execute_batch(include_str!("priority_slot_ordinal.sql"))?;
+        tx.execute_batch(include_str!("coverage_apply_receipt.sql"))?;
         tx.execute_batch(include_str!("game_payload_store.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;

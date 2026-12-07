@@ -421,10 +421,39 @@ pub fn recorded_lead_in(scan: &Scan, gap: &Gap) -> chess::Route {
     route
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Apply {
     command: String,
     dataset: Option<String>,
+}
+
+static APPLY: Semaphore = Semaphore::const_new(1);
+
+fn apply_receipt(db: &Connection, report: &str, command: &str) -> Result<Option<Value>> {
+    let prior: Option<(String, usize)> = db.query_row(
+        "SELECT report,cards FROM applied_forecast WHERE command=?1",
+        [command],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    prior.map(|(prior, cards)| {
+        ensure!(prior == report, "Apply identity already used");
+        Ok(json!({"id":report,"command":command,"cards":cards}))
+    }).transpose()
+}
+
+fn allow_apply_receipt_reads(db: &Connection) {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        AuthAction::Read { table_name: "metadata", column_name: "dataset" }
+        | AuthAction::Read { table_name: "applied_forecast", column_name: "command" | "report" | "cards" }
+        // Journals predating the dataset field still establish provenance
+        // from the original immutable report identifier and its metadata.
+        | AuthAction::Read { table_name: "coverage_report", column_name: "id" | "request" | "revision" }
+        | AuthAction::Select
+        | AuthAction::Transaction { .. } => Authorization::Allow,
+        _ => Authorization::Deny,
+    }));
 }
 
 pub async fn apply(
@@ -433,17 +462,29 @@ pub async fn apply(
     id: String,
     input: Apply,
 ) -> ApiResult {
-    static APPLY: Semaphore = Semaphore::const_new(1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    if input.command.len() != 36 || !input.command.is_ascii() {
+        return Err(ApiError(anyhow::anyhow!("Invalid apply command")));
+    }
+    let probe_report = id.clone();
+    let probe = input.clone();
+    if let Some(prior) = crate::optional_read::read_value(
+        crate::optional_read::Reader::CoverageApplyReceipt,
+        database.clone(),
+        move |db, _| {
+            allow_apply_receipt_reads(db);
+            let tx = db.transaction()?;
+            check_command_dataset(&tx, probe.dataset.as_deref(), &probe_report)?;
+            apply_receipt(&tx, &probe_report, &probe.command)
+        },
+    ).await.map_err(ApiError)? {
+        return Ok(Json(prior));
+    }
     let permit = APPLY
         .try_acquire()
         .map_err(|_| ApiError(crate::writer::Unavailable.into()))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let reply = crate::dispatch_before(deadline, move || -> Result<Value> {
         let _permit = permit;
-        ensure!(
-            input.command.len() == 36 && input.command.is_ascii(),
-            "Invalid apply command"
-        );
         let shutdown = writer.stopping();
         let stopped = move || std::time::Instant::now() >= deadline || *shutdown.borrow();
         ensure!(!stopped(), crate::writer::Unavailable);
@@ -453,14 +494,8 @@ pub async fn apply(
             db.progress_handler(1000, Some(interrupt));
             let tx = db.transaction()?;
             let dataset = check_command_dataset(&tx, input.dataset.as_deref(), &id)?;
-            let prior: Option<(String, usize)> = tx.query_row(
-                "SELECT a.report,i.card_count FROM applied_forecast a JOIN coverage_rank_input i ON i.report_id=a.report WHERE command=?1",
-                [&input.command],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).optional()?;
-            if let Some((prior, count)) = prior {
-                ensure!(prior == id, "Apply identity already used");
-                return Ok(Err(json!({"id":id,"command":input.command,"cards":count})));
+            if let Some(prior) = apply_receipt(&tx, &id, &input.command)? {
+                return Ok(Err(prior));
             }
             let (scan, revision) = scan_metadata(&tx, &id)?;
             ensure!(scan.variant.is_none(), "Variant coverage does not publish a Study order.");
@@ -472,13 +507,13 @@ pub async fn apply(
             ensure!(serde_json::from_str::<ForecastModel>(&model)?.is_current(), SupersededModel);
             ensure!(self::revision(&tx, &scan.repertoire)? == revision, crate::catalog::Stale);
             let reach: HashMap<String, f64> = serde_json::from_str(&reach)?;
-            let reply = json!({"id":id,"command":input.command,"cards":reach.len()});
+            let cards = reach.len();
             let order = crate::opening_rank::StagedOrder::prepare_until(&tx, &id, &reach, &stopped)?;
             tx.commit()?;
-            Ok::<_, anyhow::Error>(Ok((scan.repertoire, revision, order, reply, dataset)))
+            Ok::<_, anyhow::Error>(Ok((scan.repertoire, revision, order, cards, dataset)))
         })();
         ensure!(!stopped(), crate::writer::Unavailable);
-        let (repertoire, rev, order, reply, dataset) = match prepared? {
+        let (repertoire, rev, order, cards, dataset) = match prepared? {
             Ok(plan) => plan,
             Err(prior) => return Ok(prior),
         };
@@ -486,19 +521,21 @@ pub async fn apply(
         writer.background_until(deadline, move |c| {
             let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             crate::db::check_dataset(&tx, &dataset)?;
+            if let Some(prior) = apply_receipt(&tx, &id, &input.command)? {
+                return Ok(prior);
+            }
             ensure!(
                 revision(&tx, &repertoire)? == rev,
                 crate::catalog::Stale
             );
             staged.publish(&tx)?;
             tx.execute(
-                "INSERT INTO applied_forecast VALUES(?1,?2)",
-                (&input.command, &id),
+                "INSERT INTO applied_forecast(command,report,cards) VALUES(?1,?2,?3)",
+                (&input.command, &id, cards),
             )?;
             tx.commit()?;
-            Ok(())
-        })?;
-        Ok(reply)
+            Ok(json!({"id":id,"command":input.command,"cards":cards}))
+        })
     })
     .await?;
     Ok(Json(reply))
@@ -508,6 +545,45 @@ pub async fn apply(
 mod tests {
     use super::*;
     use axum::{body::to_bytes, response::IntoResponse};
+
+    #[test]
+    fn apply_receipt_migration_preserves_count_and_rejects_inconsistent_sources() -> Result<()> {
+        for (projection, report, expected) in [
+            (None, r#"{"reach":{"a":1.0,"b":0.5}}"#, Some(2)),
+            (Some(2), r#"{"reach":{"a":1.0,"b":0.5}}"#, Some(2)),
+            (Some(3), r#"{"reach":{"a":1.0,"b":0.5}}"#, None),
+            (None, r#"{"reach":{"a":1.0,"a":0.5}}"#, None),
+            (None, r#"{"reach":[]}"#, None),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("coverage-apply-migration.sqlite3");
+            let old = Database::predecessor(&path, 77)?;
+            old.execute(
+                "INSERT INTO coverage_report VALUES ('proof','book',0,'{}',?1)",
+                [report],
+            )?;
+            old.execute("INSERT INTO applied_forecast VALUES ('accepted','proof')", [])?;
+            if let Some(cards) = projection {
+                old.execute("INSERT INTO coverage_rank_input VALUES ('proof','{}',?1)", [cards])?;
+            }
+            drop(old);
+            let migrated = Database::migrate_games(&path);
+            if let Some(cards) = expected {
+                migrated?;
+                let db = Database::init(&path)?;
+                assert_eq!(apply_receipt(&db, "proof", "accepted")?,
+                    Some(json!({"id":"proof","command":"accepted","cards":cards})));
+            } else {
+                assert!(migrated.is_err());
+                let db = Connection::open(&path)?;
+                assert_eq!(Database::version(&db)?, 77);
+                assert_eq!(db.query_row(
+                    "SELECT report FROM applied_forecast WHERE command='accepted'", [], |r| r.get::<_, String>(0),
+                )?, "proof");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn predecessor_report_proves_only_its_original_dataset() -> Result<()> {
@@ -684,7 +760,7 @@ mod tests {
         c.execute("INSERT INTO coverage_rank_input SELECT id,json_extract(report,'$.reach'),1 FROM coverage_report", [])?;
         let accepted = "11111111-1111-4111-8111-111111111111";
         let next = "22222222-2222-4222-8222-222222222222";
-        c.execute("INSERT INTO applied_forecast VALUES (?1,'old')", [accepted])?;
+        c.execute("INSERT INTO applied_forecast VALUES (?1,'old',1)", [accepted])?;
         let dataset = crate::db::dataset(&c)?;
         let wrong = Database::init(&directory.path().join("wrong.sqlite3"))?;
         wrong.execute(
@@ -762,6 +838,26 @@ mod tests {
         assert_eq!(body["code"], "coverage_model_superseded");
         let applied = order("new", next).await.map_err(|error| error.0)?;
         assert_eq!(applied["cards"], 1);
+
+        // Lose the rank projection after the accepted transaction. A real
+        // HTTP replay must recover the addressed receipt even with the
+        // single staging slot held, and must produce no writer changes.
+        let held_apply = APPLY.try_acquire()?;
+        Database::open(&database)?.execute_batch("DROP TABLE coverage_rank_input")?;
+        let writer_changes = |app: &crate::Runtime| app.test_writer().submit(false, |db| Ok(db.total_changes()));
+        let before_replay = writer_changes(&app)?.wait().await?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let routes = crate::router(directory.path(), port, app.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await });
+        let replay = reqwest::Client::builder().timeout(std::time::Duration::from_secs(2)).build()?
+            .post(format!("http://127.0.0.1:{port}/api/coverage/new/apply"))
+            .json(&json!({"command":next,"dataset":dataset}))
+            .send().await;
+        server.abort();
+        assert_eq!(replay?.error_for_status()?.json::<Value>().await?, applied.0);
+        assert_eq!(writer_changes(&app)?.wait().await?, before_replay);
+        drop(held_apply);
 
         let draft = json!({"report":"old","gap":0,"pgn":"1. e4 e5 2. Nf3"});
         let preview = crate::http_analysis::preview_gap_edit(
