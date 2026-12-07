@@ -22,6 +22,10 @@ const BYTES: usize = 32 * 1024 * 1024;
 const BUDGET: Duration = Duration::from_secs(300);
 static SLOT: Semaphore = Semaphore::const_new(1);
 
+pub(crate) async fn drain() {
+    let _physical_worker = SLOT.acquire().await;
+}
+
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScanFailure {
@@ -219,7 +223,29 @@ fn append_card(input: &mut Vec<u8>, card: serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-async fn evaluate(mut command: Command, input: Vec<u8>, life: &Lifetime) -> Result<Vec<u8>> {
+#[cfg(test)]
+pub(crate) struct ProcessFixture {
+    pub path: PathBuf,
+    pub spawned: tokio::sync::oneshot::Sender<u32>,
+    pub reaping: tokio::sync::oneshot::Sender<()>,
+    pub release: tokio::sync::oneshot::Receiver<()>,
+    pub reaped: tokio::sync::oneshot::Sender<()>,
+}
+
+#[cfg(test)]
+static PROCESS_FIXTURE: std::sync::Mutex<Option<ProcessFixture>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn hold_shutdown_reaper(fixture: ProcessFixture) {
+    *PROCESS_FIXTURE.lock().unwrap() = Some(fixture);
+}
+
+async fn evaluate(
+    mut command: Command,
+    input: Vec<u8>,
+    life: &Lifetime,
+    #[cfg(test)] fixture: Option<ProcessFixture>,
+) -> Result<Vec<u8>> {
     life.check()?;
     let mut child = command
         .stdin(Stdio::piped())
@@ -227,6 +253,11 @@ async fn evaluate(mut command: Command, input: Vec<u8>, life: &Lifetime) -> Resu
         .kill_on_drop(true)
         .spawn()
         .context("Maia is unavailable. Check the Tempo host model setup.")?;
+    #[cfg(test)]
+    let held_reap = fixture.map(|fixture| {
+        let _ = fixture.spawned.send(child.id().expect("fixture child started"));
+        (fixture.reaping, fixture.release, fixture.reaped)
+    });
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let exchange = async {
@@ -259,7 +290,19 @@ async fn evaluate(mut command: Command, input: Vec<u8>, life: &Lifetime) -> Resu
     };
     if result.is_err() {
         let _ = child.start_kill();
+        #[cfg(test)]
+        let reaped = if let Some((reaping, release, reaped)) = held_reap {
+            let _ = reaping.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(5), release).await;
+            Some(reaped)
+        } else {
+            None
+        };
         child.wait().await?;
+        #[cfg(test)]
+        if let Some(reaped) = reaped {
+            let _ = reaped.send(());
+        }
     }
     result
 }
@@ -300,7 +343,28 @@ fn run(
     let child_runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let bytes = child_runtime.block_on(evaluate(command, input, &life))?;
+    #[cfg(test)]
+    let fixture = {
+        let mut fixture = PROCESS_FIXTURE.lock().unwrap();
+        if fixture.as_ref().is_some_and(|fixture| fixture.path == database) {
+            fixture.take()
+        } else {
+            None
+        }
+    };
+    #[cfg(test)]
+    let command = if fixture.is_some() {
+        let mut fixture_command = Command::new("/bin/sleep");
+        fixture_command.arg("30");
+        fixture_command
+    } else {
+        command
+    };
+    let bytes = child_runtime.block_on(evaluate(
+        command, input, &life,
+        #[cfg(test)]
+        fixture,
+    ))?;
     life.check()?;
     let forecast: Forecast = serde_json::from_slice(&bytes)?;
     ensure!(forecast.model.is_current(), "Unexpected forecast model");
@@ -836,7 +900,7 @@ mod tests {
             caller,
             shutdown,
         };
-        let error = evaluate(command, vec![0; 1024 * 1024], &life)
+        let error = evaluate(command, vec![0; 1024 * 1024], &life, None)
             .await
             .unwrap_err();
         assert!(matches!(error.downcast_ref(), Some(ScanFailure::Timeout)));

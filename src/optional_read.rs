@@ -99,6 +99,16 @@ pub enum Reader {
     OpeningPatterns,
 }
 
+const LANES: usize = Reader::OpeningPatterns as usize + 1;
+static SLOTS: [Semaphore; LANES] = [const { Semaphore::const_new(1) }; LANES];
+
+pub(crate) async fn drain() {
+    // HTTP delivery and background admission have already stopped.
+    for slot in &SLOTS {
+        let _physical_reader = slot.acquire().await;
+    }
+}
+
 impl Reader {
     fn is_required_study_read(self) -> bool {
         matches!(self, Self::CurrentStudy | Self::ApplicationContext)
@@ -114,8 +124,6 @@ impl Reader {
     }
 
     pub(super) fn slot(self) -> &'static Semaphore {
-        const LANES: usize = Reader::OpeningPatterns as usize + 1;
-        static SLOTS: [Semaphore; LANES] = [const { Semaphore::const_new(1) }; LANES];
         &SLOTS[self as usize]
     }
 

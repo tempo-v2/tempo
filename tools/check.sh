@@ -27,6 +27,10 @@ case "${1:-develop}" in
     check_boundary move_glyph_batch::tests::schema_75_adds_glyphs_and_preserves_focused_study
     check_boundary preview_tests::authored_pgn_import_normalizes_then_uses_the_existing_study_card
     check_boundary preview_tests::preparation_slots_keep_preview_staging_and_commands_independent
+    check_boundary preview_tests::shutdown_retains_database_lock_until_detached_gap_preparation_exits
+    check_boundary preview_tests::shutdown_retains_database_lock_until_detached_coverage_child_is_reaped
+    check_boundary preview_tests::shutdown_retains_database_lock_until_detached_explorer_credential_write_exits
+    check_boundary preview_tests::writer_panic_keeps_service_lock_until_mounted_explorer_credential_write_exits
     check_boundary preview_tests::tactic_preparation_shutdown_reaches_the_parser_before_releasing_its_slot
     check_boundary gap_pgn::tests::correction_stops_inside_its_second_pgn_pass
     check_boundary gap_edit::tests::preview_and_replace_transposed_reply_preserves_history_and_replays

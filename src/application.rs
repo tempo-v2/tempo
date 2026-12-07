@@ -22,6 +22,7 @@ use std::{path::PathBuf, sync::Arc, time::{Duration, Instant}};
 use tokio::sync::Semaphore;
 
 const GAMES_UPLOAD_SLOT_COUNT: u32 = 2;
+const CONTENT_PREPARATION_SLOT_COUNT: u32 = 2;
 
 static LICHESS_CAPTURE: Semaphore = Semaphore::const_new(1);
 
@@ -69,7 +70,7 @@ impl Runtime {
             opening_reply_worker: None,
             opening_patterns: None,
             staging,
-            content_preparation: Arc::new(Semaphore::new(2)),
+            content_preparation: Arc::new(Semaphore::new(CONTENT_PREPARATION_SLOT_COUNT as usize)),
             games_upload_staging: Arc::new(Semaphore::new(GAMES_UPLOAD_SLOT_COUNT as usize)),
             games_upload_receipts: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
@@ -159,6 +160,11 @@ impl Runtime {
             let _receipt = receipts.acquire().await;
             let _staging = slots.acquire_many(GAMES_UPLOAD_SLOT_COUNT).await;
         }
+    }
+
+    pub(super) async fn drain_content_preparation(&self) {
+        let _content = self.content_preparation.acquire_many(CONTENT_PREPARATION_SLOT_COUNT).await;
+        let _tactic = TACTIC_PARSE.acquire().await;
     }
 
     #[cfg(test)]

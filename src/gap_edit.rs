@@ -362,6 +362,17 @@ fn describe_conflict(
     })
 }
 
+#[cfg(test)]
+type PreparationFixture = (std::path::PathBuf, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+static PREPARATION_FIXTURE: std::sync::Mutex<Option<PreparationFixture>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn hold_shutdown_preparation(path: std::path::PathBuf, hold: impl FnOnce() + Send + 'static) {
+    *PREPARATION_FIXTURE.lock().unwrap() = Some((path, Box::new(hold)));
+}
+
 async fn prepare_gap<T: Send + 'static>(
     database: std::path::PathBuf,
     slots: &std::sync::Arc<tokio::sync::Semaphore>,
@@ -380,6 +391,21 @@ async fn prepare_gap<T: Send + 'static>(
             let interrupt = stopped.clone();
             connection.progress_handler(1000, Some(move || interrupt()));
             let snapshot = connection.transaction()?;
+            #[cfg(test)]
+            {
+                let hold = {
+                    let mut fixture = PREPARATION_FIXTURE.lock().unwrap();
+                    if fixture.as_ref().is_some_and(|(path, _)| path == &database) {
+                        fixture.take().map(|(_, hold)| hold)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(hold) = hold {
+                    crate::db::dataset(&snapshot)?;
+                    hold();
+                }
+            }
             work(&snapshot, &*stopped)
         },
     )
@@ -750,6 +776,12 @@ pub struct Save {
     command: String,
 }
 
+static BATCH_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+pub(crate) async fn drain() {
+    let _physical_batch = BATCH_SLOT.acquire().await;
+}
+
 pub async fn save(
     database: std::path::PathBuf,
     writer: crate::writer::Writer,
@@ -793,7 +825,6 @@ pub async fn save(
             .map(Json)
             .map_err(ApiError);
     }
-    static BATCH_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let permit = BATCH_SLOT
         .try_acquire()
         .map_err(|_| ApiError(writer::Unavailable.into()))?;

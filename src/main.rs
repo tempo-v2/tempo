@@ -1806,6 +1806,9 @@ async fn serve_on(
     };
     // Fence the previous worker before any schema or data writes.
     let database_lock = lock_database(&db)?;
+    // A writer failure can release its descriptor before the other owners
+    // finish. Keep the same lock until the service has drained them all.
+    let _shutdown_lock = database_lock.try_clone()?;
     let connection = Database::init(&db)?;
     let explorer = match registered_explorer(&db, &connection) {
         Ok(endpoint) => Some(endpoint),
@@ -1905,7 +1908,6 @@ async fn serve_on(
         None => (runtime, None),
     };
     let runtime = runtime.with_study_preparation(preparation_state);
-    let upload_staging = runtime.drain_game_uploads();
     let runtime = Arc::new(runtime);
     let desktop_stop = shutdown.subscribe();
     let private_stop = shutdown.subscribe();
@@ -1917,13 +1919,25 @@ async fn serve_on(
     println!("Tempo at http://127.0.0.1:{port}");
     let mut writer_completion = writer.completion();
     let mut writer_exited = false;
-    let served = tokio::try_join!(
-        async { desktop.await },
+    let initiate_shutdown = || {
+        if !*shutdown.borrow() {
+            shutdown.send_replace(true);
+            if let Some(wake) = &edit_wake {
+                wake.notify();
+            }
+        }
+    };
+    let (served, (), ()) = tokio::join!(
+        async {
+            let result = desktop.await;
+            initiate_shutdown();
+            result
+        },
         async {
             if let Some((listener, access)) = private
                 && let Err(error) = axum::serve(
                     listener,
-                    private_router(&path, access, runtime).layer(middleware::from_fn_with_state(
+                    private_router(&path, access, runtime.clone()).layer(middleware::from_fn_with_state(
                         private_stop.clone(),
                         bound_shutdown_body,
                     )),
@@ -1933,11 +1947,11 @@ async fn serve_on(
             {
                 eprintln!("Lean private web listener stopped: {error}");
             }
-            Ok::<_, io::Error>(())
         },
         async {
             tokio::select! {
                 () = stop => {},
+                () = wait_for_shutdown(shutdown.subscribe()) => {},
                 _ = writer_completion.changed() => {
                     writer_exited = true;
                     match *writer_completion.borrow() {
@@ -1947,25 +1961,14 @@ async fn serve_on(
                     }
                 }
             }
-            shutdown.send_replace(true);
-            if let Some(wake) = &edit_wake {
-                wake.notify();
-            }
-            Ok::<_, io::Error>(())
+            initiate_shutdown();
         }
     );
-    if !*shutdown.borrow() {
-        shutdown.send_replace(true);
-        if let Some(wake) = edit_wake {
-            wake.notify();
-        }
-    }
-    upload_staging.await;
     let tactic_stopped = match tactic_handoff {
         Some(handoff) => handoff.join().await,
         None => Ok(()),
     };
-    tokio::task::spawn_blocking(move || {
+    let mut failed = tokio::task::spawn_blocking(move || {
         let mut failed = Vec::new();
         for thread in [
             recovery,
@@ -1991,25 +1994,51 @@ async fn serve_on(
                 Err(_) => failed.push(format!("{name} panicked")),
             }
         }
-        writer.close();
-        match writer_thread.join() {
-            Ok(Ok(())) if writer_exited => failed.push("tempo-writer exited while serving".into()),
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => failed.push(format!("tempo-writer: {error:#}")),
-            Err(_) => failed.push("tempo-writer panicked".into()),
-        }
-        ensure!(
-            failed.is_empty(),
-            "Workers failed during shutdown: {}",
-            failed.join(", ")
-        );
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
+        failed
+    }).await?;
+    match close_writer_after_http_work(&runtime, writer, writer_thread).await {
+        Ok(()) if writer_exited => failed.push("tempo-writer exited while serving".into()),
+        Ok(()) => {}
+        Err(error) => failed.push(format!("{error:#}")),
+    }
+    ensure!(
+        failed.is_empty(),
+        "Workers failed during shutdown: {}",
+        failed.join(", ")
+    );
     tactic_stopped.context("Tactic handoff failed during shutdown")?;
     served?;
     println!("Tempo stopped cleanly");
     Ok(())
+}
+
+async fn close_writer_after_http_work(
+    runtime: &Runtime,
+    writer: writer::Writer,
+    writer_thread: std::thread::JoinHandle<Result<()>>,
+) -> Result<()> {
+    // Both listeners have stopped. Keep the writer and database lock alive
+    // until detached blocking work and process reapers release their slots.
+    tokio::join!(
+        runtime.drain_game_uploads(),
+        runtime.drain_content_preparation(),
+        optional_read::drain(),
+        coverage::drain(),
+        gap_edit::drain(),
+        opening_maia::drain(),
+        explorer_provider::drain_credentials(),
+        async {
+            let _opening = OPENING_PREVIEW.acquire().await;
+            let _tactic = TACTIC_IMPORT_PREVIEW.acquire().await;
+        },
+    );
+    tokio::task::spawn_blocking(move || {
+        writer.close();
+        match writer_thread.join() {
+            Ok(result) => result.context("tempo-writer"),
+            Err(_) => anyhow::bail!("tempo-writer panicked"),
+        }
+    }).await?
 }
 
 async fn wait_for_shutdown(mut signal: tokio::sync::watch::Receiver<bool>) {
@@ -5817,6 +5846,200 @@ mod preview_tests {
             assert_eq!(read.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get::<_, i64>(0))?, 0);
         }
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_retains_database_lock_until_detached_gap_preparation_exits() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let database = files.path().join("gap-preparation-shutdown.sqlite3");
+        let db = Database::init(&database)?;
+        let lock = lock_database(&database)?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let (writer, writer_thread) = writer::Writer::start_joinable(db, Some(lock), stop)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
+        let (entered, preparing) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        gap_edit::hold_shutdown_preparation(database.clone(), move || {
+            let _ = entered.send(());
+            let _ = held.recv_timeout(Duration::from_secs(5));
+        });
+
+        let request = serde_json::from_value(json!({
+            "report":"shutdown-gap", "gap":0, "pgn":"1. e4 e5 2. Nf3",
+        }))?;
+        let delivery = tokio::spawn(gap_edit::preview(
+            database.clone(), app.test_content_slots(), shutdown.clone(), request,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), preparing).await??;
+        shutdown.send_replace(true);
+        assert!(tokio::time::timeout(Duration::from_secs(2), delivery).await??.is_err());
+        let mut closing = tokio::spawn(async move {
+            close_writer_after_http_work(&app, writer, writer_thread).await
+        });
+        let retained = tokio::time::timeout(Duration::from_millis(60), &mut closing).await.is_err();
+        let still_locked = lock_database(&database).is_err();
+        release.send(())?;
+        if retained {
+            tokio::time::timeout(Duration::from_secs(3), &mut closing).await???;
+        }
+        assert!(retained && still_locked, "Writer shut down before physical Gap preparation exited");
+        let _next_owner = lock_database(&database)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_retains_database_lock_until_detached_coverage_child_is_reaped() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let database = files.path().join("coverage-child-shutdown.sqlite3");
+        let db = Database::init(&database)?;
+        let lock = lock_database(&database)?;
+        let repertoire = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Shutdown Coverage".into(), color: "white".into(), start_at: 0,
+            route: chess::Route { fen: String::new(), moves: vec!["e2e4".into()] },
+        }, None)?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let (writer, writer_thread) = writer::Writer::start_joinable(db, Some(lock), stop.clone())?;
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
+        let (spawned, running) = oneshot::channel();
+        let (reaping, cancelled) = oneshot::channel();
+        let (release, held) = oneshot::channel();
+        let (reaped, exited) = oneshot::channel();
+        coverage::hold_shutdown_reaper(coverage::ProcessFixture {
+            path: database.clone(), spawned, reaping, release: held, reaped,
+        });
+        let scan = serde_json::from_value(json!({
+            "repertoire":repertoire, "color":"white", "through":1,
+            "route":{"fen":"","moves":[]},
+        }))?;
+        let delivery = tokio::spawn(coverage::start(database.clone(), writer.clone(), stop, scan));
+        let pid = tokio::time::timeout(Duration::from_secs(2), running).await??;
+        assert!(pid > 0);
+        delivery.abort();
+        assert!(matches!(delivery.await, Err(error) if error.is_cancelled()));
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), cancelled).await??;
+        let mut closing = tokio::spawn(async move {
+            close_writer_after_http_work(&app, writer, writer_thread).await
+        });
+        let retained = tokio::time::timeout(Duration::from_millis(60), &mut closing).await.is_err();
+        let still_locked = lock_database(&database).is_err();
+        release.send(()).expect("Coverage reaper remained active");
+        tokio::time::timeout(Duration::from_secs(3), exited).await??;
+        if retained {
+            tokio::time::timeout(Duration::from_secs(3), &mut closing).await???;
+        }
+        assert!(retained && still_locked, "Writer shut down before the Coverage child was reaped");
+        let _next_owner = lock_database(&database)?;
+        assert_eq!(Database::read(&database)?.query_row(
+            "SELECT count(*) FROM coverage_report", [], |row| row.get::<_, usize>(0),
+        )?, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_retains_database_lock_until_detached_explorer_credential_write_exits() -> Result<()> {
+        let _credential_test = explorer_provider::CREDENTIAL_TEST.lock().await;
+        let files = tempfile::tempdir()?;
+        let database = files.path().canonicalize()?.join("explorer-shutdown.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let lock = lock_database(&database)?;
+        let endpoint = explorer_provider::Endpoint::new(database.clone(), &dataset)?;
+        let status = serde_json::to_value(endpoint.clone().connection(None).await?)?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let (writer, writer_thread) = writer::Writer::start_joinable(db, Some(lock), stop)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None).with_explorer(Some(endpoint)));
+        let (entered, saving) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        explorer_provider::hold_credential_write(database.clone(), move || {
+            let _ = entered.send(());
+            let _ = held.recv_timeout(Duration::from_secs(5));
+        });
+        let command = serde_json::from_value(json!({
+            "profile":status["profile"], "change":{"kind":"save","token":"fixture_explorer_token"},
+        }))?;
+        let provider = <application::ExplorerProvider as axum::extract::FromRef<App>>::from_ref(&app);
+        let delivery = tokio::spawn(http_analysis::save_explorer_connection(State(provider), Json(command)));
+        tokio::time::timeout(Duration::from_secs(2), saving).await??;
+        delivery.abort();
+        assert!(matches!(delivery.await, Err(error) if error.is_cancelled()));
+        shutdown.send_replace(true);
+
+        let mut closing = tokio::spawn(async move {
+            close_writer_after_http_work(&app, writer, writer_thread).await
+        });
+        let retained = tokio::time::timeout(Duration::from_millis(60), &mut closing).await.is_err();
+        let still_locked = lock_database(&database).is_err();
+        release.send(())?;
+        if retained {
+            tokio::time::timeout(Duration::from_secs(3), &mut closing).await???;
+        }
+        assert!(retained && still_locked, "Writer shut down before the Explorer credential write exited");
+        let _next_owner = lock_database(&database)?;
+        let next = explorer_provider::Endpoint::new(database.clone(), &dataset)?;
+        assert_eq!(serde_json::to_value(next.connection(None).await?)?["configured"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_panic_keeps_service_lock_until_mounted_explorer_credential_write_exits() -> Result<()> {
+        let _credential_test = explorer_provider::CREDENTIAL_TEST.lock().await;
+        let files = tempfile::tempdir()?;
+        let database = files.path().canonicalize()?.join("explorer-writer-panic.sqlite3");
+        let dataset = db::dataset(&Database::init(&database)?)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let origin = format!("http://{address}");
+        let (ready, writer) = oneshot::channel();
+        let server = tokio::spawn(serve_on(
+            database.clone(), listener, None, true, std::future::pending(),
+            |db, writer, stop, completion| {
+                let _ = ready.send(writer.clone());
+                start_study_preparation(db, writer, stop, completion)
+            },
+        ));
+        let writer = tokio::time::timeout(Duration::from_secs(5), writer).await??;
+        let status: Value = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?
+            .get(format!("{origin}/api/settings/lichess-explorer")).send().await?
+            .error_for_status()?.json().await?;
+        let (entered, saving) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        explorer_provider::hold_credential_write(database.clone(), move || {
+            let _ = entered.send(());
+            let _ = held.recv_timeout(Duration::from_secs(5));
+        });
+        let command = serde_json::to_vec(&json!({
+            "profile":status["profile"], "change":{"kind":"save","token":"fixture_explorer_token"},
+        }))?;
+        let mut socket = tokio::net::TcpStream::connect(address).await?;
+        let headers = format!(
+            "POST /api/settings/lichess-explorer HTTP/1.1\r\nHost: {address}\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            command.len(),
+        );
+        socket.write_all(headers.as_bytes()).await?;
+        socket.write_all(&command).await?;
+        tokio::time::timeout(Duration::from_secs(3), saving).await??;
+        drop(socket);
+
+        let mut completion = writer.completion();
+        let admission = writer.submit(false, |_db| -> Result<()> {
+            panic!("injected writer failure during Explorer credential write");
+        })?;
+        tokio::time::timeout(Duration::from_secs(3), completion.changed()).await??;
+        assert_eq!(*completion.borrow(), Some(writer::WriterExit::Panicked));
+        assert!(admission.wait().await.is_err());
+        let still_locked = lock_database(&database).is_err();
+        let still_serving_shutdown = !server.is_finished();
+        release.send(())?;
+        let error = tokio::time::timeout(Duration::from_secs(5), server).await??
+            .expect_err("Writer failure was reported as a clean stop");
+        assert!(format!("{error:#}").contains("tempo-writer panicked"));
+        assert!(still_locked && still_serving_shutdown,
+            "Database ownership ended after the writer panic before the credential write exited");
+        let _next_owner = lock_database(&database)?;
+        let next = explorer_provider::Endpoint::new(database, &dataset)?;
+        assert_eq!(serde_json::to_value(next.connection(None).await?)?["configured"], true);
         Ok(())
     }
 
