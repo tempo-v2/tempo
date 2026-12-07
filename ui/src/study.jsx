@@ -1239,17 +1239,15 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const withNote = exercise => <>{exercise}{noteAddress &&
     <PositionNote key={`${noteAddress.dataset}/${noteAddress.attempt}`}
       address={noteAddress} onOpenGame={onOpenGame} onClose={() => setNoteAddress(null)} />}</>;
-  const summaryBucket = staleDataset || card?.opening?.phase === "changed" ||
-    (pending && returningFromEdit(card)) ? null : card?.summary_bucket;
   const heading = <>
     <div className="study-title-row">
       {tacticBacklog ? <h2>{tacticBacklog.label}</h2> : <h1>Study</h1>}
       {!tacticBacklog && <div className="study-queue-summary">
         {!focus && confirmedCounts && <span>
-          <span aria-current={summaryBucket === "new" || undefined}>{formatStudyCount(confirmedCounts.new)} new</span>
+          <span>{formatStudyCount(confirmedCounts.new)} new</span>
           {" · "}
-          <span aria-current={summaryBucket === "reviews" || undefined}>{formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>
-          {confirmedCounts.immediate ? <>{" · "}<span aria-current={summaryBucket === "immediate" || undefined}>{formatStudyCount(confirmedCounts.immediate)} captured or game puzzles due</span></> : null}
+          <span>{formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>
+          {confirmedCounts.immediate ? <>{" · "}<span>{formatStudyCount(confirmedCounts.immediate)} captured or game puzzles due</span></> : null}
         </span>}
         {!focus && !editedReturn.current && <StudyAddNew key={recoveryDataset} day={counts?.latest.day} dataset={recoveryDataset}
           ready={!staleDataset && Boolean(freshCounts)}

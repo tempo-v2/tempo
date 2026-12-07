@@ -212,8 +212,6 @@ pub struct Review {
     pub legal: Vec<String>,
     pub editable: bool,
     pub study_day: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary_bucket: Option<crate::study_summary::SummaryBucket>,
     #[serde(flatten)]
     pub activity: Activity,
 }

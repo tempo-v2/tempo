@@ -44,7 +44,6 @@ a { color: #305c40; }
 .study-title-row { justify-content: space-between; }
 .study-title-row h1 { margin: 0; }
 .study-queue-summary { color: #49574d; }
-.study-queue-summary [aria-current="true"] { text-decoration: underline; text-underline-offset: .15em; }
 .study-action { background: white; border: 1px solid #cdd3c8; border-radius: .65rem; padding: clamp(.8rem, 2.5vw, 1.5rem); }
 .study-action h3 { font-size: clamp(1.2rem, 3vw, 1.55rem); }
 .study-action h3, .study-action p { margin: 0 0 .55rem; }

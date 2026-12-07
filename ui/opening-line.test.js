@@ -131,10 +131,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));
   Object.assign(globalThis, globals);
 
-  function underlinedCount() {
-    const current = document.querySelectorAll('.study-queue-summary [aria-current="true"]');
-    assert.ok(current.length <= 1);
-    return current[0]?.textContent;
+  function assertNoActiveCount() {
+    assert.equal(document.querySelector('.study-queue-summary [aria-current]'), null);
   }
   function button(name) {
     return [...document.querySelectorAll("button")].find(element => element.textContent === name);
@@ -263,7 +261,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
           const sounds = { play() {}, cancel() {} };
           await act(async () => root.render(createElement(Notifications, null,
             createElement(Study, { sounds, playbackDelayMs: 0 }))));
-          await until(() => button("Reveal answer") && underlinedCount() === "1 review", "blind c3 review arrives with its queue count underlined");
+          await until(() => button("Reveal answer") &&
+            document.querySelector(".study-queue-summary").textContent.includes("1 review"),
+          "blind c3 review and aggregate counts arrive");
+          assertNoActiveCount();
           if (miss) {
             await act(async () => click("Reveal answer"));
             await until(() => button("Retry") || button("Play shown move"), "uncertain answer can recover");
@@ -274,7 +275,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
             }
             await until(() => button("Play shown move"), "Again produces guided correction");
             assert.match(document.querySelector("main").textContent, /Marked for review/);
-            assert.equal(underlinedCount(), "1 review");
+            assertNoActiveCount();
             await act(async () => click("Play shown move"));
           } else {
             if (nudge) {
@@ -298,11 +299,11 @@ test("mounted Study delivers the same opening commands and effects for every tit
           }
           await until(() => current?.opening.role === "recall" && button("Reveal answer"), "d4 remains a blind recall");
           assert.doesNotMatch(document.querySelector("main").textContent, /Play b4/);
-          assert.equal(underlinedCount(), "1 review", "context preserves the scheduled card category");
+          assertNoActiveCount();
           await move(["ArrowRight", "ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
           await until(() => current?.opening.role === "teach" && document.querySelector("main").textContent.includes("Play b4"), "b4 is taught in the same run");
           assert.equal(button("Reveal answer"), undefined);
-          assert.equal(underlinedCount(), "1 new");
+          assertNoActiveCount();
           await move(["ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
           await until(() => trace.next.length === 1 && button("Retry"),
             "accepted Teach and Leave lead to the interrupted Next");
@@ -321,7 +322,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           await until(() => trace.next.length === 2 && !globalThis.openingJournal.leave,
             "retry Next and finish the opening handoff");
           assert.equal(trace.posted.length, beforeNextRetry, "known answers and Leave are never resent for a failed Next");
-          assert.equal(underlinedCount(), undefined);
+          assertNoActiveCount();
           if (baseline) assert.deepEqual(trace, baseline);
           else baseline = trace;
         } finally {
@@ -332,10 +333,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
     }
     for (const [bucket, immediate, expected] of [
       ["immediate", { at_least: 10_000 }, "10,000+ captured or game puzzles due"],
-      ["immediate", 0, undefined],
-      ["immediate", null, undefined],
-      [undefined, 2, undefined],
-      ["unrecognized", 2, undefined],
+      ["immediate", 0, null],
+      ["immediate", null, null],
+      [undefined, 2, "2 captured or game puzzles due"],
+      ["unrecognized", 2, "2 captured or game puzzles due"],
     ]) {
       const module = { exports: {} };
       new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
@@ -365,7 +366,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
           createElement(Study, { sounds, playbackDelayMs: 0 }))));
         await until(() => button("Reveal answer") && (immediate === null ||
           document.querySelector(".study-queue-summary").textContent.includes("0 new")), "tactic and available counts arrive");
-        assert.equal(underlinedCount(), expected);
+        assertNoActiveCount();
+        const summary = document.querySelector(".study-queue-summary").textContent;
+        if (expected) assert.ok(summary.includes(expected), summary);
+        else assert.doesNotMatch(summary, /captured or game puzzles due/);
       } finally {
         await act(async () => root.unmount());
         http.mock.restore();

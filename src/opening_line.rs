@@ -430,53 +430,26 @@ fn covered(db: &Connection, exercise: &Exercise, index: usize, day: &str) -> Res
     )?)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Issuance {
-    pub work: i64,
-    pub summary_bucket: Option<crate::study_summary::SummaryBucket>,
-}
-
-fn insert_attempt(
-    db: &Connection,
-    content: &Content,
-    summary_bucket: Option<crate::study_summary::SummaryBucket>,
-) -> Result<i64> {
+fn insert_attempt(db: &Connection, content: &Content) -> Result<i64> {
     db.execute(
-        "INSERT INTO attempts(card_id,issued_answers,summary_bucket) VALUES(?1,?2,?3)",
-        (
-            &content.card,
-            serde_json::to_string(&content.answers)?,
-            summary_bucket.map(crate::study_summary::SummaryBucket::as_str),
-        ),
+        "INSERT INTO attempts(card_id,issued_answers) VALUES(?1,?2)",
+        (&content.card, serde_json::to_string(&content.answers)?),
     )?;
     Ok(db.last_insert_rowid())
 }
 
 #[cfg(test)]
 pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review> {
-    start_pass(
-        db,
-        card,
-        Issuance {
-            work,
-            summary_bucket: None,
-        },
-        now,
-        None,
-    )
+    start_pass(db, card, work, now, None)
 }
 
 pub(crate) fn start_pass(
     db: &Connection,
     card: &str,
-    issued: Issuance,
+    work: i64,
     now: i64,
     pass: Option<PassContent>,
 ) -> Result<Review> {
-    let Issuance {
-        work,
-        summary_bucket,
-    } = issued;
     ensure!(
         !db.is_autocommit(),
         "Opening start requires the application transaction"
@@ -508,7 +481,6 @@ pub(crate) fn start_pass(
             .flatten()
             .find(|content| content.card == card)
             .ok_or(ContextUnavailable)?,
-        summary_bucket,
     )?;
     db.execute(
         "INSERT INTO opening_session_run(work,target,attempt,day,exercise,state,issued_repertoire_label)
@@ -662,7 +634,6 @@ fn project(
         kind: "opening".into(),
         editable: true,
         study_day: run.day,
-        summary_bucket: crate::study_summary_store::read(db, run.attempt),
         // The opening board uses the separately bounded repertoire label.
         title: String::new(),
         color: run.exercise.color,
@@ -1082,7 +1053,7 @@ pub fn apply(
     db: &Connection,
     input: Command,
     now: i64,
-    next_work: Option<Option<Issuance>>,
+    next_work: Option<Option<i64>>,
 ) -> Result<Transition> {
     ensure!(
         !db.is_autocommit(),
@@ -1116,16 +1087,12 @@ pub fn apply(
             run.settled = true;
         }
     } else {
-        if let Some(Some(Issuance {
-            work,
-            summary_bucket,
-        })) = next_work
-        {
+        if let Some(Some(work)) = next_work {
             let content = run.exercise.content[next]
                 .as_ref()
                 .ok_or(Conflict::Attempt)?;
             run.work = work;
-            run.attempt = insert_attempt(db, content, summary_bucket)?;
+            run.attempt = insert_attempt(db, content)?;
             run.target.clone_from(&content.card);
             remember_pass_target(db, run.id, run.state.revision + 1, content)?;
             run.settled = false;
@@ -1168,7 +1135,7 @@ pub fn apply(
             let attempt = if step.target {
                 run.attempt
             } else {
-                insert_attempt(db, content, None)?
+                insert_attempt(db, content)?
             };
             let answer_action = match &action {
                 Action::Play { movement, .. } => AnswerAction::Play(movement.clone()),
