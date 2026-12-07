@@ -38,6 +38,11 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   let dataset = "B";
   const mutations = [];
   const scans = [];
+  let heldProof = null;
+  let reportUnavailable = false;
+  let reportFailures = 0;
+  let saveReceipt = null;
+  const saveDeliveries = [];
   const report = id => ({
     id, dataset, ...(dataset === "A" ? { verified_dataset: "A" } : {}),
     scan: { repertoire: "italian", color: "white", through: 10, route: {
@@ -51,7 +56,14 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       return Response.json([{ id: "italian", color: "white", example_line: "Italian" }]);
     }
     if (path === "/api/coverage/variants/italian/white") return Response.json({ dataset, variants: [] });
-    if (path === "/api/coverage/old-report/gaps") return Response.json(report("old-report"));
+    if (path === "/api/coverage/old-report/gaps") {
+      if (heldProof) return heldProof;
+      if (reportUnavailable) {
+        reportFailures++;
+        return Response.json({ error: "Report unavailable" }, { status: 503 });
+      }
+      return Response.json(report("old-report"));
+    }
     if (path === "/api/coverage/b-report/gaps") return Response.json(report("b-report"));
     if (path.endsWith("/studied")) return Response.json({ id: path.split("/")[3], studied: 0 });
     if (path === "/api/coverage") {
@@ -60,6 +72,8 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     }
     if (path === "/api/coverage/save") {
       mutations.push(JSON.parse(request.body));
+      saveDeliveries.push(request.body);
+      if (saveReceipt) return Response.json(saveReceipt);
       return Response.json({ error: "Writer unavailable" }, { status: 503 });
     }
     if (path === "/api/coverage/old-report/apply") {
@@ -92,6 +106,21 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       document.dispatchEvent(new window.Event("visibilitychange"));
     });
     await switchDataset("A");
+    let releaseProof;
+    heldProof = new Promise(resolve => { releaseProof = resolve; });
+    await click("Recover previous Coverage order");
+    assert.equal(values.get(journal + ".apply"), predecessor);
+    assert.equal(values.has(journal + ":A.apply"), false);
+    assert.deepEqual(mutations, []);
+    await act(async () => {
+      releaseProof(Response.json(report("different-report")));
+      heldProof = null;
+    });
+    assert.equal(values.get(journal + ".apply"), predecessor, "the wrong report cannot bind the predecessor");
+    assert.equal(values.has(journal + ":A.apply"), false);
+    assert.equal(button("Retry applying order"), undefined);
+    assert.deepEqual(mutations, []);
+
     await click("Recover previous Coverage order");
     assert.equal(values.has(journal + ".apply"), false);
     assert.deepEqual(JSON.parse(values.get(journal + ":A.apply")), { ...pending, dataset: "A" });
@@ -113,7 +142,24 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     await click("Recover previous Coverage save");
     await click("Retry same save");
     assert.deepEqual(mutations.at(-1), { ...previousSave, dataset: "A" });
-    assert.deepEqual(JSON.parse(values.get(journal + ":A.save")), { ...previousSave, dataset: "A" });
+    const parked = values.get(journal + ":A.save");
+    assert.deepEqual(JSON.parse(parked), { ...previousSave, dataset: "A" });
+
+    // The server already accepted this exact Save, but its first reply was
+    // lost. Reloading the original dataset cannot load the optional report.
+    reportUnavailable = true;
+    saveReceipt = { command: previousSave.command, lines: ["retained-line"] };
+    await switchDataset("B");
+    assert.equal(button("Retry same save"), undefined);
+    assert.equal(values.get(journal + ":A.save"), parked);
+    await switchDataset("A");
+    assert.ok(reportFailures > 0, "the optional report read did not fail");
+    const priorScans = scans.length;
+    await click("Retry same save");
+    assert.deepEqual(saveDeliveries, [parked, parked]);
+    assert.equal(values.has(journal + ":A.save"), false);
+    assert.equal(JSON.parse(values.get(journal + ":A.saved")).command, previousSave.command);
+    assert.equal(scans.length, priorScans, "the pending receipt does not authorize a scan without report inputs");
 
   } finally {
     await act(async () => root.unmount());

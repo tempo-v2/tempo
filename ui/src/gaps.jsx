@@ -316,7 +316,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
   const reportView = viewIdentity(draft);
   const report = loadedReport && loadedReport.id === requestedReport
     && (!loadedReport.scan.variant || (variantSave.dataset && reportDataset === variantSave.dataset)) ? loadedReport : null;
-  const pendingSave = draft.pending?.draft.report === report?.id ? draft.pending : null;
+  const pendingSave = draft.pending;
   const gapIndex = pendingSave?.draft.gap ?? draft.index;
   const gap = report?.gaps[gapIndex] ??
     (selectedGap?.report === requestedReport && selectedGap?.index === gapIndex ? selectedGap?.gap : null);
@@ -514,8 +514,11 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     }
   }
   function save(command, batched) {
-    const scoped = { ...command, dataset };
-    return run(() => sendSave(scoped, batched), { command: scoped.command });
+    const scoped = command.dataset === undefined ? { ...command, dataset } : command;
+    return run(() => {
+      if (scoped.dataset !== dataset) throw new Error("Return to the original Tempo profile to retry this save.");
+      return sendSave(scoped, batched);
+    }, { command: scoped.command });
   }
   async function sendSave(command, batched) {
     const showProgress = message => setCommandFeedback({ command: command.command, message });
@@ -548,13 +551,14 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     if (receipt?.command !== command.command || !Array.isArray(receipt.lines) || !receipt.lines.length ||
         !receipt.lines.every(line => typeof line === "string" && line.length > 0))
       throw new Error("Save acknowledgement was incomplete. Retry the same save.");
-    const previous = report.model_superseded ? null : report.authored;
+    const savedReport = report?.id === command.draft.report ? report : null;
+    const previous = !savedReport || savedReport.model_superseded ? null : savedReport.authored;
     const accepted = await settleCommand(storage, "save", command, {
       report: command.draft.report, replacement: Boolean(command.replacements), previous,
     });
     if (accepted && mounted.current && stored(storage)?.report === command.draft.report) {
       clearPreview();
-      await run(() => scan(report.scan, previous));
+      if (savedReport) await run(() => scan(savedReport.scan, previous));
     }
   }
   function observeSaveProgress(command, showProgress) {
@@ -646,6 +650,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     await run(async () => {
       const proof = await readView("coverage/" + encodeURIComponent(report) + "/gaps");
       if (!mounted.current) return;
+      if (proof?.id !== report) throw new Error("Coverage recovery could not verify the original report.");
       if (proof.dataset !== dataset || proof.verified_dataset !== dataset) {
         throw new Error("Return to the original Tempo profile to recover this Coverage command.");
       }
@@ -820,8 +825,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     {legacy.map(kind => <button key={kind} disabled={locked}
       onClick={() => recoverPredecessor(kind)}>Recover previous Coverage {kind === "save" ? "save" : "order"}</button>)}
     {draft.applyCommand && <button disabled={busy} onClick={() => applyOrder(draft.applyCommand)}>Retry applying order</button>}
-    {pendingSave && !gap && <button disabled={busy} onClick={() => save(pendingSave)}>Retry same save</button>}
-    {draft.pending && !pendingSave && <button disabled={busy} onClick={() => setReload(n => n + 1)}>Load pending save</button>}
+    {pendingSave && (!report || !gap) && <button disabled={busy} onClick={() => save(pendingSave)}>Retry same save</button>}
     {report && <><h3>{report.variant_name ?? reportBook?.example_line ?? "Repertoire"} · {report.scan.color}</h3>
       <p>From {notation(position(report.scan.route))||"the starting position"} through your move {report.scan.through} · {report.model}</p>
       <p>Authored {range(report.authored,report.unresolved)}
