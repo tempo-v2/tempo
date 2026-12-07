@@ -6,6 +6,17 @@ import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { fitsGameUploadBody } from "./src/game-upload-journal.js";
+
+test("Games upload preflight counts the exact encoded JSON envelope", () => {
+  const input = { dataset: "archive", request: "aaaaaaaa-0000-4000-8000-000000000006", username: "Learner" };
+  for (const pgn of ["1. e4 *", '"\\\b\t\n\r\f\0\v\u001f', "♔é🙂"]) {
+    const command = { ...input, pgn };
+    const bytes = new Blob([JSON.stringify(command)]).size;
+    assert.equal(fitsGameUploadBody(command, bytes), true);
+    assert.equal(fitsGameUploadBody(command, bytes - 1), false);
+  }
+});
 
 async function gamesComponent() {
   const { outputFiles: [bundle] } = await build({
@@ -184,8 +195,8 @@ test("mounted Games journals an upload across reload independently of an unconfi
     form().closest("details").open = true;
     form().closest("details").dispatchEvent(new window.Event("toggle"));
   });
-  const fill = pgn => act(async () => {
-    for (const [field, value] of [[form().querySelector("input"), "Learner"], [form().querySelector("textarea"), pgn]]) {
+  const fill = (pgn, username = "Learner") => act(async () => {
+    for (const [field, value] of [[form().querySelector("input"), username], [form().querySelector("textarea"), pgn]]) {
       field.value = value;
       field.dispatchEvent(new window.Event("input", { bubbles: true }));
     }
@@ -282,6 +293,34 @@ test("mounted Games journals an upload across reload independently of an unconfi
     assert.equal(form().querySelector("textarea").value, pgn);
     assert.equal(form().querySelector("textarea").hasAttribute("readonly"), false);
     assert.match(host.querySelector('[role="alert"]').textContent, /another PGN/);
+
+    const invalid = { dataset, request: "aaaaaaaa-0000-4000-8000-000000000006", username: "\uFEFFLearner", pgn };
+    entries.set(dataset, invalid);
+    await restore();
+    assert.equal(form().querySelector("input").value, invalid.username);
+    const refusal = { status: 422, code: "game_upload_payload_rejected", dataset, error: "Enter a valid PGN player name." };
+    uploadFailure = { ...refusal, request: "aaaaaaaa-0000-4000-8000-000000000007" };
+    await submit();
+    assert.deepEqual(entries.get(dataset), invalid, "a refusal for another request leaves exact intent pending");
+    uploadFailure = { ...refusal, request: invalid.request };
+    await submit();
+    assert.deepEqual(sent.slice(-2), [invalid, invalid]);
+    assert.equal(entries.has(dataset), false);
+    assert.equal(form().querySelector("input").hasAttribute("readonly"), false);
+    assert.equal(form().querySelector("textarea").value, pgn);
+    assert.match(host.querySelector('[role="alert"]').textContent, /valid PGN player name/);
+
+    uploadFailure = undefined;
+    await fill("1. e4 \uD800 *");
+    await submit();
+    assert.equal(sent.at(-1).request, invalid.request, "a malformed new body is never journaled or sent");
+    assert.equal(entries.has(dataset), false);
+    await fill(pgn, "\uFEFFLearner ");
+    await submit();
+    assert.equal(sent.at(-1).username, "Learner");
+    assert.notEqual(sent.at(-1).request, invalid.request);
+    assert.equal(entries.has(dataset), false);
+    assert.equal(form().querySelector("textarea").value, "");
   } finally {
     await act(async () => {
       release(Response.json({ code: "staging_unavailable" }, { status: 503 }));

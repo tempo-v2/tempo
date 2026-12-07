@@ -28,9 +28,20 @@ pub(crate) fn reclaim_payload(db: &mut Connection, live: &[String], now: i64) ->
     Ok(true)
 }
 
+#[derive(Debug)]
+pub(crate) struct InvalidManualPgn;
+
+impl std::fmt::Display for InvalidManualPgn {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("enter PGN up to 64 MiB")
+    }
+}
+
+impl std::error::Error for InvalidManualPgn {}
+
 pub(crate) fn validate_manual_pgn(pgn: &str, stopped: &dyn Fn() -> bool) -> Result<()> {
     const VALIDATION_INTERVAL: usize = 16 * 1024;
-    ensure!(pgn.len() <= MAX_PGN, "enter PGN up to 64 MiB");
+    ensure!(pgn.len() <= MAX_PGN, InvalidManualPgn);
     let mut next_check = 0;
     for (offset, character) in pgn.char_indices() {
         if offset >= next_check {
@@ -41,7 +52,7 @@ pub(crate) fn validate_manual_pgn(pgn: &str, stopped: &dyn Fn() -> bool) -> Resu
             return Ok(());
         }
     }
-    anyhow::bail!("enter PGN up to 64 MiB")
+    Err(InvalidManualPgn.into())
 }
 
 #[derive(Clone)]

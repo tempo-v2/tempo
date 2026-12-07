@@ -288,6 +288,16 @@ impl GameUploadReceipts {
         let snapshot = db.unchecked_transaction()?;
         identity.receipt(&snapshot)?.map(serde_json::to_value).transpose().map_err(Into::into)
     }
+
+    pub(crate) fn confirm_rejection(
+        &self,
+        rejection: job_store::InvalidUploadPayload,
+        stopped: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<job_store::ConfirmedUploadRejection> {
+        let db = preparation_reader(&self.0, stopped)?;
+        let snapshot = db.unchecked_transaction()?;
+        rejection.confirm(&snapshot)
+    }
 }
 
 command!(retry_job, (i64, jobs::Admission), Value, |db,

@@ -462,6 +462,12 @@ impl IntoResponse for ApiError {
                 "code":"game_upload_conflict", "error":self.0.to_string()
             }))).into_response();
         }
+        if let Some(rejection) = self.0.downcast_ref::<job_store::ConfirmedUploadRejection>() {
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
+                "code":"game_upload_payload_rejected", "error":rejection.to_string(),
+                "dataset":rejection.dataset(), "request":rejection.request(),
+            }))).into_response();
+        }
         if self.0.is::<jobs::WorkerUnavailable>() {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -5904,6 +5910,78 @@ mod preview_tests {
             "{response}"
         );
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn games_upload_rejection_addresses_only_unaccepted_payloads() -> Result<()> {
+        async fn upload<S>(mut routes: S, input: &Value) -> Result<(StatusCode, Value)>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/games/uploads")
+                .header("host", "127.0.0.1:0")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(input)?))?;
+            let response = routes.call(request).await?;
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+            Ok((status, serde_json::from_slice(&body)?))
+        }
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("games-upload.sqlite3");
+        let db = Database::init(&path)?;
+        let dataset = crate::db::dataset(&db)?;
+        let writer = writer::Writer::start(db, None)?;
+        let staging = uploads::Staging::start(&path)?;
+        staging.wait_until_ready_for_test().await?;
+        let (ready, worker) = tokio::sync::watch::channel(true);
+        let app = Arc::new(Runtime::new(path.clone(), writer.clone(), Some(staging)).with_games_worker(worker));
+        let routes = router(root.path(), 0, app);
+        let request = "aaaaaaaa-0000-4000-8000-000000000006";
+        let different = "aaaaaaaa-0000-4000-8000-000000000007";
+        let invalid = json!({"dataset":dataset,"request":request,"username":"\u{feff}Learner","pgn":"1. e4 *"});
+        let refused = |address: &str, error: &str| {
+            json!({"code":"game_upload_payload_rejected","dataset":dataset,"request":address,"error":error})
+        };
+        assert_eq!(upload(routes.clone(), &invalid).await?, (
+            StatusCode::UNPROCESSABLE_ENTITY, refused(request, "Enter a valid PGN player name."),
+        ));
+        let blank = json!({"dataset":dataset,"request":different,"username":"Learner","pgn":"\u{0085}"});
+        assert_eq!(upload(routes.clone(), &blank).await?, (
+            StatusCode::UNPROCESSABLE_ENTITY, refused(different, "Enter games PGN up to 64 MiB."),
+        ));
+        let mut stale = invalid.clone();
+        stale["dataset"] = json!("stale");
+        let (status, error) = upload(routes.clone(), &stale).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["code"], "game_dataset_changed");
+
+        let read = Database::read(&path)?;
+        let counts = || read.query_row(
+            "SELECT (SELECT count(*) FROM jobs),(SELECT count(*) FROM game_payload),
+                     (SELECT count(*) FROM game_upload_receipt)",
+            [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+        );
+        assert_eq!(counts()?, (0, 0, 0));
+        let mut valid = invalid.clone();
+        valid["username"] = json!("Learner");
+        let (status, receipt) = upload(routes.clone(), &valid).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(receipt["dataset"], dataset);
+        assert_eq!(receipt["request"], request);
+        assert_eq!(counts()?, (1, 1, 1));
+
+        ready.send_replace(false);
+        let (status, error) = upload(routes.clone(), &invalid).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(error.get("code").is_none(), "a retained address cannot release the browser journal: {error}");
+        assert_eq!(upload(routes, &valid).await?, (StatusCode::OK, receipt));
+        assert_eq!(counts()?, (1, 1, 1));
+        writer.close();
         Ok(())
     }
 

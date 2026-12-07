@@ -36,6 +36,52 @@ impl std::fmt::Display for UploadConflict {
 
 impl std::error::Error for UploadConflict {}
 
+#[derive(Debug)]
+pub(crate) struct InvalidUploadPayload {
+    dataset: String,
+    request: String,
+    message: &'static str,
+}
+
+impl std::fmt::Display for InvalidUploadPayload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+
+impl std::error::Error for InvalidUploadPayload {}
+
+impl InvalidUploadPayload {
+    pub(crate) fn confirm(self, db: &Connection) -> Result<ConfirmedUploadRejection> {
+        ensure!(crate::db::dataset(db)? == self.dataset, crate::games::DatasetChanged);
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM game_upload_receipt WHERE request=?1)",
+            [&self.request],
+            |row| row.get(0),
+        )?;
+        // Without a valid payload fingerprint, an existing receipt cannot
+        // confirm this command or prove that it is safe to replace locally.
+        ensure!(!exists, "A saved upload receipt may exist. Retry the original PGN request.");
+        Ok(ConfirmedUploadRejection(self))
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ConfirmedUploadRejection(InvalidUploadPayload);
+
+impl std::fmt::Display for ConfirmedUploadRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+impl std::error::Error for ConfirmedUploadRejection {}
+
+impl ConfirmedUploadRejection {
+    pub(crate) fn dataset(&self) -> &str { &self.0.dataset }
+    pub(crate) fn request(&self) -> &str { &self.0.request }
+}
+
 pub(crate) struct UploadIdentity {
     dataset: String,
     request: String,
@@ -62,8 +108,21 @@ impl UploadIdentity {
         ensure!(request.len() == 36 && request.bytes().enumerate().all(|(i, byte)| {
             if matches!(i, 8 | 13 | 18 | 23) { byte == b'-' } else { byte.is_ascii_hexdigit() }
         }), UploadIdentityRequired);
-        let username = valid_user(username)?.to_owned();
-        crate::uploads::validate_manual_pgn(pgn, stopped)?;
+        let request = request.to_ascii_lowercase();
+        let username = match valid_user(username) {
+            Ok(username) => username.to_owned(),
+            Err(_) => return Err(InvalidUploadPayload {
+                dataset, request, message: "Enter a valid PGN player name.",
+            }.into()),
+        };
+        if let Err(error) = crate::uploads::validate_manual_pgn(pgn, stopped) {
+            if error.is::<crate::uploads::InvalidManualPgn>() {
+                return Err(InvalidUploadPayload {
+                    dataset, request, message: "Enter games PGN up to 64 MiB.",
+                }.into());
+            }
+            return Err(error);
+        }
         let mut fingerprint = blake3::Hasher::new();
         fingerprint.update(b"games-upload-v1\0");
         fingerprint.update(username.as_bytes());
@@ -74,7 +133,7 @@ impl UploadIdentity {
         }
         Ok(Self {
             dataset,
-            request: request.to_ascii_lowercase(),
+            request,
             username,
             fingerprint: fingerprint.finalize().to_hex().to_string(),
         })

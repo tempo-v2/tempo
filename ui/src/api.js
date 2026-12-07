@@ -18,6 +18,10 @@ export async function api(path, data, signal, { requireJson = data === undefined
     error.code = body?.code;
     error.verification = body?.verification;
     error.current = body?.current;
+    if (error.code === "game_upload_payload_rejected") {
+      error.dataset = body.dataset;
+      error.request = body.request;
+    }
     if (error.code === "card_answer_hidden") {
       error.activity = body?.activity;
       error.authorization = body?.authorization;

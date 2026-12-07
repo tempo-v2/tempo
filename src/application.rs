@@ -1481,9 +1481,15 @@ impl UploadGames {
                 let (Some(dataset), Some(request)) = (input.dataset, input.request) else {
                     return Err(job_store::UploadIdentityRequired.into());
                 };
-                let identity = job_store::UploadIdentity::new(
+                let identity = match job_store::UploadIdentity::new(
                     dataset, request, &input.username, &input.pgn, &*stopped,
-                )?;
+                ) {
+                    Ok(identity) => identity,
+                    Err(error) => match error.downcast::<job_store::InvalidUploadPayload>() {
+                        Ok(rejection) => return Err(receipts.confirm_rejection(rejection, stopped)?.into()),
+                        Err(error) => return Err(error),
+                    },
+                };
                 if let Some(receipt) = receipts.replay(&identity, stopped.clone())? {
                     return Ok(Err(receipt));
                 }

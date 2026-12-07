@@ -38,6 +38,7 @@ case "${1:-develop}" in
     check_boundary job_store::tests::manual_upload_cancels_during_whitespace_validation
     check_boundary preview_tests::disconnected_upload_holds_its_decode_slot_until_the_worker_exits
     check_boundary preview_tests::invalid_games_upload_json_preserves_axum_rejections
+    check_boundary preview_tests::games_upload_rejection_addresses_only_unaccepted_payloads
     check_boundary opening_replacement::tests::conflict_sweep_observes_cancellation_while_filtering_unrelated_decisions
     check_boundary opening_edit::tests::route_edit_stops_during_saved_route_validation
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance

@@ -1,3 +1,29 @@
+const MAX_PGN_BYTES = 64 * 1024 * 1024;
+// Match the Games PGN JSON ingress envelope, including escaping and identity.
+const MAX_UPLOAD_BODY_BYTES = MAX_PGN_BYTES * 2 + 4096;
+
+export function fitsGameUploadBody(command, limit = MAX_UPLOAD_BODY_BYTES) {
+  const { pgn } = command;
+  const envelopeBytes = new Blob([JSON.stringify({ ...command, pgn: "" })]).size;
+  const pgnBytes = new Blob([pgn]).size;
+  let remaining = limit - envelopeBytes - pgnBytes;
+  if (remaining < 0) return false;
+  if (remaining >= pgnBytes * 5) return true;
+
+  // Inspect only JSON escape bytes. This avoids building a second copy of a
+  // potentially large serialized body before the journal commits.
+  for (let index = 0; index < pgn.length; index++) {
+    const code = pgn.charCodeAt(index);
+    if (code === 34 || code === 92 || (code >= 8 && code <= 13 && code !== 11)) {
+      remaining--;
+    } else if (code < 32) {
+      remaining -= 5;
+    }
+    if (remaining < 0) return false;
+  }
+  return true;
+}
+
 function openJournal() {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open("tempo-game-upload-journal", 1);
@@ -43,7 +69,7 @@ function validateUpload(command, dataset) {
   if (command?.dataset !== dataset ||
       typeof command.request !== "string" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(command.request) ||
       typeof command.username !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(command.username.trim()) ||
-      typeof command.pgn !== "string" || !command.pgn.trim() || new Blob([command.pgn]).size > 64 * 1024 * 1024) {
+      typeof command.pgn !== "string" || !command.pgn.trim() || new Blob([command.pgn]).size > MAX_PGN_BYTES) {
     throw new Error("The stored games upload is invalid.");
   }
 }
@@ -54,6 +80,10 @@ export function readGameUpload(dataset) {
 
 export function saveGameUpload(dataset, username, pgn) {
   const command = { dataset, request: crypto.randomUUID(), username, pgn };
+  // A lone UTF-16 surrogate serializes to an escape that the JSON decoder
+  // cannot decode as Unicode. Apply preflight only to new, unsent commands.
+  if (/[\uD800-\uDFFF]/u.test(pgn)) throw new Error("Enter valid Unicode PGN text.");
+  if (!fitsGameUploadBody(command)) throw new Error("The encoded PGN request is too large. Choose a smaller PGN.");
   return retainGameUpload(command);
 }
 

@@ -286,14 +286,17 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
         if (saved) showPendingUpload(saved, scope);
         throw new Error("The games dataset changed.");
       }
-      if (!/^[a-zA-Z0-9_-]{1,80}$/.test(username.trim())) throw new Error("Enter a valid PGN player name.");
-      if (!pgn.trim() || new Blob([pgn]).size > 64 * 1024 * 1024) throw new Error("Enter games PGN up to 64 MiB.");
+      const uploadUsername = pendingUpload?.username ?? username.trim();
+      if (!pendingUpload) {
+        if (!/^[a-zA-Z0-9_-]{1,80}$/.test(uploadUsername)) throw new Error("Enter a valid PGN player name.");
+        if (!pgn.trim() || new Blob([pgn]).size > 64 * 1024 * 1024) throw new Error("Enter games PGN up to 64 MiB.");
+      }
       command = pendingUpload
         ? await retainGameUpload(pendingUpload)
-        : await saveGameUpload(scope.dataset, username, pgn);
+        : await saveGameUpload(scope.dataset, uploadUsername, pgn);
       if (!showPendingUpload(command, scope)) return;
       if ((pendingUpload && command.request !== pendingUpload.request) ||
-          command.username !== username || command.pgn !== pgn) {
+          command.username !== uploadUsername || command.pgn !== pgn) {
         throw new Error("A previous PGN upload is awaiting confirmation. Retry it first.");
       }
       const receipt = await commandAttempt("games/uploads", command, AUTHORING_ATTEMPT_MS);
@@ -309,7 +312,9 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     } catch (error) {
       if (!scope || uploadScope.current === scope) {
         if (command && error.code === "game_dataset_changed") releaseUpload(command, true);
-        if (command && error.code === "game_upload_conflict") {
+        const refused = command && error.status === 422 && error.code === "game_upload_payload_rejected" &&
+          error.dataset === command.dataset && error.request === command.request;
+        if (command && (error.code === "game_upload_conflict" || refused)) {
           try {
             await clearGameUpload(command);
             if (uploadScope.current === scope) releaseUpload(command, false);
