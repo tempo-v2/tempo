@@ -1668,8 +1668,10 @@ mod tests {
             );
             let result = queue_store::counts(db, now)?.unwrap();
             db.progress_handler(0, None::<fn() -> bool>);
-            assert_eq!(result["new"], 0);
-            assert_eq!(result["reviews"], 0);
+            assert_eq!(result["new"], serde_json::json!({"at_least":0}));
+            assert_eq!(result["reviews"], serde_json::json!({"at_least":0}));
+            assert_eq!(result["captured"], serde_json::json!({"at_least":0}));
+            assert_eq!(result["games"], serde_json::json!({"at_least":0}));
             assert_eq!(result["preparing"], true);
             Ok(steps.load(Relaxed))
         };

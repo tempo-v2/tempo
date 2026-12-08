@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+import { Chess } from "chess.js";
+import { build } from "esbuild";
+import { parseHTML } from "linkedom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+
+test("Study shows provisional counts without granting them queue or command authority", async t => {
+  const uiDir = fileURLToPath(new URL(".", import.meta.url));
+  const { outputFiles: [bundle] } = await build({
+    stdin: {
+      contents: 'export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx";',
+      resolveDir: uiDir,
+    },
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
+    loader: { ".svg": "dataurl" }, write: false,
+    plugins: [{
+      name: "empty Study journals",
+      setup(plugin) {
+        plugin.onResolve({ filter: /^\.\/(answer-journal|puzzle-journal)\.js$/ },
+          args => ({ path: args.path, namespace: "fixture" }));
+        plugin.onLoad({ filter: /journal\.js$/, namespace: "fixture" }, args => ({
+          resolveDir: uiDir,
+          contents: args.path.includes("answer")
+            ? `export * from "./src/answer-journal.js";
+               export const pendingCardAction = async () => null;
+               export const nextSavedAnswer = async () => null;
+               export const nextOpeningAction = async () => null;
+               export const savedOpeningLeave = async () => null;
+               export const importPredecessorAnswer = async () => {};`
+            : `export * from "./src/puzzle-journal.js";
+               export const nextPuzzleCommand = async () => null;
+               export const importPuzzleCommand = async () => {};`,
+        }));
+      },
+    }],
+  });
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.matchMedia = () => ({ matches: true });
+  const globals = {
+    window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    ResizeObserver: class { observe() {} disconnect() {} }, sessionStorage: { getItem: () => null },
+  };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));
+  Object.assign(globalThis, globals);
+  const main = document.querySelector("main");
+  const root = createRoot(main);
+  try {
+    const module = { exports: {} };
+    new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+    const { Study, Notifications } = module.exports;
+    const chess = new Chess();
+    const dataset = "retained";
+    const day = "2026-12-08";
+    let current = {
+      dataset, attempt: 19, kind: "tactic", activity_mode: "single_answer", color: "white",
+      fen: chess.fen(), legal: chess.moves({ verbose: true }).map(move => move.lan), result: null,
+    };
+    let totals = null;
+    let countsUnavailable = false;
+    const commands = [];
+    const unexpected = [];
+    t.mock.method(globalThis, "fetch", async (path, options) => {
+      const endpoint = new URL(path, "http://tempo.test").pathname;
+      if (options?.method === "POST") commands.push({ path: endpoint, body: JSON.parse(options.body) });
+      switch (endpoint) {
+        case "/api/study": return Response.json(current);
+        case "/api/context": return Response.json({ dataset });
+        case "/api/study/next": return Response.json(null);
+        case "/api/study/counts": return countsUnavailable
+          ? Response.json({ code: "view_unavailable" }, { status: 503 }) : Response.json(totals);
+        case "/api/study/opening-focus": return Response.json({ focus: null });
+        case "/api/study/card-notes": return Response.json(null);
+        default:
+          unexpected.push(endpoint);
+          assert.fail("Unexpected Study request " + path);
+      }
+    });
+    const sounds = { play() {}, cancel() {} };
+    const mount = () => act(async () => root.render(createElement(Notifications, null,
+      createElement(Study, { sounds }))));
+    const refresh = () => act(async () => window.dispatchEvent(new window.Event("focus")));
+    const summary = () => main.querySelector(".study-queue-summary").textContent;
+    const button = name => [...main.querySelectorAll("button")].find(element => element.textContent === name);
+
+    await mount();
+    assert.match(summary(), /Updating counts…/);
+    assert.doesNotMatch(summary(), /\d+ new|\d+ reviews/);
+    assert.equal(button("Add more").disabled, true, "unknown counts do not invent a Study day");
+    assert.equal(button("Reveal answer").disabled, false);
+
+    // The split is synthetic; the reported live response only established the combined 656.
+    totals = { dataset, day, new: 20, reviews: 374, captured: 6, games: 650, immediate: 656, preparing: true, opening_order: "maia" };
+    await refresh();
+    assert.match(summary(), /20 new · 374 reviews · 6 captured puzzles · 650 game puzzles · Updating…/);
+    assert.equal(button("Reveal answer").disabled, false);
+    await act(async () => button("Add more").click());
+    assert.equal(button("Add cards").disabled, false,
+      "a fresh preparing response retains Add more's existing admission behavior");
+    assert.deepEqual(commands, [], "displaying provisional counts does not select or grade work");
+
+    totals = { ...totals, new: 19, reviews: 373, captured: 5, immediate: 655, preparing: false };
+    await refresh();
+    assert.match(summary(), /19 new · 373 reviews · 5 captured puzzles · 650 game puzzles/);
+    assert.doesNotMatch(summary(), /[Uu]pdating|Last reported/);
+
+    countsUnavailable = true;
+    await refresh();
+    assert.match(summary(), /19 new · 373 reviews · 5 captured puzzles · 650 game puzzles/);
+    assert.match(summary(), /Last reported counts — updating…/);
+    assert.equal(button("Add cards").disabled, true, "stale display counts cannot authorize an addition");
+    assert.equal(button("Reveal answer").disabled, false);
+
+    countsUnavailable = false;
+    const completeTotals = totals;
+    totals = { ...totals, games: undefined };
+    await refresh();
+    assert.match(summary(), /5 captured puzzles · 650 game puzzles/);
+    assert.match(summary(), /Last reported counts — updating…/);
+    assert.equal(button("Add cards").disabled, true, "an incomplete split cannot authorize an addition");
+
+    totals = { ...completeTotals, dataset: "replacement", new: 999 };
+    await refresh();
+    assert.match(summary(), /Updating counts…/);
+    assert.doesNotMatch(summary(), /999|19 new|373 reviews/);
+    assert.equal(button("Add more").disabled, true);
+    assert.equal(button("Add cards").disabled, true);
+    assert.deepEqual(commands, [], "a foreign summary cannot issue Study commands");
+
+    await act(async () => root.render(null));
+    current = null;
+    totals = { dataset, day, new: 0, reviews: 0, captured: 0, games: 0, immediate: 0, preparing: true };
+    await mount();
+    assert.match(summary(), /0 new · 0 reviews · 0 captured puzzles · 0 game puzzles · Updating…/);
+    assert.match(main.textContent, /Preparing today’s study cards…/);
+    assert.doesNotMatch(main.textContent, /No study cards are ready now/);
+    assert.deepEqual(commands, [{ path: "/api/study/next", body: { after: null, dataset } }]);
+    await refresh();
+    assert.equal(commands.length, 1, "provisional zero counts cannot drive another selection");
+
+    totals = { ...totals, new: { at_least: 0 }, reviews: { at_least: 0 },
+      captured: { at_least: 0 }, games: { at_least: 0 }, immediate: { at_least: 0 } };
+    await refresh();
+    assert.match(summary(), /0\+ new · 0\+ reviews · 0\+ captured puzzles · 0\+ game puzzles · Updating…/);
+    assert.match(main.textContent, /Preparing today’s study cards…/);
+    assert.doesNotMatch(main.textContent, /No study cards are ready now/);
+    assert.equal(commands.length, 1, "incomplete lower bounds cannot drive another selection");
+    assert.deepEqual(unexpected, []);
+  } finally {
+    await act(async () => root.unmount());
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  }
+});

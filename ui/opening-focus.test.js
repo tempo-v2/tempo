@@ -133,7 +133,7 @@ test("mounted Opening study settles the original start before starting a differe
           case "/api/study/counts": {
             const fromDataset = scenario.foreignFocus ? countsDataset : dataset;
             countsReads.push(fromDataset);
-            return fromDataset ? Response.json({ dataset: fromDataset, day, reviews: 0, new: 0, preparing: false })
+            return fromDataset ? Response.json({ dataset: fromDataset, day, reviews: 0, new: 0, captured: 0, games: 0, immediate: 0, preparing: false })
               : Response.json({}, { status: 503 });
           }
           case "/api/study/card-notes":

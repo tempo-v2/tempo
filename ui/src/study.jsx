@@ -65,7 +65,7 @@ function answerDecision(card, intent) {
 
 function validStudyCount(value) {
   return (Number.isSafeInteger(value) && value >= 0) ||
-    (Number.isSafeInteger(value?.at_least) && value.at_least > 0);
+    (Number.isSafeInteger(value?.at_least) && value.at_least >= 0);
 }
 
 function formatStudyCount(value) {
@@ -90,18 +90,12 @@ function useStudyCounts(dataset, enabled) {
       try {
         const response = await fetch("/api/study/counts", { signal: request.signal });
         const totals = response.ok ? await response.json() : null;
-        const valid = [totals?.new, totals?.reviews, totals?.immediate ?? 0].every(validStudyCount) &&
+        const valid = [totals?.new, totals?.reviews, totals?.immediate, totals?.captured, totals?.games].every(validStudyCount) &&
           typeof totals.dataset === "string" && Boolean(totals.dataset) &&
           typeof totals.preparing === "boolean" && typeof totals.day === "string" &&
           /^\d{4}-\d{2}-\d{2}$/.test(totals.day);
         if (active && !dirty && valid) {
-          setSnapshot(previous => ({
-            latest: totals,
-            ready: !totals.preparing ? totals
-              : previous?.ready?.day === totals.day && previous.ready.dataset === totals.dataset
-                ? previous.ready : null,
-            fresh: true,
-          }));
+          setSnapshot({ latest: totals, fresh: true });
         } else if (active && !dirty) {
           markUnconfirmed();
         }
@@ -339,7 +333,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const confirmedHandoff = useRef(null);
   const attemptedHandoff = useRef(null);
   const [counts, invalidateCounts] = useStudyCounts(recoveryDataset, !tacticBacklog);
-  const confirmedCounts = counts?.ready;
+  const displayCounts = counts?.latest;
   const freshCounts = counts?.fresh ? counts.latest : null;
   const [observedFocus, setObservedFocus] = useState(null);
   const focusBasis = useRef(null);
@@ -464,7 +458,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       const dayAdvanced = empty.day && freshCounts.day > empty.day;
       const sameDay = !empty.day || freshCounts.day === empty.day;
       const readyWork = sameDay && !freshCounts.preparing &&
-        (freshCounts.new !== 0 || freshCounts.reviews !== 0 || (freshCounts.immediate ?? 0) !== 0);
+        (freshCounts.new !== 0 || freshCounts.reviews !== 0 || freshCounts.immediate !== 0);
       if (dayAdvanced || readyWork) return null;
       return empty.day ? empty : { ...empty, day: freshCounts.day };
     });
@@ -1243,11 +1237,19 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     <div className="study-title-row">
       {tacticBacklog ? <h2>{tacticBacklog.label}</h2> : <h1>Study</h1>}
       {!tacticBacklog && <div className="study-queue-summary">
-        {!focus && confirmedCounts && <span>
-          <span>{formatStudyCount(confirmedCounts.new)} new</span>
-          {" · "}
-          <span>{formatStudyCount(confirmedCounts.reviews)} {confirmedCounts.reviews === 1 ? "review" : "reviews"}</span>
-          {confirmedCounts.immediate ? <>{" · "}<span>{formatStudyCount(confirmedCounts.immediate)} captured or game puzzles due</span></> : null}
+        {!focus && <span>
+          {displayCounts ? <>
+            <span>{formatStudyCount(displayCounts.new)} new</span>
+            {" · "}
+            <span>{formatStudyCount(displayCounts.reviews)} {displayCounts.reviews === 1 ? "review" : "reviews"}</span>
+            {" · "}
+            <span>{formatStudyCount(displayCounts.captured)} captured {displayCounts.captured === 1 ? "puzzle" : "puzzles"}</span>
+            {" · "}
+            <span>{formatStudyCount(displayCounts.games)} game {displayCounts.games === 1 ? "puzzle" : "puzzles"}</span>
+            {(!counts.fresh || displayCounts.preparing) && <>{" · "}<span role="status">
+              {counts.fresh ? "Updating…" : "Last reported counts — updating…"}
+            </span></>}
+          </> : <span role="status">Updating counts…</span>}
         </span>}
         {!focus && !editedReturn.current && <StudyAddNew key={recoveryDataset} day={counts?.latest.day} dataset={recoveryDataset}
           ready={!staleDataset && Boolean(freshCounts)}

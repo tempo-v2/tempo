@@ -684,7 +684,7 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
         (&day.key, day.due_head),
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let (committed_new, committed_due, committed_immediate, incomplete_pending): (i64, u32, u32, bool) = db.query_row(
+    let (committed_new, committed_due, committed_captured, committed_games, incomplete_pending): (i64, u32, u32, u32, bool) = db.query_row(
         "WITH pending AS MATERIALIZED (
            SELECT card_id FROM queue_pending ORDER BY available_after,accepted_at,card_id LIMIT 10001
          ), committed(card_id) AS (
@@ -692,50 +692,57 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
          )
          SELECT coalesce(sum(p.due_at IS NULL AND p.tactic_source IS NULL),0),
            coalesce(sum(p.due_at IS NOT NULL),0),
-           coalesce(sum(p.due_at IS NULL AND p.tactic_source IS NOT NULL),0),
-           ((SELECT count(*) FROM pending)=10001 AND EXISTS(
-              SELECT 1 FROM pending q CROSS JOIN study_card_holds h ON h.card=q.card_id
-              WHERE h.until_day IS NULL OR h.until_day>?1))
+           coalesce(sum(p.due_at IS NULL AND p.tactic_source='captured'),0),
+           coalesce(sum(p.due_at IS NULL AND p.tactic_source='games'),0),
+           (SELECT count(*) FROM pending)=10001
          FROM committed c CROSS JOIN prepared_queue p ON p.card_id=c.card_id
          WHERE p.active=1 AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
            AND NOT EXISTS(SELECT 1 FROM daily_due d
              WHERE d.day=?1 AND d.generation=?2 AND d.card_id=c.card_id)",
         (&day.key, day.due_head),
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     let incomplete_due = due_window == 10001 && reviews != due_window;
-    let immediate: u32 = db.query_row(
-        "SELECT count(*) FROM (
+    let (captured, games): (u32, u32) = db.query_row(
+        "SELECT (SELECT count(*) FROM (
            SELECT 1 FROM prepared_queue INDEXED BY prepared_immediate_tactic
            WHERE active=1 AND reserved=0 AND due_at IS NULL
              AND tactic_source='captured' AND tactic_hold_until IS NULL
-           UNION ALL
+           LIMIT 10001
+         )), (SELECT count(*) FROM (
            SELECT 1 FROM prepared_queue INDEXED BY prepared_immediate_game
            WHERE active=1 AND reserved=0 AND due_at IS NULL
              AND tactic_source='games' AND tactic_hold_until IS NULL
              AND game_played_day BETWEEN ?1 AND ?2 LIMIT 10001
-         )",
+         ))",
         (game_puzzle_start(&day.key)?, &day.key),
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     reviews += committed_due;
     new += committed_new;
     let cap = crate::queue::COUNT_CAP as u32;
-    let capped = |count| {
-        if count > cap {
-            json!({"at_least":cap})
+    // The bounded pending prefix can omit any category. Its observed zero is
+    // a lower bound too, never proof that the remaining source is empty.
+    let capped = |count: u32, incomplete: bool| {
+        if incomplete || count > cap {
+            json!({"at_least":count.min(cap)})
         } else {
             json!(count)
         }
     };
-    let reviews = capped(reviews);
-    let immediate = capped(immediate + committed_immediate);
+    let new = capped(u32::try_from(new)?, incomplete_pending);
+    let reviews = capped(reviews, incomplete_due || incomplete_pending);
+    let captured = captured + committed_captured;
+    let games = games + committed_games;
+    let immediate = capped(captured + games, incomplete_pending);
+    let captured = capped(captured, incomplete_pending);
+    let games = capped(games, incomplete_pending);
     let order_ready = order::published_order(db, &day.key)?
         .is_some_and(|order| (order.remaining || order.complete) && !order.unavailable_openings);
     Ok(Some(
         json!({"day":day.key,"dataset":db::dataset(db)?,"new":new,"reviews":reviews,
-        "immediate":immediate,"opening_order":day.source,"preparing":incomplete_due || incomplete_pending || !order_ready || !all_lanes_ready(db,&day,&clock)?}),
+        "immediate":immediate,"captured":captured,"games":games,"opening_order":day.source,"preparing":incomplete_due || incomplete_pending || !order_ready || !all_lanes_ready(db,&day,&clock)?}),
     ))
 }
 
@@ -7542,6 +7549,268 @@ mod tests {
     }
 
     #[test]
+    fn saturated_pending_counts_report_lower_bounds_without_scanning_the_suffix() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("pending-count-prefix.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        let fen = chess::fen(&chess::position("")?);
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10001)
+             INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+             SELECT printf('a-captured-%05d',i),'tactic',CAST(x'ff' AS TEXT),'white',?1,
+                    printf('a-captured-%05d',i),'[\"e2e4\"]',1 FROM n",
+            [&fen],
+        )?;
+        crate::games::test_puzzle_game(&db, "pending-game", Some(&key))?;
+        let add_games = |db: &Connection, first: i64, last: i64| -> Result<()> {
+            db.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(?1) UNION ALL SELECT i+1 FROM n WHERE i<?2)
+                 INSERT INTO cards(id,kind,title,color,fen,position_id,answers,source_game_id,source_ply)
+                 SELECT printf('z-game-%05d',i),'tactic',CAST(x'ff' AS TEXT),'white',?3,
+                        printf('z-game-%05d',i),'[\"e2e4\"]','pending-game',i FROM n",
+                (first, last, &fen),
+            )?;
+            db.execute(
+                "INSERT INTO game_puzzle_day(card,played_day)
+                 SELECT id,?1 FROM cards WHERE source_game_id='pending-game'
+                   AND source_ply BETWEEN ?2 AND ?3",
+                (&key, first, last),
+            )?;
+            Ok(())
+        };
+        add_games(&db, 1, 1)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        let reserve = |db: &Connection| -> Result<()> {
+            db.execute(
+                "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
+                 SELECT card_id,kind,availability_version,0,0 FROM prepared_queue",
+                [],
+            )?;
+            Ok(())
+        };
+        reserve(&db)?;
+        prepare_test_day(&mut db, now)?;
+
+        let measure = |db: &Connection| -> Result<(Value, usize)> {
+            db.flush_prepared_statement_cache();
+            let steps = Arc::new(AtomicUsize::new(0));
+            let measured = steps.clone();
+            let writes = db.total_changes();
+            db.progress_handler(1, Some(move || {
+                measured.fetch_add(1, Relaxed);
+                false
+            }));
+            let result = counts(db, now);
+            db.progress_handler(0, None::<fn() -> bool>);
+            assert_eq!(db.total_changes(), writes, "count reads must remain read-only");
+            Ok((result?.unwrap(), steps.load(Relaxed)))
+        };
+        let (before, before_steps) = measure(&db)?;
+        assert_eq!(before["captured"], json!({"at_least":10_000}));
+        assert_eq!(before["games"], json!({"at_least":0}));
+        assert_eq!(before["new"], json!({"at_least":0}));
+        assert_eq!(before["reviews"], json!({"at_least":0}));
+        assert_eq!(before["immediate"], json!({"at_least":10_000}));
+        assert_eq!(before["preparing"], true);
+
+        // The hidden source grows behind the same bounded prefix. Invalid
+        // display text and the extra accepted work must not expand this read.
+        add_games(&db, 2, 1001)?;
+        reserve(&db)?;
+        order::prepare_test(&mut db, now)?;
+        let (after, after_steps) = measure(&db)?;
+        assert_eq!(after, before);
+        assert!(after_steps <= before_steps + 1000,
+            "pending suffix expanded count work from {before_steps} to {after_steps} VM steps");
+
+        // Once the pending cohort fits, exact source counts are available
+        // again; captures remain capped independently in the unreserved lane.
+        db.execute(
+            "DELETE FROM queue_pending WHERE card_id IN (
+               SELECT card_id FROM prepared_queue WHERE tactic_source='captured')",
+            [],
+        )?;
+        order::prepare_test(&mut db, now)?;
+        let complete = counts(&db, now)?.unwrap();
+        assert_eq!(complete["games"], 1001);
+        assert_eq!(complete["captured"], json!({"at_least":10_000}));
+        assert_eq!(complete["new"], 0);
+        assert_eq!(complete["reviews"], 0);
+        assert_eq!(complete["preparing"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn regular_daily_work_precedes_large_captured_and_game_backlogs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("regular-before-backlogs.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        db.execute(
+            "UPDATE new_opening_settings SET opening_limit=1,tactic_limit=3",
+            [],
+        )?;
+        opening(&db, "Daily opening", &["e2e4"])?;
+        for index in 0..73 {
+            tactic(&db, &format!("regular-{index:03}"), (index < 70).then_some(now - 1))?;
+        }
+        let fen = chess::fen(&chess::position("")?);
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<70)
+             INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+             SELECT printf('captured-%04d',i),'tactic','Captured','white',?1,
+                    printf('captured-%04d',i),'[\"e2e4\"]',1 FROM n",
+            [&fen],
+        )?;
+        crate::games::test_puzzle_game(&db, "backfilled-game", Some(&key))?;
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1000)
+             INSERT INTO cards(id,kind,title,color,fen,position_id,answers,source_game_id,source_ply)
+             SELECT printf('game-%04d',i),'tactic','Game','white',?1,
+                    printf('game-%04d',i),'[\"e2e4\"]','backfilled-game',i FROM n",
+            [&fen],
+        )?;
+        db.execute(
+            "INSERT INTO game_puzzle_day(card,played_day)
+             SELECT id,?1 FROM cards WHERE source_game_id='backfilled-game'",
+            [&key],
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let mut regular: HashSet<String> = db.prepare(
+            "SELECT card_id FROM daily_due WHERE day=?1
+               AND generation=(SELECT due_head FROM daily_day WHERE day=?1)
+             UNION SELECT n.card_id FROM daily_new n JOIN daily_day d ON d.day=n.day
+               WHERE n.day=?1 AND n.committed=0
+                 AND n.generation=CASE n.kind WHEN 'opening' THEN d.opening_new_head ELSE d.tactic_new_head END",
+        )?.query_map([&key], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        assert_eq!(regular.len(), 74);
+        let initial = counts(&db, now)?.unwrap();
+        assert_eq!(initial["new"], 4);
+        assert_eq!(initial["reviews"], 70);
+        assert_eq!(initial["immediate"], 1070);
+        assert_eq!(initial["captured"], 70);
+        assert_eq!(initial["games"], 1000);
+
+        let mut next = open_study(&mut db)?;
+        for index in 0..74 {
+            let mut issued = next.take().expect("ordinary work must precede both backlogs");
+            if index == 64 {
+                let attempt = issued.attempt;
+                drop(db);
+                db = Database::init(&path)?;
+                issued = open_study(&mut db)?.expect("retain the active ordinary target on reopen");
+                assert_eq!(issued.attempt, attempt);
+            }
+            let card = crate::study_store::unanswered_card(&db)?.unwrap();
+            assert!(regular.remove(&card), "non-daily or duplicate target before daily work is done: {card}");
+            next = answer_and_next(&mut db, issued, "e2e4")?;
+        }
+        assert!(regular.is_empty());
+        let after_regular = counts(&db, now)?.unwrap();
+        assert_eq!(after_regular["new"], 0);
+        assert_eq!(after_regular["reviews"], 0);
+        assert_eq!(after_regular["immediate"], 1070);
+        assert_eq!(after_regular["captured"], 70);
+        assert_eq!(after_regular["games"], 1000);
+        let daily = day(&db, &key)?.unwrap();
+        assert_eq!(charged(&db, &daily, "opening")?, 1);
+        assert_eq!(charged(&db, &daily, "tactic")?, 3);
+
+        // More than one Order window of captures must finish before games.
+        let mut captured = HashSet::new();
+        for _ in 0..70 {
+            let issued = next.take().expect("captured backlog is ready");
+            let card = crate::study_store::test_attempt_card(&db, issued.attempt)?;
+            let source: String = db.query_row(
+                "SELECT tactic_source FROM prepared_queue WHERE card_id=?1",
+                [&card],
+                |row| row.get(0),
+            )?;
+            assert_eq!(source, "captured");
+            assert!(captured.insert(card));
+            next = answer_and_next(&mut db, issued, "e2e4")?;
+        }
+        let game = next.expect("game backlog follows all ready captures");
+        let game_card = crate::study_store::test_attempt_card(&db, game.attempt)?;
+        assert_eq!(db.query_row(
+            "SELECT tactic_source FROM prepared_queue WHERE card_id=?1",
+            [&game_card],
+            |row| row.get::<_, String>(0),
+        )?, "games");
+        let after_captured = counts(&db, now)?.unwrap();
+        assert_eq!(after_captured["immediate"], 1000);
+        assert_eq!(after_captured["captured"], 0);
+        assert_eq!(after_captured["games"], 1000);
+        assert_eq!(charged(&db, &daily, "opening")?, 1);
+        assert_eq!(charged(&db, &daily, "tactic")?, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn preparing_daily_work_does_not_start_personal_backlogs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("preparing-before-backlogs.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        opening(&db, "Preparing opening", &["e2e4"])?;
+        tactic(&db, "ordinary-new", None)?;
+        tactic(&db, "ordinary-review", Some(now - 1))?;
+        tactic(&db, "captured", None)?;
+        db.execute("UPDATE cards SET tactic_captured=1 WHERE id='captured'", [])?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let opening_version = day(&db, &key)?.unwrap().openings;
+        db.execute("UPDATE daily_day SET openings_version=NULL WHERE day=?1", [&key])?;
+        order::prepare_test(&mut db, now)?;
+        assert!(counts(&db, now)?.unwrap()["preparing"].as_bool().unwrap());
+
+        let mut next = open_study(&mut db)?.unwrap();
+        let mut ordinary = HashSet::new();
+        for index in 0..2 {
+            let card = crate::study_store::test_attempt_card(&db, next.attempt)?;
+            assert!(matches!(card.as_str(), "ordinary-new" | "ordinary-review"));
+            assert!(ordinary.insert(card));
+            let after = Next { after: Some(next.attempt), dataset: Some(next.dataset.clone()) };
+            review::answer(&mut db, AnswerIntentV1 {
+                attempt: next.attempt,
+                dataset: next.dataset,
+                action: AnswerAction::Play("e2e4".into()),
+            })?;
+            order::prepare_test(&mut db, now)?;
+            let result = review::next_at(&mut db, after, now);
+            if index == 0 {
+                next = result?.expect("ready regular tactics stay usable while openings prepare");
+            } else {
+                assert!(result.err().expect("preparation is not exhaustion").is::<Preparing>());
+                break;
+            }
+        }
+        assert!(db::prior_review(&db, "captured")?.is_none());
+        assert_eq!(counts(&db, now)?.unwrap()["immediate"], 1);
+
+        db.execute(
+            "UPDATE daily_day SET openings_version=?2 WHERE day=?1",
+            (&key, opening_version),
+        )?;
+        order::prepare_test(&mut db, now)?;
+        // Resume the accepted activity using its continuation address.
+        let active = crate::study_store::current(&db)?.expect("accepted tactic stays resumable");
+        let opening = review::next_at(&mut db, Next {
+            after: Some(active.attempt), dataset: Some(active.dataset),
+        }, now)?.expect("the newly ready opening precedes captures");
+        assert_eq!(opening.kind, "opening");
+        let captured = answer_and_next(&mut db, opening, "e2e4")?
+            .expect("captured work follows the completed ordinary lanes");
+        assert_eq!(crate::study_store::test_attempt_card(&db, captured.attempt)?, "captured");
+        Ok(())
+    }
+
+    #[test]
     fn personal_tactics_are_due_without_using_daily_allocations() -> Result<()> {
         use crate::{full_line::Move, tactic_capture, tactic_import};
 
@@ -7631,6 +7900,8 @@ mod tests {
         assert_eq!(status["new"], 1, "publication keeps the regular lane ready");
         assert_eq!(status["reviews"], 1);
         assert_eq!(status["immediate"], 3);
+        assert_eq!(status["captured"], 1);
+        assert_eq!(status["games"], 2);
         // Requalifying an unseen result changes its version and the combined order only.
         db.execute(
             "UPDATE cards SET answers=json_array('e2e4','d2d4') WHERE id=?1",
@@ -7646,6 +7917,8 @@ mod tests {
         );
         assert_eq!(status["reviews"], 1);
         assert_eq!(status["immediate"], 2);
+        assert_eq!(status["captured"], 1);
+        assert_eq!(status["games"], 1);
         // Ordinary late arrivals and game/capture display metadata cannot enter
         // either prepared lane. Reopening must retain both accepted publications.
         tactic(&db, "late-ordinary", None)?;
@@ -7662,8 +7935,25 @@ mod tests {
         assert_eq!(status["new"], 1);
         assert_eq!(status["reviews"], 1);
         assert_eq!(status["immediate"], 2);
+        assert_eq!(status["captured"], 1);
+        assert_eq!(status["games"], 1);
 
-        let captured = open_study(&mut db)?.unwrap();
+        let mut next = open_study(&mut db)?;
+        let mut regular = HashSet::new();
+        for _ in 0..2 {
+            let issued = next.take().expect("ordinary daily work precedes personal puzzles");
+            let card = crate::study_store::test_attempt_card(&db, issued.attempt)?;
+            assert!(matches!(card.as_str(), "ordinary-new" | "ordinary-review"));
+            assert!(regular.insert(card));
+            next = answer_and_next(&mut db, issued, "e2e4")?;
+        }
+        assert_eq!(counts(&db, now)?.unwrap()["new"], 0);
+        assert_eq!(counts(&db, now)?.unwrap()["reviews"], 0);
+        let before_personal = daily_state(&db)?;
+        let captured = next.expect("captured puzzle follows completed daily work");
+        let issued_counts = counts(&db, now)?.unwrap();
+        assert_eq!(issued_counts["captured"], 1, "the active capture stays in its source count");
+        assert_eq!(issued_counts["games"], 1);
         assert_eq!(
             crate::study_store::test_attempt_card(&db, captured.attempt)?,
             first
@@ -7691,12 +7981,14 @@ mod tests {
             crate::learning::Rating::Good
         ));
 
-        assert_eq!(daily_state(&db)?, before);
+        assert_eq!(daily_state(&db)?, before_personal);
         let status = counts(&db, now)?.unwrap();
-        assert_eq!(status["new"], 1);
-        assert_eq!(status["reviews"], 1);
+        assert_eq!(status["new"], 0);
+        assert_eq!(status["reviews"], 0);
         assert_eq!(status["immediate"], 1);
-        let ordinary = review::next(
+        assert_eq!(status["captured"], 0);
+        assert_eq!(status["games"], 1);
+        let game_review = review::next(
             &mut db,
             Next {
                 after: Some(captured.attempt),
@@ -7704,12 +7996,6 @@ mod tests {
             },
         )?
         .unwrap();
-        let ordinary_card = crate::study_store::test_attempt_card(&db, ordinary.attempt)?;
-        assert!(matches!(
-            ordinary_card.as_str(),
-            "ordinary-new" | "ordinary-review"
-        ));
-        let game_review = answer_and_next(&mut db, ordinary, "e2e4")?.unwrap();
         assert_eq!(
             crate::study_store::test_attempt_card(&db, game_review.attempt)?,
             game
@@ -7725,27 +8011,20 @@ mod tests {
         )?;
         assert_eq!(daily_state(&db)?, before_game);
         assert_eq!(counts(&db, now)?.unwrap()["immediate"], 0);
+        assert_eq!(counts(&db, now)?.unwrap()["captured"], 0);
+        assert_eq!(counts(&db, now)?.unwrap()["games"], 0);
         let schedule = crate::db::learning_snapshot(&db, &first)?;
         assert_eq!(capture(&mut db, 2)?, first);
         assert_eq!(crate::db::learning_snapshot(&db, &first)?, schedule);
         order::prepare_test(&mut db, now)?;
-        let mut next = review::next(
+        let next = review::next(
             &mut db,
             Next {
                 after: Some(game_review.attempt),
                 dataset: Some(puzzle.dataset.clone()),
             },
         )?;
-        let mut remaining = HashSet::from([ordinary_card]);
-        while let Some(issued) = next {
-            let card = crate::study_store::unanswered_card(&db)?.unwrap();
-            remaining.insert(card);
-            next = answer_and_next(&mut db, issued, "e2e4")?;
-        }
-        assert_eq!(
-            remaining,
-            HashSet::from(["ordinary-new".into(), "ordinary-review".into()])
-        );
+        assert!(next.is_none(), "late ordinary arrivals stay outside today's allocation");
         assert_eq!(daily_state(&db)?.0, 1);
 
         db.execute(
@@ -7844,7 +8123,16 @@ mod tests {
 
         // Only the combined order needs rebuilding. Both ordinary lanes and
         // the personal work reach real Study without altering daily charges.
-        let issued = open_study(&mut db)?.unwrap();
+        let mut next = open_study(&mut db)?;
+        let mut regular = HashSet::new();
+        for _ in 0..2 {
+            let issued = next.take().expect("ordinary daily work is ready");
+            let card = crate::study_store::test_attempt_card(&db, issued.attempt)?;
+            assert!(matches!(card.as_str(), "!ordinary" | "zz-review"));
+            assert!(regular.insert(card));
+            next = answer_and_next(&mut db, issued, "e2e4")?;
+        }
+        let issued = next.expect("personal capture follows ordinary daily work");
         assert_eq!(
             crate::study_store::test_attempt_card(&db, issued.attempt)?,
             unallocated
@@ -7862,22 +8150,14 @@ mod tests {
             },
             review::FullLineSurface::Study,
         )?;
-        let mut next = review::next(
+        let next = review::next(
             &mut db,
             Next {
                 after: Some(issued.attempt),
                 dataset: Some(puzzle.dataset),
             },
         )?;
-        let mut remaining = HashSet::new();
-        while let Some(issued) = next {
-            remaining.insert(crate::study_store::test_attempt_card(&db, issued.attempt)?);
-            next = answer_and_next(&mut db, issued, "e2e4")?;
-        }
-        assert_eq!(
-            remaining,
-            HashSet::from(["!ordinary".to_owned(), "zz-review".to_owned()])
-        );
+        assert!(next.is_none());
         assert_eq!(charged(&db, &current, "tactic")?, 1);
         Ok(())
     }
@@ -7915,14 +8195,20 @@ mod tests {
         assert_eq!(reply["id"], ordinary);
         prepare_test_day(&mut db, now)?;
         assert_eq!(slots(&db)?, ["z-ordinary", "zz-next"]);
-        let issued = open_study(&mut db)?.unwrap();
+        let mut next = open_study(&mut db)?;
+        for expected in ["z-ordinary", "zz-next"] {
+            let issued = next.take().expect("replacement ordinary allocation is ready");
+            assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, expected);
+            next = answer_and_next(&mut db, issued, "e2e4")?;
+        }
+        let issued = next.expect("converted capture follows the replacement allocation");
         assert_eq!(
             crate::study_store::test_attempt_card(&db, issued.attempt)?,
             ordinary
         );
         assert_eq!(
             charged(&db, &day(&db, &day_at(now)?)?.unwrap(), "tactic")?,
-            0
+            2
         );
         Ok(())
     }
@@ -7952,7 +8238,7 @@ mod tests {
         while !queue_store::seed_batch(&mut db)? {}
         prepare_test_day(&mut db, now)?;
 
-        for expected in ["game-a", "opening", "game-b", "regular-tactic"] {
+        for expected in ["opening", "regular-tactic", "opening", "game-a", "game-b", "game-c"] {
             let entry = queue_store::select(&db, now)?.unwrap();
             if expected == "opening" {
                 assert_eq!(entry.kind, expected);
@@ -8071,7 +8357,20 @@ mod tests {
             after,
             dataset: Some(dataset.clone()),
         };
-        let boundary = review::next_at(&mut db, next(None), now)?.unwrap();
+        let scheduled = review::next_at(&mut db, next(None), now)?.unwrap();
+        assert_eq!(
+            crate::study_store::test_attempt_card(&db, scheduled.attempt)?,
+            "g-recent-review"
+        );
+        review::answer(
+            &mut db,
+            AnswerIntentV1 {
+                dataset: dataset.clone(),
+                attempt: scheduled.attempt,
+                action: AnswerAction::Play("e2e4".into()),
+            },
+        )?;
+        let boundary = review::next_at(&mut db, next(Some(scheduled.attempt)), now)?.unwrap();
         assert_eq!(
             crate::study_store::test_attempt_card(&db, boundary.attempt)?,
             "e-boundary"
@@ -8100,27 +8399,10 @@ mod tests {
             serde_json::to_value(review::answer(&mut db, answer())?)?
         );
 
-        let scheduled = review::next_requested(
-            &mut db,
-            (next(Some(boundary.attempt)), Some(TacticSource::Games)),
-        )?
-        .unwrap();
-        assert_eq!(
-            crate::study_store::test_attempt_card(&db, scheduled.attempt)?,
-            "g-recent-review"
-        );
-        review::answer(
-            &mut db,
-            AnswerIntentV1 {
-                dataset: dataset.clone(),
-                attempt: scheduled.attempt,
-                action: AnswerAction::Play("e2e4".into()),
-            },
-        )?;
         assert!(
             review::next_requested(
                 &mut db,
-                (next(Some(scheduled.attempt)), Some(TacticSource::Games))
+                (next(Some(boundary.attempt)), Some(TacticSource::Games))
             )?
             .is_none()
         );

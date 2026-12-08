@@ -8,6 +8,21 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) use daily_store::{MaintenanceOrder, order::ReadyGeneration};
 
+/// Rebuild the disposable order under this runtime's selection policy before
+/// serving. The service holds the database lock and has not started its writer
+/// or preparation workers yet. Issued leases and committed work are unchanged.
+pub(crate) fn invalidate_saved_order(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE study_order_state
+         SET revision=revision+1,basis=NULL,captured_revision=NULL,
+             required_stage=NULL,forecast_stage=NULL
+         WHERE singleton=1 AND (head IS NOT NULL OR captured_revision IS NOT NULL
+             OR required_stage IS NOT NULL OR forecast_stage IS NOT NULL)",
+        [],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod settings_tests {
     use super::*;
@@ -1111,6 +1126,47 @@ mod tests {
     fn prepare(db: &mut Connection, now: i64) -> Result<()> {
         while !seed_batch(db)? {}
         daily_store::prepare_test_day(db, now)
+    }
+
+    #[test]
+    fn restart_refresh_changes_only_the_order_and_preserves_issued_work() -> Result<()> {
+        let (directory, mut db, now) = fixture()?;
+        tactic(&db, "first", Some(now - 60))?;
+        tactic(&db, "second", Some(now - 60))?;
+        prepare(&mut db, now)?;
+        let issued = select(&db, now)?.expect("prepared review");
+        let learning: i64 = db.query_row("SELECT count(*) FROM learning", [], |r| r.get(0))?;
+        let revision: i64 = db.query_row(
+            "SELECT revision FROM study_order_state WHERE singleton=1", [], |r| r.get(0),
+        )?;
+        drop(db);
+        let mut db = Database::init(&directory.path().join("queue.sqlite3"))?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read { table_name: "study_order_state", .. }
+            | AuthAction::Update { table_name: "study_order_state", .. } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
+        let before = db.total_changes();
+        invalidate_saved_order(&db)?;
+        assert_eq!(db.total_changes() - before, 1, "refresh is one addressed write");
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(db.query_row(
+            "SELECT revision FROM study_order_state WHERE singleton=1", [], |r| r.get::<_, i64>(0),
+        )?, revision + 1);
+        assert!(db.query_row(
+            "SELECT basis IS NULL AND captured_revision IS NULL AND required_stage IS NULL
+                AND forecast_stage IS NULL FROM study_order_state WHERE singleton=1", [],
+            |r| r.get::<_, bool>(0),
+        )?);
+        assert_eq!(select(&db, now)?, Some(issued.clone()), "the issued lease survives");
+        finish(&db, issued.work, true, now)?;
+        assert!(select(&db, now).unwrap_err().is::<Preparing>());
+        daily_store::order::prepare_test(&mut db, now)?;
+        let next = select(&db, now)?.expect("rebuilt successor");
+        assert_ne!(next.card, issued.card);
+        assert_eq!(db.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_, i64>(0))?, learning);
+        Ok(())
     }
 
     fn forbid_study(context: AuthContext<'_>) -> Authorization {

@@ -626,13 +626,6 @@ impl Input {
         {
             return self.pop_pending();
         }
-        // Game archive backfills can be much larger than a day of regular
-        // work. Alternate opportunities using the persisted selection count.
-        if selected % 2 == 0
-            && let Some(entry) = self.immediate.pop_front()
-        {
-            return Some(entry);
-        }
         let (preferred, balance) =
             daily_plan::mix(&self.key, self.balance, self.reviews, self.introductions);
         let first = usize::from(self.last.as_deref() == Some("opening"));
@@ -650,14 +643,15 @@ impl Input {
                 }
             }
         }
+        // Captured/game puzzles follow the regular daily work. A lane still
+        // preparing is not evidence that its regular work has been exhausted.
+        if !self.lanes_ready {
+            return None;
+        }
         if let Some(entry) = self.immediate.pop_front() {
             return Some(entry);
         }
-        if self.lanes_ready {
-            self.pop_pending()
-        } else {
-            None
-        }
+        self.pop_pending()
     }
 
     async fn build_ready(
@@ -1603,6 +1597,14 @@ mod tests {
             "INSERT INTO learning SELECT id,1,1,?1,?1 FROM cards",
             [now - 1],
         )?;
+        let day = day_at(now)?;
+        crate::games::test_puzzle_game(&db, "backlog-game", Some(&day))?;
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,source_game_id,source_ply)
+             VALUES('game-backlog','tactic','Game','white',?1,'game-backlog','[\"e2e4\"]','backlog-game',0)",
+            [crate::chess::fen(&crate::chess::position("")?)],
+        )?;
+        crate::catalog::publish_game_puzzle_day(&db, "game-backlog", Some(day.parse()?))?;
         while !queue_store::seed_batch(&mut db)? {}
         super::super::prepare_test_day(&mut db, now)?;
         for index in 1..=WINDOW {
@@ -1617,10 +1619,18 @@ mod tests {
             db.query_row("SELECT count(*) FROM study_order_entry", [], |row| {
                 row.get(0)
             })?;
-        assert_eq!(retained, 1, "one cleanup turn must reclaim the old window");
+        assert_eq!(retained, 2, "one cleanup turn must reclaim the old window");
         let selection = queue_store::select(&db, now)?.unwrap();
         assert_eq!(selection.card, format!("card{:05}", WINDOW + 1));
         queue_store::finish(&db, selection.work, true, now)?;
+        let game = queue_store::select(&db, now)?.expect("backlog follows the final regular target");
+        assert_eq!(game.card, "game-backlog");
+        db.execute(
+            "INSERT INTO learning VALUES(?1,1,1,?2,?3)",
+            (&game.card, now, now + 86_400),
+        )?;
+        queue_store::finish(&db, game.work, true, now)?;
+        prepare_test(&mut db, now)?;
         assert!(queue_store::select(&db, now)?.is_none());
         Ok(())
     }
