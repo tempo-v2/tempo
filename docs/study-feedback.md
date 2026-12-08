@@ -57,7 +57,7 @@ insufficient.
 
 ## Queue summary
 
-Study displays the aggregate New, Reviews, and Captured or game puzzles due
+Study displays separate New, Reviews, Captured puzzles, and Game puzzles
 counts from the Queue summary. Study commands carry the addressed issued work
 identity for completion. Issuance, Current and opening command replies do not
 read or persist a per-attempt count category. Existing saved attempts and
@@ -332,6 +332,16 @@ Omitting the query parameter selects the normal daily order.
 The backlog has no daily-count polling or Add more control. Its Current,
 hand-off, accepted-move and receipt recovery calls use the existing Study
 contracts and visibility rules.
+
+The ordinary Study summary reports separate captured-puzzle and game-puzzle
+backlogs from Queue's authoritative source projection. Capture includes Puzzle
+Rush and other manual captures; titles, URLs and PGN tags do not classify a
+card. A learned puzzle belongs to the ordinary scheduled-review count when due.
+Show the latest matching totals even while preparation is incomplete, with an
+updating indication. A failed refresh retains the last reported totals marked
+as updating; an absent matching snapshot shows an updating placeholder, never
+invented zeroes. Provisional or stale totals do not prove that Study is complete
+and do not replace the existing fresh-count and command-admission checks.
 
 Queue chooses the oldest due card in that source, then the first unseen card by
 stable identity. A saved capture takes precedence over a recorded game

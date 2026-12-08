@@ -129,6 +129,15 @@ attempts and repeats keep their place. For an opening chain, each move takes a
 slot and a child can be issued after its required parents are introduced.
 Explicit Lichess pack study remains available independently.
 
+Normal Study completes the daily mix of new cards and scheduled reviews before
+starting unlearned captured puzzles, followed by unlearned game puzzles. Ready
+retries retain their priority. A regular lane still preparing does not authorize
+starting either backlog. Captured puzzles include Puzzle Rush and other manual
+captures; learned puzzles remain in the normal scheduled-review group.
+The summary shows separate new, review, captured-puzzle and game-puzzle counts.
+Reported counts remain visible with an updating label while preparation is
+incomplete or a refresh has failed.
+
 A separate process estimates opening encounters with the same provisioned
 Maia runtime as Coverage. For a local checkout, run it alongside the serving
 command:
@@ -152,12 +161,17 @@ worker before switching its release and verify both the running worker and the
 Study fallback with the worker stopped. Schema-19 database migration begins
 new allocations on the first local day after cutover.
 
-The server starts its SQLite writer before attempting to start the Study queue
-preparation thread. A thread launch error is logged and the HTTP server still
-starts. Health reads no database state and context reads only the retained
-dataset identity. Study can resume an existing activity or use a valid
-published order. Next returns `study_preparing` when it needs a new order.
-Restarting the server retries the preparation thread launch.
+While holding the database lock, startup invalidates the disposable saved order
+with one Queue-owned row update. The existing day, allowances, active exercise,
+leases, retries and Learning are retained; the worker rebuilds unissued work
+using the current ordering policy. The server starts its SQLite writer before
+attempting to start the Study queue preparation thread. A thread launch error
+is logged and the HTTP server still starts. Health reads no database state and
+context reads only the retained dataset identity. Study can resume an existing
+activity and replay its accepted answers. New selection waits for a newly
+published order: Next returns `study_preparing` while preparation is running,
+or `study_preparation_unavailable` if its worker is unavailable. Restarting the
+server retries the preparation thread launch.
 
 ## Verification
 

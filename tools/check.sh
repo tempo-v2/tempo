@@ -44,6 +44,10 @@ case "${1:-develop}" in
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation
+    check_boundary daily_store::tests::regular_daily_work_precedes_large_captured_and_game_backlogs
+    check_boundary daily_store::tests::preparing_daily_work_does_not_start_personal_backlogs
+    check_boundary daily_store::tests::saturated_pending_counts_report_lower_bounds_without_scanning_the_suffix
+    check_boundary daily_store::order::tests::bounded_window_refills_without_returning_false_empty
     check_boundary daily_store::order::tests::immediate_and_ordinary_planning_skip_unrelated_catalog_growth
     check_boundary daily_store::tests::capture_of_a_prepared_ordinary_tactic_releases_only_its_unissued_slot
     check_boundary daily_store::tests::capture_outside_todays_allocation_keeps_its_published_lane_fresh
@@ -53,6 +57,8 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::schema_69_game_puzzle_recency_filters_study_and_the_game_backlog
     check_boundary daily_store::tests::schema_68_personal_tactics_are_due_with_zero_new_allowance
     check_boundary queue_store::tests::tactic_source_selection_uses_only_addressed_queue_capabilities
+    check_boundary queue_store::tests::restart_refresh_changes_only_the_order_and_preserves_issued_work
+    check_boundary preview_tests::startup_refresh_preserves_active_study_and_answer_replay
     check_boundary db::interactive::opening_authoring::tests::catalog_restore_has_no_direct_queue_access_and_save_reconciles_exact_work
     check_boundary chess::mates::tests::shortest_distance_and_all_roots_are_proved
     check_boundary game_pipeline::tests::mates_from_real_import_deduplicate_and_issue_every_shortest_branch
@@ -280,7 +286,7 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-card-actions.test.js opening-line.test.js drill.test.js
+    time npm --prefix ui test -- position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;

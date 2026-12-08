@@ -1814,6 +1814,7 @@ async fn serve_on(
     // finish. Keep the same lock until the service has drained them all.
     let _shutdown_lock = database_lock.try_clone()?;
     let connection = Database::init(&db)?;
+    queue_store::invalidate_saved_order(&connection)?;
     let explorer = match registered_explorer(&db, &connection) {
         Ok(endpoint) => Some(endpoint),
         Err(error) => {
@@ -2838,6 +2839,62 @@ mod preview_tests {
             Ok::<_, anyhow::Error>(())
         }
         .await;
+        let _ = stop.send(());
+        let stopped = tokio::time::timeout(Duration::from_secs(8), server).await??;
+        result?;
+        stopped
+    }
+
+    #[tokio::test]
+    async fn startup_refresh_preserves_active_study_and_answer_replay() -> Result<()> {
+        let _admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("study.sqlite3");
+        let mut db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('retained','tactic','Retained','white',?1,'retained','[\"e2e4\"]')",
+            [chess::fen(&chess::position("")?)],
+        )?;
+        db.execute("INSERT INTO learning VALUES('retained',1,1,?1,?1)", [now - 60])?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let retained = review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?
+            .expect("retained attempt");
+        let attempt = retained.attempt;
+        let retained = serde_json::to_value(retained)?;
+        drop(db);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let origin = format!("http://{}", listener.local_addr()?);
+        let (stop, stopping) = oneshot::channel();
+        let server = tokio::spawn(serve_on(
+            database.clone(), listener, None, true,
+            async { let _ = stopping.await; },
+            |_, _, _, _| Err(io::Error::other("injected preparation launch failure")),
+        ));
+        let result = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(8)).build()?;
+            let current = client.get(format!("{origin}/api/study")).send().await?
+                .error_for_status()?.json::<Value>().await?;
+            assert_eq!(current, retained, "refresh does not replace the active exercise");
+            let read = Database::read(&database)?;
+            assert!(read.query_row(
+                "SELECT basis IS NULL FROM study_order_state WHERE singleton=1", [],
+                |row| row.get::<_, bool>(0),
+            )?, "old order must be invalid before serving");
+            drop(read);
+            let answer = json!({"dataset":dataset,"attempt":attempt,"played":"e2e4"});
+            let first = client.post(format!("{origin}/api/study/answer")).json(&answer).send().await?
+                .error_for_status()?.json::<Value>().await?;
+            let replay = client.post(format!("{origin}/api/study/answer")).json(&answer).send().await?
+                .error_for_status()?.json::<Value>().await?;
+            assert_eq!(replay, first, "answer replay is independent of order preparation");
+            let read = Database::read(&database)?;
+            assert_eq!(read.query_row("SELECT count(*) FROM attempts WHERE result IS NOT NULL", [], |row| row.get::<_, i64>(0))?, 1);
+            Ok::<_, anyhow::Error>(())
+        }.await;
         let _ = stop.send(());
         let stopped = tokio::time::timeout(Duration::from_secs(8), server).await??;
         result?;

@@ -207,7 +207,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
             case "/api/context": return Response.json({ dataset });
             case "/api/study": return Response.json(current);
             case "/api/study/counts":
-              return Response.json({ dataset, day, reviews: 1, new: 1, preparing: false });
+              return Response.json({ dataset, day, reviews: 1, new: 1, captured: 0, games: 0, immediate: 0, preparing: false });
             case "/api/study/opening-label": return Response.json(label);
             case "/api/study/card-notes":
             case "/api/study/game-departure": return Response.json(null);
@@ -331,12 +331,13 @@ test("mounted Study delivers the same opening commands and effects for every tit
         }
       }
     }
-    for (const [bucket, immediate, expected] of [
-      ["immediate", { at_least: 10_000 }, "10,000+ captured or game puzzles due"],
-      ["immediate", 0, null],
-      ["immediate", null, null],
-      [undefined, 2, "2 captured or game puzzles due"],
-      ["unrecognized", 2, "2 captured or game puzzles due"],
+    for (const [bucket, captured, games, immediate, expected] of [
+      ["immediate", { at_least: 10_000 }, 0, { at_least: 10_000 }, "10,000+ captured puzzles · 0 game puzzles"],
+      ["immediate", 0, { at_least: 10_000 }, { at_least: 10_000 }, "0 captured puzzles · 10,000+ game puzzles"],
+      ["immediate", 0, 0, 0, "0 captured puzzles · 0 game puzzles"],
+      ["immediate", null, null, null, null],
+      [undefined, 1, 1, 2, "1 captured puzzle · 1 game puzzle"],
+      ["unrecognized", 1, 1, 2, "1 captured puzzle · 1 game puzzle"],
     ]) {
       const module = { exports: {} };
       new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
@@ -354,7 +355,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           case "/api/study": return Response.json(card);
           case "/api/study/counts": return immediate === null
             ? Response.json({}, { status: 503 })
-            : Response.json({ dataset, day, reviews: 1, new: 0, immediate, preparing: false });
+            : Response.json({ dataset, day, reviews: 1, new: 0, captured, games, immediate, preparing: false });
           case "/api/study/card-notes": return Response.json(null);
           default: assert.fail("Unexpected Study request " + path);
         }
@@ -369,7 +370,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
         assertNoActiveCount();
         const summary = document.querySelector(".study-queue-summary").textContent;
         if (expected) assert.ok(summary.includes(expected), summary);
-        else assert.doesNotMatch(summary, /captured or game puzzles due/);
+        else assert.doesNotMatch(summary, /captured puzzles|game puzzles/);
       } finally {
         await act(async () => root.unmount());
         http.mock.restore();
@@ -395,7 +396,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           ? { ...accepted, dataset: "replacement", attempt: 21, result: null }
           : accepted);
         case "/api/study/counts":
-          return Response.json({ dataset, day, reviews: 1, new: 0, preparing: deliveries < 5 });
+          return Response.json({ dataset, day, reviews: 1, new: 0, captured: 0, games: 0, immediate: 0, preparing: deliveries < 5 });
         case "/api/study/card-notes": return Response.json(null);
         case "/api/study/notes/19/address": return Response.json({ game: "game", ply: 1 });
         case "/api/study/notes/19": return Response.json({ game: "game", ply: 1, revision: 0, text: "" });
