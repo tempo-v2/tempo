@@ -89,6 +89,7 @@ case "${1:-develop}" in
     check_boundary explorer_provider::tests::credential_profiles_and_reserved_paths_cannot_alias
     check_boundary explorer_provider::tests::credentials_require_observed_profile_and_active_dataset
     check_boundary preview_tests::explorer_setup_requires_the_registered_database_file
+    check_boundary opening_reply_job::tests::fresh_replacements_require_preview_and_retained_predecessor_requests_resume
     check_boundary repertoire_consistency::tests::nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books
     check_boundary preview_tests::similar_moves_checks_dataset_before_reading_the_repertoire
     check_boundary db::interactive::opening_authoring::tests::browser_save_receipt_does_not_restore_a_retired_line
