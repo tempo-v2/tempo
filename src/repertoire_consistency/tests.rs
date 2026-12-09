@@ -278,10 +278,6 @@ async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() ->
             table_name: "opening_catalog_reply",
             column_name: "repertoire" | "color" | "generation" | "card" | "epoch" | "quarantined",
         }
-        | AuthAction::Read {
-            table_name: "current_opening_catalog_reply",
-            column_name: "card" | "epoch",
-        }
         | AuthAction::Select
         | AuthAction::Function { .. } => Authorization::Allow,
         _ => Authorization::Deny,

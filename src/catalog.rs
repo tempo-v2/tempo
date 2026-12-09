@@ -473,9 +473,11 @@ pub(crate) fn opening_comparison_target(
     expected_answer: Option<&str>,
 ) -> Result<Option<OpeningReplyTarget>> {
     let row: Option<(String, i64, String)> = db.query_row(
-        "SELECT p.id,r.epoch,p.answer_version FROM active_opening_position p
-         CROSS JOIN current_opening_catalog_reply r ON r.card=p.id
-         WHERE (p.repertoire_id,p.color,p.position_id)=(?1,?2,?3)",
+        "SELECT c.id,r.epoch,c.answer_version FROM opening_catalog_head h
+         CROSS JOIN opening_catalog_reply r
+         ON (r.repertoire,r.color,r.generation)=(h.repertoire,h.color,h.generation)
+         CROSS JOIN cards c ON c.id=r.card
+         WHERE (h.repertoire,h.color,r.position)=(?1,?2,?3) AND r.quarantined=0",
         (scope.0, scope.1, position),
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
@@ -491,8 +493,10 @@ pub(crate) fn opening_comparison_reply(
 ) -> Result<Option<AuthoredReplyPosition>> {
     let row: Option<(String, String, String, i64)> = db.query_row(
         "SELECT c.fen,c.answers,c.answer_version,r.epoch FROM cards c
-         CROSS JOIN current_opening_catalog_reply r ON r.card=c.id
-         WHERE c.id=?1 AND c.kind='opening'",
+         CROSS JOIN opening_catalog_head h ON (h.repertoire,h.color)=(c.repertoire_id,c.color)
+         CROSS JOIN opening_catalog_reply r
+         ON (r.repertoire,r.color,r.generation,r.card)=(h.repertoire,h.color,h.generation,c.id)
+         WHERE c.id=?1 AND c.kind='opening' AND r.quarantined=0",
         [&target.card],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).optional()?;
