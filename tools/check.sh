@@ -50,6 +50,8 @@ case "${1:-develop}" in
     check_boundary review::tests::unavailable_group_member_keeps_the_first_opening_issuable
     check_boundary daily_store::tests::saturated_pending_counts_report_lower_bounds_without_scanning_the_suffix
     check_boundary daily_store::order::tests::bounded_window_refills_without_returning_false_empty
+    check_boundary daily_store::order::tests::worker_stops_reserving_an_unchanged_deferred_order
+    check_boundary daily_store::order::tests::fresh_and_persisted_opening_deferrals_produce_the_same_mix
     check_boundary daily_store::order::tests::immediate_and_ordinary_planning_skip_unrelated_catalog_growth
     check_boundary daily_store::tests::capture_of_a_prepared_ordinary_tactic_releases_only_its_unissued_slot
     check_boundary daily_store::tests::capture_outside_todays_allocation_keeps_its_published_lane_fresh
