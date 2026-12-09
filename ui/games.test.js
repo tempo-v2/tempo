@@ -39,12 +39,15 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  globalThis.requestAnimationFrame = callback => setTimeout(callback, 0);
+  globalThis.cancelAnimationFrame = clearTimeout;
   const root = createRoot(document.querySelector("main"));
   try {
     const Games = await gamesComponent();
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const archiveRequests = [];
-    let game = { id: "first-game", white: "Learner", black: "Opponent", played_on: "2026.11.01" };
+    let game = { id: "first-game", white: "Learner", black: "Opponent", played_on: "2026.11.01",
+      learner_color: "white", dataset: "profile", route: { fen: "", moves: ["e2e4"] } };
     let basis = "archive-version";
     const job = {
       id: 1, provider: "archive", operation: "scan", status: "running",
@@ -52,10 +55,12 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     };
     const jobReplies = [[job], [{ ...job, status: "done", added: 3 }], { invalid: true }, [null]];
     let jobsReads = 0;
+    let jobDeliveries = 0;
     t.mock.method(globalThis, "fetch", async path => {
       const request = new URL(path, "http://tempo.test");
       switch (request.pathname) {
         case "/api/games/jobs":
+          jobDeliveries += 1;
           return jobsReads < jobReplies.length
             ? Response.json(jobReplies[jobsReads++])
             : Response.json({ code: "view_unavailable" }, { status: 503 });
@@ -66,6 +71,14 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
             ? new Response(null, { status: 204, headers })
             : Response.json([game], { headers });
         }
+        case "/api/games/archive/accepted-game":
+          return Response.json({ ...game, learner_color: "white", dataset: "profile",
+            route: { fen: "", moves: ["e2e4"] } });
+        case "/api/games/archive/accepted-game/repertoires":
+          return Response.json({ game: game.id, learner_color: "white", choices: [], more: false });
+        case "/api/openings/engine-moves":
+        case "/api/openings/maia":
+          return Response.json({ kind: "unavailable", status: "unavailable" });
         default: assert.fail("Unexpected Games read " + path);
       }
     });
@@ -73,7 +86,7 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     const scanStatus = () => document.querySelector('[role="status"]')?.textContent;
     const advance = milliseconds => act(async () => { t.mock.timers.tick(milliseconds); });
 
-    await act(async () => { root.render(createElement(Games)); });
+    await act(async () => { root.render(createElement(Games, { sounds: { cancel() {}, play() {} } })); });
     assert.equal(archivedGame(), "Learner vs Opponent");
     assert.match(scanStatus(), /Scanning archive/);
     assert.deepEqual(archiveRequests, [""]);
@@ -103,11 +116,23 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     assert.deepEqual(archiveRequests, ["", "?known_basis=archive-version", "?known_basis=archive-version"]);
     assert.equal(archivedGame(), "New learner vs Opponent");
     assert.equal(scanStatus(), "Archive scan complete · 3 games scanned");
+    const archiveButton = document.querySelector('table[aria-label="Game archive"] button[aria-pressed]');
+    await act(async () => archiveButton.click());
+    const button = label => [...document.querySelectorAll("button")].find(item => item.textContent === label);
+    await act(async () => button("Analyze position").click());
+    const deliveriesWhileHidden = [jobDeliveries, archiveRequests.length];
+    await advance(10000);
+    assert.deepEqual([jobDeliveries, archiveRequests.length], deliveriesWhileHidden);
+    await act(async () => button("Back to game").click());
+    assert.ok(button("Analyze position"));
+    assert.ok(jobDeliveries > deliveriesWhileHidden[0]);
   } finally {
     await act(async () => { root.unmount(); });
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
     delete globalThis.window;
     delete globalThis.document;
+    delete globalThis.requestAnimationFrame;
+    delete globalThis.cancelAnimationFrame;
   }
 });
 

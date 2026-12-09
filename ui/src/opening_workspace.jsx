@@ -67,7 +67,7 @@ export function WorkspaceTools({ game, analysis, enabled, setEnabled, next = [],
       {!editing && <button type="button" aria-expanded={compare} onClick={() => setCompare(value => !value)}>
         Similar positions
       </button>}
-      {compare && visible && <NearbyPositions key={JSON.stringify([dataset, book?.id, book?.color])}
+      {compare && visible && <NearbyPositions key={JSON.stringify([dataset, book?.id, book?.color ?? game.turn()])}
         dataset={dataset} game={game} book={book} renderEditor={renderEditor} onEdited={onEdited} onEditing={editState} />}
     </>}
   </div>;

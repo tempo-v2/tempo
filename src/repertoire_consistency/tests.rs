@@ -325,6 +325,23 @@ async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() ->
     let unguarded = serde_json::to_value(input(&fen)?.read(&db, &[], &|| false)?)?;
     assert_eq!(unguarded, expected);
 
+    let guarded = Database::read(&path)?;
+    guarded.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read {
+            table_name: "metadata" | "repertoire_choices" | "coverage_revision" |
+                "active_opening_position" | "opening_catalog_head" | "opening_catalog_reply" |
+                "cards" | "catalog_visible_cards" | "current_opening_cards",
+            ..
+        } | AuthAction::Select | AuthAction::Function { .. } => Authorization::Allow,
+        _ => Authorization::Deny,
+    }));
+    assert!(guarded.query_row("SELECT count(*) FROM learning", [], |row| row.get::<_, i64>(0)).is_err());
+    let scoped = serde_json::to_value(input(&fen)?.read(&guarded, &[], &|| false)?)?;
+    assert_eq!(scoped, expected);
+    let reply = similarity::PositionReplyRequest {
+        dataset: dataset.clone(), repertoire: book.clone(), color: "black".into(), fen: fen.clone(),
+    }.read(&guarded, &[])?;
+    assert!(matches!(reply, similarity::PositionReply::Saved { first_move, .. } if first_move == "b4c3"));
     let changes = db.total_changes();
     let filtered = nearby().await?;
     assert_eq!(filtered["current"], expected["current"]);
