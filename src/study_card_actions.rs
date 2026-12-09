@@ -377,9 +377,10 @@ pub(crate) fn preview_opening_replacement(
     let tx = db.transaction()?;
     ensure!(crate::opening_replacement::revision(&tx, &plan.repertoire)? == plan.revision,
         crate::opening_edit::Rejected::Stale);
+    let basis = input.preview_basis(&plan);
     let target = CardKey { card: plan.old_card, version: plan.old_version };
     match check_disclosure(&tx, &target, "authoring", plan.impact.iter().map(|impact| &impact.route), stopped) {
-        Ok(()) => Ok(OpeningReplacementPreview::Ready { basis: input.preview_basis(&plan), affected: plan.impact }),
+        Ok(()) => Ok(OpeningReplacementPreview::Ready { basis, affected: plan.impact }),
         Err(failure) => match failure.downcast::<Rejected>() {
             Ok(Rejected::Blind(activity, Some(authorization))) =>
                 Ok(OpeningReplacementPreview::Blind { target, activity, authorization }),
