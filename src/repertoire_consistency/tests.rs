@@ -215,3 +215,134 @@ fn addressed_pairs_and_cursors_cannot_escape_scan_scope() -> Result<()> {
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books() -> Result<()> {
+    use axum::body::to_bytes;
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("fixture.sqlite");
+    let mut db = Database::init(&path)?;
+    let save = |name: &str, text: &str, book: Option<&str>| {
+        catalog::save_opening(&db, &catalog::OpeningInput {
+            name: name.into(),
+            color: "black".into(),
+            route: chess::parse_gap_pgn(text)?.main,
+            start_at: 0,
+        }, book)
+    };
+    let root = "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 Nf6 5. d4 exd4 6. cxd4 Bb4+ 7. Nc3 Nxe4";
+    let first = format!("{root} 8. O-O Bxc3 9. bxc3 d5 *");
+    let second = format!("{root} 8. Kf1 d5 *");
+    let book = save("Castled", &first, None)?;
+    let route = chess::parse_gap_pgn(&first)?.main;
+    let fen = chess::fen(&chess::board_at(&route, 15)?);
+    let different = chess::parse_gap_pgn(&second)?.main;
+    let different_fen = chess::fen(&chess::board_at(&different, 15)?);
+    let dataset = db::dataset(&db)?;
+    let nearby = || async {
+        let request = serde_json::from_value(json!({
+            "dataset": dataset, "fen": fen, "repertoire_id": book, "color": "black", "nearby": true,
+        }))?;
+        let response = crate::application::read_similar_openings(path.clone(), request).await.map_err(|error| error.0)?;
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await?;
+        Ok::<Value, anyhow::Error>(serde_json::from_slice(&bytes)?)
+    };
+    let before = nearby().await?;
+    assert!(before["nearby"].as_array().unwrap().iter()
+        .all(|example| example["example"]["fen"] != different_fen));
+    save("King moved", &second, Some(&book))?;
+    let expected = nearby().await?;
+    let match_d5 = expected["nearby"].as_array().unwrap().iter()
+        .find(|example| example["example"]["fen"] == different_fen)
+        .context("find d5 at the nearby position before the king-side castling alternative")?;
+    assert_eq!(expected["coverage"]["first_move"], "b4c3");
+    assert_eq!(match_d5["san"], "d5");
+    let target: catalog::OpeningReplyTarget = serde_json::from_value(match_d5["target"].clone())?;
+    let current: catalog::OpeningReplyTarget = serde_json::from_value(expected["current"].clone())?;
+
+    let foreign = save("Unrelated", "1. d4 d5 2. c4 e6 *", None)?;
+    db.execute("INSERT INTO learning SELECT id,1,2,3,4 FROM cards WHERE repertoire_id=?1", [foreign])?;
+    assert_eq!(nearby().await?, expected);
+
+    let read = Database::read(&path)?;
+    read.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+        AuthAction::Read {
+            table_name: "cards",
+            column_name: "id" | "kind" | "color" | "repertoire_id" | "fen" | "answers" | "answer_version",
+        }
+        | AuthAction::Read {
+            table_name: "opening_catalog_head",
+            column_name: "repertoire" | "color" | "generation",
+        }
+        | AuthAction::Read {
+            table_name: "opening_catalog_reply",
+            column_name: "repertoire" | "color" | "generation" | "card" | "epoch" | "quarantined",
+        }
+        | AuthAction::Read {
+            table_name: "current_opening_catalog_reply",
+            column_name: "card" | "epoch",
+        }
+        | AuthAction::Select
+        | AuthAction::Function { .. } => Authorization::Allow,
+        _ => Authorization::Deny,
+    }));
+    assert_eq!(catalog::opening_comparison_reply(&read, &current)?.unwrap().movement, "b4c3");
+    assert_eq!(catalog::opening_comparison_reply(&read, &target)?.unwrap().movement, "d7d5");
+    let stale = catalog::OpeningReplyTarget { version: "opening:0:stale".into(), ..target };
+    assert!(catalog::opening_comparison_reply(&read, &stale)?.is_none());
+    assert_eq!(read.total_changes(), 0);
+
+    let compare = |targets| CompareTargets { dataset: dataset.clone(), targets };
+    let stale_response = crate::application::compare_published_replies(path.clone(), None, compare([current.clone(), stale])).await;
+    assert!(stale_response.err().is_some_and(|error| matches!(error.0.downcast_ref(), Some(Rejected::Stale))));
+    let target = serde_json::from_value(match_d5["target"].clone())?;
+    let without_worker = crate::application::compare_published_replies(
+        path.clone(), None, compare([current.clone(), target]),
+    ).await.map_err(|error| error.0)?;
+    let bytes = to_bytes(without_worker.into_body(), 1024).await?;
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?["status"], "unavailable");
+    assert_eq!(nearby().await?, expected);
+
+    // The independently issued tactic has the same canonical position as
+    // the other repertoire reply. Its Study answer must stay behind disclosure.
+    let hidden_fen = match_d5["example"]["fen"].as_str().unwrap();
+    let hidden_route = chess::Route { fen: hidden_fen.into(), moves: vec!["d7d5".into()] };
+    let tx = db.transaction()?;
+    let tactic = catalog::apply_authored_tactic(
+        &tx,
+        &catalog::prepare_tactic(catalog::TacticInput {
+            name: "Blind reply",
+            route: &hidden_route,
+            answers: &hidden_route.moves,
+            source: None,
+        })?,
+        None,
+    )?;
+    crate::study_store::issue(&tx, Some((&tactic.id, "tactic")))?;
+    tx.commit()?;
+
+    let input = |fen: &str| serde_json::from_value::<similarity::BrowseRequest>(json!({
+        "dataset": dataset, "fen": fen, "repertoire_id": book, "color": "black", "nearby": true,
+    }));
+    // Controlled negative probe of the producer contract. Omitting the
+    // application's withholding facts really would expose the saved reply.
+    let unguarded = serde_json::to_value(input(&fen)?.read(&db, &[], &|| false)?)?;
+    assert_eq!(unguarded, expected);
+
+    let changes = db.total_changes();
+    let filtered = nearby().await?;
+    assert_eq!(filtered["current"], expected["current"]);
+    assert!(filtered["nearby"].as_array().unwrap().iter()
+        .all(|example| example["example"]["fen"] != hidden_fen));
+    let withheld = crate::application::read_similar_openings(path.clone(), input(hidden_fen)?)
+        .await.map_err(|error| error.0)?;
+    let bytes = to_bytes(withheld.into_body(), 1024).await?;
+    assert_eq!(serde_json::from_slice::<Value>(&bytes)?, json!({"status":"withheld"}));
+    let target = serde_json::from_value(match_d5["target"].clone())?;
+    let hidden = crate::application::compare_published_replies(path, None, compare([current, target])).await;
+    assert!(hidden.err().is_some_and(|error| matches!(error.0.downcast_ref(), Some(Rejected::Withheld))));
+    assert_eq!(db.total_changes(), changes);
+    assert_eq!(crate::study_store::blind_position(&db)?.map(|(_, value)| value),
+        Some(chess::position_id(&chess::position(hidden_fen)?)));
+    Ok(())
+}

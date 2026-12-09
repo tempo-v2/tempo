@@ -280,6 +280,7 @@ impl IntoResponse for ApiError {
             let (status, code) = match error {
                 Invalid => (StatusCode::BAD_REQUEST, "invalid_repertoire_review"),
                 Stale => (StatusCode::CONFLICT, "stale_repertoire_review"),
+                Withheld => (StatusCode::CONFLICT, "repertoire_reply_withheld"),
             };
             return (status, Json(json!({"code":code,"error":error.to_string()}))).into_response();
         }
@@ -746,6 +747,13 @@ async fn edit_opening(
 async fn preview_opening_removal(
     State(api): State<application::PreviewOpeningRemoval>,
     Query(input): Query<opening_reply_edit::RemoveQuery>,
+) -> ViewResult {
+    api.read(input).await
+}
+
+async fn preview_opening_replacement(
+    State(api): State<application::PreviewOpeningReplacement>,
+    Json(input): Json<opening_reply_edit::ReplaceReply>,
 ) -> ViewResult {
     api.read(input).await
 }
@@ -2346,6 +2354,10 @@ fn browser_routes(app: &App) -> Router<App> {
                 .post(edit_opening)
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            "/api/openings/edit/preview",
+            post(preview_opening_replacement).layer(DefaultBodyLimit::max(2048)),
+        )
         .route("/api/openings/edit/status", get(opening_edit_status))
         .route(
             "/api/openings/consistency/scan",
@@ -2358,6 +2370,14 @@ fn browser_routes(app: &App) -> Router<App> {
         .route(
             "/api/openings/consistency/engine",
             post(http_analysis::repertoire_review_engine).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/openings/consistency/reply",
+            post(http_analysis::opening_position_reply).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
+            "/api/openings/consistency/compare",
+            post(http_analysis::repertoire_reply_comparison).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
             "/api/openings/consistency/preview",
@@ -2379,11 +2399,11 @@ fn browser_routes(app: &App) -> Router<App> {
         )
         .route(
             "/api/openings/similar-moves",
-            post(http_analysis::browse_similar_moves),
+            post(http_analysis::browse_similar_moves).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
             "/api/openings/engine-moves",
-            post(http_analysis::browse_engine_moves),
+            post(http_analysis::browse_engine_moves).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
             "/api/openings/pgn",

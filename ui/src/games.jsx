@@ -1,3 +1,4 @@
+import { AnalyzeLine } from "./edit_opening.jsx";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, visibleRead } from "./api.js";
 import { clearGameUpload, readGameUpload, retainGameUpload, saveGameUpload } from "./game-upload-journal.js";
@@ -45,6 +46,7 @@ const gameLabel = row => `${row.white} vs ${row.black}`;
 const dateKey = row => row.played_on?.replaceAll(".", "-") ?? "";
 
 export function Games({ jump, addOpening, settings, sounds, openBoard, onOpeningPatterns }) {
+  const [workspace, setWorkspace] = useState(null);
   const [game, setGame] = useState(null);
   const [noteAddress, setNoteAddress] = useState(null);
   const { desktop, ref: details } = useBoardDetails(game?.id);
@@ -74,7 +76,9 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     setAnalysisIntent(null);
     setReplayPosition(current => ({ ...current, ply }));
   };
-  const [repertoire, setRepertoire] = useState(null);
+  const [repertoireChoice, setRepertoireChoice] = useState(null);
+  const repertoire = repertoireChoice?.game === game ? repertoireChoice?.value : null;
+  const confirmRepertoire = useCallback(value => setRepertoireChoice({ game, value }), [game]);
   const [username, setUsername] = useState("");
   const [pgn, setPgn] = useState("");
   const [pendingUpload, setPendingUpload] = useState(null);
@@ -367,6 +371,9 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     ? play(position(game.route, forkPly), forkMove).san : "", [forkMove, forkPly, game]);
   const playedSan = useMemo(() => forkPly !== undefined && game
     ? play(position(game.route, forkPly), game.route.moves[forkPly]).san : "", [forkPly, game]);
+  if (workspace?.game === game && visibleGame) return <AnalyzeLine
+    line={workspace.line} startPly={workspace.ply} sounds={sounds} backLabel="Back to game"
+    onBack={() => setWorkspace(null)} />;
   return <section aria-label="Games"><h1>Games</h1>
     <button onClick={onOpeningPatterns}>Opening Patterns</button>
     {visibleGame && noteAddress?.game === game.id && noteAddress.dataset === game.dataset &&
@@ -387,6 +394,10 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
             </button>}
             {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
           </div>
+          <button type="button" onClick={() => setWorkspace({ game, ply, line: {
+            dataset: game.dataset, id: game.id, color: game.learner_color, route: reviewRoute,
+            repertoire_id: repertoire?.id ?? (typeof repertoire === "string" ? repertoire : undefined),
+          } })}>Analyze position</button>
         </Replay>
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Game details">
@@ -407,7 +418,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           game={game} variation={variation} onReview={reviewPosition}
           onShow={(ply, movement) => showVariation("capture", ply, movement)} onReset={closeCaptureVariation} />}
         {visibleGame && !fork && !variation && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
-          retained={repertoire} onSelect={setRepertoire} onAddLine={draftOpening} onAnalyze={analyzeMove} />}
+          retained={repertoireChoice?.value} onSelect={confirmRepertoire} onAddLine={draftOpening} onAnalyze={analyzeMove} />}
         <h2>Game archive</h2>
         {replayFailure && <p className="error" role="alert">{replayFailure.message}{" "}
           <button onClick={() => openReplay(replayFailure.selection)}>Retry replay</button></p>}

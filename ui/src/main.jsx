@@ -5,7 +5,7 @@ import "./style.css";
 import { Study } from "./study.jsx";
 import { Drill } from "./drill.jsx";
 import { commandAttempt, readView } from "./api.js";
-import { StudyOpeningEditor } from "./edit_opening.jsx";
+import { StudyOpeningEditor, renderComparisonEditor } from "./edit_opening.jsx";
 import { MarkedCards } from "./marked_cards.jsx";
 import { DeleteOpeningCard, PersonalTacticEditor } from "./card_editors.jsx";
 import { OpeningBrowser } from "./opening_browser.jsx";
@@ -359,7 +359,8 @@ function App({ privateAccess }) {
       }}>{t}</button>)}</nav>}
       {page === "Openings" && openingTab==="Browse" && <OpeningBrowser
         sounds={sounds} onDraft={openContinuation} onSettings={openExplorerSettings}
-        readParkedDraft={readParkedDraft} onStudyOpening={chooseOpeningStudy} />}
+        readParkedDraft={readParkedDraft} onStudyOpening={chooseOpeningStudy}
+        renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds })} />}
       {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onReplay={openGame} onDraft={addOpening} />}
       {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}

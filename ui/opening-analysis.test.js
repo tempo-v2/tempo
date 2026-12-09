@@ -11,6 +11,8 @@ import {
   decodeContinuation, readContinuation, retainContinuation, settleLineSave, settleReplacement,
 } from "./src/opening_continuation.js";
 
+const settleSources = () => act(() => new Promise(resolve => setTimeout(resolve, 140)));
+
 async function analysisModule(component = "opening_analysis") {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
@@ -54,8 +56,10 @@ test("mounted Masters results remain available before profile confirmation and w
       onMove: () => {}, setEnabled: () => {}, onSettings: () => {},
     };
     await act(async () => root.render(createElement(Analysis, props)));
+    await settleSources();
     assert.deepEqual(paths, ["https://explorer.lichess.org/masters"], "unverified profile cannot request either scoped source");
     await act(async () => root.render(createElement(Analysis, { ...props, dataset: "A" })));
+    await settleSources();
     assert.deepEqual(paths, ["https://explorer.lichess.org/masters", "/api/openings/similar-moves", "/api/openings/explorer"]);
     assert.match(document.body.textContent, /16 · 56\.3% \/ 31\.3% \/ 12\.5%/);
   } finally {
@@ -138,6 +142,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
       target.click();
     });
     await frame();
+    await settleSources();
   }
   function arrows() {
     return [...document.querySelectorAll(".cg-shapes line")].map(line => ({
@@ -164,6 +169,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
   try {
     await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} } })));
     const game = new Chess();
+    await settleSources();
     assertScoped(game);
     await frame();
     const stockfish = arrows();
@@ -229,6 +235,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     similar.length = 0;
     root = createRoot(document.querySelector("main"));
     await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} } })));
+    await settleSources();
     await click("Show all legal moves");
     similarDataset = "B";
     await click("e4");
@@ -247,11 +254,12 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     const line = { dataset: "A", id: "line", repertoire_id: "opening", name: "Saved line", color: "white",
       start_at: 0, revision: 1, route: { fen: new Chess().fen(), moves: ["e2e4"] } };
     await act(async () => root.render(createElement(EditOpening, { line, sounds: { cancel() {}, play() {} } })));
-    await click("Review 1. e4");
+    await act(async () => document.querySelector('button[aria-label="First position"]').click());
+    await settleSources();
     assert.deepEqual(similar.at(-1), { dataset: "A", fen: line.route.fen,
       repertoire_id: "opening", color: "white", other_positions: true });
     assert.match(document.body.textContent, /profile changed/);
-    assert.equal(Boolean(button("Retry repertoire matches")), false);
+    assert.equal(Boolean(button("Retry Similar moves")), false);
     assert.match(document.body.textContent, /Stockfish.*Depth 12/);
   } finally {
     await act(async () => root.unmount());

@@ -27,12 +27,14 @@ const NEAR_BEST_CP: i64 = 30;
 pub enum Rejected {
     Invalid,
     Stale,
+    Withheld,
 }
 impl std::fmt::Display for Rejected {
     fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         output.write_str(match self {
             Self::Invalid => "This repertoire review request is invalid.",
             Self::Stale => "The repertoire changed. Scan it again before continuing.",
+            Self::Withheld => "This saved reply is hidden during your active Study exercise.",
         })
     }
 }
@@ -436,34 +438,66 @@ fn assess(boards: &[BoardEvidence; 2], side: wire::Side) -> Assessment {
     Assessment::Mixed
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CompareTargets {
+    dataset: String,
+    targets: [catalog::OpeningReplyTarget; 2],
+}
+
+impl CompareTargets {
+    pub(crate) fn resolve(
+        &self,
+        db: &Connection,
+        withheld: &[String],
+    ) -> Result<[catalog::AuthoredReplyPosition; 2]> {
+        ensure!((1..=64).contains(&self.dataset.len()) && self.targets.iter().all(|target|
+            target.card.len() == 64 && target.card.bytes().all(|byte| byte.is_ascii_hexdigit())
+                && (1..=128).contains(&target.version.len())), Rejected::Invalid);
+        ensure!(db::dataset(db)? == self.dataset, Rejected::Stale);
+        let load = |target| catalog::opening_comparison_reply(db, target)?
+            .ok_or_else(|| anyhow::Error::from(Rejected::Stale));
+        let replies = [load(&self.targets[0])?, load(&self.targets[1])?];
+        let boards = [chess::strict_position(&replies[0].fen)?, chess::strict_position(&replies[1].fen)?];
+        let ids = boards.each_ref().map(chess::position_id);
+        ensure!(boards[0].turn() == boards[1].turn() && ids[0] != ids[1]
+            && replies[0].movement != replies[1].movement, Rejected::Invalid);
+        ensure!(ids.iter().all(|position| !withheld.contains(position)), Rejected::Withheld);
+        Ok(replies)
+    }
+}
+
 pub async fn analyze(
     database: PathBuf,
     engine: Option<opening_engine::Endpoint>,
     address: Address,
+) -> ViewResult {
+    compare_addressed(database, engine, move |db| load_pair(db, &address)).await
+}
+
+pub(crate) async fn compare_addressed(
+    database: PathBuf,
+    engine: Option<opening_engine::Endpoint>,
+    load: impl Fn(&Connection) -> Result<[catalog::AuthoredReplyPosition; 2]> + Send + Sync + 'static,
 ) -> ViewResult {
     static SLOT: Semaphore = Semaphore::const_new(1);
     let deadline = tokio::time::Instant::now() + ANALYSIS_TIME;
     let Ok(_slot) = SLOT.try_acquire() else {
         return Ok(Json(Evidence::Busy).into_response());
     };
-    let replies = read_for_analysis(database.clone(), deadline, {
-        let address = address.clone();
-        move |db, _| {
-            let tx = db.transaction()?;
-            load_pair(&tx, &address)
-        }
-    })
-    .await
-    .map_err(ApiError)?;
+    let load = std::sync::Arc::new(load);
+    let initial = load.clone();
+    let replies = read_for_analysis(database.clone(), deadline, move |db, _| {
+        let tx = db.transaction()?;
+        initial(&tx)
+    }).await.map_err(ApiError)?;
     let evidence = compare_pair(engine.as_ref(), replies, deadline)
         .await
         .map_err(ApiError)?;
     read_for_analysis(database, deadline, move |db, _| {
         let tx = db.transaction()?;
-        address.basis.check(&tx)
-    })
-    .await
-    .map_err(ApiError)?;
+        load(&tx).map(|_| ())
+    }).await.map_err(ApiError)?;
     Ok(Json(evidence).into_response())
 }
 

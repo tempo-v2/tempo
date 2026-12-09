@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { Chess } from "chess.js";
+import { build } from "esbuild";
+import { parseHTML } from "linkedom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+
+test("Study opens the issued reply, compares a saved d5, and recovers an edit without losing the original draft", async t => {
+  const dir = fileURLToPath(new URL(".", import.meta.url));
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: dir, entryPoints: ["src/edit_opening.jsx"], bundle: true, platform: "node",
+    format: "cjs", external: ["react", "react-dom"], write: false,
+  });
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const journal = new Map();
+  const saved = [];
+  const calls = [];
+  const globals = {
+    window, document, IS_REACT_ACT_ENVIRONMENT: true, HTMLElement: window.HTMLElement, Event: window.Event,
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: handler => setTimeout(handler, 0), cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ display: "block" }),
+    navigator: { locks: { request: (_name, work) => Promise.resolve().then(work) } },
+    localStorage: { getItem: key => journal.get(key) ?? null,
+      setItem: (key, value) => journal.set(key, value), removeItem: key => journal.delete(key) },
+  };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { value, configurable: true, writable: true });
+  }
+  window.matchMedia = () => ({ matches: true, addEventListener() {}, removeEventListener() {} });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { StudyOpeningEditor } = module.exports;
+  const root = createRoot(document.querySelector("main"));
+
+  const first = new Chess();
+  first.loadPgn("1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 Nf6 5. d4 exd4 6. cxd4 Bb4+ 7. Nc3 Nxe4 8. O-O Bxc3 9. bxc3 d5 10. Bd3 O-O");
+  const second = new Chess();
+  second.loadPgn("1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 Nf6 5. d4 exd4 6. cxd4 Bb4+ 7. Nc3 Nxe4 8. Kf1 d5");
+  const [firstMoves, secondMoves] = [first, second].map(game => game.history({ verbose: true }));
+  const firstFen = firstMoves[15].before;
+  const secondFen = secondMoves[15].before;
+  const dataset = "profile";
+  const book = "black-italian";
+  const current = { card: "a".repeat(64), version: "opening:1:current" };
+  const similar = { card: "b".repeat(64), version: "opening:1:similar" };
+  const line = (id, name, moves) => ({
+    kind: "editable", dataset, id, name, ply: 15, start_at: 0, repertoire_id: book, color: "black", revision: 3,
+    route: { fen: firstMoves[0].before, moves: moves.map(move => move.lan) },
+  });
+  const left = line("left", "Castled", firstMoves);
+  const right = line("right", "King moved", secondMoves);
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    const address = new URL(path, "https://tempo.test");
+    const input = request?.body && JSON.parse(request.body);
+    calls.push({ path: address.pathname, input });
+    switch (address.pathname) {
+      case "/api/openings/edit":
+        if (input) {
+          saved.push(input);
+          if (saved.length === 1) throw new Error("Reply lost");
+          return Response.json({ id: "edited-right", revision: 4, requeued: 0, repertoire: { id: book, color: "black" } });
+        }
+        return Response.json(address.searchParams.get("card") === current.card ? left : right);
+      case "/api/openings/engine-moves":
+        return Response.json({ status: "evaluated", depth: 8, lines: [
+          { first_move: "b4c3", score: { kind: "centipawns", white: 20 } },
+          { first_move: "d7d5", score: { kind: "centipawns", white: 64 } },
+        ] });
+      case "/api/openings/maia":
+        return Response.json({ kind: "unavailable" });
+      case "/api/openings/repertoires":
+        return Response.json([{ id: book, color: "black", example_line: "Black Italian" }]);
+      case "/api/openings/similar-moves":
+        return Response.json({ status: "ranked", moves: [], current, coverage: { first_move: "b4c3" },
+          nearby: input.nearby ? [{
+            target: similar, first_move: "d7d5", san: "d5", distance: 6,
+            example: { fen: secondFen, position_id: "king-moved" },
+          }] : undefined });
+      case "/api/openings/consistency/compare":
+        assert.deepEqual(input, { dataset, targets: [current, similar] });
+        return Response.json({ status: "busy" });
+      case "/api/openings/edit/preview":
+        assert.equal(input.line_id, right.id);
+        return Response.json({ kind: "ready", affected: [{ name: right.name, route: right.route, keep: 15 }] });
+      default:
+        throw new Error("Unexpected call " + path);
+    }
+  });
+  const button = (label, region = document) => [...region.querySelectorAll("button")].find(node => node.textContent.trim() === label);
+  const settle = () => act(() => new Promise(resolve => setTimeout(resolve, 140)));
+  const click = label => act(async () => {
+    const control = [...document.querySelectorAll("button")].find(node => node.textContent.trim() === label && !node.disabled);
+    assert.ok(control && !control.disabled, label);
+    control.click();
+  });
+  function key(target, name) {
+    const event = new window.Event("keydown", { bubbles: true, cancelable: true });
+    Object.assign(event, { key: name, shiftKey: false });
+    target.dispatchEvent(event);
+  }
+
+  try {
+    await act(async () => root.render(createElement(StudyOpeningEditor, {
+      target: { dataset, ...current }, sounds: { cancel() {}, play() {} },
+      onCancel: () => {}, onPendingSave: () => {},
+      onSaved: () => assert.fail("Saving the other line must not complete the original Study edit"),
+    })));
+    await settle();
+    assert.equal(calls.find(call => call.path === "/api/openings/engine-moves").input.fen, firstFen);
+    const history = document.querySelector('[aria-label="Line moves"]');
+    assert.equal(history.querySelector('[aria-current="step"]').textContent, "8. O-O");
+    await act(async () => key(history, "ArrowLeft"));
+    assert.equal(history.querySelector('[aria-current="step"]').textContent, "7… Nxe4");
+    await act(async () => key(history, "ArrowRight"));
+    assert.equal(history.querySelector('[aria-current="step"]').textContent, "8. O-O");
+    await settle();
+
+    await click("d5");
+    assert.equal(saved.length, 0);
+    assert.equal(button("Preview saved line changes"), undefined, "an exploratory move has not staged a save");
+    await click("Use d5 in this edit");
+    const originalDraft = document.querySelector("textarea").value;
+    assert.match(originalDraft, /O-O d5$/);
+    await act(async () => key(history, "ArrowLeft"));
+    await click("Similar positions");
+    await settle();
+    await click("d5 · Distance 6");
+    assert.match(document.querySelector('[aria-label="Compare positions"]').textContent, /Current position.*Bxc3.*Similar saved position.*d5/s);
+    await click("Check both with Stockfish");
+    await settle();
+    assert.match(document.querySelector('[aria-label="Compare positions"]').textContent, /could not compare/);
+    await click("Edit similar reply");
+    await settle();
+    await click("Bxc3");
+    await click("Use Bxc3 in this edit");
+    await click("Preview saved line changes");
+    assert.equal(saved.length, 0, "preview is read-only");
+    assert.match(document.querySelector('[aria-label="Replacement preview"]').textContent, /King moved/);
+    await click("Save and return to comparison");
+    assert.match(document.body.textContent, /Reply lost/);
+    await click("Retry save");
+    assert.equal(saved.length, 2);
+    assert.deepEqual(saved[0], saved[1]);
+    assert.equal(saved[0].line_id, right.id);
+    assert.equal(document.querySelector("textarea").value, originalDraft);
+    assert.match(document.body.textContent, /This saved line changed/);
+    assert.equal(button("Preview saved line changes").disabled, true);
+    assert.ok(calls.every(call => !call.path.startsWith("/api/study/")), "analysis and authoring use no Study commands");
+  } finally {
+    await act(async () => root.unmount());
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});

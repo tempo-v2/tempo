@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, visibleRead } from "./api.js";
-import { mastersResults } from "./opening_explorer.js";
+import { explorerLink, mastersResults } from "./opening_explorer.js";
 
 const sourceLabels = {
   stockfish: "Stockfish",
@@ -12,9 +12,10 @@ const sourceLabels = {
 export const analysisSources = { stockfish: true, similar: true, maia: true, lichess: false, masters: false };
 const empty = { kind: "empty" };
 
-function useSource(key, enabled, load) {
+export function useAnalysisSource(key, enabled, load) {
   const [attempt, retry] = useState(0);
   const [result, setResult] = useState(null);
+  const delivery = useRef(null);
   useEffect(() => {
     if (!enabled) {
       setResult(null);
@@ -22,11 +23,25 @@ function useSource(key, enabled, load) {
     }
     return visibleRead(async signal => {
       setResult(null);
+      await new Promise(resolve => {
+        const timer = setTimeout(resolve, 110);
+        signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+      while (delivery.current) {
+        await delivery.current;
+        if (signal.aborted) return;
+      }
+      if (signal.aborted) return;
+      const pending = Promise.resolve().then(() => load(signal));
+      delivery.current = pending.then(() => {}, () => {});
+      const settled = delivery.current;
       try {
-        const value = await load(signal);
+        const value = await pending;
         if (!signal.aborted) setResult({ key, value });
       } catch {
         if (!signal.aborted) setResult({ key, value: { kind: "unavailable" } });
+      } finally {
+        if (delivery.current === settled) delivery.current = null;
       }
     }, undefined, { refreshOnReturn: true });
   }, [key, enabled, attempt]);
@@ -36,23 +51,24 @@ function useSource(key, enabled, load) {
   };
 }
 
-function post(path, data, ms, signal) {
+export function analysisRead(path, data, ms, signal) {
   return api(path, data, AbortSignal.any([signal, AbortSignal.timeout(ms)]), { requireJson: true });
 }
 
 function stockfish(reply) {
-  return reply.status === "evaluated"
-    ? { kind: "ready", moves: reply.lines, label: "Depth " + reply.depth }
+  return reply.status === "evaluated" && Array.isArray(reply.lines)
+    ? { kind: "ready", moves: reply.lines.filter(line => line?.score &&
+      (line.score.kind === "mate" || Number.isFinite(line.score.white))), label: "Depth " + reply.depth }
     : { kind: reply.status };
 }
 
 function similar(reply) {
-  return reply.status === "ranked"
-    ? { kind: "ready", moves: reply.moves }
+  return reply.status === "ranked" && Array.isArray(reply.moves)
+    ? { kind: "ready", moves: reply.moves, coverage: reply.coverage }
     : { kind: reply.status };
 }
 
-function score(value) {
+export function score(value) {
   if (!value) return "—";
   if (value.kind === "mate") return `${value.winner === "white" ? "White" : "Black"} mates in ${value.moves}`;
   return new Intl.NumberFormat(undefined, {
@@ -78,11 +94,12 @@ function SourceStatus({ source, state, onSettings }) {
     case "ready": return value.label ? <li>{label} · {value.label}</li> : null;
     case "terminal": return null;
     case "dataset_changed": return <li role="status">The Tempo profile changed for {label}. Reopen Tempo to use this source.</li>;
+    case "withheld": return <li>Saved replies are hidden during your active Study exercise.</li>;
     case "opponent_to_move": return <li>Similar moves are available on your turn.</li>;
     case "needs_token":
     case "credential_rejected":
       return <li>{value.kind === "needs_token" ? `${label} requires an API token.` : "Lichess rejected the saved token."}{" "}
-        <button type="button" onClick={onSettings}>Set up Lichess Explorer</button></li>;
+        {onSettings ? <button type="button" onClick={onSettings}>Set up Lichess Explorer</button> : "Set the token in Settings."}</li>;
     case "rate_limited": return <li>Lichess is limiting requests.{" "}<button type="button" onClick={retry}>Retry {label}</button></li>;
     default: return <li>{label} {value.kind === "busy" ? "is busy" : "is unavailable"}.{" "}
       <button type="button" onClick={retry}>Retry {label}</button></li>;
@@ -92,7 +109,7 @@ function SourceStatus({ source, state, onSettings }) {
 export function useOpeningAnalysis({ game, route, book, dataset, staleSources, onScopedDatasetChanged, enabled }) {
   const fen = game.fen();
   const bookKey = book ? book.id + "/" + book.color : "";
-  const routeKey = JSON.stringify(route.moves);
+  const routeKey = JSON.stringify([route.fen, route.moves]);
   const legal = useMemo(() => new Map(game.moves({ verbose: true }).map(move =>
     [move.lan, { san: move.san, castle: move.isKingsideCastle() || move.isQueensideCastle() }])), [game]);
   const scopedReads = Boolean(dataset) && legal.size > 0;
@@ -103,16 +120,16 @@ export function useOpeningAnalysis({ game, route, book, dataset, staleSources, o
     if (result.kind === "dataset_changed" && !signal.aborted) onScopedDatasetChanged(source, dataset);
     return result;
   }
-  const stock = useSource(fen, enabled.stockfish && legal.size > 0, async signal =>
-    stockfish(await post("openings/engine-moves", { fen, scored: true }, 5500, signal)));
-  const matches = useSource(JSON.stringify([dataset, fen, bookKey]), enabled.similar && scopedReads && !similarChanged && Boolean(book), signal =>
-    checkDataset("similar", post("openings/similar-moves", {
+  const stock = useAnalysisSource(fen, enabled.stockfish && legal.size > 0, async signal =>
+    stockfish(await analysisRead("openings/engine-moves", { fen, scored: true }, 5500, signal)));
+  const matches = useAnalysisSource(JSON.stringify([dataset, fen, bookKey]), enabled.similar && scopedReads && !similarChanged && Boolean(book), signal =>
+    checkDataset("similar", analysisRead("openings/similar-moves", {
       dataset, fen, repertoire_id: book.id, color: book.color, other_positions: true,
     }, 1500, signal).then(similar), signal));
-  const human = useSource(routeKey, enabled.maia && legal.size > 0, signal => post("openings/maia", route, 9000, signal));
-  const community = useSource(JSON.stringify([dataset, fen]), enabled.lichess && scopedReads && !ratedChanged,
-    signal => checkDataset("lichess", post("openings/explorer", { dataset, fen }, 5500, signal), signal));
-  const masters = useSource(fen, enabled.masters && legal.size > 0, async signal => ({
+  const human = useAnalysisSource(routeKey, enabled.maia && legal.size > 0, signal => analysisRead("openings/maia", route, 9000, signal));
+  const community = useAnalysisSource(JSON.stringify([dataset, fen]), enabled.lichess && scopedReads && !ratedChanged,
+    signal => checkDataset("lichess", analysisRead("openings/explorer", { dataset, fen }, 5500, signal), signal));
+  const masters = useAnalysisSource(fen, enabled.masters && legal.size > 0, async signal => ({
     kind: "ready",
     moves: [...await mastersResults(fen, legal, AbortSignal.any([signal, AbortSignal.timeout(5000)]))]
       .map(([uci, counts]) => ({ uci, ...counts })),
@@ -123,15 +140,52 @@ export function useOpeningAnalysis({ game, route, book, dataset, staleSources, o
   return { legal, sources };
 }
 
-export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSettings, enabled, setEnabled }) {
+function engineLine(game, moves) {
+  if (!game) return moves.join(" ");
+  const copy = new game.constructor(game.fen());
+  try { return moves.map(move => copy.move(move).san).join(" "); }
+  catch { return ""; }
+}
+
+function nearbyRecommendation(stock, matches, next, side) {
+  const saved = matches.coverage;
+  const roots = stock.moves?.slice(0, 5) ?? [];
+  if (saved?.kind !== "saved" || !next.includes(saved.first_move) || !roots.length) return null;
+  const best = roots[0].score;
+  const acceptable = new Set(roots.filter(({ score }) => {
+    if (score.kind !== best.kind) return false;
+    if (best.kind === "mate") return score.winner === best.winner && score.moves === best.moves;
+    const difference = best.white - score.white;
+    return (side === "white" ? difference : -difference) <= 30;
+  }).map(line => line.first_move));
+  return matches.moves?.find(move => acceptable.has(move.first_move))?.first_move ?? null;
+}
+
+function EngineVariation({ game, move, other }) {
+  const fen = game.fen();
+  const result = useAnalysisSource(JSON.stringify([fen, move, other]), true, signal =>
+    analysisRead("openings/engine-moves", { fen, roots: [move, other] }, 5500, signal)
+      .then(reply => ({ ...reply, kind: reply.status })));
+  const variation = result.value.lines?.find(line => line.first_move === move)?.variation;
+  if (Array.isArray(variation) && variation.length <= 5 && variation[0] === move) {
+    const notation = engineLine(game, variation);
+    if (notation) return <span>{notation}</span>;
+  }
+  if (result.value.kind === "loading") return <span role="status">Checking variation…</span>;
+  return <button type="button" onClick={result.retry}>Retry variation</button>;
+}
+
+export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSettings, enabled, setEnabled, game }) {
   const [showAll, setShowAll] = useState(false);
+  const [openedLine, openLine] = useState(null);
   const { legal, sources } = data;
   const { stockfish: stock, similar: matches, maia: human, lichess: community, masters } = sources;
   const color = book?.color ?? side;
-  const evaluations = new Map(stock.value.moves?.map(move => [move.first_move, move.score]));
+  const evaluations = new Map(stock.value.moves?.map(move => [move.first_move, move]));
   const distances = new Map(matches.value.moves?.map(move => [move.first_move, move.distance]));
   const rated = new Map(community.value.moves?.map(move => [move.uci, move]));
   const master = new Map(masters.value.moves?.map(move => [move.uci, move]));
+  const recommendation = nearbyRecommendation(stock.value, matches.value, next, side);
   const probabilities = human.value.probabilities ?? {};
   const likely = Object.entries(probabilities).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([uci]) => uci);
   const suggested = [...new Set([...next, ...[...evaluations.keys()].slice(0, 5),
@@ -150,6 +204,8 @@ export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSet
     {!dataset && enabled.lichess && <p role="status">Lichess rated is available after Tempo verifies the profile.</p>}
     <ul className="analysis-status">{Object.entries(sources).map(([source, state]) =>
       <SourceStatus key={source} source={source} state={state} onSettings={onSettings} />)}</ul>
+    {legal.has(recommendation) && <p><strong>Suggested move · {legal.get(recommendation).san}</strong>{" "}
+      Closest saved match among Stockfish’s top five moves within 0.30 of its best score or preserving its best mate.</p>}
     {rows.length > 0 && <div className="line-review-table"><table>
       <thead><tr><th scope="col">Play move</th>
         {enabled.stockfish && <th scope="col">Stockfish · White</th>}
@@ -161,7 +217,16 @@ export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSet
       <tbody>{rows.map(uci => <tr key={uci}>
         <th scope="row"><button type="button" onClick={() => onMove(uci)}>{legal.get(uci).san}</button>
           {next.includes(uci) && <small> In book</small>}</th>
-        {enabled.stockfish && <td>{score(evaluations.get(uci))}</td>}
+        {enabled.stockfish && <td>{score(evaluations.get(uci)?.score)}
+          {game && evaluations.has(uci) && evaluations.size > 1 && <div>
+            <button type="button" aria-expanded={openedLine?.fen === game.fen() && openedLine.move === uci}
+              onClick={() => openLine(openedLine?.fen === game.fen() && openedLine.move === uci ? null : { fen: game.fen(), move: uci })}>
+              Engine line
+            </button>
+            {openedLine?.fen === game.fen() && openedLine.move === uci && <EngineVariation
+              game={game} move={uci} other={[...evaluations.keys()].find(move => move !== uci)} />}
+          </div>}
+        </td>}
         {enabled.similar && <td>{distances.get(uci) ?? "—"}</td>}
         {enabled.maia && <td>{probabilities[uci] === undefined ? "—" : (100 * probabilities[uci]).toFixed(1) + "%"}</td>}
         {enabled.lichess && <td>{rates(rated.get(uci), color)}</td>}
@@ -169,6 +234,8 @@ export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSet
       </tr>)}</tbody>
     </table></div>}
     {(enabled.lichess || enabled.masters) && <p>Game counts and win / draw / loss for {color === "white" ? "White" : "Black"}.</p>}
+    {(enabled.lichess || enabled.masters) && game && <a href={explorerLink(game.fen(), color)}
+      target="_blank" rel="noreferrer">Open game examples in Lichess Explorer</a>}
     {legal.size > suggested.length && <button type="button" onClick={() => setShowAll(value => !value)}>
       {showAll ? "Show suggested moves" : "Show all legal moves"}
     </button>}

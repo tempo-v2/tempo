@@ -102,7 +102,7 @@ enum Terminal {
     Stalemate,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Candidate {
     pub first_move: String,
     pub san: String,
@@ -110,7 +110,7 @@ pub struct Candidate {
     pub example: Example,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Example {
     pub position_id: String,
     pub fen: String,
@@ -347,7 +347,7 @@ pub fn analyze_until(
     if !(1..=10).contains(&options.count) {
         return Err(Error::InvalidRequest);
     }
-    let mut analysis = analyze_all(position, repertoire, false, cancelled)?;
+    let mut analysis = analyze_all(position, repertoire, false, None, &[], cancelled)?;
     if let Outcome::Ranked { moves } = &mut analysis.outcome {
         moves.truncate(options.count);
     }
@@ -359,7 +359,7 @@ pub fn all_candidates(
     repertoire: RepertoireIr,
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<Candidate>, Error> {
-    match analyze_all(position, repertoire, false, cancelled)?.outcome {
+    match analyze_all(position, repertoire, false, None, &[], cancelled)?.outcome {
         Outcome::Ranked { moves } => Ok(moves),
         Outcome::OpponentToMove | Outcome::Terminal { .. } => Ok(Vec::new()),
     }
@@ -369,6 +369,8 @@ fn analyze_all(
     PositionIr(board): PositionIr,
     repertoire: RepertoireIr,
     other_positions: bool,
+    mut nearby: Option<&mut Vec<Candidate>>,
+    withheld: &[String],
     cancelled: impl Fn() -> bool,
 ) -> Result<Analysis, Error> {
     if repertoire.schema_version != 1
@@ -391,16 +393,16 @@ fn analyze_all(
     let reviewed_position = chess::position_id(&board);
     let mut best: BTreeMap<String, Candidate> = BTreeMap::new();
     let mut authored = BTreeMap::new();
-    for mut reply in repertoire.replies {
+    for reply in repertoire.replies {
         if cancelled() {
             return Err(Error::Unavailable);
         }
         let PositionIr(example) =
             PositionIr::parse(&reply.fen).map_err(|_| Error::InvalidSnapshot)?;
-        let movement =
+        let example_move =
             chess::parse_move(&example, &reply.movement).map_err(|_| Error::InvalidSnapshot)?;
         if chess::color_name(example.turn()) != repertoire.basis.color
-            || chess::uci(movement) != reply.movement
+            || chess::uci(example_move) != reply.movement
             || reply.answer_version.is_empty()
         {
             return Err(Error::InvalidSnapshot);
@@ -413,33 +415,45 @@ fn analyze_all(
         {
             return Err(Error::InvalidSnapshot);
         }
-        if board.turn() != example.turn() || (other_positions && position_id == reviewed_position) {
+        if board.turn() != example.turn() || (other_positions && position_id == reviewed_position)
+            || withheld.contains(&position_id) {
             continue;
         }
-        let Some(&movement) = legal.get(&reply.movement) else {
-            continue;
-        };
         let score = features.distance(&Fingerprint::of(&example));
-        reply.fen = chess::fen(&example);
-        if best.get(&reply.movement).is_some_and(|old| {
-            (old.distance, &old.example.position_id, &old.example.fen)
-                <= (score, &position_id, &reply.fen)
-        }) {
+        let legal_move = legal.get(&reply.movement).copied().filter(|_| {
+            best.get(&reply.movement).is_none_or(|old| {
+                (score, &position_id) < (old.distance, &old.example.position_id)
+            })
+        });
+        let nearby_index = nearby.as_deref().filter(|_| score <= MAX_DISTANCE)
+            .map(|results| results.partition_point(|old| {
+                (old.distance, &old.example.position_id) < (score, &position_id)
+            })).filter(|index| *index < 10);
+        if legal_move.is_none() && nearby_index.is_none() {
             continue;
         }
-        best.insert(
-            reply.movement.clone(),
-            Candidate {
+        let witness = Example {
+            position_id,
+            fen: chess::fen(&example),
+            answer_version: reply.answer_version,
+        };
+        if let (Some(results), Some(index)) = (nearby.as_deref_mut(), nearby_index) {
+            results.insert(index, Candidate {
+                first_move: reply.movement.clone(),
+                san: SanPlus::from_move(example, example_move).to_string(),
+                distance: score,
+                example: witness.clone(),
+            });
+            results.truncate(10);
+        }
+        if let Some(movement) = legal_move {
+            best.insert(reply.movement.clone(), Candidate {
                 first_move: reply.movement,
                 san: SanPlus::from_move(board.clone(), movement).to_string(),
                 distance: score,
-                example: Example {
-                    position_id,
-                    fen: reply.fen,
-                    answer_version: reply.answer_version,
-                },
-            },
-        );
+                example: witness,
+            });
+        }
     }
     let outcome = if legal.is_empty() {
         Outcome::Terminal {
@@ -570,11 +584,13 @@ pub struct BrowseRequest {
     color: String,
     #[serde(default)]
     other_positions: bool,
+    #[serde(default)]
+    nearby: bool,
 }
 
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum Coverage {
+pub(crate) enum Coverage {
     Gap,
     Saved { first_move: String },
     Conflict,
@@ -582,62 +598,135 @@ enum Coverage {
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
-enum BrowseStatus {
+pub(crate) enum BrowseStatus {
     DatasetChanged,
+    Withheld,
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum BrowseReply {
-    DatasetChanged {
+pub(crate) enum BrowseReply {
+    Unavailable {
         status: BrowseStatus,
     },
     Evidence {
         #[serde(flatten)]
         analysis: Analysis,
         coverage: Coverage,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        current: Option<crate::catalog::OpeningReplyTarget>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nearby: Option<Vec<NearbyExample>>,
     },
 }
 
-pub async fn browse(database: std::path::PathBuf, request: BrowseRequest) -> crate::ViewResult {
-    use axum::response::IntoResponse;
-    let position =
-        PositionIr::parse(&request.fen).map_err(|error| crate::ApiError(error.into()))?;
-    let bytes = crate::optional_read::read_until(
-        crate::optional_read::Reader::RepertoireSimilarity,
-        database.clone(),
-        move |db, stopped| {
-            let tx = db.transaction()?;
-            if db::dataset(&tx)? != request.dataset {
-                return Ok(BrowseReply::DatasetChanged {
-                    status: BrowseStatus::DatasetChanged,
-                });
+#[derive(Serialize)]
+pub(crate) struct NearbyExample {
+    #[serde(flatten)]
+    candidate: Candidate,
+    target: crate::catalog::OpeningReplyTarget,
+}
+
+impl BrowseRequest {
+    pub(crate) fn matches_dataset(&self, db: &Connection) -> anyhow::Result<bool> {
+        Ok(db::dataset(db)? == self.dataset)
+    }
+
+    pub(crate) fn read(
+        self,
+        db: &Connection,
+        withheld: &[String],
+        stopped: &dyn Fn() -> bool,
+    ) -> anyhow::Result<BrowseReply> {
+        let position = PositionIr::parse(&self.fen)?;
+        let id = chess::position_id(&position.0);
+        if withheld.contains(&id) {
+            return Ok(BrowseReply::Unavailable { status: BrowseStatus::Withheld });
+        }
+        let snapshot = snapshot(db, &self.repertoire_id, &self.color)?;
+        let coverage = match catalog::current_opening_reply(db, &self.repertoire_id, &id)? {
+            None => Coverage::Gap,
+            Some(reply) if reply.quarantined => Coverage::Conflict,
+            Some(reply) => {
+                let [first_move]: [String; 1] =
+                    serde_json::from_str(&reply.answers).map_err(|_| Error::InvalidSnapshot)?;
+                Coverage::Saved { first_move }
             }
-            let snapshot = snapshot(&tx, &request.repertoire_id, &request.color)?;
-            let id = chess::position_id(&position.0);
-            let coverage = match catalog::current_opening_reply(&tx, &request.repertoire_id, &id)? {
-                None => Coverage::Gap,
-                Some(reply) if reply.quarantined => Coverage::Conflict,
-                Some(reply) => {
-                    let [first_move]: [String; 1] =
-                        serde_json::from_str(&reply.answers).map_err(|_| Error::InvalidSnapshot)?;
-                    Coverage::Saved { first_move }
+        };
+        let scope = (self.repertoire_id.as_str(), self.color.as_str());
+        let on_repertoire_turn = chess::color_name(position.0.turn()) == self.color;
+        let current = if self.nearby && on_repertoire_turn {
+            catalog::opening_comparison_target(db, scope, &id, None)?
+        } else {
+            None
+        };
+        let mut examples = Vec::new();
+        let mut analysis = analyze_all(
+            position, snapshot, self.other_positions || self.nearby,
+            (self.nearby && on_repertoire_turn).then_some(&mut examples), withheld, stopped,
+        )?;
+        if !self.nearby && !self.other_positions
+            && let Outcome::Ranked { moves } = &mut analysis.outcome
+        {
+            moves.truncate(Options::default().count);
+        }
+        let nearby = if self.nearby {
+            let mut matches = Vec::with_capacity(examples.len());
+            for candidate in examples {
+                if stopped() {
+                    return Err(Error::Unavailable.into());
                 }
-            };
-            drop(tx);
-            let analysis = if request.other_positions {
-                analyze_all(position, snapshot, true, stopped)?
-            } else {
-                analyze_until(position, snapshot, Options::default(), stopped)?
-            };
-            Ok(BrowseReply::Evidence { analysis, coverage })
-        },
-    )
-    .await
-    .map_err(crate::ApiError)?;
-    Ok((
-        [(axum::http::header::CONTENT_TYPE, "application/json")],
-        bytes,
-    )
-        .into_response())
+                if let Some(target) = catalog::opening_comparison_target(
+                    db, scope, &candidate.example.position_id, Some(&candidate.example.answer_version),
+                )? {
+                    matches.push(NearbyExample { candidate, target });
+                }
+            }
+            Some(matches)
+        } else {
+            None
+        };
+        Ok(BrowseReply::Evidence { analysis, coverage, current, nearby })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PositionReplyRequest {
+    pub dataset: String,
+    pub fen: String,
+    pub repertoire: String,
+    pub color: String,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum PositionReply {
+    Saved { first_move: String, target: catalog::OpeningReplyTarget },
+    Empty,
+    Withheld,
+    DatasetChanged,
+}
+
+impl PositionReplyRequest {
+    pub(crate) fn read(
+        &self,
+        db: &Connection,
+        withheld: &[String],
+    ) -> anyhow::Result<PositionReply> {
+        let board = PositionIr::parse(&self.fen)?.0;
+        if chess::color_name(board.turn()) != self.color {
+            return Ok(PositionReply::Empty);
+        }
+        let id = chess::position_id(&board);
+        if withheld.contains(&id) {
+            return Ok(PositionReply::Withheld);
+        }
+        let scope = (self.repertoire.as_str(), self.color.as_str());
+        let Some(target) = catalog::opening_comparison_target(db, scope, &id, None)? else {
+            return Ok(PositionReply::Empty);
+        };
+        let reply = catalog::opening_comparison_reply(db, &target)?.ok_or(Error::InvalidSnapshot)?;
+        Ok(PositionReply::Saved { first_move: reply.movement, target })
+    }
 }

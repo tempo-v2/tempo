@@ -1,6 +1,6 @@
 import { useBoardDetails } from "./exercise_layout.jsx";
 import {
-  EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection,
+  AnalyzeLine, EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection,
   useLineEditStatus, usePendingLineEdit,
 } from "./edit_opening.jsx";
 import { PositionEngineReview } from "./position_engine_review.jsx";
@@ -212,6 +212,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const continuationId = continuation?.id;
   const [creating, setCreating] = useState(Boolean(fromGame || beginCreate));
   const [draftPaused, setDraftPaused] = useState(false);
+  const [analysisPly, setAnalysisPly] = useState(null);
+  const [analysisLineChanged, setAnalysisLineChanged] = useState(false);
   const [editing, setEditing] = useState(null);
   const [opening, setOpening] = useState(null);
   const [dataset, setDataset] = useState(null);
@@ -678,7 +680,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     catch (failure) { message += " " + failure.message; }
     if (mounted.current) setDraftError(message);
   }
-  const checkingEdit = useLineEditStatus(editing ? null : pendingEdit, {
+  const checkingEdit = useLineEditStatus(editing || analysisPly !== null ? null : pendingEdit, {
     onSaved: finishRecoveredEdit, onRejected: (problem, entry) => {
       if (replacementEntry?.command.request === entry.command.request) return showReplacementRejection(problem, entry);
       if (mounted.current) setLineEditError(problem.message);
@@ -736,6 +738,17 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     focusReplay.current = false;
     if (!desktop) replayHeading.current?.focus();
   }, [desktop, opening, ply]);
+  if (opening && analysisPly !== null) return <AnalyzeLine key={opening.id}
+    line={opening} startPly={analysisPly} sounds={sounds} backLabel="Back to saved line" authored
+    onBack={() => {
+      setAnalysisPly(null);
+      if (analysisLineChanged) setOpening(null);
+      setAnalysisLineChanged(false);
+    }} onEdited={updated => {
+      if (updated.repertoire?.id === opening.repertoire_id) setAnalysisLineChanged(true);
+      refreshSavedRepertoire(updated.repertoire, updated.dataset);
+      setSavedRevision(value => value + 1);
+    }} />;
   if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
     initialPly={editing.initialMovement ? editing.ply : null} initialMovement={editing.initialMovement}
     saveLabel={editing.initialMovement ? "Confirm reply replacement" : undefined}
@@ -1012,6 +1025,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             <div className="controls">
               {onStudyOpening && <button disabled={!canUseLibrary} onClick={() => studyLine(opening)}>Study line</button>}
               <button className="primary" disabled={lineEditBlocked} onClick={() => openEditor(opening)}>Edit line</button>
+              <button type="button" onClick={() => setAnalysisPly(ply)}>Analyze position</button>
               {creating ? <button onClick={() => {
                 setOpening(null);
                 setDraftPaused(false);

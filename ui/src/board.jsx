@@ -146,7 +146,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
 }
 
 export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes,
-  drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs, badges }) {
+  drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs, badges, onReplayKey }) {
   const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
   const ref = useRef(null);
@@ -219,6 +219,11 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
         if (event.positionIdentity === key && onDrawingChange(event.shapes) === false)
           ref.current?.clearInput();
       } : undefined}
+      onKeyDown={onReplayKey && (event => {
+        if (choices || event.target !== event.currentTarget) return;
+        const pieceKeyboard = Boolean(onMove && !locked);
+        if (event.shiftKey === pieceKeyboard) onReplayKey(event, pieceKeyboard);
+      })}
       mode="legal" keyboardMoves={Boolean(onMove)} readOnly={!onMove} locked={locked || Boolean(choices)}
       retainMoveOnLock={Boolean(choices) || retainMoveOnLock} coordinates="edges" maxSize={570}
       destinations={destinations}
@@ -230,6 +235,27 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
         if (matching.length > 1) setPromotion({ key, choices: matching });
       } : undefined} />
     {promotionControls}
+  </div>;
+}
+
+export function stepBoard(event, seek, ply, end, shifted = false) {
+  if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey ||
+      event.metaKey || event.shiftKey !== shifted || event.target?.closest?.(
+        "input, textarea, select, [contenteditable], [role=dialog], .promotion")) return;
+  const delta = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+  if (!delta) return;
+  event.preventDefault();
+  const next = Math.min(end, Math.max(0, ply + delta));
+  if (next !== ply) seek(next);
+}
+
+export function MoveSteps({ ply, end, seek }) {
+  return <div className="controls" role="group" aria-label="Move navigation"
+    onKeyDown={event => stepBoard(event, seek, ply, end)}>
+    <button type="button" disabled={ply === 0} onClick={() => seek(0)} aria-label="First position">⏮</button>
+    <button type="button" disabled={ply === 0} onClick={() => seek(ply - 1)} aria-label="Previous move">◀</button>
+    <button type="button" disabled={ply === end} onClick={() => seek(ply + 1)} aria-label="Next move">▶</button>
+    <button type="button" disabled={ply === end} onClick={() => seek(end)} aria-label="Last position">⏭</button>
   </div>;
 }
 
@@ -260,16 +286,12 @@ export function Replay({ route, color, ply, onPly, sounds, controlsTarget, rende
     }
     onPly(next);
   }
-  const board = <ChessBoard game={game} orientation={color} identity="replay" />;
+  const board = <ChessBoard game={game} orientation={color} identity="replay"
+    onReplayKey={(event, shifted) => stepBoard(event, seek, ply, timeline.length, shifted)} />;
   const controls = <>
-    <div className="controls">
-      <button disabled={ply === 0} onClick={() => seek(0)} aria-label="First position">⏮</button>
-      <button disabled={ply === 0} onClick={() => seek(ply - 1)} aria-label="Previous move">◀</button>
-      <button disabled={ply === route.moves.length} onClick={() => seek(ply + 1)} aria-label="Next move">▶</button>
-      <button disabled={ply === route.moves.length} onClick={() => seek(route.moves.length)} aria-label="Last position">⏭</button>
-      <span>Position {ply} of {route.moves.length}</span>
-    </div>
-    <div className="moves" aria-label="Game moves">
+    <MoveSteps ply={ply} end={timeline.length} seek={seek} />
+    <span>Position {ply} of {route.moves.length}</span>
+    <div className="moves" aria-label="Game moves" onKeyDown={event => stepBoard(event, seek, ply, timeline.length)}>
       {timeline.map(({ san }, index) => <button className={index + 1 === ply ? "selected" : ""} key={index}
         onClick={() => seek(index + 1)}>{san}</button>)}
     </div>

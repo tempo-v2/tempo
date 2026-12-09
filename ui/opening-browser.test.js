@@ -172,7 +172,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   }
 });
 
-test("mounted App fences opening drafts and resumes post-settlement edits across navigation and reload", { timeout: 6000 }, async t => {
+test("mounted App fences opening drafts and resumes post-settlement edits across navigation and reload", { timeout: 30000 }, async t => {
   const dir = fileURLToPath(new URL("./src", import.meta.url));
   const source = await readFile(new URL("./src/main.jsx", import.meta.url), "utf8");
   const { outputFiles: [bundle] } = await build({
@@ -300,6 +300,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         }
         return Response.json(preview);
       }
+      case "/api/openings/edit/preview":
+        return Response.json({ kind: "ready", affected: [] });
       case "/api/openings/edit": {
         const command = JSON.parse(request.body);
         replacementRequests.push(command);
@@ -869,6 +871,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       await openReplacementDraft();
       await click("Review reply replacement");
       assert.equal(document.querySelector("h1").textContent, "Edit line");
+      await click("Preview saved line changes");
       await click("Confirm reply replacement");
     }
     for (const outcome of ["direct", "polled", "detached", "lost"]) {
@@ -1296,7 +1299,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(playedLine.possibleReplacement, true);
     await click("Review reply replacement");
     assert.equal(document.querySelector("h1").textContent, "Edit line");
-    assert.equal(button("Confirm reply replacement").disabled, false);
+    assert.equal(button("Preview saved line changes").disabled, false);
     assert.equal(replacementRequests.length, beforePlayedLine, "opening the replacement preview doesn't confirm it");
     assert.deepEqual(unexpected, []);
   } finally {

@@ -458,6 +458,51 @@ pub fn authored_reply_position(
     .transpose()
 }
 
+/// A published reply address accepted by the guarded line editor.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OpeningReplyTarget {
+    pub card: String,
+    pub version: String,
+}
+
+pub(crate) fn opening_comparison_target(
+    db: &Connection,
+    scope: (&str, &str),
+    position: &str,
+    expected_answer: Option<&str>,
+) -> Result<Option<OpeningReplyTarget>> {
+    let row: Option<(String, i64, String)> = db.query_row(
+        "SELECT p.id,r.epoch,p.answer_version FROM active_opening_position p
+         CROSS JOIN current_opening_catalog_reply r ON r.card=p.id
+         WHERE (p.repertoire_id,p.color,p.position_id)=(?1,?2,?3)",
+        (scope.0, scope.1, position),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    Ok(row.filter(|(_, _, answer)| expected_answer.is_none_or(|value| value == answer))
+        .map(|(card, epoch, answer)| OpeningReplyTarget {
+            card, version: crate::card_revision::opening_version(epoch, &answer),
+        }))
+}
+
+pub(crate) fn opening_comparison_reply(
+    db: &Connection,
+    target: &OpeningReplyTarget,
+) -> Result<Option<AuthoredReplyPosition>> {
+    let row: Option<(String, String, String, i64)> = db.query_row(
+        "SELECT c.fen,c.answers,c.answer_version,r.epoch FROM cards c
+         CROSS JOIN current_opening_catalog_reply r ON r.card=c.id
+         WHERE c.id=?1 AND c.kind='opening'",
+        [&target.card],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional()?;
+    row.filter(|(_, _, answer, epoch)| crate::card_revision::opening_version(*epoch, answer) == target.version)
+        .map(|(fen, answers, version, _)| {
+            let [movement] = serde_json::from_str(&answers)?;
+            Ok(AuthoredReplyPosition { fen, movement, version })
+        }).transpose()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MissTarget {
