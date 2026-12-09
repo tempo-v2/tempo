@@ -59,6 +59,30 @@ pub(crate) fn routes_after(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// Bounded Catalog route candidates for one current reply. Historical
+/// memberships are filtered against the live publication before decoding.
+pub(crate) fn study_routes(
+    db: &Connection,
+    card: &str,
+    repertoire: &str,
+    color: &str,
+    exact: Option<&str>,
+) -> Result<Vec<RouteRow>> {
+    const PROBES: usize = 32;
+    if let Some(line) = exact {
+        return routes_after(db, repertoire, color, "", Some(line), MAX_PUBLISHED_ROUTE_BYTES);
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT r.id,CASE WHEN octet_length(r.route)<=?4 THEN r.route END,r.start_at
+         FROM opening_reply_line c CROSS JOIN active_opening_routes r ON r.id=c.line
+         WHERE c.card=?1 AND r.repertoire_id=?2 AND r.color=?3 ORDER BY c.line LIMIT ?5",
+    )?;
+    let rows = stmt.query_map((card, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES, PROBES), |r| {
+        Ok(RouteRow { line: r.get(0)?, route: r.get(1)?, start_at: r.get(2)? })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 pub(crate) struct ReplyRow {
     pub card: String,
     pub position: String,
