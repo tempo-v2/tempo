@@ -131,7 +131,7 @@ html:has(.study, .split) { scrollbar-gutter: stable; }
   color: #fff;
   opacity: 1;
   z-index: 5;
-  font-size: clamp(.45rem, 3cqw, .65rem);
+  font-size: min(.65rem, 6cqw);
   line-height: 1;
   text-shadow: 0 0 2px #000, 0 1px 2px #000, 1px 0 1px #000, -1px 0 1px #000;
 }
@@ -146,13 +146,13 @@ html:has(.study, .split) { scrollbar-gutter: stable; }
 .board-display .tempo-coordinates-edges coords.ranks coord {
   place-items: start;
   min-height: 0;
-  padding: 2px 3px 0;
+  padding: min(2px, .8cqw) min(3px, 1.25cqw) 0;
   transform: none;
 }
 .board-display .tempo-coordinates-edges coords.files coord {
   place-items: end;
   min-width: 0;
-  padding: 0 3px 2px;
+  padding: 0 min(3px, 1.25cqw) min(2px, .8cqw);
 }
 .pack-theme { display: grid; gap: .25rem; }
 .pack-accordion { margin-block: .8rem; }
