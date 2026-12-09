@@ -2846,6 +2846,70 @@ mod preview_tests {
     }
 
     #[tokio::test]
+    async fn study_next_serves_personal_tactics_when_opening_witness_is_unavailable() -> Result<()> {
+        let _admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("study.sqlite3");
+        let mut db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        let day = daily_store::day_at(now)?;
+        let fen = chess::fen(&chess::position("")?);
+        let opening = catalog::prepare_opening(&catalog::OpeningInput {
+            name: "Opening with unavailable route".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: chess::Route { fen: fen.clone(), moves: vec!["d2d4".into()] },
+        })?;
+        catalog::apply_opening(&db, &opening, None, false)?;
+        games::test_puzzle_game(&db, "fixture-game", Some(&day))?;
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured,source_game_id,source_ply)
+             VALUES('regular','tactic','Regular','white',?1,'regular','[\"e2e4\"]',0,NULL,NULL),
+                   ('captured','tactic','Captured','white',?1,'captured','[\"e2e4\"]',1,NULL,NULL),
+                   ('game','tactic','Game','white',?1,'game','[\"e2e4\"]',0,'fixture-game',0)",
+            [&fen],
+        )?;
+        db.execute("INSERT INTO learning VALUES('regular',1,1,?1,?1)", [now - 86_400])?;
+        catalog::publish_game_puzzle_day(&db, "game", Some(day.parse()?))?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let line: String = db.query_row("SELECT id FROM active_opening_routes", [], |row| row.get(0))?;
+        opening_catalog::set_test_canonical_route(&db, &line, None)?;
+        queue_store::invalidate_saved_order(&db)?;
+        daily_store::order::prepare_test(&mut db, now)?;
+
+        let app = Arc::new(Runtime::new(database.clone(), writer::Writer::start(db, None)?, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(axum::serve(listener, router(Path::new("."), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+            let base = format!("http://127.0.0.1:{port}/api/study");
+            let mut after = Value::Null;
+            for expected in ["regular", "captured", "game"] {
+                let reply = client.post(format!("{base}/next"))
+                    .json(&json!({"after":after,"dataset":dataset})).send().await?;
+                let status = reply.status();
+                let view: Value = reply.json().await?;
+                assert_eq!(status, StatusCode::OK, "expected {expected}: {view}");
+                let attempt = view["attempt"].as_i64().context("missing issued attempt")?;
+                let read = Database::read(&database)?;
+                assert_eq!(study_store::test_attempt_card(&read, attempt)?, expected);
+                let intent = json!({"attempt":attempt,"dataset":dataset,"played":"e2e4"});
+                let answer: Value = client.post(format!("{base}/answer"))
+                    .json(&intent).send().await?.error_for_status()?.json().await?;
+                assert_eq!(answer["rating"], "Good");
+                after = json!(attempt);
+            }
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        server.abort();
+        let _ = server.await;
+        result
+    }
+
+    #[tokio::test]
     async fn startup_refresh_preserves_active_study_and_answer_replay() -> Result<()> {
         let _admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
         let root = tempfile::tempdir()?;

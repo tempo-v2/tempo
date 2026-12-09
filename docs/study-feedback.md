@@ -63,6 +63,12 @@ identity for completion. Issuance, Current and opening command replies do not
 read or persist a per-attempt count category. Existing saved attempts and
 replayed opening receipts retain their original bytes.
 
+Study continues with ready work after an accepted result. If Next returns a
+transient preparation outcome, the visible Study controller can automatically
+try the same Next once. If the queue stays unavailable, Study keeps the accepted
+result visible and reports that it cannot continue right now. Queue availability
+does not change the recovery rules for an uncertain Answer or lost Next reply.
+
 ## Lichess analysis
 
 Local desktop Study shows **Analyze on Lichess** for a visible, accepted tactic

@@ -327,51 +327,108 @@ fn next_with_source(
     let NextState::Select = study_store::begin_next(&tx, &input)? else {
         return study_store::current(&tx);
     };
-    let selection = match source {
-        Some(source) => queue_store::select_tactic(&tx, now, source),
-        None => queue_store::select(&tx, now),
-    };
-    let selected = match selection {
-        Err(error) if error.is::<queue_store::RecoveredQueueSelection>() => {
-            tx.commit()?;
-            return Err(Preparing.into());
-        }
-        result => result?,
-    };
-    let view = match selected {
-        Some(target) if target.kind == "opening" => {
-            study_store::issue(&tx, None)?;
-            let pass = target.opening_pass.map(|pass| opening_line::PassContent {
-                line: pass.line,
-                version: pass.version,
-                route: pass.route,
-                targets: pass.targets,
-            });
-            Some(opening_line::start_pass(
-                &tx,
-                &target.card,
-                target.work,
-                now,
-                Some(pass.ok_or(Preparing)?),
-            )?)
-        }
-        Some(target) => {
-            study_store::issue(&tx, Some((&target.card, &target.kind)))?;
-            study_store::bind_work(&tx, target.work)?;
-            study_store::current(&tx)?
-        }
-        None => {
-            study_store::issue(&tx, None)?;
-            None
-        }
-    };
-    tx.commit()?;
-    Ok(view)
+    let mut singleton = None::<String>;
+    loop {
+        tx.execute_batch("SAVEPOINT hydrate_selection")?;
+        let selection = match (singleton.as_deref(), source) {
+            (Some(card), _) => queue_store::select_without_group(&tx, now, card),
+            (None, Some(source)) => queue_store::select_tactic(&tx, now, source),
+            (None, None) => queue_store::select(&tx, now),
+        };
+        let selected = match selection {
+            Err(error) if error.is::<queue_store::RecoveredQueueSelection>() => {
+                tx.execute_batch("RELEASE hydrate_selection")?;
+                tx.commit()?;
+                return Err(Preparing.into());
+            }
+            result => result?,
+        };
+        let view = match selected {
+            Some(target) if target.kind == "opening" => {
+                study_store::issue(&tx, None)?;
+                let pass = target.opening_pass.ok_or(Preparing)?;
+                let grouped = pass.targets.len() > 1;
+                let content = opening_line::PassContent {
+                    line: pass.line,
+                    version: pass.version,
+                    route: pass.route,
+                    targets: pass.targets,
+                };
+                match opening_line::start_pass(&tx, &target.card, target.work, now, Some(content)) {
+                    Ok(view) => Some(view),
+                    Err(error) if error.is::<opening_line::ContextUnavailable>() => {
+                        tx.execute_batch("ROLLBACK TO hydrate_selection; RELEASE hydrate_selection")?;
+                        if grouped && singleton.is_none() {
+                            singleton = Some(target.card);
+                            continue;
+                        }
+                        if queue_store::defer_opening_head(&tx, &target.card, now)? {
+                            tx.commit()?;
+                            return Err(Preparing.into());
+                        }
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Some(target) => {
+                study_store::issue(&tx, Some((&target.card, &target.kind)))?;
+                study_store::bind_work(&tx, target.work)?;
+                study_store::current(&tx)?
+            }
+            None if singleton.is_some() => return Err(opening_line::ContextUnavailable.into()),
+            None => {
+                study_store::issue(&tx, None)?;
+                None
+            }
+        };
+        tx.execute_batch("RELEASE hydrate_selection")?;
+        tx.commit()?;
+        return Ok(view);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
+
+    #[test]
+    fn unavailable_group_member_keeps_the_first_opening_issuable() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = db::Database::init(&directory.path().join("group.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let plan = crate::catalog::prepare_opening(&crate::catalog::OpeningInput {
+            name: "Two scheduled opening moves".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: chess::Route {
+                fen: chess::fen(&chess::position("")?),
+                moves: ["e2e4", "e7e5", "g1f3"].map(str::to_owned).to_vec(),
+            },
+        })?;
+        crate::catalog::apply_opening(&db, &plan, None, false)?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,?1,?1+CASE WHEN json_extract(answers,'$[0]')='e2e4' THEN 0 ELSE 1 END FROM cards",
+            [now - 86_400],
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let day = daily_store::day_at(now)?;
+        let head = daily_store::order::head(&db, &day)?.expect("prepared opening");
+        let pass: crate::daily_store::opening_pass::Pass =
+            serde_json::from_str(head.opening_pass.as_deref().context("missing authored pass")?)?;
+        assert_eq!(pass.members.len(), 2, "fixture must issue a grouped opening initially");
+        db.execute("UPDATE cards SET fen='invalid' WHERE id=?1", [&pass.members[1].card])?;
+
+        let view = next_at(&mut db, Next { after: None, dataset: None }, now)?
+            .context("the independently valid first opening can issue")?;
+        assert_eq!(view.kind, "opening");
+        assert_eq!(study_store::test_attempt_card(&db, view.attempt)?, head.card);
+        assert_eq!(db.query_row("SELECT count(*) FROM queue_issued", [], |row| row.get::<_, u32>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM study_order_route_defer", [], |row| row.get::<_, u32>(0))?, 0);
+        Ok(())
+    }
 
     #[test]
     fn issued_branch_finishes_only_at_its_payoff_and_replays() -> Result<()> {
@@ -2197,7 +2254,7 @@ mod tests {
         db: &mut Connection,
         now: i64,
         teach: &serde_json::Value,
-        grouped: bool,
+        follow_child: bool,
     ) -> Result<()> {
         use serde_json::json;
         let result = opening_command_at(
@@ -2206,23 +2263,29 @@ mod tests {
             now,
         )?;
         assert_eq!(result["view"]["opening"]["feedback"]["rating"], "Good");
-        assert_eq!(
-            result["view"]["opening"]["phase"],
-            if grouped { "accepted" } else { "complete" }
-        );
-        if grouped {
-            let next = opening_command_at(
+        assert_eq!(result["view"]["opening"]["phase"], "complete");
+        if follow_child {
+            opening_command_at(
                 db,
-                evans_command(&result["view"], json!({"kind":"advance"}))?,
+                evans_command(&result["view"], json!({"kind":"leave"}))?,
                 now,
             )?;
-            let next = &next["view"];
-            assert_eq!(next["opening"]["run"], teach["opening"]["run"]);
+            daily_store::order::prepare_test(db, now)?;
+            let mut next = evans_next(db, now)?;
+            assert_ne!(next["opening"]["run"], teach["opening"]["run"]);
+            for movement in ["e7e5", "b8c6", "f8c5", "c5b4"] {
+                assert_eq!(next["opening"]["role"], "replay");
+                let replay = opening_command_at(db, evans_command(&next, json!({"kind":"replay"}))?, now)?;
+                assert_eq!(replay["view"]["opening"]["feedback"]["moves"][0], movement);
+                next = opening_command_at(
+                    db, evans_command(&replay["view"], json!({"kind":"advance"}))?, now,
+                )?["view"].clone();
+            }
             assert_eq!(next["opening"]["role"], "teach");
             assert_eq!(next["opening"]["guide"], "b4a5");
             let result = opening_command_at(
                 db,
-                evans_command(next, json!({"kind":"play","movement":"b4a5"}))?,
+                evans_command(&next, json!({"kind":"play","movement":"b4a5"}))?,
                 now,
             )?;
             assert_eq!(result["view"]["opening"]["feedback"]["rating"], "Good");
@@ -2234,7 +2297,7 @@ mod tests {
                 [],
                 |r| r.get::<_, i64>(0)
             )?,
-            if grouped { 2 } else { 1 }
+            if follow_child { 2 } else { 1 }
         );
         Ok(())
     }
@@ -2826,22 +2889,36 @@ mod tests {
         };
         db.execute("UPDATE study_order_state SET basis=NULL", [])?;
         daily_store::order::prepare_test(&mut db, now)?;
-        let next = next_at(
-            &mut db,
-            Next {
-                after: None,
-                dataset: None,
-            },
-            now,
-        )?
-        .unwrap();
-        assert_eq!(next.kind, "tactic");
-        assert_eq!(
-            db.query_row("SELECT complete FROM study_order_state", [], |r| r
-                .get::<_, i64>(0))?,
-            0
-        );
-        if let Some((card, day, generation, parents, _)) = original_parents {
+        let begin = |db: &mut Connection| {
+            next_at(db, Next { after: None, dataset: None }, now)
+        };
+        let first = begin(&mut db)?.unwrap();
+        let next = if let Some((card, day, generation, parents, waiting)) = original_parents {
+            // The oversized child is waiting and therefore optional grouping
+            // cannot block its ready parent or the independent tactic.
+            assert_eq!(first.kind, "opening");
+            let first = serde_json::to_value(first)?;
+            let left = opening_command_at(
+                &mut db,
+                serde_json::from_value(serde_json::json!({
+                    "dataset":first["dataset"], "run":first["opening"]["run"],
+                    "revision":first["opening"]["revision"], "action":{"kind":"leave"}
+                }))?,
+                now,
+            )?;
+            assert!(left["view"].is_null());
+            daily_store::order::prepare_test(&mut db, now)?;
+            let next = begin(&mut db)?.unwrap();
+            assert_eq!(next.kind, "tactic");
+            assert_eq!(
+                db.query_row(
+                    "SELECT waiting FROM daily_new WHERE card_id=?1 AND day=?2 AND generation=?3",
+                    (&card, &day, generation),
+                    |r| r.get::<_, i64>(0),
+                )?,
+                waiting,
+                "the tactic must issue while the oversized child still waits",
+            );
             answer(
                 &mut db,
                 AnswerIntentV1 {
@@ -2850,14 +2927,6 @@ mod tests {
                     action: AnswerAction::Play("e2e4".into()),
                 },
             )?;
-            let after_tactic = || Next {
-                after: Some(next.attempt),
-                dataset: Some(next.dataset.clone()),
-            };
-            assert!(matches!(
-                next_at(&mut db, after_tactic(), now),
-                Err(error) if error.is::<daily_store::Preparing>()
-            ));
             assert_eq!(
                 db.execute(
                     "UPDATE daily_new SET parents=?4 WHERE card_id=?1 AND day=?2 AND generation=?3",
@@ -2867,10 +2936,19 @@ mod tests {
             );
             daily_store::order::prepare_test(&mut db, now)?;
             assert_eq!(
-                next_at(&mut db, after_tactic(), now)?.unwrap().kind,
+                next_at(&mut db, Next { after: Some(next.attempt), dataset: Some(next.dataset.clone()) }, now)?
+                    .unwrap().kind,
                 "opening"
             );
-        }
+            next
+        } else {
+            assert_eq!(
+                db.query_row("SELECT complete FROM study_order_state", [], |r| r.get::<_, i64>(0))?,
+                0,
+            );
+            first
+        };
+        assert_eq!(next.kind, "tactic");
         Ok(())
     }
 
@@ -3053,7 +3131,7 @@ mod tests {
             [if anchor == "b2b4" {
                 1_000_000
             } else {
-                -1_000_000
+                -50_000
             }],
         )?;
         db.execute("UPDATE study_order_state SET basis=NULL", [])?;
@@ -3145,36 +3223,42 @@ mod tests {
             )?["view"]
                 .clone())
         };
-        let mut runs = Vec::new();
-        for branch in [anchor == "f3g5", anchor != "f3g5"] {
+        use std::collections::BTreeSet;
+        let mut seen = BTreeSet::new();
+        let mut assessed = BTreeSet::new();
+        let mut expected_assessments = BTreeSet::from(["c2c3".to_owned(), "f3g5".to_owned(), "b2b4".to_owned()]);
+        if chain {
+            expected_assessments.insert("d2d4".to_owned());
+        }
+        let mut grouped_ready_main = false;
+        for _ in 0..expected_assessments.len() {
             let mut view = without_planner_reads(&mut db, open)?;
             let run = view["opening"]["run"].clone();
-            let prefix = if runs.is_empty() { "recall" } else { "replay" };
-            assert_eq!(
-                view["opening"]["prompts"],
-                if branch { 4 } else { 6 },
-                "{view}"
-            );
-            let mut expected = vec![(prefix, "e2e4"), (prefix, "g1f3"), (prefix, "f1c4")];
-            if branch {
-                expected.push(("scheduled", "f3g5"));
-            } else {
-                expected.extend([
-                    ("scheduled", "c2c3"),
-                    (if chain { "teach" } else { "recall" }, "d2d4"),
-                    ("teach", "b2b4"),
-                ]);
-            }
-            for (index, &(role, movement)) in expected.iter().enumerate() {
+            assert!(!run.is_null(), "expected all authored assessments");
+            let plan: String = db.query_row(
+                "SELECT plan FROM queue_opening_pass WHERE singleton=1", [], |r| r.get(0),
+            )?;
+            let plan: crate::daily_store::opening_pass::Pass = serde_json::from_str(&plan)?;
+            let scheduled: BTreeSet<_> = plan.members.iter().map(|member| member.ply).collect();
+            let main = ["e2e4", "g1f3", "f1c4", "c2c3", "d2d4", "b2b4"];
+            let two_knights = ["e2e4", "g1f3", "f1c4", "f3g5"];
+            let learner_moves: Vec<_> = plan.route.moves.iter().step_by(2).map(String::as_str).collect();
+            assert!(main.starts_with(&learner_moves) || two_knights.starts_with(&learner_moves), "{learner_moves:?}");
+            assert_eq!(view["opening"]["prompts"], learner_moves.len(), "{view}");
+            grouped_ready_main |= scheduled.contains(&6) && scheduled.contains(&10);
+            for (index, movement) in learner_moves.into_iter().enumerate() {
+                let role = if scheduled.contains(&(2 * index)) {
+                    if movement == "b2b4" || chain && movement == "d2d4" { "teach" } else { "scheduled" }
+                } else if seen.contains(movement) {
+                    "replay"
+                } else {
+                    "recall"
+                };
                 assert_eq!(view["opening"]["run"], run);
                 assert_eq!(view["opening"]["role"], role, "{view}");
                 assert_eq!(
                     view["opening"]["guide"],
-                    if role == "teach" {
-                        json!(movement)
-                    } else {
-                        Value::Null
-                    }
+                    if role == "teach" { json!(movement) } else { Value::Null },
                 );
                 let action = if role == "replay" {
                     json!({"kind":"replay"})
@@ -3182,70 +3266,59 @@ mod tests {
                     json!({"kind":"play","movement":movement})
                 };
                 let reply = act(&mut db, &view, action.clone())?;
-                if movement == "c2c3" {
-                    if fixture == ItalianFixture::Schema73 {
-                        db::Database::remove_opening_focus_fixture(&db)?;
-                        db.execute("UPDATE study_order_state SET basis=revision", [])?;
-                    }
+                if fixture == ItalianFixture::Schema73 && role == "scheduled" && movement == "c2c3" {
+                    db::Database::remove_opening_focus_fixture(&db)?;
+                    db.execute("UPDATE study_order_state SET basis=revision", [])?;
                     drop(db);
-                    if fixture == ItalianFixture::Schema73 {
-                        db::Database::migrate_games(&path)?;
-                    }
+                    db::Database::migrate_games(&path)?;
                     db = db::Database::init(&path)?;
-                    if fixture == ItalianFixture::Schema73 {
-                        assert!(db.query_row(
-                            "SELECT basis IS NULL AND captured_revision IS NULL FROM study_order_state",
-                            [],
-                            |row| row.get::<_, bool>(0),
-                        )?);
-                        let resumed = open(&mut db)?;
-                        for key in ["run", "revision", "phase", "assessment"] {
-                            assert_eq!(resumed["opening"][key], reply["opening"][key], "{key}");
-                        }
-                        assert_eq!(resumed["fen"], reply["fen"]);
+                    assert!(db.query_row(
+                        "SELECT basis IS NULL AND captured_revision IS NULL FROM study_order_state",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )?);
+                    let resumed = open(&mut db)?;
+                    for key in ["run", "revision", "phase", "assessment"] {
+                        assert_eq!(resumed["opening"][key], reply["opening"][key], "{key}");
                     }
+                    assert_eq!(resumed["fen"], reply["fen"]);
+                    daily_store::prepare_test_day(&mut db, now)?;
                 }
                 if role == "scheduled" || role == "teach" {
                     assert_eq!(reply["opening"]["feedback"]["rating"], "Good");
+                    assert!(assessed.insert(movement.to_owned()));
                     let writes = db.total_changes();
                     assert_eq!(act(&mut db, &view, action)?, reply);
                     assert_eq!(db.total_changes(), writes);
                 }
-                if fixture == ItalianFixture::Schema73 && movement == "c2c3" {
-                    // The issued prompt and accepted receipt survived above.
-                    // Rebuild independently before offering later work.
-                    daily_store::prepare_test_day(&mut db, now)?;
-                }
+                seen.insert(movement.to_owned());
                 view = reply;
-                if index + 1 < expected.len() {
-                    let advance = json!({"kind":"advance"});
-                    if chain && movement == "d2d4" {
-                        db.execute("UPDATE daily_clock SET openings=openings+1", [])?;
-                        let before = db.total_changes();
-                        assert!(
-                            act(&mut db, &view, advance.clone())
-                                .unwrap_err()
-                                .is::<daily_store::Preparing>()
-                        );
-                        assert_eq!(db.total_changes(), before);
-                        daily_store::prepare_test_day(&mut db, now)?;
-                    }
-                    view = without_planner_reads(&mut db, |db| act(db, &view, advance))?;
+                if view["opening"]["phase"] == "complete" {
+                    break;
+                }
+                view = without_planner_reads(&mut db, |db| act(db, &view, json!({"kind":"advance"})))?;
+                if view["opening"]["phase"] == "complete" {
+                    break;
                 }
             }
             assert_eq!(view["opening"]["phase"], "complete");
             assert!(act(&mut db, &view, json!({"kind":"leave"}))?.is_null());
             daily_store::order::prepare_test(&mut db, now)?;
-            runs.push(run);
+            if assessed == expected_assessments {
+                break;
+            }
         }
-        assert_ne!(runs[0], runs[1]);
+        assert_eq!(assessed, expected_assessments);
+        if fixture == ItalianFixture::Standard && !chain && anchor == "c2c3" {
+            assert!(grouped_ready_main, "ready adjacent review and introduction must share the same authored route");
+        }
         assert_eq!(
             db.query_row(
                 "SELECT count(*) FROM attempts WHERE result IS NOT NULL",
                 [],
-                |r| r.get::<_, i64>(0)
+                |r| r.get::<_, usize>(0),
             )?,
-            if chain { 4 } else { 3 }
+            expected_assessments.len()
         );
         Ok(())
     }

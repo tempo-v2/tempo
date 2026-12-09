@@ -59,6 +59,59 @@ pub(crate) fn routes_after(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+pub(crate) struct StudyRoutes {
+    pub routes: Vec<RouteRow>,
+    pub budget_exhausted: bool,
+    pub next: Option<String>,
+}
+
+/// Catalog route candidates for one current reply. Check current publication
+/// before limiting witnesses, so archived versions cannot exhaust the limit.
+pub(crate) fn study_routes(
+    db: &Connection,
+    card: &str,
+    repertoire: &str,
+    color: &str,
+    exact: Option<&str>,
+    after: &str,
+    remaining: &mut usize,
+) -> Result<StudyRoutes> {
+    const PROBES: usize = 32;
+    let sql = if exact.is_some() {
+        "SELECT id,CASE WHEN octet_length(route)<=?4 THEN route END,start_at
+         FROM active_opening_routes WHERE (repertoire_id,color,id)=(?2,?3,?1)"
+    } else {
+        "SELECT r.id,CASE WHEN octet_length(r.route)<=?4 THEN r.route END,r.start_at
+         FROM opening_reply_line c CROSS JOIN active_opening_routes r ON r.id=c.line
+         WHERE c.card=?1 AND r.repertoire_id=?2 AND r.color=?3 AND c.line>?5
+         ORDER BY c.line LIMIT ?6"
+    };
+    let mut stmt = db.prepare_cached(sql)?;
+    let mut rows = if let Some(line) = exact {
+        stmt.query((line, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES))?
+    } else {
+        stmt.query((card, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES, after, PROBES))?
+    };
+    let mut routes = Vec::new();
+    while let Some(row) = rows.next()? {
+        let line = row.get_ref(0)?.as_str()?;
+        let route = row.get_ref(1)?.as_str().ok();
+        let bytes = std::mem::size_of::<RouteRow>() + line.len() + route.map_or(0, str::len);
+        let Some(left) = remaining.checked_sub(bytes) else {
+            return Ok(StudyRoutes { routes, budget_exhausted: true, next: None });
+        };
+        *remaining = left;
+        routes.push(RouteRow {
+            line: line.to_owned(),
+            route: route.map(str::to_owned),
+            start_at: row.get(2)?,
+        });
+    }
+    let next = (exact.is_none() && routes.len() == PROBES)
+        .then(|| routes.last().expect("full witness page").line.clone());
+    Ok(StudyRoutes { routes, budget_exhausted: false, next })
+}
+
 pub(crate) struct ReplyRow {
     pub card: String,
     pub position: String,

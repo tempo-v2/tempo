@@ -45,9 +45,16 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation
     check_boundary daily_store::tests::regular_daily_work_precedes_large_captured_and_game_backlogs
-    check_boundary daily_store::tests::preparing_daily_work_does_not_start_personal_backlogs
+    check_boundary daily_store::tests::unavailable_opening_work_leaves_personal_backlogs_available
+    check_boundary preview_tests::study_next_serves_personal_tactics_when_opening_witness_is_unavailable
+    check_boundary review::tests::unavailable_group_member_keeps_the_first_opening_issuable
     check_boundary daily_store::tests::saturated_pending_counts_report_lower_bounds_without_scanning_the_suffix
     check_boundary daily_store::order::tests::bounded_window_refills_without_returning_false_empty
+    check_boundary daily_store::order::tests::worker_stops_reserving_an_unchanged_deferred_order
+    check_boundary daily_store::order::tests::fresh_and_persisted_opening_deferrals_produce_the_same_mix
+    check_boundary daily_store::order::tests::addressed_witness_search_reaches_a_valid_route_after_the_first_page
+    check_boundary daily_store::order::tests::worker_recaptures_after_deferring_an_opening_prefix_with_live_capture_offers
+    check_boundary daily_store::order::tests::due_replacement_recaptures_later_regular_work_without_consuming_captures
     check_boundary daily_store::order::tests::immediate_and_ordinary_planning_skip_unrelated_catalog_growth
     check_boundary daily_store::tests::capture_of_a_prepared_ordinary_tactic_releases_only_its_unissued_slot
     check_boundary daily_store::tests::capture_outside_todays_allocation_keeps_its_published_lane_fresh

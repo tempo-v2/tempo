@@ -27,9 +27,8 @@ import { useNotifications } from "./notifications.jsx";
 import { GameTacticComparison, remainingSubmittedGlyphs, useGameTacticFeedback } from "./game_tactic_feedback.jsx";
 import { PositionNote, checkStudyNoteAddress } from "./position_note.jsx";
 
-const preparationRetryDelays = [300, 900, 1800];
-const nextPreparationRetryMs = 2000;
-const nextPreparationLimitMs = 60000;
+const nextRetryDelayMs = 300;
+const nextRetryWindowMs = 1500;
 const recoveryPage = 8;
 const openingConfirmationMs = 5000;
 
@@ -334,6 +333,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const attemptedHandoff = useRef(null);
   const [counts, invalidateCounts] = useStudyCounts(recoveryDataset, !tacticBacklog);
   const displayCounts = counts?.latest;
+  const provisionalCounts = displayCounts && [
+    displayCounts.new, displayCounts.reviews, displayCounts.captured, displayCounts.games,
+  ].some(count => typeof count !== "number");
   const freshCounts = counts?.fresh ? counts.latest : null;
   const [observedFocus, setObservedFocus] = useState(null);
   const focusBasis = useRef(null);
@@ -469,7 +471,6 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const [submitted, setSubmitted] = useState(null);
   const waiting = useRef(false);
   const retry = useRef(null);
-  const preparationRetries = useRef({ identity: null, count: 0, deadline: 0 });
   const nextButton = useRef(null);
   const requiredRead = useRef(null);
   const [coverChanges] = useState(() => new EventTarget());
@@ -505,7 +506,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     covered.current = studyCovered;
     coverChanges.dispatchEvent(new Event("change"));
   }, [studyCovered, coverChanges]);
-  async function run(op) {
+  async function run(op, retriedNext = false) {
     if (!op || waiting.current) return;
     waiting.current = true;
     retry.current = op;
@@ -514,38 +515,41 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     try { await op(); retry.current = null; setError(null); }
     catch (error) {
       if (error instanceof SavedStudyDecision) retry.current = refreshOpening;
+      if (!retriedNext && error?.studyNext && error.code === "study_preparing") {
+        error.nextRetryStartedAt = performance.now();
+      }
       setError(error);
       setEpoch((n) => n + 1);
     }
     finally { waiting.current = false; setPending(false); }
   }
-  const retryPreparation = useEffectEvent(op => { void run(op); });
-  const preparingNext = error?.studyNext && error.code === "study_preparing";
-  const preparationIdentity = preparingNext && JSON.stringify(error.studyNext);
+  const retryNextOnce = useEffectEvent((op, failure) => { void run(() => op(failure), true); });
+  const nextUnavailable = error?.studyNext && [
+    "study_preparing", "study_preparation_unavailable", "study_unavailable",
+  ].includes(error.code);
+  const nextRetryStartedAt = error?.nextRetryStartedAt;
   useEffect(() => {
-    if (!preparationIdentity) {
-      preparationRetries.current.identity = null;
-      return;
-    }
-    if (preparationRetries.current.identity !== preparationIdentity) {
-      preparationRetries.current = {
-        identity: preparationIdentity, count: 0, deadline: performance.now() + nextPreparationLimitMs,
-      };
-    }
-    const dataset = error.studyNext.dataset;
+    const dataset = error?.studyNext?.dataset;
     const op = retry.current;
-    if (pending || studyCovered || staleDataset || dataset !== recoveryDataset || !op) return;
+    if (nextRetryStartedAt === undefined || pending || staleDataset || dataset !== recoveryDataset || !op) return;
+    const deadline = nextRetryStartedAt + nextRetryWindowMs;
     let timer;
     function schedule() {
       clearTimeout(timer);
-      const { count, deadline } = preparationRetries.current;
-      const delay = preparationRetryDelays[count] ?? nextPreparationRetryMs;
-      if (document.hidden || performance.now() + delay > deadline) return;
+      const now = performance.now();
+      if (now >= deadline) {
+        setError(current => current === error ? { ...error, nextRetryStartedAt: undefined } : current);
+        return;
+      }
+      const visible = !document.hidden && !covered.current && !waiting.current;
+      const delay = visible ? Math.max(nextRetryStartedAt + nextRetryDelayMs - now, 0) : deadline - now;
       timer = setTimeout(() => {
-        if (document.hidden || covered.current || waiting.current || performance.now() > deadline ||
-            retry.current !== op || !hasCurrentDataset(dataset)) return;
-        preparationRetries.current.count += 1;
-        retryPreparation(op);
+        if (!mounted.current || retry.current !== op || !hasCurrentDataset(dataset)) return;
+        if (document.hidden || covered.current || waiting.current || performance.now() >= deadline) {
+          schedule();
+          return;
+        }
+        retryNextOnce(op, error);
       }, delay);
     }
     schedule();
@@ -554,7 +558,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [error, preparationIdentity, pending, studyCovered, staleDataset, recoveryDataset]);
+  }, [error, nextRetryStartedAt, pending, studyCovered, staleDataset, recoveryDataset]);
   function dismissStudyNotice() {
     if (noticeId.current === null) return;
     dismiss(noticeId.current);
@@ -688,8 +692,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     }
     await adoptView(view);
   }
-  async function loadOpeningNext(leave) {
-    retry.current = () => loadOpeningNext(leave);
+  async function loadOpeningNext(leave, failedNext) {
+    retry.current = failure => loadOpeningNext(leave, failure);
     const stillPending = await hasOpeningLeave(leave);
     if (!mounted.current) return;
     if (!hasCurrentDataset(leave.dataset)) {
@@ -701,7 +705,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       await refreshOpening();
       return;
     }
-    if (document.hidden || covered.current) {
+    // Journal inspection can outlast the retry window or a visibility change.
+    // Keep the original retry budget when no Next was sent.
+    const paused = document.hidden || covered.current;
+    if (failedNext && (paused || performance.now() >= failedNext.nextRetryStartedAt + nextRetryWindowMs)) {
+      throw Object.assign(new Error(failedNext.message), failedNext);
+    }
+    if (paused) {
       setQueuedNext({ leave });
       return;
     }
@@ -1039,8 +1049,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   useEffect(() => { void run(resumeStudy); }, []);
   const refreshStaleDataset = useEffectEvent(() => { void run(resumeStudy); });
   useEffect(() => {
-    if (staleDataset?.autoRefresh && !pending && (!error || preparingNext)) refreshStaleDataset();
-  }, [staleDataset, pending, error, preparingNext]);
+    if (staleDataset?.autoRefresh && !pending && (!error || nextUnavailable)) refreshStaleDataset();
+  }, [staleDataset, pending, error, nextUnavailable]);
   const correctSingle = card?.result?.rating === "Good";
   useSuccessContinuation(correctSingle ? attemptKey : null, pending || studyCovered || Boolean(error || staleDataset),
     () => next(card.attempt));
@@ -1246,7 +1256,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             <span>{formatStudyCount(displayCounts.captured)} captured {displayCounts.captured === 1 ? "puzzle" : "puzzles"}</span>
             {" · "}
             <span>{formatStudyCount(displayCounts.games)} game {displayCounts.games === 1 ? "puzzle" : "puzzles"}</span>
-            {(!counts.fresh || displayCounts.preparing) && <>{" · "}<span role="status">
+            {(!counts.fresh || provisionalCounts || (displayCounts.preparing && !card)) && <>{" · "}<span role="status">
               {counts.fresh ? "Updating…" : "Last reported counts — updating…"}
             </span></>}
           </> : <span role="status">Updating counts…</span>}
@@ -1288,7 +1298,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       </div>
     </section>}
   </>;
-  const retryControl = <button disabled={pending} onClick={() => run(retry.current)}>{error?.studyNext?.after != null ? "Retry next card" : "Retry"}</button>;
+  const continuationError = error && (nextUnavailable
+    ? nextRetryStartedAt === undefined && <div role="alert">Study can’t load another card right now.</div>
+    : <div className="error" role="alert">{error.message}{" "}
+      <button disabled={pending} onClick={() => run(retry.current)}>{error.studyNext?.after != null ? "Retry next card" : "Retry"}</button>
+    </div>);
   if (pending && returningFromEdit(card)) return withNote(<ExerciseLayout label="Study" top={heading}>
     {focusControls}
     <p role="status">Returning to Study…</p>
@@ -1307,7 +1321,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       <p>Play the move you remember.</p>}
     {focus && card.opening.phase === "prompt" && card.opening.role === "teach" &&
       <p>Select a piece and its destination on the board.</p>}
-    {error && <div role="alert">{error.message} {retryControl}</div>}
+    {continuationError}
     {annotations}
   </OpeningLineBoard>);
   const canAnalyze = showLichessAnalysis && !studyCovered && !staleDataset;
@@ -1329,7 +1343,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       {card.puzzle.result?.rating === "Again" &&
       <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"
         disabled={pending || Boolean(error || staleDataset)} onClick={() => next(card.attempt)}>Next card</button>}</>}>
-    {error && <div role={preparingNext ? "status" : "alert"}>{error.message} {retryControl}</div>}
+    {continuationError}
     {annotations}
   </PuzzleBoard>);
 
@@ -1351,12 +1365,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     onMove={card.result || awaitingResult ? undefined : answer} />;
   return withNote(<ExerciseLayout label="Study" board={board} top={heading} detailIdentity={card?.attempt}>
     {focusControls}
-    {error && <div className="error" role={error.code === "study_preparing" ? "status" : "alert"}>{error.message} {retryControl}</div>}
+    {continuationError}
     {!loaded && !error && <p role="status">{pending ? "Checking for study cards…" : "Loading Study…"}</p>}
     {loaded && !card && !error && <div className="study-action">
       <p role="status">{pending ? "Checking for study cards…" : focus && scopeUnseen === false
-        ? "You’ve learned the available moves in this selection." : counts?.latest.preparing
-        ? "Preparing today’s study cards…" : emptyResult?.dataset === recoveryDataset
+        ? "You’ve learned the available moves in this selection." : emptyResult?.dataset === recoveryDataset
           ? tacticBacklog ? "No due or new puzzles are ready in this backlog."
             : focus ? scopeUnseen === false ? "You’ve learned the available moves in this selection." : "No new moves from this selection are ready now."
             : "No study cards are ready now."

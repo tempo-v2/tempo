@@ -17,7 +17,8 @@ const GAME_PAYLOAD_SCHEMA: i32 = 82;
 // A stopped payload conversion is not a servable schema. Older binaries also
 // reject this sentinel, and no normal read depends on Games-owned state.
 pub(crate) const GAME_PAYLOAD_INCOMPLETE: i32 = 83;
-pub(crate) const SCHEMA: i32 = GAME_PAYLOAD_SCHEMA;
+pub(crate) const SCHEMA: i32 = 84;
+const STUDY_ORDER_ROUTE_DEFER: &str = include_str!("study_order_route_defer.sql");
 pub(crate) const STUDY_SUMMARY_BUCKET: &str =
     "ALTER TABLE attempts ADD COLUMN summary_bucket TEXT;";
 const GAME_SOURCE_BASIS: &str = include_str!("game_source_basis.sql");
@@ -130,6 +131,7 @@ impl Database {
             "Unsupported test predecessor"
         );
         let db = Self::create(path, version)?;
+        db.execute_batch(&STUDY_ORDER_ROUTE_DEFER.replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving
         // the actual predecessor file for the stopped migration.
@@ -466,6 +468,9 @@ impl Database {
             db.execute_batch(include_str!("opening_book_authority.sql"))?;
             db.execute("UPDATE game_payload_migration SET ready=1 WHERE singleton=1", [])?;
         }
+        if version == SCHEMA {
+            db.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -483,7 +488,7 @@ impl Database {
             version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if version == SCHEMA || version == GAME_PAYLOAD_INCOMPLETE {
+        if matches!(version, GAME_PAYLOAD_SCHEMA | SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
             // Earlier, unpublished candidates could already have created the
             // payload tables. Fix their owner boundaries before resuming
             // the same stopped migration, without touching accepted rows.
@@ -508,6 +513,16 @@ impl Database {
                 tx.execute_batch(include_str!("opening_book_authority.sql"))?;
             }
             tx.execute_batch("DROP TRIGGER IF EXISTS game_output_reclaimed")?;
+            if version != SCHEMA {
+                tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
+                tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
+                let next_schema = if crate::game_payload_migration::ready(&tx)? {
+                    SCHEMA
+                } else {
+                    GAME_PAYLOAD_INCOMPLETE
+                };
+                tx.pragma_update(None, "user_version", next_schema)?;
+            }
             tx.commit()?;
             return crate::game_payload_migration::complete(&mut db, path, SCHEMA);
         }
@@ -758,6 +773,8 @@ impl Database {
                 tx.execute_batch(include_str!("game_payload_store.sql"))?;
                 tx.execute_batch(include_str!("opening_book_authority.sql"))?;
             }
+            tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
+            tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
             return crate::game_payload_migration::complete(&mut db, path, SCHEMA);
@@ -879,6 +896,8 @@ impl Database {
         tx.execute_batch(include_str!("game_fork_review.sql"))?;
         tx.execute_batch(include_str!("game_payload_store.sql"))?;
         tx.execute_batch(include_str!("opening_book_authority.sql"))?;
+        tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
+        tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
