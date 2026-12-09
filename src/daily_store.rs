@@ -2725,8 +2725,6 @@ pub fn run(
                             progressed |= work;
                             if matches!(lane, Lane::Cleanup) {
                                 *retry = Instant::now() + Duration::from_secs(15);
-                            } else if matches!(lane, Lane::Order) && !work {
-                                *retry = Instant::now() + Duration::from_millis(250);
                             }
                         }
                         Err(error) if *shutdown.borrow() => {
