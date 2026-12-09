@@ -361,7 +361,7 @@ pub(crate) fn preview_opening_removal(
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum OpeningReplacementPreview {
-    Ready { affected: Vec<crate::opening_reply_edit::RemovedContinuation> },
+    Ready { basis: String, affected: Vec<crate::opening_reply_edit::RemovedContinuation> },
     Blind { target: CardKey, activity: ActivityAddress, authorization: String },
 }
 
@@ -379,7 +379,7 @@ pub(crate) fn preview_opening_replacement(
         crate::opening_edit::Rejected::Stale);
     let target = CardKey { card: plan.old_card, version: plan.old_version };
     match check_disclosure(&tx, &target, "authoring", plan.impact.iter().map(|impact| &impact.route), stopped) {
-        Ok(()) => Ok(OpeningReplacementPreview::Ready { affected: plan.impact }),
+        Ok(()) => Ok(OpeningReplacementPreview::Ready { basis: input.preview_basis(&plan), affected: plan.impact }),
         Err(failure) => match failure.downcast::<Rejected>() {
             Ok(Rejected::Blind(activity, Some(authorization))) =>
                 Ok(OpeningReplacementPreview::Blind { target, activity, authorization }),

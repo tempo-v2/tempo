@@ -75,6 +75,7 @@ function validLineEdit(entry, dataset) {
     return Number.isSafeInteger(command.ply) && command.ply >= 0 && command.ply < 1024 &&
       typeof command.movement === "string" && /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(command.movement) &&
       typeof command.request === "string" && /^[a-f0-9-]{36}$/.test(command.request) &&
+      (command.preview === undefined || /^[a-f0-9]{64}$/.test(command.preview)) &&
       (entry.expectedRepertoire === undefined || validRepertoireScope(entry.expectedRepertoire));
   }
   return (command.kind === undefined || command.kind === "edit_route") && Array.isArray(command.moves) &&
@@ -365,8 +366,9 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
       const result = await api("openings/edit/preview", input,
         AbortSignal.any([controller.signal, AbortSignal.timeout(3000)]), { requireJson: true });
       if (controller.signal.aborted) return;
-      if (result?.kind === "ready" && Array.isArray(result.affected)) {
-        setImpact({ key: previewKey, entry, affected: result.affected });
+      if (result?.kind === "ready" && Array.isArray(result.affected) && /^[a-f0-9]{64}$/.test(result.basis ?? "")) {
+        setImpact({ key: previewKey, entry: { ...entry, command: { ...entry.command, preview: result.basis } },
+          affected: result.affected });
       } else if (result?.kind === "blind" && result.target && result.activity && result.authorization) {
         setImpact({ key: previewKey, entry, problem: result });
       } else {

@@ -86,7 +86,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
         return Response.json({ status: "busy" });
       case "/api/openings/edit/preview":
         assert.equal(input.line_id, right.id);
-        return Response.json({ kind: "ready", affected: [{ name: right.name, route: right.route, keep: 15 }] });
+        return Response.json({ kind: "ready", basis: "a".repeat(64), affected: [{ name: right.name, route: right.route, keep: 15 }] });
       default:
         throw new Error("Unexpected call " + path);
     }
@@ -147,6 +147,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     assert.equal(saved.length, 2);
     assert.deepEqual(saved[0], saved[1]);
     assert.equal(saved[0].line_id, right.id);
+    assert.equal(saved[0].preview, "a".repeat(64));
     assert.equal(document.querySelector("textarea").value, originalDraft);
     assert.match(document.body.textContent, /This saved line changed/);
     assert.equal(button("Preview saved line changes").disabled, true);

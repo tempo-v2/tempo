@@ -663,6 +663,7 @@ mod tests {
 
     fn update(db: &Connection, line: &str) -> Result<ReplaceReply> {
         Ok(ReplaceReply {
+            preview: None,
             dataset: db::dataset(db)?,
             request: "5630cafe-0d11-4a12-8001-000000000009".into(),
             line_id: line.into(),
@@ -941,6 +942,7 @@ mod tests {
         let read = Database::read(&path)?;
         let publish = async |line: &str, ply: usize, movement: &str| -> Result<String> {
             let input = ReplaceReply {
+                preview: None,
                 dataset: dataset.clone(),
                 request: "5630cafe-0d11-4a12-8001-000000000009".into(),
                 line_id: line.into(),
@@ -1129,6 +1131,9 @@ mod tests {
             None,
         )?;
         let input = update(&db, &root)?;
+        let mut previewed = input.clone();
+        previewed.preview = Some(previewed.preview_basis(&previewed.prepare(&db, &|| Ok(()))?));
+        assert!(previewed.prepare(&db, &|| Ok(())).is_ok());
         let command = stage_first(&mut db, &input)?;
         let plan = catalog::prepare_opening(&catalog::OpeningInput {
             name: "An import in progress".into(),
@@ -1143,6 +1148,10 @@ mod tests {
         let prefix = card.id(&root);
         catalog::insert_reply_payload(&db, &plan.name, &plan.color, &root, &prefix, card, false)?;
         assert_eq!(opening_replacement::revision(&db, &root)?, input.revision);
+        assert!(matches!(
+            previewed.prepare(&db, &|| Ok(())).err().and_then(|error| error.downcast().ok()),
+            Some(Rejected::Stale)
+        ));
         drop(db);
         let writer = Writer::start(Database::init(&path)?, None)?;
         assert!(run_worker(path.clone(), writer).await?);

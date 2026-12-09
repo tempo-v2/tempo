@@ -301,7 +301,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         return Response.json(preview);
       }
       case "/api/openings/edit/preview":
-        return Response.json({ kind: "ready", affected: [] });
+        return Response.json({ kind: "ready", basis: "a".repeat(64), affected: [] });
       case "/api/openings/edit": {
         const command = JSON.parse(request.body);
         replacementRequests.push(command);
