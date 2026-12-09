@@ -13,6 +13,7 @@ import { isContinuationDraft } from "./opening_continuation.js";
 import { Openings, Tactics } from "./library.jsx";
 import { Games } from "./games.jsx";
 import { Settings } from "./settings.jsx";
+import { createAppearance } from "./appearance.js";
 import { TacticCapture } from "./tactic_capture.jsx";
 import { createBoardSounds } from "./sounds.js";
 import { PieceGlideContext, usePieceGlide } from "./piece_glide.js";
@@ -72,6 +73,7 @@ const tabs = ["Study", "Drill", "Openings", "Tactics", "Games", "Settings"];
 function App({ privateAccess }) {
   const { showOn } = useNotifications();
   const [sounds] = useState(createBoardSounds);
+  const [appearance] = useState(createAppearance);
   const [page, setPage] = useState(() => hasParkedContinuation() ? "Openings" : "Study");
   const [navigationOpen, setNavigationOpen] = useState(false);
   const navigationToggle = useRef(null);
@@ -247,6 +249,7 @@ function App({ privateAccess }) {
     setPage("Settings");
   }
   useEffect(() => sounds.watchSavedPreference(), [sounds]);
+  useEffect(() => appearance.watchSavedPreference(), [appearance]);
   useEffect(() => { sounds.preload(); }, [sounds]);
   useLayoutEffect(() => sounds.cancel, [sounds, page, openingTab, openingEdit]);
   function openPatterns() {
@@ -373,7 +376,7 @@ function App({ privateAccess }) {
         playbackDelayMs={openingPlayback.delay} showLichessAnalysis={!privateAccess} onEditCard={editCard} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening}
         openBoard={openBoard} onOpeningPatterns={openPatterns} settings={() => setPage("Settings")} />}
-      {page === "Settings" && <Settings sounds={sounds} pieceGlide={pieceGlide} openingPlayback={openingPlayback}
+      {page === "Settings" && <Settings appearance={appearance} sounds={sounds} pieceGlide={pieceGlide} openingPlayback={openingPlayback}
         openExplorer={openingSettings} onBackToOpenings={openingSettings ? openBoard : undefined} />}
     </main>
     <ToastOutlet surface="page" />

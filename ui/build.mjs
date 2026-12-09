@@ -1,4 +1,5 @@
 import { build } from "esbuild";
+import { appearanceBootstrap } from "./src/appearance.js";
 import { createHash } from "node:crypto";
 import { copyFile, readdir, readFile, writeFile } from "node:fs/promises";
 
@@ -26,5 +27,5 @@ const revision = createHash("sha256")
   .update(await readFile("dist/assets/app.css"))
   .digest("hex");
 for (const [file, profile] of [["index.html", "local"], ["private.html", "private"]]) {
-  await writeFile(`dist/${file}`, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tempo</title><link rel="stylesheet" href="/assets/app.css?v=${revision}"></head><body><div id="root" data-profile="${profile}"></div><script type="module" src="/assets/app.js?v=${revision}"></script></body></html>`);
+  await writeFile(`dist/${file}`, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Tempo</title><script>${appearanceBootstrap}</script><link rel="stylesheet" href="/assets/app.css?v=${revision}"></head><body><div id="root" data-profile="${profile}"></div><script type="module" src="/assets/app.js?v=${revision}"></script></body></html>`);
 }

@@ -325,7 +325,6 @@ export function OpeningLineBoard({
   const line = card.opening;
   const auto = useRef(null);
   const submittedCard = useRef(null);
-  const exerciseViewport = useRef(null);
   const feedback = line.feedback;
   const correction = line.phase === "correction";
   const changed = line.phase === "changed";
@@ -341,7 +340,6 @@ export function OpeningLineBoard({
   }, {
     pauseMs: playbackDelayMs ?? openingPause.min, overlay, blocked,
     onStep: step => {
-      exerciseViewport.current?.align();
       if (step.move) sounds.play(moveCue(step.move, new Chess(step.fen),
         step.move.color === card.color[0] ? "move-self" : "move-opponent"));
     },
@@ -414,7 +412,6 @@ export function OpeningLineBoard({
     <span className="study-side">Play as {card.color === "black" ? "Black" : "White"}</span>
   </div>;
   return <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board}
-    viewportRef={exerciseViewport} viewportPaused={locked} viewportRevision={line.revision}
     boardNote={<details className="opening-game-help">
       <summary>Looking for a game miss?</summary>
       <p>Follow the Study prompts. At a matching position, Study can show the date and move from your game once the repertoire answer is visible.</p>
