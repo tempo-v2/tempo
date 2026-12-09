@@ -978,6 +978,11 @@ pub(super) async fn prepare(
     };
     let (entries, complete, opening_unavailable) =
         input.build_ready(&tx, read_deadline, preparation.shutdown(), quantum).await;
+    let missing_authoring = if input.missing_witnesses.is_empty() {
+        None
+    } else {
+        Some(tx.query_row("SELECT authoring FROM daily_clock WHERE singleton=1", [], |row| row.get::<_, i64>(0))?)
+    };
     tx.commit()?;
     ensure!(Instant::now() < read_deadline, Preparing);
     let size = entries.len();
@@ -1000,12 +1005,12 @@ pub(super) async fn prepare(
                     db, generation, revision, selected, &key, size, complete, opening_unavailable,
                 )?;
             }
-            if published || equivalent_empty {
-                for (card, availability, schedule) in missing_witnesses {
+            if (published || equivalent_empty) && let Some(authoring) = missing_authoring {
+                for (card, availability, schedule) in &missing_witnesses {
                     db.execute(
                         "INSERT OR IGNORE INTO study_order_route_defer(day,card,availability,schedule,authoring)
-                         VALUES(?1,?2,?3,?4,(SELECT authoring FROM daily_clock))",
-                        (&key, card, availability, schedule),
+                         SELECT ?1,?2,?3,?4,?5 FROM daily_clock WHERE singleton=1 AND authoring=?5",
+                        (&key, card, availability, schedule, authoring),
                     )?;
                 }
             }

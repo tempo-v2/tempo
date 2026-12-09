@@ -3106,7 +3106,7 @@ mod tests {
             (Lane::Order, false, "queue_state") => &["last_kind", "selected", "singleton"],
             (Lane::Order, false, "study_card_holds") => &["card", "until_day"],
             (Lane::Order, false, "study_order_state") => &["authored_prefix_ready", "basis", "complete", "cursor", "day", "grouped_ready", "head", "opening_unavailable", "revision", "singleton", "size"],
-            (Lane::Order, true, "daily_clock") => &["authoring", "current_day"],
+            (Lane::Order, true, "daily_clock") => &["authoring", "current_day", "singleton"],
             (Lane::Order, true, "queue_state") => &["selected", "singleton"],
             (Lane::Order, true, "study_order_entry") => &["generation", "ordinal"],
             (Lane::Order, true, "study_order_state") => &["authored_prefix_ready", "basis", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "required_stage", "revision", "singleton", "size"],
