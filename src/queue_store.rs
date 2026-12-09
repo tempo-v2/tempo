@@ -1238,6 +1238,7 @@ mod tests {
     enum QueueOperation {
         Prepare,
         Address,
+        Summary,
     }
 
     fn opening_queue_access(operation: QueueOperation, event: AuthContext<'_>) -> bool {
@@ -1281,6 +1282,22 @@ mod tests {
                 "forecast_claim" => {
                     matches!(operation, QueueOperation::Prepare) && column_name == "day"
                 }
+                "study_order_witness_progress" => {
+                    matches!(operation, QueueOperation::Prepare)
+                        && matches!(column_name, "singleton" | "generation")
+                }
+                "study_order_route_defer" => {
+                    matches!(operation, QueueOperation::Prepare)
+                        && matches!(column_name, "day" | "card" | "availability" | "schedule" | "authoring")
+                }
+                "opening_reply_line" => {
+                    matches!(operation, QueueOperation::Prepare)
+                        && matches!(column_name, "card" | "line")
+                }
+                "daily_new_unlock" => {
+                    matches!(operation, QueueOperation::Prepare | QueueOperation::Summary)
+                        && matches!(column_name, "generation" | "parent")
+                }
                 "catalog_visible_cards"
                 | "daily_clock"
                 | "daily_day"
@@ -1307,11 +1324,10 @@ mod tests {
                 "json_each" => {
                     matches!(operation, QueueOperation::Prepare) && column_name == "value"
                 }
-                "pending" => matches!(operation, QueueOperation::Address), // counts CTE
+                "pending" => matches!(operation, QueueOperation::Summary), // counts CTE
                 "active_opening_position"
                 | "active_opening_routes"
                 | "daily_new_stage"
-                | "daily_new_unlock"
                 | "daily_opening_order"
                 | "forecast_order_state"
                 | "learning"
@@ -1330,6 +1346,7 @@ mod tests {
                     table_name,
                     "queue_issued" | "queue_opening_pass" | "queue_pending"
                 ),
+                QueueOperation::Summary => false,
             },
             Update { table_name, .. } => match operation {
                 QueueOperation::Prepare => matches!(
@@ -1352,6 +1369,7 @@ mod tests {
                         | "queue_state"
                         | "study_order_state"
                 ),
+                QueueOperation::Summary => false,
             },
             Delete { table_name } => match operation {
                 QueueOperation::Prepare => {
@@ -1361,6 +1379,7 @@ mod tests {
                     table_name,
                     "daily_due" | "daily_due_size" | "queue_issued" | "queue_pending"
                 ),
+                QueueOperation::Summary => false,
             },
             Function {
                 function_name: "coalesce" | "count",
@@ -1374,10 +1393,8 @@ mod tests {
             }
             Function {
                 function_name: "sum",
-            }
-            | Savepoint { .. } => {
-                matches!(operation, QueueOperation::Address)
-            }
+            } => matches!(operation, QueueOperation::Summary),
+            Savepoint { .. } => matches!(operation, QueueOperation::Address),
             _ => false,
         }
     }
@@ -1829,8 +1846,11 @@ mod tests {
         let selected = guard_queue_operation(&mut db, QueueOperation::Address, |db| {
             let selected = select(db, now)?.unwrap();
             assert_eq!(selected.kind, "opening");
-            assert_eq!(counts(db, now)?.unwrap()["new"], 2);
             Ok(selected)
+        })?;
+        guard_queue_operation(&mut db, QueueOperation::Summary, |db| {
+            assert_eq!(counts(db, now)?.unwrap()["new"], 2);
+            Ok(())
         })?;
 
         // A pending introduction stays pinned during a real replan. Its
