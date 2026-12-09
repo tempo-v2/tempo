@@ -153,59 +153,67 @@ pub(super) async fn prepare_one(
     if !crate::opening_catalog::daily_reads::issued_position_available(db, &entry.card, &position, &color)? {
         return Ok(None);
     }
-    let witnesses = crate::opening_catalog::daily_reads::study_routes(
-        db, &entry.card, &repertoire, &color, focus.and_then(|scope| scope.line.as_deref()), remaining,
-    )?;
-    for row in witnesses.routes {
+    let mut after = String::new();
+    loop {
         quantum.checkpoint().await;
         ensure!(Instant::now() < deadline, Preparing);
-        let Some(raw) = row.route else { continue };
-        let Ok(mut route) = serde_json::from_str::<chess::Route>(&raw) else { continue };
-        if route.moves.len() > chess::MAX_PLIES {
-            continue;
-        }
-        let Ok(mut board) = chess::position(&route.fen) else { continue };
-        let mut target = None;
-        for (ply, token) in route.moves.iter().enumerate() {
+        let witnesses = crate::opening_catalog::daily_reads::study_routes(
+            db, &entry.card, &repertoire, &color, focus.and_then(|scope| scope.line.as_deref()),
+            &after, remaining,
+        )?;
+        for row in witnesses.routes {
             quantum.checkpoint().await;
             ensure!(Instant::now() < deadline, Preparing);
-            let Ok(movement) = chess::parse_move(&board, token) else { break };
-            if chess::color_name(board.turn()) == color
-                && chess::position_id(&board) == position
-                && answers.contains(&chess::uci(movement))
-                && (ply >= row.start_at || focus.is_some() && crate::catalog::published_authorizes_prefix(
-                    db, &repertoire, &color, &route.fen, &route.moves[..=ply],
-                )?)
-                && legal_alternatives(&board, &answers, deadline, quantum).await?
-            {
-                target = Some(ply);
-                break;
+            let Some(raw) = row.route else { continue };
+            let Ok(mut route) = serde_json::from_str::<chess::Route>(&raw) else { continue };
+            if route.moves.len() > chess::MAX_PLIES {
+                continue;
             }
-            board.play_unchecked(movement);
+            let Ok(mut board) = chess::position(&route.fen) else { continue };
+            let mut target = None;
+            for (ply, token) in route.moves.iter().enumerate() {
+                quantum.checkpoint().await;
+                ensure!(Instant::now() < deadline, Preparing);
+                let Ok(movement) = chess::parse_move(&board, token) else { break };
+                if chess::color_name(board.turn()) == color
+                    && chess::position_id(&board) == position
+                    && answers.contains(&chess::uci(movement))
+                    && (ply >= row.start_at || focus.is_some() && crate::catalog::published_authorizes_prefix(
+                        db, &repertoire, &color, &route.fen, &route.moves[..=ply],
+                    )?)
+                    && legal_alternatives(&board, &answers, deadline, quantum).await?
+                {
+                    target = Some(ply);
+                    break;
+                }
+                board.play_unchecked(movement);
+            }
+            if let Some(ply) = target {
+                let introductions = day.opening_limit != 0 && !day.opening_paused;
+                let work = eligible(db, day, &entry.card, ply, introductions, focus_request.as_deref())?
+                    .ok_or(Preparing)?;
+                ensure!(work.waiting == 0 && work.member.matches(entry), Preparing);
+                route.moves.truncate(ply + 1);
+                let witness = Pass {
+                    line: row.line,
+                    version: chess::id(&[&raw]),
+                    route,
+                    members: vec![work.member],
+                    balances: vec![entry.balance],
+                    focus: focus_request,
+                    exhausted_focus_repeat: focus.is_some(),
+                    ordered: true,
+                };
+                let reserved = serde_json::to_vec(&witness)?.len() + 24;
+                ensure!(reserved <= MAX_PASS_BYTES, Preparing);
+                *remaining = remaining.checked_sub(reserved).ok_or(Preparing)?;
+                return Ok(Some(witness));
+            }
         }
-        if let Some(ply) = target {
-            let introductions = day.opening_limit != 0 && !day.opening_paused;
-            let work = eligible(db, day, &entry.card, ply, introductions, focus_request.as_deref())?
-                .ok_or(Preparing)?;
-            ensure!(work.waiting == 0 && work.member.matches(entry), Preparing);
-            route.moves.truncate(ply + 1);
-            let witness = Pass {
-                line: row.line,
-                version: chess::id(&[&raw]),
-                route,
-                members: vec![work.member],
-                balances: vec![entry.balance],
-                focus: focus_request,
-                exhausted_focus_repeat: focus.is_some(),
-                ordered: true,
-            };
-            let reserved = serde_json::to_vec(&witness)?.len() + 24;
-            ensure!(reserved <= MAX_PASS_BYTES, Preparing);
-            *remaining = remaining.checked_sub(reserved).ok_or(Preparing)?;
-            return Ok(Some(witness));
-        }
+        ensure!(!witnesses.budget_exhausted, Preparing);
+        let Some(next) = witnesses.next else { break };
+        after = next;
     }
-    ensure!(!witnesses.budget_exhausted, Preparing);
     Ok(None)
 }
 

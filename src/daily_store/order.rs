@@ -210,28 +210,13 @@ fn charge_capture(row: &rusqlite::Row<'_>, remaining: &mut usize) -> Result<()> 
     Ok(())
 }
 
-#[derive(Default)]
-struct DeferredWork {
-    any: bool,
-    reviews: i64,
-    introductions: i64,
-}
-
-impl DeferredWork {
-    fn exclude(&mut self, review: bool, introduction: bool) {
-        self.any = true;
-        self.reviews += i64::from(review);
-        self.introductions += i64::from(introduction);
-    }
-}
-
 async fn read_lane(
     db: &Connection,
     day: &Day,
     kind: &str,
     review: bool,
     remaining: &mut usize,
-    route_deferred: &mut DeferredWork,
+    route_deferred: &mut bool,
     quantum: &super::Quantum,
 ) -> Result<VecDeque<Entry>> {
     let (sql, generation) = if review {
@@ -281,7 +266,7 @@ async fn read_lane(
             scanned += 1;
             if value.get::<_, bool>(5)? {
                 if value.get::<_, Option<bool>>(6)?.unwrap_or_default() {
-                    route_deferred.exclude(review, !review);
+                    *route_deferred = true;
                     continue;
                 }
                 charge_capture(value, remaining)?;
@@ -339,7 +324,7 @@ async fn capture_focus_input(
     };
     let ready = day.openings_ready(&super::clock(db)?)
         && super::pending_unlock(db, day.opening_head)?.is_none();
-    let mut route_deferred = DeferredWork::default();
+    let mut route_deferred = false;
     let intro = if ready && !day.opening_paused && day.opening_limit > 0 {
         read_lane(db, day, "opening", false, remaining, &mut route_deferred, quantum).await?
     } else {
@@ -348,7 +333,7 @@ async fn capture_focus_input(
     #[cfg(test)]
     super::later_focus_capture_for_test(db, quantum).await;
     let pending = read_pending(db, day, ready, false, false, Some((&scope, &selector)), remaining, &mut route_deferred, quantum).await?;
-    Ok(Some(FocusInput { scope, ready, intro, pending, route_deferred: route_deferred.any }))
+    Ok(Some(FocusInput { scope, ready, intro, pending, route_deferred }))
 }
 
 async fn capture_optional_focus(
@@ -462,7 +447,7 @@ async fn capture_resumable(
     }
     let work = ready_work(db, &day)?;
     let immediate = read_immediate(db, &day.key, &mut remaining, quantum).await?;
-    let mut route_deferred = DeferredWork::default();
+    let mut route_deferred = false;
     let mut pending = read_pending(
         db, &day, work.openings, work.tactics, false, None, &mut remaining, &mut route_deferred, quantum,
     ).await?;
@@ -498,12 +483,12 @@ async fn capture_resumable(
         selected,
         last,
         balance: day.mix_balance,
-        reviews: work.reviews - route_deferred.reviews,
-        introductions: work.introductions - route_deferred.introductions,
+        reviews: work.reviews,
+        introductions: work.introductions,
         lanes_ready: day.due_head.is_some() && !work.openings_pending && !work.tactics_pending,
         focus: None,
         focus_unavailable: false,
-        route_deferred: route_deferred.any,
+        route_deferred,
         missing_witnesses: Vec::new(),
         transient_witness_failure: false,
         focus_deadline: None,
@@ -572,7 +557,7 @@ async fn read_pending(
     tactic_only: bool,
     focus: Option<(&super::focus::Scope, &str)>,
     remaining: &mut usize,
-    route_deferred: &mut DeferredWork,
+    route_deferred: &mut bool,
     quantum: &super::Quantum,
 ) -> Result<VecDeque<Pending>> {
     let exact = focus.is_some_and(|(scope, _)| scope.line.is_some());
@@ -641,7 +626,7 @@ async fn read_pending(
                 continue;
             }
             if value.get::<_, Option<bool>>(11)?.unwrap_or_default() {
-                route_deferred.exclude(value.get(5)?, value.get(6)?);
+                *route_deferred = true;
                 continue;
             }
             charge_capture(value, remaining)?;
@@ -698,8 +683,11 @@ impl Input {
         {
             return self.pop_pending();
         }
-        let (preferred, balance) =
-            daily_plan::mix(&self.key, self.balance, self.reviews, self.introductions);
+        let (preferred, balance) = if self.lanes_ready {
+            daily_plan::mix(&self.key, self.balance, self.reviews, self.introductions)
+        } else {
+            (Group::Review, self.balance)
+        };
         let first = usize::from(self.last.as_deref() == Some("opening"));
         for group in [preferred, preferred.other()] {
             let (lanes, count) = match group {
@@ -709,8 +697,10 @@ impl Input {
             for kind in [first, 1 - first] {
                 if let Some(mut entry) = lanes[kind].pop_front() {
                     *count -= 1;
-                    self.balance = if group == preferred { balance } else { 0 };
-                    entry.balance = Some(self.balance);
+                    if self.lanes_ready {
+                        self.balance = if group == preferred { balance } else { 0 };
+                        entry.balance = Some(self.balance);
+                    }
                     return Some(entry);
                 }
             }
@@ -804,22 +794,16 @@ impl Input {
         self.review[0].retain(|entry| {
             let keep = witnesses.contains_key(&entry.card);
             unavailable |= !keep;
-            self.reviews -= i64::from(!keep);
             keep
         });
         self.intro[0].retain(|entry| {
             let keep = witnesses.contains_key(&entry.card);
             unavailable |= !keep;
-            self.introductions -= i64::from(!keep);
             keep
         });
         self.pending.retain(|pending| {
             let keep = pending.entry.kind != "opening" || witnesses.contains_key(&pending.entry.card);
             unavailable |= !keep;
-            if !keep {
-                self.reviews -= pending.review;
-                self.introductions -= pending.intro;
-            }
             keep
         });
         self.lanes_ready &= !unavailable;
@@ -866,6 +850,7 @@ fn reserve(
     key: &str,
     replace_lane: bool,
     forecast: bool,
+    defer_recapture: Option<i64>,
 ) -> Result<Option<(i64, i64)>> {
     Ok(db
         .query_row(
@@ -877,10 +862,11 @@ fn reserve(
            AND (SELECT current_day FROM daily_clock)=?1
            AND (?2 OR head IS NULL OR day IS NOT ?1 OR basis IS NOT revision OR grouped_ready=0
               OR authored_prefix_ready=0
+              OR (day=?1 AND basis=revision AND revision=?5 AND opening_unavailable=1)
               OR (complete=0 AND ((cursor>0 AND size-cursor<=?4)
                   OR (size=0 AND opening_unavailable=1))))
          RETURNING generation,revision",
-            (key, replace_lane, forecast, REFILL_THRESHOLD),
+            (key, replace_lane, forecast, REFILL_THRESHOLD, defer_recapture),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
@@ -980,11 +966,12 @@ pub(super) async fn prepare(
     deadline: Instant,
     quantum: &super::Quantum,
 ) -> Result<bool> {
-    if !needs_plan(db, key)? {
+    let defer_recapture = quantum.defer_recapture.get();
+    if defer_recapture.is_none() && !needs_plan(db, key)? {
         return Ok(false);
     }
     let previous_retry = quantum.empty_order_retry.get();
-    if let Some(retry) = previous_retry
+    if defer_recapture.is_none() && let Some(retry) = previous_retry
         && retry.next.is_none_or(|next| Instant::now() < next)
         && db.query_row(
             "SELECT day=?1 AND basis=revision AND revision=?2 AND size=0 AND opening_unavailable=1
@@ -997,8 +984,9 @@ pub(super) async fn prepare(
     }
     let reserve_key = key.to_owned();
     let Some((generation, revision)) =
-        preparation.write_resumable(deadline, move |db| reserve(db, &reserve_key, false, false)).await?
+        preparation.write_resumable(deadline, move |db| reserve(db, &reserve_key, false, false, defer_recapture)).await?
     else {
+        quantum.defer_recapture.set(None);
         return Ok(false);
     };
     let tx = db.unchecked_transaction()?;
@@ -1020,15 +1008,18 @@ pub(super) async fn prepare(
     preparation.write_resumable(deadline, move |db| stage(db, generation, &entries)).await?;
     let key = key.to_owned();
     let missing_witnesses = input.missing_witnesses;
-    let found_missing = !missing_witnesses.is_empty();
-    let progressed = preparation.write_resumable(deadline, move |db| {
+    let (progressed, deferrals) = preparation.write_resumable(deadline, move |db| {
+        let tx = db.transaction()?;
+        let db = &tx;
         let mut published = false;
+        let mut deferrals = 0;
         if day_at(Utc::now().timestamp())? == key {
             let equivalent_empty = size == 0 && db.query_row(
                 "SELECT head IS NOT NULL AND size=0 AND day=?1 AND basis=?2 AND revision=?2
                     AND complete=?3 AND opening_unavailable=?4
+                    AND (SELECT selected FROM queue_state WHERE singleton=1)=?5
                  FROM study_order_state WHERE singleton=1",
-                (&key, revision, complete, opening_unavailable),
+                (&key, revision, complete, opening_unavailable, selected),
                 |row| row.get::<_, Option<bool>>(0),
             )?.unwrap_or(false);
             if !equivalent_empty {
@@ -1038,7 +1029,7 @@ pub(super) async fn prepare(
             }
             if (published || equivalent_empty) && let Some(authoring) = missing_authoring {
                 for (card, availability, schedule) in &missing_witnesses {
-                    db.execute(
+                    deferrals += db.execute(
                         "INSERT OR IGNORE INTO study_order_route_defer(day,card,availability,schedule,authoring)
                          SELECT ?1,?2,?3,?4,?5 FROM daily_clock WHERE singleton=1 AND authoring=?5",
                         (&key, card, availability, schedule, authoring),
@@ -1047,13 +1038,15 @@ pub(super) async fn prepare(
             }
         }
         prune(db)?;
-        Ok(published && (!opening_unavailable || size != 0))
+        tx.commit()?;
+        Ok((published && (!opening_unavailable || size != 0), deferrals))
     }).await?;
+    quantum.defer_recapture.set((deferrals > 0).then_some(revision));
     quantum.empty_order_retry.set((size == 0 && opening_unavailable).then(|| {
         let retries = previous_retry.filter(|prior| prior.revision == revision)
             .map_or(0, |prior| prior.transient_retries);
-        let transient_retries = retries.saturating_add(u8::from(input.transient_witness_failure && !found_missing));
-        let continue_scan = found_missing || input.transient_witness_failure && transient_retries <= EMPTY_WITNESS_ATTEMPTS;
+        let transient_retries = retries.saturating_add(u8::from(input.transient_witness_failure));
+        let continue_scan = input.transient_witness_failure && transient_retries <= EMPTY_WITNESS_ATTEMPTS;
         EmptyOrderRetry {
             revision,
             transient_retries,
@@ -1066,7 +1059,7 @@ pub(super) async fn prepare(
 #[cfg(test)]
 pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
     let key = day_at(now)?;
-    let Some((generation, revision)) = reserve(db, &key, false, false)? else {
+    let Some((generation, revision)) = reserve(db, &key, false, false, None)? else {
         return Ok(());
     };
     let Some(mut input) = capture(db, &key, None)? else {
@@ -1198,7 +1191,7 @@ impl DuePublication {
             return Ok(false);
         }
         let before = tx.total_changes();
-        let (generation, _) = reserve(&tx, &self.key, true, false)?.context(Preparing)?;
+        let (generation, _) = reserve(&tx, &self.key, true, false, None)?.context(Preparing)?;
         insert_entries(&tx, generation, &self.entries)?;
         super::activate_due(&tx, &self.key, self.basis.generation, self.basis.coverage)?;
         let revision = tx.query_row(
@@ -1256,7 +1249,7 @@ impl StagedOrder {
         let forecast = matches!(preparation, Preparation::Forecast(..));
         let reserve_key = key.to_owned();
         let Some((generation, revision)) = preparation.write(capture_deadline, move |db| {
-            reserve(db, &reserve_key, true, forecast)
+            reserve(db, &reserve_key, true, forecast, None)
         })? else { return Ok(None) };
         let db = super::capture_before(path, capture_deadline, preparation.shutdown())?;
         let tx = db.unchecked_transaction()?;
@@ -1339,6 +1332,144 @@ mod tests {
     use crate::db::Database;
 
     #[test]
+    fn addressed_witness_search_reaches_a_valid_route_after_the_first_page() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("witness-page.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        let root_route = crate::chess::parse_gap_pgn("1. e4 *")?.main;
+        let book = crate::catalog::save_opening(&db, &crate::catalog::OpeningInput {
+            name: "Page test".into(),
+            color: "white".into(),
+            route: root_route.clone(),
+            start_at: 0,
+        }, None)?;
+        for black in ["a7a6", "a7a5", "b7b6", "b7b5", "c7c6", "c7c5", "d7d6", "d7d5",
+            "e7e6", "e7e5", "f7f6", "f7f5", "g7g6", "g7g5", "h7h6", "h7h5"]
+        {
+            let left_knight = if black == "a7a6" { "b8c6" } else { "b8a6" };
+            let right_knight = if black == "f7f6" { "b8c6" } else { "g8f6" };
+            for knight in [left_knight, right_knight] {
+                crate::catalog::save_opening(&db, &crate::catalog::OpeningInput {
+                    name: "Addressed alternative".into(),
+                    color: "white".into(),
+                    route: crate::chess::Route {
+                        fen: root_route.fen.clone(),
+                        moves: vec!["e2e4".into(), black.into(), "g1f3".into(), knight.into()],
+                    },
+                    start_at: 0,
+                }, Some(&book))?;
+            }
+        }
+        let card: String = db.query_row(
+            "SELECT id FROM active_cards WHERE answers=json_array('e2e4')",
+            [],
+            |row| row.get(0),
+        )?;
+        let (last, witnesses): (String, usize) = db.query_row(
+            "SELECT max(line),count(*) FROM opening_reply_line WHERE card=?1",
+            [&card],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(witnesses, 33);
+        db.execute("UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0", [])?;
+        db.execute("INSERT INTO learning VALUES(?1,3,2,?2,?2)", (&card, now - 86_400))?;
+        while !queue_store::seed_batch(&mut db)? {}
+        super::super::prepare_test_day(&mut db, now)?;
+        db.execute("UPDATE openings SET canonical_route=NULL WHERE id<>?1", [&last])?;
+        queue_store::invalidate_saved_order(&db)?;
+        prepare_test(&mut db, now)?;
+        let entry = head(&db, &key)?.context("later authored witness must remain reachable")?;
+        let pass: super::super::opening_pass::Pass =
+            serde_json::from_str(entry.opening_pass.as_deref().context("no witnessed pass")?)?;
+        assert_eq!(entry.card, card);
+        assert_eq!(pass.line, last);
+        assert_eq!(pass.route.moves, ["e2e4"]);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_recaptures_after_deferring_an_opening_prefix_with_live_capture_offers() -> Result<()> {
+        const INVALID_OPENINGS: i64 = 65;
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("worker-witness-prefix.sqlite3");
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        let mut db = Database::init(&path)?;
+        let route = crate::chess::parse_gap_pgn("1. e4 *")?.main;
+        let mut last = String::new();
+        for index in 0..=INVALID_OPENINGS {
+            last = crate::catalog::save_opening(&db, &crate::catalog::OpeningInput {
+                name: format!("Authored repertoire {index}"),
+                color: "white".into(),
+                route: route.clone(),
+                start_at: 0,
+            }, None)?;
+            db.execute(
+                "INSERT INTO learning SELECT id,3,2,?2,?3 FROM active_cards WHERE repertoire_id=?1",
+                (&last, now - 172_800, now - 86_400 + index),
+            )?;
+        }
+        let card: String = db.query_row(
+            "SELECT id FROM active_cards WHERE repertoire_id=?1", [&last], |r| r.get(0),
+        )?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0", [])?;
+        db.execute(
+            "WITH RECURSIVE capture(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM capture WHERE i<40)
+             INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+             SELECT 'capture-'||i,'tactic','Capture','white',?1,'capture-'||i,json_array('e2e4'),1
+             FROM capture",
+            [crate::chess::fen(&crate::chess::position("")?)],
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        super::super::prepare_test_day(&mut db, now)?;
+        let last_ordinal: i64 = db.query_row(
+            "SELECT ordinal FROM daily_due WHERE day=?1 AND card_id=?2",
+            (&key, &card),
+            |r| r.get(0),
+        )?;
+        assert_eq!(last_ordinal, INVALID_OPENINGS);
+        db.execute("UPDATE openings SET canonical_route=NULL WHERE id<>?1", [&last])?;
+        queue_store::invalidate_saved_order(&db)?;
+
+        let writer = crate::writer::Writer::start(db, None)?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::task::spawn_blocking({
+            let worker_path = path.clone();
+            move || super::super::run(&worker_path, writer, shutdown)
+        });
+        let verified = async {
+            let read = Database::read(&path)?;
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let deferred: i64 = read.query_row(
+                        "SELECT count(*) FROM study_order_route_defer",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    if deferred == INVALID_OPENINGS
+                        && matches!(head(&read, &key), Ok(Some(entry)) if entry.card == card)
+                    {
+                        break Ok::<_, anyhow::Error>(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await.context("late opening did not recover while the capture offers remained unconsumed")??;
+            let (deferred, selected): (i64, i64) = read.query_row(
+                "SELECT (SELECT count(*) FROM study_order_route_defer),(SELECT selected FROM queue_state)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            ensure!((deferred, selected) == (INVALID_OPENINGS, 0),
+                "expected {INVALID_OPENINGS} deferred openings and zero selections, got {deferred} and {selected}");
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        verified
+    }
+
+    #[test]
     fn fresh_and_persisted_opening_deferrals_produce_the_same_mix() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut db = Database::init(&temp.path().join("route-defer-mix.sqlite3"))?;
@@ -1383,6 +1514,8 @@ mod tests {
         };
         let fresh = build(&db)?;
         assert_eq!(fresh.len(), 8);
+        assert_eq!([fresh[0].0.as_str(), fresh[1].0.as_str()], ["tactic-1", "tactic-2"]);
+        assert!(fresh.iter().all(|(_, balance)| balance.is_none()));
         db.execute(
             "INSERT INTO study_order_route_defer(day,card,availability,schedule,authoring)
              SELECT ?1,p.card_id,p.availability_version,p.schedule_version,c.authoring
@@ -1433,7 +1566,7 @@ mod tests {
                     |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
                 )?)
             };
-            let first = tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::time::timeout(Duration::from_secs(8), async {
                 loop {
                     let current = state()?;
                     if current.2 {
@@ -1442,17 +1575,11 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }).await??;
-            let stable = tokio::time::timeout(Duration::from_secs(4), async {
-                loop {
-                    let current = state()?;
-                    if current.0 > first.0 {
-                        break Ok::<_, anyhow::Error>(current);
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }).await??;
-            tokio::time::sleep(EMPTY_WITNESS_RETRY + Duration::from_millis(500)).await;
-            assert_eq!(state()?, stable, "the exhausted deferred basis must stop reserving stages");
+            let beyond_cooldown = EMPTY_WITNESS_RETRY + Duration::from_millis(500);
+            tokio::time::sleep(beyond_cooldown).await;
+            let stable = state()?;
+            tokio::time::sleep(beyond_cooldown).await;
+            ensure!(state()? == stable, "the exhausted deferred basis must stop reserving stages");
             writer.foreground(move |db| {
                 db.execute("UPDATE openings SET canonical_route=route WHERE id=?1", [&line])?;
                 db.execute("UPDATE daily_clock SET authoring=authoring+1,openings=openings+1", [])?;
@@ -1481,7 +1608,7 @@ mod tests {
         let key = day_at(now)?;
         while !queue_store::seed_batch(&mut db)? {}
         super::super::prepare_test_day(&mut db, now)?;
-        let (generation, revision) = reserve(&db, &key, true, false)?.unwrap();
+        let (generation, revision) = reserve(&db, &key, true, false, None)?.unwrap();
         let mut input = capture(&db, &key, None)?.unwrap();
         let (entries, complete) = input.build();
         stage(&mut db, generation, &entries)?;
@@ -1742,10 +1869,10 @@ mod tests {
         let key = day_at(now)?;
         while !queue_store::seed_batch(&mut db)? {}
         super::super::prepare_test_day(&mut db, now)?;
-        let (required, revision) = reserve(&db, &key, true, false)?.unwrap();
+        let (required, revision) = reserve(&db, &key, true, false, None)?.unwrap();
         let mut input = capture(&db, &key, None)?.unwrap();
         let (entries, complete) = input.build();
-        let (forecast, _) = reserve(&db, &key, true, true)?.unwrap();
+        let (forecast, _) = reserve(&db, &key, true, true, None)?.unwrap();
         assert_ne!(required, forecast);
         stage(&mut db, required, &entries)?;
         assert!(publish(

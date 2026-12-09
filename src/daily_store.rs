@@ -104,6 +104,7 @@ struct Quantum {
     end: Cell<Option<Instant>>,
     sql_end: Arc<Mutex<Option<Instant>>>,
     empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
+    defer_recapture: Cell<Option<i64>>,
     #[cfg(test)]
     delayed: Cell<bool>,
 }
