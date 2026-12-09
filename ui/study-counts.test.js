@@ -63,6 +63,7 @@ test("Study shows provisional counts without granting them queue or command auth
     };
     let totals = null;
     let countsUnavailable = false;
+    let nextUnavailable = false;
     const commands = [];
     const unexpected = [];
     t.mock.method(globalThis, "fetch", async (path, options) => {
@@ -71,7 +72,8 @@ test("Study shows provisional counts without granting them queue or command auth
       switch (endpoint) {
         case "/api/study": return Response.json(current);
         case "/api/context": return Response.json({ dataset });
-        case "/api/study/next": return Response.json(null);
+        case "/api/study/next": return nextUnavailable
+          ? Response.json({ code: "study_unavailable" }, { status: 503 }) : Response.json(null);
         case "/api/study/counts": return countsUnavailable
           ? Response.json({ code: "view_unavailable" }, { status: 503 }) : Response.json(totals);
         case "/api/study/opening-focus": return Response.json({ focus: null });
@@ -97,7 +99,8 @@ test("Study shows provisional counts without granting them queue or command auth
     // The split is synthetic; the reported live response only established the combined 656.
     totals = { dataset, day, new: 20, reviews: 374, captured: 6, games: 650, immediate: 656, preparing: true, opening_order: "maia" };
     await refresh();
-    assert.match(summary(), /20 new · 374 reviews · 6 captured puzzles · 650 game puzzles · Updating…/);
+    assert.match(summary(), /20 new · 374 reviews · 6 captured puzzles · 650 game puzzles/);
+    assert.doesNotMatch(summary(), /Updating/);
     assert.equal(button("Reveal answer").disabled, false);
     await act(async () => button("Add more").click());
     assert.equal(button("Add cards").disabled, false,
@@ -134,11 +137,12 @@ test("Study shows provisional counts without granting them queue or command auth
 
     await act(async () => root.render(null));
     current = null;
+    nextUnavailable = true;
     totals = { dataset, day, new: 0, reviews: 0, captured: 0, games: 0, immediate: 0, preparing: true };
     await mount();
     assert.match(summary(), /0 new · 0 reviews · 0 captured puzzles · 0 game puzzles · Updating…/);
-    assert.match(main.textContent, /Preparing today’s study cards…/);
-    assert.doesNotMatch(main.textContent, /No study cards are ready now/);
+    assert.match(main.textContent, /Study can’t load another card right now/);
+    assert.doesNotMatch(main.textContent, /No study cards are ready now|Preparing today’s study cards/);
     assert.deepEqual(commands, [{ path: "/api/study/next", body: { after: null, dataset } }]);
     await refresh();
     assert.equal(commands.length, 1, "provisional zero counts cannot drive another selection");
@@ -147,8 +151,8 @@ test("Study shows provisional counts without granting them queue or command auth
       captured: { at_least: 0 }, games: { at_least: 0 }, immediate: { at_least: 0 } };
     await refresh();
     assert.match(summary(), /0\+ new · 0\+ reviews · 0\+ captured puzzles · 0\+ game puzzles · Updating…/);
-    assert.match(main.textContent, /Preparing today’s study cards…/);
-    assert.doesNotMatch(main.textContent, /No study cards are ready now/);
+    assert.match(main.textContent, /Study can’t load another card right now/);
+    assert.doesNotMatch(main.textContent, /No study cards are ready now|Preparing today’s study cards/);
     assert.equal(commands.length, 1, "incomplete lower bounds cannot drive another selection");
     assert.deepEqual(unexpected, []);
   } finally {

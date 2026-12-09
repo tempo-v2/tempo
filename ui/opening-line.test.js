@@ -388,7 +388,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
     };
     let deliveries = 0;
     let deferFirstNext = null;
-    let exerciseExpiry = false;
+    let preparingDeliveries = 1;
     let replacement = false;
     const http = t.mock.method(globalThis, "fetch", async (path, options) => {
       switch (new URL(path, "http://tempo.test").pathname) {
@@ -396,15 +396,15 @@ test("mounted Study delivers the same opening commands and effects for every tit
           ? { ...accepted, dataset: "replacement", attempt: 21, result: null }
           : accepted);
         case "/api/study/counts":
-          return Response.json({ dataset, day, reviews: 1, new: 0, captured: 0, games: 0, immediate: 0, preparing: deliveries < 5 });
+          return Response.json({ dataset, day, reviews: 1, new: 0, captured: 0, games: 0, immediate: 0, preparing: deliveries <= preparingDeliveries });
         case "/api/study/card-notes": return Response.json(null);
         case "/api/study/notes/19/address": return Response.json({ game: "game", ply: 1 });
         case "/api/study/notes/19": return Response.json({ game: "game", ply: 1, revision: 0, text: "" });
         case "/api/study/next":
           assert.deepEqual(JSON.parse(options.body), { dataset, after: accepted.attempt });
           deliveries += 1;
-          if (exerciseExpiry && deliveries === 1) await deferFirstNext.promise;
-          if (deliveries < (exerciseExpiry ? 2 : 5)) {
+          if (deferFirstNext && deliveries === 1) await deferFirstNext.promise;
+          if (deliveries <= preparingDeliveries) {
             return Response.json({ code: "study_preparing", error: "Preparing Study" }, { status: 503 });
           }
           return Response.json({ ...accepted, attempt: 20, result: null, title: "Next tactic" });
@@ -414,45 +414,61 @@ test("mounted Study delivers the same opening commands and effects for every tit
     const root = createRoot(document.querySelector("main"));
     try {
       const sounds = { play() {}, cancel() {} };
-      await act(async () => root.render(createElement(Notifications, null, createElement(Study, { sounds }))));
-      await until(() => deliveries === 4, "all three quick retries reached the preparing queue", 500);
-      assert.match(document.querySelector("main").textContent, /Good/);
-      await act(async () => click("Add note"));
-      await act(() => new Promise(resolve => setTimeout(resolve, 2100)));
-      assert.equal(deliveries, 4, "Next stays paused while the position note covers Study");
-      await act(async () => click("Close"));
-      await until(() => button("Reveal answer") && !document.querySelector("main").textContent.includes("Completed tactic"),
-        "Study continues automatically after the quick retries", 300);
-      assert.equal(deliveries, 5);
+      const main = document.querySelector("main");
+      const unavailable = () => main.textContent.includes("Study can’t load another card right now.");
+      const render = (key, overlayOpen = false) => root.render(createElement(Notifications, null,
+        createElement(Study, { key, sounds, overlayOpen })));
+      const noPreparationRetry = () => {
+        assert.equal(button("Retry next card"), undefined);
+        assert.doesNotMatch(main.textContent, /Preparing Study|Preparing today’s study cards/);
+      };
+
+      deferFirstNext = Promise.withResolvers();
+      await act(async () => render("ready"));
+      await until(() => deliveries === 1, "first automatic Next is in flight");
+      await act(async () => render("ready", true));
+      await act(async () => deferFirstNext.resolve());
+      await act(() => new Promise(resolve => setTimeout(resolve, 350)));
+      assert.equal(deliveries, 1, "Next stays paused while an overlay covers Study");
+      assert.match(main.textContent, /Good/);
+      noPreparationRetry();
+      await act(async () => render("ready"));
+      await until(() => button("Reveal answer"), "the one automatic retry continues after the overlay closes");
+      assert.equal(deliveries, 2);
 
       deliveries = 0;
-      exerciseExpiry = true;
+      preparingDeliveries = 3;
+      deferFirstNext = null;
+      await act(async () => render("unavailable"));
+      await until(unavailable, "a second preparation failure becomes an unavailable result");
+      await act(() => new Promise(resolve => setTimeout(resolve, 350)));
+      assert.equal(deliveries, 2, "the terminal result does not restart selection");
+      assert.match(main.textContent, /Good/);
+      assert.doesNotMatch(main.textContent, /No study cards/);
+      noPreparationRetry();
+
+      deliveries = 0;
       deferFirstNext = Promise.withResolvers();
-      const renderExpiry = overlayOpen => root.render(createElement(Notifications, null,
-        createElement(Study, { key: "expiry", sounds, overlayOpen })));
-      await act(async () => renderExpiry(false));
+      await act(async () => render("expiry"));
       await until(() => deliveries === 1, "first automatic Next is in flight");
-      await act(async () => renderExpiry(true));
+      await act(async () => render("expiry", true));
       let now = performance.now();
       const clock = t.mock.method(performance, "now", () => now);
       try {
         await act(async () => deferFirstNext.resolve());
-        await until(() => button("Retry next card"), "Preparing response arrives under the overlay");
-        now += 61_000;
-        await act(async () => renderExpiry(false));
-        await act(() => new Promise(resolve => setTimeout(resolve, 400)));
+        now += 2_000;
+        await act(async () => render("expiry"));
+        await until(unavailable, "the covered retry expires without another request");
         assert.equal(deliveries, 1, "uncovering cannot start a new automatic retry window");
-        await act(async () => click("Retry next card"));
-        assert.equal(deliveries, 2, "manual Next still works after the deadline");
+        noPreparationRetry();
       } finally {
         clock.mock.restore();
       }
 
       deliveries = 0;
-      exerciseExpiry = false;
-      await act(async () => root.render(createElement(Notifications, null,
-        createElement(Study, { key: "dataset-change", sounds }))));
-      await until(() => deliveries === 1 && button("Retry next card"), "old dataset is preparing");
+      deferFirstNext = null;
+      await act(async () => render("dataset-change"));
+      await until(() => deliveries === 1, "old dataset Next was attempted");
       globalThis.openingJournal.invalidate = () => {
         delete globalThis.openingJournal.invalidate;
         replacement = true;
