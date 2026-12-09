@@ -833,10 +833,56 @@ impl Input {
     }
 }
 
+#[derive(Default)]
+struct WitnessRecovery {
+    authoring: Option<i64>,
+    missing: Vec<(String, i64, i64)>,
+}
+
+impl WitnessRecovery {
+    fn capture(db: &Connection, input: &mut Input) -> Result<Self> {
+        let missing = std::mem::take(&mut input.missing_witnesses);
+        let authoring = if missing.is_empty() {
+            None
+        } else {
+            Some(db.query_row("SELECT authoring FROM daily_clock WHERE singleton=1", [], |r| r.get(0))?)
+        };
+        Ok(Self { authoring, missing })
+    }
+
+    /// Record only the still-current authored input, after the order activation
+    /// checks and within its transaction. A real insert requests another
+    /// background capture even while the published order has other work.
+    fn apply(&self, db: &Connection, key: &str) -> Result<()> {
+        let mut inserted = 0;
+        if let Some(authoring) = self.authoring {
+            for (card, availability, schedule) in &self.missing {
+                inserted += db.execute(
+                    "INSERT OR IGNORE INTO study_order_route_defer(day,card,availability,schedule,authoring)
+                     SELECT ?1,?2,?3,?4,?5 FROM daily_clock WHERE singleton=1 AND authoring=?5",
+                    (key, card, availability, schedule, authoring),
+                )?;
+            }
+        }
+        if inserted > 0 {
+            db.execute(
+                "INSERT INTO study_order_witness_progress(singleton,generation)
+                 SELECT 1,head FROM study_order_state WHERE singleton=1
+                 ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation",
+                [],
+            )?;
+        } else {
+            db.execute("DELETE FROM study_order_witness_progress WHERE singleton=1", [])?;
+        }
+        Ok(())
+    }
+}
+
 fn needs_plan(db: &Connection, key: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT head IS NULL OR day IS NOT ?1 OR basis IS NOT revision OR grouped_ready=0
              OR authored_prefix_ready=0
+             OR EXISTS(SELECT 1 FROM study_order_witness_progress w WHERE w.singleton=1 AND w.generation=head)
              OR (complete=0 AND ((cursor>0 AND size-cursor<=?2)
                  OR (size=0 AND opening_unavailable=1)))
          FROM study_order_state WHERE singleton=1",
@@ -850,7 +896,6 @@ fn reserve(
     key: &str,
     replace_lane: bool,
     forecast: bool,
-    defer_recapture: Option<i64>,
 ) -> Result<Option<(i64, i64)>> {
     Ok(db
         .query_row(
@@ -862,11 +907,11 @@ fn reserve(
            AND (SELECT current_day FROM daily_clock)=?1
            AND (?2 OR head IS NULL OR day IS NOT ?1 OR basis IS NOT revision OR grouped_ready=0
               OR authored_prefix_ready=0
-              OR (day=?1 AND basis=revision AND revision=?5 AND opening_unavailable=1)
+              OR EXISTS(SELECT 1 FROM study_order_witness_progress w WHERE w.singleton=1 AND w.generation=head)
               OR (complete=0 AND ((cursor>0 AND size-cursor<=?4)
                   OR (size=0 AND opening_unavailable=1))))
          RETURNING generation,revision",
-            (key, replace_lane, forecast, REFILL_THRESHOLD, defer_recapture),
+            (key, replace_lane, forecast, REFILL_THRESHOLD),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
@@ -966,15 +1011,16 @@ pub(super) async fn prepare(
     deadline: Instant,
     quantum: &super::Quantum,
 ) -> Result<bool> {
-    let defer_recapture = quantum.defer_recapture.get();
-    if defer_recapture.is_none() && !needs_plan(db, key)? {
+    if !needs_plan(db, key)? {
         return Ok(false);
     }
     let previous_retry = quantum.empty_order_retry.get();
-    if defer_recapture.is_none() && let Some(retry) = previous_retry
+    if let Some(retry) = previous_retry
         && retry.next.is_none_or(|next| Instant::now() < next)
         && db.query_row(
             "SELECT day=?1 AND basis=revision AND revision=?2 AND size=0 AND opening_unavailable=1
+                AND NOT EXISTS(SELECT 1 FROM study_order_witness_progress w
+                               WHERE w.singleton=1 AND w.generation=head)
              FROM study_order_state WHERE singleton=1",
             (key, retry.revision),
             |row| row.get::<_, Option<bool>>(0),
@@ -984,9 +1030,8 @@ pub(super) async fn prepare(
     }
     let reserve_key = key.to_owned();
     let Some((generation, revision)) =
-        preparation.write_resumable(deadline, move |db| reserve(db, &reserve_key, false, false, defer_recapture)).await?
+        preparation.write_resumable(deadline, move |db| reserve(db, &reserve_key, false, false)).await?
     else {
-        quantum.defer_recapture.set(None);
         return Ok(false);
     };
     let tx = db.unchecked_transaction()?;
@@ -996,23 +1041,17 @@ pub(super) async fn prepare(
     };
     let (entries, complete, opening_unavailable) =
         input.build_ready(&tx, read_deadline, preparation.shutdown(), quantum).await;
-    let missing_authoring = if input.missing_witnesses.is_empty() {
-        None
-    } else {
-        Some(tx.query_row("SELECT authoring FROM daily_clock WHERE singleton=1", [], |row| row.get::<_, i64>(0))?)
-    };
+    let witnesses = WitnessRecovery::capture(&tx, &mut input)?;
     tx.commit()?;
     ensure!(Instant::now() < read_deadline, Preparing);
     let size = entries.len();
     let selected = input.selected;
     preparation.write_resumable(deadline, move |db| stage(db, generation, &entries)).await?;
     let key = key.to_owned();
-    let missing_witnesses = input.missing_witnesses;
-    let (progressed, deferrals) = preparation.write_resumable(deadline, move |db| {
+    let progressed = preparation.write_resumable(deadline, move |db| {
         let tx = db.transaction()?;
         let db = &tx;
         let mut published = false;
-        let mut deferrals = 0;
         if day_at(Utc::now().timestamp())? == key {
             let equivalent_empty = size == 0 && db.query_row(
                 "SELECT head IS NOT NULL AND size=0 AND day=?1 AND basis=?2 AND revision=?2
@@ -1027,21 +1066,14 @@ pub(super) async fn prepare(
                     db, generation, revision, selected, &key, size, complete, opening_unavailable,
                 )?;
             }
-            if (published || equivalent_empty) && let Some(authoring) = missing_authoring {
-                for (card, availability, schedule) in &missing_witnesses {
-                    deferrals += db.execute(
-                        "INSERT OR IGNORE INTO study_order_route_defer(day,card,availability,schedule,authoring)
-                         SELECT ?1,?2,?3,?4,?5 FROM daily_clock WHERE singleton=1 AND authoring=?5",
-                        (&key, card, availability, schedule, authoring),
-                    )?;
-                }
+            if published || equivalent_empty {
+                witnesses.apply(db, &key)?;
             }
         }
         prune(db)?;
         tx.commit()?;
-        Ok((published && (!opening_unavailable || size != 0), deferrals))
+        Ok(published && (!opening_unavailable || size != 0))
     }).await?;
-    quantum.defer_recapture.set((deferrals > 0).then_some(revision));
     quantum.empty_order_retry.set((size == 0 && opening_unavailable).then(|| {
         let retries = previous_retry.filter(|prior| prior.revision == revision)
             .map_or(0, |prior| prior.transient_retries);
@@ -1059,7 +1091,7 @@ pub(super) async fn prepare(
 #[cfg(test)]
 pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
     let key = day_at(now)?;
-    let Some((generation, revision)) = reserve(db, &key, false, false, None)? else {
+    let Some((generation, revision)) = reserve(db, &key, false, false)? else {
         return Ok(());
     };
     let Some(mut input) = capture(db, &key, None)? else {
@@ -1145,6 +1177,7 @@ pub(super) async fn replace_due(
     let captured_size = staged_due_size(&snapshot, &key, due_generation)?;
     let (entries, complete, opening_unavailable) =
         input.build_ready(&snapshot, capture_deadline, preparation.shutdown(), quantum).await;
+    let witnesses = WitnessRecovery::capture(&snapshot, &mut input)?;
     snapshot.commit()?;
     ensure!(Instant::now() < capture_deadline, Preparing);
     #[cfg(test)]
@@ -1161,6 +1194,7 @@ pub(super) async fn replace_due(
         entries,
         complete,
         opening_unavailable,
+        witnesses,
     };
     preparation.write_resumable(deadline, move |db| publication.publish(db)).await
 }
@@ -1174,6 +1208,7 @@ struct DuePublication {
     entries: Vec<Entry>,
     complete: bool,
     opening_unavailable: bool,
+    witnesses: WitnessRecovery,
 }
 
 impl DuePublication {
@@ -1191,7 +1226,7 @@ impl DuePublication {
             return Ok(false);
         }
         let before = tx.total_changes();
-        let (generation, _) = reserve(&tx, &self.key, true, false, None)?.context(Preparing)?;
+        let (generation, _) = reserve(&tx, &self.key, true, false)?.context(Preparing)?;
         insert_entries(&tx, generation, &self.entries)?;
         super::activate_due(&tx, &self.key, self.basis.generation, self.basis.coverage)?;
         let revision = tx.query_row(
@@ -1201,8 +1236,10 @@ impl DuePublication {
             &tx, generation, revision, self.selected, &self.key, self.entries.len(),
             self.complete, self.opening_unavailable,
         )?, Preparing);
-        // Reservation, both head writes, and the Due-head revision trigger.
-        ensure!(tx.total_changes() - before <= (WINDOW + 4) as u64, "Due publication exceeded its write budget");
+        self.witnesses.apply(&tx, &self.key)?;
+        // Up to 64 offers, 32 witness deferrals, a progress marker and
+        // the existing reservation, head writes and revision trigger.
+        ensure!(tx.total_changes() - before <= (WINDOW + DEFER_BATCH + 5) as u64, "Due publication exceeded its write budget");
         #[cfg(test)]
         DUE_COMMIT_STARTED.set(Some(Instant::now()));
         tx.commit()?;
@@ -1223,6 +1260,7 @@ pub(super) struct StagedOrder {
     size: usize,
     complete: bool,
     opening_unavailable: bool,
+    witnesses: WitnessRecovery,
 }
 
 impl StagedOrder {
@@ -1249,7 +1287,7 @@ impl StagedOrder {
         let forecast = matches!(preparation, Preparation::Forecast(..));
         let reserve_key = key.to_owned();
         let Some((generation, revision)) = preparation.write(capture_deadline, move |db| {
-            reserve(db, &reserve_key, true, forecast, None)
+            reserve(db, &reserve_key, true, forecast)
         })? else { return Ok(None) };
         let db = super::capture_before(path, capture_deadline, preparation.shutdown())?;
         let tx = db.unchecked_transaction()?;
@@ -1262,12 +1300,13 @@ impl StagedOrder {
         };
         let (entries, complete, opening_unavailable) =
             input.build_ready(&tx, capture_deadline, preparation.shutdown(), &quantum).await;
+        let witnesses = WitnessRecovery::capture(&tx, &mut input)?;
         tx.commit()?;
         ensure!(Instant::now() < capture_deadline, Preparing);
         let size = entries.len();
         let selected = input.selected;
         preparation.write(deadline, move |db| stage(db, generation, &entries))?;
-        Ok(Some(Self { revision, selected, generation, size, complete, opening_unavailable }))
+        Ok(Some(Self { revision, selected, generation, size, complete, opening_unavailable, witnesses }))
     }
 
     pub(super) fn current(&self, db: &Connection, key: &str) -> Result<bool> {
@@ -1300,7 +1339,7 @@ impl StagedOrder {
             )?,
             Preparing
         );
-        Ok(())
+        self.witnesses.apply(db, key)
     }
 }
 
@@ -1390,6 +1429,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn worker_recaptures_after_deferring_an_opening_prefix_with_live_capture_offers() -> Result<()> {
+        recapture_late_opening(false).await
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn due_replacement_recaptures_later_regular_work_without_consuming_captures() -> Result<()> {
+        recapture_late_opening(true).await
+    }
+
+    async fn recapture_late_opening(replace_due: bool) -> Result<()> {
         const INVALID_OPENINGS: i64 = 65;
         let root = tempfile::tempdir()?;
         let path = root.path().join("worker-witness-prefix.sqlite3");
@@ -1430,7 +1478,14 @@ mod tests {
         )?;
         assert_eq!(last_ordinal, INVALID_OPENINGS);
         db.execute("UPDATE openings SET canonical_route=NULL WHERE id<>?1", [&last])?;
-        queue_store::invalidate_saved_order(&db)?;
+        let due_head = day(&db, &key)?.unwrap().due_head;
+        if replace_due {
+            db.execute("UPDATE daily_clock SET coverage=coverage+1", [])?;
+            let original = head(&db, &key)?.context("replacement must start from a current order")?;
+            assert_ne!(original.card, card, "the eligible suffix has yet to reach the head");
+        } else {
+            queue_store::invalidate_saved_order(&db)?;
+        }
 
         let writer = crate::writer::Writer::start(db, None)?;
         let (stop, shutdown) = tokio::sync::watch::channel(false);
@@ -1462,6 +1517,8 @@ mod tests {
             )?;
             ensure!((deferred, selected) == (INVALID_OPENINGS, 0),
                 "expected {INVALID_OPENINGS} deferred openings and zero selections, got {deferred} and {selected}");
+            ensure!(!replace_due || day(&read, &key)?.unwrap().due_head != due_head,
+                "the eligible suffix must recover through the replacement Due consumer");
             Ok::<_, anyhow::Error>(())
         }.await;
         stop.send_replace(true);
@@ -1608,7 +1665,7 @@ mod tests {
         let key = day_at(now)?;
         while !queue_store::seed_batch(&mut db)? {}
         super::super::prepare_test_day(&mut db, now)?;
-        let (generation, revision) = reserve(&db, &key, true, false, None)?.unwrap();
+        let (generation, revision) = reserve(&db, &key, true, false)?.unwrap();
         let mut input = capture(&db, &key, None)?.unwrap();
         let (entries, complete) = input.build();
         stage(&mut db, generation, &entries)?;
@@ -1814,6 +1871,7 @@ mod tests {
         let publication = DuePublication {
             basis, key, revision, selected, captured_size: 0, entries,
             complete: false, opening_unavailable: false,
+            witnesses: WitnessRecovery::default(),
         };
         let writer = Writer::start(db, None)?;
         let (claimed, wait_for_claim) = tokio::sync::oneshot::channel();
@@ -1869,10 +1927,10 @@ mod tests {
         let key = day_at(now)?;
         while !queue_store::seed_batch(&mut db)? {}
         super::super::prepare_test_day(&mut db, now)?;
-        let (required, revision) = reserve(&db, &key, true, false, None)?.unwrap();
+        let (required, revision) = reserve(&db, &key, true, false)?.unwrap();
         let mut input = capture(&db, &key, None)?.unwrap();
         let (entries, complete) = input.build();
-        let (forecast, _) = reserve(&db, &key, true, true, None)?.unwrap();
+        let (forecast, _) = reserve(&db, &key, true, true)?.unwrap();
         assert_ne!(required, forecast);
         stage(&mut db, required, &entries)?;
         assert!(publish(
