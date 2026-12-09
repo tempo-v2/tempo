@@ -327,12 +327,14 @@ fn next_with_source(
     let NextState::Select = study_store::begin_next(&tx, &input)? else {
         return study_store::current(&tx);
     };
+    tx.execute_batch("SAVEPOINT hydrate_selection")?;
     let selection = match source {
         Some(source) => queue_store::select_tactic(&tx, now, source),
         None => queue_store::select(&tx, now),
     };
     let selected = match selection {
         Err(error) if error.is::<queue_store::RecoveredQueueSelection>() => {
+            tx.execute_batch("RELEASE hydrate_selection")?;
             tx.commit()?;
             return Err(Preparing.into());
         }
@@ -347,13 +349,25 @@ fn next_with_source(
                 route: pass.route,
                 targets: pass.targets,
             });
-            Some(opening_line::start_pass(
+            let started = opening_line::start_pass(
                 &tx,
                 &target.card,
                 target.work,
                 now,
                 Some(pass.ok_or(Preparing)?),
-            )?)
+            );
+            match started {
+                Ok(view) => Some(view),
+                Err(error) if error.is::<opening_line::ContextUnavailable>() => {
+                    tx.execute_batch("ROLLBACK TO hydrate_selection; RELEASE hydrate_selection")?;
+                    if queue_store::defer_opening_head(&tx, &target.card, now)? {
+                        tx.commit()?;
+                        return Err(Preparing.into());
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
         }
         Some(target) => {
             study_store::issue(&tx, Some((&target.card, &target.kind)))?;
@@ -365,6 +379,7 @@ fn next_with_source(
             None
         }
     };
+    tx.execute_batch("RELEASE hydrate_selection")?;
     tx.commit()?;
     Ok(view)
 }
