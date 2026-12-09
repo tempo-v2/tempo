@@ -107,7 +107,12 @@ test("Study shows provisional counts without granting them queue or command auth
       "a fresh preparing response retains Add more's existing admission behavior");
     assert.deepEqual(commands, [], "displaying provisional counts does not select or grade work");
 
-    totals = { ...totals, new: 19, reviews: 373, captured: 5, immediate: 655, preparing: false };
+    totals = { ...totals, games: { at_least: 0 }, immediate: { at_least: 6 } };
+    await refresh();
+    assert.match(summary(), /0\+ game puzzles · Updating…/);
+    assert.equal(button("Reveal answer").disabled, false, "provisional counts do not gate the issued card");
+
+    totals = { ...totals, new: 19, reviews: 373, captured: 5, games: 650, immediate: 655, preparing: false };
     await refresh();
     assert.match(summary(), /19 new · 373 reviews · 5 captured puzzles · 650 game puzzles/);
     assert.doesNotMatch(summary(), /[Uu]pdating|Last reported/);

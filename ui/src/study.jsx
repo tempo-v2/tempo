@@ -333,6 +333,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const attemptedHandoff = useRef(null);
   const [counts, invalidateCounts] = useStudyCounts(recoveryDataset, !tacticBacklog);
   const displayCounts = counts?.latest;
+  const provisionalCounts = displayCounts && [
+    displayCounts.new, displayCounts.reviews, displayCounts.captured, displayCounts.games,
+  ].some(count => typeof count !== "number");
   const freshCounts = counts?.fresh ? counts.latest : null;
   const [observedFocus, setObservedFocus] = useState(null);
   const focusBasis = useRef(null);
@@ -1253,7 +1256,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             <span>{formatStudyCount(displayCounts.captured)} captured {displayCounts.captured === 1 ? "puzzle" : "puzzles"}</span>
             {" · "}
             <span>{formatStudyCount(displayCounts.games)} game {displayCounts.games === 1 ? "puzzle" : "puzzles"}</span>
-            {(!counts.fresh || (displayCounts.preparing && !card)) && <>{" · "}<span role="status">
+            {(!counts.fresh || provisionalCounts || (displayCounts.preparing && !card)) && <>{" · "}<span role="status">
               {counts.fresh ? "Updating…" : "Last reported counts — updating…"}
             </span></>}
           </> : <span role="status">Updating counts…</span>}
