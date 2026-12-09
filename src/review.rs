@@ -2254,7 +2254,7 @@ mod tests {
         db: &mut Connection,
         now: i64,
         teach: &serde_json::Value,
-        grouped: bool,
+        follow_child: bool,
     ) -> Result<()> {
         use serde_json::json;
         let result = opening_command_at(
@@ -2263,23 +2263,29 @@ mod tests {
             now,
         )?;
         assert_eq!(result["view"]["opening"]["feedback"]["rating"], "Good");
-        assert_eq!(
-            result["view"]["opening"]["phase"],
-            if grouped { "accepted" } else { "complete" }
-        );
-        if grouped {
-            let next = opening_command_at(
+        assert_eq!(result["view"]["opening"]["phase"], "complete");
+        if follow_child {
+            opening_command_at(
                 db,
-                evans_command(&result["view"], json!({"kind":"advance"}))?,
+                evans_command(&result["view"], json!({"kind":"leave"}))?,
                 now,
             )?;
-            let next = &next["view"];
-            assert_eq!(next["opening"]["run"], teach["opening"]["run"]);
+            daily_store::order::prepare_test(db, now)?;
+            let mut next = evans_next(db, now)?;
+            assert_ne!(next["opening"]["run"], teach["opening"]["run"]);
+            for movement in ["e7e5", "b8c6", "f8c5", "c5b4"] {
+                assert_eq!(next["opening"]["role"], "replay");
+                let replay = opening_command_at(db, evans_command(&next, json!({"kind":"replay"}))?, now)?;
+                assert_eq!(replay["view"]["opening"]["feedback"]["moves"][0], movement);
+                next = opening_command_at(
+                    db, evans_command(&replay["view"], json!({"kind":"advance"}))?, now,
+                )?["view"].clone();
+            }
             assert_eq!(next["opening"]["role"], "teach");
             assert_eq!(next["opening"]["guide"], "b4a5");
             let result = opening_command_at(
                 db,
-                evans_command(next, json!({"kind":"play","movement":"b4a5"}))?,
+                evans_command(&next, json!({"kind":"play","movement":"b4a5"}))?,
                 now,
             )?;
             assert_eq!(result["view"]["opening"]["feedback"]["rating"], "Good");
@@ -2291,7 +2297,7 @@ mod tests {
                 [],
                 |r| r.get::<_, i64>(0)
             )?,
-            if grouped { 2 } else { 1 }
+            if follow_child { 2 } else { 1 }
         );
         Ok(())
     }

@@ -285,6 +285,70 @@ async fn legal_alternatives(
     Ok(true)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{daily_store, queue_store, review, study, study_store};
+    use anyhow::Context;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use serde_json::json;
+
+    #[test]
+    fn planner_prerequisites_are_metered_and_recover_on_the_same_slot() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("prerequisites.sqlite3"))?;
+        crate::catalog::save_opening(&db, &crate::catalog::OpeningInput {
+            name: "Two opening targets".into(),
+            color: "white".into(),
+            route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main,
+            start_at: 0,
+        }, None)?;
+        let now = chrono::Utc::now().timestamp();
+        let day = daily_store::day_at(now)?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let child_slot = |db: &Connection| -> Result<(String, i64, i64)> {
+            Ok(db.query_row(
+                "SELECT n.card_id,n.ordinal,n.waiting FROM daily_new n JOIN cards c ON c.id=n.card_id
+                 WHERE n.day=?1 AND n.committed=0 AND c.answers=json_array('g1f3')",
+                [&day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        };
+        let (child, ordinal, waiting) = child_slot(&db)?;
+        assert_eq!(waiting, 1);
+
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context: AuthContext| match context.action {
+            AuthAction::Read { table_name: "daily_new", column_name: "parents" } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        daily_store::order::prepare_test(&mut db, now)?;
+        let entry = daily_store::order::head(&db, &day)?.context("ready parent")?;
+        let pass: Pass = serde_json::from_str(entry.opening_pass.as_deref().context("parent witness")?)?;
+        assert_eq!(pass.members.len(), 1, "a waiting prerequisite cannot enter the group");
+        assert_ne!(pass.members[0].card, child);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+
+        let active = review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?
+            .context("parent attempt")?;
+        let view = serde_json::to_value(active)?;
+        let command = |view: &serde_json::Value, action| serde_json::from_value(json!({
+            "dataset": view["dataset"], "run": view["opening"]["run"],
+            "revision": view["opening"]["revision"], "action": action,
+        }));
+        let accepted = review::opening_command_at(&mut db, command(&view, json!({"kind":"play","movement":"e2e4"}))?, now)?;
+        assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+        assert_eq!(child_slot(&db)?, (child.clone(), ordinal, 0));
+        review::opening_command_at(&mut db, command(&accepted["view"], json!({"kind":"leave"}))?, now)?;
+        daily_store::order::prepare_test(&mut db, now)?;
+        let next = review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?
+            .context("unlocked child")?;
+        assert_eq!(study_store::test_attempt_card(&db, next.attempt)?, child);
+        Ok(())
+    }
+}
+
 pub(crate) fn member_current(
     db: &Connection,
     day: &str,
