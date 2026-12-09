@@ -129,14 +129,14 @@ attempts and repeats keep their place. For an opening chain, each move takes a
 slot and a child can be issued after its required parents are introduced.
 Explicit Lichess pack study remains available independently.
 
-Normal Study completes the daily mix of new cards and scheduled reviews before
-starting unlearned captured puzzles, followed by unlearned game puzzles. Ready
-retries retain their priority. A regular lane still preparing does not authorize
-starting either backlog. Captured puzzles include Puzzle Rush and other manual
-captures; learned puzzles remain in the normal scheduled-review group.
+Normal Study offers ready retries and ready daily work first. While regular
+work is unavailable, ready reviews precede ready introductions. When there is
+no ready daily work, Study offers unlearned captured puzzles and then unlearned
+game puzzles. Captured puzzles include Puzzle Rush and other manual captures.
+Learned puzzles remain in the normal scheduled-review group.
 The summary shows separate new, review, captured-puzzle and game-puzzle counts.
-Reported counts remain visible with an updating label while preparation is
-incomplete or a refresh has failed.
+Reported counts remain visible while refreshing. Counts and Study continuation
+have separate readiness.
 
 A separate process estimates opening encounters with the same provisioned
 Maia runtime as Coverage. For a local checkout, run it alongside the serving
