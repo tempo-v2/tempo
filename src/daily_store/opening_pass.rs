@@ -129,6 +129,7 @@ pub(super) async fn prepare_one(
     deadline: Instant,
     quantum: &super::Quantum,
 ) -> Result<Option<Pass>> {
+    ensure!(*remaining >= MAX_ANSWER_BYTES, Preparing);
     let identity = db.query_row(
         "SELECT repertoire_id,color,position_id,CASE WHEN octet_length(answers)<=?2 THEN answers END
          FROM active_cards WHERE id=?1 AND kind='opening'",
@@ -152,12 +153,10 @@ pub(super) async fn prepare_one(
     if !crate::opening_catalog::daily_reads::issued_position_available(db, &entry.card, &position, &color)? {
         return Ok(None);
     }
-    let routes = crate::opening_catalog::daily_reads::study_routes(
-        db, &entry.card, &repertoire, &color, focus.and_then(|scope| scope.line.as_deref()),
+    let witnesses = crate::opening_catalog::daily_reads::study_routes(
+        db, &entry.card, &repertoire, &color, focus.and_then(|scope| scope.line.as_deref()), remaining,
     )?;
-    let charged = routes.iter().map(|row| row.line.len() + row.route.as_ref().map_or(0, String::len)).sum();
-    *remaining = remaining.checked_sub(charged).ok_or(Preparing)?;
-    for row in routes {
+    for row in witnesses.routes {
         quantum.checkpoint().await;
         ensure!(Instant::now() < deadline, Preparing);
         let Some(raw) = row.route else { continue };
@@ -206,6 +205,7 @@ pub(super) async fn prepare_one(
             return Ok(Some(witness));
         }
     }
+    ensure!(!witnesses.budget_exhausted, Preparing);
     Ok(None)
 }
 

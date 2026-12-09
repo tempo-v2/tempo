@@ -59,28 +59,51 @@ pub(crate) fn routes_after(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Bounded Catalog route candidates for one current reply. Historical
-/// memberships are filtered against the live publication before decoding.
+pub(crate) struct StudyRoutes {
+    pub routes: Vec<RouteRow>,
+    pub budget_exhausted: bool,
+}
+
+/// Catalog route candidates for one current reply. Check current publication
+/// before limiting witnesses, so archived versions cannot exhaust the limit.
 pub(crate) fn study_routes(
     db: &Connection,
     card: &str,
     repertoire: &str,
     color: &str,
     exact: Option<&str>,
-) -> Result<Vec<RouteRow>> {
+    remaining: &mut usize,
+) -> Result<StudyRoutes> {
     const PROBES: usize = 32;
-    if let Some(line) = exact {
-        return routes_after(db, repertoire, color, "", Some(line), MAX_PUBLISHED_ROUTE_BYTES);
-    }
-    let mut stmt = db.prepare_cached(
+    let sql = if exact.is_some() {
+        "SELECT id,CASE WHEN octet_length(route)<=?4 THEN route END,start_at
+         FROM active_opening_routes WHERE (repertoire_id,color,id)=(?2,?3,?1) LIMIT ?5"
+    } else {
         "SELECT r.id,CASE WHEN octet_length(r.route)<=?4 THEN r.route END,r.start_at
          FROM opening_reply_line c CROSS JOIN active_opening_routes r ON r.id=c.line
-         WHERE c.card=?1 AND r.repertoire_id=?2 AND r.color=?3 ORDER BY c.line LIMIT ?5",
-    )?;
-    let rows = stmt.query_map((card, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES, PROBES), |r| {
-        Ok(RouteRow { line: r.get(0)?, route: r.get(1)?, start_at: r.get(2)? })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+         WHERE c.card=?1 AND r.repertoire_id=?2 AND r.color=?3 ORDER BY c.line LIMIT ?5"
+    };
+    let mut stmt = db.prepare_cached(sql)?;
+    let mut rows = stmt.query((
+        exact.unwrap_or(card), repertoire, color, MAX_PUBLISHED_ROUTE_BYTES,
+        if exact.is_some() { 1 } else { PROBES },
+    ))?;
+    let mut routes = Vec::new();
+    while let Some(row) = rows.next()? {
+        let line = row.get_ref(0)?.as_str()?;
+        let route = row.get_ref(1)?.as_str().ok();
+        let bytes = std::mem::size_of::<RouteRow>() + line.len() + route.map_or(0, str::len);
+        let Some(left) = remaining.checked_sub(bytes) else {
+            return Ok(StudyRoutes { routes, budget_exhausted: true });
+        };
+        *remaining = left;
+        routes.push(RouteRow {
+            line: line.to_owned(),
+            route: route.map(str::to_owned),
+            start_at: row.get(2)?,
+        });
+    }
+    Ok(StudyRoutes { routes, budget_exhausted: false })
 }
 
 pub(crate) struct ReplyRow {

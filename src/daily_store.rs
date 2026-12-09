@@ -103,7 +103,7 @@ async fn delay_grouped_focus_for_test(quantum: &Quantum) {
 struct Quantum {
     end: Cell<Option<Instant>>,
     sql_end: Arc<Mutex<Option<Instant>>>,
-    empty_order_retry: Cell<Option<(i64, Instant)>>,
+    empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
     #[cfg(test)]
     delayed: Cell<bool>,
 }
