@@ -285,6 +285,30 @@ impl PreviewOpeningRemoval {
     }
 }
 
+pub(super) struct PreviewOpeningReplacement(PathBuf);
+
+impl FromRef<App> for PreviewOpeningReplacement {
+    fn from_ref(app: &App) -> Self {
+        Self(app.database.clone())
+    }
+}
+
+impl PreviewOpeningReplacement {
+    pub(super) async fn read(&self, input: crate::opening_reply_edit::ReplaceReply) -> ViewResult {
+        crate::optional_read::project_before(
+            crate::optional_read::Reader::OpeningRemovalPreview,
+            self.0.clone(),
+            Instant::now() + Duration::from_secs(2),
+            8_000_000,
+            move |db, stopped| crate::study_card_actions::preview_opening_replacement(db, input, stopped),
+            crate::optional_read::encode,
+        )
+        .await
+        .map(json_view)
+        .map_err(ApiError)
+    }
+}
+
 store_capability!(OpeningEditStatus, Query<opening_reply_job::Lookup, opening_reply_job::Status>, queries::opening_edit_status, database);
 
 impl OpeningEditStatus {
@@ -1919,11 +1943,80 @@ owned_operation!(CorrectGap { database: PathBuf, content_preparation: Arc<Semaph
 owned_operation!(SaveGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::gap_edit::save, (input: crate::gap_edit::Save) -> ApiResult);
 owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> crate::ViewResult);
 owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest) -> ViewResult);
-owned_operation!(BrowseSimilarMoves { database: PathBuf }, crate::repertoire_similarity::browse, (request: crate::repertoire_similarity::BrowseRequest) -> crate::ViewResult);
+pub(super) struct BrowseSimilarMoves(PathBuf);
+
+impl FromRef<App> for BrowseSimilarMoves {
+    fn from_ref(app: &App) -> Self {
+        Self(app.database.clone())
+    }
+}
+
+impl BrowseSimilarMoves {
+    pub(super) async fn call(self, request: crate::repertoire_similarity::BrowseRequest) -> ViewResult {
+        read_similar_openings(self.0, request).await
+    }
+}
+
+pub(crate) async fn read_similar_openings(
+    database: PathBuf,
+    request: crate::repertoire_similarity::BrowseRequest,
+) -> ViewResult {
+    use crate::repertoire_similarity::{BrowseReply, BrowseStatus};
+    crate::optional_read::read_until(
+        crate::optional_read::Reader::RepertoireSimilarity,
+        database,
+        move |db, stopped| {
+            let tx = db.transaction()?;
+            if !request.matches_dataset(&tx)? {
+                return Ok(BrowseReply::Unavailable { status: BrowseStatus::DatasetChanged });
+            }
+            let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
+            request.read(&tx, &withheld, stopped)
+        },
+    ).await.map(json_view).map_err(ApiError)
+}
+
+
+pub(super) struct OpeningPositionReply(PathBuf);
+
+impl FromRef<App> for OpeningPositionReply {
+    fn from_ref(app: &App) -> Self {
+        Self(app.database.clone())
+    }
+}
+
+impl OpeningPositionReply {
+    pub(super) async fn call(self, request: crate::repertoire_similarity::PositionReplyRequest) -> ViewResult {
+        use crate::repertoire_similarity::PositionReply;
+        crate::optional_read::read_until(
+            crate::optional_read::Reader::RepertoireSimilarity,
+            self.0,
+            move |db, _| {
+                let tx = db.transaction()?;
+                if db::dataset(&tx)? != request.dataset {
+                    return Ok(PositionReply::DatasetChanged);
+                }
+                let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
+                request.read(&tx, &withheld)
+            },
+        ).await.map(json_view).map_err(ApiError)
+    }
+}
 
 owned_operation!(RepertoireReviewScan { database: PathBuf }, crate::repertoire_consistency::scan, (request: crate::repertoire_consistency::ScanRequest) -> ViewResult);
 owned_operation!(RepertoireReviewRoutes { database: PathBuf }, crate::repertoire_consistency::routes, (address: crate::repertoire_consistency::Address) -> ViewResult);
 owned_operation!(RepertoireReviewEngine { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::repertoire_consistency::analyze, (address: crate::repertoire_consistency::Address) -> ViewResult);
+owned_operation!(RepertoireReplyComparison { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, compare_published_replies, (input: crate::repertoire_consistency::CompareTargets) -> ViewResult);
+pub(crate) async fn compare_published_replies(
+    database: PathBuf,
+    engine: Option<crate::opening_engine::Endpoint>,
+    input: crate::repertoire_consistency::CompareTargets,
+) -> ViewResult {
+    crate::repertoire_consistency::compare_addressed(database, engine, move |db| {
+        input.resolve(db, &crate::study_card_actions::withheld_opening_positions(db)?)
+    }).await
+}
+
 owned_operation!(RepertoireReviewPreview { database: PathBuf }, crate::repertoire_consistency::preview, (edit: crate::repertoire_consistency::Edit) -> ViewResult);
 owned_operation!(RepertoireReviewSave { database: PathBuf, writer: writer::Writer }, crate::repertoire_consistency::save, (input: crate::repertoire_consistency::Confirm) -> ApiResult);
 

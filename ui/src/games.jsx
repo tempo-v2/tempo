@@ -1,3 +1,4 @@
+import { AnalyzeLine } from "./edit_opening.jsx";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, visibleRead } from "./api.js";
 import { clearGameUpload, readGameUpload, retainGameUpload, saveGameUpload } from "./game-upload-journal.js";
@@ -45,7 +46,9 @@ const gameLabel = row => `${row.white} vs ${row.black}`;
 const dateKey = row => row.played_on?.replaceAll(".", "-") ?? "";
 
 export function Games({ jump, addOpening, settings, sounds, openBoard, onOpeningPatterns }) {
+  const [workspace, setWorkspace] = useState(null);
   const [game, setGame] = useState(null);
+  const viewingAnalysis = Boolean(workspace && workspace.game === game);
   const [noteAddress, setNoteAddress] = useState(null);
   const { desktop, ref: details } = useBoardDetails(game?.id);
   const [controlsTarget, setControlsTarget] = useState(null);
@@ -53,14 +56,14 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const [archive, setArchive] = useState(emptyArchive);
   const archiveReader = useRef(null);
   useEffect(() => {
-    if (mode !== "games") return;
+    if (mode !== "games" || viewingAnalysis) return;
     const reader = observeGameArchive(setArchive);
     archiveReader.current = reader;
     return () => {
       reader.close();
       archiveReader.current = null;
     };
-  }, [mode]);
+  }, [mode, viewingAnalysis]);
   const list = { ...archive, load: append => archiveReader.current?.load(append) };
   const hasArchivedGames = list.rows.length > 0;
   const [context, setContext] = useState(null);
@@ -74,13 +77,16 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     setAnalysisIntent(null);
     setReplayPosition(current => ({ ...current, ply }));
   };
-  const [repertoire, setRepertoire] = useState(null);
+  const [repertoireChoice, setRepertoireChoice] = useState(null);
+  const repertoire = repertoireChoice?.game === game ? repertoireChoice?.value : null;
+  const confirmRepertoire = useCallback(value => setRepertoireChoice({ game, value }), [game]);
   const [username, setUsername] = useState("");
   const [pgn, setPgn] = useState("");
   const [pendingUpload, setPendingUpload] = useState(null);
   const uploadScope = useRef({ revision: 0, dataset: null });
   const importDetails = useRef(null);
   const importInteracted = useRef(false);
+  const importBeforeAnalysis = useRef(null);
   const [jobs, setJobs] = useState([]);
   const [jobsError, setJobsError] = useState("");
   const [jobCommandError, setJobCommandError] = useState("");
@@ -97,8 +103,15 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   }, [game, reviewingFork]);
   useLayoutEffect(() => {
     // After interaction, the browser owns the disclosure state across refreshes.
-    if (!importInteracted.current) importDetails.current.open = !hasArchivedGames;
-  }, [hasArchivedGames]);
+    const disclosure = importDetails.current;
+    if (!disclosure) return;
+    if (importBeforeAnalysis.current !== null) {
+      disclosure.open = importBeforeAnalysis.current;
+      importBeforeAnalysis.current = null;
+    } else if (!importInteracted.current) {
+      disclosure.open = !hasArchivedGames;
+    }
+  }, [hasArchivedGames, viewingAnalysis]);
   function preserveImportDisclosure() {
     importInteracted.current = true;
   }
@@ -136,6 +149,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     });
   }
   useEffect(() => {
+    if (viewingAnalysis) return;
     let live = true;
     let timer;
     let pending;
@@ -179,13 +193,13 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
       pending?.abort();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, []);
+  }, [viewingAnalysis]);
   useEffect(() => {
     if (jump) openReplay(jump);
     return () => cancelReplay.current?.();
   }, [jump]);
   useEffect(() => {
-    if (mode !== "forks") return;
+    if (mode !== "forks" || viewingAnalysis) return;
     return visibleRead(async signal => {
       try {
         const next = await readView("context", signal);
@@ -195,7 +209,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
         if (!signal.aborted) setContext(prior => prior?.dataset ? prior : { error: error.message });
       }
     }, 5000);
-  }, [mode, contextRetry]);
+  }, [mode, contextRetry, viewingAnalysis]);
   useEffect(() => {
     if (mode === "forks") clearReplay();
   }, [dataset]);
@@ -367,6 +381,9 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     ? play(position(game.route, forkPly), forkMove).san : "", [forkMove, forkPly, game]);
   const playedSan = useMemo(() => forkPly !== undefined && game
     ? play(position(game.route, forkPly), game.route.moves[forkPly]).san : "", [forkPly, game]);
+  if (viewingAnalysis && visibleGame) return <AnalyzeLine
+    line={workspace.line} startPly={workspace.ply} sounds={sounds} backLabel="Back to game"
+    onBack={() => setWorkspace(null)} />;
   return <section aria-label="Games"><h1>Games</h1>
     <button onClick={onOpeningPatterns}>Opening Patterns</button>
     {visibleGame && noteAddress?.game === game.id && noteAddress.dataset === game.dataset &&
@@ -387,6 +404,14 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
             </button>}
             {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
           </div>
+          <button type="button" onClick={() => {
+            cancelReplay.current?.();
+            importBeforeAnalysis.current = importDetails.current?.open ?? null;
+            setWorkspace({ game, ply, line: {
+              dataset: game.dataset, id: game.id, color: game.learner_color, route: reviewRoute,
+              repertoire_id: repertoire?.id,
+            } });
+          }}>Analyze position</button>
         </Replay>
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Game details">
@@ -407,7 +432,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           game={game} variation={variation} onReview={reviewPosition}
           onShow={(ply, movement) => showVariation("capture", ply, movement)} onReset={closeCaptureVariation} />}
         {visibleGame && !fork && !variation && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
-          retained={repertoire} onSelect={setRepertoire} onAddLine={draftOpening} onAnalyze={analyzeMove} />}
+          retained={repertoireChoice?.value} onSelect={confirmRepertoire} onAddLine={draftOpening} onAnalyze={analyzeMove} />}
         <h2>Game archive</h2>
         {replayFailure && <p className="error" role="alert">{replayFailure.message}{" "}
           <button onClick={() => openReplay(replayFailure.selection)}>Retry replay</button></p>}

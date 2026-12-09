@@ -73,6 +73,7 @@ pub struct BrowseRequest {
     fen: String,
     #[serde(default)]
     scored: bool,
+    roots: Option<[String; 2]>,
 }
 
 pub async fn browse(
@@ -81,6 +82,15 @@ pub async fn browse(
 ) -> ViewResult {
     let board = chess::strict_position(&request.fen)
         .map_err(|_| ApiError(anyhow::anyhow!("InvalidRequest")))?;
+    if let Some(roots) = request.roots {
+        let legal = chess::legal(&board);
+        if roots[0] == roots[1] || !roots.iter().all(|root| legal.contains(root)) {
+            return Err(ApiError(anyhow::anyhow!("InvalidRequest")));
+        }
+        let reply = compare_replies(opening_engine.as_ref(), request.fen, roots,
+            Instant::now() + Duration::from_secs(5)).await;
+        return Ok(Json(reply).into_response());
+    }
     let mode = if request.scored {
         wire::EngineMode::LineReviewRoots
     } else {

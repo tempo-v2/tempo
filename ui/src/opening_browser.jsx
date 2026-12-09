@@ -1,10 +1,10 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { api, readViewWithRetry, visibleRead } from "./api.js";
-import { ChessBoard, play, position } from "./board.jsx";
+import { play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
-import { OpeningAnalysis, analysisSources, useOpeningAnalysis } from "./opening_analysis.jsx";
-import { MoveArrowControl, moveArrows } from "./opening_arrows.jsx";
+import { analysisSources } from "./opening_analysis.jsx";
+import { WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis } from "./opening_workspace.jsx";
 import { repertoireKey } from "./repertoire_pages.js";
 import { decodeContinuation, readContinuation, resumeContinuation, subscribeContinuation } from "./opening_continuation.js";
 
@@ -115,7 +115,7 @@ function useBook(dataset, moves, selected) {
   return { current, retry: () => retry(n => n + 1), setExtra, busy: Boolean(extra) };
 }
 
-export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening }) {
+export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, renderEditor }) {
   const [context, setContext] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
@@ -130,14 +130,13 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
   return <OpeningBoard dataset={context?.dataset}
     contextError={context?.error} retryContext={() => setRetry(n => n + 1)}
     sounds={sounds} onDraft={onDraft} onSettings={onSettings} readParkedDraft={readParkedDraft}
-    onStudyOpening={onStudyOpening} />;
+    onStudyOpening={onStudyOpening} renderEditor={renderEditor} />;
 }
 
-function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening }) {
+function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, renderEditor }) {
   const [session, setSession] = useState(fresh);
   const [activeDataset, setActiveDataset] = useState(null);
-  const [staleSources, setStaleSources] = useState({});
-  const [arrowMeasure, setArrowMeasure] = useState("stockfish");
+  const [comparingEdit, setComparingEdit] = useState(false);
   const [notation, setNotation] = useState("");
   const [notationError, setNotationError] = useState("");
   if (dataset && activeDataset !== dataset) {
@@ -165,15 +164,9 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const shown = useMemo(() => moveHistory.slice(0, ply), [moveHistory, ply]);
   const route = useMemo(() => ({ fen: rootFen, moves: shown }), [shown]);
   const game = useMemo(() => position(route), [route]);
-  const side = game.turn() === "w" ? "white" : "black";
-  const analysisData = useOpeningAnalysis({ game, route, book: selected, dataset, staleSources,
-    onScopedDatasetChanged: (source, scopedDataset) =>
-      setStaleSources(prior => ({ ...prior, [source]: scopedDataset })),
-    enabled: analysis ? session.sources : {},
-  });
-  const legalMoves = useMemo(() => [...analysisData.legal.keys()], [analysisData.legal]);
-  const measure = analysis && session.sources[arrowMeasure] ? arrowMeasure : "off";
-  const arrows = moveArrows(measure, analysisData.sources[measure]?.value, analysisData.legal, side);
+  const activeSources = analysis && !comparingEdit ? session.sources : {};
+  const workspace = useWorkspaceAnalysis({ game, route, book: selected, dataset, enabled: activeSources });
+  const legalMoves = useMemo(() => [...workspace.data.legal.keys()], [workspace.data.legal]);
   const history = useMemo(() => position({ fen: rootFen, moves: moveHistory }).history({ verbose: true }), [moveHistory]);
   // Keep the first departure of the original entry visible while rewinding it.
   const queryMoves = analysis ? shown : entered;
@@ -186,7 +179,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   for (const group of groups) catalogChoices.current.set(repertoireKey(group.repertoire), group.repertoire);
   if (selected) catalogChoices.current.set(repertoireKey(selected), selected);
   const choices = [...catalogChoices.current.values()];
-  const orientation = (selected?.color ?? "white") === (flipped ? "black" : "white") ? "white" : "black";
+  const orientation = selected?.color ?? "white";
   const departureMove = !analysis && departed ? history[matched] : null;
   const gameMove = analysis?.lastGameMove;
   const canTryGameMove = gameMove && ply === gameMove.ply &&
@@ -273,12 +266,12 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   return <section aria-label="Browse openings" className="opening-browser">
     <h1>Browse openings</h1>
     <div className="split">
-      <div>
-        <ChessBoard game={game} orientation={orientation} identity={analysis ? "opening-analysis" : "opening-game"}
-          legal={ply < MAX_PLIES ? legalMoves : []} shapes={arrows}
-          lastMove={ply ? [history[ply - 1].from, history[ply - 1].to] : undefined}
-          onMove={enter} onRejectedMove={() => sounds.play("illegal")} />
-        {analysis && <MoveArrowControl measure={measure} onMeasure={setArrowMeasure} enabled={session.sources} />}
+      <div inert={comparingEdit || undefined}>
+        <WorkspaceBoard game={game} orientation={orientation} identity={analysis ? "opening-analysis" : "opening-game"}
+          history={history} ply={ply} seek={seek} analysis={workspace} enabled={analysis ? session.sources : null}
+          flipped={flipped} onFlip={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}
+          departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
+          onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
         <form onSubmit={enterNotation} className="controls">
           <label>Move notation <input value={notation} placeholder="e4 or Nf3" maxLength={12}
             aria-invalid={Boolean(notationError)} autoCapitalize="off" spellCheck={false}
@@ -287,21 +280,14 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         </form>
         {notationError && <p role="alert">{notationError}</p>}
         <div className="controls">
-          <button type="button" disabled={ply === 0} onClick={() => seek(ply - 1)}>Previous move</button>
-          <button type="button" disabled={ply === moveHistory.length} onClick={() => seek(ply + 1)}>Next move</button>
-          <button type="button" onClick={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}>Flip board</button>
           {analysis
             ? <button type="button" onClick={() => setSession(prior => ({ ...prior, analysis: null }))}>Back to game</button>
             : <button type="button" disabled={!entered.length} onClick={() =>
               setSession(prior => ({ ...prior, game: [], gamePly: 0 }))}>Start over</button>}
         </div>
-        <div className="opening-browser-moves" role="group" aria-label={analysis ? "Analysis moves" : "Game moves"}>
-          {history.map((move, index) => <button type="button" key={index} aria-current={ply === index + 1 ? "step" : undefined}
-            className={departureMove && index === matched ? "opening-departure-ply" : undefined}
-            onClick={() => seek(index + 1)}>{label(move)}</button>)}
-        </div>
       </div>
       <div>
+        <div inert={comparingEdit || undefined}>
         {resumableDraft && <button type="button"
           onClick={() => onDraft(resumableDraft)}>Resume line draft</button>}
         {continuationError && <p role="status">The retained opening continuation could not be checked.</p>}
@@ -371,10 +357,13 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           {selected && noNewMove && !resumableDraft && analysis.lastGameMove &&
             <p>Play your reply here, or return to the game to check the full played line against this repertoire.</p>}
           {selected && departed && noNewMove && !analysis.lastGameMove && <p>Play your reply to add this continuation.</p>}
-          <OpeningAnalysis data={analysisData} book={selected} side={side} dataset={dataset}
-            next={matched === shown.length ? chosen.next : []} onMove={enter} onSettings={onSettings}
-            enabled={session.sources} setEnabled={sources => setSession(prior => ({ ...prior, sources }))} />
         </>}
+        </div>
+        {analysis && <WorkspaceTools game={game} analysis={workspace} book={selected} dataset={dataset}
+          next={matched === shown.length ? chosen.next : []} onMove={enter} onSettings={onSettings}
+          enabled={session.sources} setEnabled={sources => setSession(prior => ({ ...prior, sources }))}
+          onEditing={setComparingEdit} onEdited={retry}
+          renderEditor={renderEditor} />}
       </div>
     </div>
   </section>;

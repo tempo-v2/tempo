@@ -1,0 +1,244 @@
+import React, { useLayoutEffect, useRef, useState } from "react";
+import { Chess } from "chess.js";
+import { ChessBoard, MoveSteps, position, stepBoard } from "./board.jsx";
+import { OpeningAnalysis, analysisRead, useAnalysisSource, useOpeningAnalysis, score } from "./opening_analysis.jsx";
+import { MoveArrowControl, moveArrows } from "./opening_arrows.jsx";
+import { readViewWithRetry } from "./api.js";
+import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
+
+export function moveLabel(move) {
+  return move.before.split(" ").at(-1) + (move.color === "w" ? ". " : "… ") + move.san;
+}
+
+export function useWorkspaceAnalysis({ game, route, book, dataset, enabled }) {
+  const [staleSources, setStaleSources] = useState({});
+  const [arrowMeasure, setArrowMeasure] = useState("stockfish");
+  const data = useOpeningAnalysis({ game, route, book, dataset, staleSources,
+    onScopedDatasetChanged: (source, scope) => setStaleSources(prior => ({ ...prior, [source]: scope })),
+    enabled });
+  const measure = enabled[arrowMeasure] ? arrowMeasure : "off";
+  const side = game.turn() === "w" ? "white" : "black";
+  const arrows = moveArrows(measure, data.sources[measure]?.value, data.legal, side);
+  return { data, measure, setArrowMeasure, side, arrows };
+}
+
+export function WorkspaceBoard({ identity, game, orientation, history, ply, seek, onMove, onRejectedMove,
+  enabled, analysis, departure, children, flipped: flip, onFlip, focusTimeline, moveLabelText = "Line moves" }) {
+  const [localFlip, setFlipped] = useState(false);
+  const flipped = flip ?? localFlip;
+  const timeline = useRef(null);
+  useLayoutEffect(() => {
+    if (focusTimeline) timeline.current?.focus({ preventScroll: true });
+  }, [focusTimeline]);
+  const last = history[ply - 1];
+  const nav = (event, shifted = false) => stepBoard(event, seek, ply, history.length, shifted);
+  return <div className="opening-workspace-board">
+    <ChessBoard game={game} orientation={flipped ? (orientation === "white" ? "black" : "white") : orientation}
+      identity={identity} legal={onMove ? [...analysis.data.legal.keys()] : []} shapes={analysis.arrows}
+      onMove={onMove} onRejectedMove={onRejectedMove} lastMove={last && [last.from, last.to]} onReplayKey={nav} />
+    <div className="controls opening-workspace-controls">
+      <MoveSteps ply={ply} end={history.length} seek={seek} />
+      <button type="button" onClick={onFlip ?? (() => setFlipped(value => !value))}>Flip board</button>
+    </div>
+    <div ref={timeline} className="opening-browser-moves" role="group" aria-label={moveLabelText} tabIndex={0}
+      aria-keyshortcuts="ArrowLeft ArrowRight" onKeyDown={event => nav(event)}>
+      {history.map((move, index) => <button type="button" key={index} aria-current={ply === index + 1 ? "step" : undefined}
+        className={index === departure ? "opening-departure-ply" : undefined}
+        onClick={() => seek(index + 1)}>{moveLabel(move)}</button>)}
+    </div>
+    {onMove && <small>Use ← and → in the move list, or Shift + ← and → on the board.</small>}
+    {enabled && <MoveArrowControl measure={analysis.measure} onMeasure={analysis.setArrowMeasure} enabled={enabled} />}
+    {children}
+  </div>;
+}
+
+export function WorkspaceTools({ game, analysis, enabled, setEnabled, next = [], dataset, book,
+  onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true }) {
+  const [compare, setCompare] = useState(false);
+  const [editing, setEditing] = useState(false);
+  function editState(value) {
+    setEditing(value);
+    onEditing?.(value);
+  }
+  return <div hidden={!visible}>
+    {!editing && <OpeningAnalysis data={analysis.data} book={book} side={analysis.side} game={game} dataset={dataset}
+      next={next} onMove={onMove} onSettings={onSettings} enabled={enabled} setEnabled={setEnabled} />}
+    {comparison && dataset && <>
+      {!editing && <button type="button" aria-expanded={compare} onClick={() => setCompare(value => !value)}>
+        Similar positions
+      </button>}
+      {compare && visible && <NearbyPositions key={JSON.stringify([dataset, book?.id, book?.color ?? game.turn()])}
+        dataset={dataset} game={game} book={book} renderEditor={renderEditor} onEdited={onEdited} onEditing={editState} />}
+    </>}
+  </div>;
+}
+
+function findNearby(dataset, fen, book, signal) {
+  return analysisRead("openings/similar-moves", {
+    dataset, fen, repertoire_id: book.id, color: book.color, nearby: true,
+  }, 1500, signal).then(reply => ({ ...reply, kind: reply.status }));
+}
+
+function NearbyPositions({ dataset, game, book, renderEditor, onEdited, onEditing }) {
+  const turn = game.turn() === "w" ? "white" : "black";
+  const color = book?.color ?? turn;
+  const relevant = color === turn;
+  const [selected, select] = useState(null);
+  const [pinned, pin] = useState(null);
+  const [editor, openEditor] = useState(null);
+  const [revision, refresh] = useState(0);
+  const pages = useRepertoirePages(revision, relevant && !editor, color, dataset);
+  const origin = book?.color === color ? book : null;
+  const choices = [...new Map([origin, ...pages.rows].filter(Boolean).map(entry => [repertoireKey(entry), entry])).values()];
+  const repertoire = choices.find(entry => repertoireKey(entry) === selected) ?? origin ?? choices[0];
+  const fen = game.fen();
+  const scope = JSON.stringify([dataset, fen, repertoire?.id, color]);
+  const nearby = useAnalysisSource(JSON.stringify([scope, revision]), relevant && Boolean(repertoire) && !editor, signal => findNearby(dataset, fen, repertoire, signal));
+  const distinctBook = origin && repertoire && origin.id !== repertoire.id;
+  const source = useAnalysisSource(JSON.stringify([dataset, fen, origin?.id, color, revision]),
+    relevant && Boolean(distinctBook && pinned?.scope === scope) && !editor, signal =>
+      analysisRead("openings/consistency/reply", { dataset, fen, repertoire: origin.id, color }, 1500, signal));
+  const example = pinned?.scope === scope
+    ? nearby.value.nearby?.find(item => item.example.position_id === pinned.position) : null;
+  const current = distinctBook ? source.value.target : nearby.value.current;
+  const movement = distinctBook ? source.value.first_move : nearby.value.coverage?.first_move;
+  const onEdit = renderEditor && (target => {
+    openEditor({ ...target, dataset });
+    onEditing(true);
+  });
+  function closeEditor() {
+    openEditor(null);
+    onEditing(false);
+  }
+  return <section aria-label="Similar positions" className="opening-nearby">
+    {editor ? renderEditor(editor, {
+      onCancel: closeEditor,
+      onSaved: updated => { closeEditor(); refresh(value => value + 1); onEdited?.(updated); },
+    }) : !relevant ? <p>Step to your repertoire’s turn to compare saved replies.</p> : <>
+      {choices.length > 0 && <label>Compare with repertoire <select value={repertoireKey(repertoire)}
+        onChange={event => { select(event.target.value); pin(null); }}>
+        {choices.map(entry => <option key={repertoireKey(entry)} value={repertoireKey(entry)}>
+          {entry.example_line ?? entry.id}
+        </option>)}
+      </select></label>}
+      {pages.more && <button type="button" disabled={pages.busy} onClick={() => pages.load(true)}>More repertoires</button>}
+      {pages.error && <p role="status">{pages.error.message}{" "}
+        <button type="button" onClick={() => pages.load(pages.error.append)}>Retry repertoires</button></p>}
+      {!repertoire && pages.loaded && <p>No saved repertoire for this side to move.</p>}
+      {nearby.value.kind === "withheld" && <p role="status">This reply is hidden during your active Study exercise.</p>}
+      {nearby.value.kind === "loading" && <p role="status">Checking similar positions…</p>}
+      {["unavailable", "dataset_changed"].includes(nearby.value.kind) && <p role="status">Similar positions unavailable.{" "}
+        <button type="button" onClick={nearby.retry}>Retry similar positions</button></p>}
+      {nearby.value.kind === "ranked" && !nearby.value.nearby?.length && <p>No close saved positions in this repertoire.</p>}
+      {nearby.value.nearby?.length > 0 && <ul className="opening-nearby-results">
+        {nearby.value.nearby.map(result => <li key={result.target.card}>
+          <button type="button" aria-pressed={example?.target.card === result.target.card}
+            onClick={() => pin({ scope, position: result.example.position_id })}>{result.san} · Distance {result.distance}</button>
+        </li>)}
+      </ul>}
+      {example && distinctBook && source.value.kind === "withheld" &&
+        <p role="status">The current saved reply is hidden during your active Study exercise.</p>}
+      {example && distinctBook && ["unavailable", "dataset_changed"].includes(source.value.kind) &&
+        <p role="status">The current saved reply is unavailable.{" "}
+          <button type="button" onClick={source.retry}>Retry current reply</button></p>}
+      {example && <ComparePositions key={scope + example.target.card} dataset={dataset} fen={fen} color={color}
+        current={current} movement={movement} result={example} onEdit={onEdit} />}
+    </>}
+  </section>;
+}
+
+function sanAt(fen, uci) {
+  if (!uci) return null;
+  try { return new Chess(fen).move(uci).san; }
+  catch { return null; }
+}
+
+function positionDifferences(first, second) {
+  const [piecesA, sideA, castlesA, epA] = first.split(" ");
+  const [piecesB, sideB, castlesB, epB] = second.split(" ");
+  const expand = pieces => pieces.replaceAll("/", "").replace(/\d/g, count => ".".repeat(Number(count)));
+  const other = expand(piecesB);
+  const squares = [...expand(piecesA)].flatMap((piece, index) => piece === other[index] ? [] :
+    ["abcdefgh"[index % 8] + (8 - Math.floor(index / 8))]);
+  return [squares.length && "Different pieces or squares: " + squares.join(", "),
+    sideA !== sideB && "Different side to move",
+    castlesA !== castlesB && "Different castling rights",
+    epA !== epB && "Different en passant rights"].filter(Boolean).join(" · ");
+}
+
+function SavedMoveList({ dataset, target }) {
+  const [shown, show] = useState(false);
+  const query = new URLSearchParams({ dataset, card: target.card, version: target.version });
+  const result = useAnalysisSource(query.toString(), shown, signal =>
+    readViewWithRetry("openings/edit?" + query, signal));
+  return <details onToggle={event => show(event.currentTarget.open)}>
+    <summary>Saved line moves</summary>
+    {result.value.kind === "editable" && <>
+      <p>{result.value.name}</p>
+      <p>{position(result.value.route).history({ verbose: true }).map((move, index) =>
+        index === result.value.ply ? <strong key={index}>{moveLabel(move)} </strong> :
+          <React.Fragment key={index}>{moveLabel(move)} </React.Fragment>)}</p>
+    </>}
+    {result.value.kind === "loading" && <p role="status">Reading saved line…</p>}
+    {["unavailable", "failed"].includes(result.value.kind) &&
+      <p>Saved line moves are unavailable. Use Edit reply to open the line.</p>}
+  </details>;
+}
+
+function ComparePositions({ dataset, fen, color, current, movement, result, onEdit }) {
+  const [check, setCheck] = useState(false);
+  const other = result.example.fen;
+  const targets = [current, result.target];
+  const moves = [movement, result.first_move];
+  const positions = [fen, other];
+  const canCheck = Boolean(current && movement && movement !== result.first_move &&
+    positions.every(board => moves.every(move => sanAt(board, move))));
+  const engine = useAnalysisSource(JSON.stringify([dataset, targets]), check && canCheck, signal =>
+    analysisRead("openings/consistency/compare", { dataset, targets }, 9500, signal)
+      .then(reply => ({ ...reply, kind: reply.status }))
+      .catch(error => {
+        if (error.code === "repertoire_reply_withheld") return { kind: "withheld" };
+        throw error;
+      }));
+  const differences = positionDifferences(fen, other);
+  return <section aria-label="Compare positions">
+    {differences && <p>{differences}</p>}
+    <div className="repertoire-review-boards">
+      {positions.map((board, i) => {
+        const evidence = engine.value.boards?.[i];
+        const saved = sanAt(board, moves[i]);
+        const alternative = sanAt(board, moves[1 - i]);
+        return <article key={i}>
+          <h4>{i === 0 ? "Current position" : "Similar saved position"}</h4>
+          <ChessBoard game={new Chess(board)} orientation={color} identity={board} locked />
+          <dl>
+            <dt>Saved reply</dt><dd>{saved ?? "Unavailable"}</dd>
+            {moves[1 - i] && <><dt>Other reply here</dt><dd>{alternative ?? "Illegal in this position"}</dd></>}
+            {evidence && <>
+              <dt>{saved} · {score(evidence.saved.score)}</dt><dd>{evidence.saved.variation}</dd>
+              <dt>{alternative} · {score(evidence.alternative.score)}</dt><dd>{evidence.alternative.variation}</dd>
+              <dt>Best legal move</dt><dd>{evidence.best_san} · {score(evidence.best)}</dd>
+            </>}
+          </dl>
+          {targets[i] && <SavedMoveList key={targets[i].card + targets[i].version} dataset={dataset} target={targets[i]} />}
+          {onEdit && targets[i] && <button type="button" onClick={() => onEdit(targets[i])}>
+            Edit {i === 0 ? "current" : "similar"} reply
+          </button>}
+        </article>;
+      })}
+    </div>
+    {canCheck && <button type="button" disabled={engine.value.kind === "loading"}
+      onClick={() => check ? engine.retry() : setCheck(true)}>
+      {engine.value.kind === "loading" ? "Checking both positions…" : "Check both with Stockfish"}
+    </button>}
+    {engine.value.kind === "withheld" && <p role="status">A saved reply is hidden during your active Study exercise.</p>}
+    {check && ["busy", "unavailable", "different_legal_moves"].includes(engine.value.kind) &&
+      <p role="status">Stockfish could not compare both replies. Check the saved positions and retry.</p>}
+    {engine.value.kind === "compared" && <p>
+      Stockfish depth {engine.value.depth} · Scores from White’s side.
+      {engine.value.assessment?.kind === "each_favors_own" && " Each position favors its current reply."}
+      {engine.value.assessment?.kind === "prefer" &&
+        " Consider " + sanAt(positions[engine.value.assessment.keep], moves[engine.value.assessment.keep]) + " in both."}
+    </p>}
+  </section>;
+}

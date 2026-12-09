@@ -23,6 +23,8 @@ pub struct ReplaceReply {
     pub revision: i64,
     pub ply: usize,
     pub movement: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 pub struct ReplyEditPlan {
@@ -209,7 +211,7 @@ type Support = BTreeMap<String, (usize, usize)>;
 
 impl ReplaceReply {
     pub fn command_id(&self) -> String {
-        chess::id(&[
+        let previous = chess::id(&[
             "replace-opening-reply-v1",
             &self.dataset,
             &self.request,
@@ -217,7 +219,15 @@ impl ReplaceReply {
             &self.revision.to_string(),
             &self.ply.to_string(),
             &self.movement,
-        ])
+        ]);
+        self.preview.as_ref().map_or_else(|| previous.clone(),
+            |preview| chess::id(&["previewed-opening-reply-v1", &previous, preview]))
+    }
+
+    pub(crate) fn preview_basis(&self, plan: &ReplyEditPlan) -> String {
+        chess::id(&["opening-reply-preview-v1", &self.dataset, &self.line_id,
+            &self.request, &self.ply.to_string(), &self.movement, &plan.old_version,
+            &plan.revision.to_string(), &plan.head.to_string(), &plan.reply_revision.to_string()])
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -230,7 +240,8 @@ impl ReplaceReply {
                 && self.revision >= 0
                 && self.ply < chess::MAX_PLIES
                 && matches!(self.movement.len(), 4 | 5)
-                && self.movement.is_ascii(),
+                && self.movement.is_ascii()
+                && self.preview.as_deref().is_none_or(is_token),
             Rejected::Invalid("Invalid repertoire reply edit.".into())
         );
         Ok(())
@@ -269,14 +280,18 @@ impl ReplaceReply {
         ensure!(revision == self.revision, Rejected::Stale);
         let selected: chess::Route = serde_json::from_str(&route.ok_or(catalog::RouteUnavailable)?)?;
         let (old, new) = self.replies(&selected, start_at, &color)?;
-        prepare_change(
+        let plan = prepare_change(
             &tx,
             repertoire,
             color,
             old,
             Some((&self.line_id, new)),
             check,
-        )
+        )?;
+        if let Some(preview) = &self.preview {
+            ensure!(self.preview_basis(&plan) == *preview, Rejected::Stale);
+        }
+        Ok(plan)
     }
 
     fn replies(
@@ -621,6 +636,7 @@ mod tests {
         let root = authored(&db, "Root", "e2e4 e7e5", 0, None)?;
         let sibling = authored(&db, "Branch", "e2e4 c7c5", 0, Some(&root))?;
         let command = ReplaceReply {
+            preview: None,
             dataset: db::dataset(&db)?,
             request: "ead61288-10fb-4c48-9e72-ed5534454bb0".into(),
             line_id: root.clone(),
@@ -694,6 +710,7 @@ mod tests {
         )?;
         let before = db.total_changes();
         let command = ReplaceReply {
+            preview: None,
             dataset: db::dataset(&db)?,
             request: "ead61288-10fb-4c48-9e72-ed5534454bb0".into(),
             line_id: repertoire.clone(),
@@ -761,6 +778,7 @@ mod tests {
         let retained = card_at(&repertoire, &route, 0)?;
         let retired = card_at(&repertoire, &route, 2)?;
         let command = ReplaceReply {
+            preview: None,
             dataset: db::dataset(&db)?,
             request: "ead61288-10fb-4c48-9e72-ed5534454bb0".into(),
             line_id: repertoire.clone(),
@@ -815,6 +833,7 @@ mod tests {
             Some(&repertoire),
         )?;
         let command = ReplaceReply {
+            preview: None,
             dataset: db::dataset(&db)?,
             request: "ead61288-10fb-4c48-9e72-ed5534454bb0".into(),
             line_id: selected,

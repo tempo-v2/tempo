@@ -94,6 +94,13 @@ pub(super) async fn browse_similar_moves(
     app.call(request).await
 }
 
+pub(super) async fn opening_position_reply(
+    State(app): State<application::OpeningPositionReply>,
+    Json(input): Json<crate::repertoire_similarity::PositionReplyRequest>,
+) -> ViewResult {
+    app.call(input).await
+}
+
 use crate::repertoire_consistency;
 
 pub(super) async fn repertoire_review_scan(
@@ -115,6 +122,13 @@ pub(super) async fn repertoire_review_engine(
     Json(address): Json<repertoire_consistency::Address>,
 ) -> ViewResult {
     app.call(address).await
+}
+
+pub(super) async fn repertoire_reply_comparison(
+    State(app): State<application::RepertoireReplyComparison>,
+    Json(input): Json<repertoire_consistency::CompareTargets>,
+) -> ViewResult {
+    app.call(input).await
 }
 
 pub(super) async fn repertoire_review_preview(

@@ -199,6 +199,10 @@ pub(crate) fn submit(
         Status::Saved { receipt } => Submission::Saved(receipt),
         Status::Failed { code, error } => Submission::Failed { code, error },
         Status::Missing => {
+            if let ReplyCommand::Replace(replacement) = &input {
+                ensure!(replacement.preview.is_some(),
+                    Rejected::Invalid("Preview the affected saved lines before replacing this reply.".into()));
+            }
             ensure!(available, crate::writer::Unavailable);
             ensure!(!tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM opening_reply_job WHERE state='pending') OR
@@ -662,14 +666,35 @@ mod tests {
     }
 
     fn update(db: &Connection, line: &str) -> Result<ReplaceReply> {
-        Ok(ReplaceReply {
+        let mut input = ReplaceReply {
+            preview: None,
             dataset: db::dataset(db)?,
             request: "5630cafe-0d11-4a12-8001-000000000009".into(),
             line_id: line.into(),
             revision: opening_replacement::revision(db, line)?,
             ply: 0,
             movement: "d2d4".into(),
-        })
+        };
+        input.preview = Some(input.preview_basis(&input.prepare(db, &|| Ok(()))?));
+        Ok(input)
+    }
+
+    #[test]
+    fn fresh_replacements_require_preview_and_retained_predecessor_requests_resume() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut db = Database::init(&temp.path().join("preview.sqlite3"))?;
+        let line = save(&db, [String::from("e2e4")].to_vec(), None)?;
+        let mut predecessor = update(&db, &line)?;
+        predecessor.preview = None;
+        let command = predecessor.command_id();
+        assert!(submit(&mut db, predecessor.clone(), true).is_err());
+        assert!(matches!(read_status(&db, &command)?, Status::Missing));
+        db.execute(
+            "INSERT INTO opening_reply_job(command,payload,expires_at,state) VALUES (?1,?2,?3,'pending')",
+            (&command, serde_json::to_string(&predecessor)?, chrono::Utc::now().timestamp_millis() + 60_000),
+        )?;
+        assert!(matches!(submit(&mut db, predecessor, false)?, Submission::Pending(id) if id == command));
+        Ok(())
     }
 
     fn stage_first(db: &mut Connection, input: &ReplaceReply) -> Result<String> {
@@ -940,7 +965,8 @@ mod tests {
         let writer = Writer::start(db, None)?;
         let read = Database::read(&path)?;
         let publish = async |line: &str, ply: usize, movement: &str| -> Result<String> {
-            let input = ReplaceReply {
+            let mut input = ReplaceReply {
+                preview: None,
                 dataset: dataset.clone(),
                 request: "5630cafe-0d11-4a12-8001-000000000009".into(),
                 line_id: line.into(),
@@ -948,6 +974,7 @@ mod tests {
                 ply,
                 movement: movement.into(),
             };
+            input.preview = Some(input.preview_basis(&input.prepare(&read, &|| Ok(()))?));
             let command = input.command_id();
             assert!(matches!(
                 writer.foreground(move |db| submit(db, input, true)).await?,
@@ -1129,6 +1156,9 @@ mod tests {
             None,
         )?;
         let input = update(&db, &root)?;
+        let mut previewed = input.clone();
+        previewed.preview = Some(previewed.preview_basis(&previewed.prepare(&db, &|| Ok(()))?));
+        assert!(previewed.prepare(&db, &|| Ok(())).is_ok());
         let command = stage_first(&mut db, &input)?;
         let plan = catalog::prepare_opening(&catalog::OpeningInput {
             name: "An import in progress".into(),
@@ -1143,6 +1173,10 @@ mod tests {
         let prefix = card.id(&root);
         catalog::insert_reply_payload(&db, &plan.name, &plan.color, &root, &prefix, card, false)?;
         assert_eq!(opening_replacement::revision(&db, &root)?, input.revision);
+        assert!(matches!(
+            previewed.prepare(&db, &|| Ok(())).err().and_then(|error| error.downcast().ok()),
+            Some(Rejected::Stale)
+        ));
         drop(db);
         let writer = Writer::start(Database::init(&path)?, None)?;
         assert!(run_worker(path.clone(), writer).await?);

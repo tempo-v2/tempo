@@ -488,7 +488,6 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
   gap: 0.25rem;
 }
 
-.line-move-review { margin-block: 1rem; }
 .line-review-table { overflow-x: auto; }
 .line-review-table table { width: 100%; border-collapse: collapse; text-align: left; }
 .line-review-table :is(th, td) { padding: .4rem .55rem; border-bottom: 1px solid var(--divider); }
@@ -559,3 +558,9 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
   block-size: auto;
   filter: drop-shadow(0 1px 2px #0008);
 }
+
+.opening-workspace-controls { margin-top: .5rem; }
+.opening-nearby { margin-block: .75rem; }
+.opening-nearby-results { display: flex; flex-wrap: wrap; gap: .35rem; padding: 0; list-style: none; }
+.opening-nearby-results [aria-pressed="true"] { outline: 2px solid currentColor; }
+.opening-analysis td details { max-width: 14rem; white-space: normal; }

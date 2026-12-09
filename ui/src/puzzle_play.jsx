@@ -6,7 +6,7 @@ import { Chess } from "chess.js";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { commandAttempt } from "./api.js";
-import { ChessBoard, play, position } from "./board.jsx";
+import { MoveSteps, stepBoard, ChessBoard, play, position } from "./board.jsx";
 import { isMove, SavedStudyDecision } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
 import { nextPuzzleCommand, preparePuzzleCommandImport, resolvePuzzleCommand, savedPuzzleStart, savePuzzleCommand } from "./puzzle-journal.js";
@@ -305,6 +305,7 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
   const board = <ChessBoard game={shownGame} orientation={view.color}
     badges={showAnnotations ? boardGlyphs(shownMove, shownGame, annotations?.move) : null}
     legal={view.legal} identity={`${scope}/${view.dataset}/${view.play}/${view.step}`}
+    onReplayKey={reviewMove && ((event, shifted) => stepBoard(event, setCursor, cursor, view.solution.moves.length - 1, shifted))}
     lastMove={shownMove} shapes={cursor === null ? [...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])] : []}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={finished ? undefined : move} locked={blocked || pending || Boolean(issue)} retainMoveOnLock={pending} />;
@@ -326,9 +327,8 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
         {retryControl}
       </div>}
     {reviewMove && <div className="controls" aria-label="Solution review">
-      <button disabled={cursor === 0} onClick={() => setCursor(cursor - 1)}>Previous move</button>
+      <MoveSteps ply={cursor} end={view.solution.moves.length - 1} seek={setCursor} />
       <span>{reviewMove.san}</span>
-      <button disabled={cursor + 1 === view.solution.moves.length} onClick={() => setCursor(cursor + 1)}>Next move</button>
       <button onClick={() => setReview(null)}>Close review</button>
     </div>}
     {submittedGlyphs.length > 0 &&
