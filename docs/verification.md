@@ -57,7 +57,10 @@ Managed qualification verifies the sealed package, rehearses a
 migration from the currently installed database, compares retained data
 and confirms clean stop. Archived replay suites are retired.
 
-For active Study, keep all 64 squares and both coordinate labels visible
-together on entry and after the heading changes. On short screens, fit the
-board to the available height or align it into view when the heading consumes
-that space. Let users scroll to navigation and details.
+For active Study, keep all 64 squares and the inset rank and file labels
+visible together. On phones the board sits below the app header and the
+Study controls and feedback scroll independently. Verify in portrait and short
+landscape that counts, notices, Add more and transitions between opening and
+tactic cards leave the board in place. Check that rotation and keyboard entry
+still fit the whole board. In Settings, toggle Dark mode and reload both
+browser entry points to check that each origin keeps its saved preference.
