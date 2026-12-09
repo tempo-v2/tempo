@@ -47,6 +47,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::regular_daily_work_precedes_large_captured_and_game_backlogs
     check_boundary daily_store::tests::unavailable_opening_work_leaves_personal_backlogs_available
     check_boundary preview_tests::study_next_serves_personal_tactics_when_opening_witness_is_unavailable
+    check_boundary review::tests::unavailable_group_member_keeps_the_first_opening_issuable
     check_boundary daily_store::tests::saturated_pending_counts_report_lower_bounds_without_scanning_the_suffix
     check_boundary daily_store::order::tests::bounded_window_refills_without_returning_false_empty
     check_boundary daily_store::order::tests::immediate_and_ordinary_planning_skip_unrelated_catalog_growth

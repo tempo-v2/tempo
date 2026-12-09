@@ -327,66 +327,108 @@ fn next_with_source(
     let NextState::Select = study_store::begin_next(&tx, &input)? else {
         return study_store::current(&tx);
     };
-    tx.execute_batch("SAVEPOINT hydrate_selection")?;
-    let selection = match source {
-        Some(source) => queue_store::select_tactic(&tx, now, source),
-        None => queue_store::select(&tx, now),
-    };
-    let selected = match selection {
-        Err(error) if error.is::<queue_store::RecoveredQueueSelection>() => {
-            tx.execute_batch("RELEASE hydrate_selection")?;
-            tx.commit()?;
-            return Err(Preparing.into());
-        }
-        result => result?,
-    };
-    let view = match selected {
-        Some(target) if target.kind == "opening" => {
-            study_store::issue(&tx, None)?;
-            let pass = target.opening_pass.map(|pass| opening_line::PassContent {
-                line: pass.line,
-                version: pass.version,
-                route: pass.route,
-                targets: pass.targets,
-            });
-            let started = opening_line::start_pass(
-                &tx,
-                &target.card,
-                target.work,
-                now,
-                Some(pass.ok_or(Preparing)?),
-            );
-            match started {
-                Ok(view) => Some(view),
-                Err(error) if error.is::<opening_line::ContextUnavailable>() => {
-                    tx.execute_batch("ROLLBACK TO hydrate_selection; RELEASE hydrate_selection")?;
-                    if queue_store::defer_opening_head(&tx, &target.card, now)? {
-                        tx.commit()?;
-                        return Err(Preparing.into());
-                    }
-                    return Err(error);
-                }
-                Err(error) => return Err(error),
+    let mut singleton = None::<String>;
+    loop {
+        tx.execute_batch("SAVEPOINT hydrate_selection")?;
+        let selection = match (singleton.as_deref(), source) {
+            (Some(card), _) => queue_store::select_without_group(&tx, now, card),
+            (None, Some(source)) => queue_store::select_tactic(&tx, now, source),
+            (None, None) => queue_store::select(&tx, now),
+        };
+        let selected = match selection {
+            Err(error) if error.is::<queue_store::RecoveredQueueSelection>() => {
+                tx.execute_batch("RELEASE hydrate_selection")?;
+                tx.commit()?;
+                return Err(Preparing.into());
             }
-        }
-        Some(target) => {
-            study_store::issue(&tx, Some((&target.card, &target.kind)))?;
-            study_store::bind_work(&tx, target.work)?;
-            study_store::current(&tx)?
-        }
-        None => {
-            study_store::issue(&tx, None)?;
-            None
-        }
-    };
-    tx.execute_batch("RELEASE hydrate_selection")?;
-    tx.commit()?;
-    Ok(view)
+            result => result?,
+        };
+        let view = match selected {
+            Some(target) if target.kind == "opening" => {
+                study_store::issue(&tx, None)?;
+                let pass = target.opening_pass.ok_or(Preparing)?;
+                let grouped = pass.targets.len() > 1;
+                let content = opening_line::PassContent {
+                    line: pass.line,
+                    version: pass.version,
+                    route: pass.route,
+                    targets: pass.targets,
+                };
+                match opening_line::start_pass(&tx, &target.card, target.work, now, Some(content)) {
+                    Ok(view) => Some(view),
+                    Err(error) if error.is::<opening_line::ContextUnavailable>() => {
+                        tx.execute_batch("ROLLBACK TO hydrate_selection; RELEASE hydrate_selection")?;
+                        if grouped && singleton.is_none() {
+                            singleton = Some(target.card);
+                            continue;
+                        }
+                        if queue_store::defer_opening_head(&tx, &target.card, now)? {
+                            tx.commit()?;
+                            return Err(Preparing.into());
+                        }
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Some(target) => {
+                study_store::issue(&tx, Some((&target.card, &target.kind)))?;
+                study_store::bind_work(&tx, target.work)?;
+                study_store::current(&tx)?
+            }
+            None if singleton.is_some() => return Err(opening_line::ContextUnavailable.into()),
+            None => {
+                study_store::issue(&tx, None)?;
+                None
+            }
+        };
+        tx.execute_batch("RELEASE hydrate_selection")?;
+        tx.commit()?;
+        return Ok(view);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
+
+    #[test]
+    fn unavailable_group_member_keeps_the_first_opening_issuable() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = db::Database::init(&directory.path().join("group.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let plan = crate::catalog::prepare_opening(&crate::catalog::OpeningInput {
+            name: "Two scheduled opening moves".into(),
+            color: "white".into(),
+            start_at: 0,
+            route: chess::Route {
+                fen: chess::fen(&chess::position("")?),
+                moves: ["e2e4", "e7e5", "g1f3"].map(str::to_owned).to_vec(),
+            },
+        })?;
+        crate::catalog::apply_opening(&db, &plan, None, false)?;
+        db.execute(
+            "INSERT INTO learning SELECT id,1,1,?1,?1+CASE WHEN json_extract(answers,'$[0]')='e2e4' THEN 0 ELSE 1 END FROM cards",
+            [now - 86_400],
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let day = daily_store::day_at(now)?;
+        let head = daily_store::order::head(&db, &day)?.expect("prepared opening");
+        let pass: crate::daily_store::opening_pass::Pass =
+            serde_json::from_str(head.opening_pass.as_deref().context("missing authored pass")?)?;
+        assert_eq!(pass.members.len(), 2, "fixture must issue a grouped opening initially");
+        db.execute("UPDATE cards SET fen='invalid' WHERE id=?1", [&pass.members[1].card])?;
+
+        let view = next_at(&mut db, Next { after: None, dataset: None }, now)?
+            .context("the independently valid first opening can issue")?;
+        assert_eq!(view.kind, "opening");
+        assert_eq!(study_store::test_attempt_card(&db, view.attempt)?, head.card);
+        assert_eq!(db.query_row("SELECT count(*) FROM queue_issued", [], |row| row.get::<_, u32>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM study_order_route_defer", [], |row| row.get::<_, u32>(0))?, 0);
+        Ok(())
+    }
 
     #[test]
     fn issued_branch_finishes_only_at_its_payoff_and_replays() -> Result<()> {
