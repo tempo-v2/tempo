@@ -6,10 +6,11 @@ import { useNotifications } from "./notifications.jsx";
 
 const labels = { chesscom: "Chess.com", lichess: "Lichess" };
 
-export function Settings({ sounds, pieceGlide, openingPlayback, openExplorer, onBackToOpenings }) {
+export function Settings({ appearance, sounds, pieceGlide, openingPlayback, openExplorer, onBackToOpenings }) {
   const soundEnabled = useSyncExternalStore(sounds.subscribe, sounds.getEnabled);
   return <section className="settings-page"><h1>Settings</h1>
     {onBackToOpenings && <button type="button" onClick={onBackToOpenings}>Back to opening analysis</button>}
+    <AppearanceSetting appearance={appearance} />
     <label className="settings-toggle">
       <input type="checkbox" checked={soundEnabled} onChange={(event) => sounds.setEnabled(event.target.checked)} />
       Board sounds
@@ -19,6 +20,27 @@ export function Settings({ sounds, pieceGlide, openingPlayback, openExplorer, on
     <ExplorerSettings focus={openExplorer} />
     <InstallationSettings openingPlayback={openingPlayback} />
   </section>;
+}
+
+function AppearanceSetting({ appearance }) {
+  const theme = useSyncExternalStore(appearance.subscribe, appearance.get);
+  const [error, setError] = useState("");
+  const errorId = React.useId();
+  return <>
+    <label className="settings-toggle">
+      <input type="checkbox" checked={theme === "dark"} aria-describedby={error ? errorId : undefined}
+        onChange={event => {
+          try {
+            appearance.save(event.target.checked ? "dark" : "light");
+            setError("");
+          } catch (failure) {
+            setError(failure.message);
+          }
+        }} />
+      Dark mode
+    </label>
+    {error && <p id={errorId} className="error" role="alert">{error}</p>}
+  </>;
 }
 
 function ExplorerSettings({ focus }) {
