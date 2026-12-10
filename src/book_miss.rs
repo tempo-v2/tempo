@@ -1428,6 +1428,44 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn ordinary_teach_keeps_bounded_work_with_historical_priority_receipts() -> Result<()> {
+        use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+        let mut work = Vec::new();
+        for rows in [0, 12_000] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("priority-history.sqlite3");
+            let mut db = db::Database::init(&path)?;
+            let now = Utc::now().timestamp();
+            let cards = study_fixture(&mut db, now, 20)?;
+            let epoch = crate::opening_catalog::reply_epoch(&db, &cards[0])?.context("reply epoch")?;
+            if rows > 0 {
+                db.execute(
+                    "WITH RECURSIVE history(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM history WHERE id<?1)
+                     INSERT INTO opening_priority(target,reply_epoch,state) SELECT ?2,?3,'fulfilled' FROM history",
+                    (rows, &cards[0], epoch),
+                )?;
+            }
+            crate::opening_priority::join(&db, &cards[0], epoch)?;
+            crate::daily_store::prepare_test_day(&mut db, now)?;
+            let view = next_opening(&mut db, now)?;
+            assert_eq!(view["opening"]["guide"], "e2e4");
+            let steps = Arc::new(AtomicU64::new(0));
+            let meter = steps.clone();
+            db.progress_handler(100, Some(move || {
+                meter.fetch_add(100, Ordering::Relaxed);
+                false
+            }));
+            let accepted = study_command(&mut db, now, &view, json!({"kind":"play","movement":"e2e4"}))?;
+            db.progress_handler(0, None::<fn() -> bool>);
+            assert_eq!(accepted["opening"]["phase"], "complete");
+            assert_eq!(db.query_row("SELECT count(*) FROM opening_priority_introduction", [], |r| r.get::<_, i64>(0))?, 1);
+            work.push(steps.load(Ordering::Relaxed));
+        }
+        assert!(work[1] <= work[0] + 200, "unrelated priority history increased Teach VM work: {work:?}");
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn retained_forward_preview_is_verified_on_upgrade_and_stale_route_leaves_study_available() -> Result<()> {
         let directory = tempfile::tempdir()?;

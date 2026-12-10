@@ -201,14 +201,10 @@ pub fn preview_status(db: &Connection, card: &str, reply_epoch: i64) -> Result<V
 
 pub fn note_introduction(db: &Connection, card: &str) -> Result<()> {
     db.execute(
-        &format!(
-            "INSERT OR IGNORE INTO opening_priority_introduction
+        "INSERT OR IGNORE INTO opening_priority_introduction
          SELECT p.card_id,c.authoring,c.introduction_reset,p.schedule_version
          FROM prepared_queue p CROSS JOIN daily_clock c
-         WHERE p.card_id=?1 AND EXISTS(
-           SELECT id FROM opening_priority ordinary WHERE state IN {ACTIVE}
-           AND NOT EXISTS(SELECT 1 FROM opening_game_goals game WHERE game.id=ordinary.id))"
-        ),
+         WHERE p.card_id=?1 AND EXISTS(SELECT id FROM ordinary_opening_active_goals)",
         [card],
     )?;
     Ok(())

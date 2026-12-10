@@ -153,6 +153,9 @@ impl Database {
             "CREATE TEMP VIEW opening_game_goals AS
                SELECT NULL AS id,NULL AS target,NULL AS reply_epoch,NULL AS game_generation,
                       NULL AS game_prefix,NULL AS game_after WHERE 0;
+             CREATE TEMP VIEW ordinary_opening_active_goals AS
+               SELECT id FROM opening_priority INDEXED BY opening_priority_sequence
+               WHERE state IN ('preparing','pending','blocked');
              CREATE TEMP TABLE opening_game_lease(singleton INTEGER PRIMARY KEY,work INTEGER,goal INTEGER,
                  generation INTEGER,introduction INTEGER);
              CREATE TEMP TABLE study_order_game_scan(singleton INTEGER PRIMARY KEY,day TEXT,

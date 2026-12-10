@@ -11,6 +11,10 @@ WHERE game_line IS NULL AND reply_epoch>=0 AND state IN ('preparing','pending','
 DROP INDEX opening_priority_sequence;
 CREATE INDEX opening_priority_sequence ON opening_priority(id)
 WHERE game_line IS NULL AND state IN ('preparing','pending','blocked');
+CREATE VIEW ordinary_opening_active_goals AS
+SELECT id FROM opening_priority INDEXED BY opening_priority_sequence
+WHERE game_line IS NULL AND state IN ('preparing','pending','blocked');
+
 CREATE INDEX opening_game_priority_sequence ON opening_priority(id)
 WHERE game_line IS NOT NULL AND state='preparing';
 CREATE UNIQUE INDEX opening_game_priority_route ON opening_priority(target,reply_epoch,game_line,game_prefix)
