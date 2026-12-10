@@ -1,6 +1,6 @@
 //! Store capabilities for the interactive Study surface.
 //! Bind each route to one addressed operation before passing it to the handler.
-pub(crate) use super::{Command, Query};
+pub(crate) use super::{Command, Query, StudyCommand};
 use crate::study::{AcceptedView, AnswerIntentV1, Next, Review};
 use crate::study_store;
 use crate::{daily_store, full_line, opening_line, optional_read, review, writer::Writer};
@@ -9,8 +9,8 @@ use std::path::PathBuf;
 
 pub(crate) fn next(
     writer: Writer,
-) -> Command<(Next, Option<crate::queue_store::TacticSource>), Option<Review>> {
-    Command {
+) -> StudyCommand<(Next, Option<crate::queue_store::TacticSource>), Option<Review>> {
+    StudyCommand {
         writer,
         apply: review::next_requested,
     }
@@ -51,22 +51,22 @@ pub(crate) fn opening_focus_unseen(
     }
 }
 
-pub(crate) fn answer(writer: Writer) -> Command<AnswerIntentV1, AcceptedView> {
-    Command {
+pub(crate) fn answer(writer: Writer) -> StudyCommand<AnswerIntentV1, AcceptedView> {
+    StudyCommand {
         writer,
         apply: review::answer,
     }
 }
 
-pub(crate) fn opening_line(writer: Writer) -> Command<opening_line::Command, Value> {
-    Command {
+pub(crate) fn opening_line(writer: Writer) -> StudyCommand<opening_line::Command, Value> {
+    StudyCommand {
         writer,
         apply: review::opening_command,
     }
 }
 
-pub(crate) fn puzzle_move(writer: Writer) -> Command<full_line::Move, full_line::MoveReply> {
-    Command {
+pub(crate) fn puzzle_move(writer: Writer) -> StudyCommand<full_line::Move, full_line::MoveReply> {
+    StudyCommand {
         writer,
         apply: |db, input| review::move_full_line(db, input, review::FullLineSurface::Study),
     }

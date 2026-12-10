@@ -1284,13 +1284,14 @@ mod tests {
         review::answer(&mut db, study::AnswerIntentV1 {
             dataset: dataset.clone(), attempt: next.attempt, action: study::AnswerAction::Play("d2d4".into()),
         })?;
+        daily_store::game_openings::prepare_test(&mut db, now)?;
         let resumed = review::next_at(&mut db, study::Next { after: Some(next.attempt), dataset: Some(dataset) }, now)?;
         assert_eq!(serde_json::to_value(resumed)?["opening"]["guide"], "e2e4");
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn game_priority_replaces_an_unissued_ordinary_group_member() -> Result<()> {
+    async fn published_game_priority_can_replace_an_unissued_ordinary_group_member() -> Result<()> {
         use crate::{daily_store, learning::Rating};
         for publish_before_advance in [false, true] {
             let directory = tempfile::tempdir()?;
@@ -1323,6 +1324,12 @@ mod tests {
             }
             let context = study_command(&mut db, now, &accepted, json!({"kind":"advance"}))?;
             let displaced = play_parent(&mut db, now, &context, "g1f3", "recall")?;
+            if !publish_before_advance {
+                assert_eq!(displaced["opening"]["role"], "teach");
+                assert_eq!(displaced["opening"]["guide"], "f1c4");
+                assert_eq!(db.query_row("SELECT count(*) FROM opening_game_lease", [], |r| r.get::<_, i64>(0))?, 0);
+                continue;
+            }
             assert_eq!(displaced["opening"]["phase"], "changed");
             study_command(&mut db, now, &displaced, json!({"kind":"leave"}))?;
             daily_store::prepare_test_day(&mut db, now)?;
@@ -1359,14 +1366,15 @@ mod tests {
         )?;
         db.execute("UPDATE study_order_state SET basis=NULL", [])?;
         daily_store::order::prepare_test(&mut db, now)?;
+        daily_store::game_openings::prepare_test(&mut db, now)?;
         let next = next_opening(&mut db, now)?;
         assert_eq!(next["opening"]["guide"], "d2d4");
         Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn paginated_game_priority_fences_regular_opening_intake() -> Result<()> {
-        use crate::{catalog, chess, daily_store, opening_catalog, review, study};
+    async fn paginated_game_priority_leaves_regular_opening_available() -> Result<()> {
+        use crate::{catalog, chess, daily_store, opening_catalog};
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("priority-pages.sqlite3");
         let mut db = db::Database::init(&path)?;
@@ -1386,13 +1394,19 @@ mod tests {
         imported_game(&db, now, "Bb5")?;
         recover_forward(&path)?;
         daily_store::prepare_test_day(&mut db, now)?;
-        let next = review::next_at(&mut db, study::Next { after: None, dataset: None }, now);
-        assert!(matches!(next, Err(error) if error.is::<daily_store::Preparing>()));
-        assert_eq!(db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get::<_, i64>(0))?, 0);
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: rusqlite::hooks::AuthContext<'_>| {
+            use rusqlite::hooks::{AuthAction, Authorization};
+            match event.action {
+                AuthAction::Read { table_name: "opening_game_goals" | "study_order_game_scan", .. } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }
+        }));
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
         daily_store::order::prepare_test(&mut db, now)?;
         let next = next_opening(&mut db, now)?;
-        assert_eq!(next["opening"]["guide"], "e2e4");
-        assert_eq!(db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(next["opening"]["guide"], "d2d4");
+        assert_eq!(db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get::<_, i64>(0))?, 1);
         Ok(())
     }
 
@@ -1468,7 +1482,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn ordinary_active_lease_wakes_waiting_game_priority_on_release() -> Result<()> {
-        use crate::{daily_store, learning::Rating, review, study};
+        use crate::{daily_store, learning::Rating, review};
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("active-ordinary.sqlite3");
         let mut db = db::Database::init(&path)?;
@@ -1489,9 +1503,9 @@ mod tests {
                 line: format!("retired-after-wait-{index}"), root: root.clone(), moves: vec!["e2e4".into()],
             })?;
         }
-        daily_store::order::prepare_test(&mut db, now)?;
+        daily_store::game_openings::prepare_test(&mut db, now)?;
         assert!(db.query_row("SELECT after_goal>0 FROM study_order_game_scan", [], |r| r.get::<_, bool>(0))?);
-        daily_store::order::prepare_test(&mut db, now)?;
+        daily_store::game_openings::prepare_test(&mut db, now)?;
         assert_eq!(
             db.query_row("SELECT waiting_work FROM study_order_game_scan", [], |r| r.get::<_, i64>(0))?,
             work,
@@ -1499,15 +1513,8 @@ mod tests {
         assert_eq!(next_opening(&mut db, now)?["opening"]["run"], current["opening"]["run"]);
         let accepted = study_command(&mut db, now, &current, json!({"kind":"play","movement":"e2e4"}))?;
         study_command(&mut db, now, &accepted, json!({"kind":"leave"}))?;
-        let next = review::next_at(&mut db, study::Next { after: None, dataset: None }, now);
-        assert!(matches!(next, Err(error) if error.is::<daily_store::Preparing>()));
         daily_store::order::prepare_test(&mut db, now)?;
-        assert!(daily_store::game_openings::publish_scan(
-            &db, &daily_store::day_at(now)?, None, Some(work),
-        )?);
-        let next = review::next_at(&mut db, study::Next { after: None, dataset: None }, now);
-        assert!(matches!(next, Err(error) if error.is::<daily_store::Preparing>()));
-        daily_store::order::prepare_test(&mut db, now)?;
+        daily_store::game_openings::prepare_test(&mut db, now)?;
         let next = next_opening(&mut db, now)?;
         assert_ne!(next["opening"]["run"], current["opening"]["run"]);
         assert_eq!(next["opening"]["role"], "scheduled");

@@ -49,6 +49,18 @@ impl<Input: Send + 'static, Output: Send + 'static> Command<Input, Output> {
     }
 }
 
+pub(crate) struct StudyCommand<Input, Output> {
+    writer: Writer,
+    apply: fn(&mut Connection, Input) -> Result<Output>,
+}
+
+impl<Input: Send + 'static, Output: Send + 'static> StudyCommand<Input, Output> {
+    pub(crate) async fn execute(&self, input: Input) -> Result<Output> {
+        let apply = self.apply;
+        self.writer.study(move |db| apply(db, input)).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

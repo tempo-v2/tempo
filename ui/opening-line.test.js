@@ -305,7 +305,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assert.equal(button("Reveal answer"), undefined);
           assertNoActiveCount();
           await move(["ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
-          await until(() => trace.next.length === 1 && button("Retry"),
+          await until(() => trace.next.length === 1 && button("Retry next card"),
             "accepted Teach and Leave lead to the interrupted Next");
           assert.match(document.querySelector("main").textContent, /selection timed out/i);
           assert.equal(trace.commands.length, steps.length);
@@ -318,7 +318,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               ? [intent, intent] : [intent]);
           assert.deepEqual(trace.posted, deliveries);
           const beforeNextRetry = trace.posted.length;
-          await act(async () => click("Retry"));
+          await act(async () => click("Retry next card"));
           await until(() => trace.next.length === 2 && !globalThis.openingJournal.leave,
             "retry Next and finish the opening handoff");
           assert.equal(trace.posted.length, beforeNextRetry, "known answers and Leave are never resent for a failed Next");
@@ -433,19 +433,20 @@ test("mounted Study delivers the same opening commands and effects for every tit
       assert.match(main.textContent, /Good/);
       noPreparationRetry();
       await act(async () => render("ready"));
-      await until(() => button("Reveal answer"), "the one automatic retry continues after the overlay closes");
+      await until(() => button("Reveal answer"), "the retry continues after the overlay closes");
       assert.equal(deliveries, 2);
 
       deliveries = 0;
-      preparingDeliveries = 3;
+      preparingDeliveries = 4;
       deferFirstNext = null;
       await act(async () => render("unavailable"));
-      await until(unavailable, "a second preparation failure becomes an unavailable result");
-      await act(() => new Promise(resolve => setTimeout(resolve, 350)));
-      assert.equal(deliveries, 2, "the terminal result does not restart selection");
+      await until(unavailable, "three failed retries keep the accepted result and offer manual recovery", 350);
+      assert.equal(deliveries, 4, "the terminal result does not restart selection");
       assert.match(main.textContent, /Good/);
       assert.doesNotMatch(main.textContent, /No study cards/);
-      noPreparationRetry();
+      await act(async () => click("Retry next card"));
+      await until(() => button("Reveal answer"), "manual recovery sends only the same Next");
+      assert.equal(deliveries, 5);
 
       deliveries = 0;
       deferFirstNext = Promise.withResolvers();
@@ -456,11 +457,11 @@ test("mounted Study delivers the same opening commands and effects for every tit
       const clock = t.mock.method(performance, "now", () => now);
       try {
         await act(async () => deferFirstNext.resolve());
-        now += 2_000;
+        now += 3_500;
         await act(async () => render("expiry"));
         await until(unavailable, "the covered retry expires without another request");
         assert.equal(deliveries, 1, "uncovering cannot start a new automatic retry window");
-        noPreparationRetry();
+        assert.ok(button("Retry next card"));
       } finally {
         clock.mock.restore();
       }

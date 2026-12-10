@@ -464,7 +464,11 @@ fn resumable_selection(db: &Connection, now: i64) -> Result<Option<Selected>> {
     Err(RecoveredQueueSelection.into())
 }
 
-pub(crate) fn defer_opening_head(db: &Connection, card: &str, now: i64) -> Result<bool> {
+pub(crate) use daily_store::order::DeferredHead;
+
+pub(crate) fn defer_opening_head(
+    db: &Connection, card: &str, now: i64,
+) -> Result<DeferredHead> {
     daily_store::order::defer_route(db, &daily_store::day_at(now)?, card)
 }
 
@@ -507,66 +511,91 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
         db.execute("DELETE FROM queue_issued", [])?;
         anyhow::ensure!(prepared(db)?, Preparing);
         let key = daily_store::day_at(now)?;
-        let Some(entry) = daily_store::order::head(db, &key)? else {
-            return Ok(None);
-        };
-        if let Some(card) = singleton {
-            anyhow::ensure!(entry.kind == "opening" && entry.card == card, Preparing);
-        }
-        if let Some(data) = &entry.opening_pass {
-            let mut pass: opening_pass::Pass = serde_json::from_str(data)?;
-            let single_data = if singleton.is_some() {
-                anyhow::ensure!(pass.members.first().is_some_and(|member| member.matches(&entry)), Preparing);
-                pass.retain_first(&entry.card)?;
-                Some(serde_json::to_string(&pass)?)
-            } else {
-                None
+        loop {
+            let Some(entry) = daily_store::order::head(db, &key)? else {
+                return Ok(None);
             };
-            let data = single_data.as_deref().unwrap_or(data);
-            let single = pass.members.len() == 1 && pass.focus.is_none()
-                && pass.members[0].game.is_none();
-            let selected = if single {
-                daily_store::commit_slot(db, &entry.card, now)?;
-                let selected = issue(db, &entry, now, None, false)?;
-                daily_store::order::advance(db, &key, &entry)?;
-                Some(selected)
-            } else {
-                match pass.members.first() {
-                    Some(first) => issue_pass_member(
-                        db,
-                        &key,
-                        first,
-                        now,
-                        pass.exhausted_focus_repeat && pass.members.len() == 1,
-                        pass.focus.as_deref(),
-                    )?,
-                    None => None,
+            if let Some(card) = singleton {
+                anyhow::ensure!(entry.kind == "opening" && entry.card == card, Preparing);
+            }
+            if let Some(data) = &entry.opening_pass {
+                let mut pass: opening_pass::Pass = match serde_json::from_str(data) {
+                    Ok(pass) => pass,
+                    Err(_) if entry.ordinal == daily_store::order::GAME_ORDINAL => {
+                        daily_store::order::discard_game_entry(db, &entry)?;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                if entry.ordinal == daily_store::order::GAME_ORDINAL
+                    && !pass.members.first().is_some_and(|member| {
+                        member.game.is_some() && member.matches(&entry)
+                    })
+                {
+                    daily_store::order::discard_game_entry(db, &entry)?;
+                    continue;
                 }
-            };
-            let Some(mut selected) = selected else {
+                let single_data = if singleton.is_some() {
+                    anyhow::ensure!(pass.members.first().is_some_and(|member| member.matches(&entry)), Preparing);
+                    pass.retain_first(&entry.card)?;
+                    Some(serde_json::to_string(&pass)?)
+                } else {
+                    None
+                };
+                let data = single_data.as_deref().unwrap_or(data);
+                let single = pass.members.len() == 1 && pass.focus.is_none()
+                    && pass.members[0].game.is_none();
+                let selected = if single {
+                    daily_store::commit_slot(db, &entry.card, now)?;
+                    let selected = issue(db, &entry, now, None, false)?;
+                    daily_store::order::advance(db, &key, &entry)?;
+                    Some(selected)
+                } else {
+                    match pass.members.first() {
+                        Some(first) => issue_pass_member(
+                            db,
+                            &key,
+                            first,
+                            now,
+                            pass.exhausted_focus_repeat && pass.members.len() == 1,
+                            pass.focus.as_deref(),
+                        )?,
+                        None => None,
+                    }
+                };
+                let Some(mut selected) = selected else {
+                    if entry.ordinal == daily_store::order::GAME_ORDINAL {
+                        daily_store::order::discard_game_entry(db, &entry)?;
+                        continue;
+                    }
+                    rejected_head = Some(entry);
+                    return Err(Preparing.into());
+                };
+                db.execute(
+                    "INSERT INTO queue_opening_pass VALUES(1,?1,?2,?3,1)
+                     ON CONFLICT(singleton) DO UPDATE SET day=excluded.day,work=excluded.work,
+                       plan=excluded.plan,cursor=excluded.cursor",
+                    (&key, selected.work, data),
+                )?;
+                if !single {
+                    daily_store::order::advance(db, &key, &entry)?;
+                }
+                selected.opening_pass = Some(pass.into());
+                return Ok(Some(selected));
+            }
+            if entry.ordinal == daily_store::order::GAME_ORDINAL {
+                daily_store::order::discard_game_entry(db, &entry)?;
+                continue;
+            }
+            if entry.kind == "opening" {
                 rejected_head = Some(entry);
                 return Err(Preparing.into());
-            };
-            db.execute(
-                "INSERT INTO queue_opening_pass VALUES(1,?1,?2,?3,1)
-                 ON CONFLICT(singleton) DO UPDATE SET day=excluded.day,work=excluded.work,
-                   plan=excluded.plan,cursor=excluded.cursor",
-                (&key, selected.work, data),
-            )?;
-            if !single {
-                daily_store::order::advance(db, &key, &entry)?;
             }
-            selected.opening_pass = Some(pass.into());
+            daily_store::commit_slot(db, &entry.card, now)?;
+            let selected = issue(db, &entry, now, None, false)?;
+            daily_store::order::advance(db, &key, &entry)?;
             return Ok(Some(selected));
         }
-        if entry.kind == "opening" {
-            rejected_head = Some(entry);
-            return Err(Preparing.into());
-        }
-        daily_store::commit_slot(db, &entry.card, now)?;
-        let selected = issue(db, &entry, now, None, false)?;
-        daily_store::order::advance(db, &key, &entry)?;
-        Ok(Some(selected))
     })();
     match selected {
         Ok(selected) => {
@@ -839,9 +868,6 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
             let mut game = false;
             if kind == "opening" {
                 game = daily_store::game_openings::finish(db, work, &card, completed)?;
-                if !game {
-                    daily_store::game_openings::wake_after_ordinary_lease(db, work)?;
-                }
             }
             (!game && !completed).then_some((kind, card))
         } else {
@@ -1295,8 +1321,7 @@ mod tests {
                 }
                 "current_opening_catalog_reply" => column_name == "card",
                 // These are private Queue records. Carryover and counts use
-                // only the lease's identity and quota distinction. Preparing
-                // the next offer can read the indexed goal-presence view.
+                // only the lease's identity and quota distinction.
                 "opening_game_lease" => match operation {
                     QueueOperation::Prepare | QueueOperation::Summary => {
                         matches!(column_name, "work" | "introduction")
@@ -1305,22 +1330,8 @@ mod tests {
                         matches!(column_name, "singleton" | "work" | "goal" | "generation" | "introduction")
                     }
                 },
-                "opening_game_goals" => {
-                    matches!(operation, QueueOperation::Prepare) && column_name == "id"
-                }
-                "opening_priority" => {
-                    matches!(operation, QueueOperation::Prepare)
-                        && event.accessor == Some("opening_game_goals")
-                        && matches!(
-                            column_name, "id" | "game_after" | "game_generation" | "game_line"
-                                | "game_prefix" | "reply_epoch" | "state" | "target"
-                        )
-                }
-                "study_order_game_scan" => match operation {
-                    QueueOperation::Prepare => column_name == "singleton",
-                    QueueOperation::Address => matches!(column_name, "singleton" | "waiting_work"),
-                    QueueOperation::Summary => false,
-                },
+                "opening_priority" => matches!(operation, QueueOperation::Address)
+                    && matches!(column_name, "id" | "game_generation" | "state" | "target"),
                 "forecast_claim" => {
                     matches!(operation, QueueOperation::Prepare) && column_name == "day"
                 }
@@ -1390,8 +1401,6 @@ mod tests {
                 ),
                 QueueOperation::Summary => false,
             },
-            Update { table_name: "study_order_game_scan", column_name: "waiting_work" }
-                if matches!(operation, QueueOperation::Address) => true,
             Update { table_name, .. } => match operation {
                 QueueOperation::Prepare => matches!(
                     table_name,
@@ -1420,12 +1429,12 @@ mod tests {
                     matches!(
                         table_name,
                         "daily_due" | "daily_due_size" | "daily_new"
-                        | "study_order_game_scan" | "study_order_witness_progress"
+                        | "study_order_witness_progress"
                     )
                 }
                 QueueOperation::Address => matches!(
                     table_name,
-                    "daily_due" | "daily_due_size" | "queue_issued" | "queue_pending"
+                    "daily_due" | "daily_due_size" | "queue_issued" | "queue_pending" | "study_order_entry"
                 ),
                 QueueOperation::Summary => false,
             },
@@ -1550,7 +1559,7 @@ mod tests {
             ),
             Delete { table_name } => matches!(
                 table_name,
-                "daily_due" | "daily_due_size" | "queue_issued" | "queue_pending"
+                "daily_due" | "daily_due_size" | "queue_issued" | "queue_pending" | "study_order_entry"
             ),
             Insert {
                 table_name: "queue_issued",

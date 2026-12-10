@@ -43,6 +43,7 @@ case "${1:-develop}" in
     check_boundary opening_edit::tests::route_edit_stops_during_saved_route_validation
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
+    check_boundary daily_store::tests::first_game_tactic_answer_keeps_its_prepared_successor
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation
     check_boundary daily_store::tests::regular_daily_work_precedes_large_captured_and_game_backlogs
     check_boundary daily_store::tests::unavailable_opening_work_leaves_personal_backlogs_available
@@ -150,9 +151,9 @@ case "${1:-develop}" in
     check_boundary book_miss::tests::game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart
     check_boundary book_miss::tests::focused_game_review_keeps_existing_retry_and_scopes_a_new_one
     check_boundary book_miss::tests::leaving_game_work_yields_to_another_actual_selection
-    check_boundary book_miss::tests::game_priority_replaces_an_unissued_ordinary_group_member
+    check_boundary book_miss::tests::published_game_priority_can_replace_an_unissued_ordinary_group_member
     check_boundary book_miss::tests::malformed_game_route_leaves_a_later_goal_issuable
-    check_boundary book_miss::tests::paginated_game_priority_fences_regular_opening_intake
+    check_boundary book_miss::tests::paginated_game_priority_leaves_regular_opening_available
     check_boundary book_miss::tests::yielded_game_timeout_keeps_a_ready_game_offer
     check_boundary book_miss::tests::ordinary_teach_keeps_bounded_work_with_historical_priority_receipts
     check_boundary book_miss::tests::ordinary_active_lease_wakes_waiting_game_priority_on_release
@@ -307,6 +308,8 @@ case "${1:-develop}" in
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
     time npm --prefix ui test -- position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js
+    check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
+    check_boundary writer::tests::limits_waiting_work_and_reserves_a_background_turn
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;
   *) printf 'usage: %s [develop|typecheck|boundary]\n' "$0" >&2; exit 2 ;;
