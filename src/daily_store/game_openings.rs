@@ -1,9 +1,9 @@
 //! Queue's durable obligations for verified Game opening departures.
 use super::{
-    Day, Preparing, Quantum,
+    Preparing, Quantum,
     focus::Scope,
     opening_pass::{Member, Pass},
-    order::Entry,
+    order::{self, Entry, GAME_ORDINAL},
 };
 use crate::{
     catalog, chess,
@@ -13,10 +13,12 @@ use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const PAGE: usize = 12;
 const MAX_PREFIX_BYTES: usize = 16 * 1024;
+const TURN_BUDGET: Duration = Duration::from_millis(500);
+const CAPTURE_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn accept(
     db: &Connection,
@@ -39,15 +41,121 @@ pub(crate) fn accept(
         (target, epoch, &route.line, prefix),
         |r| Ok((r.get(0)?, r.get::<_, i64>(1)?)),
     )?;
-    invalidate_order(db)?;
     Ok((id, generation == 1))
 }
 
-fn invalidate_order(db: &Connection) -> Result<()> {
-    db.execute(
-        "UPDATE study_order_state SET basis=NULL,revision=revision+1 WHERE singleton=1",
-        [],
-    )?;
+struct GameDay<'a> {
+    key: &'a str,
+    due_head: Option<i64>,
+    opening_paused: bool,
+}
+
+struct Prepared {
+    head: i64,
+    revision: i64,
+    entry: Option<Entry>,
+    resume: Option<i64>,
+    waiting_work: Option<i64>,
+}
+
+async fn capture(
+    db: &Connection,
+    day: &str,
+    deadline: Instant,
+    quantum: &Quantum,
+) -> Result<Option<Prepared>> {
+    let Some((head, revision, exhausted)) = db.query_row(
+        "SELECT head,revision,complete AND cursor=size FROM study_order_state s
+         WHERE singleton=1 AND day=?1 AND basis=revision AND head IS NOT NULL
+           AND grouped_ready=1 AND authored_prefix_ready=1
+           AND NOT EXISTS(SELECT 1 FROM study_order_entry WHERE generation=s.head AND ordinal=?2)",
+        (day, GAME_ORDINAL),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?)),
+    ).optional()? else {
+        return Ok(None);
+    };
+    if !pending(db)? {
+        return Ok(None);
+    }
+    let Some(day_state) = db.query_row(
+        "SELECT d.due_head,s.paused FROM daily_day d
+         CROSS JOIN new_opening_settings s WHERE d.day=?1",
+        [day],
+        |row| Ok(GameDay { key: day, due_head: row.get(0)?, opening_paused: row.get(1)? }),
+    ).optional()? else {
+        return Ok(None);
+    };
+    let scope = super::focus::scope(db, day)?;
+    let selected = db.query_row("SELECT selected FROM queue_state WHERE singleton=1", [], |r| r.get(0))?;
+    let mut remaining = CAPTURE_BYTES;
+    let scan = prepare(db, &day_state, scope.as_ref(), selected, &mut remaining, deadline, quantum).await?;
+    let entry = scan.ready.or_else(|| {
+        (exhausted && scan.resume.is_none()).then(|| scan.waiting.map(|(entry, _)| entry)).flatten()
+    });
+    Ok(Some(Prepared { head, revision, entry, resume: scan.resume, waiting_work: scan.waiting_work }))
+}
+
+impl Prepared {
+    fn publish(&self, db: &Connection, day: &str) -> Result<bool> {
+        let current: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM study_order_state s
+             WHERE day=?1 AND head=?2 AND basis=?3 AND revision=?3
+               AND NOT EXISTS(SELECT 1 FROM study_order_entry WHERE generation=s.head AND ordinal=?4))",
+            (day, self.head, self.revision, GAME_ORDINAL),
+            |r| r.get(0),
+        )?;
+        if !current {
+            return Ok(false);
+        }
+        publish_scan(db, day, self.resume, self.waiting_work)?;
+        let Some(entry) = &self.entry else {
+            return Ok(false);
+        };
+        order::insert_entry(db, self.head, GAME_ORDINAL, entry)?;
+        Ok(true)
+    }
+}
+
+pub(super) async fn turn(
+    path: &std::path::Path,
+    writer: &crate::writer::Writer,
+    stop: &tokio::sync::watch::Receiver<bool>,
+    day: String,
+    quantum: &Quantum,
+) -> Result<bool> {
+    let deadline = Instant::now() + TURN_BUDGET;
+    let db = super::capture_before(path, deadline, Some(stop))?;
+    quantum.limit_sql(&db, deadline, Some(stop));
+    let snapshot = db.unchecked_transaction()?;
+    let prepared = capture(&snapshot, &day, deadline, quantum).await?;
+    snapshot.commit()?;
+    let Some(prepared) = prepared else {
+        return Ok(false);
+    };
+    let publish = move |db: &mut Connection| {
+        if super::day_at(chrono::Utc::now().timestamp())? != day {
+            return Ok(false);
+        }
+        crate::writer::bounded_transaction(db, deadline.min(Instant::now() + Duration::from_millis(25)), |tx| {
+            prepared.publish(tx, &day)
+        })
+    };
+    #[cfg(test)]
+    let publish = super::tests::guard_scheduler_write(publish);
+    writer.optional_until(deadline, publish).await
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
+    let day = super::day_at(now)?;
+    let prepared = crate::daily_plan::complete_inline(capture(
+        db, &day, Instant::now() + TURN_BUDGET, &Quantum::default(),
+    ))?;
+    if let Some(prepared) = prepared {
+        let tx = db.transaction()?;
+        prepared.publish(&tx, &day)?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -66,16 +174,16 @@ struct Goal {
 }
 
 #[derive(Default)]
-pub(super) struct Scan {
+struct Scan {
     pub ready: Option<Entry>,
     pub waiting: Option<(Entry, i64)>,
     pub resume: Option<i64>,
     pub waiting_work: Option<i64>,
 }
 
-pub(super) async fn prepare(
+async fn prepare(
     db: &Connection,
-    day: &Day,
+    day: &GameDay<'_>,
     scope: Option<&Scope>,
     selected: i64,
     remaining: &mut usize,
@@ -85,8 +193,8 @@ pub(super) async fn prepare(
     let (after, waiting_work) = db
         .query_row(
             "SELECT after_goal,waiting_work FROM study_order_game_scan
-         WHERE singleton=1 AND day=?1 AND revision=(SELECT revision FROM study_order_state)",
-            [&day.key],
+         WHERE singleton=1 AND day=?1",
+            [day.key],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
         )
         .optional()?
@@ -232,12 +340,12 @@ fn read_goal(row: &rusqlite::Row<'_>, remaining: &mut usize) -> Result<Option<Go
     }))
 }
 
-pub(crate) fn publish_scan(
+fn publish_scan(
     db: &Connection,
     day: &str,
     after: Option<i64>,
     waiting_work: Option<i64>,
-) -> Result<bool> {
+) -> Result<()> {
     let mut waiting = waiting_work;
     if let Some(work) = waiting
         && !db.query_row(
@@ -252,22 +360,16 @@ pub(crate) fn publish_scan(
     }
     if after.is_some() || waiting.is_some() {
         db.execute(
-            "INSERT INTO study_order_game_scan SELECT 1,?1,revision,?2,?3 FROM study_order_state
-             WHERE singleton=1 ON CONFLICT(singleton) DO UPDATE SET
-                day=excluded.day,revision=excluded.revision,after_goal=excluded.after_goal,
+            "INSERT INTO study_order_game_scan(singleton,day,after_goal,waiting_work) VALUES(1,?1,?2,?3)
+             ON CONFLICT(singleton) DO UPDATE SET
+                day=excluded.day,after_goal=excluded.after_goal,
                 waiting_work=excluded.waiting_work",
             (day, after.unwrap_or(0), waiting),
         )?;
     } else {
         db.execute("DELETE FROM study_order_game_scan WHERE singleton=1", [])?;
     }
-    let released = waiting.is_none() && waiting_work.is_some();
-    if released {
-        // This writer may have just published an order missing newly
-        // selectable Game work. Fence it before it can be consumed.
-        invalidate_order(db)?;
-    }
-    Ok(released)
+    Ok(())
 }
 
 enum Offer {
@@ -279,7 +381,7 @@ impl Goal {
     async fn offer(
         self,
         db: &Connection,
-        day: &Day,
+        day: &GameDay<'_>,
         scope: Option<&Scope>,
         remaining: &mut usize,
         deadline: Instant,
@@ -330,7 +432,7 @@ impl Goal {
             return Ok(None);
         }
         let focus = if scope.is_some() {
-            super::focus::active_request(db, &day.key)?
+            super::focus::active_request(db, day.key)?
         } else {
             None
         };
@@ -435,7 +537,7 @@ enum Candidate {
 
 fn candidate(
     db: &Connection,
-    day: &Day,
+    day: &GameDay<'_>,
     card: &str,
     ply: usize,
     terminal: bool,
@@ -453,7 +555,7 @@ fn candidate(
                     (?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock)))
          FROM prepared_queue p
          WHERE p.card_id=?3 AND p.active=1 AND p.kind='opening'",
-        (&day.key, day.due_head, card),
+        (day.key, day.due_head, card),
         |r| {
             let introduction: bool = r.get(2)?;
             let review_slot: bool = r.get(3)?;
@@ -539,17 +641,5 @@ pub(crate) fn finish(db: &Connection, lease: i64, card: &str, completed: bool) -
         "DELETE FROM opening_game_lease WHERE singleton=1 AND work=?1",
         [lease],
     )?;
-    invalidate_order(db)?;
     Ok(true)
-}
-
-pub(crate) fn wake_after_ordinary_lease(db: &Connection, work: i64) -> Result<()> {
-    if db.execute(
-        "UPDATE study_order_game_scan SET waiting_work=NULL WHERE singleton=1 AND waiting_work=?1",
-        [work],
-    )? != 0
-    {
-        invalidate_order(db)?;
-    }
-    Ok(())
 }

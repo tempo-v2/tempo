@@ -160,8 +160,9 @@ test("mounted Study delivers the same opening commands and effects for every tit
   }
 
   const armTimer = globalThis.setTimeout;
+  let holdFocusRetry = false;
   const attemptTimers = t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) =>
-    armTimer(callback, delay === 3000 || delay === 5000 ? 25 : delay, ...args));
+    armTimer(callback, holdFocusRetry && delay === 100 ? 300 : delay === 3000 || delay === 5000 ? 25 : delay, ...args));
   try {
     for (const { miss, nudge } of [{}, { miss: true }, { nudge: true }]) {
       let baseline;
@@ -305,7 +306,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assert.equal(button("Reveal answer"), undefined);
           assertNoActiveCount();
           await move(["ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
-          await until(() => trace.next.length === 1 && button("Retry"),
+          await until(() => trace.next.length === 1 && button("Retry next card"),
             "accepted Teach and Leave lead to the interrupted Next");
           assert.match(document.querySelector("main").textContent, /selection timed out/i);
           assert.equal(trace.commands.length, steps.length);
@@ -318,7 +319,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               ? [intent, intent] : [intent]);
           assert.deepEqual(trace.posted, deliveries);
           const beforeNextRetry = trace.posted.length;
-          await act(async () => click("Retry"));
+          await act(async () => click("Retry next card"));
           await until(() => trace.next.length === 2 && !globalThis.openingJournal.leave,
             "retry Next and finish the opening handoff");
           assert.equal(trace.posted.length, beforeNextRetry, "known answers and Leave are never resent for a failed Next");
@@ -390,11 +391,26 @@ test("mounted Study delivers the same opening commands and effects for every tit
     let deferFirstNext = null;
     let preparingDeliveries = 1;
     let replacement = false;
+    let focus = null;
+    let observedNextScopes = [];
+    let focusStops = 0;
     const http = t.mock.method(globalThis, "fetch", async (path, options) => {
       switch (new URL(path, "http://tempo.test").pathname) {
+        case "/api/context": return Response.json({ dataset });
+        case "/api/study/opening-focus": {
+          if (options?.method === "POST") {
+            assert.deepEqual(JSON.parse(options.body), { action: "stop", request: focus.request, dataset });
+            const request = focus.request;
+            focusStops += 1;
+            focus = null;
+            return Response.json({ request, active: false });
+          }
+          return Response.json({ focus });
+        }
+        case "/api/study/opening-focus/availability": return Response.json({ request: focus?.request, unseen: true });
         case "/api/study": return Response.json(replacement
           ? { ...accepted, dataset: "replacement", attempt: 21, result: null }
-          : accepted);
+          : holdFocusRetry ? { ...accepted, result: { ...accepted.result, rating: "Again" } } : accepted);
         case "/api/study/counts":
           return Response.json({ dataset, day, reviews: 1, new: 0, captured: 0, games: 0, immediate: 0, preparing: deliveries <= preparingDeliveries });
         case "/api/study/card-notes": return Response.json(null);
@@ -403,6 +419,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
         case "/api/study/next":
           assert.deepEqual(JSON.parse(options.body), { dataset, after: accepted.attempt });
           deliveries += 1;
+          observedNextScopes.push(focus?.request ?? null);
           if (deferFirstNext && deliveries === 1) await deferFirstNext.promise;
           if (deliveries <= preparingDeliveries) {
             return Response.json({ code: "study_preparing", error: "Preparing Study" }, { status: 503 });
@@ -433,19 +450,20 @@ test("mounted Study delivers the same opening commands and effects for every tit
       assert.match(main.textContent, /Good/);
       noPreparationRetry();
       await act(async () => render("ready"));
-      await until(() => button("Reveal answer"), "the one automatic retry continues after the overlay closes");
+      await until(() => button("Reveal answer"), "the retry continues after the overlay closes");
       assert.equal(deliveries, 2);
 
       deliveries = 0;
-      preparingDeliveries = 3;
+      preparingDeliveries = 4;
       deferFirstNext = null;
       await act(async () => render("unavailable"));
-      await until(unavailable, "a second preparation failure becomes an unavailable result");
-      await act(() => new Promise(resolve => setTimeout(resolve, 350)));
-      assert.equal(deliveries, 2, "the terminal result does not restart selection");
+      await until(unavailable, "three failed retries keep the accepted result and offer manual recovery", 350);
+      assert.equal(deliveries, 4, "the terminal result does not restart selection");
       assert.match(main.textContent, /Good/);
       assert.doesNotMatch(main.textContent, /No study cards/);
-      noPreparationRetry();
+      await act(async () => click("Retry next card"));
+      await until(() => button("Reveal answer"), "manual recovery sends only the same Next");
+      assert.equal(deliveries, 5);
 
       deliveries = 0;
       deferFirstNext = Promise.withResolvers();
@@ -456,11 +474,11 @@ test("mounted Study delivers the same opening commands and effects for every tit
       const clock = t.mock.method(performance, "now", () => now);
       try {
         await act(async () => deferFirstNext.resolve());
-        now += 2_000;
+        now += 3_500;
         await act(async () => render("expiry"));
         await until(unavailable, "the covered retry expires without another request");
         assert.equal(deliveries, 1, "uncovering cannot start a new automatic retry window");
-        noPreparationRetry();
+        assert.ok(button("Retry next card"));
       } finally {
         clock.mock.restore();
       }
@@ -478,6 +496,43 @@ test("mounted Study delivers the same opening commands and effects for every tit
       await until(() => button("Reveal answer"), "command recovery refreshes Study on dataset change");
       await act(() => new Promise(resolve => setTimeout(resolve, 400)));
       assert.equal(deliveries, 1, "the old Next is retired when its dataset is invalidated");
+
+      for (const change of ["end", "peer"]) {
+        replacement = false;
+        holdFocusRetry = true;
+        deliveries = 0;
+        preparingDeliveries = 1;
+        observedNextScopes = [];
+        const originalFocus = { dataset, request: "original-focus", day,
+          scope: { repertoire: "italian", color: "white", line: "selected" }, remaining_slots: 1, paused: false };
+        focus = originalFocus;
+        const now = performance.now();
+        const clock = t.mock.method(performance, "now", () => now);
+        try {
+          await act(async () => render(change));
+          await until(() => button("End focused study") && button("Next card"), "mounted Study restores persisted Focus");
+          await act(async () => click("Next card"));
+          await until(() => main.textContent.includes("Preparing the next card"), "the focused Next retry is pending");
+          assert.deepEqual(observedNextScopes, [originalFocus.request]);
+          if (change === "end") {
+            await act(async () => click("End focused study"));
+            await until(() => focusStops === 1 && !button("End focused study"), "the Focus stop has settled");
+          } else {
+            focus = { ...originalFocus, request: "peer-focus", scope: { ...originalFocus.scope, line: null } };
+            await act(async () => window.dispatchEvent(new window.Event("focus")));
+            await until(() => main.textContent.includes("Learning new moves from a repertoire"), "Study observes the peer's Focus");
+          }
+          await act(() => new Promise(resolve => armTimer(resolve, 350)));
+          assert.equal(deliveries, 1, "changed Focus retires the automatic retry in the same mount");
+          assert.match(main.textContent, /Again/);
+          await act(async () => click("Retry next card"));
+          await until(() => button("Reveal answer"), "manual Next starts in the currently observed Focus");
+          assert.deepEqual(observedNextScopes, [originalFocus.request, focus?.request ?? null]);
+        } finally {
+          holdFocusRetry = false;
+          clock.mock.restore();
+        }
+      }
     } finally {
       await act(async () => root.unmount());
       http.mock.restore();

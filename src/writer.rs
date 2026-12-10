@@ -12,6 +12,9 @@ use std::{
 use tokio::sync::{oneshot, watch};
 
 const WAITING: usize = 8;
+const STUDY_RESERVED: usize = 2;
+const REQUIRED_RESERVED: usize = 1;
+const GENERAL_WAITING: usize = WAITING - STUDY_RESERVED - REQUIRED_RESERVED;
 const WAIT_LIMIT: Duration = Duration::from_secs(2);
 const FOREGROUND_TURNS: usize = 4;
 
@@ -150,18 +153,29 @@ impl<T> Admission<T> {
 }
 
 struct Proposal {
+    enqueued: Instant,
     deadline: Instant,
     claim: Arc<AtomicU8>,
     shutdown: Option<watch::Receiver<bool>>,
     apply: Apply,
 }
+#[derive(Clone, Copy)]
+enum Lane {
+    Study,
+    Foreground,
+    Required,
+    Background,
+}
+
 #[derive(Default)]
 struct Waiting {
+    study: VecDeque<Proposal>,
+    required: VecDeque<Proposal>,
     foreground: VecDeque<Proposal>,
     background: VecDeque<Proposal>,
     foreground_turns: usize,
     closed: bool,
-    forecast: Option<Proposal>,
+    optional: Option<Proposal>,
 }
 type Mailbox = (Mutex<Waiting>, Condvar);
 
@@ -188,6 +202,7 @@ struct Clients {
     mailbox: Arc<Mailbox>,
     stopping: watch::Receiver<bool>,
     completion: watch::Receiver<Option<WriterExit>>,
+    study_preparation: Arc<Mutex<Option<std::thread::Thread>>>,
 }
 
 impl Clients {
@@ -210,12 +225,14 @@ pub struct Writer(Arc<Clients>);
 impl Writer {
     #[cfg(test)]
     pub(crate) fn queued_background(&self) -> usize {
-        self.0.mailbox.0.lock().unwrap().background.len()
+        let state = self.0.mailbox.0.lock().unwrap();
+        state.required.len() + state.background.len()
     }
 
     #[cfg(test)]
     pub(crate) fn queued_foreground(&self) -> usize {
-        self.0.mailbox.0.lock().unwrap().foreground.len()
+        let state = self.0.mailbox.0.lock().unwrap();
+        state.study.len() + state.foreground.len()
     }
 
     #[cfg(test)]
@@ -246,22 +263,45 @@ impl Writer {
                         let mut state = ready
                             .wait_while(lock.lock().unwrap(), |state| {
                                 !state.closed
+                                    && state.study.is_empty()
                                     && state.foreground.is_empty()
+                                    && state.required.is_empty()
                                     && state.background.is_empty()
-                                    && state.forecast.is_none()
+                                    && state.optional.is_none()
                             })
                             .unwrap();
-                        if !state.background.is_empty()
-                            && (state.foreground.is_empty()
-                                || state.foreground_turns >= FOREGROUND_TURNS)
-                        {
+                        let foreground = !state.study.is_empty() || !state.foreground.is_empty();
+                        let background = !state.required.is_empty() || !state.background.is_empty();
+                        if background && (!foreground || state.foreground_turns >= FOREGROUND_TURNS) {
                             state.foreground_turns = 0;
-                            state.background.pop_front().unwrap()
-                        } else if !state.foreground.is_empty() {
+                            // Keep one slot for required preparation, while preserving FIFO
+                            // among already admitted background operations.
+                            let required_first = match (state.required.front(), state.background.front()) {
+                                (Some(required), Some(background)) => required.enqueued <= background.enqueued,
+                                (Some(_), None) => true,
+                                _ => false,
+                            };
+                            if required_first {
+                                state.required.pop_front().unwrap()
+                            } else {
+                                state.background.pop_front().unwrap()
+                            }
+                        } else if foreground {
                             state.foreground_turns =
                                 (state.foreground_turns + 1).min(FOREGROUND_TURNS);
-                            state.foreground.pop_front().unwrap()
-                        } else if let Some(forecast) = state.forecast.take() {
+                            // Study has reserved admission. Dispatch the oldest
+                            // foreground proposal once both lanes are admitted.
+                            let study_first = match (state.study.front(), state.foreground.front()) {
+                                (Some(study), Some(general)) => study.enqueued < general.enqueued,
+                                (Some(_), None) => true,
+                                _ => false,
+                            };
+                            if study_first {
+                                state.study.pop_front().unwrap()
+                            } else {
+                                state.foreground.pop_front().unwrap()
+                            }
+                        } else if let Some(forecast) = state.optional.take() {
                             forecast
                         } else {
                             break;
@@ -299,6 +339,7 @@ impl Writer {
                 mailbox,
                 stopping: client_stopping,
                 completion,
+                study_preparation: Arc::new(Mutex::new(None)),
             })),
             thread,
         ))
@@ -351,29 +392,75 @@ impl Writer {
         shutdown: Option<watch::Receiver<bool>>,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<Admission<T>> {
+        let lane = if background { Lane::Background } else { Lane::Foreground };
+        self.submit_in(lane, deadline, shutdown, apply)
+    }
+
+    pub(crate) async fn study<T: Send + 'static>(
+        &self,
+        apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let shutdown = self.stopping();
+        let preparation = self.0.study_preparation.clone();
+        self.submit_in(
+            Lane::Study,
+            Instant::now() + WAIT_LIMIT,
+            Some(shutdown.clone()),
+            move |db| {
+                let result = apply(db);
+                if let Some(thread) = preparation.lock().unwrap().as_ref() {
+                    thread.unpark();
+                }
+                result
+            },
+        )?.wait_until_shutdown(shutdown).await
+    }
+
+    pub(crate) fn register_study_preparation(&self) {
+        *self.0.study_preparation.lock().unwrap() = Some(std::thread::current());
+    }
+
+    fn submit_in<T: Send + 'static>(
+        &self,
+        lane: Lane,
+        deadline: Instant,
+        shutdown: Option<watch::Receiver<bool>>,
+        apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<Admission<T>> {
         let (send, receive) = oneshot::channel();
         let (lock, ready) = &*self.0.mailbox;
         let mut state = lock.lock().unwrap();
         let running = shutdown.as_ref().map(watch::Receiver::borrow);
         ensure!(!state.closed, "Tempo writer has stopped");
         ensure!(!running.as_ref().is_some_and(|stop| **stop), Unavailable);
-        state
-            .foreground
-            .retain(|proposal| proposal.claim.load(Ordering::Acquire) != EXPIRED);
-        state
-            .background
-            .retain(|proposal| proposal.claim.load(Ordering::Acquire) != EXPIRED);
-        ensure!(Instant::now() < deadline, Unavailable);
-        ensure!(
-            state.foreground.len() + state.background.len() < WAITING,
-            Unavailable
-        );
-        ensure!(
-            background || state.foreground.len() < WAITING - 1,
-            Unavailable
-        );
+        let waiting = &mut *state;
+        for queue in [&mut waiting.study, &mut waiting.required, &mut waiting.foreground, &mut waiting.background] {
+            queue.retain(|proposal| proposal.claim.load(Ordering::Acquire) != EXPIRED);
+        }
+        let now = Instant::now();
+        ensure!(now < deadline, Unavailable);
+        let general = state.foreground.len() + state.background.len();
+        let queue = match lane {
+            Lane::Study => {
+                ensure!(state.study.len() < STUDY_RESERVED, Unavailable);
+                &mut state.study
+            }
+            Lane::Required => {
+                ensure!(state.required.len() < REQUIRED_RESERVED, Unavailable);
+                &mut state.required
+            }
+            Lane::Foreground => {
+                ensure!(general < GENERAL_WAITING, Unavailable);
+                &mut state.foreground
+            }
+            Lane::Background => {
+                ensure!(general < GENERAL_WAITING, Unavailable);
+                &mut state.background
+            }
+        };
         let claim = Arc::new(AtomicU8::new(WAITING_FOR_CLAIM));
         let proposal = Proposal {
+            enqueued: now,
             deadline,
             claim: claim.clone(),
             shutdown: shutdown.clone(),
@@ -386,11 +473,7 @@ impl Writer {
                 deliver(send, result, stop)
             }),
         };
-        if background {
-            state.background.push_back(proposal);
-        } else {
-            state.foreground.push_back(proposal);
-        }
+        queue.push_back(proposal);
         ready.notify_one();
         drop(running);
         Ok(Admission {
@@ -400,13 +483,37 @@ impl Writer {
         })
     }
 
-    /// A forecast has one pending proposal and only runs between ordinary turns.
+    /// Optional projections share one pending proposal and run between ordinary turns.
     pub fn forecast<T: Send + 'static>(
         &self,
         deadline: Instant,
         shutdown: Option<&watch::Receiver<bool>>,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        let admission = self.submit_optional(deadline, shutdown, apply)?;
+        let runtime = tokio::runtime::Handle::current();
+        match shutdown {
+            Some(stop) => runtime.block_on(admission.wait_until_shutdown(stop.clone())),
+            None => runtime.block_on(admission.wait()),
+        }
+    }
+
+    pub(crate) async fn optional_until<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let shutdown = self.stopping();
+        self.submit_optional(deadline, Some(&shutdown), apply)?
+            .wait_until_shutdown(shutdown).await
+    }
+
+    fn submit_optional<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        shutdown: Option<&watch::Receiver<bool>>,
+        apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    ) -> Result<Admission<T>> {
         let deadline = deadline.min(Instant::now() + WAIT_LIMIT);
         let claim = Arc::new(AtomicU8::new(WAITING_FOR_CLAIM));
         let (send, reply) = oneshot::channel();
@@ -422,12 +529,13 @@ impl Writer {
             );
             ensure!(
                 state
-                    .forecast
+                    .optional
                     .as_ref()
                     .is_none_or(|proposal| proposal.claim.load(Ordering::Acquire) == EXPIRED),
                 Unavailable
             );
-            state.forecast = Some(Proposal {
+            state.optional = Some(Proposal {
+                enqueued: Instant::now(),
                 deadline,
                 claim: claim.clone(),
                 shutdown: shutdown.cloned(),
@@ -442,16 +550,7 @@ impl Writer {
             });
             ready.notify_one();
         }
-        let admission = Admission {
-            deadline,
-            claim,
-            reply,
-        };
-        let runtime = tokio::runtime::Handle::current();
-        match shutdown {
-            Some(stop) => runtime.block_on(admission.wait_until_shutdown(stop.clone())),
-            None => runtime.block_on(admission.wait()),
-        }
+        Ok(Admission { deadline, claim, reply })
     }
 
     /// The Games worker uses its own timer while waiting for admission.
@@ -480,20 +579,21 @@ impl Writer {
         shutdown: Option<&watch::Receiver<bool>>,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        tokio::runtime::Handle::current().block_on(self.background_before_async(deadline, shutdown, apply))
+        tokio::runtime::Handle::current().block_on(self.background_before_async(Lane::Background, deadline, shutdown, apply))
     }
 
-    pub(crate) async fn recovery_async<T: Send + 'static>(
+    pub(crate) async fn required_async<T: Send + 'static>(
         &self,
         deadline: Instant,
         shutdown: &watch::Receiver<bool>,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        self.background_before_async(deadline, Some(shutdown), apply).await
+        self.background_before_async(Lane::Required, deadline, Some(shutdown), apply).await
     }
 
     async fn background_before_async<T: Send + 'static>(
         &self,
+        lane: Lane,
         deadline: Instant,
         shutdown: Option<&watch::Receiver<bool>>,
         apply: impl FnOnce(&mut Connection) -> Result<T> + Send + 'static,
@@ -506,8 +606,8 @@ impl Writer {
                 Unavailable
             );
             let work = apply.clone();
-            let result = self.submit_before(
-                true,
+            let result = self.submit_in(
+                lane,
                 (now + WAIT_LIMIT).min(deadline),
                 shutdown.cloned(),
                 move |db| {
@@ -751,7 +851,7 @@ mod tests {
             })
         });
         tokio::time::timeout(Duration::from_secs(1), async {
-            while writer.0.mailbox.0.lock().unwrap().forecast.is_none() {
+            while writer.0.mailbox.0.lock().unwrap().optional.is_none() {
                 tokio::task::yield_now().await;
             }
         })
@@ -759,9 +859,13 @@ mod tests {
         let mut ordinary = Vec::new();
         for index in 0..WAITING {
             let event = event.clone();
-            let background = index == WAITING - 1;
-            ordinary.push(writer.submit(background, move |_| {
-                event.send(if background {
+            let lane = match index {
+                0..STUDY_RESERVED => Lane::Study,
+                STUDY_RESERVED => Lane::Required,
+                _ => Lane::Foreground,
+            };
+            ordinary.push(writer.submit_in(lane, Instant::now() + WAIT_LIMIT, None, move |_| {
+                event.send(if matches!(lane, Lane::Required) {
                     "background"
                 } else {
                     "foreground"
@@ -836,6 +940,56 @@ mod tests {
     }
 
     #[test]
+    fn admitted_foreground_keeps_its_order_under_replenished_study() -> Result<()> {
+        let writer = Writer::start(Connection::open_in_memory()?, None)?;
+        let (opened, entered) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let in_flight = writer.submit(false, move |db| {
+            db.execute("CREATE TABLE turns (tag TEXT)", [])?;
+            opened.send(())?;
+            gate.recv_timeout(WAIT_LIMIT)?;
+            Ok(())
+        })?;
+        entered.recv_timeout(WAIT_LIMIT)?;
+
+        fn record(tag: &'static str) -> impl FnOnce(&mut Connection) -> Result<()> + Send {
+            move |db| {
+                db.execute("INSERT INTO turns VALUES (?1)", [tag])?;
+                Ok(())
+            }
+        }
+
+        let earlier = writer.submit(false, record("earlier foreground"))?;
+        let refill = writer.clone();
+        let study_first = writer.submit_in(Lane::Study, Instant::now() + WAIT_LIMIT, None, move |db| {
+            record("first Study")(db)?;
+            refill.submit_in(Lane::Study, Instant::now() + WAIT_LIMIT, None, record("refilled Study"))
+        })?;
+        let study_second = writer.submit_in(
+            Lane::Study, Instant::now() + WAIT_LIMIT, None, record("second Study"),
+        )?;
+        let later = writer.submit(false, record("later foreground"))?;
+        let background = writer.submit(true, record("background"))?;
+
+        release.send(())?;
+        in_flight.reply.blocking_recv()??;
+        earlier.reply.blocking_recv()??;
+        let supplemented = study_first.reply.blocking_recv()??;
+        study_second.reply.blocking_recv()??;
+        later.reply.blocking_recv()??;
+        background.reply.blocking_recv()??;
+        supplemented.reply.blocking_recv()??;
+        let observed = writer.submit(false, |db| {
+            Ok(db.query_row(
+                "SELECT group_concat(tag) FROM (SELECT tag FROM turns ORDER BY rowid)",
+                [], |row| row.get::<_, String>(0),
+            )?)
+        })?.reply.blocking_recv()??;
+        assert_eq!(observed, "earlier foreground,first Study,second Study,background,later foreground,refilled Study");
+        Ok(())
+    }
+
+    #[test]
     fn limits_waiting_work_and_reserves_a_background_turn() -> Result<()> {
         let writer = Writer::start(Connection::open_in_memory()?, None)?;
         let (opened, entered) = std::sync::mpsc::channel();
@@ -848,19 +1002,27 @@ mod tests {
         })?;
         entered.recv()?;
         let mut waiting = Vec::new();
-        for _ in 0..7 {
+        for _ in 0..GENERAL_WAITING - 1 {
             waiting.push(writer.submit(false, |db| {
                 db.execute("INSERT INTO turns VALUES ('foreground')", [])?;
                 Ok(())
             })?);
         }
-        assert!(writer.submit(false, |_| Ok(())).is_err());
         let background = writer.submit(true, |db| {
             Ok(db.query_row("SELECT count(*) FROM turns", [], |row| {
                 row.get::<_, usize>(0)
             })?)
         })?;
         assert!(writer.submit(true, |_| Ok(())).is_err());
+        assert!(writer.submit(false, |_| Ok(())).is_err());
+        for lane in [Lane::Study, Lane::Study, Lane::Required] {
+            waiting.push(writer.submit_in(lane, Instant::now() + WAIT_LIMIT, None, |db| {
+                db.execute("INSERT INTO turns VALUES ('reserved')", [])?;
+                Ok(())
+            })?);
+        }
+        assert!(writer.submit_in(Lane::Study, Instant::now() + WAIT_LIMIT, None, |_| Ok(())).is_err());
+        assert!(writer.submit_in(Lane::Required, Instant::now() + WAIT_LIMIT, None, |_| Ok(())).is_err());
         release.send(())?;
         in_flight.reply.blocking_recv()??;
         assert_eq!(background.reply.blocking_recv()??, 3);

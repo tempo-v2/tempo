@@ -18,7 +18,9 @@ const GAME_PAYLOAD_SCHEMA: i32 = 82;
 // reject this sentinel, and no normal read depends on Games-owned state.
 pub(crate) const GAME_PAYLOAD_INCOMPLETE: i32 = 83;
 const STUDY_ROUTE_DEFER_SCHEMA: i32 = 84;
-pub(crate) const SCHEMA: i32 = 85;
+const GAME_OPENING_PRIORITY_SCHEMA: i32 = 85;
+pub(crate) const SCHEMA: i32 = 86;
+const RESPONSIVE_STUDY_ORDER: &str = include_str!("responsive_study_order.sql");
 const GAME_OPENING_PRIORITY: &str = include_str!("game_opening_priority.sql");
 const STUDY_ORDER_ROUTE_DEFER: &str = include_str!("study_order_route_defer.sql");
 pub(crate) const STUDY_SUMMARY_BUCKET: &str =
@@ -54,6 +56,18 @@ fn install_game_opening_priority(db: &Connection) -> Result<()> {
     )?;
     if !installed {
         db.execute_batch(GAME_OPENING_PRIORITY)?;
+    }
+    Ok(())
+}
+
+fn upgrade_responsive_study_order(db: &Connection) -> Result<()> {
+    let needs_upgrade: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('study_order_game_scan') WHERE name='revision')",
+        [],
+        |row| row.get(0),
+    )?;
+    if needs_upgrade {
+        db.execute_batch(RESPONSIVE_STUDY_ORDER)?;
     }
     Ok(())
 }
@@ -149,18 +163,20 @@ impl Database {
         db.execute_batch(&STUDY_ORDER_ROUTE_DEFER.replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
         // Current fixture commands can seed an ordinary predecessor exercise.
         // Empty Game capabilities live only on this fixture connection.
-        db.execute_batch(
-            "CREATE TEMP VIEW opening_game_goals AS
-               SELECT NULL AS id,NULL AS target,NULL AS reply_epoch,NULL AS game_generation,
-                      NULL AS game_prefix,NULL AS game_after WHERE 0;
-             CREATE TEMP VIEW ordinary_opening_active_goals AS
-               SELECT id FROM opening_priority INDEXED BY opening_priority_sequence
-               WHERE state IN ('preparing','pending','blocked');
-             CREATE TEMP TABLE opening_game_lease(singleton INTEGER PRIMARY KEY,work INTEGER,goal INTEGER,
-                 generation INTEGER,introduction INTEGER);
-             CREATE TEMP TABLE study_order_game_scan(singleton INTEGER PRIMARY KEY,day TEXT,
-                 revision INTEGER,after_goal INTEGER,waiting_work INTEGER);",
-        )?;
+        if version < GAME_OPENING_PRIORITY_SCHEMA {
+            db.execute_batch(
+                "CREATE TEMP VIEW opening_game_goals AS
+                   SELECT NULL AS id,NULL AS target,NULL AS reply_epoch,NULL AS game_generation,
+                          NULL AS game_prefix,NULL AS game_after WHERE 0;
+                 CREATE TEMP VIEW ordinary_opening_active_goals AS
+                   SELECT id FROM opening_priority INDEXED BY opening_priority_sequence
+                   WHERE state IN ('preparing','pending','blocked');
+                 CREATE TEMP TABLE opening_game_lease(singleton INTEGER PRIMARY KEY,work INTEGER,goal INTEGER,
+                     generation INTEGER,introduction INTEGER);
+                 CREATE TEMP TABLE study_order_game_scan(singleton INTEGER PRIMARY KEY,day TEXT,
+                     after_goal INTEGER,waiting_work INTEGER);",
+            )?;
+        }
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving
         // the actual predecessor file for the stopped migration.
@@ -500,8 +516,11 @@ impl Database {
         if version >= STUDY_ROUTE_DEFER_SCHEMA {
             db.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
         }
-        if version == SCHEMA {
+        if version >= GAME_OPENING_PRIORITY_SCHEMA {
             db.execute_batch(GAME_OPENING_PRIORITY)?;
+        }
+        if version >= SCHEMA {
+            db.execute_batch(RESPONSIVE_STUDY_ORDER)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -520,7 +539,7 @@ impl Database {
             version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if matches!(version, GAME_PAYLOAD_SCHEMA | STUDY_ROUTE_DEFER_SCHEMA | SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
+        if matches!(version, GAME_PAYLOAD_SCHEMA | STUDY_ROUTE_DEFER_SCHEMA | GAME_OPENING_PRIORITY_SCHEMA | SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
             // Earlier, unpublished candidates could already have created the
             // payload tables. Fix their owner boundaries before resuming
             // the same stopped migration, without touching accepted rows.
@@ -548,7 +567,8 @@ impl Database {
             if version != SCHEMA {
                 tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
                 install_game_opening_priority(&tx)?;
-                if version != STUDY_ROUTE_DEFER_SCHEMA {
+                upgrade_responsive_study_order(&tx)?;
+                if matches!(version, GAME_PAYLOAD_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
                     tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
                 }
                 let next_schema = if crate::game_payload_migration::ready(&tx)? {
@@ -810,6 +830,7 @@ impl Database {
             }
             tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
             install_game_opening_priority(&tx)?;
+            upgrade_responsive_study_order(&tx)?;
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
@@ -934,6 +955,7 @@ impl Database {
         tx.execute_batch(include_str!("opening_book_authority.sql"))?;
         tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
         install_game_opening_priority(&tx)?;
+        upgrade_responsive_study_order(&tx)?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;

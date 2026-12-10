@@ -1841,7 +1841,7 @@ impl std::fmt::Display for StudyPreparationUnavailable {
 impl std::error::Error for StudyPreparationUnavailable {}
 
 pub(super) struct NextReview {
-    command: study_storage::Command<
+    command: study_storage::StudyCommand<
         (study::Next, Option<crate::queue_store::TacticSource>),
         Option<study::Review>,
     >,
@@ -1876,7 +1876,7 @@ impl NextReview {
     }
 }
 
-store_capability!(Answer, study_storage::Command<study::AnswerIntentV1, study::AcceptedView>, study_storage::answer, writer);
+store_capability!(Answer, study_storage::StudyCommand<study::AnswerIntentV1, study::AcceptedView>, study_storage::answer, writer);
 
 impl Answer {
     pub(super) async fn answer(&self, input: study::AnswerWire) -> ApiResult {
@@ -1886,7 +1886,7 @@ impl Answer {
 
 store_capability!(
     OpeningLineCommand,
-    study_storage::Command<crate::opening_line::Command, serde_json::Value>,
+    study_storage::StudyCommand<crate::opening_line::Command, serde_json::Value>,
     study_storage::opening_line,
     writer
 );
@@ -1897,7 +1897,7 @@ impl OpeningLineCommand {
     }
 }
 
-store_capability!(StudyPuzzleMove, study_storage::Command<full_line::Move, full_line::MoveReply>, study_storage::puzzle_move, writer);
+store_capability!(StudyPuzzleMove, study_storage::StudyCommand<full_line::Move, full_line::MoveReply>, study_storage::puzzle_move, writer);
 
 impl StudyPuzzleMove {
     pub(super) async fn study_puzzle_move(&self, input: full_line::Move) -> ApiResult {

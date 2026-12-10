@@ -39,7 +39,12 @@ pub(crate) fn reserve(db: &Connection, repertoire: &str, color: &str) -> Result<
 pub(crate) fn reply_epoch(db: &Connection, card: &str) -> Result<Option<i64>> {
     Ok(db
         .query_row(
-            "SELECT epoch FROM current_opening_catalog_reply WHERE card=?1",
+            "SELECT m.epoch FROM cards c
+             CROSS JOIN opening_catalog_head h
+               ON (h.repertoire,h.color)=(coalesce(c.repertoire_id,''),c.color)
+             CROSS JOIN opening_catalog_reply m
+               ON (m.repertoire,m.color,m.generation,m.card)=(h.repertoire,h.color,h.generation,c.id)
+             WHERE c.id=?1 AND c.kind='opening' AND m.quarantined=0",
             [card],
             |row| row.get(0),
         )
