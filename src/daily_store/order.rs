@@ -27,6 +27,7 @@ pub(super) struct EmptyOrderRetry {
 }
 const DEFER_BATCH: usize = 32;
 const FOCUS_WITNESS_BUDGET: Duration = Duration::from_millis(500);
+const GAME_ROUTE_BUDGET: Duration = Duration::from_millis(500);
 const ORDER_FINISH_BUDGET: Duration = Duration::from_millis(100);
 
 /// Identity of one ready prepared order. Consumers may compare it for equality.
@@ -172,6 +173,8 @@ struct Input {
     review: [VecDeque<Entry>; 2],
     intro: [VecDeque<Entry>; 2],
     immediate: VecDeque<Entry>,
+    game: Option<Entry>,
+    game_scan_after: Option<i64>,
     pending: VecDeque<Pending>,
     day: Day,
     remaining: usize,
@@ -376,6 +379,54 @@ async fn capture_optional_focus(
     Ok((focus.and_then(Result::ok), deadline))
 }
 
+async fn capture_game(
+    db: &Connection,
+    input: &mut Input,
+    capture_deadline: Instant,
+    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    quantum: &super::Quantum,
+) -> Result<()> {
+    if input.focus_unavailable {
+        return Ok(());
+    }
+    let now = Instant::now();
+    let deadline = (now + GAME_ROUTE_BUDGET)
+        .min(capture_deadline.checked_sub(ORDER_FINISH_BUDGET).unwrap_or(now));
+    if deadline <= now {
+        return Ok(());
+    }
+    let remaining = input.remaining;
+    quantum.limit_sql(db, deadline, stop);
+    let game = super::game_openings::prepare(
+        db, &input.day, input.focus.as_ref(), &mut input.remaining, deadline, quantum,
+    ).await;
+    quantum.limit_sql(db, capture_deadline, stop);
+    ensure!(!stop.is_some_and(|stop| *stop.borrow()), crate::writer::Unavailable);
+    let game = match game {
+        Ok(super::game_openings::Scan::Ready(game)) => game,
+        result => {
+            match result {
+                Ok(super::game_openings::Scan::More(after)) => input.game_scan_after = Some(after),
+                Err(error) if !error.is::<Preparing>() && !super::interrupted(&error) =>
+                    eprintln!("Daily Study Game opening route: {error:#}"),
+                _ => {}
+            }
+            input.remaining = remaining;
+            return Ok(());
+        }
+    };
+    let card = &game.card;
+    let review_count = input.review[0].len();
+    input.review[0].retain(|entry| &entry.card != card);
+    input.reviews -= (review_count - input.review[0].len()) as i64;
+    let introduction_count = input.intro[0].len();
+    input.intro[0].retain(|entry| &entry.card != card);
+    input.introductions -= (introduction_count - input.intro[0].len()) as i64;
+    input.pending.retain(|pending| &pending.entry.card != card);
+    input.game = Some(game);
+    Ok(())
+}
+
 async fn capture_resumable(
     db: &Connection,
     key: &str,
@@ -422,7 +473,7 @@ async fn capture_resumable(
             Some(input) => (Some(input.scope), input.ready, input.intro, input.pending, input.route_deferred),
             None => (None, false, VecDeque::new(), VecDeque::new(), false),
         };
-        return Ok(Some(Input {
+        let mut input = Input {
             revision,
             key: key.to_owned(),
             selected,
@@ -440,10 +491,14 @@ async fn capture_resumable(
             review: [VecDeque::new(), VecDeque::new()],
             intro: [intro, VecDeque::new()],
             immediate: VecDeque::new(),
+            game: None,
+            game_scan_after: None,
             pending,
             day,
             remaining,
-        }));
+        };
+        capture_game(db, &mut input, capture_deadline, stop, quantum).await?;
+        return Ok(Some(input));
     }
     let work = ready_work(db, &day)?;
     let immediate = read_immediate(db, &day.key, &mut remaining, quantum).await?;
@@ -477,7 +532,7 @@ async fn capture_resumable(
             VecDeque::new()
         },
     ];
-    Ok(Some(Input {
+    let mut input = Input {
         revision,
         key: key.to_owned(),
         selected,
@@ -495,10 +550,14 @@ async fn capture_resumable(
         review,
         intro,
         immediate,
+        game: None,
+        game_scan_after: None,
         pending,
         day,
         remaining,
-    }))
+    };
+    capture_game(db, &mut input, capture_deadline, stop, quantum).await?;
+    Ok(Some(input))
 }
 
 async fn read_immediate(
@@ -662,6 +721,9 @@ impl Input {
     }
 
     fn choose(&mut self, selected: i64) -> Option<Entry> {
+        if let Some(game) = self.game.take() {
+            return Some(game);
+        }
         if self.focus.is_some() {
             if self
                 .pending
@@ -837,6 +899,7 @@ impl Input {
 struct WitnessRecovery {
     authoring: Option<i64>,
     missing: Vec<(String, i64, i64)>,
+    game_scan_after: Option<i64>,
 }
 
 impl WitnessRecovery {
@@ -847,7 +910,7 @@ impl WitnessRecovery {
         } else {
             Some(db.query_row("SELECT authoring FROM daily_clock WHERE singleton=1", [], |r| r.get(0))?)
         };
-        Ok(Self { authoring, missing })
+        Ok(Self { authoring, missing, game_scan_after: input.game_scan_after })
     }
 
     /// Record only the still-current authored input, after the order activation
@@ -864,7 +927,8 @@ impl WitnessRecovery {
                 )?;
             }
         }
-        if inserted > 0 {
+        super::game_openings::publish_scan(db, key, self.game_scan_after)?;
+        if inserted > 0 || self.game_scan_after.is_some() {
             db.execute(
                 "INSERT INTO study_order_witness_progress(singleton,generation)
                  SELECT 1,head FROM study_order_state WHERE singleton=1

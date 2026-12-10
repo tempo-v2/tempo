@@ -3,7 +3,7 @@ use crate::{
     catalog::{self, MissTarget},
     db,
     game_feedback::{self, MissBasis, Pair},
-    games, opening_catalog, opening_learning_store, review,
+    games, opening_catalog::{self, MissRoute}, opening_learning_store, review,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::Utc;
@@ -220,7 +220,7 @@ enum LearningState {
     Unseen,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyExpected {
     availability_version: i64,
@@ -230,7 +230,7 @@ struct LegacyExpected {
     schedule_version: i64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct CurrentExpected {
     reply_epoch: i64,
@@ -239,7 +239,7 @@ struct CurrentExpected {
     schedule_version: i64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 enum Expected {
     Current(CurrentExpected),
@@ -302,7 +302,7 @@ impl Expected {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Command {
     contract_version: u8,
@@ -490,13 +490,21 @@ pub enum Prepared {
     Apply(Box<Apply>),
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Apply {
     command: Command,
     fingerprint: String,
     event: String,
     evidence: Value,
     seen_event: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forward: Option<Forward>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Forward {
+    book: i64,
+    route: MissRoute,
 }
 
 impl Command {
@@ -549,6 +557,7 @@ impl Command {
             event,
             evidence,
             seen_event,
+            forward: None,
         })))
     }
 }
@@ -602,12 +611,42 @@ pub(crate) fn prepare_book(
             event,
             evidence,
             seen_event,
+            forward: None,
         },
         existing,
     ))
 }
 
 impl Apply {
+    pub(crate) fn forward_book(&self) -> Option<i64> {
+        self.forward.as_ref().map(|forward| forward.book)
+    }
+
+    pub(crate) fn bind_forward(
+        &mut self, book: i64, target: &MissTarget, ply: usize, route: MissRoute,
+    ) -> Result<()> {
+        ensure!(self.command.target == *target, Rejected::TargetChanged);
+        let Source::AuthoredBook { ply: selected, .. } = self.command.source else {
+            return Err(Rejected::Invalid.into());
+        };
+        ensure!(ply == selected, Rejected::TargetChanged);
+        self.forward = Some(Forward { book, route });
+        Ok(())
+    }
+
+    pub(crate) fn finalize_forward(&mut self, db: &Connection) -> Result<()> {
+        let Some(forward) = &self.forward else { return Ok(()) };
+        if read_delivery(db, &self.command.request_id)?.is_some() || read_event(db, &self.event)?.is_some() {
+            return Ok(());
+        }
+        ensure!(crate::opening_book::revision(db)? == forward.book, Rejected::AuthoringChanged);
+        let actual = current_expected(db, &self.command.target)?;
+        self.command.expected.check_content(db, &self.command.target.card_id, &actual)?;
+        self.command.expected = Expected::Current(actual);
+        self.fingerprint = blake3::hash(&serde_json::to_vec(&self.command)?).to_hex().to_string();
+        Ok(())
+    }
+
     pub(crate) fn book_expectation(&self) -> (&str, i64, bool) {
         let (learning_state, schedule_version) = self.command.expected.learning();
         (
@@ -752,26 +791,31 @@ impl Apply {
             let prior = opening_learning_store::memory(tx, &target.card_id)?;
             let assessment = record_assessment(tx, &target.card_id)?;
             // Keep 12 trigger-inclusive writes for deferral, goal, generation and receipt.
-            let repeat = review::external_again(
-                tx,
-                &target.card_id,
-                assessment,
-                None,
-                now,
-                before + WRITE_LIMIT - 12,
-            )?;
+            let repeat = if self.forward.is_some() {
+                review::game_opening_again(tx, &target.card_id, now)?;
+                Value::Null
+            } else {
+                serde_json::to_value(review::external_again(
+                    tx, &target.card_id, assessment, None, now, before + WRITE_LIMIT - 12,
+                )?)?
+            };
             let after = opening_learning_store::memory(tx, &target.card_id)?;
             (
                 Some(assessment),
                 json!({"before":prior,"after":after}),
-                serde_json::to_value(repeat)?,
+                repeat,
             )
         } else {
             (None, Value::Null, Value::Null)
         };
-        let (goal, created) =
-            crate::opening_priority::join(tx, &target.card_id, actual.reply_epoch)?;
-        let receipt = json!({
+        let game_study = self.forward.is_some();
+        let (goal, created) = match self.forward {
+            Some(forward) => crate::daily_store::game_openings::accept(
+                tx, &target.card_id, actual.reply_epoch, &forward.route,
+            )?,
+            None => crate::opening_priority::join(tx, &target.card_id, actual.reply_epoch)?,
+        };
+        let mut receipt = json!({
             "request_id":request,"event":serde_json::from_str::<Value>(&self.event)?,
             "dataset":command.dataset,"contract_version":command.contract_version,"accepted_at":now,
             "source":command.source,"target":target,"expected":expected,
@@ -780,6 +824,9 @@ impl Apply {
             "assessment_id":assessment,"rating":rating,"repeat":repeat,
             "priority":{"goal_id":goal,"intent":if created { "recorded" } else { "joined_existing" }},
         });
+        if game_study {
+            receipt["priority"]["mode"] = json!("game_study");
+        }
         let body = serde_json::to_string(&receipt)?;
         ensure!(
             body.len() <= 32 * 1024,

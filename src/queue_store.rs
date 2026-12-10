@@ -519,7 +519,8 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 None
             };
             let data = single_data.as_deref().unwrap_or(data);
-            let single = pass.members.len() == 1 && pass.focus.is_none();
+            let single = pass.members.len() == 1 && pass.focus.is_none()
+                && pass.members[0].game.is_none();
             let selected = if single {
                 daily_store::commit_slot(db, &entry.card, now)?;
                 let selected = issue(db, &entry, now, None)?;
@@ -731,7 +732,7 @@ fn issue_pass_member(
     exhausted_focus_repeat: bool,
     focus: Option<&str>,
 ) -> Result<Option<Selected>> {
-    if let Some(after) = member.pending_after.filter(|_| !exhausted_focus_repeat) {
+    if let Some(after) = member.pending_after.filter(|_| !exhausted_focus_repeat && member.game.is_none()) {
         let selected: i64 = db.query_row(
             "SELECT selected FROM queue_state WHERE singleton=1",
             [],
@@ -741,8 +742,11 @@ fn issue_pass_member(
             return Ok(None);
         }
     }
-    if !opening_pass::member_current(db, day, member, focus)? || !opening_current(db, &member.card)?
-    {
+    let current = match &member.game {
+        Some(work) => daily_store::game_openings::current(db, day, member, work)?,
+        None => opening_pass::member_current(db, day, member, focus)?,
+    };
+    if !current || !opening_current(db, &member.card)? {
         return Ok(None);
     }
     let entry = daily_store::order::Entry {
@@ -750,7 +754,7 @@ fn issue_pass_member(
         kind: "opening".to_owned(),
         availability: member.availability,
         schedule: member.schedule,
-        affects_kind_order: true,
+        affects_kind_order: member.game.is_none(),
         balance: None,
         pending_after: member.pending_after,
         pending_accepted_at: member.pending_accepted_at,
@@ -759,8 +763,13 @@ fn issue_pass_member(
         ordinal: 0,
         opening_pass: None,
     };
-    daily_store::commit_slot(db, &member.card, now)?;
-    let selected = issue(db, &entry, now, focus)?;
+    if member.game.is_none() || !member.introduction {
+        daily_store::commit_slot(db, &member.card, now)?;
+    }
+    let selected = issue(db, &entry, now, if member.game.is_some() { None } else { focus })?;
+    if let Some(work) = &member.game {
+        daily_store::game_openings::reserve(db, selected.work, member, work)?;
+    }
     Ok(Some(selected))
 }
 
@@ -822,15 +831,22 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
 pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<()> {
     db.execute_batch("SAVEPOINT queue_finish")?;
     let result = (|| {
-        let lease: Option<(String, String)> = if completed {
-            None
+        let issued = db.query_row(
+            "SELECT kind,card_id,game_goal,game_generation,game_restore_pending,game_introduction
+             FROM queue_issued WHERE work=?1",
+            [work],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?)),
+        ).optional()?;
+        let lease = if let Some((kind, card, goal, generation, restore, introduction)) = issued {
+            if let Some((goal, generation)) = goal.zip(generation) {
+                daily_store::game_openings::finish(db, goal, generation, &card, introduction, completed)?;
+                (!completed && restore).then_some((kind, card))
+            } else {
+                (!completed).then_some((kind, card))
+            }
         } else {
-            db.query_row(
-                "SELECT kind,card_id FROM queue_issued WHERE work=?1",
-                [work],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
+            None
         };
         if let Some((kind, card)) = lease
             && (kind != "opening" || opening_current(db, &card)?)

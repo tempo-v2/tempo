@@ -399,14 +399,18 @@ impl Item {
                 ply,
                 played,
                 target,
+                route,
             } => {
-                let (apply, existing) = opening_miss::prepare_book(
+                let (mut apply, existing) = opening_miss::prepare_book(
                     tx,
                     item.game_id.clone(),
                     *target.clone(),
                     ply,
                     json!({"ply":ply,"played_uci":played,"origin":origin}),
                 )?;
+                if cohort == FUTURE {
+                    apply.bind_forward(revision, &target, ply, route)?;
+                }
                 let (_, _, introduced) = apply.book_expectation();
                 item.result = if existing.is_some() {
                     "already_processed"
@@ -610,9 +614,9 @@ fn recover(db: &Connection, book: &mut Cache, turn: &Turn<'_>) -> Result<bool> {
     }
     match saved.phase.as_str() {
         "preparing" => prepare_page(tx, book, saved, BACKFILL, turn),
-        "applying" => apply_one(tx, saved, BACKFILL, turn),
+        "applying" => apply_one(tx, saved, BACKFILL, book, turn),
         "done" if automatic => {
-            if apply_one(tx, saved, FUTURE, turn)? {
+            if apply_one(tx, saved, FUTURE, book, turn)? {
                 return Ok(true);
             }
             let tx = db.unchecked_transaction()?;
@@ -674,6 +678,7 @@ fn refresh_departures(db: &Connection, book: &mut Cache, turn: &Turn<'_>) -> Res
                     ply,
                     played,
                     target,
+                    ..
                 } => Some(VerifiedDeparture {
                     book: revision,
                     target,
@@ -828,6 +833,7 @@ fn prepare_page(
 
 struct Pending {
     ordinal: i64,
+    game: String,
     preview: String,
     finalized: Option<String>,
     detail: String,
@@ -837,19 +843,41 @@ fn apply_one(
     tx: rusqlite::Transaction<'_>,
     saved: Run,
     cohort: &'static str,
+    book: &mut Cache,
     turn: &Turn<'_>,
 ) -> Result<bool> {
     let pending = tx.query_row(
-        "SELECT ordinal,preview,finalized,detail FROM book_miss_item
+        "SELECT ordinal,preview,finalized,detail,game_id FROM book_miss_item
          WHERE run=?1 AND cohort=?2 AND result IN ('selected_again','selected_introduction') ORDER BY day,played_at,ordinal LIMIT 1",
         (&saved.id,cohort), |r| Ok(Pending {
-            ordinal:r.get(0)?,preview:r.get(1)?,finalized:r.get(2)?,detail:r.get(3)?,
+            ordinal:r.get(0)?,preview:r.get(1)?,finalized:r.get(2)?,detail:r.get(3)?,game:r.get(4)?,
         }),
     ).optional()?;
+    let forward = if cohort == FUTURE {
+        let Some(item) = &pending else { return Ok(false) };
+        let revision = authoring(&tx)?;
+        let mut apply: Apply = serde_json::from_str(&item.preview)?;
+        let checked = if apply.forward_book() == Some(revision) {
+            Ok(apply)
+        } else {
+            // A schema-84 preview or an intervening book change requires a
+            // fresh verification of the same addressed game and selected miss.
+            let (game, learner) = games::book_game(&tx, &item.game)?;
+            match book.current(&tx, revision, &|| turn.stopping())?
+                .evaluate(&game, learner, &|| turn.stopping())? {
+                Decision::Miss { target, ply, route, .. } => apply
+                    .bind_forward(revision, &target, ply, route).map(|()| apply),
+                Decision::NoMiss { .. } => Err(opening_miss::Rejected::TargetChanged.into()),
+            }
+        };
+        Some((revision, checked.map_err(|error| {
+            error.downcast_ref::<opening_miss::Rejected>()
+                .map_or("target_changed", opening_miss::Rejected::code)
+        })))
+    } else {
+        None
+    };
     tx.commit()?;
-    if pending.is_none() && cohort == FUTURE {
-        return Ok(false);
-    }
     turn.write(move |db| {
         let Some(current) = run(db)? else {
             return Ok(false);
@@ -867,15 +895,35 @@ fn apply_one(
             )?;
             return Ok(true);
         };
-        accept_item(db, &saved.id, cohort, item)
+        if let Some((revision, _)) = &forward
+            && authoring(db)? != *revision
+        {
+            return Ok(true);
+        }
+        match &forward {
+            Some((_, Err(reason))) => {
+                let mut detail: Value = serde_json::from_str(&item.detail)?;
+                detail["conflict"] = json!(reason);
+                record_item(db, &saved.id, cohort, item.ordinal, "needs_review", &detail)?;
+                Ok(true)
+            }
+            _ => {
+                let forward = forward.as_ref().and_then(|(_, prepared)| prepared.as_ref().ok());
+                accept_item(db, &saved.id, cohort, item, forward)
+            }
+        }
     })
 }
 
-fn accept_item(db: &mut Connection, run: &str, cohort: &str, item: &Pending) -> Result<bool> {
+fn accept_item(
+    db: &mut Connection, run: &str, cohort: &str, item: &Pending, forward: Option<&Apply>,
+) -> Result<bool> {
     let turn_start = db.total_changes();
     let original: Apply = serde_json::from_str(&item.preview)?;
     let (card, initial, _) = original.book_expectation();
-    let apply: Apply = if let Some(exact) = &item.finalized {
+    let mut apply: Apply = if let Some(forward) = forward {
+        forward.clone()
+    } else if let Some(exact) = &item.finalized {
         serde_json::from_str(exact)?
     } else {
         let mut apply: Apply = serde_json::from_str(&item.preview)?;
@@ -896,6 +944,13 @@ fn accept_item(db: &mut Connection, run: &str, cohort: &str, item: &Pending) -> 
         let tx = db.transaction_with_behavior(Immediate)?;
         {
             let _budget = AcceptanceBudget::start(&tx);
+            if forward.is_some() {
+                apply.finalize_forward(&tx)?;
+                tx.execute(
+                    "UPDATE book_miss_item SET finalized=?1 WHERE run=?2 AND cohort=?3 AND ordinal=?4",
+                    params![serde_json::to_string(&apply)?, run, cohort, item.ordinal],
+                )?;
+            }
             let receipt = apply.accept_in_transaction(&tx, turn_start)?;
             detail["receipt_request"] = json!(receipt.request);
             detail["priority"] = receipt.priority;
@@ -949,6 +1004,255 @@ fn record_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn study_fixture(db: &mut Connection, now: i64, allowance: i64) -> Result<Vec<String>> {
+        use crate::{catalog, chess};
+        catalog::save_opening(
+            db,
+            &catalog::OpeningInput {
+                name: "Italian Game".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        db.execute(
+            "UPDATE new_opening_settings SET opening_limit=?1,ordering='standard'",
+            [allowance],
+        )?;
+        let first = crate::learning::day_at(now - 4 * 86400)?;
+        db.execute("INSERT INTO book_miss_preparations VALUES('forward-test')", [])?;
+        db.execute(
+            "INSERT INTO book_miss_run(singleton,run,phase,as_of,first_day,last_day,authoring,cutoff,future_after)
+             VALUES(1,'forward-test','done',?1,?2,?2,?3,0,0)",
+            (now - 4 * 86400, first, authoring(db)?),
+        )?;
+        db.execute("UPDATE book_miss_settings SET enabled=1", [])?;
+        while !crate::queue_store::seed_batch(db)? {}
+        let cards = ["e2e4", "g1f3", "f1c4"].into_iter().map(|movement| {
+            Ok(db.query_row("SELECT id FROM cards WHERE answers=json_array(?1)", [movement], |r| r.get(0))?)
+        }).collect::<Result<_>>()?;
+        Ok(cards)
+    }
+
+    fn imported_game(db: &Connection, now: i64, movement: &str) -> Result<games::Acceptance> {
+        let date = crate::learning::day_at(now - 86400)?.replace('-', ".");
+        let pgn = format!(
+            "[White \"Learner\"]\n[Black \"Peer\"]\n[Date \"{date}\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 3. {movement} 1-0\n",
+        );
+        let record = crate::providers::upload_record(std::io::Cursor::new(pgn), 0, "Learner")?
+            .context("uploaded game")?.0.context("parsed game")?;
+        games::accept_game(db, &record)
+    }
+
+    fn recover_forward(path: &std::path::Path) -> Result<()> {
+        tokio::task::block_in_place(|| recover_forward_blocking(path))
+    }
+
+    fn recover_forward_blocking(path: &std::path::Path) -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let reader = db::Database::read_with_busy_timeout(path, Duration::ZERO)?;
+        reader.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read { table_name: "jobs" | "repertoire_feedback" | "mismatches", .. }
+                => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let (stop, shutdown) = watch::channel(false);
+        let (writer, thread) = Writer::start_joinable(db::Database::open(path)?, None, shutdown.clone())?;
+        let result = (|| {
+            let mut book = Cache::default();
+            let turn = Turn { writer: &writer, deadline: Instant::now() + TURN_LIMIT, shutdown: &shutdown };
+            for _ in 0..8 {
+                if !recover(&reader, &mut book, &turn)? {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("fixture Book Miss recovery did not settle");
+        })();
+        stop.send(true)?;
+        writer.close();
+        thread.join().expect("Book Miss fixture writer")?;
+        result
+    }
+
+    fn next_opening(db: &mut Connection, now: i64) -> Result<Value> {
+        let next = crate::review::next_at(db, crate::study::Next { dataset: None, after: None }, now)?;
+        Ok(serde_json::to_value(next.context("prepared Study exercise")?)?)
+    }
+
+    fn study_command(db: &mut Connection, now: i64, view: &Value, action: Value) -> Result<Value> {
+        let command = serde_json::from_value(json!({
+            "dataset": view["dataset"],
+            "run": view["opening"]["run"],
+            "revision": view["opening"]["revision"],
+            "action": action,
+        }))?;
+        Ok(crate::review::opening_command_at(db, command, now)?["view"].clone())
+    }
+
+    fn play_parent(db: &mut Connection, now: i64, view: &Value, movement: &str, role: &str) -> Result<Value> {
+        assert_eq!(view["opening"]["role"], role, "{view}");
+        let action = if role == "replay" {
+            json!({"kind":"replay"})
+        } else {
+            json!({"kind":"play","movement":movement})
+        };
+        let accepted = study_command(db, now, view, action)?;
+        assert_eq!(accepted["opening"]["feedback"]["moves"][0], movement);
+        study_command(db, now, &accepted, json!({"kind":"advance"}))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn imported_game_teaches_all_unseen_parents_outside_the_regular_allowance() -> Result<()> {
+        for allowance in [0, 20] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("quota.sqlite3");
+            let mut db = db::Database::init(&path)?;
+            let now = Utc::now().timestamp();
+            let cards = study_fixture(&mut db, now, allowance)?;
+            let day = crate::daily_store::day_at(now)?;
+            crate::daily_store::prepare_test_day(&mut db, now)?;
+            db.execute("UPDATE daily_day SET opening_charged=?1 WHERE day=?2", (allowance, &day))?;
+            assert!(matches!(imported_game(&db, now, "Bb5")?, games::Acceptance::Added(_)));
+            recover_forward(&path)?;
+            imported_game(&db, now, "Bb5")?;
+            recover_forward(&path)?;
+            assert_eq!(db.query_row("SELECT count(*) FROM opening_miss_receipts", [], |r| r.get::<_, i64>(0))?, 1);
+            for (index, movement) in ["e2e4", "g1f3", "f1c4"].into_iter().enumerate() {
+                crate::daily_store::prepare_test_day(&mut db, now)?;
+                let counts = crate::daily_store::counts(&db, now)?.context("published counts")?;
+                assert_eq!(counts["new"], 1, "{counts}");
+                let mut view = next_opening(&mut db, now)?;
+                for parent in ["e2e4", "g1f3"].into_iter().take(index) {
+                    view = play_parent(&mut db, now, &view, parent, "replay")?;
+                }
+                assert_eq!(view["opening"]["role"], "teach");
+                assert_eq!(view["opening"]["guide"], movement);
+                let accepted = study_command(&mut db, now, &view, json!({"kind":"play","movement":movement}))?;
+                assert_eq!(accepted["opening"]["phase"], "complete");
+                study_command(&mut db, now, &accepted, json!({"kind":"leave"}))?;
+                assert_eq!(db.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_, usize>(0))?, index + 1);
+                assert_eq!(
+                    db.query_row("SELECT opening_charged FROM daily_day WHERE day=?1", [&day], |r| r.get::<_, i64>(0))?,
+                    allowance,
+                );
+            }
+            assert_eq!(
+                db.query_row("SELECT state FROM opening_priority WHERE target=?1", [&cards[2]], |r| r.get::<_, String>(0))?,
+                "fulfilled",
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart() -> Result<()> {
+        use crate::learning::{self, Rating};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("again.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let cards = study_fixture(&mut db, now, 20)?;
+        crate::catalog::save_opening(
+            &db,
+            &crate::catalog::OpeningInput {
+                name: "Queen's pawn".into(),
+                color: "white".into(),
+                route: crate::chess::parse_gap_pgn("1. d4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        for card in &cards {
+            crate::review::record_rating(&db, card, 1, None, Rating::Good, now - 60, None)?;
+        }
+        db.execute("UPDATE learning SET due_at=?1", [now + 864000])?;
+        let before = serde_json::to_value(crate::opening_learning_store::memory(&db, &cards[0])?)?;
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        assert_eq!(crate::daily_store::counts(&db, now)?.unwrap()["new"], 1);
+        imported_game(&db, now, "Bb5")?;
+        recover_forward(&path)?;
+        let after_game = serde_json::to_value(crate::opening_learning_store::memory(&db, &cards[2])?)?;
+        assert!(after_game["due_at"].as_i64().unwrap() < now + 864000);
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let mut view = next_opening(&mut db, now)?;
+        imported_game(&db, now, "d4")?;
+        recover_forward(&path)?;
+        assert_eq!(next_opening(&mut db, now)?["opening"]["run"], view["opening"]["run"]);
+        view = play_parent(&mut db, now, &view, "e2e4", "recall")?;
+        view = play_parent(&mut db, now, &view, "g1f3", "recall")?;
+        assert_eq!(view["opening"]["role"], "scheduled");
+        let accepted = study_command(&mut db, now, &view, json!({"kind":"play","movement":"f1c4"}))?;
+        assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+        assert_eq!(
+            db.query_row("SELECT state,game_generation FROM opening_priority WHERE target=?1", [&cards[2]],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?,
+            ("preparing".into(), 2),
+        );
+        assert_eq!(serde_json::to_value(crate::opening_learning_store::memory(&db, &cards[0])?)?, before);
+        study_command(&mut db, now, &accepted, json!({"kind":"leave"}))?;
+        drop(db);
+        let mut db = db::Database::open(&path)?;
+        let tomorrow = now + 86400;
+        assert_ne!(learning::day_at(now)?, learning::day_at(tomorrow)?);
+        crate::daily_store::prepare_test_day(&mut db, tomorrow)?;
+        let next = next_opening(&mut db, tomorrow)?;
+        assert_eq!(next["opening"]["role"], "recall");
+        assert_eq!(db.query_row("SELECT card_id FROM queue_issued", [], |r| r.get::<_, String>(0))?, cards[2]);
+        assert_eq!(db.query_row("SELECT count(*) FROM opening_miss_receipts", [], |r| r.get::<_, i64>(0))?, 2);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retained_forward_preview_is_verified_on_upgrade_and_stale_route_leaves_study_available() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("retained.sqlite3");
+        let mut db = db::Database::predecessor(&path, 84)?;
+        let now = Utc::now().timestamp();
+        study_fixture(&mut db, now, 0)?;
+        imported_game(&db, now, "Bb5")?;
+        let archived = games::archive_page(&db, 0, games::archive_end(&db)?, 1)?.pop()
+            .context("archived fixture")?;
+        let revision = authoring(&db)?;
+        let item = Item::from_archive(
+            &db, &run(&db)?.unwrap(), FUTURE, revision, &mut Cache::default(), archived, &|| false,
+        )?;
+        item.persist(&db, "forward-test", FUTURE)?;
+        db.execute(
+            "UPDATE book_miss_item SET preview=json_remove(preview,'$.forward'),
+             finalized=json_remove(preview,'$.forward')",
+            [],
+        )?;
+        db.execute("UPDATE book_miss_run SET future_after=?1", [item.ordinal])?;
+        drop(db);
+
+        db::Database::migrate_games(&path)?;
+        recover_forward(&path)?;
+        let mut db = db::Database::open(&path)?;
+        let recorded: String = db.query_row(
+            "SELECT receipt FROM opening_miss_receipts", [], |r| r.get(0),
+        )?;
+        assert_eq!(serde_json::from_str::<Value>(&recorded)?["priority"]["mode"], "game_study");
+        let line: String = db.query_row("SELECT id FROM active_opening_routes", [], |r| r.get(0))?;
+        crate::opening_catalog::archive_line(&db, &line)?;
+        let tactic_route = crate::chess::parse_gap_pgn("1. d4 *")?.main;
+        let tactic = crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+            name: "Independent tactic",
+            route: &tactic_route,
+            answers: &tactic_route.moves,
+            source: None,
+        })?;
+        let tactic = crate::catalog::apply_tactic(&db, &tactic)?;
+        let settings = crate::queue_store::new_opening_settings(&db)?;
+        assert_eq!(settings.opening_limit, 0);
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let next = crate::review::next_at(&mut db, crate::study::Next { dataset: None, after: None }, now)?
+            .context("unrelated Study work")?;
+        assert_eq!(crate::study_store::test_attempt_card(&db, next.attempt)?, tactic);
+        assert_eq!(db.query_row("SELECT receipt FROM opening_miss_receipts", [], |r| r.get::<_, String>(0))?, recorded);
+        Ok(())
+    }
 
     #[test]
     fn only_completed_evaluations_are_eligible_after_migration() -> Result<()> {

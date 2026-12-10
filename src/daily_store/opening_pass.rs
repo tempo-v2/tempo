@@ -52,7 +52,9 @@ pub(crate) struct Member {
     pub pending_accepted_at: Option<i64>,
     pub obligation: Option<i64>,
     pub introduction: bool,
-    review_slot: bool,
+    pub(super) review_slot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) game: Option<super::game_openings::Work>,
 }
 
 impl Member {
@@ -110,6 +112,7 @@ fn eligible(
                     obligation: r.get(4)?,
                     introduction: r.get(5)?,
                     review_slot: r.get(7)?,
+                    game: None,
                 },
                 waiting: r.get(6)?,
             })
@@ -226,7 +229,7 @@ pub(super) fn attach(
     remaining: &mut usize,
 ) -> Result<()> {
     for index in 0..entries.len() {
-        if entries[index].kind != "opening" {
+        if entries[index].kind != "opening" || entries[index].opening_pass.is_some() {
             continue;
         }
         let mut pass = witnesses.remove(&entries[index].card).ok_or(Preparing)?;

@@ -181,6 +181,32 @@ fn apply_rating(
     first_due: Option<(i64, String)>,
     _write_budget: Option<u64>,
 ) -> Result<(queue_store::RepeatOutcome, Option<String>)> {
+    let day = save_rating(db, card, rating, now, first_due)?;
+    let repeat = if matches!(rating, Rating::Again) {
+        match opening_work {
+            Some(work) => queue_store::admit_opening_repeat(db, card, attempt, work, now)?,
+            None => queue_store::admit_repeat(db, card, attempt, now)?,
+        }
+    } else {
+        queue_store::RepeatOutcome::None
+    };
+    Ok((repeat, day))
+}
+
+/// The automatic miss owns a prepared urgent obligation. Save the same
+/// Learning transition without scheduling a second, normally spaced repeat.
+pub(crate) fn game_opening_again(db: &Connection, card: &str, now: i64) -> Result<()> {
+    save_rating(db, card, Rating::Again, now, None)?;
+    Ok(())
+}
+
+fn save_rating(
+    db: &Connection,
+    card: &str,
+    rating: Rating,
+    now: i64,
+    first_due: Option<(i64, String)>,
+) -> Result<Option<String>> {
     let prior = db::prior_review(db, card)?;
     let first_review = prior.is_none();
     anyhow::ensure!(
@@ -196,15 +222,7 @@ fn apply_rating(
     if first_review {
         daily_store::refresh_parent(db, card, now)?;
     }
-    let repeat = if matches!(rating, Rating::Again) {
-        match opening_work {
-            Some(work) => queue_store::admit_opening_repeat(db, card, attempt, work, now)?,
-            None => queue_store::admit_repeat(db, card, attempt, now)?,
-        }
-    } else {
-        queue_store::RepeatOutcome::None
-    };
-    Ok((repeat, day))
+    Ok(day)
 }
 
 fn finish_attempt(db: &Connection, attempt: i64, now: i64) -> Result<()> {

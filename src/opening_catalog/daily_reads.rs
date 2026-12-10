@@ -195,3 +195,28 @@ pub(crate) fn issued_position_available(
             && crate::chess::position_id(&board) == expected_position
     }))
 }
+
+/// Return the published card authorizing this exact move, without loading notes or context.
+pub(crate) fn route_reply(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    position: &str,
+    movement: &str,
+    remaining: &mut usize,
+) -> Result<Option<String>> {
+    let byte_limit = (*remaining).min(MAX_PUBLISHED_ROUTE_BYTES);
+    let row: Option<(String, Option<String>)> = db.query_row(
+        "SELECT id,CASE WHEN octet_length(answers)<=?4 THEN answers END FROM active_opening_position
+         WHERE (repertoire_id,color,position_id)=(?1,?2,?3)",
+        (repertoire, color, position, byte_limit),
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?;
+    let Some((card, answers)) = row else { return Ok(None) };
+    let Some(answers) = answers else { return Err(crate::catalog::RouteUnavailable.into()) };
+    *remaining = remaining.checked_sub(answers.len() + card.len())
+        .ok_or(crate::catalog::RouteUnavailable)?;
+    let authorized = serde_json::from_str::<Vec<String>>(&answers)?
+        .iter().any(|answer| answer == movement);
+    Ok(authorized.then_some(card))
+}

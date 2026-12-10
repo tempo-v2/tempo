@@ -17,7 +17,9 @@ const GAME_PAYLOAD_SCHEMA: i32 = 82;
 // A stopped payload conversion is not a servable schema. Older binaries also
 // reject this sentinel, and no normal read depends on Games-owned state.
 pub(crate) const GAME_PAYLOAD_INCOMPLETE: i32 = 83;
-pub(crate) const SCHEMA: i32 = 84;
+const STUDY_ROUTE_DEFER_SCHEMA: i32 = 84;
+pub(crate) const SCHEMA: i32 = 85;
+const GAME_OPENING_PRIORITY: &str = include_str!("game_opening_priority.sql");
 const STUDY_ORDER_ROUTE_DEFER: &str = include_str!("study_order_route_defer.sql");
 pub(crate) const STUDY_SUMMARY_BUCKET: &str =
     "ALTER TABLE attempts ADD COLUMN summary_bucket TEXT;";
@@ -42,6 +44,19 @@ const DAILY_GAME_SYNC: &str = include_str!("daily_game_sync.sql");
 const TACTIC_SOURCE_UPGRADE: &str = "ALTER TABLE tactics ADD COLUMN source_url TEXT;";
 const ASSESSMENT_KIND: &str = "ALTER TABLE attempts ADD COLUMN assessment_kind TEXT
     NOT NULL DEFAULT 'review' CHECK(assessment_kind IN ('review','external_opening_miss'));";
+
+// Stopped Games conversion may resume after the new tables were committed.
+fn install_game_opening_priority(db: &Connection) -> Result<()> {
+    let installed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='study_order_game_scan')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !installed {
+        db.execute_batch(GAME_OPENING_PRIORITY)?;
+    }
+    Ok(())
+}
 
 fn upgrade_issued_repertoire_labels(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("opening_catalog_study_labels.sql"))?;
@@ -468,8 +483,11 @@ impl Database {
             db.execute_batch(include_str!("opening_book_authority.sql"))?;
             db.execute("UPDATE game_payload_migration SET ready=1 WHERE singleton=1", [])?;
         }
-        if version == SCHEMA {
+        if version >= STUDY_ROUTE_DEFER_SCHEMA {
             db.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
+        }
+        if version == SCHEMA {
+            db.execute_batch(GAME_OPENING_PRIORITY)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -488,7 +506,7 @@ impl Database {
             version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if matches!(version, GAME_PAYLOAD_SCHEMA | SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
+        if matches!(version, GAME_PAYLOAD_SCHEMA | STUDY_ROUTE_DEFER_SCHEMA | SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
             // Earlier, unpublished candidates could already have created the
             // payload tables. Fix their owner boundaries before resuming
             // the same stopped migration, without touching accepted rows.
@@ -515,7 +533,10 @@ impl Database {
             tx.execute_batch("DROP TRIGGER IF EXISTS game_output_reclaimed")?;
             if version != SCHEMA {
                 tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
-                tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
+                install_game_opening_priority(&tx)?;
+                if version != STUDY_ROUTE_DEFER_SCHEMA {
+                    tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
+                }
                 let next_schema = if crate::game_payload_migration::ready(&tx)? {
                     SCHEMA
                 } else {
@@ -774,6 +795,7 @@ impl Database {
                 tx.execute_batch(include_str!("opening_book_authority.sql"))?;
             }
             tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
+            install_game_opening_priority(&tx)?;
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
@@ -897,6 +919,7 @@ impl Database {
         tx.execute_batch(include_str!("game_payload_store.sql"))?;
         tx.execute_batch(include_str!("opening_book_authority.sql"))?;
         tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
+        install_game_opening_priority(&tx)?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
