@@ -147,6 +147,17 @@ impl Database {
         );
         let db = Self::create(path, version)?;
         db.execute_batch(&STUDY_ORDER_ROUTE_DEFER.replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+        // Current fixture commands can seed an ordinary predecessor exercise.
+        // Empty Game capabilities live only on this fixture connection.
+        db.execute_batch(
+            "CREATE TEMP VIEW opening_game_goals AS
+               SELECT NULL AS id,NULL AS target,NULL AS reply_epoch,NULL AS game_generation,
+                      NULL AS game_prefix WHERE 0;
+             CREATE TEMP TABLE opening_game_lease(work INTEGER PRIMARY KEY,goal INTEGER,
+                 generation INTEGER,introduction INTEGER);
+             CREATE TEMP TABLE study_order_game_scan(singleton INTEGER PRIMARY KEY,day TEXT,
+                 revision INTEGER,after_goal INTEGER);",
+        )?;
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving
         // the actual predecessor file for the stopped migration.

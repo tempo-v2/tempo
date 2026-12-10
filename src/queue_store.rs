@@ -370,6 +370,7 @@ fn issue(
     entry: &daily_store::order::Entry,
     now: i64,
     focus: Option<&str>,
+    preserve_pending: bool,
 ) -> Result<Selected> {
     let card = &entry.card;
     let kind = &entry.kind;
@@ -393,10 +394,11 @@ fn issue(
     } else {
         ("", "", "")
     };
+    let pending_guard = if preserve_pending { " AND 0" } else { "" };
     let query = format!(
         "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,obligation{column})
          SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,q.obligation{value}
-         FROM prepared_queue p LEFT JOIN queue_pending q ON q.card_id=p.card_id
+         FROM prepared_queue p LEFT JOIN queue_pending q ON q.card_id=p.card_id{pending_guard}
          WHERE p.card_id=?1 AND p.active=1 AND p.availability_version=?3 AND p.schedule_version=?4
            AND p.kind=?8 AND q.available_after IS ?5 AND q.accepted_at IS ?6 AND q.obligation IS ?7{focus_guard}
          RETURNING work"
@@ -409,7 +411,9 @@ fn issue(
         .query_row(&query, rusqlite::params_from_iter(params), |r| r.get(0))
         .optional()?
         .ok_or(Preparing)?;
-    db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
+    if !preserve_pending {
+        db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
+    }
     if entry.affects_kind_order {
         db.execute(
             "UPDATE queue_state SET selected=selected+1,last_kind=?1 WHERE singleton=1",
@@ -523,7 +527,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 && pass.members[0].game.is_none();
             let selected = if single {
                 daily_store::commit_slot(db, &entry.card, now)?;
-                let selected = issue(db, &entry, now, None)?;
+                let selected = issue(db, &entry, now, None, false)?;
                 daily_store::order::advance(db, &key, &entry)?;
                 Some(selected)
             } else {
@@ -560,7 +564,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
             return Err(Preparing.into());
         }
         daily_store::commit_slot(db, &entry.card, now)?;
-        let selected = issue(db, &entry, now, None)?;
+        let selected = issue(db, &entry, now, None, false)?;
         daily_store::order::advance(db, &key, &entry)?;
         Ok(Some(selected))
     })();
@@ -587,7 +591,7 @@ pub(crate) fn issue_predecessor_opening(db: &Connection, now: i64) -> Result<Sel
     assert_eq!(head.kind, "opening");
     assert!(head.opening_pass.is_none());
     daily_store::commit_slot(db, &head.card, now)?;
-    let selected = issue(db, &head, now, None)?;
+    let selected = issue(db, &head, now, None, false)?;
     daily_store::order::advance(db, &day, &head)?;
     Ok(selected)
 }
@@ -684,7 +688,7 @@ pub(crate) fn select_tactic(
         let Some(entry) = candidate else { continue };
         db.execute("DELETE FROM queue_issued", [])?;
         daily_store::commit_slot(db, &entry.card, now)?;
-        let selected = issue(db, &entry, now, None)?;
+        let selected = issue(db, &entry, now, None, false)?;
         // This did not consume the daily head. Its simulated successors must
         // be rebuilt against the changed slot and real selection counter.
         db.execute(
@@ -732,7 +736,7 @@ fn issue_pass_member(
     exhausted_focus_repeat: bool,
     focus: Option<&str>,
 ) -> Result<Option<Selected>> {
-    if let Some(after) = member.pending_after.filter(|_| !exhausted_focus_repeat && member.game.is_none()) {
+    if let Some(after) = member.pending_after.filter(|_| !exhausted_focus_repeat) {
         let selected: i64 = db.query_row(
             "SELECT selected FROM queue_state WHERE singleton=1",
             [],
@@ -766,7 +770,7 @@ fn issue_pass_member(
     if member.game.is_none() || !member.introduction {
         daily_store::commit_slot(db, &member.card, now)?;
     }
-    let selected = issue(db, &entry, now, if member.game.is_some() { None } else { focus })?;
+    let selected = issue(db, &entry, now, focus, member.game.is_some())?;
     if let Some(work) = &member.game {
         daily_store::game_openings::reserve(db, selected.work, member, work)?;
     }
@@ -832,16 +836,18 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
     db.execute_batch("SAVEPOINT queue_finish")?;
     let result = (|| {
         let issued = db.query_row(
-            "SELECT kind,card_id,game_goal,game_generation,game_restore_pending,game_introduction
-             FROM queue_issued WHERE work=?1",
+            "SELECT q.kind,q.card_id,g.goal,g.generation,g.introduction
+             FROM queue_issued q LEFT JOIN opening_game_lease g ON g.work=q.work WHERE q.work=?1",
             [work],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?,
-                r.get::<_, Option<i64>>(3)?, r.get::<_, bool>(4)?, r.get::<_, bool>(5)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<bool>>(4)?)),
         ).optional()?;
-        let lease = if let Some((kind, card, goal, generation, restore, introduction)) = issued {
+        let lease = if let Some((kind, card, goal, generation, introduction)) = issued {
             if let Some((goal, generation)) = goal.zip(generation) {
-                daily_store::game_openings::finish(db, goal, generation, &card, introduction, completed)?;
-                (!completed && restore).then_some((kind, card))
+                daily_store::game_openings::finish(
+                    db, goal, generation, &card, introduction.unwrap_or_default(), completed,
+                )?;
+                None
             } else {
                 (!completed).then_some((kind, card))
             }

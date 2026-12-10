@@ -87,8 +87,7 @@ pub(super) async fn prepare(
     )?;
     let mut goals = db.prepare_cached(
         "SELECT id,target,reply_epoch,game_generation,game_prefix
-         FROM opening_priority INDEXED BY opening_game_priority_sequence
-         WHERE game_line IS NOT NULL AND state='preparing' AND id>?1
+         FROM opening_game_goals WHERE id>?1
          ORDER BY id LIMIT ?2",
     )?;
     let mut page = goals.query((after, PAGE + 1))?;
@@ -296,7 +295,7 @@ fn candidate(
     work: Work,
 ) -> Result<Option<Candidate>> {
     Ok(db.query_row(
-        "SELECT p.availability_version,p.schedule_version,p.due_at IS NULL,q.available_after,q.accepted_at,q.obligation,
+        "SELECT p.availability_version,p.schedule_version,p.due_at IS NULL,
                 EXISTS(SELECT 1 FROM daily_due d WHERE d.day=?1 AND d.generation=?2
                      AND d.card_id=p.card_id AND d.schedule_version=p.schedule_version),
                 EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id
@@ -305,14 +304,14 @@ fn candidate(
                 OR EXISTS(SELECT 1 FROM study_order_route_defer r WHERE
                     (r.day,r.card,r.availability,r.schedule,r.authoring)=
                     (?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock)))
-         FROM prepared_queue p LEFT JOIN queue_pending q ON q.card_id=p.card_id AND q.availability=p.availability_version
+         FROM prepared_queue p
          WHERE p.card_id=?3 AND p.active=1 AND p.kind='opening'",
         (&day.key, day.due_head, card),
         |r| {
             let introduction: bool = r.get(2)?;
-            let review_slot: bool = r.get(6)?;
-            let held: bool = r.get(7)?;
-            if r.get::<_, bool>(8)? || held && (introduction || terminal) {
+            let review_slot: bool = r.get(3)?;
+            let held: bool = r.get(4)?;
+            if r.get::<_, bool>(5)? || held && (introduction || terminal) {
                 return Ok(Some(Candidate::Held));
             }
             if !terminal && !introduction && (!review_slot || held) {
@@ -323,9 +322,9 @@ fn candidate(
                 card: card.to_owned(),
                 availability: r.get(0)?,
                 schedule: r.get(1)?,
-                pending_after: r.get(3)?,
-                pending_accepted_at: r.get(4)?,
-                obligation: r.get(5)?,
+                pending_after: None,
+                pending_accepted_at: None,
+                obligation: None,
                 introduction,
                 review_slot,
                 game: Some(work),
@@ -350,15 +349,8 @@ pub(crate) fn current(db: &Connection, day: &str, member: &Member, work: &Work) 
 
 pub(crate) fn reserve(db: &Connection, lease: i64, member: &Member, work: &Work) -> Result<()> {
     db.execute(
-        "UPDATE queue_issued SET game_goal=?2,game_generation=?3,game_restore_pending=?4,
-         game_introduction=?5 WHERE work=?1",
-        (
-            lease,
-            work.goal,
-            work.generation,
-            member.pending_after.is_some(),
-            member.introduction,
-        ),
+        "INSERT INTO opening_game_lease VALUES(?1,?2,?3,?4)",
+        (lease, work.goal, work.generation, member.introduction),
     )?;
     Ok(())
 }

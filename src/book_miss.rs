@@ -1105,7 +1105,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn imported_game_teaches_all_unseen_parents_outside_the_regular_allowance() -> Result<()> {
-        for allowance in [0, 20] {
+        for (allowance, spent) in [(0, 0), (20, 20), (20, 0)] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("quota.sqlite3");
             let mut db = db::Database::init(&path)?;
@@ -1113,7 +1113,7 @@ mod tests {
             let cards = study_fixture(&mut db, now, allowance)?;
             let day = crate::daily_store::day_at(now)?;
             crate::daily_store::prepare_test_day(&mut db, now)?;
-            db.execute("UPDATE daily_day SET opening_charged=?1 WHERE day=?2", (allowance, &day))?;
+            db.execute("UPDATE daily_day SET opening_charged=?1 WHERE day=?2", (spent, &day))?;
             assert!(matches!(imported_game(&db, now, "Bb5")?, games::Acceptance::Added(_)));
             recover_forward(&path)?;
             imported_game(&db, now, "Bb5")?;
@@ -1122,8 +1122,10 @@ mod tests {
             for (index, movement) in ["e2e4", "g1f3", "f1c4"].into_iter().enumerate() {
                 crate::daily_store::prepare_test_day(&mut db, now)?;
                 let counts = crate::daily_store::counts(&db, now)?.context("published counts")?;
-                assert_eq!(counts["new"], 1, "{counts}");
+                assert_eq!(counts["new"], if allowance == spent { 1 } else { 3 - index }, "{counts}");
                 let mut view = next_opening(&mut db, now)?;
+                let active_counts = crate::daily_store::counts(&db, now)?.context("active counts")?;
+                assert_eq!(active_counts["new"], counts["new"], "opening one lesson cannot add a card");
                 for parent in ["e2e4", "g1f3"].into_iter().take(index) {
                     view = play_parent(&mut db, now, &view, parent, "replay")?;
                 }
@@ -1135,7 +1137,7 @@ mod tests {
                 assert_eq!(db.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_, usize>(0))?, index + 1);
                 assert_eq!(
                     db.query_row("SELECT opening_charged FROM daily_day WHERE day=?1", [&day], |r| r.get::<_, i64>(0))?,
-                    allowance,
+                    spent,
                 );
             }
             assert_eq!(
@@ -1201,6 +1203,55 @@ mod tests {
         assert_eq!(next["opening"]["role"], "recall");
         assert_eq!(db.query_row("SELECT card_id FROM queue_issued", [], |r| r.get::<_, String>(0))?, cards[2]);
         assert_eq!(db.query_row("SELECT count(*) FROM opening_miss_receipts", [], |r| r.get::<_, i64>(0))?, 2);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn focused_game_review_keeps_existing_retry_and_scopes_a_new_one() -> Result<()> {
+        use crate::{daily_store::{self, focus}, learning::Rating, queue_store};
+        for prior in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("focus.sqlite3");
+            let mut db = db::Database::init(&path)?;
+            let now = Utc::now().timestamp();
+            let cards = study_fixture(&mut db, now, 0)?;
+            for card in &cards {
+                crate::review::record_rating(&db, card, 1, None, Rating::Good, now - 60, None)?;
+            }
+            db.execute("UPDATE learning SET due_at=?1", [now + 864000])?;
+            if prior {
+                queue_store::admit_repeat(&db, &cards[2], 42, now)?;
+            }
+            let pending = |db: &Connection| -> Result<Option<(i64, i64, Option<String>)>> {
+                Ok(db.query_row(
+                    "SELECT available_after,obligation,opening_focus FROM queue_pending WHERE card_id=?1",
+                    [&cards[2]], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                ).optional()?)
+            };
+            let old_retry = pending(&db)?;
+            let request = "f1000000000000000000000000000006".to_owned();
+            let (line, repertoire) = db.query_row("SELECT id,repertoire_id FROM active_opening_routes", [],
+                |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let dataset = db::dataset(&db)?;
+            focus::apply(&mut db, focus::Command::Start {
+                dataset, request: request.clone(), day: daily_store::day_at(now)?, expected: 0,
+                scope: focus::Scope { repertoire, line: Some(line), color: "white".into() },
+            }, now)?;
+            imported_game(&db, now, "Bb5")?;
+            recover_forward(&path)?;
+            daily_store::prepare_test_day(&mut db, now)?;
+            let mut view = next_opening(&mut db, now)?;
+            assert_eq!(pending(&db)?, old_retry, "issuance must preserve the ordinary repeat");
+            view = play_parent(&mut db, now, &view, "e2e4", "recall")?;
+            view = play_parent(&mut db, now, &view, "g1f3", "recall")?;
+            let again = study_command(&mut db, now, &view, json!({"kind":"play","movement":"f1b5"}))?;
+            assert_eq!(again["opening"]["feedback"]["rating"], "Again");
+            if prior {
+                assert_eq!(pending(&db)?, old_retry);
+            } else {
+                assert_eq!(pending(&db)?.unwrap().2, Some(request));
+            }
+        }
         Ok(())
     }
 

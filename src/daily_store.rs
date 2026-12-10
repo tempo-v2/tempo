@@ -334,8 +334,9 @@ fn claim_day(tx: &Connection, key: &str, now: i64) -> Result<()> {
           FROM (SELECT card_id,kind,availability_version
                 FROM prepared_queue INDEXED BY prepared_reserved_regular_new
                 WHERE active=1 AND reserved=1 AND due_at IS NULL AND tactic_source IS NULL
-                  AND NOT EXISTS(SELECT 1 FROM queue_issued i WHERE i.card_id=prepared_queue.card_id
-                      AND i.game_introduction=1 AND i.game_restore_pending=0)
+                  AND NOT (EXISTS(SELECT 1 FROM queue_issued i CROSS JOIN opening_game_lease g ON g.work=i.work
+                      WHERE i.card_id=prepared_queue.card_id AND g.introduction=1)
+                    AND NOT EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=prepared_queue.card_id))
                   AND (kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=prepared_queue.card_id))
                 ORDER BY kind,card_id LIMIT 21) p",
             [key],
@@ -703,8 +704,13 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
          WHERE p.active=1 AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
            AND NOT EXISTS(SELECT 1 FROM daily_due d
-             WHERE d.day=?1 AND d.generation=?2 AND d.card_id=c.card_id)",
-        (&day.key, day.due_head),
+             WHERE d.day=?1 AND d.generation=?2 AND d.card_id=c.card_id)
+           AND NOT (?3 AND p.due_at IS NULL
+             AND EXISTS(SELECT 1 FROM queue_issued q CROSS JOIN opening_game_lease g ON g.work=q.work
+                        WHERE q.card_id=c.card_id AND g.introduction=1)
+             AND EXISTS(SELECT 1 FROM daily_new n
+                        WHERE (n.day,n.generation,n.card_id)=(?1,?4,p.card_id) AND n.committed=0))",
+        (&day.key, day.due_head, openings, day.opening_head),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
     // Count the addressed Game offer when the regular summary has not
@@ -3036,7 +3042,10 @@ mod tests {
             (Lane::Due | Lane::Order, false, "study_order_game_scan") => &["after_goal", "day", "revision", "singleton"],
             (Lane::Due | Lane::Order, true, "study_order_game_scan") => &["singleton"],
             (Lane::Due | Lane::Order, false, "current_opening_catalog_reply") => &["card", "epoch"],
-            (Lane::Day, true, "queue_issued") => &["card_id", "game_introduction", "game_restore_pending"],
+            (Lane::Day, true, "queue_issued") => &["card_id", "work"],
+            (Lane::Day, true, "queue_pending") => &["card_id"],
+            (Lane::Day, true, "opening_game_lease") => &["introduction", "work"],
+            (Lane::Due | Lane::Order, false, "opening_game_goals") => &["game_generation", "game_prefix", "id", "reply_epoch", "target"],
             (Lane::Due, false, "json_each") => &["value"],
             (Lane::Due, false, "learning") => &["card_id"],
             (Lane::Due, false, "new_opening_settings") => &["paused"],

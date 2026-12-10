@@ -15,11 +15,19 @@ WHERE game_line IS NOT NULL AND state='preparing';
 CREATE UNIQUE INDEX opening_game_priority_route ON opening_priority(target,reply_epoch,game_line,game_prefix)
 WHERE game_line IS NOT NULL AND state='preparing';
 
--- Game rounds are completion identities on the existing Queue lease.
-ALTER TABLE queue_issued ADD COLUMN game_goal INTEGER;
-ALTER TABLE queue_issued ADD COLUMN game_generation INTEGER;
-ALTER TABLE queue_issued ADD COLUMN game_restore_pending INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE queue_issued ADD COLUMN game_introduction INTEGER NOT NULL DEFAULT 0;
+CREATE VIEW opening_game_goals AS
+SELECT id,target,reply_epoch,game_generation,game_prefix
+FROM opening_priority INDEXED BY opening_game_priority_sequence
+WHERE game_line IS NOT NULL AND state='preparing';
+
+-- Queue owns the sparse part of its addressed lease. Earlier charged
+-- introductions retain their ordinary pending work separately.
+CREATE TABLE opening_game_lease (
+  work INTEGER PRIMARY KEY REFERENCES queue_issued(work) ON DELETE CASCADE,
+  goal INTEGER NOT NULL REFERENCES opening_priority(id),
+  generation INTEGER NOT NULL,
+  introduction INTEGER NOT NULL CHECK(introduction IN (0,1))
+) STRICT;
 
 CREATE TABLE study_order_game_scan (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
