@@ -1482,6 +1482,15 @@ mod tests {
         assert_eq!(current["opening"]["role"], "scheduled");
         archive_pgn(&db, now, "1. d4")?;
         recover_forward(&path)?;
+        let root = crate::chess::position_id(&crate::chess::position("")?);
+        let epoch = crate::opening_catalog::reply_epoch(&db, &cards[0])?.context("reply epoch")?;
+        for index in 0..12 {
+            daily_store::game_openings::accept(&db, &cards[0], epoch, &crate::opening_catalog::MissRoute {
+                line: format!("retired-after-wait-{index}"), root: root.clone(), moves: vec!["e2e4".into()],
+            })?;
+        }
+        daily_store::order::prepare_test(&mut db, now)?;
+        assert!(db.query_row("SELECT after_goal>0 FROM study_order_game_scan", [], |r| r.get::<_, bool>(0))?);
         daily_store::order::prepare_test(&mut db, now)?;
         assert_eq!(
             db.query_row("SELECT waiting_work FROM study_order_game_scan", [], |r| r.get::<_, i64>(0))?,

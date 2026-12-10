@@ -3039,7 +3039,7 @@ mod tests {
             // The prepared order may include the one verified Game opening
             // offer. Its owner is Queue and its route and reply are Catalog facts.
             (Lane::Due | Lane::Order, false, "opening_priority") => &["game_after", "game_generation", "game_line", "game_prefix", "id", "reply_epoch", "state", "target"],
-            (Lane::Due | Lane::Order, false, "study_order_game_scan") => &["after_goal", "day", "revision", "singleton"],
+            (Lane::Due | Lane::Order, false, "study_order_game_scan") => &["after_goal", "day", "revision", "singleton", "waiting_work"],
             (Lane::Due | Lane::Order, true, "study_order_game_scan") => &["singleton"],
             (Lane::Due | Lane::Order, false, "current_opening_catalog_reply") => &["card", "epoch"],
             (Lane::Day, true, "queue_issued") => &["card_id", "work"],

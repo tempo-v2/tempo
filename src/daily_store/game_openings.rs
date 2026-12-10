@@ -82,13 +82,19 @@ pub(super) async fn prepare(
     deadline: Instant,
     quantum: &Quantum,
 ) -> Result<Scan> {
-    let mut scan = Scan::default();
-    let after: i64 = db.query_row(
-        "SELECT coalesce((SELECT after_goal FROM study_order_game_scan
-             WHERE singleton=1 AND day=?1 AND revision=(SELECT revision FROM study_order_state)),0)",
-        [&day.key],
-        |r| r.get(0),
-    )?;
+    let (after, waiting_work) = db
+        .query_row(
+            "SELECT after_goal,waiting_work FROM study_order_game_scan
+         WHERE singleton=1 AND day=?1 AND revision=(SELECT revision FROM study_order_state)",
+            [&day.key],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let mut scan = Scan {
+        waiting_work,
+        ..Scan::default()
+    };
     let mut goals = db.prepare_cached(
         "SELECT id,target,reply_epoch,game_generation,game_prefix
          FROM opening_game_goals WHERE id>?1 AND game_after<=?2
