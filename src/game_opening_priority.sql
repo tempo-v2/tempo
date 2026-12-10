@@ -44,5 +44,6 @@ CREATE TABLE study_order_game_scan (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
   day TEXT NOT NULL,
   revision INTEGER NOT NULL,
-  after_goal INTEGER NOT NULL
+  after_goal INTEGER NOT NULL,
+  waiting_work INTEGER
 ) STRICT;

@@ -159,7 +159,7 @@ impl Database {
              CREATE TEMP TABLE opening_game_lease(singleton INTEGER PRIMARY KEY,work INTEGER,goal INTEGER,
                  generation INTEGER,introduction INTEGER);
              CREATE TEMP TABLE study_order_game_scan(singleton INTEGER PRIMARY KEY,day TEXT,
-                 revision INTEGER,after_goal INTEGER);",
+                 revision INTEGER,after_goal INTEGER,waiting_work INTEGER);",
         )?;
         // Current fixture seeders can populate their projection while writing
         // predecessor rows. The ephemeral table disappears on close, leaving

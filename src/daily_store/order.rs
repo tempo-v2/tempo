@@ -176,6 +176,7 @@ struct Input {
     game: Option<Entry>,
     game_waiting: Option<(Entry, i64)>,
     game_scan_after: Option<i64>,
+    game_waiting_work: Option<i64>,
     pending: VecDeque<Pending>,
     day: Day,
     remaining: usize,
@@ -383,11 +384,12 @@ async fn capture_optional_focus(
 async fn capture_game(
     db: &Connection,
     input: &mut Input,
+    game_pending: bool,
     capture_deadline: Instant,
     stop: Option<&tokio::sync::watch::Receiver<bool>>,
     quantum: &super::Quantum,
 ) -> Result<()> {
-    if input.focus_unavailable || !super::game_openings::pending(db)? {
+    if input.focus_unavailable || !game_pending {
         return Ok(());
     }
     let now = Instant::now();
@@ -439,6 +441,7 @@ async fn capture_game(
     input.game = scan.ready;
     input.game_waiting = scan.waiting;
     input.game_scan_after = scan.resume;
+    input.game_waiting_work = scan.waiting_work;
     Ok(())
 }
 
@@ -471,6 +474,7 @@ async fn capture_resumable(
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    let game_pending = super::game_openings::pending(db)?;
     // All captured streams share this byte budget.
     let mut remaining = super::CAPTURE_BYTES - std::mem::size_of::<Input>() - key.len();
     let (focus, focus_deadline) = capture_optional_focus(
@@ -509,11 +513,12 @@ async fn capture_resumable(
             game: None,
             game_waiting: None,
             game_scan_after: None,
+            game_waiting_work: None,
             pending,
             day,
             remaining,
         };
-        capture_game(db, &mut input, capture_deadline, stop, quantum).await?;
+        capture_game(db, &mut input, game_pending, capture_deadline, stop, quantum).await?;
         return Ok(Some(input));
     }
     let work = ready_work(db, &day)?;
@@ -569,11 +574,12 @@ async fn capture_resumable(
         game: None,
         game_waiting: None,
         game_scan_after: None,
+        game_waiting_work: None,
         pending,
         day,
         remaining,
     };
-    capture_game(db, &mut input, capture_deadline, stop, quantum).await?;
+    capture_game(db, &mut input, game_pending, capture_deadline, stop, quantum).await?;
     Ok(Some(input))
 }
 
@@ -933,6 +939,7 @@ struct WitnessRecovery {
     authoring: Option<i64>,
     missing: Vec<(String, i64, i64)>,
     game_scan_after: Option<i64>,
+    game_waiting_work: Option<i64>,
 }
 
 impl WitnessRecovery {
@@ -943,7 +950,10 @@ impl WitnessRecovery {
         } else {
             Some(db.query_row("SELECT authoring FROM daily_clock WHERE singleton=1", [], |r| r.get(0))?)
         };
-        Ok(Self { authoring, missing, game_scan_after: input.game_scan_after })
+        Ok(Self {
+            authoring, missing, game_scan_after: input.game_scan_after,
+            game_waiting_work: input.game_waiting_work,
+        })
     }
 
     /// Record only the still-current authored input, after the order activation
@@ -960,8 +970,8 @@ impl WitnessRecovery {
                 )?;
             }
         }
-        super::game_openings::publish_scan(db, key, self.game_scan_after)?;
-        if inserted > 0 || self.game_scan_after.is_some() {
+        let released = super::game_openings::publish_scan(db, key, self.game_scan_after, self.game_waiting_work)?;
+        if inserted > 0 || self.game_scan_after.is_some() || released {
             db.execute(
                 "INSERT INTO study_order_witness_progress(singleton,generation)
                  SELECT 1,head FROM study_order_state WHERE singleton=1
@@ -1199,7 +1209,13 @@ pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
         crate::daily_plan::complete_inline(input.build_ready(
             db, Instant::now() + super::READ_BUDGET, None, &super::Quantum::default(),
         ));
-    let progress = WitnessRecovery::capture(db, &mut input)?;
+    // These fixtures exercise the Game wake, while their existing helper
+    // deliberately leaves ordinary unavailable-route maintenance to the worker.
+    let progress = WitnessRecovery {
+        game_scan_after: input.game_scan_after,
+        game_waiting_work: input.game_waiting_work,
+        ..WitnessRecovery::default()
+    };
     stage(db, generation, &entries)?;
     if publish(
         db,

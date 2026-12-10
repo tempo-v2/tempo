@@ -155,6 +155,7 @@ case "${1:-develop}" in
     check_boundary book_miss::tests::paginated_game_priority_fences_regular_opening_intake
     check_boundary book_miss::tests::yielded_game_timeout_keeps_a_ready_game_offer
     check_boundary book_miss::tests::ordinary_teach_keeps_bounded_work_with_historical_priority_receipts
+    check_boundary book_miss::tests::ordinary_active_lease_wakes_waiting_game_priority_on_release
     check_boundary book_miss::tests::retained_forward_preview_is_verified_on_upgrade_and_stale_route_leaves_study_available
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order

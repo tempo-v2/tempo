@@ -836,7 +836,13 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         ).optional()?;
         let lease = if let Some((kind, card)) = issued {
-            let game = kind == "opening" && daily_store::game_openings::finish(db, work, &card, completed)?;
+            let mut game = false;
+            if kind == "opening" {
+                game = daily_store::game_openings::finish(db, work, &card, completed)?;
+                if !game {
+                    daily_store::game_openings::wake_after_ordinary_lease(db, work)?;
+                }
+            }
             (!game && !completed).then_some((kind, card))
         } else {
             None
@@ -1310,9 +1316,11 @@ mod tests {
                                 | "game_prefix" | "reply_epoch" | "state" | "target"
                         )
                 }
-                "study_order_game_scan" => {
-                    matches!(operation, QueueOperation::Prepare) && column_name == "singleton"
-                }
+                "study_order_game_scan" => match operation {
+                    QueueOperation::Prepare => column_name == "singleton",
+                    QueueOperation::Address => matches!(column_name, "singleton" | "waiting_work"),
+                    QueueOperation::Summary => false,
+                },
                 "forecast_claim" => {
                     matches!(operation, QueueOperation::Prepare) && column_name == "day"
                 }
@@ -1382,6 +1390,8 @@ mod tests {
                 ),
                 QueueOperation::Summary => false,
             },
+            Update { table_name: "study_order_game_scan", column_name: "waiting_work" }
+                if matches!(operation, QueueOperation::Address) => true,
             Update { table_name, .. } => match operation {
                 QueueOperation::Prepare => matches!(
                     table_name,

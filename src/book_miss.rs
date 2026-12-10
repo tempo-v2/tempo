@@ -1467,6 +1467,46 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn ordinary_active_lease_wakes_waiting_game_priority_on_release() -> Result<()> {
+        use crate::{daily_store, learning::Rating, review, study};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("active-ordinary.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let cards = study_fixture(&mut db, now, 0)?;
+        review::record_rating(&db, &cards[0], 1, None, Rating::Good, now - 86400, None)?;
+        db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&cards[0], now - 120))?;
+        daily_store::prepare_test_day(&mut db, now)?;
+        let current = next_opening(&mut db, now)?;
+        let work: i64 = db.query_row("SELECT work FROM queue_issued", [], |r| r.get(0))?;
+        assert_eq!(current["opening"]["role"], "scheduled");
+        archive_pgn(&db, now, "1. d4")?;
+        recover_forward(&path)?;
+        daily_store::order::prepare_test(&mut db, now)?;
+        assert_eq!(
+            db.query_row("SELECT waiting_work FROM study_order_game_scan", [], |r| r.get::<_, i64>(0))?,
+            work,
+        );
+        assert_eq!(next_opening(&mut db, now)?["opening"]["run"], current["opening"]["run"]);
+        let accepted = study_command(&mut db, now, &current, json!({"kind":"play","movement":"e2e4"}))?;
+        study_command(&mut db, now, &accepted, json!({"kind":"leave"}))?;
+        let next = review::next_at(&mut db, study::Next { after: None, dataset: None }, now);
+        assert!(matches!(next, Err(error) if error.is::<daily_store::Preparing>()));
+        daily_store::order::prepare_test(&mut db, now)?;
+        assert!(daily_store::game_openings::publish_scan(
+            &db, &daily_store::day_at(now)?, None, Some(work),
+        )?);
+        let next = review::next_at(&mut db, study::Next { after: None, dataset: None }, now);
+        assert!(matches!(next, Err(error) if error.is::<daily_store::Preparing>()));
+        daily_store::order::prepare_test(&mut db, now)?;
+        let next = next_opening(&mut db, now)?;
+        assert_ne!(next["opening"]["run"], current["opening"]["run"]);
+        assert_eq!(next["opening"]["role"], "scheduled");
+        assert_eq!(db.query_row("SELECT count(*) FROM opening_game_lease", [], |r| r.get::<_, i64>(0))?, 1);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn retained_forward_preview_is_verified_on_upgrade_and_stale_route_leaves_study_available() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("retained.sqlite3");

@@ -70,6 +70,7 @@ pub(super) struct Scan {
     pub ready: Option<Entry>,
     pub waiting: Option<(Entry, i64)>,
     pub resume: Option<i64>,
+    pub waiting_work: Option<i64>,
 }
 
 pub(super) async fn prepare(
@@ -128,11 +129,12 @@ pub(super) async fn prepare(
                 .offer(db, day, scope, remaining, deadline, quantum)
                 .await
             {
-                Ok(Some(entry)) => {
+                Ok(Some(Offer::Ready(entry))) => {
                     scan.ready = Some(entry);
                     break;
                 }
-                Ok(_) => {}
+                Ok(Some(Offer::AfterLease(work))) => scan.waiting_work = Some(work),
+                Ok(None) => {}
                 Err(error) if error.is::<catalog::RouteUnavailable>() => {}
                 Err(error) if resumable(&error) => {
                     scan.resume = Some(checked);
@@ -147,7 +149,7 @@ pub(super) async fn prepare(
     if scan.resume.is_none() {
         // Prove ready Game work before checking the one separately yielded
         // goal. A timeout on that goal cannot discard a ready offer.
-        let waiting: Result<Option<(Entry, i64)>> = async {
+        let waiting: Result<Option<(Offer, i64)>> = async {
             let mut stmt = db.prepare_cached(
                 "SELECT id,target,reply_epoch,game_generation,game_prefix,game_after
                  FROM opening_game_goals WHERE game_after>0 AND game_after>?1
@@ -168,13 +170,17 @@ pub(super) async fn prepare(
         }
         .await;
         match waiting {
-            Ok(waiting) => {
-                scan.waiting = waiting.filter(|(waiting, _)| {
-                    scan.ready
-                        .as_ref()
-                        .is_none_or(|ready| ready.card != waiting.card)
-                })
+            Ok(Some((Offer::Ready(waiting), after))) => {
+                if scan
+                    .ready
+                    .as_ref()
+                    .is_none_or(|ready| ready.card != waiting.card)
+                {
+                    scan.waiting = Some((waiting, after));
+                }
             }
+            Ok(Some((Offer::AfterLease(work), _))) => scan.waiting_work = Some(work),
+            Ok(None) => {}
             Err(error) if error.is::<catalog::RouteUnavailable>() => {}
             Err(error) if resumable(&error) => scan.resume = Some(0),
             Err(error) => return Err(error),
@@ -220,18 +226,47 @@ fn read_goal(row: &rusqlite::Row<'_>, remaining: &mut usize) -> Result<Option<Go
     }))
 }
 
-pub(super) fn publish_scan(db: &Connection, day: &str, after: Option<i64>) -> Result<()> {
-    if let Some(after) = after {
+pub(crate) fn publish_scan(
+    db: &Connection,
+    day: &str,
+    after: Option<i64>,
+    waiting_work: Option<i64>,
+) -> Result<bool> {
+    let mut waiting = waiting_work;
+    if let Some(work) = waiting
+        && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_issued WHERE work=?1)",
+            [work],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        // Release can race publication without incrementing selection count.
+        // A vanished lease requires a new capture instead of a dead wake.
+        waiting = None;
+    }
+    if after.is_some() || waiting.is_some() {
         db.execute(
-            "INSERT INTO study_order_game_scan SELECT 1,?1,revision,?2 FROM study_order_state
+            "INSERT INTO study_order_game_scan SELECT 1,?1,revision,?2,?3 FROM study_order_state
              WHERE singleton=1 ON CONFLICT(singleton) DO UPDATE SET
-                day=excluded.day,revision=excluded.revision,after_goal=excluded.after_goal",
-            (day, after),
+                day=excluded.day,revision=excluded.revision,after_goal=excluded.after_goal,
+                waiting_work=excluded.waiting_work",
+            (day, after.unwrap_or(0), waiting),
         )?;
     } else {
         db.execute("DELETE FROM study_order_game_scan WHERE singleton=1", [])?;
     }
-    Ok(())
+    let released = waiting.is_none() && waiting_work.is_some();
+    if released {
+        // This writer may have just published an order missing newly
+        // selectable Game work. Fence it before it can be consumed.
+        invalidate_order(db)?;
+    }
+    Ok(released)
+}
+
+enum Offer {
+    Ready(Entry),
+    AfterLease(i64),
 }
 
 impl Goal {
@@ -243,7 +278,7 @@ impl Goal {
         remaining: &mut usize,
         deadline: Instant,
         quantum: &Quantum,
-    ) -> Result<Option<Entry>> {
+    ) -> Result<Option<Offer>> {
         #[cfg(test)]
         ensure!(!EXPIRE_GOAL.with(|goal| goal.get() == self.id), Preparing);
         let Some(target) = catalog::active_miss_target(db, &self.target)? else {
@@ -328,6 +363,9 @@ impl Goal {
                         if let Some(candidate) = candidate(db, day, &card, ply, terminal, work)? {
                             match candidate {
                                 Candidate::Held => return Ok(None),
+                                Candidate::AfterLease(work) => {
+                                    return Ok(Some(Offer::AfterLease(work)));
+                                }
                                 Candidate::Ready(member) => {
                                     if member.introduction && day.opening_paused {
                                         return Ok(None);
@@ -365,7 +403,7 @@ impl Goal {
                                     };
                                     let bytes = entry.opening_pass.as_ref().map_or(0, String::len);
                                     *remaining = remaining.checked_sub(bytes).ok_or(Preparing)?;
-                                    return Ok(Some(entry));
+                                    return Ok(Some(Offer::Ready(entry)));
                                 }
                             }
                         }
@@ -385,6 +423,7 @@ impl Goal {
 
 enum Candidate {
     Held,
+    AfterLease(i64),
     Ready(Member),
 }
 
@@ -402,8 +441,8 @@ fn candidate(
                      AND d.card_id=p.card_id AND d.schedule_version=p.schedule_version),
                 EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id
                      AND (h.until_day IS NULL OR h.until_day>?1)),
-                EXISTS(SELECT 1 FROM queue_issued i WHERE i.card_id=p.card_id)
-                OR EXISTS(SELECT 1 FROM study_order_route_defer r WHERE
+                (SELECT i.work FROM queue_issued i WHERE i.card_id=p.card_id),
+                EXISTS(SELECT 1 FROM study_order_route_defer r WHERE
                     (r.day,r.card,r.availability,r.schedule,r.authoring)=
                     (?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock)))
          FROM prepared_queue p
@@ -413,11 +452,14 @@ fn candidate(
             let introduction: bool = r.get(2)?;
             let review_slot: bool = r.get(3)?;
             let held: bool = r.get(4)?;
-            if r.get::<_, bool>(5)? || held && (introduction || terminal) {
+            if r.get::<_, bool>(6)? || held && (introduction || terminal) {
                 return Ok(Some(Candidate::Held));
             }
             if !terminal && !introduction && (!review_slot || held) {
                 return Ok(None);
+            }
+            if let Some(lease) = r.get::<_, Option<i64>>(5)? {
+                return Ok(Some(Candidate::AfterLease(lease)));
             }
             Ok(Some(Candidate::Ready(Member {
                 ply,
@@ -493,4 +535,15 @@ pub(crate) fn finish(db: &Connection, lease: i64, card: &str, completed: bool) -
     )?;
     invalidate_order(db)?;
     Ok(true)
+}
+
+pub(crate) fn wake_after_ordinary_lease(db: &Connection, work: i64) -> Result<()> {
+    if db.execute(
+        "UPDATE study_order_game_scan SET waiting_work=NULL WHERE singleton=1 AND waiting_work=?1",
+        [work],
+    )? != 0
+    {
+        invalidate_order(db)?;
+    }
+    Ok(())
 }
