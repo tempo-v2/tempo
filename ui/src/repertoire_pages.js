@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { readView } from "./api.js";
+import { readViewWithRetry } from "./api.js";
 
 export const repertoireKey = ({ id, color }) => id + "/" + color;
 
 export function useRepertoirePages(reload, enabled = true, learnerColor, dataset) {
+  const [scope, setScope] = useState(() => ({ learnerColor, dataset }));
   const [rows, setRows] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [more, setMore] = useState(false);
@@ -12,6 +13,14 @@ export function useRepertoirePages(reload, enabled = true, learnerColor, dataset
   const controller = useRef(null);
   const inFlightNames = useRef(null);
   const load = useCallback((append = false) => controller.current?.(append), []);
+  if (scope.learnerColor !== learnerColor || scope.dataset !== dataset) {
+    setScope({ learnerColor, dataset });
+    setRows([]);
+    setLoaded(false);
+    setMore(false);
+    setBusy(false);
+    setError(null);
+  }
 
   useEffect(() => {
     if (!enabled) return;
@@ -39,7 +48,7 @@ export function useRepertoirePages(reload, enabled = true, learnerColor, dataset
         }
         if (learnerColor) params.set("learner_color", learnerColor);
         const suffix = params.size ? "?" + params : "";
-        const page = await readView("openings/repertoires" + suffix, current.signal);
+        const page = await readViewWithRetry("openings/repertoires" + suffix, current.signal);
         if (!active || current.signal.aborted || refresh) return;
         tail = page.at(-1);
         setRows(prior => {
@@ -60,7 +69,13 @@ export function useRepertoirePages(reload, enabled = true, learnerColor, dataset
         setError(null);
       } catch (failure) {
         if (active && !current.signal.aborted && !refresh) {
-          setError({ message: failure.message, append: appendPage, code: failure.code });
+          if (failure.code === "stale_dataset") {
+            tail = undefined;
+            setRows([]);
+            setLoaded(false);
+            setMore(false);
+          }
+          setError({ message: failure.message, append: failure.code !== "stale_dataset" && appendPage, code: failure.code });
         }
       } finally {
         request = undefined;

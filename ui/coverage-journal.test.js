@@ -22,10 +22,19 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   let hidden = false;
   Object.defineProperty(document, "hidden", { get: () => hidden });
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const boardGlobals = {
+    requestAnimationFrame: callback => setTimeout(callback, 0),
+    cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "" }),
+    ResizeObserver: class { observe() {} disconnect() {} },
+  };
+  Object.assign(globalThis, boardGlobals);
   const journal = "tempo-lean-gap-draft-v1";
   const pending = { report: "old-report", command: "old-order" };
   const predecessor = JSON.stringify(pending);
   const values = new Map([[journal + ".apply", predecessor]]);
+  const draft = JSON.stringify({ book: "italian/white", line: "1. e4", through: 8, report: "b-report", index: 30 });
+  values.set(journal + ":B", draft);
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
     getItem: key => values.get(key) ?? null,
     setItem: (key, value) => values.set(key, value),
@@ -41,19 +50,37 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   let heldProof = null;
   let reportUnavailable = false;
   let reportFailures = 0;
+  let pickerUnavailable = true;
+  let pickerFailures = 0;
+  let repertoireName = "Italian";
+  let foreignPage = true;
+  let wrongScanReport = false;
+  const gapPageReads = [];
   let saveReceipt = null;
   const saveDeliveries = [];
+  const gap = { fen: "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+    moves: ["e2e4", "e7e5"], probability: 0.5 };
   const report = id => ({
     id, dataset, ...(dataset === "A" ? { verified_dataset: "A" } : {}),
     scan: { repertoire: "italian", color: "white", through: 10, route: {
       fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", moves: [],
     } },
-    model: "Maia", total: 0, gaps: [], authored: 0, unresolved: 0, ended: 0, conflict: 0,
+    model: "Maia", total: id === "b-report" ? 31 : 0,
+    gaps: id === "b-report" ? Array(30).fill(gap) : [],
+    authored: 0, unresolved: 0, ended: 0, conflict: 0,
   });
   t.mock.method(globalThis, "fetch", async (path, request) => {
     if (path === "/api/context") return Response.json({ dataset });
-    if (path === "/api/openings/repertoires") {
-      return Response.json([{ id: "italian", color: "white", example_line: "Italian" }]);
+    if (path === "/api/openings/repertoires?dataset=" + dataset ||
+        path === "/api/openings/repertoires/italian/white?dataset=" + dataset) {
+      if (path.includes("/italian/")) {
+        return Response.json({ id: "italian", color: "white", example_line: repertoireName });
+      }
+      if (pickerUnavailable) {
+        pickerFailures++;
+        return Response.json({ error: "Picker unavailable", code: "view_unavailable" }, { status: 503 });
+      }
+      return Response.json([{ id: "italian", color: "white", example_line: repertoireName }]);
     }
     if (path === "/api/coverage/variants/italian/white") return Response.json({ dataset, variants: [] });
     if (path === "/api/coverage/old-report/gaps") {
@@ -65,10 +92,16 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       return Response.json(report("old-report"));
     }
     if (path === "/api/coverage/b-report/gaps") return Response.json(report("b-report"));
+    if (path === "/api/coverage/new-report/gaps") return Response.json(report("b-report"));
+    if (path === "/api/coverage/b-report/gaps?offset=30") {
+      gapPageReads.push(dataset);
+      return Response.json({ ...report("b-report"), gaps: [gap],
+        ...(foreignPage ? { dataset: "copied-profile", stale: true } : {}) });
+    }
     if (path.endsWith("/studied")) return Response.json({ id: path.split("/")[3], studied: 0 });
     if (path === "/api/coverage") {
       scans.push(JSON.parse(request.body));
-      return Response.json({ id: "b-report" });
+      return Response.json({ id: wrongScanReport ? "new-report" : "b-report" });
     }
     if (path === "/api/coverage/save") {
       mutations.push(JSON.parse(request.body));
@@ -90,6 +123,34 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   });
   try {
     await act(async () => root.render(createElement(Notifications, null, createElement(Gaps))));
+    assert.equal(button("Scan repertoire")?.disabled, false, "the saved repertoire loads through its address");
+    assert.match(document.querySelector("select").textContent, /Italian/);
+    assert.equal(document.querySelector('input[placeholder]').value, "1. e4");
+    assert.equal(values.get(journal + ":B"), draft);
+    assert.match(document.body.textContent, /Maia/, "the saved result loads independently");
+    assert.deepEqual(gapPageReads, ["B"], "restoring the selected gap uses the addressed page");
+    assert.match(document.body.textContent, /The gap page does not match this Coverage report/);
+    await click("Show more gaps");
+    assert.equal(gapPageReads.length, 2);
+    assert.equal(button("Apply to opening order for due reviews")?.disabled, false,
+      "a foreign page cannot supersede the report");
+    foreignPage = false;
+    await click("Retry gap page");
+    assert.equal(button("Show more gaps"), undefined);
+    await act(async () => new Promise(resolve => setTimeout(resolve, 350)));
+    assert.equal(pickerFailures, 2, "one visible retry");
+    assert.equal(button("Scan repertoire")?.disabled, false);
+    pickerUnavailable = false;
+    repertoireName = "Updated Italian";
+    await click("Retry loading repertoires");
+    assert.match(document.querySelector("select").textContent, /Updated Italian/);
+    assert.equal(values.get(journal + ":B"), draft);
+    wrongScanReport = true;
+    await click("Scan repertoire");
+    assert.equal(values.get(journal + ":B"), draft, "a wrong report ID cannot overwrite the current draft");
+    assert.match(document.body.textContent, /The gap page does not match this Coverage report/);
+    assert.match(document.body.textContent, /Maia/, "the current report survives an invalid replacement");
+    wrongScanReport = false;
     await click("Recover previous Coverage order");
     assert.equal(values.get(journal + ".apply"), predecessor, "a copied report cannot rebind the predecessor");
     assert.equal(button("Retry applying order"), undefined);
@@ -163,7 +224,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
 
   } finally {
     await act(async () => root.unmount());
-    for (const key of ["document", "window", "localStorage", "navigator", "IS_REACT_ACT_ENVIRONMENT"]) {
+    for (const key of ["document", "window", "localStorage", "navigator", "IS_REACT_ACT_ENVIRONMENT", ...Object.keys(boardGlobals)]) {
       if (previous[key]) Object.defineProperty(globalThis, key, previous[key]);
       else delete globalThis[key];
     }

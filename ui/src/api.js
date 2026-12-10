@@ -88,16 +88,32 @@ export function readView(path, signal, timeoutMs = 1000) {
   return disposableAttempt(path, undefined, signal, timeoutMs);
 }
 
-export async function readViewWithRetry(path, signal) {
+export function readViewWithRetry(path, signal) {
+  return retryView(() => readView(path, signal), signal);
+}
+
+// Only retry disposable reads with a transient delivery failure.
+export async function retryView(deliver, signal) {
   try {
-    return await readView(path, signal);
+    return await deliver();
   } catch (error) {
-    if (signal.aborted || error.status !== 503 || error.code !== "view_unavailable") throw error;
+    const unavailable = error.status === 503 && error.code === "view_unavailable";
+    if (signal?.aborted || globalThis.document?.hidden ||
+        (!unavailable && error.name !== "TimeoutError")) throw error;
   }
-  const retry = AbortSignal.any([signal, AbortSignal.timeout(300)]);
-  await new Promise(resolve => retry.addEventListener("abort", resolve, { once: true }));
-  signal.throwIfAborted();
-  return readView(path, signal);
+  signal?.throwIfAborted();
+  await new Promise(resolve => {
+    function finish() {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    }
+    const timer = setTimeout(finish, 300);
+    signal?.addEventListener("abort", finish, { once: true });
+  });
+  signal?.throwIfAborted();
+  if (globalThis.document?.hidden) throw new DOMException("View is hidden.", "AbortError");
+  return deliver();
 }
 
 export function visibleRead(load, refreshMs, { refreshOnReturn = false } = {}) {

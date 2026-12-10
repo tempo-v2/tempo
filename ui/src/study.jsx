@@ -15,7 +15,7 @@ import { decodePuzzle, deliverPuzzleCommand, payoffDescription, PuzzleBoard } fr
 import { hasPendingPuzzleCommand, importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { commandAttempt, readView, selectionAttempt, visibleRead } from "./api.js";
+import { commandAttempt, readView, readViewWithRetry, selectionAttempt, visibleRead } from "./api.js";
 import {
   answerIntent, answerKey, answerPayload, hasOpeningLeave, hasPendingAnswer, hasPendingOpeningAction, importPredecessorAnswer,
   isMove, nextOpeningAction, nextSavedAnswer, openingKey, resolveAnswer,
@@ -88,10 +88,8 @@ function useStudyCounts(dataset, enabled) {
       pending = request;
       dirty = false;
       markUnconfirmed();
-      const timeout = setTimeout(() => request.abort(), 1000);
       try {
-        const response = await fetch("/api/study/counts", { signal: request.signal });
-        const totals = response.ok ? await response.json() : null;
+        const totals = await readViewWithRetry("study/counts", request.signal);
         const valid = [totals?.new, totals?.reviews, totals?.immediate, totals?.captured, totals?.games].every(validStudyCount) &&
           typeof totals.dataset === "string" && Boolean(totals.dataset) &&
           typeof totals.preparing === "boolean" && typeof totals.day === "string" &&
@@ -104,7 +102,6 @@ function useStudyCounts(dataset, enabled) {
       } catch {
         if (active && !dirty) markUnconfirmed();
       } finally {
-        clearTimeout(timeout);
         pending = null;
         if (dirty) refresh();
       }

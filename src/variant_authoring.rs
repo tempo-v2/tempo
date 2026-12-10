@@ -760,12 +760,15 @@ mod tests {
             )?.is_none(), "legacy successful-receipt lookup must not return a discard");
             assert_eq!(post("/save", abandon).await?.error_for_status()?.json::<Value>().await?, discarded);
             assert_eq!(post("/save", abandoned).await?.error_for_status()?.json::<Value>().await?, discarded);
+            let optional_reads = crate::optional_read::hold_optional_projections(&database).await?;
             let accepted = post("/save", command.clone())
                 .await?
                 .error_for_status()?
                 .json::<Value>()
                 .await?;
             assert_eq!(accepted["destination"], "variant");
+            assert_eq!(post("/save", command.clone()).await?.error_for_status()?.json::<Value>().await?, accepted);
+            drop(optional_reads);
             let after_acceptance = json!({"discard": command.clone()});
             assert_eq!(post("/save", after_acceptance).await?.error_for_status()?.json::<Value>().await?,
                        accepted, "discard must recover acceptance if the save won");

@@ -4430,54 +4430,62 @@ mod preview_tests {
                     axum::serve(listener, router(root.path(), port, app)).into_future(),
                 );
                 let result = async {
-                    // Occupy the blocking worker before issuing real HTTP reads. Release it
-                    // after the optional deadline but within the required reads' deadline.
-                    let (started, running) = oneshot::channel();
-                    let (release, blocked) = oneshot::channel::<()>();
-                    let blocker = tokio::task::spawn_blocking(move || {
-                        let _ = started.send(());
-                        let _ = blocked.blocking_recv();
-                    });
-                    running.await?;
+                    let mut occupied = Vec::new();
+                    for reader in [
+                        Reader::OpeningLabel, Reader::CoverageStudied,
+                        Reader::TacticForEdit, Reader::OpeningForEdit,
+                        Reader::OpeningBrowserConflict, Reader::OpeningBrowserAnchor,
+                    ] {
+                        let (started, running) = oneshot::channel();
+                        let (release, held) = oneshot::channel::<()>();
+                        let database = database.clone();
+                        let task = tokio::spawn(optional_read::project_before(
+                            reader, database, Instant::now() + Duration::from_secs(3),
+                            optional_read::VM_BUDGET,
+                            move |_, _| {
+                                let _ = started.send(());
+                                let _ = held.blocking_recv();
+                                Ok(())
+                            },
+                            optional_read::encode,
+                        ));
+                        tokio::time::timeout(Duration::from_secs(1), running).await??;
+                        occupied.push((release, task));
+                    }
                     let http = reqwest::Client::builder()
                         .timeout(Duration::from_secs(3))
                         .build()?;
                     let origin = format!("http://127.0.0.1:{port}");
-                    let study = tokio::spawn(http.get(format!("{origin}/api/study")).send());
-                    let context = tokio::spawn(http.get(format!("{origin}/api/context")).send());
-                    let capture = tokio::spawn(
-                        http.get(format!("{origin}/api/tactics/capture-context"))
-                            .send(),
-                    );
-                    tokio::time::timeout(Duration::from_secs(1), async {
-                        while [
-                            Reader::CurrentStudy,
-                            Reader::ApplicationContext,
-                            Reader::CaptureContext,
-                        ]
-                        .iter()
-                        .any(|reader| reader.slot().available_permits() != 0)
-                        {
+                    let get = |path: &str| http.get(format!("{origin}/api/{path}")).send();
+
+                    let queued: Vec<_> = [
+                        "openings/repertoires", "tactics/capture-context", "games", "tactics/packs",
+                        "games/jobs", "settings/new-openings", "study/counts", "settings",
+                    ].into_iter().map(|path| tokio::spawn(get(path))).collect();
+                    tokio::time::timeout(Duration::from_millis(500), async {
+                        while !Reader::primary_queue_full() {
                             tokio::task::yield_now().await;
                         }
                     })
-                    .await?;
-                    tokio::time::sleep(Duration::from_millis(350)).await;
-                    let _ = release.send(());
-                    blocker.await?;
+                    .await
+                    .context("the eight HTTP requests must occupy the primary queue")?;
+                    let duplicate = get("openings/repertoires").await?;
+                    assert_eq!(duplicate.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert!(duplicate.headers()["x-tempo-read-diagnostic"].to_str()?.contains("reason=admission_refused"));
+                    let overflow = get("tactics").await?;
+                    assert_eq!(overflow.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert!(overflow.headers()["x-tempo-read-diagnostic"].to_str()?.contains("reason=queue_full"));
 
-                    let response = capture.await??;
-                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-                    assert!(!response.headers().contains_key("x-tempo-read-diagnostic"));
-                    assert_eq!(response.json::<Value>().await?["code"], "view_unavailable");
-                    assert_eq!(
-                        study.await??.error_for_status()?.json::<Value>().await?,
-                        Value::Null
-                    );
-                    assert_eq!(
-                        context.await??.error_for_status()?.json::<Value>().await?,
-                        json!({"dataset":dataset})
-                    );
+                    let (study, context) = tokio::join!(get("study"), get("context"));
+                    assert_eq!(study?.error_for_status()?.json::<Value>().await?, Value::Null);
+                    assert_eq!(context?.error_for_status()?.json::<Value>().await?, json!({"dataset":dataset}));
+                    for (release, task) in occupied {
+                        let _ = release.send(());
+                        task.await??;
+                    }
+                    for delivery in queued {
+                        delivery.await??.error_for_status()?;
+                    }
 
                     Database::open(&database)?.execute("DELETE FROM metadata", [])?;
                     let response = http.get(format!("{origin}/api/context")).send().await?;

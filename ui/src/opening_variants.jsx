@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api, AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, visibleRead } from "./api.js";
+import { api, AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, readViewWithRetry, visibleRead } from "./api.js";
 
 const pendingKey = "tempo-lean-variant-save-v1";
 const journalChanged = pendingKey + ".changed";
@@ -81,7 +81,7 @@ export function useVariantSave(onSaved) {
       invalidate();
       setContextError("");
       try {
-        const { dataset } = await readView("context", signal);
+        const { dataset } = await readViewWithRetry("context", signal);
         if (typeof dataset !== "string" || !dataset) throw new Error("Tempo dataset was unavailable.");
         const next = journalFor(dataset);
         observed.current = next.saved?.command;
@@ -207,14 +207,24 @@ export function useVariantChoices(book, dataset) {
       const revision = epoch.current;
       try {
         const path = "coverage/variants/" + encodeURIComponent(book.id) + "/" + book.color;
-        const reply = await readView(path, signal);
-        if (reply?.dataset !== dataset || !Array.isArray(reply.variants)
+        const reply = await readViewWithRetry(path, signal);
+        if (reply?.dataset !== dataset) {
+          throw Object.assign(new Error("Coverage variants no longer match this dataset."), { code: "stale_dataset" });
+        }
+        if (!Array.isArray(reply.variants)
             || reply.variants.some(row => typeof row?.id !== "string" || !row.id || typeof row.name !== "string")) {
           throw new Error("Coverage variants no longer match this dataset.");
         }
-        if (!signal.aborted && revision === epoch.current) setListing({ scope, rows: reply.variants });
+        if (!signal.aborted && revision === epoch.current) {
+          setListing({ scope, rows: reply.variants, confirmed: true });
+        }
       } catch (error) {
-        if (!signal.aborted && revision === epoch.current) setListing({ scope, rows: [], error: error.message });
+        if (!signal.aborted && revision === epoch.current) {
+          setListing(prior => {
+            const keep = prior?.scope === scope && error.code !== "stale_dataset";
+            return { scope, rows: keep ? prior.rows : [], confirmed: keep && prior.confirmed, error: error.message };
+          });
+        }
       }
     }, undefined, { refreshOnReturn: true });
   }, [scope, generation]);
@@ -228,11 +238,12 @@ export function useVariantChoices(book, dataset) {
     setListing(prior => ({
       scope,
       rows: [...(prior?.scope === scope ? prior.rows.filter(item => item.id !== row.id) : []), row],
+      confirmed: prior?.scope === scope && prior.confirmed,
     }));
     refresh();
   }
 
-  return { scope, rows: current?.rows ?? [], error: current?.error, refresh, include };
+  return { scope, rows: current?.rows ?? [], confirmed: current?.confirmed ?? false, error: current?.error, refresh, include };
 }
 
 export function VariantPicker({ book, variant, onSelect, disabled, dataset, retryContext, choices }) {

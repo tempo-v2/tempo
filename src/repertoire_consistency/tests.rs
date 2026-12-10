@@ -23,6 +23,33 @@ fn request(db: &Connection, repertoire: String) -> Result<ScanRequest> {
     })
 }
 
+#[tokio::test]
+async fn save_and_replay_survive_busy_optional_projections() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let database = folder.path().join("repertoire-review.sqlite");
+    let mut db = Database::init(&database)?;
+    let repertoire = opening(&db, "First", "1. Nf3 Nc6 2. e4 e5 *", None)?;
+    opening(&db, "Second", "1. Nf3 Nf6 2. d4 e5 3. dxe5 *", Some(&repertoire))?;
+    let input = request(&db, repertoire)?;
+    let pairs = scan_repertoire(&mut db, input, &|| false)?.pairs;
+    let pair = pairs.into_iter().find(|pair| {
+        pair.replies.iter().any(|reply| reply.san == "e4")
+            && pair.replies.iter().any(|reply| reply.san == "d4")
+    }).context("expected adjacent authored replies")?;
+    let keep = pair.replies.iter().position(|reply| reply.san == "e4").unwrap();
+    let edit = Edit { address: pair.address, keep };
+    let command = edit.identity()?;
+    let writer = writer::Writer::start(db, None)?;
+    let _optional = crate::optional_read::hold_optional_projections(&database).await?;
+    let submit = || save(database.clone(), writer.clone(), Confirm {
+        command: command.clone(), edit: edit.clone(),
+    });
+    let accepted = submit().await.map_err(|error| error.0)?.0;
+    assert_eq!(accepted["command"], command);
+    assert_eq!(submit().await.map_err(|error| error.0)?.0, accepted);
+    Ok(())
+}
+
 #[test]
 fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
     let folder = tempfile::tempdir()?;

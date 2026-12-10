@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { commandAttempt, readView, visibleRead } from "./api.js";
+import { commandAttempt, readViewWithRetry, visibleRead } from "./api.js";
 import { pieceGlideRange } from "./piece_glide.js";
 import { openingPause } from "./opening_playback.js";
 import { useNotifications } from "./notifications.jsx";
@@ -52,7 +52,7 @@ function ExplorerSettings({ focus }) {
   const [attempt, setAttempt] = useState(0);
   useEffect(() => visibleRead(async signal => {
     try {
-      const value = await readView("settings/lichess-explorer", signal);
+      const value = await readViewWithRetry("settings/lichess-explorer", signal);
       if (signal.aborted) return;
       if (typeof value?.profile !== "string" || !value.profile) {
         throw new Error("Lichess connection status is unavailable.");
@@ -115,7 +115,7 @@ function InstallationSettings({ openingPlayback }) {
   useEffect(() => visibleRead(async (signal) => {
     const version = namesVersion.current;
     try {
-      const values = await readView("settings", signal);
+      const values = await readViewWithRetry("settings", signal);
       if (signal.aborted) return;
       setNames((n) => {
         if (version !== namesVersion.current) return n;
@@ -217,7 +217,7 @@ function GameSyncSettings() {
   const [attempt, retry] = useState(0);
   useEffect(() => visibleRead(async (signal) => {
     try {
-      const values = await readView("settings/game-sync", signal);
+      const values = await readViewWithRetry("settings/game-sync", signal);
       if (!signal.aborted) {
         setSettings(values);
         setError("");
@@ -259,7 +259,7 @@ function BookMissSettings() {
 
   useEffect(() => visibleRead(async (signal) => {
     try {
-      const saved = await readView("settings/book-misses", signal);
+      const saved = await readViewWithRetry("settings/book-misses", signal);
       if (!signal.aborted) {
         setSettings(saved);
         setError("");
@@ -312,7 +312,7 @@ function DailyQueueSettings() {
   useEffect(() => visibleRead(async (signal) => {
     const observed = version.current;
     try {
-      const values = await readView("settings/new-openings", signal);
+      const values = await readViewWithRetry("settings/new-openings", signal);
       if (signal.aborted) return;
       if (!dirty.current && observed === version.current) setSettings(values);
       setReadError("");

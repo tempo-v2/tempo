@@ -2475,6 +2475,7 @@ fn turn(
     let active = RefCell::new(priority.take());
     let old_day_after = RefCell::new(None);
     let quantum = Quantum::default();
+    let game_retry = std::cell::Cell::new(Duration::from_secs(1));
     let result = {
         let mut work = std::pin::pin!(turn_controlled(
             path,
@@ -2484,6 +2485,7 @@ fn turn(
             &active,
             &old_day_after,
             &quantum,
+            &game_retry,
         ));
         loop {
             match work.as_mut().poll(&mut PollContext::from_waker(Waker::noop())) {
@@ -2504,13 +2506,20 @@ async fn turn_controlled(
     priority: &RefCell<Option<priority::Work>>,
     old_day_after: &RefCell<Option<String>>,
     quantum: &Quantum,
+    game_retry: &std::cell::Cell<Duration>,
 ) -> Result<bool> {
     let key = day_at(now)?;
     if matches!(lane, Lane::GameOpening) {
         let Preparation::Required(writer, stop) = preparation else {
             anyhow::bail!("Game opening preparation requires the local worker");
         };
-        return game_openings::turn(path, writer, stop, key, quantum).await;
+        let outcome = game_openings::turn(path, writer, stop, key, quantum).await?;
+        game_retry.set(Duration::from_secs(if outcome == game_openings::Outcome::NoOffer {
+            60
+        } else {
+            1
+        }));
+        return Ok(outcome == game_openings::Outcome::Offered);
     }
     let deadline = Instant::now() + Duration::from_secs(60);
     let read_budget = READ_BUDGET;
@@ -2719,6 +2728,7 @@ pub fn run(
     let priority = RefCell::new(None);
     let old_day_after = RefCell::new(None);
     let quantum = Quantum::default();
+    let game_retry = std::cell::Cell::new(Duration::from_secs(1));
     let mut lanes = [
         Lane::Day,
         Lane::Due,
@@ -2751,7 +2761,7 @@ pub fn run(
                     continue;
                 }
                 *active = Some(Box::pin(turn_controlled(
-                    path, preparation, now, *lane, &priority, &old_day_after, &quantum,
+                    path, preparation, now, *lane, &priority, &old_day_after, &quantum, &game_retry,
                 )));
             }
             #[cfg(test)]
@@ -2767,7 +2777,7 @@ pub fn run(
                             if matches!(lane, Lane::Cleanup) {
                                 *retry = Instant::now() + Duration::from_secs(15);
                             } else if matches!(lane, Lane::GameOpening) {
-                                *retry = Instant::now() + Duration::from_secs(1);
+                                *retry = Instant::now() + game_retry.get();
                             }
                         }
                         Err(error) if *shutdown.borrow() => {
@@ -2780,6 +2790,8 @@ pub fn run(
                                 || matches!(lane, Lane::Order) && error.is::<Preparing>()
                             {
                                 LANE_QUANTUM
+                            } else if matches!(lane, Lane::GameOpening) && error.is::<crate::writer::Unavailable>() {
+                                Duration::from_secs(2)
                             } else {
                                 eprintln!("Daily Study {lane:?} preparation: {error:#}");
                                 Duration::from_secs(2)
@@ -8354,13 +8366,43 @@ mod tests {
         let epoch = crate::opening_catalog::reply_epoch(&db, &card)?.context("Current reply")?;
         while !queue_store::seed_batch(&mut db)? {}
         prepare_required_test_day(&mut db, now)?;
-        game_openings::accept(&db, &card, epoch, &crate::opening_catalog::MissRoute {
+        let route = crate::opening_catalog::MissRoute {
             line,
             root: chess::position_id(&chess::position("")?),
             moves: ["e2e4", "e7e5", "g1f3"].map(str::to_owned).to_vec(),
-        })?;
+        };
+        game_openings::accept(&db, &card, epoch + 1, &route)?;
 
         let writer = Writer::start(Database::open(&path)?, None)?;
+        let idle_guard = WorkerSqlGuard::default();
+        let observed_idle = idle_guard.clone();
+        let idle_writer = writer.clone();
+        let idle_path = path.clone();
+        let (idle, delay) = tokio::task::spawn_blocking(move || {
+            SCHEDULER_SQL_GUARD.with(|current| current.replace(Some(observed_idle)));
+            let _lane = guard_scheduler_lane(Lane::GameOpening);
+            let (_running, stop) = tokio::sync::watch::channel(false);
+            let delay = std::cell::Cell::new(Duration::ZERO);
+            let quantum = Quantum::default();
+            quantum.start(Lane::GameOpening);
+            let idle = tokio::runtime::Handle::current().block_on(turn_controlled(
+                &idle_path, Preparation::Required(&idle_writer, &stop), now, Lane::GameOpening,
+                &RefCell::new(None), &RefCell::new(None), &quantum, &delay,
+            ));
+            SCHEDULER_SQL_GUARD.with(|current| current.replace(None));
+            (idle, delay.get())
+        }).await?;
+        assert!(!idle?);
+        assert_eq!(delay, Duration::from_secs(60));
+        {
+            let observed = idle_guard.0.lock().unwrap();
+            assert!(observed.reader_checks > 0 && observed.denied.is_empty());
+            assert_eq!(observed.writer_checks, 0,
+                "an exhausted Game scan with no checkpoint change must skip the writer");
+        }
+
+        let current_card = card.clone();
+        writer.foreground(move |connection| game_openings::accept(connection, &current_card, epoch, &route)).await?;
         let guard = WorkerSqlGuard::default();
         let observed_guard = guard.clone();
         let worker = writer.clone();

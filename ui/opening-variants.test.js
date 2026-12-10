@@ -527,7 +527,7 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
     requests.push({ path, body });
     switch (path) {
       case "/api/context": return Response.json({ dataset: "A" });
-      case "/api/openings/repertoires":
+      case "/api/openings/repertoires?dataset=A":
         return Response.json([
           { id: "italian", color: "white", example_line: "Italian", name_revision: 1 },
           { id: "french", color: "white", example_line: "French", name_revision: 1 },
@@ -706,6 +706,7 @@ test("mounted Coverage uses a base scan until a variant selection is confirmed f
   } });
   let dataset = "A";
   let reads = 0;
+  let failActiveVariant = false;
   let release;
   const delayed = new Promise(resolve => { release = resolve; });
   const submitted = [];
@@ -713,15 +714,23 @@ test("mounted Coverage uses a base scan until a variant selection is confirmed f
   t.mock.method(globalThis, "fetch", async (path, request) => {
     switch (path) {
       case "/api/context": return Response.json({ dataset });
-      case "/api/openings/repertoires": return Response.json([
+      case "/api/openings/repertoires/same-book/white?dataset=" + dataset:
+        return Response.json({ id: "same-book", color: "white", example_line: "Italian", name_revision: 1 });
+      case "/api/openings/repertoires?dataset=" + dataset: return Response.json([
         { id: "same-book", color: "white", example_line: "Italian", name_revision: 1 },
       ]);
       case "/api/coverage/variants/same-book/white": {
-        reads++;
-        if (dataset === "A" || reads === 3) {
+        if (failActiveVariant && dataset === "A") {
+          return Response.json({ error: "List unavailable" }, { status: 503 });
+        }
+        if (dataset === "A") {
           return Response.json({ dataset: "A", variants: [{ id: "same-id", name: "Only A name" }] });
         }
-        if (reads === 2) return delayed;
+        reads++;
+        if (reads === 2) {
+          return Response.json({ dataset: "A", variants: [{ id: "same-id", name: "Only A name" }] });
+        }
+        if (reads === 1) return delayed;
         return Response.json({ dataset: "B", variants: [{ id: "same-id", name: "Only B name" }] });
       }
       case "/api/coverage": {
@@ -762,9 +771,20 @@ test("mounted Coverage uses a base scan until a variant selection is confirmed f
     assert.deepEqual([submitted[0].variant, submitted[0].dataset], ["same-id", "A"]);
 
     await visibility(true);
+    failActiveVariant = true;
+    await visibility(false);
+    assert.match(document.body.textContent, /Waiting to confirm the saved variant/);
+    assert.equal(button("Scan repertoire")?.disabled, true);
+    assert.equal(submitted.length, 1, "unavailable variant choices cannot launch a base scan");
+    failActiveVariant = false;
+    await click("Reload variants");
+    assert.match(document.body.textContent, /Only A name/);
+    assert.equal(button("Scan repertoire")?.disabled, false);
+
+    await visibility(true);
     dataset = "B";
     await visibility(false);
-    assert.equal(reads, 2);
+    assert.equal(reads, 1);
     assert.doesNotMatch(document.body.textContent, /Only A name|Edit variant|Variant report for A/);
     assert.match(document.body.textContent, /The saved variant is unavailable/);
     await click("Scan repertoire");
