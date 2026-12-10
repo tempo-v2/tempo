@@ -191,7 +191,22 @@ pub(crate) fn retain_retry_successor(db: &Connection, revision: i64) -> Result<(
 
 pub(crate) fn advance(db: &Connection, key: &str, entry: &Entry) -> Result<()> {
     if entry.ordinal == GAME_ORDINAL {
-        return discard_game_entry(db, entry);
+        discard_game_entry(db, entry)?;
+        // This selection incremented the counter without consuming an ordinary
+        // row. Each remaining row now sees one more preceding selection. An
+        // indexed existence check finds any threshold crossed in that window.
+        db.execute(
+            "UPDATE study_order_state SET basis=NULL,revision=revision+1
+             WHERE singleton=1 AND day=?1 AND head=?2 AND basis=revision AND cursor<size
+               AND EXISTS(
+                 SELECT 1 FROM queue_state q
+                 CROSS JOIN queue_pending p INDEXED BY queue_pending_order
+                 WHERE q.singleton=1 AND p.available_after>=q.selected
+                   AND p.available_after<q.selected+(study_order_state.size-study_order_state.cursor)
+               )",
+            (key, entry.generation),
+        )?;
+        return Ok(());
     }
     // The exact effects of this head were included in the published successors.
     // This runs in the same writer transaction as committing the slot and lease.
