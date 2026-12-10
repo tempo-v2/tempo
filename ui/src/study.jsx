@@ -310,6 +310,7 @@ function readOpeningFocusLabel() {
 
 export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true, tacticBacklog, openingFocusSelection, onOpeningFocusStop }) {
   const desktop = useDesktopBoard();
+  const [actionMenuOpen, setActionMenuOpen] = useState(false);
   const { notify, dismiss } = useNotifications();
   const [card, setCard] = useState(null);
   const [resuming, setResuming] = useState(false);
@@ -1055,23 +1056,23 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     if (staleDataset?.autoRefresh && !pending && (!error || nextUnavailable)) refreshStaleDataset();
   }, [staleDataset, pending, error, nextUnavailable]);
   const correctSingle = card?.result?.rating === "Good";
-  useSuccessContinuation(correctSingle ? attemptKey : null, pending || studyCovered || Boolean(error || staleDataset),
+  useSuccessContinuation(correctSingle ? attemptKey : null, pending || studyCovered || actionMenuOpen || Boolean(error || staleDataset),
     () => next(card.attempt));
 
   useEffect(() => {
     function advanceOnSpace(event) {
       const button = nextButton.current;
-      if (studyCovered || !button || button.disabled || event.defaultPrevented || event.isComposing ||
+      if (studyCovered || actionMenuOpen || !button || button.disabled || event.defaultPrevented || event.isComposing ||
           event.code !== "Space" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       const target = event.target;
       if (target instanceof HTMLElement && target !== button &&
-          (target.isContentEditable || target.closest("dialog, button, a[href], input, select, textarea, summary, [role=button]"))) return;
+          (target.isContentEditable || target.closest("button, a[href], input, select, textarea, summary, [role=button]"))) return;
       event.preventDefault();
       if (!event.repeat) button.click();
     }
     window.addEventListener("keydown", advanceOnSpace);
     return () => window.removeEventListener("keydown", advanceOnSpace);
-  }, [studyCovered]);
+  }, [studyCovered, actionMenuOpen]);
 
   function answer(played) {
     if (waiting.current) return;
@@ -1245,7 +1246,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     onClick={() => setNoteAddress(activeNote)}>{showingTacticResult ? "Add note" : "Last tactic note"}</ActionMenuButton>;
   const actionIdentity = JSON.stringify([recoveryDataset, studyDecision(card), focus?.request, focus?.day]);
   const withNote = exercise => <><FloatingActionMenu enabled={!desktop && !tacticBacklog} label="Study actions"
-    identity={actionIdentity} covered={studyCovered || Boolean(staleDataset)} groups={studyActionGroups}>
+    identity={actionIdentity} covered={studyCovered || Boolean(staleDataset)} groups={studyActionGroups}
+    open={actionMenuOpen} onOpenChange={setActionMenuOpen}>
     {exercise}
   </FloatingActionMenu>{noteAddress &&
     <PositionNote key={`${noteAddress.dataset}/${noteAddress.attempt}`}
@@ -1319,7 +1321,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     card={card} heading={heading} sounds={sounds}
     isHandoff={openingHandoff?.dataset === card.dataset && openingHandoff?.run === card.opening.run}
     blocked={pending || Boolean(staleDataset || error)}
-    overlay={studyCovered} nextButton={nextButton}
+    overlay={studyCovered} nextButton={nextButton} pauseContinuation={actionMenuOpen}
     playbackDelayMs={playbackDelayMs} completionPauseMs={successPauseMs}
     cardActions={cardActions}
     send={action => run(() => applyOpeningAction(card, action))}>
@@ -1345,6 +1347,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       return next(card.attempt);
     }}
     blocked={pending || Boolean(noteAddress || error || staleDataset)} holdContinuation={studyCovered}
+    pauseContinuation={actionMenuOpen}
     continuation={<>{showingTacticResult && noteButton}
       {canAnalyze && card.puzzle.result && <ActionMenuSlot group="exercise">
         <LichessAnalysis route={card.puzzle.solution} color={card.puzzle.color} />

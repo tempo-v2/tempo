@@ -8,12 +8,11 @@ function ActionGroup({ name, setTarget }) {
   return <div className="floating-action-group" ref={ref} />;
 }
 
-export function FloatingActionMenu({ enabled, label, groups, identity, covered, children }) {
+export function FloatingActionMenu({ enabled, label, groups, identity, covered, open, onOpenChange, children }) {
   const id = useId();
   const trigger = useRef(null);
   const dialog = useRef(null);
   const closeButton = useRef(null);
-  const [open, setOpen] = useState(false);
   const [targets, setTargets] = useState({});
   const setTarget = useCallback((name, node) => {
     setTargets(previous => previous[name] === node ? previous : { ...previous, [name]: node });
@@ -24,8 +23,8 @@ export function FloatingActionMenu({ enabled, label, groups, identity, covered, 
       dialog.current.close();
       trigger.current?.focus({ preventScroll: true });
     }
-    setOpen(false);
-  }, []);
+    onOpenChange(false);
+  }, [onOpenChange]);
 
   useLayoutEffect(() => close(), [close, covered, enabled, identity]);
 
@@ -35,7 +34,7 @@ export function FloatingActionMenu({ enabled, label, groups, identity, covered, 
     trigger.current.focus({ preventScroll: true });
     dialog.current.showModal();
     closeButton.current.focus({ preventScroll: true });
-    setOpen(true);
+    onOpenChange(true);
   }
 
   return <ActionTargets.Provider value={enabled ? { targets, close } : null}>

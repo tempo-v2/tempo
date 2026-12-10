@@ -199,7 +199,10 @@ export async function recoverPuzzleActions(scope, {
   return false;
 }
 
-export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, cardActions }) {
+export function PuzzleBoard({
+  tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved,
+  onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, pauseContinuation, cardActions,
+}) {
   const [delivery, setDelivery] = useState(null);
   const inFlight = useRef(null);
   const mounted = useRef(false);
@@ -283,7 +286,7 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
   const solved = onSolved && view.result?.rating === "Good";
   const setCursor = cursor => setReview({ decision, cursor });
   useSuccessContinuation(solved ? JSON.stringify([view.dataset, view.play, view.step]) : null,
-    blocked || pending || Boolean(issue) || holdContinuation || cursor !== null, onSolved);
+    blocked || pending || Boolean(issue) || holdContinuation || pauseContinuation || cursor !== null, onSolved);
   // The receipt remains at the failed decision. Only its presentation applies
   // the shown answer; rendering or resuming this result never submits a move.
   const failed = view.result?.rating === "Again";

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { setTimeout as waitForTimer } from "node:timers/promises";
 import { Chess } from "chess.js";
 import { build } from "esbuild";
 import { parseHTML } from "linkedom";
@@ -75,12 +76,14 @@ test("Study shows provisional counts without granting them queue or command auth
     let countsUnavailable = false;
     let nextUnavailable = false;
     const commands = [];
+    const reads = [];
     const unexpected = [];
     const answer = Promise.withResolvers();
     let additionAttempts = 0;
     t.mock.method(globalThis, "fetch", async (path, options) => {
       const endpoint = new URL(path, "http://tempo.test").pathname;
       if (options?.method === "POST") commands.push({ path: endpoint, body: JSON.parse(options.body) });
+      else reads.push(endpoint);
       switch (endpoint) {
         case "/api/study": return Response.json(current);
         case "/api/context": return Response.json({ dataset });
@@ -209,6 +212,7 @@ test("Study shows provisional counts without granting them queue or command auth
       assert.match(main.querySelector(".study-detail").textContent, /White to move/);
       assert.ok(dialog.contains(button("Reveal answer")));
       assert.equal(inline("Add more"), false);
+      const readCount = reads.length;
       await click(trigger);
       assert.equal(opened(), true);
       assert.equal(document.activeElement.getAttribute("aria-label"), "Close actions");
@@ -219,6 +223,7 @@ test("Study shows provisional counts without granting them queue or command auth
       await click(dialog);
       assert.equal(opened(), false);
       assert.deepEqual(commands, []);
+      assert.equal(reads.length, readCount);
 
       await click(trigger);
       await click(button("Add more"));
@@ -262,6 +267,23 @@ test("Study shows provisional counts without granting them queue or command auth
       assert.equal(reveal.isConnected, false);
       assert.ok(inline("Next card"));
       assert.equal(commands.length, 3, "rendering the accepted answer adds no delivery");
+
+      await act(async () => root.render(null));
+      commands.length = 0;
+      current = { ...prompt, result: {
+        answers: ["e2e4"], display_move: "e2e4", rating: "Good", feedback_title: "Tactic",
+      } };
+      nextUnavailable = false;
+      await mount();
+      mountNativeDialog();
+      await click(main.querySelector(".floating-action-trigger"));
+      await act(async () => waitForTimer(900));
+      assert.deepEqual(commands, [], "a visible action menu holds automatic Next");
+      await click(main.querySelector("button[aria-label='Close actions']"));
+      await act(async () => waitForTimer(900));
+      assert.deepEqual(commands, [{
+        path: "/api/study/next", body: { after: prompt.attempt, dataset },
+      }], "dismissing the menu resumes the original continuation");
     });
     assert.deepEqual(unexpected, []);
   } finally {

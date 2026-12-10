@@ -43,7 +43,8 @@ insufficient.
 - Compact Study puts secondary actions in the bottom-left **Study actions**
   menu. The move or repertoire prompt, progression, recovery, and active
   solution playback stay in the Study details. Opening or dismissing the menu
-  adds no requests and does not change the current activity or its recovery.
+  sends no requests of its own. The open menu pauses automatic exercise
+  progression while receipt recovery continues.
   Each action uses its existing availability and command identity. A new
   exercise decision dismisses the menu.
 - Correct scheduled results show **Good**. Ungraded context and automatic replay

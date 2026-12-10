@@ -322,6 +322,7 @@ function useOpeningLabel(dataset, run, overlay, issuedValue) {
 
 export function OpeningLineBoard({
   card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, isHandoff, cardActions, children,
+  pauseContinuation,
 }) {
   const line = card.opening;
   const auto = useRef(null);
@@ -353,14 +354,14 @@ export function OpeningLineBoard({
     if (held) sounds.cancel();
   }, [held, sounds]);
   useEffect(() => {
-    if ((line.phase !== "accepted" && !replay) || blocked || held || moving ||
+    if ((line.phase !== "accepted" && !replay) || blocked || held || moving || pauseContinuation ||
         auto.current === line.revision) return;
     auto.current = line.revision;
     send({ kind: replay ? "replay" : "advance" });
-  }, [line, replay, held, blocked, moving, send]);
+  }, [line, replay, held, blocked, moving, send, pauseContinuation]);
 
   const complete = line.phase === "complete";
-  const completionReady = complete && !blocked && !held && !moving;
+  const completionReady = complete && !blocked && !held && !moving && !pauseContinuation;
   const leaveCompleted = useEffectEvent(revision => {
     if (!completionReady || document.hidden || line.revision !== revision || auto.current === revision) return;
     auto.current = revision;
