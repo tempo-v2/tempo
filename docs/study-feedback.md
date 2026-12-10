@@ -40,6 +40,13 @@ insufficient.
 - Prompts use **Reveal answer**. Completed ordinary Study cards use **Next card**.
   Opening progression automatically continues after the opponent animation and
   leaves after the selected target. It never asks for a later route suffix.
+- Compact Study puts secondary actions in the bottom-left **Study actions**
+  menu. The move or repertoire prompt, progression, recovery, and active
+  solution playback stay in the Study details. Opening or dismissing the menu
+  sends no requests of its own. The open menu pauses automatic exercise
+  progression while receipt recovery continues.
+  Each action uses its existing availability and command identity. A new
+  exercise decision dismisses the menu.
 - Correct scheduled results show **Good**. Ungraded context and automatic replay
   have no Good label or assessment. A valid alternate prefix reply may require
   returning to the route's shown continuation; that correction does not invent

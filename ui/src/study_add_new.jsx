@@ -1,5 +1,6 @@
-import React, { useEffect, useEffectEvent, useRef, useState } from "react";
+import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { commandAttempt, readView } from "./api.js";
+import { ActionMenuButton } from "./floating_actions.jsx";
 import { useNotifications } from "./notifications.jsx";
 
 const legacyJournalKey = "tempo.study.add-new";
@@ -33,6 +34,13 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
   const current = useRef(entry);
   const needsDatasetCheck = useRef(Boolean(entry));
   const reportAdded = useEffectEvent(added => onAdded?.(added));
+  const typeSelect = useRef(null);
+  const focusForm = useRef(false);
+
+  useLayoutEffect(() => {
+    if (open && focusForm.current) typeSelect.current?.focus();
+    focusForm.current = false;
+  }, [open]);
 
   useEffect(() => {
     if (!command || command.dataset !== dataset) return;
@@ -160,10 +168,13 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
   return <div>
     {focusRequest && needsSlot && <button type="button" disabled={!ready || !!command}
       onClick={event => submit(event, true)}>Add 1 opening slot for today</button>}
-    {!focusRequest && <button type="button" aria-expanded={open} disabled={!day || !dataset || !!command}
-      onClick={() => setOpen(value => !value)}>Add more</button>}
+    {!focusRequest && <ActionMenuButton group="session" icon="add" aria-expanded={open}
+      disabled={!day || !dataset || !!command} onClick={event => {
+        focusForm.current = Boolean(event.currentTarget.closest("dialog"));
+        setOpen(value => !value);
+      }}>Add more</ActionMenuButton>}
     {open && <form aria-label="Add cards for today" onSubmit={submit}>
-      <label>Card type <select value={kind} onChange={event => setKind(event.target.value)}>
+      <label>Card type <select ref={typeSelect} value={kind} onChange={event => setKind(event.target.value)}>
         <option value="opening">Opening moves</option>
         <option value="tactic">Tactics</option>
       </select></label>
