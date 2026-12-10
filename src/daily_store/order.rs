@@ -162,6 +162,33 @@ pub(crate) fn defer_route(db: &Connection, key: &str, card: &str) -> Result<Defe
     Ok(DeferredHead::Preparing)
 }
 
+/// A new spaced retry for an already selected tactic cannot outrank one
+/// other ready target. Retain exactly that proven successor after the insert.
+pub(crate) fn before_tactic_retry(db: &Connection, key: &str, card: &str) -> Result<Option<i64>> {
+    Ok(db.query_row(
+        "SELECT s.revision FROM study_order_state s
+         CROSS JOIN study_order_entry e ON (e.generation,e.ordinal)=(s.head,s.cursor)
+         CROSS JOIN queue_state q ON q.singleton=1
+         WHERE s.singleton=1 AND s.day=?1 AND s.basis=s.revision AND s.cursor<s.size
+           AND e.card<>?2 AND (e.pending_after IS NULL OR e.pending_after<=q.selected)
+           AND EXISTS(SELECT 1 FROM queue_issued WHERE card_id=?2 AND kind='tactic')
+           AND NOT EXISTS(SELECT 1 FROM queue_pending WHERE card_id=?2)",
+        (key, card),
+        |row| row.get(0),
+    ).optional()?)
+}
+
+pub(crate) fn retain_retry_successor(db: &Connection, revision: i64) -> Result<()> {
+    // The insert advanced the revision once. Nothing after that single
+    // successor is claimed current until the required planner has rebuilt it.
+    db.execute(
+        "UPDATE study_order_state SET size=cursor+1,complete=0,basis=revision
+         WHERE singleton=1 AND basis=?1 AND revision=?1+1",
+        [revision],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn advance(db: &Connection, key: &str, entry: &Entry) -> Result<()> {
     if entry.ordinal == GAME_ORDINAL {
         return discard_game_entry(db, entry);

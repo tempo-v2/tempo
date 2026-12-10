@@ -28,7 +28,7 @@ import { useNotifications } from "./notifications.jsx";
 import { GameTacticComparison, remainingSubmittedGlyphs, useGameTacticFeedback } from "./game_tactic_feedback.jsx";
 import { PositionNote, checkStudyNoteAddress } from "./position_note.jsx";
 
-const nextRetryDelaysMs = [250, 500, 1000];
+const nextRetryDelaysMs = [100, 250, 750];
 const nextRetryWindowMs = 3000;
 const retryableNext = new Set(["study_preparing", "writer_busy"]);
 const recoveryPage = 8;

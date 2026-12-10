@@ -8320,6 +8320,13 @@ mod tests {
 
     #[test]
     fn first_game_tactic_answer_keeps_its_prepared_successor() -> Result<()> {
+        for action in [AnswerAction::Play("e2e4".into()), AnswerAction::Reveal] {
+            check_game_tactic_successor(action)?;
+        }
+        Ok(())
+    }
+
+    fn check_game_tactic_successor(action: AnswerAction) -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut db = Database::init(&directory.path().join("retained-order.sqlite3"))?;
         let now = Utc::now().timestamp();
@@ -8339,7 +8346,7 @@ mod tests {
         let command = || AnswerIntentV1 {
             dataset: first.dataset.clone(),
             attempt: first.attempt,
-            action: AnswerAction::Play("e2e4".into()),
+            action: action.clone(),
         };
         let accepted = review::answer(&mut db, command())?;
         let before = db.total_changes();
@@ -8348,6 +8355,14 @@ mod tests {
         let second = review::next_at(&mut db, Next { after: Some(first.attempt), dataset: Some(first.dataset) }, now)?
             .context("Accepted answer must leave the successor ready")?;
         assert_eq!(crate::study_store::test_attempt_card(&db, second.attempt)?, "game-second");
+        if action == AnswerAction::Reveal {
+            assert!(db.query_row(
+                "SELECT available_after>selected FROM queue_pending CROSS JOIN queue_state WHERE card_id='game-first'",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?);
+            assert!(order::head(&db, &day).unwrap_err().is::<Preparing>());
+        }
         Ok(())
     }
 
