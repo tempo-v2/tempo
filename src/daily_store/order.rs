@@ -387,28 +387,32 @@ async fn capture_game(
     stop: Option<&tokio::sync::watch::Receiver<bool>>,
     quantum: &super::Quantum,
 ) -> Result<()> {
-    if input.focus_unavailable {
+    if input.focus_unavailable || !super::game_openings::pending(db)? {
         return Ok(());
     }
     let now = Instant::now();
     let deadline = (now + GAME_ROUTE_BUDGET)
         .min(capture_deadline.checked_sub(ORDER_FINISH_BUDGET).unwrap_or(now));
-    if deadline <= now {
-        return Ok(());
-    }
     let remaining = input.remaining;
-    quantum.limit_sql(db, deadline, stop);
-    let scan = super::game_openings::prepare(
-        db, &input.day, input.focus.as_ref(), input.selected, &mut input.remaining, deadline, quantum,
-    ).await;
-    quantum.limit_sql(db, capture_deadline, stop);
+    let scan = if deadline <= now {
+        Err(Preparing.into())
+    } else {
+        quantum.limit_sql(db, deadline, stop);
+        let result = super::game_openings::prepare(
+            db, &input.day, input.focus.as_ref(), input.selected, &mut input.remaining, deadline, quantum,
+        ).await;
+        quantum.limit_sql(db, capture_deadline, stop);
+        result
+    };
     ensure!(!stop.is_some_and(|stop| *stop.borrow()), crate::writer::Unavailable);
     let scan = match scan {
         Ok(scan) => scan,
+        Err(error) if super::game_openings::resumable(&error) => {
+            input.remaining = remaining;
+            super::game_openings::Scan { resume: Some(0), ..Default::default() }
+        }
         Err(error) => {
-            if !error.is::<Preparing>() && !super::interrupted(&error) {
-                eprintln!("Daily Study Game opening route: {error:#}");
-            }
+            eprintln!("Daily Study Game opening route: {error:#}");
             input.remaining = remaining;
             return Ok(());
         }

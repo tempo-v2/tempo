@@ -1397,6 +1397,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn yielded_game_timeout_keeps_a_ready_game_offer() -> Result<()> {
+        use crate::{catalog, chess, daily_store};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("yield-timeout.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        study_fixture(&mut db, now, 0)?;
+        catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Independent Game route".into(), color: "white".into(),
+            route: chess::parse_gap_pgn("1. d4 d5 2. c4 *")?.main, start_at: 0,
+        }, None)?;
+        imported_game(&db, now, "Bb5")?;
+        recover_forward(&path)?;
+        daily_store::prepare_test_day(&mut db, now)?;
+        let view = next_opening(&mut db, now)?;
+        assert_eq!(view["opening"]["guide"], "e2e4");
+        study_command(&mut db, now, &view, json!({"kind":"leave"}))?;
+        let waiting = db.query_row("SELECT id FROM opening_priority WHERE game_after>0", [], |r| r.get(0))?;
+        archive_pgn(&db, now, "1. d4 d5 2. Nf3")?;
+        recover_forward(&path)?;
+
+        daily_store::game_openings::EXPIRE_GOAL.with(|goal| goal.set(waiting));
+        let prepared = daily_store::prepare_test_day(&mut db, now);
+        daily_store::game_openings::EXPIRE_GOAL.with(|goal| goal.set(0));
+        prepared?;
+        let next = next_opening(&mut db, now)?;
+        assert_eq!(next["opening"]["guide"], "d2d4");
+        assert_eq!(db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn retained_forward_preview_is_verified_on_upgrade_and_stale_route_leaves_study_available() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("retained.sqlite3");

@@ -196,6 +196,19 @@ pub(crate) fn issued_position_available(
     }))
 }
 
+/// The canonical content is within its own limits, but this read must yield
+/// until the caller can provide another preparation budget.
+#[derive(Debug)]
+pub(crate) struct RouteReadBudgetExceeded;
+
+impl std::fmt::Display for RouteReadBudgetExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Opening route read exhausted the shared capture budget")
+    }
+}
+
+impl std::error::Error for RouteReadBudgetExceeded {}
+
 /// Return the published card authorizing this exact move, without loading notes or context.
 pub(crate) fn route_reply(
     db: &Connection,
@@ -206,16 +219,18 @@ pub(crate) fn route_reply(
     remaining: &mut usize,
 ) -> Result<Option<String>> {
     let byte_limit = (*remaining).min(MAX_PUBLISHED_ROUTE_BYTES);
-    let row: Option<(String, Option<String>)> = db.query_row(
-        "SELECT id,CASE WHEN octet_length(answers)<=?4 THEN answers END FROM active_opening_position
+    let row: Option<(String, Option<String>, usize)> = db.query_row(
+        "SELECT id,CASE WHEN octet_length(answers)<=?4 THEN answers END,octet_length(answers)
+         FROM active_opening_position
          WHERE (repertoire_id,color,position_id)=(?1,?2,?3)",
         (repertoire, color, position, byte_limit),
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     ).optional()?;
-    let Some((card, answers)) = row else { return Ok(None) };
-    let Some(answers) = answers else { return Err(crate::catalog::RouteUnavailable.into()) };
+    let Some((card, answers, size)) = row else { return Ok(None) };
+    anyhow::ensure!(size <= MAX_PUBLISHED_ROUTE_BYTES, crate::catalog::RouteUnavailable);
+    let answers = answers.ok_or(RouteReadBudgetExceeded)?;
     *remaining = remaining.checked_sub(answers.len() + card.len())
-        .ok_or(crate::catalog::RouteUnavailable)?;
+        .ok_or(RouteReadBudgetExceeded)?;
     let authorized = serde_json::from_str::<Vec<String>>(&answers).map_err(|_| crate::catalog::RouteUnavailable)?
         .iter().any(|answer| answer == movement);
     Ok(authorized.then_some(card))

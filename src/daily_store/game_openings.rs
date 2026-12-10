@@ -82,27 +82,6 @@ pub(super) async fn prepare(
     quantum: &Quantum,
 ) -> Result<Scan> {
     let mut scan = Scan::default();
-    // A release yields to one actual selection. There can be only one such
-    // goal waiting for that selection because issuance increments selected.
-    let mut waiting = db.prepare_cached(
-        "SELECT id,target,reply_epoch,game_generation,game_prefix,game_after
-         FROM opening_game_goals WHERE game_after>0 AND game_after>?1
-         ORDER BY game_after,id LIMIT 1",
-    )?;
-    let mut rows = waiting.query([selected])?;
-    if let Some(row) = rows.next()? {
-        let available_after = row.get(5)?;
-        if let Some(goal) = read_goal(row, remaining)? {
-            match goal
-                .offer(db, day, scope, remaining, deadline, quantum)
-                .await
-            {
-                Ok(entry) => scan.waiting = entry.map(|entry| (entry, available_after)),
-                Err(error) if error.is::<catalog::RouteUnavailable>() => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
     let after: i64 = db.query_row(
         "SELECT coalesce((SELECT after_goal FROM study_order_game_scan
              WHERE singleton=1 AND day=?1 AND revision=(SELECT revision FROM study_order_state)),0)",
@@ -149,18 +128,13 @@ pub(super) async fn prepare(
                 .offer(db, day, scope, remaining, deadline, quantum)
                 .await
             {
-                Ok(Some(entry))
-                    if !scan
-                        .waiting
-                        .as_ref()
-                        .is_some_and(|(waiting, _)| waiting.card == entry.card) =>
-                {
+                Ok(Some(entry)) => {
                     scan.ready = Some(entry);
                     break;
                 }
                 Ok(_) => {}
                 Err(error) if error.is::<catalog::RouteUnavailable>() => {}
-                Err(error) if error.is::<Preparing>() || super::interrupted(&error) => {
+                Err(error) if resumable(&error) => {
                     scan.resume = Some(checked);
                     break;
                 }
@@ -170,7 +144,62 @@ pub(super) async fn prepare(
         checked = id;
         count += 1;
     }
+    if scan.resume.is_none() {
+        // Prove ready Game work before checking the one separately yielded
+        // goal. A timeout on that goal cannot discard a ready offer.
+        let waiting: Result<Option<(Entry, i64)>> = async {
+            let mut stmt = db.prepare_cached(
+                "SELECT id,target,reply_epoch,game_generation,game_prefix,game_after
+                 FROM opening_game_goals WHERE game_after>0 AND game_after>?1
+                 ORDER BY game_after,id LIMIT 1",
+            )?;
+            let mut rows = stmt.query([selected])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let available_after = row.get(5)?;
+            let Some(goal) = read_goal(row, remaining)? else {
+                return Ok(None);
+            };
+            let entry = goal
+                .offer(db, day, scope, remaining, deadline, quantum)
+                .await?;
+            Ok(entry.map(|entry| (entry, available_after)))
+        }
+        .await;
+        match waiting {
+            Ok(waiting) => {
+                scan.waiting = waiting.filter(|(waiting, _)| {
+                    scan.ready
+                        .as_ref()
+                        .is_none_or(|ready| ready.card != waiting.card)
+                })
+            }
+            Err(error) if error.is::<catalog::RouteUnavailable>() => {}
+            Err(error) if resumable(&error) => scan.resume = Some(0),
+            Err(error) => return Err(error),
+        }
+    }
     Ok(scan)
+}
+
+pub(super) fn resumable(error: &anyhow::Error) -> bool {
+    error.is::<Preparing>()
+        || error.is::<daily_reads::RouteReadBudgetExceeded>()
+        || super::interrupted(error)
+}
+
+pub(super) fn pending(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_game_goals WHERE id>0)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXPIRE_GOAL: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
 }
 
 fn read_goal(row: &rusqlite::Row<'_>, remaining: &mut usize) -> Result<Option<Goal>> {
@@ -215,6 +244,8 @@ impl Goal {
         deadline: Instant,
         quantum: &Quantum,
     ) -> Result<Option<Entry>> {
+        #[cfg(test)]
+        ensure!(!EXPIRE_GOAL.with(|goal| goal.get() == self.id), Preparing);
         let Some(target) = catalog::active_miss_target(db, &self.target)? else {
             return Ok(None);
         };
@@ -239,6 +270,7 @@ impl Goal {
             "",
             remaining,
         )?;
+        ensure!(!lines.budget_exhausted, Preparing);
         let Some(line) = lines.routes.into_iter().next() else {
             return Ok(None);
         };
