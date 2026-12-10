@@ -289,7 +289,18 @@ impl Writer {
                         } else if foreground {
                             state.foreground_turns =
                                 (state.foreground_turns + 1).min(FOREGROUND_TURNS);
-                            state.study.pop_front().or_else(|| state.foreground.pop_front()).unwrap()
+                            // Study has reserved admission. Dispatch the oldest
+                            // foreground proposal once both lanes are admitted.
+                            let study_first = match (state.study.front(), state.foreground.front()) {
+                                (Some(study), Some(general)) => study.enqueued < general.enqueued,
+                                (Some(_), None) => true,
+                                _ => false,
+                            };
+                            if study_first {
+                                state.study.pop_front().unwrap()
+                            } else {
+                                state.foreground.pop_front().unwrap()
+                            }
                         } else if let Some(forecast) = state.optional.take() {
                             forecast
                         } else {
@@ -926,6 +937,56 @@ mod tests {
             assert_eq!(0, count);
             Ok(())
         })
+    }
+
+    #[test]
+    fn admitted_foreground_keeps_its_order_under_replenished_study() -> Result<()> {
+        let writer = Writer::start(Connection::open_in_memory()?, None)?;
+        let (opened, entered) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let in_flight = writer.submit(false, move |db| {
+            db.execute("CREATE TABLE turns (tag TEXT)", [])?;
+            opened.send(())?;
+            gate.recv_timeout(WAIT_LIMIT)?;
+            Ok(())
+        })?;
+        entered.recv_timeout(WAIT_LIMIT)?;
+
+        fn record(tag: &'static str) -> impl FnOnce(&mut Connection) -> Result<()> + Send {
+            move |db| {
+                db.execute("INSERT INTO turns VALUES (?1)", [tag])?;
+                Ok(())
+            }
+        }
+
+        let earlier = writer.submit(false, record("earlier foreground"))?;
+        let refill = writer.clone();
+        let study_first = writer.submit_in(Lane::Study, Instant::now() + WAIT_LIMIT, None, move |db| {
+            record("first Study")(db)?;
+            refill.submit_in(Lane::Study, Instant::now() + WAIT_LIMIT, None, record("refilled Study"))
+        })?;
+        let study_second = writer.submit_in(
+            Lane::Study, Instant::now() + WAIT_LIMIT, None, record("second Study"),
+        )?;
+        let later = writer.submit(false, record("later foreground"))?;
+        let background = writer.submit(true, record("background"))?;
+
+        release.send(())?;
+        in_flight.reply.blocking_recv()??;
+        earlier.reply.blocking_recv()??;
+        let supplemented = study_first.reply.blocking_recv()??;
+        study_second.reply.blocking_recv()??;
+        later.reply.blocking_recv()??;
+        background.reply.blocking_recv()??;
+        supplemented.reply.blocking_recv()??;
+        let observed = writer.submit(false, |db| {
+            Ok(db.query_row(
+                "SELECT group_concat(tag) FROM (SELECT tag FROM turns ORDER BY rowid)",
+                [], |row| row.get::<_, String>(0),
+            )?)
+        })?.reply.blocking_recv()??;
+        assert_eq!(observed, "earlier foreground,first Study,second Study,background,later foreground,refilled Study");
+        Ok(())
     }
 
     #[test]
