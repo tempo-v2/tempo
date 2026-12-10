@@ -16,6 +16,10 @@ use std::{
 
 const WINDOW: usize = 64;
 const REFILL_THRESHOLD: usize = WINDOW / 2;
+const DUE_PUBLICATION_WRITE_LIMIT: u64 = 101;
+// Reserve four writes for activation and publication and three for witness
+// recovery (scan update, released-lease fence, and progress marker).
+const DEFER_BATCH: usize = DUE_PUBLICATION_WRITE_LIMIT as usize - WINDOW - 4 - 3;
 const EMPTY_WITNESS_RETRY: Duration = Duration::from_secs(1);
 const EMPTY_WITNESS_ATTEMPTS: u8 = 8;
 
@@ -25,7 +29,6 @@ pub(super) struct EmptyOrderRetry {
     transient_retries: u8,
     next: Option<Instant>,
 }
-const DEFER_BATCH: usize = 32;
 const FOCUS_WITNESS_BUDGET: Duration = Duration::from_millis(500);
 const GAME_ROUTE_BUDGET: Duration = Duration::from_millis(500);
 const ORDER_FINISH_BUDGET: Duration = Duration::from_millis(100);
@@ -1353,9 +1356,7 @@ impl DuePublication {
             self.complete, self.opening_unavailable,
         )?, Preparing);
         self.witnesses.apply(&tx, &self.key)?;
-        // Up to 64 offers, 32 witness deferrals, a progress marker and
-        // the existing reservation, head writes and revision trigger.
-        ensure!(tx.total_changes() - before <= (WINDOW + DEFER_BATCH + 5) as u64, "Due publication exceeded its write budget");
+        ensure!(tx.total_changes() - before <= DUE_PUBLICATION_WRITE_LIMIT, "Due publication exceeded its write budget");
         #[cfg(test)]
         DUE_COMMIT_STARTED.set(Some(Instant::now()));
         tx.commit()?;
@@ -1962,6 +1963,13 @@ mod tests {
         let basis = super::super::DueBasis { generation, coverage: super::super::clock(&db)?.coverage };
         let revision = arm_replacement_capture(&db, &key, basis)?.context("Missing capture stamp")?;
         let selected = db.query_row("SELECT selected FROM queue_state", [], |row| row.get(0))?;
+        let released_work = i64::MAX;
+        db.execute(
+            "INSERT INTO study_order_game_scan(singleton,day,revision,after_goal,waiting_work)
+             VALUES(1,?1,?2,0,?3)",
+            (&key, revision, released_work),
+        )?;
+        let authoring = super::super::clock(&db)?.authoring;
         let mut template = serde_json::json!({
             "line": "line", "version": "version", "route": {"fen":"", "moves":["e2e4"]},
             "members": [], "balances": [], "padding": "",
@@ -1987,7 +1995,12 @@ mod tests {
         let publication = DuePublication {
             basis, key, revision, selected, captured_size: 0, entries,
             complete: false, opening_unavailable: false,
-            witnesses: WitnessRecovery::default(),
+            witnesses: WitnessRecovery {
+                authoring: Some(authoring),
+                missing: (0..DEFER_BATCH).map(|i| (format!("missing-{i}"), 1, 1)).collect(),
+                game_scan_after: None,
+                game_waiting_work: Some(released_work),
+            },
         };
         let writer = Writer::start(db, None)?;
         let (claimed, wait_for_claim) = tokio::sync::oneshot::channel();
@@ -2009,6 +2022,15 @@ mod tests {
             db.progress_handler(0, None::<fn() -> bool>);
             ensure!(result?, "Maximum-sized replacement was not published");
             let commit = DUE_COMMIT_STARTED.take().context("Missing commit timestamp")?;
+            let (deferrals, scan_removed, release_fenced_and_woken) = db.query_row(
+                "SELECT (SELECT count(*) FROM study_order_route_defer WHERE day=?1),
+                        NOT EXISTS(SELECT 1 FROM study_order_game_scan),
+                        basis IS NULL AND head=(SELECT generation FROM study_order_witness_progress)
+                 FROM study_order_state WHERE singleton=1",
+                [&publication.key],
+                |row| Ok((row.get::<_, usize>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?)),
+            )?;
+            assert_eq!((deferrals, scan_removed, release_fenced_and_woken), (DEFER_BATCH, true, true));
             Ok((commit - started, finished - commit, steps.load(Relaxed), db.total_changes() - before))
         })?;
         tokio::time::timeout(Duration::from_secs(2), wait_for_claim).await??;
@@ -2029,7 +2051,7 @@ mod tests {
             "16 MiB Due/Order: apply {sql:?}, commit {commit:?}, about {steps} SQL VM steps, {writes} writes; foreground Answer queue wait {queue_wait:?}, handling {answer_handling:?}"
         );
         assert_eq!(receipt["rating"], "Good");
-        assert_eq!(writes, WINDOW as u64 + 4);
+        assert_eq!(writes, DUE_PUBLICATION_WRITE_LIMIT);
         assert!(queue_wait < Duration::from_secs(1), "foreground wait was {queue_wait:?}");
         writer.close();
         Ok(())
