@@ -527,7 +527,7 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
     requests.push({ path, body });
     switch (path) {
       case "/api/context": return Response.json({ dataset: "A" });
-      case "/api/openings/repertoires":
+      case "/api/openings/repertoires?dataset=A":
         return Response.json([
           { id: "italian", color: "white", example_line: "Italian", name_revision: 1 },
           { id: "french", color: "white", example_line: "French", name_revision: 1 },
@@ -713,7 +713,9 @@ test("mounted Coverage uses a base scan until a variant selection is confirmed f
   t.mock.method(globalThis, "fetch", async (path, request) => {
     switch (path) {
       case "/api/context": return Response.json({ dataset });
-      case "/api/openings/repertoires": return Response.json([
+      case "/api/openings/repertoires/same-book/white?dataset=" + dataset:
+        return Response.json({ id: "same-book", color: "white", example_line: "Italian", name_revision: 1 });
+      case "/api/openings/repertoires?dataset=" + dataset: return Response.json([
         { id: "same-book", color: "white", example_line: "Italian", name_revision: 1 },
       ]);
       case "/api/coverage/variants/same-book/white": {

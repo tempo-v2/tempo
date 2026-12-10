@@ -1,3 +1,5 @@
+import { retryView } from "./api.js";
+
 const PAGE_SIZE = 50;
 const POLL_MS = 5000;
 
@@ -14,7 +16,9 @@ async function readArchive({ after, basis, signal }) {
   });
   if (!response.ok) {
     const body = await response.json().catch(() => null);
-    throw new Error(body?.error ?? `Could not load games (${response.status}).`);
+    throw Object.assign(new Error(body?.error ?? `Could not load games (${response.status}).`), {
+      status: response.status, code: body?.code,
+    });
   }
   const nextBasis = response.headers.get("x-tempo-archive-basis");
   if (response.status === 204 && !after && basis && nextBasis === basis) return null;
@@ -47,7 +51,8 @@ export function observeGameArchive(publish) {
     let refresh = false;
     update({ busy: true });
     try {
-      const page = await readArchive({ after, basis, signal: controller.signal });
+      const signal = controller.signal;
+      const page = await retryView(() => readArchive({ after, basis, signal }), signal);
       if (controller.signal.aborted) return;
       if (!page) {
         if (!model.error?.append) update({ error: null });

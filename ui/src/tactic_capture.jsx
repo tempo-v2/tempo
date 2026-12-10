@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView } from "./api.js";
+import { api, AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, readViewWithRetry } from "./api.js";
 import { ToastOutlet, useNotifications } from "./notifications.jsx";
 import {
   editableTacticCapture, pendingTacticCapture, resolveTacticCapture, saveEditableTacticCapture, saveTacticCapture,
@@ -72,7 +72,7 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
     async function load() {
       setLoadError("");
       try {
-        const { dataset } = await readView("tactics/capture-context", controller.signal);
+        const { dataset } = await readViewWithRetry("tactics/capture-context", controller.signal);
         const command = await pendingTacticCapture(dataset);
         const editable = command ? null : await editableTacticCapture(dataset);
         if (controller.signal.aborted) return;

@@ -6,7 +6,7 @@ use crate::{
     queue, queue_store,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::PathBuf, time::Instant};
+use std::{collections::BTreeMap, path::PathBuf};
 
 macro_rules! query {
     ($name:ident, $input:ty, $output:ty, $lane:ident, $read:expr) => {
@@ -60,7 +60,7 @@ impl Repertoires {
         optional_read::project_before(
             Reader::Repertoires,
             self.0.clone(),
-            Instant::now() + optional_read::DEADLINE,
+            Reader::Repertoires.deadline(),
             optional_read::VM_BUDGET,
             move |db, _| {
                 let Some(expected) = dataset else {
@@ -198,7 +198,7 @@ impl GamesArchive {
         optional_read::project_before(
             Reader::GamesArchive,
             self.0.clone(),
-            Instant::now() + optional_read::DEADLINE,
+            Reader::GamesArchive.deadline(),
             optional_read::VM_BUDGET,
             move |db, _| games::archive(db, input),
             |page, deadline, cancelled| {

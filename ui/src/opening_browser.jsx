@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
-import { api, readViewWithRetry, visibleRead } from "./api.js";
+import { api, disposableAttempt, readViewWithRetry, retryView, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { analysisSources } from "./opening_analysis.jsx";
@@ -70,8 +70,9 @@ function useBook(dataset, moves, selected) {
     pending.current = request;
     request.done = (async () => {
       try {
-        const reply = await api("openings/browse", { dataset, moves, book: address(selected), ...page },
-          AbortSignal.any([signal, controller.signal, AbortSignal.timeout(1000)]), { requireJson: true });
+        const delivery = AbortSignal.any([signal, controller.signal]);
+        const addressPage = { dataset, moves, book: address(selected), ...page };
+        const reply = await retryView(() => disposableAttempt("openings/browse", addressPage, delivery), delivery);
         if (signal.aborted || controller.signal.aborted) return;
         if (reply.kind === "changed") { retry(n => n + 1); return; }
         if (reply.kind !== "page") throw new Error(reply.kind === "missing_book"

@@ -145,6 +145,7 @@ test("Study shows provisional counts without granting them queue or command auth
     assert.match(summary(), /Last reported counts — updating…/);
     assert.equal(button("Add cards").disabled, true, "stale display counts cannot authorize an addition");
     assert.equal(button("Reveal answer").disabled, false);
+    await act(async () => new Promise(resolve => setTimeout(resolve, 350)));
 
     countsUnavailable = false;
     const completeTotals = totals;

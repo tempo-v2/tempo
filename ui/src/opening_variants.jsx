@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { api, AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, visibleRead } from "./api.js";
+import { api, AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, readViewWithRetry, visibleRead } from "./api.js";
 
 const pendingKey = "tempo-lean-variant-save-v1";
 const journalChanged = pendingKey + ".changed";
@@ -81,7 +81,7 @@ export function useVariantSave(onSaved) {
       invalidate();
       setContextError("");
       try {
-        const { dataset } = await readView("context", signal);
+        const { dataset } = await readViewWithRetry("context", signal);
         if (typeof dataset !== "string" || !dataset) throw new Error("Tempo dataset was unavailable.");
         const next = journalFor(dataset);
         observed.current = next.saved?.command;

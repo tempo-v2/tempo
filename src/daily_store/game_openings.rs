@@ -56,6 +56,14 @@ struct Prepared {
     entry: Option<Entry>,
     resume: Option<i64>,
     waiting_work: Option<i64>,
+    checkpoint_changed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Recheck,
+    NoOffer,
+    Offered,
 }
 
 async fn capture(
@@ -87,15 +95,32 @@ async fn capture(
     };
     let scope = super::focus::scope(db, day)?;
     let selected = db.query_row("SELECT selected FROM queue_state WHERE singleton=1", [], |r| r.get(0))?;
+    let checkpoint = db.query_row(
+        "SELECT after_goal,waiting_work FROM study_order_game_scan WHERE singleton=1 AND day=?1",
+        [day],
+        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+    ).optional()?;
+    let (after, waiting) = checkpoint.unwrap_or_default();
+    let waiting = active_waiter(db, waiting)?;
     let mut remaining = CAPTURE_BYTES;
-    let scan = prepare(db, &day_state, scope.as_ref(), selected, &mut remaining, deadline, quantum).await?;
+    let scan = Scan { waiting_work: waiting, ..Scan::default() };
+    let scan = prepare(db, &day_state, scope.as_ref(), selected, &mut remaining, deadline, quantum, after, scan).await?;
     let entry = scan.ready.or_else(|| {
         (exhausted && scan.resume.is_none()).then(|| scan.waiting.map(|(entry, _)| entry)).flatten()
     });
-    Ok(Some(Prepared { head, revision, entry, resume: scan.resume, waiting_work: scan.waiting_work }))
+    let next_checkpoint = scan.resume.or_else(|| scan.waiting_work.map(|_| 0))
+        .map(|after| (after, scan.waiting_work));
+    Ok(Some(Prepared {
+        head, revision, entry, resume: scan.resume, waiting_work: scan.waiting_work,
+        checkpoint_changed: checkpoint != next_checkpoint,
+    }))
 }
 
 impl Prepared {
+    fn needs_publish(&self) -> bool {
+        self.entry.is_some() || self.checkpoint_changed
+    }
+
     fn publish(&self, db: &Connection, day: &str) -> Result<bool> {
         let current: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM study_order_state s
@@ -107,7 +132,9 @@ impl Prepared {
         if !current {
             return Ok(false);
         }
-        publish_scan(db, day, self.resume, self.waiting_work)?;
+        if self.checkpoint_changed {
+            publish_scan(db, day, self.resume, self.waiting_work)?;
+        }
         let Some(entry) = &self.entry else {
             return Ok(false);
         };
@@ -122,7 +149,7 @@ pub(super) async fn turn(
     stop: &tokio::sync::watch::Receiver<bool>,
     day: String,
     quantum: &Quantum,
-) -> Result<bool> {
+) -> Result<Outcome> {
     let deadline = Instant::now() + TURN_BUDGET;
     let db = super::capture_before(path, deadline, Some(stop))?;
     quantum.limit_sql(&db, deadline, Some(stop));
@@ -130,8 +157,12 @@ pub(super) async fn turn(
     let prepared = capture(&snapshot, &day, deadline, quantum).await?;
     snapshot.commit()?;
     let Some(prepared) = prepared else {
-        return Ok(false);
+        return Ok(Outcome::Recheck);
     };
+    let no_offer = prepared.resume.is_none() && prepared.entry.is_none();
+    if !prepared.needs_publish() {
+        return Ok(if no_offer { Outcome::NoOffer } else { Outcome::Recheck });
+    }
     let publish = move |db: &mut Connection| {
         if super::day_at(chrono::Utc::now().timestamp())? != day {
             return Ok(false);
@@ -142,7 +173,13 @@ pub(super) async fn turn(
     };
     #[cfg(test)]
     let publish = super::tests::guard_scheduler_write(publish);
-    writer.optional_until(deadline, publish).await
+    if writer.optional_until(deadline, publish).await? {
+        Ok(Outcome::Offered)
+    } else if no_offer {
+        Ok(Outcome::NoOffer)
+    } else {
+        Ok(Outcome::Recheck)
+    }
 }
 
 #[cfg(test)]
@@ -151,7 +188,7 @@ pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
     let prepared = crate::daily_plan::complete_inline(capture(
         db, &day, Instant::now() + TURN_BUDGET, &Quantum::default(),
     ))?;
-    if let Some(prepared) = prepared {
+    if let Some(prepared) = prepared.filter(Prepared::needs_publish) {
         let tx = db.transaction()?;
         prepared.publish(&tx, &day)?;
         tx.commit()?;
@@ -189,20 +226,9 @@ async fn prepare(
     remaining: &mut usize,
     deadline: Instant,
     quantum: &Quantum,
+    after: i64,
+    mut scan: Scan,
 ) -> Result<Scan> {
-    let (after, waiting_work) = db
-        .query_row(
-            "SELECT after_goal,waiting_work FROM study_order_game_scan
-         WHERE singleton=1 AND day=?1",
-            [day.key],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
-        )
-        .optional()?
-        .unwrap_or_default();
-    let mut scan = Scan {
-        waiting_work,
-        ..Scan::default()
-    };
     let mut goals = db.prepare_cached(
         "SELECT id,target,reply_epoch,game_generation,game_prefix
          FROM opening_game_goals WHERE id>?1 AND game_after<=?2
@@ -340,13 +366,7 @@ fn read_goal(row: &rusqlite::Row<'_>, remaining: &mut usize) -> Result<Option<Go
     }))
 }
 
-fn publish_scan(
-    db: &Connection,
-    day: &str,
-    after: Option<i64>,
-    waiting_work: Option<i64>,
-) -> Result<()> {
-    let mut waiting = waiting_work;
+fn active_waiter(db: &Connection, waiting: Option<i64>) -> Result<Option<i64>> {
     if let Some(work) = waiting
         && !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM queue_issued WHERE work=?1)",
@@ -354,10 +374,19 @@ fn publish_scan(
             |r| r.get::<_, bool>(0),
         )?
     {
-        // Release can race publication without incrementing selection count.
-        // A vanished lease requires a new capture instead of a dead wake.
-        waiting = None;
+        return Ok(None);
     }
+    Ok(waiting)
+}
+
+fn publish_scan(
+    db: &Connection,
+    day: &str,
+    after: Option<i64>,
+    waiting_work: Option<i64>,
+) -> Result<()> {
+    // Release can race publication without incrementing selection count.
+    let waiting = active_waiter(db, waiting_work)?;
     if after.is_some() || waiting.is_some() {
         db.execute(
             "INSERT INTO study_order_game_scan(singleton,day,after_goal,waiting_work) VALUES(1,?1,?2,?3)

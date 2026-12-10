@@ -6,7 +6,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -101,22 +101,85 @@ pub enum Reader {
 
 const LANES: usize = Reader::OpeningPatterns as usize + 1;
 static SLOTS: [Semaphore; LANES] = [const { Semaphore::const_new(1) }; LANES];
+static DELIVERIES: [Semaphore; LANES] = [const { Semaphore::const_new(2) }; LANES];
+
+struct ReadExecutor {
+    runtime: tokio::runtime::Runtime,
+    running: Semaphore,
+    waiting: Semaphore,
+}
+
+impl ReadExecutor {
+    fn new(name: &'static str, workers: usize, waiting: usize) -> Self {
+        Self {
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .thread_name(name)
+                .max_blocking_threads(workers)
+                .build()
+                .expect("build bounded Tempo read executor"),
+            running: Semaphore::new(workers),
+            waiting: Semaphore::new(waiting),
+        }
+    }
+}
+
+static STUDY_READS: LazyLock<ReadExecutor> =
+    LazyLock::new(|| ReadExecutor::new("tempo-read-study", 2, 2));
+static INTERACTIVE_READS: LazyLock<ReadExecutor> =
+    LazyLock::new(|| ReadExecutor::new("tempo-read-interactive", 4, 8));
+static OPTIONAL_READS: LazyLock<ReadExecutor> =
+    LazyLock::new(|| ReadExecutor::new("tempo-read-optional", 2, 0));
 
 pub(crate) async fn drain() {
     // HTTP delivery and background admission have already stopped.
-    for slot in &SLOTS {
+    for (delivery, slot) in DELIVERIES.iter().zip(&SLOTS) {
+        let _delivery = delivery.acquire_many(2).await;
         let _physical_reader = slot.acquire().await;
     }
 }
 
 impl Reader {
-    fn is_required_study_read(self) -> bool {
-        matches!(self, Self::CurrentStudy | Self::ApplicationContext)
+    fn executor(self) -> &'static LazyLock<ReadExecutor> {
+        use Reader::*;
+        match self {
+            CurrentStudy | ApplicationContext => &STUDY_READS,
+            Counts
+            | GamesStatus
+            | Repertoires
+            | GamesArchive
+            | GameReplay
+            | Openings
+            | OpeningForEdit
+            | Tactics
+            | LichessPacks
+            | LichessMembers
+            | LichessPlays
+            | ProviderSettings
+            | OpeningSettings
+            | CoverageGaps
+            | RepertoireChoice
+            | CaptureContext
+            | BookMissSettings
+            | GameSyncSettings
+            | Drill
+            | OpeningPlaybackSettings
+            | OpeningBrowser
+            | OpeningBrowserConflict
+            | OpeningBrowserAnchor
+            | MarkedCards
+            | TacticForEdit
+            | OpeningPatterns => &INTERACTIVE_READS,
+            _ => &OPTIONAL_READS,
+        }
     }
 
-    fn deadline(self) -> Instant {
+    fn is_interactive(self) -> bool {
+        !std::ptr::eq(self.executor(), &OPTIONAL_READS)
+    }
+
+    pub(crate) fn deadline(self) -> Instant {
         Instant::now()
-            + if self.is_required_study_read() {
+            + if self.is_interactive() {
                 REQUIRED_DEADLINE
             } else {
                 DEADLINE
@@ -125,6 +188,11 @@ impl Reader {
 
     pub(super) fn slot(self) -> &'static Semaphore {
         &SLOTS[self as usize]
+    }
+
+    #[cfg(test)]
+    pub(super) fn admitted_deliveries(self) -> usize {
+        2 - DELIVERIES[self as usize].available_permits()
     }
 
     fn hides_read_errors(self) -> bool {
@@ -196,7 +264,7 @@ pub(crate) async fn project_before<T: 'static, U: Send + 'static>(
     work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
     project: impl FnOnce(T, Instant, Arc<AtomicBool>) -> Result<U> + Send + 'static,
 ) -> Result<U> {
-    let admission = Admission::new(reader, deadline)?;
+    let admission = Admission::enqueue(reader, deadline)?;
     admission.project(database, sql_steps, work, project).await
 }
 
@@ -206,6 +274,10 @@ pub(super) struct ReadDiagnostic {
     stage: &'static str,
     reason: &'static str,
     elapsed_ms: u128,
+    queue_ms: u32,
+    dispatch_ms: u32,
+    query_ms: u32,
+    encode_ms: u32,
     sql_steps_sample: u32,
     sqlite_code: i32,
     lane_occupied: bool,
@@ -215,11 +287,15 @@ impl std::fmt::Display for ReadDiagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "reader={:?} stage={} reason={} elapsed_ms={} sql_steps_sample={} sqlite_code={} lane_occupied={}",
+            "reader={:?} stage={} reason={} elapsed_ms={} queue_ms={} dispatch_ms={} query_ms={} encode_ms={} sql_steps_sample={} sqlite_code={} lane_occupied={}",
             self.reader,
             self.stage,
             self.reason,
             self.elapsed_ms,
+            self.queue_ms,
+            self.dispatch_ms,
+            self.query_ms,
+            self.encode_ms,
             self.sql_steps_sample,
             self.sqlite_code,
             self.lane_occupied,
@@ -227,22 +303,24 @@ impl std::fmt::Display for ReadDiagnostic {
     }
 }
 
-// Required-read diagnostics carry fixed facts and never include the projection or SQL text.
+// Diagnostics carry fixed facts and never include the projection or SQL text.
 struct ReadTrace {
     reader: Reader,
     started: Instant,
     stage: AtomicU8,
+    times: [AtomicU32; 5],
     steps: AtomicU32,
     sqlite_code: AtomicI32,
 }
 
 impl ReadTrace {
     fn new(reader: Reader) -> Option<Arc<Self>> {
-        reader.is_required_study_read().then(|| {
+        reader.is_interactive().then(|| {
             Arc::new(Self {
                 reader,
                 started: Instant::now(),
                 stage: AtomicU8::new(0),
+                times: Default::default(),
                 steps: AtomicU32::new(0),
                 sqlite_code: AtomicI32::new(0),
             })
@@ -250,7 +328,12 @@ impl ReadTrace {
     }
 
     fn stage(&self, stage: u8) {
+        self.times[stage as usize - 1].store(self.millis(), Ordering::Relaxed);
         self.stage.store(stage, Ordering::Relaxed);
+    }
+
+    fn millis(&self) -> u32 {
+        self.started.elapsed().as_millis().min(u32::MAX as u128) as u32
     }
 
     fn sqlite(&self, error: &anyhow::Error) {
@@ -265,12 +348,24 @@ impl ReadTrace {
     }
 
     fn snapshot(&self, reason: &'static str, lane_occupied: bool) -> ReadDiagnostic {
+        let elapsed = self.millis();
+        let stage = self.stage.load(Ordering::Relaxed) as usize;
+        let time = |index: usize| {
+            if index <= stage {
+                self.times[index - 1].load(Ordering::Relaxed)
+            } else {
+                elapsed
+            }
+        };
         ReadDiagnostic {
             reader: self.reader,
-            stage: ["dispatch", "open", "query", "encode"]
-                [self.stage.load(Ordering::Relaxed) as usize],
+            stage: ["queue", "dispatch", "open", "query", "encode", "done"][stage],
             reason,
             elapsed_ms: self.started.elapsed().as_millis(),
+            queue_ms: time(1),
+            dispatch_ms: time(2).saturating_sub(time(1)),
+            query_ms: time(4).saturating_sub(time(3)),
+            encode_ms: time(5).saturating_sub(time(4)),
             sql_steps_sample: self.steps.load(Ordering::Relaxed),
             sqlite_code: self.sqlite_code.load(Ordering::Relaxed),
             lane_occupied,
@@ -280,77 +375,143 @@ impl ReadTrace {
 
 pub(crate) struct Admission {
     reader: Reader,
-    permit: SemaphorePermit<'static>,
+    delivery: SemaphorePermit<'static>,
+    reserved: Option<SemaphorePermit<'static>>,
     deadline: Instant,
     trace: Option<Arc<ReadTrace>>,
 }
 
 impl Admission {
-    pub fn new(reader: Reader, deadline: Instant) -> Result<Self> {
+    fn enqueue(reader: Reader, deadline: Instant) -> Result<Self> {
         let trace = ReadTrace::new(reader);
-        let permit = reader.slot().try_acquire().map_err(|_| {
-            let error = anyhow::Error::from(Unavailable);
-            if let Some(trace) = &trace {
-                return error.context(trace.snapshot("admission_refused", true));
-            }
-            error
-        })?;
+        let permits = if reader.is_interactive() { 1 } else { 2 };
+        let delivery = DELIVERIES[reader as usize]
+            .try_acquire_many(permits)
+            .map_err(|_| Self::refused(&trace, "admission_refused", true))?;
         Ok(Self {
             reader,
-            permit,
+            delivery,
+            reserved: None,
             deadline,
             trace,
         })
     }
 
+    // Drill commands reserve the same route before taking a request body.
+    pub fn new(reader: Reader, deadline: Instant) -> Result<Self> {
+        let mut admission = Self::enqueue(reader, deadline)?;
+        admission.reserved = Some(
+            reader
+                .slot()
+                .try_acquire()
+                .map_err(|_| Self::refused(&admission.trace, "admission_refused", true))?,
+        );
+        Ok(admission)
+    }
+
+    fn refused(
+        trace: &Option<Arc<ReadTrace>>,
+        reason: &'static str,
+        occupied: bool,
+    ) -> anyhow::Error {
+        let error = anyhow::Error::from(Unavailable);
+        match trace {
+            Some(trace) => error.context(trace.snapshot(reason, occupied)),
+            None => error,
+        }
+    }
+
+    async fn claim_worker(
+        &mut self,
+        executor: &'static ReadExecutor,
+    ) -> Result<(SemaphorePermit<'static>, SemaphorePermit<'static>)> {
+        let slot = self.reader.slot();
+        let route = self.reserved.take().or_else(|| slot.try_acquire().ok());
+        let route = match (route, executor.running.try_acquire()) {
+            (Some(route), Ok(worker)) => return Ok((route, worker)),
+            (route, _) => route,
+        };
+        let _waiting = executor
+            .waiting
+            .try_acquire()
+            .map_err(|_| Self::refused(&self.trace, "queue_full", route.is_none()))?;
+        tokio::time::timeout_at(self.deadline.into(), async {
+            let route = match route {
+                Some(route) => route,
+                None => slot.acquire().await.map_err(|_| Unavailable)?,
+            };
+            let worker = executor.running.acquire().await.map_err(|_| Unavailable)?;
+            Ok((route, worker))
+        })
+        .await
+        .map_err(|_| Self::refused(&self.trace, "queue_deadline", slot.available_permits() == 0))?
+    }
+
     pub async fn project<T: 'static, U: Send + 'static>(
-        self,
+        mut self,
         database: PathBuf,
         sql_steps: u32,
         work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
         project: impl FnOnce(T, Instant, Arc<AtomicBool>) -> Result<U> + Send + 'static,
     ) -> Result<U> {
         let reader = self.reader;
+        let executor = reader.executor();
+        let (route, worker) = self.claim_worker(executor).await?;
         let trace = self.trace.clone();
-        let result = run_before(self.permit, self.deadline, move |deadline, cancelled| {
-            if let Some(trace) = &trace {
-                trace.stage(1);
-            }
-            let mut db =
-                Database::read_with_busy_timeout(&database, Duration::ZERO).map_err(|error| {
+        if let Some(trace) = &trace {
+            trace.stage(1);
+        }
+        let result = run_before(
+            executor.runtime.handle(),
+            self.deadline,
+            move |deadline, cancelled| {
+                let _physical = (self.delivery, route, worker);
+                if let Some(trace) = &trace {
+                    trace.stage(2);
+                }
+                let mut db = Database::read_with_busy_timeout(&database, Duration::ZERO).map_err(
+                    |error| {
+                        if let Some(trace) = &trace {
+                            trace.sqlite(&error);
+                        }
+                        Unavailable
+                    },
+                )?;
+                if let Some(trace) = &trace {
+                    trace.stage(3);
+                }
+                limit_query_traced(&db, deadline, sql_steps, cancelled.clone(), trace.clone());
+                let stopped = || Instant::now() >= deadline || cancelled.load(Ordering::Relaxed);
+                let value = work(&mut db, &stopped).map_err(|error| {
                     if let Some(trace) = &trace {
                         trace.sqlite(&error);
                     }
-                    Unavailable
-                })?;
-            if let Some(trace) = &trace {
-                trace.stage(2);
-            }
-            limit_query_traced(&db, deadline, sql_steps, cancelled.clone(), trace.clone());
-            let stopped = || Instant::now() >= deadline || cancelled.load(Ordering::Relaxed);
-            let value = work(&mut db, &stopped).map_err(|error| {
-                if let Some(trace) = &trace {
-                    trace.sqlite(&error);
-                }
-                if reader.hides_read_errors()
-                    || error.chain().any(|cause| {
-                        matches!(cause.downcast_ref::<rusqlite::Error>(),
+                    if reader.hides_read_errors()
+                        || error.chain().any(|cause| {
+                            matches!(cause.downcast_ref::<rusqlite::Error>(),
                     Some(rusqlite::Error::SqliteFailure(detail, _)) if matches!(
                         detail.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked |
                         ErrorCode::OperationInterrupted))
-                    })
-                {
-                    Unavailable.into()
-                } else {
-                    error
+                        })
+                    {
+                        Unavailable.into()
+                    } else {
+                        error
+                    }
+                })?;
+                ensure!(!stopped(), Unavailable);
+                if let Some(trace) = &trace {
+                    trace.stage(4);
                 }
-            })?;
-            ensure!(!stopped(), Unavailable);
-            if let Some(trace) = &trace {
-                trace.stage(3);
-            }
-            project(value, deadline, cancelled)
-        })
+                let result = project(value, deadline, cancelled);
+                if result.is_ok()
+                    && let Some(trace) = &trace
+                {
+                    trace.stage(5);
+                }
+                result
+            },
+        )
         .await;
         result.map_err(|error| {
             let Some(trace) = &self.trace else {
@@ -414,24 +575,27 @@ async fn run<T: Send + 'static>(
     timeout: Duration,
     work: impl FnOnce(Instant, Arc<AtomicBool>) -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    let permit = slot.try_acquire().map_err(|_| Unavailable)?;
     run_before(
-        slot.try_acquire().map_err(|_| Unavailable)?,
+        &tokio::runtime::Handle::current(),
         Instant::now() + timeout,
-        work,
+        move |deadline, cancelled| {
+            let _permit = permit;
+            work(deadline, cancelled)
+        },
     )
     .await
 }
 
 async fn run_before<T: Send + 'static>(
-    permit: SemaphorePermit<'static>,
+    runtime: &tokio::runtime::Handle,
     deadline: Instant,
     work: impl FnOnce(Instant, Arc<AtomicBool>) -> Result<T> + Send + 'static,
 ) -> Result<T> {
     ensure!(Instant::now() < deadline, Unavailable);
     let cancelled = Arc::new(AtomicBool::new(false));
     let worker_cancelled = cancelled.clone();
-    let mut task = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
+    let mut task = runtime.spawn_blocking(move || {
         ensure!(
             Instant::now() < deadline && !worker_cancelled.load(Ordering::Relaxed),
             Unavailable

@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, visibleRead } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
 import { play, position } from "./board.jsx";
 import { VariantEditor, VariantPicker, VariantReplacements, useVariantChoices, useVariantSave } from "./opening_variants.jsx";
@@ -158,7 +158,7 @@ function subscribeGapPage(requests, view, id, offset) {
   let request = requests.get(key);
   if (!request || request.controller.signal.aborted) {
     const controller = new AbortController();
-    const result = readView("coverage/" + id + "/gaps?offset=" + offset, controller.signal)
+    const result = readViewWithRetry("coverage/" + id + "/gaps?offset=" + offset, controller.signal)
       .then(page => {
         if (page?.id !== id || !Array.isArray(page.gaps)) throw new Error("The gap page was incomplete.");
         return page;
@@ -260,7 +260,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
   const [coverageChange, setCoverageChange] = useState(null);
   const [commandFeedback, setCommandFeedback] = useState(null);
   const [reload, setReload] = useState(0);
-  const picker = useRepertoirePages(reload);
+  const picker = useRepertoirePages(reload, true, undefined, dataset);
   const [addressed, setAddressed] = useState({});
   const [pickerLookupFailed, setPickerLookupFailed] = useState(false);
   const [pickerLookupRetry, setPickerLookupRetry] = useState(0);
@@ -323,8 +323,8 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
   const headingKey = report && repertoireKey({ id: report.scan.repertoire, color: report.scan.color });
   const pagedSelection = picker.rows.find(book => repertoireKey(book) === draft.book);
   const pagedHeading = picker.rows.find(book => repertoireKey(book) === headingKey);
-  const missingSelection = picker.loaded && !pagedSelection ? draft.book : null;
-  const missingHeading = picker.loaded && !pagedHeading ? headingKey : null;
+  const missingSelection = !pagedSelection ? draft.book : null;
+  const missingHeading = !pagedHeading ? headingKey : null;
   const firstMissing = missingSelection || missingHeading;
   const secondMissing = missingHeading === firstMissing ? null : missingHeading;
   useEffect(() => {
@@ -340,18 +340,24 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
         const color = key.slice(separator + 1);
         try {
           if (!id || !["white", "black"].includes(color)) throw new Error("Invalid repertoire address");
-          const row = await readView("openings/repertoires/" + encodeURIComponent(id) + "/" + color, signal);
-          if (!row || repertoireKey(row) !== key) throw new Error("Repertoire unavailable");
+          const address = "openings/repertoires/" + encodeURIComponent(id) + "/" + color;
+          const row = await readViewWithRetry(address + "?" + new URLSearchParams({ dataset }), signal);
           signal.throwIfAborted();
+          if (!row) {
+            setAddressed(prior => Object.fromEntries(Object.entries(prior).filter(([id]) => id !== key)));
+            throw new Error("Repertoire unavailable");
+          }
+          if (repertoireKey(row) !== key) throw new Error("Repertoire unavailable");
           setAddressed(prior => ({ ...prior, [key]: row }));
-        } catch {
+        } catch (error) {
           if (signal.aborted) return;
+          if (error.code === "stale_dataset") setAddressed({});
           failed = true;
         }
       }
       if (!signal.aborted) setPickerLookupFailed(failed);
     });
-  }, [firstMissing, secondMissing, reload, pickerLookupRetry]);
+  }, [dataset, firstMissing, secondMissing, reload, pickerLookupRetry]);
   const book = draft.book ? pagedSelection ?? addressed[draft.book] : picker.rows[0];
   const books = book && !pagedSelection && draft.book ? [book, ...picker.rows] : picker.rows;
   const reportBook = pagedHeading ?? addressed[headingKey];
@@ -372,7 +378,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     if (!requestedReport || (requestedReport === report?.id && !reload)) return;
     return visibleRead(async signal => {
       try {
-        const result = await readView("coverage/" + requestedReport + "/gaps", signal);
+        const result = await readViewWithRetry("coverage/" + requestedReport + "/gaps", signal);
         if (!signal.aborted && reportOf(currentDraft()) === requestedReport) {
           if (result?.dataset !== dataset) throw new Error("The Coverage profile changed. Reconnect before loading this report.");
           setReport(current => keepReportFreshness(result, current));
@@ -456,7 +462,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     try {
       const { id } = await disposableAttempt("coverage", { ...baseRequest, ...(confirmedVariant ? { variant } : {}), dataset },
         signal, AUTHORING_ATTEMPT_MS);
-      const next = await readView("coverage/" + id + "/gaps", signal);
+      const next = await readViewWithRetry("coverage/" + id + "/gaps", signal);
       if (next?.dataset !== dataset) throw new Error("The Coverage profile changed. Reconnect before scanning.");
       signal.throwIfAborted();
       if (scanOwner.current?.controller !== controller || localStorage.getItem(storage) !== scanDraft ||

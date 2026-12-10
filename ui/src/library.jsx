@@ -64,7 +64,7 @@ function useList(endpoint, dataset) {
       update(() => ({ busy: true }));
       try {
         const query = appendPage ? (endpoint.includes("?") ? "&" : "?") + new URLSearchParams({ after: tail }) : "";
-        const page = await readView(endpoint + query, current.signal);
+        const page = await readViewWithRetry(endpoint + query, current.signal);
         if (!active || current.signal.aborted || refresh) return;
         if (dataset && Array.isArray(page) && page.some(line => line?.dataset !== dataset)) {
           throw Object.assign(new Error("This repertoire belongs to another Tempo profile."), { code: "stale_dataset" });

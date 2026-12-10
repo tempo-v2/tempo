@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { readView } from "./api.js";
+import { readViewWithRetry } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { hasPendingPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
@@ -247,7 +247,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     pendingSuccessor.revision === index.revision && pendingSuccessor.theme === theme && pendingSuccessor.band === selected;
 
   async function readIndex(signal = manualReads.current?.signal) {
-    const next = await readView(packsUrl, signal);
+    const next = await readViewWithRetry(packsUrl, signal);
     if (index && (index.dataset !== next.dataset || index.revision !== next.revision)) {
       const session = savedPackSession();
       savePackSession(session?.dataset === next.dataset && (session.play || session.request)
@@ -261,7 +261,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   async function resume(id, dataset, signal) {
     const observation = observePackSettlement(packPlayKey(dataset, id), signal);
     try {
-      const reply = await readView(`${playsUrl}/${id}`, signal);
+      const reply = await readViewWithRetry(`${playsUrl}/${id}`, signal);
       const resumed = decodePuzzle(reply, "tactics", { dataset: reply?.dataset, play: id });
       if (dataset !== undefined && resumed.dataset !== dataset) {
         const error = new Error("This puzzle belongs to a different Tempo dataset.");
@@ -274,7 +274,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     }
   }
   async function readPending(after = 0, signal = manualReads.current?.signal) {
-    const page = await readView(`${playsUrl}?after=${after}`, signal);
+    const page = await readViewWithRetry(`${playsUrl}?after=${after}`, signal);
     setPendingPlays((old) => after ? [...old, ...page] : page);
   }
   async function run(work) {
@@ -291,7 +291,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     catalogRetry.current = null;
     let basis;
     try {
-      basis = await readView(packsUrl, signal);
+      basis = await readViewWithRetry(packsUrl, signal);
       if (contextDataset.current && basis.dataset !== contextDataset.current) {
         if (retryOnce) return restoreCatalog(saved, signal);
         throw new Error("Tempo changed datasets while loading puzzle packs. Retry.");
@@ -333,7 +333,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     function readContext() {
       if (contextRead) return contextRead;
       const request = contextRequest;
-      contextRead = readView("context", request.signal).then(({ dataset }) => {
+      contextRead = readViewWithRetry("context", request.signal).then(({ dataset }) => {
         request.signal.throwIfAborted();
         if (typeof dataset !== "string" || !dataset) throw new Error("Tempo could not identify its current dataset. Retry.");
         contextDataset.current = dataset;
@@ -793,7 +793,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     const request = new AbortController();
     setPacksIssue("");
     async function load() {
-      const next = await readView(`${packsUrl}/${encodeURIComponent(theme)}`, request.signal);
+      const next = await readViewWithRetry(`${packsUrl}/${encodeURIComponent(theme)}`, request.signal);
       if (next.revision !== index.revision) { await readIndex(request.signal); return; }
       const last = next.packs.at(-1)?.band;
       setPacks((old) => [...next.packs, ...(old ?? []).filter((pack) => pack.band > last)]);
@@ -802,7 +802,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       // addressed row separate so More packs still visits every intervening band.
       if (selected !== null && next.packs.length === 50 && selected > last &&
           !packs?.some(pack => pack.band === selected)) {
-        const addressed = await readView(`${packsUrl}/${encodeURIComponent(theme)}?after=${selected - 1}`, request.signal);
+        const addressed = await readViewWithRetry(`${packsUrl}/${encodeURIComponent(theme)}?after=${selected - 1}`, request.signal);
         if (addressed.revision !== index.revision) { await readIndex(request.signal); return; }
         setRestoredPack(addressed.packs.find(pack => pack.band === selected) ?? null);
       }
@@ -818,7 +818,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
     const request = new AbortController();
     setMembersIssue("");
     async function load() {
-      const reply = await readView(`${packsUrl}/${encodeURIComponent(theme)}/${selected}`, request.signal);
+      const reply = await readViewWithRetry(`${packsUrl}/${encodeURIComponent(theme)}/${selected}`, request.signal);
       if (reply.revision !== index.revision) { await readIndex(request.signal); return; }
       const current = currentView.current;
       if (current && !reply.puzzles.some(member => member.puzzle === current.puzzle)) {
@@ -910,7 +910,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   async function loadMorePacks() {
     cancelPresentation();
     const signal = manualReads.current?.signal;
-    const next = await readView(`${packsUrl}/${encodeURIComponent(theme)}?after=${packs.at(-1).band}`, signal);
+    const next = await readViewWithRetry(`${packsUrl}/${encodeURIComponent(theme)}?after=${packs.at(-1).band}`, signal);
     if (next.revision !== index.revision) { await readIndex(signal); return; }
     setPacks((old) => [...old, ...next.packs]);
     setMorePacks(next.packs.length === 50);

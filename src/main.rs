@@ -4430,54 +4430,60 @@ mod preview_tests {
                     axum::serve(listener, router(root.path(), port, app)).into_future(),
                 );
                 let result = async {
-                    // Occupy the blocking worker before issuing real HTTP reads. Release it
-                    // after the optional deadline but within the required reads' deadline.
-                    let (started, running) = oneshot::channel();
-                    let (release, blocked) = oneshot::channel::<()>();
-                    let blocker = tokio::task::spawn_blocking(move || {
-                        let _ = started.send(());
-                        let _ = blocked.blocking_recv();
-                    });
-                    running.await?;
+                    let mut optional = Vec::new();
+                    for reader in [Reader::OpeningHandoff, Reader::CoverageApplyReceipt] {
+                        let (started, running) = oneshot::channel();
+                        let (release, held) = oneshot::channel::<()>();
+                        let database = database.clone();
+                        let task = tokio::spawn(optional_read::project_before(
+                            reader, database, Instant::now() + Duration::from_secs(3),
+                            optional_read::VM_BUDGET,
+                            move |_, _| {
+                                let _ = started.send(());
+                                let _ = held.blocking_recv();
+                                Ok(())
+                            },
+                            optional_read::encode,
+                        ));
+                        tokio::time::timeout(Duration::from_secs(1), running).await??;
+                        optional.push((release, task));
+                    }
                     let http = reqwest::Client::builder()
                         .timeout(Duration::from_secs(3))
                         .build()?;
                     let origin = format!("http://127.0.0.1:{port}");
-                    let study = tokio::spawn(http.get(format!("{origin}/api/study")).send());
-                    let context = tokio::spawn(http.get(format!("{origin}/api/context")).send());
-                    let capture = tokio::spawn(
-                        http.get(format!("{origin}/api/tactics/capture-context"))
-                            .send(),
-                    );
-                    tokio::time::timeout(Duration::from_secs(1), async {
-                        while [
-                            Reader::CurrentStudy,
-                            Reader::ApplicationContext,
-                            Reader::CaptureContext,
-                        ]
-                        .iter()
-                        .any(|reader| reader.slot().available_permits() != 0)
-                        {
+                    let get = |path: &str| http.get(format!("{origin}/api/{path}")).send();
+
+                    // The duplicate is allowed to wait behind the physical route.
+                    let held = Reader::Repertoires.slot().try_acquire()?;
+                    let first = tokio::spawn(get("openings/repertoires"));
+                    let second = tokio::spawn(get("openings/repertoires"));
+                    tokio::time::timeout(Duration::from_millis(500), async {
+                        while Reader::Repertoires.admitted_deliveries() != 2 {
                             tokio::task::yield_now().await;
                         }
                     })
-                    .await?;
-                    tokio::time::sleep(Duration::from_millis(350)).await;
-                    let _ = release.send(());
-                    blocker.await?;
+                    .await
+                    .context("both HTTP repertoire requests must be admitted")?;
+                    let excess = get("openings/repertoires").await?;
+                    assert_eq!(excess.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert!(excess.headers()["x-tempo-read-diagnostic"].to_str()?.contains("reason=admission_refused"));
+                    drop(held);
 
-                    let response = capture.await??;
-                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-                    assert!(!response.headers().contains_key("x-tempo-read-diagnostic"));
-                    assert_eq!(response.json::<Value>().await?["code"], "view_unavailable");
-                    assert_eq!(
-                        study.await??.error_for_status()?.json::<Value>().await?,
-                        Value::Null
+                    let (study, context, capture, archive) = tokio::join!(
+                        get("study"), get("context"), get("tactics/capture-context"), get("games"),
                     );
-                    assert_eq!(
-                        context.await??.error_for_status()?.json::<Value>().await?,
-                        json!({"dataset":dataset})
-                    );
+                    assert_eq!(study?.error_for_status()?.json::<Value>().await?, Value::Null);
+                    assert_eq!(context?.error_for_status()?.json::<Value>().await?, json!({"dataset":dataset}));
+                    assert_eq!(capture?.error_for_status()?.json::<Value>().await?, json!({"dataset":dataset}));
+                    archive?.error_for_status()?;
+                    for delivery in [first, second] {
+                        assert_eq!(delivery.await??.error_for_status()?.json::<Value>().await?, json!([]));
+                    }
+                    for (release, task) in optional {
+                        let _ = release.send(());
+                        task.await??;
+                    }
 
                     Database::open(&database)?.execute("DELETE FROM metadata", [])?;
                     let response = http.get(format!("{origin}/api/context")).send().await?;

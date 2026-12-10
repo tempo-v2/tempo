@@ -26,6 +26,8 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   const pending = { report: "old-report", command: "old-order" };
   const predecessor = JSON.stringify(pending);
   const values = new Map([[journal + ".apply", predecessor]]);
+  const draft = JSON.stringify({ book: "italian/white", line: "1. e4", through: 8, report: "b-report" });
+  values.set(journal + ":B", draft);
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
     getItem: key => values.get(key) ?? null,
     setItem: (key, value) => values.set(key, value),
@@ -41,6 +43,9 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   let heldProof = null;
   let reportUnavailable = false;
   let reportFailures = 0;
+  let pickerUnavailable = true;
+  let pickerFailures = 0;
+  let repertoireName = "Italian";
   let saveReceipt = null;
   const saveDeliveries = [];
   const report = id => ({
@@ -52,8 +57,16 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   });
   t.mock.method(globalThis, "fetch", async (path, request) => {
     if (path === "/api/context") return Response.json({ dataset });
-    if (path === "/api/openings/repertoires") {
-      return Response.json([{ id: "italian", color: "white", example_line: "Italian" }]);
+    if (path === "/api/openings/repertoires?dataset=" + dataset ||
+        path === "/api/openings/repertoires/italian/white?dataset=" + dataset) {
+      if (path.includes("/italian/")) {
+        return Response.json({ id: "italian", color: "white", example_line: repertoireName });
+      }
+      if (pickerUnavailable) {
+        pickerFailures++;
+        return Response.json({ error: "Picker unavailable", code: "view_unavailable" }, { status: 503 });
+      }
+      return Response.json([{ id: "italian", color: "white", example_line: repertoireName }]);
     }
     if (path === "/api/coverage/variants/italian/white") return Response.json({ dataset, variants: [] });
     if (path === "/api/coverage/old-report/gaps") {
@@ -90,6 +103,19 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   });
   try {
     await act(async () => root.render(createElement(Notifications, null, createElement(Gaps))));
+    assert.equal(button("Scan repertoire")?.disabled, false, "the saved repertoire loads through its address");
+    assert.match(document.querySelector("select").textContent, /Italian/);
+    assert.equal(document.querySelector('input[placeholder]').value, "1. e4");
+    assert.equal(values.get(journal + ":B"), draft);
+    assert.match(document.body.textContent, /Maia/, "the saved result loads independently");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 350)));
+    assert.equal(pickerFailures, 2, "one visible retry");
+    assert.equal(button("Scan repertoire")?.disabled, false);
+    pickerUnavailable = false;
+    repertoireName = "Updated Italian";
+    await click("Retry loading repertoires");
+    assert.match(document.querySelector("select").textContent, /Updated Italian/);
+    assert.equal(values.get(journal + ":B"), draft);
     await click("Recover previous Coverage order");
     assert.equal(values.get(journal + ".apply"), predecessor, "a copied report cannot rebind the predecessor");
     assert.equal(button("Retry applying order"), undefined);

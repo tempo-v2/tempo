@@ -1,6 +1,6 @@
 import { AnalyzeLine } from "./edit_opening.jsx";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, visibleRead } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readViewWithRetry, visibleRead } from "./api.js";
 import { clearGameUpload, readGameUpload, retainGameUpload, saveGameUpload } from "./game-upload-journal.js";
 import { useBoardDetails } from "./exercise_layout.jsx";
 import { play, position, Replay } from "./board.jsx";
@@ -127,7 +127,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     cancelReplay.current = visibleRead(async (signal) => {
       try {
         const query = selection.dataset ? "?" + new URLSearchParams({ dataset: selection.dataset }) : "";
-        const result = await readView("games/archive/" + encodeURIComponent(selection.id) + query, signal);
+        const result = await readViewWithRetry("games/archive/" + encodeURIComponent(selection.id) + query, signal);
         if (signal.aborted) return;
         if (result?.id !== selection.id || !Array.isArray(result.route?.moves) ||
             (selection.dataset && result.dataset !== selection.dataset)) {
@@ -161,7 +161,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
       pending = request;
       dirty = false;
       try {
-        const result = await readView("games/jobs", request.signal);
+        const result = await readViewWithRetry("games/jobs", request.signal);
         if (!live || request.signal.aborted) return;
         setJobs(decodeGameJobs(result));
         setJobsError("");
@@ -202,7 +202,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     if (mode !== "forks" || viewingAnalysis) return;
     return visibleRead(async signal => {
       try {
-        const next = await readView("context", signal);
+        const next = await readViewWithRetry("context", signal);
         if (!next.dataset) throw new Error("The game archive could not be identified.");
         if (!signal.aborted) setContext({ dataset: next.dataset });
       } catch (error) {
@@ -251,7 +251,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   async function uploadDataset() {
     const revision = uploadScope.current.revision + 1;
     uploadScope.current = { revision, dataset: null };
-    const reply = await readView("context");
+    const reply = await readViewWithRetry("context");
     if (!reply.dataset) throw new Error("The games dataset could not be identified.");
     if (uploadScope.current.revision !== revision) return null;
     const scope = { revision, dataset: reply.dataset };
