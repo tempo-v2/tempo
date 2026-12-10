@@ -1288,6 +1288,31 @@ mod tests {
                         && matches!(column_name, "answers" | "answer_version" | "position_id" | "fen")
                 }
                 "current_opening_catalog_reply" => column_name == "card",
+                // These are private Queue records. Carryover and counts use
+                // only the lease's identity and quota distinction. Preparing
+                // the next offer can read the indexed goal-presence view.
+                "opening_game_lease" => match operation {
+                    QueueOperation::Prepare | QueueOperation::Summary => {
+                        matches!(column_name, "work" | "introduction")
+                    }
+                    QueueOperation::Address => {
+                        matches!(column_name, "singleton" | "work" | "goal" | "generation" | "introduction")
+                    }
+                },
+                "opening_game_goals" => {
+                    matches!(operation, QueueOperation::Prepare) && column_name == "id"
+                }
+                "opening_priority" => {
+                    matches!(operation, QueueOperation::Prepare)
+                        && event.accessor == Some("opening_game_goals")
+                        && matches!(
+                            column_name, "id" | "game_after" | "game_generation" | "game_line"
+                                | "game_prefix" | "reply_epoch" | "state" | "target"
+                        )
+                }
+                "study_order_game_scan" => {
+                    matches!(operation, QueueOperation::Prepare) && column_name == "singleton"
+                }
                 "forecast_claim" => {
                     matches!(operation, QueueOperation::Prepare) && column_name == "day"
                 }
@@ -1382,7 +1407,11 @@ mod tests {
             },
             Delete { table_name } => match operation {
                 QueueOperation::Prepare => {
-                    matches!(table_name, "daily_due" | "daily_due_size" | "daily_new")
+                    matches!(
+                        table_name,
+                        "daily_due" | "daily_due_size" | "daily_new"
+                        | "study_order_game_scan" | "study_order_witness_progress"
+                    )
                 }
                 QueueOperation::Address => matches!(
                     table_name,
@@ -1395,13 +1424,16 @@ mod tests {
             }
             | Select => true,
             Function {
-                function_name: "octet_length" | "row_number",
+                function_name: "row_number",
             }
             | Transaction { .. } => {
                 matches!(operation, QueueOperation::Prepare)
             }
             Function {
-                function_name: "sum",
+                function_name: "octet_length",
+            } => matches!(operation, QueueOperation::Prepare | QueueOperation::Summary),
+            Function {
+                function_name: "sum" | "json_valid" | "json_type",
             } => matches!(operation, QueueOperation::Summary),
             Savepoint { .. } => matches!(operation, QueueOperation::Address),
             _ => false,
