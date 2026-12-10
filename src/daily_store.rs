@@ -2984,18 +2984,20 @@ mod tests {
             (Lane::GameOpening, _, "study_order_game_scan") => &["day", "after_goal", "singleton", "waiting_work"],
             (Lane::GameOpening, _, "queue_issued") => &["card_id", "work"],
             (Lane::GameOpening, false, "queue_state") => &["selected", "singleton"],
-            (Lane::GameOpening, false, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
+            (Lane::GameOpening, false, "daily_day") => &["day", "due_head"],
             (Lane::GameOpening, false, "new_opening_settings") => &["paused"],
             (Lane::GameOpening, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire", "request"],
             (Lane::GameOpening, false, "study_card_holds") => &["card", "until_day"],
             (Lane::GameOpening, false, "daily_due") => &["card_id", "day", "generation", "schedule_version"],
-            (Lane::GameOpening, false, "daily_clock") => &["authoring"],
+            (Lane::GameOpening, false, "daily_clock") => &["authoring", "singleton"],
             (Lane::GameOpening, false, "study_order_route_defer") => &["authoring", "availability", "card", "day", "schedule"],
             (Lane::GameOpening, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "schedule_version"],
-            (Lane::GameOpening, false, "opening_catalog_line") => &["color", "generation", "line", "repertoire"],
+            (Lane::GameOpening, false, "opening_catalog_line") => &["color", "drill_path", "drill_root", "generation", "line", "repertoire"],
+            (Lane::GameOpening, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
+            (Lane::GameOpening, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
+            (Lane::GameOpening, false, "candidates") => &["line"],
             (Lane::GameOpening, false, "opening_catalog_head") => &["color", "generation", "repertoire"],
             (Lane::GameOpening, false, "opening_catalog_reply") => &["card", "color", "context", "epoch", "generation", "position", "quarantined", "repertoire", "title"],
-            (Lane::GameOpening, false, "current_opening_catalog_reply") => &["card", "epoch"],
             (Lane::GameOpening, false, "openings") => &["canonical_route", "id", "start_at"],
             (Lane::GameOpening, false, "active_cards") => &["answer_version", "answers", "color", "fen", "id", "kind", "position_id", "repertoire_id"],
             (Lane::GameOpening, false, "cards" | "catalog_visible_cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "opening_retired", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
@@ -3351,11 +3353,14 @@ mod tests {
                 (Lane::Due, true) => matches!(name, "coalesce" | "count"),
                 (Lane::Openings | Lane::AddNew, false) => matches!(name, "coalesce" | "octet_length"),
                 (Lane::Openings, true) => matches!(name, "coalesce"),
-                (Lane::Order | Lane::GameOpening, false) => matches!(name, "coalesce" | "octet_length"),
+                (Lane::Order, false) => matches!(name, "coalesce" | "octet_length"),
+                (Lane::GameOpening, false) => matches!(name, "coalesce" | "count" | "max" | "octet_length"),
                 (Lane::Order, true) => matches!(name, "count"),
                 (Lane::Tactics | Lane::AddNew | Lane::TacticAddNew, true) => matches!(name, "coalesce"),
                 _ => false,
             },
+            AuthAction::Pragma { pragma_name: "busy_timeout", .. } =>
+                matches!((lane, writer), (Lane::GameOpening, true)),
             AuthAction::Select | AuthAction::Transaction { .. } => true,
             _ => false,
         }
@@ -8320,6 +8325,76 @@ mod tests {
             charged(&db, &day(&db, &day_at(now)?)?.unwrap(), "tactic")?,
             2
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn game_offer_worker_publishes_under_its_own_sql_capability() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("guarded-game-offer.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        db.execute("UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0", [])?;
+        let base = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Authored prefix".into(),
+            color: "white".into(),
+            route: chess::parse_gap_pgn("1. e4 *")?.main,
+            start_at: 0,
+        }, None)?;
+        let line = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Continuation after the prefix".into(),
+            color: "white".into(),
+            route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main,
+            start_at: 2,
+        }, Some(&base))?;
+        let card = db.query_row(
+            "SELECT id FROM active_cards WHERE answers=json_array('g1f3')",
+            [], |row| row.get::<_, String>(0),
+        )?;
+        let epoch = crate::opening_catalog::reply_epoch(&db, &card)?.context("Current reply")?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_required_test_day(&mut db, now)?;
+        game_openings::accept(&db, &card, epoch, &crate::opening_catalog::MissRoute {
+            line,
+            root: chess::position_id(&chess::position("")?),
+            moves: ["e2e4", "e7e5", "g1f3"].map(str::to_owned).to_vec(),
+        })?;
+
+        let writer = Writer::start(Database::open(&path)?, None)?;
+        let guard = WorkerSqlGuard::default();
+        let observed_guard = guard.clone();
+        let worker = writer.clone();
+        let worker_path = path.clone();
+        let published = tokio::task::spawn_blocking(move || {
+            SCHEDULER_SQL_GUARD.with(|current| current.replace(Some(observed_guard)));
+            let _lane = guard_scheduler_lane(Lane::GameOpening);
+            let result = turn(&worker_path, &worker, now, Lane::GameOpening, &mut None);
+            SCHEDULER_SQL_GUARD.with(|current| current.replace(None));
+            result
+        }).await?;
+        let published = published.with_context(|| {
+            format!("Game turn SQL denials: {:?}", guard.0.lock().unwrap().denied)
+        })?;
+        assert_worker_guard(&guard);
+        assert!(published, "The bounded Game turn must publish");
+        {
+            let observed = guard.0.lock().unwrap();
+            assert!(observed.accessed.contains(&(Lane::GameOpening, false)));
+            assert!(observed.accessed.contains(&(Lane::GameOpening, true)));
+        }
+        let next = review::next_at(&mut db, Next { after: None, dataset: None }, now)?
+            .context("Published Game prompt")?;
+        assert_eq!(serde_json::to_value(next)?["opening"]["guide"], "e2e4");
+
+        let forbidden = WorkerSqlGuard::default();
+        install_worker_guard(&db, Lane::GameOpening, forbidden.clone(), false);
+        assert!(db.prepare("SELECT result FROM attempts WHERE id=1").is_err());
+        assert_eq!(forbidden.0.lock().unwrap().denied.len(), 1);
+        let forbidden_write = WorkerSqlGuard::default();
+        install_worker_guard(&db, Lane::GameOpening, forbidden_write.clone(), true);
+        assert!(db.execute("DELETE FROM learning WHERE card_id=?1", [&card]).is_err());
+        assert_eq!(forbidden_write.0.lock().unwrap().denied.len(), 1);
+        writer.close();
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 //! Queue's durable obligations for verified Game opening departures.
 use super::{
-    Day, Preparing, Quantum,
+    Preparing, Quantum,
     focus::Scope,
     opening_pass::{Member, Pass},
     order::{self, Entry, GAME_ORDINAL},
@@ -44,6 +44,12 @@ pub(crate) fn accept(
     Ok((id, generation == 1))
 }
 
+struct GameDay<'a> {
+    key: &'a str,
+    due_head: Option<i64>,
+    opening_paused: bool,
+}
+
 struct Prepared {
     head: i64,
     revision: i64,
@@ -71,7 +77,12 @@ async fn capture(
     if !pending(db)? {
         return Ok(None);
     }
-    let Some(day_state) = super::day(db, day)? else {
+    let Some(day_state) = db.query_row(
+        "SELECT d.due_head,s.paused FROM daily_day d
+         CROSS JOIN new_opening_settings s WHERE d.day=?1",
+        [day],
+        |row| Ok(GameDay { key: day, due_head: row.get(0)?, opening_paused: row.get(1)? }),
+    ).optional()? else {
         return Ok(None);
     };
     let scope = super::focus::scope(db, day)?;
@@ -121,14 +132,17 @@ pub(super) async fn turn(
     let Some(prepared) = prepared else {
         return Ok(false);
     };
-    writer.optional_until(deadline, move |db| {
+    let publish = move |db: &mut Connection| {
         if super::day_at(chrono::Utc::now().timestamp())? != day {
             return Ok(false);
         }
         crate::writer::bounded_transaction(db, deadline.min(Instant::now() + Duration::from_millis(25)), |tx| {
             prepared.publish(tx, &day)
         })
-    }).await
+    };
+    #[cfg(test)]
+    let publish = super::tests::guard_scheduler_write(publish);
+    writer.optional_until(deadline, publish).await
 }
 
 #[cfg(test)]
@@ -160,16 +174,16 @@ struct Goal {
 }
 
 #[derive(Default)]
-pub(super) struct Scan {
+struct Scan {
     pub ready: Option<Entry>,
     pub waiting: Option<(Entry, i64)>,
     pub resume: Option<i64>,
     pub waiting_work: Option<i64>,
 }
 
-pub(super) async fn prepare(
+async fn prepare(
     db: &Connection,
-    day: &Day,
+    day: &GameDay<'_>,
     scope: Option<&Scope>,
     selected: i64,
     remaining: &mut usize,
@@ -180,7 +194,7 @@ pub(super) async fn prepare(
         .query_row(
             "SELECT after_goal,waiting_work FROM study_order_game_scan
          WHERE singleton=1 AND day=?1",
-            [&day.key],
+            [day.key],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
         )
         .optional()?
@@ -367,7 +381,7 @@ impl Goal {
     async fn offer(
         self,
         db: &Connection,
-        day: &Day,
+        day: &GameDay<'_>,
         scope: Option<&Scope>,
         remaining: &mut usize,
         deadline: Instant,
@@ -418,7 +432,7 @@ impl Goal {
             return Ok(None);
         }
         let focus = if scope.is_some() {
-            super::focus::active_request(db, &day.key)?
+            super::focus::active_request(db, day.key)?
         } else {
             None
         };
@@ -523,7 +537,7 @@ enum Candidate {
 
 fn candidate(
     db: &Connection,
-    day: &Day,
+    day: &GameDay<'_>,
     card: &str,
     ply: usize,
     terminal: bool,
@@ -541,7 +555,7 @@ fn candidate(
                     (?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock)))
          FROM prepared_queue p
          WHERE p.card_id=?3 AND p.active=1 AND p.kind='opening'",
-        (&day.key, day.due_head, card),
+        (day.key, day.due_head, card),
         |r| {
             let introduction: bool = r.get(2)?;
             let review_slot: bool = r.get(3)?;
