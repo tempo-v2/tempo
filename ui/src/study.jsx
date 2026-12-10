@@ -351,6 +351,10 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     focusBasis.current = value;
     setObservedFocus(value);
   }
+  function focusRequestFor(dataset) {
+    const known = focusBasis.current;
+    return known?.dataset === dataset ? known?.request ?? null : null;
+  }
   const [focusStatusFailed, setFocusStatusFailed] = useState(false);
   const [focusStatusAttempt, setFocusStatusAttempt] = useState(0);
   const [focusError, setFocusError] = useState(null);
@@ -541,7 +545,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     function schedule() {
       clearTimeout(timer);
       const now = performance.now();
-      if (now >= deadline) {
+      if (now >= deadline || focusRequestFor(dataset) !== retryWindow.focusRequest) {
         setError(current => current === error ? { ...error, nextRecovery: undefined } : current);
         return;
       }
@@ -549,7 +553,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       const delay = visible ? Math.max(earliest - now, 0) : deadline - now;
       timer = setTimeout(() => {
         if (!mounted.current || retry.current !== op || !hasCurrentDataset(dataset)) return;
-        if (document.hidden || covered.current || waiting.current || performance.now() >= deadline) {
+        if (document.hidden || covered.current || waiting.current || performance.now() >= deadline ||
+            focusRequestFor(dataset) !== retryWindow.focusRequest) {
           schedule();
           return;
         }
@@ -562,7 +567,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [error, retryWindow, retryDelay, pending, studyCovered, staleDataset, recoveryDataset]);
+  }, [error, retryWindow, retryDelay, pending, studyCovered, staleDataset, recoveryDataset, focus?.request]);
   function dismissStudyNotice() {
     if (noticeId.current === null) return;
     dismiss(noticeId.current);
@@ -661,6 +666,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     const previous = failedNext?.nextRecovery;
     const startedAt = previous?.startedAt ?? performance.now();
     const retries = previous ? previous.retries + 1 : 0;
+    const focusRequest = previous ? previous.focusRequest : focusRequestFor(payload.dataset);
     try {
       const endpoint = tacticBacklog ? `study/next?source=${tacticBacklog.source}` : "study/next";
       const timeout = previous ? Math.max(1, startedAt + nextRetryWindowMs - performance.now()) : nextRetryWindowMs;
@@ -672,7 +678,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (retryableNext.has(error.code)) {
         const failedAt = performance.now();
         if (failedAt + nextRetryDelaysMs[retries] < startedAt + nextRetryWindowMs) {
-          error.nextRecovery = { startedAt, retries, failedAt };
+          error.nextRecovery = { startedAt, retries, failedAt, focusRequest };
         }
       }
       throw error;
@@ -718,6 +724,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       retry.current = refreshOpening;
       await refreshOpening();
       return;
+    }
+    if (failedNext && focusRequestFor(leave.dataset) !== failedNext.nextRecovery.focusRequest) {
+      throw Object.assign(new Error(failedNext.message), failedNext, { nextRecovery: undefined });
     }
     // Journal inspection can outlast the retry window or a visibility change.
     // Keep the original retry budget when no Next was sent.
