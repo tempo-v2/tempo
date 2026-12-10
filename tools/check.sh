@@ -151,6 +151,7 @@ case "${1:-develop}" in
     check_boundary book_miss::tests::game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart
     check_boundary book_miss::tests::focused_game_review_keeps_existing_retry_and_scopes_a_new_one
     check_boundary book_miss::tests::leaving_game_work_yields_to_another_actual_selection
+    check_boundary book_miss::tests::game_introduction_refreshes_order_when_a_retry_enters_the_window
     check_boundary book_miss::tests::published_game_priority_can_replace_an_unissued_ordinary_group_member
     check_boundary book_miss::tests::stale_game_offer_for_same_card_keeps_ordinary_opening_continuation
     check_boundary book_miss::tests::stale_game_offer_for_different_card_keeps_ordinary_opening_continuation
