@@ -1250,7 +1250,7 @@ mod tests {
 
     fn prepare(db: &mut Connection, now: i64) -> Result<()> {
         while !seed_batch(db)? {}
-        daily_store::prepare_test_day(db, now)
+        daily_store::prepare_required_test_day(db, now)
     }
 
     #[test]

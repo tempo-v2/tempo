@@ -2829,12 +2829,17 @@ fn prepare_test_tactic_lanes(db: &mut Connection, now: i64) -> Result<(Day, Cloc
 
 #[cfg(test)]
 pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
+    prepare_required_test_day(db, now)?;
+    game_openings::prepare_test(db, now)
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_required_test_day(db: &mut Connection, now: i64) -> Result<()> {
     let (day, clock) = prepare_test_tactic_lanes(db, now)?;
     let input = openings(db, &day, &clock)?;
     let draft = input.draft(clock.openings, &input.ordered(None), "standard");
     activate_new(db, &day, &draft)?;
-    order::prepare_test(db, now)?;
-    game_openings::prepare_test(db, now)
+    order::prepare_test(db, now)
 }
 
 #[cfg(test)]
