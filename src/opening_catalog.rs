@@ -4,6 +4,14 @@ use crate::catalog::{self, OpeningCard, OpeningPlan};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
+/// An addressed authored line and the exact move prefix verified in the game.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct MissRoute {
+    pub line: String,
+    pub root: String,
+    pub moves: Vec<String>,
+}
+
 pub(crate) mod daily_reads;
 
 pub(crate) fn head(db: &Connection, repertoire: &str, color: &str) -> Result<i64> {

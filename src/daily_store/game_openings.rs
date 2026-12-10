@@ -1,0 +1,555 @@
+//! Queue's durable obligations for verified Game opening departures.
+use super::{
+    Day, Preparing, Quantum,
+    focus::Scope,
+    opening_pass::{Member, Pass},
+    order::Entry,
+};
+use crate::{
+    catalog, chess,
+    opening_catalog::{self, MissRoute, daily_reads},
+};
+use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::Position;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+const PAGE: usize = 12;
+const MAX_PREFIX_BYTES: usize = 16 * 1024;
+
+pub(crate) fn accept(
+    db: &Connection,
+    target: &str,
+    epoch: i64,
+    route: &MissRoute,
+) -> Result<(i64, bool)> {
+    let prefix = serde_json::to_string(route)?;
+    ensure!(
+        prefix.len() <= MAX_PREFIX_BYTES
+            && !route.moves.is_empty()
+            && route.moves.len() <= chess::MAX_PLIES
+    );
+    let (id, generation) = db.query_row(
+        "INSERT INTO opening_priority(target,reply_epoch,game_line,game_prefix,game_generation)
+         VALUES(?1,?2,?3,?4,1)
+         ON CONFLICT(target,reply_epoch,game_line,game_prefix)
+           WHERE game_line IS NOT NULL AND state='preparing'
+         DO UPDATE SET game_generation=game_generation+1,game_after=0 RETURNING id,game_generation",
+        (target, epoch, &route.line, prefix),
+        |r| Ok((r.get(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    invalidate_order(db)?;
+    Ok((id, generation == 1))
+}
+
+fn invalidate_order(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE study_order_state SET basis=NULL,revision=revision+1 WHERE singleton=1",
+        [],
+    )?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct Work {
+    goal: i64,
+    generation: i64,
+}
+
+struct Goal {
+    id: i64,
+    target: String,
+    epoch: i64,
+    generation: i64,
+    route: MissRoute,
+}
+
+#[derive(Default)]
+pub(super) struct Scan {
+    pub ready: Option<Entry>,
+    pub waiting: Option<(Entry, i64)>,
+    pub resume: Option<i64>,
+    pub waiting_work: Option<i64>,
+}
+
+pub(super) async fn prepare(
+    db: &Connection,
+    day: &Day,
+    scope: Option<&Scope>,
+    selected: i64,
+    remaining: &mut usize,
+    deadline: Instant,
+    quantum: &Quantum,
+) -> Result<Scan> {
+    let (after, waiting_work) = db
+        .query_row(
+            "SELECT after_goal,waiting_work FROM study_order_game_scan
+         WHERE singleton=1 AND day=?1 AND revision=(SELECT revision FROM study_order_state)",
+            [&day.key],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let mut scan = Scan {
+        waiting_work,
+        ..Scan::default()
+    };
+    let mut goals = db.prepare_cached(
+        "SELECT id,target,reply_epoch,game_generation,game_prefix
+         FROM opening_game_goals WHERE id>?1 AND game_after<=?2
+         ORDER BY id LIMIT ?3",
+    )?;
+    let mut page = goals.query((after, selected, PAGE + 1))?;
+    let mut checked = after;
+    let mut count = 0;
+    loop {
+        let row = match page.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                if super::interrupted(&error) {
+                    scan.resume = Some(checked);
+                    break;
+                }
+                return Err(error);
+            }
+        };
+        quantum.checkpoint().await;
+        if count == PAGE || Instant::now() >= deadline {
+            scan.resume = Some(checked);
+            break;
+        }
+        let id = row.get(0)?;
+        let goal = match read_goal(row, remaining) {
+            Ok(goal) => goal,
+            Err(error) if error.is::<Preparing>() => {
+                scan.resume = Some(checked);
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(goal) = goal {
+            match goal
+                .offer(db, day, scope, remaining, deadline, quantum)
+                .await
+            {
+                Ok(Some(Offer::Ready(entry))) => {
+                    scan.ready = Some(entry);
+                    break;
+                }
+                Ok(Some(Offer::AfterLease(work))) => scan.waiting_work = Some(work),
+                Ok(None) => {}
+                Err(error) if error.is::<catalog::RouteUnavailable>() => {}
+                Err(error) if resumable(&error) => {
+                    scan.resume = Some(checked);
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        checked = id;
+        count += 1;
+    }
+    if scan.resume.is_none() {
+        // Prove ready Game work before checking the one separately yielded
+        // goal. A timeout on that goal cannot discard a ready offer.
+        let waiting: Result<Option<(Offer, i64)>> = async {
+            let mut stmt = db.prepare_cached(
+                "SELECT id,target,reply_epoch,game_generation,game_prefix,game_after
+                 FROM opening_game_goals WHERE game_after>0 AND game_after>?1
+                 ORDER BY game_after,id LIMIT 1",
+            )?;
+            let mut rows = stmt.query([selected])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let available_after = row.get(5)?;
+            let Some(goal) = read_goal(row, remaining)? else {
+                return Ok(None);
+            };
+            let entry = goal
+                .offer(db, day, scope, remaining, deadline, quantum)
+                .await?;
+            Ok(entry.map(|entry| (entry, available_after)))
+        }
+        .await;
+        match waiting {
+            Ok(Some((Offer::Ready(waiting), after))) => {
+                if scan
+                    .ready
+                    .as_ref()
+                    .is_none_or(|ready| ready.card != waiting.card)
+                {
+                    scan.waiting = Some((waiting, after));
+                }
+            }
+            Ok(Some((Offer::AfterLease(work), _))) => scan.waiting_work = Some(work),
+            Ok(None) => {}
+            Err(error) if error.is::<catalog::RouteUnavailable>() => {}
+            Err(error) if resumable(&error) => scan.resume = Some(0),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(scan)
+}
+
+pub(super) fn resumable(error: &anyhow::Error) -> bool {
+    error.is::<Preparing>()
+        || error.is::<daily_reads::RouteReadBudgetExceeded>()
+        || super::interrupted(error)
+}
+
+pub(super) fn pending(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_game_goals WHERE id>0)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXPIRE_GOAL: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+fn read_goal(row: &rusqlite::Row<'_>, remaining: &mut usize) -> Result<Option<Goal>> {
+    let prefix = row.get_ref(4)?.as_str()?;
+    *remaining = remaining.checked_sub(prefix.len()).ok_or(Preparing)?;
+    let Ok(route) = serde_json::from_str::<MissRoute>(prefix) else {
+        return Ok(None);
+    };
+    if route.moves.is_empty() || route.moves.len() > chess::MAX_PLIES {
+        return Ok(None);
+    }
+    Ok(Some(Goal {
+        id: row.get(0)?,
+        target: row.get(1)?,
+        epoch: row.get(2)?,
+        generation: row.get(3)?,
+        route,
+    }))
+}
+
+pub(crate) fn publish_scan(
+    db: &Connection,
+    day: &str,
+    after: Option<i64>,
+    waiting_work: Option<i64>,
+) -> Result<bool> {
+    let mut waiting = waiting_work;
+    if let Some(work) = waiting
+        && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_issued WHERE work=?1)",
+            [work],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        // Release can race publication without incrementing selection count.
+        // A vanished lease requires a new capture instead of a dead wake.
+        waiting = None;
+    }
+    if after.is_some() || waiting.is_some() {
+        db.execute(
+            "INSERT INTO study_order_game_scan SELECT 1,?1,revision,?2,?3 FROM study_order_state
+             WHERE singleton=1 ON CONFLICT(singleton) DO UPDATE SET
+                day=excluded.day,revision=excluded.revision,after_goal=excluded.after_goal,
+                waiting_work=excluded.waiting_work",
+            (day, after.unwrap_or(0), waiting),
+        )?;
+    } else {
+        db.execute("DELETE FROM study_order_game_scan WHERE singleton=1", [])?;
+    }
+    let released = waiting.is_none() && waiting_work.is_some();
+    if released {
+        // This writer may have just published an order missing newly
+        // selectable Game work. Fence it before it can be consumed.
+        invalidate_order(db)?;
+    }
+    Ok(released)
+}
+
+enum Offer {
+    Ready(Entry),
+    AfterLease(i64),
+}
+
+impl Goal {
+    async fn offer(
+        self,
+        db: &Connection,
+        day: &Day,
+        scope: Option<&Scope>,
+        remaining: &mut usize,
+        deadline: Instant,
+        quantum: &Quantum,
+    ) -> Result<Option<Offer>> {
+        #[cfg(test)]
+        ensure!(!EXPIRE_GOAL.with(|goal| goal.get() == self.id), Preparing);
+        let Some(target) = catalog::active_miss_target(db, &self.target)? else {
+            return Ok(None);
+        };
+        if opening_catalog::reply_epoch(db, &self.target)? != Some(self.epoch)
+            || scope.is_some_and(|scope| {
+                scope.repertoire != target.repertoire_id
+                    || scope.color != target.color
+                    || scope
+                        .line
+                        .as_ref()
+                        .is_some_and(|line| *line != self.route.line)
+            })
+        {
+            return Ok(None);
+        }
+        let lines = daily_reads::study_routes(
+            db,
+            &self.target,
+            &target.repertoire_id,
+            &target.color,
+            Some(&self.route.line),
+            "",
+            remaining,
+        )?;
+        ensure!(!lines.budget_exhausted, Preparing);
+        let Some(line) = lines.routes.into_iter().next() else {
+            return Ok(None);
+        };
+        let Some(raw) = line.route else {
+            return Ok(None);
+        };
+        let Ok(mut route) = serde_json::from_str::<chess::Route>(&raw) else {
+            return Ok(None);
+        };
+        let Ok(mut board) = chess::position(&route.fen) else {
+            return Ok(None);
+        };
+        if chess::position_id(&board) != self.route.root
+            || !route.moves.starts_with(&self.route.moves)
+        {
+            return Ok(None);
+        }
+        let focus = if scope.is_some() {
+            super::focus::active_request(db, &day.key)?
+        } else {
+            None
+        };
+        let last = self.route.moves.len() - 1;
+        for (ply, movement) in self.route.moves.iter().enumerate() {
+            quantum.checkpoint().await;
+            ensure!(Instant::now() < deadline, Preparing);
+            if chess::color_name(board.turn()) == target.color {
+                let position = chess::position_id(&board);
+                let terminal = ply == last;
+                let reply = daily_reads::route_reply(
+                    db,
+                    &target.repertoire_id,
+                    &target.color,
+                    &position,
+                    movement,
+                    remaining,
+                )?;
+                if let Some(card) = reply {
+                    let authorized = ply >= line.start_at
+                        || catalog::published_authorizes_prefix(
+                            db,
+                            &target.repertoire_id,
+                            &target.color,
+                            &route.fen,
+                            &route.moves[..=ply],
+                        )?;
+                    if terminal && (card != self.target || !authorized) {
+                        return Ok(None);
+                    }
+                    if authorized {
+                        let work = Work {
+                            goal: self.id,
+                            generation: self.generation,
+                        };
+                        if let Some(candidate) = candidate(db, day, &card, ply, terminal, work)? {
+                            match candidate {
+                                Candidate::Held => return Ok(None),
+                                Candidate::AfterLease(work) => {
+                                    return Ok(Some(Offer::AfterLease(work)));
+                                }
+                                Candidate::Ready(member) => {
+                                    if member.introduction && day.opening_paused {
+                                        return Ok(None);
+                                    }
+                                    if !daily_reads::issued_position_available(
+                                        db,
+                                        &card,
+                                        &position,
+                                        &target.color,
+                                    )? {
+                                        return Ok(None);
+                                    }
+                                    route.moves.truncate(ply + 1);
+                                    let entry = Entry {
+                                        card: member.card.clone(),
+                                        kind: "opening".into(),
+                                        availability: member.availability,
+                                        schedule: member.schedule,
+                                        affects_kind_order: false,
+                                        balance: None,
+                                        pending_after: member.pending_after,
+                                        pending_accepted_at: member.pending_accepted_at,
+                                        obligation: member.obligation,
+                                        generation: 0,
+                                        ordinal: 0,
+                                        opening_pass: Some(serde_json::to_string(&Pass {
+                                            line: line.line,
+                                            version: chess::id(&[&raw]),
+                                            route,
+                                            members: vec![member],
+                                            balances: vec![None],
+                                            focus,
+                                            exhausted_focus_repeat: false,
+                                        })?),
+                                    };
+                                    let bytes = entry.opening_pass.as_ref().map_or(0, String::len);
+                                    *remaining = remaining.checked_sub(bytes).ok_or(Preparing)?;
+                                    return Ok(Some(Offer::Ready(entry)));
+                                }
+                            }
+                        }
+                    }
+                } else if terminal {
+                    return Ok(None);
+                }
+            }
+            let Ok(movement) = chess::parse_move(&board, movement) else {
+                return Ok(None);
+            };
+            board.play_unchecked(movement);
+        }
+        Ok(None)
+    }
+}
+
+enum Candidate {
+    Held,
+    AfterLease(i64),
+    Ready(Member),
+}
+
+fn candidate(
+    db: &Connection,
+    day: &Day,
+    card: &str,
+    ply: usize,
+    terminal: bool,
+    work: Work,
+) -> Result<Option<Candidate>> {
+    Ok(db.query_row(
+        "SELECT p.availability_version,p.schedule_version,p.due_at IS NULL,
+                EXISTS(SELECT 1 FROM daily_due d WHERE d.day=?1 AND d.generation=?2
+                     AND d.card_id=p.card_id AND d.schedule_version=p.schedule_version),
+                EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id
+                     AND (h.until_day IS NULL OR h.until_day>?1)),
+                (SELECT i.work FROM queue_issued i WHERE i.card_id=p.card_id),
+                EXISTS(SELECT 1 FROM study_order_route_defer r WHERE
+                    (r.day,r.card,r.availability,r.schedule,r.authoring)=
+                    (?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock)))
+         FROM prepared_queue p
+         WHERE p.card_id=?3 AND p.active=1 AND p.kind='opening'",
+        (&day.key, day.due_head, card),
+        |r| {
+            let introduction: bool = r.get(2)?;
+            let review_slot: bool = r.get(3)?;
+            let held: bool = r.get(4)?;
+            if r.get::<_, bool>(6)? || held && (introduction || terminal) {
+                return Ok(Some(Candidate::Held));
+            }
+            if !terminal && !introduction && (!review_slot || held) {
+                return Ok(None);
+            }
+            if let Some(lease) = r.get::<_, Option<i64>>(5)? {
+                return Ok(Some(Candidate::AfterLease(lease)));
+            }
+            Ok(Some(Candidate::Ready(Member {
+                ply,
+                card: card.to_owned(),
+                availability: r.get(0)?,
+                schedule: r.get(1)?,
+                pending_after: None,
+                pending_accepted_at: None,
+                obligation: None,
+                introduction,
+                review_slot,
+                game: Some(work),
+            })))
+        },
+    ).optional()?.unwrap_or(Some(Candidate::Held)))
+}
+
+pub(crate) fn current(db: &Connection, day: &str, member: &Member, work: &Work) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM opening_priority g CROSS JOIN prepared_queue p ON p.card_id=?3
+           CROSS JOIN new_opening_settings s
+           WHERE g.id=?1 AND g.game_generation=?2 AND g.state='preparing'
+             AND p.active=1 AND p.availability_version=?4 AND p.schedule_version=?5
+             AND (NOT s.paused OR NOT ?7) AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id
+               AND (h.until_day IS NULL OR h.until_day>?6)))",
+        params![work.goal, work.generation, member.card, member.availability, member.schedule, day, member.introduction],
+        |r| r.get(0),
+    )?)
+}
+
+pub(crate) fn reserve(db: &Connection, lease: i64, member: &Member, work: &Work) -> Result<()> {
+    db.execute(
+        "INSERT INTO opening_game_lease VALUES(1,?1,?2,?3,?4)
+         ON CONFLICT(singleton) DO UPDATE SET work=excluded.work,goal=excluded.goal,
+             generation=excluded.generation,introduction=excluded.introduction",
+        (lease, work.goal, work.generation, member.introduction),
+    )?;
+    Ok(())
+}
+
+/// Settle only the generation in this lease. A newer miss can arrive while
+/// the same target is open in Study and keeps a separate obligation.
+pub(crate) fn finish(db: &Connection, lease: i64, card: &str, completed: bool) -> Result<bool> {
+    let Some((goal, generation, introduction)) = db.query_row(
+        "SELECT goal,generation,introduction FROM opening_game_lease WHERE singleton=1 AND work=?1",
+        [lease], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
+    ).optional()? else { return Ok(false) };
+    if completed {
+        db.execute(
+            "UPDATE opening_priority SET state='fulfilled' WHERE id=?1 AND game_generation=?2
+             AND state='preparing' AND target=?3",
+            (goal, generation, card),
+        )?;
+        // A free introduction may remove an uncommitted regular candidate.
+        // Refill the regular lane against its unchanged charged allowance.
+        if introduction {
+            db.execute(
+                "UPDATE daily_clock SET openings=openings+1 WHERE current_day IS NOT NULL",
+                [],
+            )?;
+        }
+    } else {
+        db.execute(
+            "UPDATE opening_priority SET game_after=(SELECT selected+1 FROM queue_state WHERE singleton=1)
+             WHERE id=?1 AND game_generation=?2 AND state='preparing'",
+            (goal, generation),
+        )?;
+    }
+    db.execute(
+        "DELETE FROM opening_game_lease WHERE singleton=1 AND work=?1",
+        [lease],
+    )?;
+    invalidate_order(db)?;
+    Ok(true)
+}
+
+pub(crate) fn wake_after_ordinary_lease(db: &Connection, work: i64) -> Result<()> {
+    if db.execute(
+        "UPDATE study_order_game_scan SET waiting_work=NULL WHERE singleton=1 AND waiting_work=?1",
+        [work],
+    )? != 0
+    {
+        invalidate_order(db)?;
+    }
+    Ok(())
+}

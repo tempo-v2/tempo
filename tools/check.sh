@@ -146,6 +146,17 @@ case "${1:-develop}" in
     check_boundary review::tests::grouped_study_requires_the_canonical_route_but_replays_accepted_commands
     check_boundary review::tests::missing_authored_witness_does_not_issue_legacy_context_or_block_tactics
     check_boundary opening_miss::tests::acceptance_is_independent_of_active_study
+    check_boundary book_miss::tests::imported_game_teaches_all_unseen_parents_outside_the_regular_allowance
+    check_boundary book_miss::tests::game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart
+    check_boundary book_miss::tests::focused_game_review_keeps_existing_retry_and_scopes_a_new_one
+    check_boundary book_miss::tests::leaving_game_work_yields_to_another_actual_selection
+    check_boundary book_miss::tests::game_priority_replaces_an_unissued_ordinary_group_member
+    check_boundary book_miss::tests::malformed_game_route_leaves_a_later_goal_issuable
+    check_boundary book_miss::tests::paginated_game_priority_fences_regular_opening_intake
+    check_boundary book_miss::tests::yielded_game_timeout_keeps_a_ready_game_offer
+    check_boundary book_miss::tests::ordinary_teach_keeps_bounded_work_with_historical_priority_receipts
+    check_boundary book_miss::tests::ordinary_active_lease_wakes_waiting_game_priority_on_release
+    check_boundary book_miss::tests::retained_forward_preview_is_verified_on_upgrade_and_stale_route_leaves_study_available
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order
     check_boundary study_card_actions::tests::scheduled_opening_mark_ignores_prefix_and_keeps_notes_behind_disclosure

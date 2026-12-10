@@ -53,7 +53,7 @@ fn active_goal(db: &Connection, card: &str, reply_epoch: i64) -> Result<Option<i
         .query_row(
             &format!(
                 "SELECT id FROM opening_priority
-         WHERE target=?1 AND reply_epoch=?2 AND reply_epoch>=0 AND state IN {ACTIVE}"
+         WHERE target=?1 AND reply_epoch=?2 AND reply_epoch>=0 AND game_line IS NULL AND state IN {ACTIVE}"
             ),
             (card, reply_epoch),
             |r| r.get(0),
@@ -201,12 +201,10 @@ pub fn preview_status(db: &Connection, card: &str, reply_epoch: i64) -> Result<V
 
 pub fn note_introduction(db: &Connection, card: &str) -> Result<()> {
     db.execute(
-        &format!(
-            "INSERT OR IGNORE INTO opening_priority_introduction
+        "INSERT OR IGNORE INTO opening_priority_introduction
          SELECT p.card_id,c.authoring,c.introduction_reset,p.schedule_version
          FROM prepared_queue p CROSS JOIN daily_clock c
-         WHERE p.card_id=?1 AND EXISTS(SELECT id FROM opening_priority WHERE state IN {ACTIVE})"
-        ),
+         WHERE p.card_id=?1 AND EXISTS(SELECT id FROM ordinary_opening_active_goals)",
         [card],
     )?;
     Ok(())
@@ -265,7 +263,7 @@ impl RootScan {
         let mut root = db.prepare_cached(&format!(
             "SELECT id,target,EXISTS(SELECT 1 FROM current_opening_catalog_reply
                          WHERE card=g.target AND epoch=g.reply_epoch),summary,completion_cards
-             FROM opening_priority g WHERE id>?1 AND state IN {ACTIVE} ORDER BY id LIMIT 1"
+             FROM opening_priority g WHERE id>?1 AND game_line IS NULL AND state IN {ACTIVE} ORDER BY id LIMIT 1"
         ))?;
         let mut introduced = db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM opening_priority_introduction

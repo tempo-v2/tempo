@@ -370,6 +370,7 @@ fn issue(
     entry: &daily_store::order::Entry,
     now: i64,
     focus: Option<&str>,
+    preserve_pending: bool,
 ) -> Result<Selected> {
     let card = &entry.card;
     let kind = &entry.kind;
@@ -393,10 +394,11 @@ fn issue(
     } else {
         ("", "", "")
     };
+    let pending_guard = if preserve_pending { " AND 0" } else { "" };
     let query = format!(
         "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,obligation{column})
          SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,q.obligation{value}
-         FROM prepared_queue p LEFT JOIN queue_pending q ON q.card_id=p.card_id
+         FROM prepared_queue p LEFT JOIN queue_pending q ON q.card_id=p.card_id{pending_guard}
          WHERE p.card_id=?1 AND p.active=1 AND p.availability_version=?3 AND p.schedule_version=?4
            AND p.kind=?8 AND q.available_after IS ?5 AND q.accepted_at IS ?6 AND q.obligation IS ?7{focus_guard}
          RETURNING work"
@@ -409,7 +411,9 @@ fn issue(
         .query_row(&query, rusqlite::params_from_iter(params), |r| r.get(0))
         .optional()?
         .ok_or(Preparing)?;
-    db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
+    if !preserve_pending {
+        db.execute("DELETE FROM queue_pending WHERE card_id=?1", [card])?;
+    }
     if entry.affects_kind_order {
         db.execute(
             "UPDATE queue_state SET selected=selected+1,last_kind=?1 WHERE singleton=1",
@@ -519,10 +523,11 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 None
             };
             let data = single_data.as_deref().unwrap_or(data);
-            let single = pass.members.len() == 1 && pass.focus.is_none();
+            let single = pass.members.len() == 1 && pass.focus.is_none()
+                && pass.members[0].game.is_none();
             let selected = if single {
                 daily_store::commit_slot(db, &entry.card, now)?;
-                let selected = issue(db, &entry, now, None)?;
+                let selected = issue(db, &entry, now, None, false)?;
                 daily_store::order::advance(db, &key, &entry)?;
                 Some(selected)
             } else {
@@ -559,7 +564,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
             return Err(Preparing.into());
         }
         daily_store::commit_slot(db, &entry.card, now)?;
-        let selected = issue(db, &entry, now, None)?;
+        let selected = issue(db, &entry, now, None, false)?;
         daily_store::order::advance(db, &key, &entry)?;
         Ok(Some(selected))
     })();
@@ -586,7 +591,7 @@ pub(crate) fn issue_predecessor_opening(db: &Connection, now: i64) -> Result<Sel
     assert_eq!(head.kind, "opening");
     assert!(head.opening_pass.is_none());
     daily_store::commit_slot(db, &head.card, now)?;
-    let selected = issue(db, &head, now, None)?;
+    let selected = issue(db, &head, now, None, false)?;
     daily_store::order::advance(db, &day, &head)?;
     Ok(selected)
 }
@@ -683,7 +688,7 @@ pub(crate) fn select_tactic(
         let Some(entry) = candidate else { continue };
         db.execute("DELETE FROM queue_issued", [])?;
         daily_store::commit_slot(db, &entry.card, now)?;
-        let selected = issue(db, &entry, now, None)?;
+        let selected = issue(db, &entry, now, None, false)?;
         // This did not consume the daily head. Its simulated successors must
         // be rebuilt against the changed slot and real selection counter.
         db.execute(
@@ -741,8 +746,11 @@ fn issue_pass_member(
             return Ok(None);
         }
     }
-    if !opening_pass::member_current(db, day, member, focus)? || !opening_current(db, &member.card)?
-    {
+    let current = match &member.game {
+        Some(work) => daily_store::game_openings::current(db, day, member, work)?,
+        None => opening_pass::member_current(db, day, member, focus)?,
+    };
+    if !current || !opening_current(db, &member.card)? {
         return Ok(None);
     }
     let entry = daily_store::order::Entry {
@@ -750,7 +758,7 @@ fn issue_pass_member(
         kind: "opening".to_owned(),
         availability: member.availability,
         schedule: member.schedule,
-        affects_kind_order: true,
+        affects_kind_order: member.game.is_none(),
         balance: None,
         pending_after: member.pending_after,
         pending_accepted_at: member.pending_accepted_at,
@@ -759,8 +767,13 @@ fn issue_pass_member(
         ordinal: 0,
         opening_pass: None,
     };
-    daily_store::commit_slot(db, &member.card, now)?;
-    let selected = issue(db, &entry, now, focus)?;
+    if member.game.is_none() || !member.introduction {
+        daily_store::commit_slot(db, &member.card, now)?;
+    }
+    let selected = issue(db, &entry, now, focus, member.game.is_some())?;
+    if let Some(work) = &member.game {
+        daily_store::game_openings::reserve(db, selected.work, member, work)?;
+    }
     Ok(Some(selected))
 }
 
@@ -784,30 +797,26 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     else {
         return Ok(None);
     };
+    // Only the first member has a lease. Every continuation must consume
+    // the current published head, including passes saved by older releases.
     let head = match daily_store::order::head(db, &day) {
-        Ok(entry) => entry.filter(|entry| member.matches(entry)),
-        Err(error) if error.is::<Preparing>() => None,
+        Ok(Some(entry)) if member.matches(&entry) => entry,
+        Ok(_) => return Ok(None),
+        Err(error) if error.is::<Preparing>() => return Ok(None),
         Err(error) => return Err(error),
     };
-    if plan.ordered && head.is_none() {
-        // The member remains in Queue. A changed order can end this optional
-        // continuation without consuming the now differently ordered work.
+    let Ok(current) = head.opening_pass.as_deref().map(serde_json::from_str::<opening_pass::Pass>)
+        .transpose() else { return Ok(None) };
+    let current_game = current.as_ref().and_then(|pass| pass.members.first())
+        .and_then(|member| member.game.as_ref());
+    if current_game != member.game.as_ref() {
         return Ok(None);
     }
     let Some(selected) = issue_pass_member(db, &day, member, now, false, plan.focus.as_deref())?
     else {
         return Ok(None);
     };
-    if let Some(entry) = head {
-        daily_store::order::advance(db, &day, &entry)?;
-    } else {
-        // The retained pass can continue through its original addressed
-        // members even when a membership change invalidated the projection.
-        db.execute("UPDATE study_order_state SET basis=NULL WHERE singleton=1", [])?;
-        if let Some(balance) = plan.balances.get(cursor).copied().flatten() {
-            db.execute("UPDATE daily_day SET mix_balance=?2 WHERE day=?1", (&day, balance))?;
-        }
-    }
+    daily_store::order::advance(db, &day, &head)?;
     db.execute(
         "UPDATE queue_opening_pass SET cursor=cursor+1,work=?1 WHERE singleton=1",
         [selected.work],
@@ -822,15 +831,21 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
 pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<()> {
     db.execute_batch("SAVEPOINT queue_finish")?;
     let result = (|| {
-        let lease: Option<(String, String)> = if completed {
-            None
+        let issued = db.query_row(
+            "SELECT kind,card_id FROM queue_issued WHERE work=?1", [work],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        ).optional()?;
+        let lease = if let Some((kind, card)) = issued {
+            let mut game = false;
+            if kind == "opening" {
+                game = daily_store::game_openings::finish(db, work, &card, completed)?;
+                if !game {
+                    daily_store::game_openings::wake_after_ordinary_lease(db, work)?;
+                }
+            }
+            (!game && !completed).then_some((kind, card))
         } else {
-            db.query_row(
-                "SELECT kind,card_id FROM queue_issued WHERE work=?1",
-                [work],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
+            None
         };
         if let Some((kind, card)) = lease
             && (kind != "opening" || opening_current(db, &card)?)
@@ -1279,6 +1294,33 @@ mod tests {
                         && matches!(column_name, "answers" | "answer_version" | "position_id" | "fen")
                 }
                 "current_opening_catalog_reply" => column_name == "card",
+                // These are private Queue records. Carryover and counts use
+                // only the lease's identity and quota distinction. Preparing
+                // the next offer can read the indexed goal-presence view.
+                "opening_game_lease" => match operation {
+                    QueueOperation::Prepare | QueueOperation::Summary => {
+                        matches!(column_name, "work" | "introduction")
+                    }
+                    QueueOperation::Address => {
+                        matches!(column_name, "singleton" | "work" | "goal" | "generation" | "introduction")
+                    }
+                },
+                "opening_game_goals" => {
+                    matches!(operation, QueueOperation::Prepare) && column_name == "id"
+                }
+                "opening_priority" => {
+                    matches!(operation, QueueOperation::Prepare)
+                        && event.accessor == Some("opening_game_goals")
+                        && matches!(
+                            column_name, "id" | "game_after" | "game_generation" | "game_line"
+                                | "game_prefix" | "reply_epoch" | "state" | "target"
+                        )
+                }
+                "study_order_game_scan" => match operation {
+                    QueueOperation::Prepare => column_name == "singleton",
+                    QueueOperation::Address => matches!(column_name, "singleton" | "waiting_work"),
+                    QueueOperation::Summary => false,
+                },
                 "forecast_claim" => {
                     matches!(operation, QueueOperation::Prepare) && column_name == "day"
                 }
@@ -1348,6 +1390,8 @@ mod tests {
                 ),
                 QueueOperation::Summary => false,
             },
+            Update { table_name: "study_order_game_scan", column_name: "waiting_work" }
+                if matches!(operation, QueueOperation::Address) => true,
             Update { table_name, .. } => match operation {
                 QueueOperation::Prepare => matches!(
                     table_name,
@@ -1373,7 +1417,11 @@ mod tests {
             },
             Delete { table_name } => match operation {
                 QueueOperation::Prepare => {
-                    matches!(table_name, "daily_due" | "daily_due_size" | "daily_new")
+                    matches!(
+                        table_name,
+                        "daily_due" | "daily_due_size" | "daily_new"
+                        | "study_order_game_scan" | "study_order_witness_progress"
+                    )
                 }
                 QueueOperation::Address => matches!(
                     table_name,
@@ -1386,13 +1434,16 @@ mod tests {
             }
             | Select => true,
             Function {
-                function_name: "octet_length" | "row_number",
+                function_name: "row_number",
             }
             | Transaction { .. } => {
                 matches!(operation, QueueOperation::Prepare)
             }
             Function {
-                function_name: "sum",
+                function_name: "octet_length",
+            } => matches!(operation, QueueOperation::Prepare | QueueOperation::Summary),
+            Function {
+                function_name: "sum" | "json_valid" | "json_type",
             } => matches!(operation, QueueOperation::Summary),
             Savepoint { .. } => matches!(operation, QueueOperation::Address),
             _ => false,

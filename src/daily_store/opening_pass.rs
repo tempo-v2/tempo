@@ -27,9 +27,6 @@ pub(crate) struct Pass {
     pub focus: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exhausted_focus_repeat: bool,
-    /// Older issued passes may still contain nonconsecutive members.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ordered: bool,
 }
 
 impl Pass {
@@ -52,7 +49,9 @@ pub(crate) struct Member {
     pub pending_accepted_at: Option<i64>,
     pub obligation: Option<i64>,
     pub introduction: bool,
-    review_slot: bool,
+    pub(super) review_slot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) game: Option<super::game_openings::Work>,
 }
 
 impl Member {
@@ -110,6 +109,7 @@ fn eligible(
                     obligation: r.get(4)?,
                     introduction: r.get(5)?,
                     review_slot: r.get(7)?,
+                    game: None,
                 },
                 waiting: r.get(6)?,
             })
@@ -202,7 +202,6 @@ pub(super) async fn prepare_one(
                     balances: vec![entry.balance],
                     focus: focus_request,
                     exhausted_focus_repeat: focus.is_some(),
-                    ordered: true,
                 };
                 let reserved = serde_json::to_vec(&witness)?.len() + 24;
                 ensure!(reserved <= MAX_PASS_BYTES, Preparing);
@@ -226,7 +225,7 @@ pub(super) fn attach(
     remaining: &mut usize,
 ) -> Result<()> {
     for index in 0..entries.len() {
-        if entries[index].kind != "opening" {
+        if entries[index].kind != "opening" || entries[index].opening_pass.is_some() {
             continue;
         }
         let mut pass = witnesses.remove(&entries[index].card).ok_or(Preparing)?;

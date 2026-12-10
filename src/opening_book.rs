@@ -1,5 +1,5 @@
 //! First-departure evidence over all live authored lines, independent of Games reports.
-use crate::{catalog::MissTarget, chess, game_ir::Mainline};
+use crate::{catalog::MissTarget, chess, game_ir::Mainline, opening_catalog::MissRoute};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Color, Position};
 use rusqlite::Connection;
@@ -47,15 +47,15 @@ struct Edge {
 enum Owner {
     #[default]
     Unavailable,
-    Card(Box<MissTarget>),
+    Card(Box<MissTarget>, String),
     Ambiguous,
 }
 
 impl Owner {
-    fn observe(&mut self, target: &MissTarget) {
+    fn observe(&mut self, target: &MissTarget, line: &str) {
         match self {
-            Self::Unavailable => *self = Self::Card(Box::new(target.clone())),
-            Self::Card(prior) if prior.card_id != target.card_id => *self = Self::Ambiguous,
+            Self::Unavailable => *self = Self::Card(Box::new(target.clone()), line.to_owned()),
+            Self::Card(prior, _) if prior.card_id != target.card_id => *self = Self::Ambiguous,
             _ => {}
         }
     }
@@ -66,6 +66,7 @@ pub enum Decision {
         ply: usize,
         played: String,
         target: Box<MissTarget>,
+        route: MissRoute,
     },
     NoMiss {
         reason: &'static str,
@@ -137,7 +138,7 @@ impl Book {
             let mut addressed = payload.query((&id, size))?;
             let route = addressed.next()?.ok_or(crate::catalog::RouteUnavailable)?;
             let route: chess::Route = serde_json::from_str(route.get_ref(0)?.as_str()?)?;
-            book.add_line(&repertoire, &color, route, &replies, &mut bytes, stopping)?;
+            book.add_line(&repertoire, &color, &id, route, &replies, &mut bytes, stopping)?;
         }
         Ok(book)
     }
@@ -146,6 +147,7 @@ impl Book {
         &mut self,
         repertoire: &str,
         color: &str,
+        line: &str,
         route: chess::Route,
         replies: &HashMap<Key, MissTarget>,
         bytes: &mut usize,
@@ -185,7 +187,10 @@ impl Book {
                 && target.expected_uci == uci
                 && target.color == color
             {
-                edge.owner.observe(target);
+                if matches!(edge.owner, Owner::Unavailable) {
+                    *bytes += line.len();
+                }
+                edge.owner.observe(target, line);
             }
             node = edge.next;
             board.play_unchecked(movement);
@@ -226,11 +231,17 @@ impl Book {
                 }
                 if edges.len() == 1 {
                     match &edges.values().next().expect("singleton reply").owner {
-                        Owner::Card(target) => {
+                        Owner::Card(target, line) => {
                             return Ok(Decision::Miss {
                                 ply,
                                 played,
                                 target: target.clone(),
+                                route: MissRoute {
+                                    line: line.clone(),
+                                    root: key.1,
+                                    moves: game.moves().take(ply)
+                                        .chain(std::iter::once(target.expected_uci.clone())).collect(),
+                                },
                             });
                         }
                         Owner::Unavailable => {

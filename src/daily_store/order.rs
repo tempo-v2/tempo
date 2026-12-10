@@ -16,6 +16,10 @@ use std::{
 
 const WINDOW: usize = 64;
 const REFILL_THRESHOLD: usize = WINDOW / 2;
+const DUE_PUBLICATION_WRITE_LIMIT: u64 = 101;
+// Reserve four writes for activation and publication and three for witness
+// recovery (scan update, released-lease fence, and progress marker).
+const DEFER_BATCH: usize = DUE_PUBLICATION_WRITE_LIMIT as usize - WINDOW - 4 - 3;
 const EMPTY_WITNESS_RETRY: Duration = Duration::from_secs(1);
 const EMPTY_WITNESS_ATTEMPTS: u8 = 8;
 
@@ -25,8 +29,8 @@ pub(super) struct EmptyOrderRetry {
     transient_retries: u8,
     next: Option<Instant>,
 }
-const DEFER_BATCH: usize = 32;
 const FOCUS_WITNESS_BUDGET: Duration = Duration::from_millis(500);
+const GAME_ROUTE_BUDGET: Duration = Duration::from_millis(500);
 const ORDER_FINISH_BUDGET: Duration = Duration::from_millis(100);
 
 /// Identity of one ready prepared order. Consumers may compare it for equality.
@@ -172,6 +176,10 @@ struct Input {
     review: [VecDeque<Entry>; 2],
     intro: [VecDeque<Entry>; 2],
     immediate: VecDeque<Entry>,
+    game: Option<Entry>,
+    game_waiting: Option<(Entry, i64)>,
+    game_scan_after: Option<i64>,
+    game_waiting_work: Option<i64>,
     pending: VecDeque<Pending>,
     day: Day,
     remaining: usize,
@@ -376,6 +384,70 @@ async fn capture_optional_focus(
     Ok((focus.and_then(Result::ok), deadline))
 }
 
+async fn capture_game(
+    db: &Connection,
+    input: &mut Input,
+    game_pending: bool,
+    capture_deadline: Instant,
+    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    quantum: &super::Quantum,
+) -> Result<()> {
+    if input.focus_unavailable || !game_pending {
+        return Ok(());
+    }
+    let now = Instant::now();
+    let deadline = (now + GAME_ROUTE_BUDGET)
+        .min(capture_deadline.checked_sub(ORDER_FINISH_BUDGET).unwrap_or(now));
+    let remaining = input.remaining;
+    let scan = if deadline <= now {
+        Err(Preparing.into())
+    } else {
+        quantum.limit_sql(db, deadline, stop);
+        let result = super::game_openings::prepare(
+            db, &input.day, input.focus.as_ref(), input.selected, &mut input.remaining, deadline, quantum,
+        ).await;
+        quantum.limit_sql(db, capture_deadline, stop);
+        result
+    };
+    ensure!(!stop.is_some_and(|stop| *stop.borrow()), crate::writer::Unavailable);
+    let scan = match scan {
+        Ok(scan) => scan,
+        Err(error) if super::game_openings::resumable(&error) => {
+            input.remaining = remaining;
+            super::game_openings::Scan { resume: Some(0), ..Default::default() }
+        }
+        Err(error) => {
+            eprintln!("Daily Study Game opening route: {error:#}");
+            input.remaining = remaining;
+            return Ok(());
+        }
+    };
+    for entry in scan.ready.iter().chain(scan.waiting.iter().map(|(entry, _)| entry)) {
+        let review_count = input.review[0].len();
+        input.review[0].retain(|ordinary| ordinary.card != entry.card);
+        input.reviews -= (review_count - input.review[0].len()) as i64;
+        let introduction_count = input.intro[0].len();
+        input.intro[0].retain(|ordinary| ordinary.card != entry.card);
+        input.introductions -= (introduction_count - input.intro[0].len()) as i64;
+        input.pending.retain(|pending| pending.entry.card != entry.card);
+    }
+    if scan.resume.is_some() {
+        // An incomplete opening priority scan cannot authorize a regular
+        // opening lease. Independent tactic offers can still publish.
+        input.reviews -= input.review[0].len() as i64;
+        input.introductions -= input.intro[0].len() as i64;
+        input.review[0].clear();
+        input.intro[0].clear();
+        input.pending.retain(|pending| pending.entry.kind != "opening");
+        input.lanes_ready = false;
+    }
+    input.game = scan.ready;
+    input.game_waiting = scan.waiting;
+    input.game_scan_after = scan.resume;
+    input.game_waiting_work = scan.waiting_work;
+    Ok(())
+}
+
 async fn capture_resumable(
     db: &Connection,
     key: &str,
@@ -405,6 +477,7 @@ async fn capture_resumable(
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    let game_pending = super::game_openings::pending(db)?;
     // All captured streams share this byte budget.
     let mut remaining = super::CAPTURE_BYTES - std::mem::size_of::<Input>() - key.len();
     let (focus, focus_deadline) = capture_optional_focus(
@@ -422,7 +495,7 @@ async fn capture_resumable(
             Some(input) => (Some(input.scope), input.ready, input.intro, input.pending, input.route_deferred),
             None => (None, false, VecDeque::new(), VecDeque::new(), false),
         };
-        return Ok(Some(Input {
+        let mut input = Input {
             revision,
             key: key.to_owned(),
             selected,
@@ -440,10 +513,16 @@ async fn capture_resumable(
             review: [VecDeque::new(), VecDeque::new()],
             intro: [intro, VecDeque::new()],
             immediate: VecDeque::new(),
+            game: None,
+            game_waiting: None,
+            game_scan_after: None,
+            game_waiting_work: None,
             pending,
             day,
             remaining,
-        }));
+        };
+        capture_game(db, &mut input, game_pending, capture_deadline, stop, quantum).await?;
+        return Ok(Some(input));
     }
     let work = ready_work(db, &day)?;
     let immediate = read_immediate(db, &day.key, &mut remaining, quantum).await?;
@@ -477,7 +556,7 @@ async fn capture_resumable(
             VecDeque::new()
         },
     ];
-    Ok(Some(Input {
+    let mut input = Input {
         revision,
         key: key.to_owned(),
         selected,
@@ -495,10 +574,16 @@ async fn capture_resumable(
         review,
         intro,
         immediate,
+        game: None,
+        game_waiting: None,
+        game_scan_after: None,
+        game_waiting_work: None,
         pending,
         day,
         remaining,
-    }))
+    };
+    capture_game(db, &mut input, game_pending, capture_deadline, stop, quantum).await?;
+    Ok(Some(input))
 }
 
 async fn read_immediate(
@@ -662,6 +747,12 @@ impl Input {
     }
 
     fn choose(&mut self, selected: i64) -> Option<Entry> {
+        if self.game_waiting.as_ref().is_some_and(|(_, after)| *after <= selected) {
+            return self.game_waiting.take().map(|(entry, _)| entry);
+        }
+        if let Some(game) = self.game.take() {
+            return Some(game);
+        }
         if self.focus.is_some() {
             if self
                 .pending
@@ -674,7 +765,7 @@ impl Input {
                 self.introductions -= 1;
                 return Some(entry);
             }
-            return self.lanes_ready.then(|| self.pop_pending()).flatten();
+            return self.exhausted_choice();
         }
         if self
             .pending
@@ -709,7 +800,20 @@ impl Input {
             return Some(entry);
         }
         // Only a complete basis can shorten an outstanding repeat's spacing.
-        self.lanes_ready.then(|| self.pop_pending()).flatten()
+        self.exhausted_choice()
+    }
+
+    fn exhausted_choice(&mut self) -> Option<Entry> {
+        if !self.lanes_ready {
+            return None;
+        }
+        self.pop_pending().or_else(|| {
+            if self.game_scan_after.is_none() {
+                self.game_waiting.take().map(|(entry, _)| entry)
+            } else {
+                None
+            }
+        })
     }
 
     async fn build_ready(
@@ -822,7 +926,7 @@ impl Input {
         let mut entries = Vec::with_capacity(WINDOW);
         while entries.len() < WINDOW {
             let Some(entry) = self.choose(self.selected + entries.len() as i64) else {
-                return (entries, self.lanes_ready);
+                return (entries, self.lanes_ready && self.game_scan_after.is_none());
             };
             if entry.affects_kind_order {
                 self.last = Some(entry.kind.clone());
@@ -837,6 +941,8 @@ impl Input {
 struct WitnessRecovery {
     authoring: Option<i64>,
     missing: Vec<(String, i64, i64)>,
+    game_scan_after: Option<i64>,
+    game_waiting_work: Option<i64>,
 }
 
 impl WitnessRecovery {
@@ -847,7 +953,10 @@ impl WitnessRecovery {
         } else {
             Some(db.query_row("SELECT authoring FROM daily_clock WHERE singleton=1", [], |r| r.get(0))?)
         };
-        Ok(Self { authoring, missing })
+        Ok(Self {
+            authoring, missing, game_scan_after: input.game_scan_after,
+            game_waiting_work: input.game_waiting_work,
+        })
     }
 
     /// Record only the still-current authored input, after the order activation
@@ -864,7 +973,8 @@ impl WitnessRecovery {
                 )?;
             }
         }
-        if inserted > 0 {
+        let released = super::game_openings::publish_scan(db, key, self.game_scan_after, self.game_waiting_work)?;
+        if inserted > 0 || self.game_scan_after.is_some() || released {
             db.execute(
                 "INSERT INTO study_order_witness_progress(singleton,generation)
                  SELECT 1,head FROM study_order_state WHERE singleton=1
@@ -1102,8 +1212,15 @@ pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
         crate::daily_plan::complete_inline(input.build_ready(
             db, Instant::now() + super::READ_BUDGET, None, &super::Quantum::default(),
         ));
+    // These fixtures exercise the Game wake, while their existing helper
+    // deliberately leaves ordinary unavailable-route maintenance to the worker.
+    let progress = WitnessRecovery {
+        game_scan_after: input.game_scan_after,
+        game_waiting_work: input.game_waiting_work,
+        ..WitnessRecovery::default()
+    };
     stage(db, generation, &entries)?;
-    publish(
+    if publish(
         db,
         generation,
         input.revision,
@@ -1112,7 +1229,9 @@ pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
         entries.len(),
         complete,
         opening_unavailable,
-    )?;
+    )? {
+        progress.apply(db, &key)?;
+    }
     Ok(())
 }
 
@@ -1237,9 +1356,7 @@ impl DuePublication {
             self.complete, self.opening_unavailable,
         )?, Preparing);
         self.witnesses.apply(&tx, &self.key)?;
-        // Up to 64 offers, 32 witness deferrals, a progress marker and
-        // the existing reservation, head writes and revision trigger.
-        ensure!(tx.total_changes() - before <= (WINDOW + DEFER_BATCH + 5) as u64, "Due publication exceeded its write budget");
+        ensure!(tx.total_changes() - before <= DUE_PUBLICATION_WRITE_LIMIT, "Due publication exceeded its write budget");
         #[cfg(test)]
         DUE_COMMIT_STARTED.set(Some(Instant::now()));
         tx.commit()?;
@@ -1846,6 +1963,13 @@ mod tests {
         let basis = super::super::DueBasis { generation, coverage: super::super::clock(&db)?.coverage };
         let revision = arm_replacement_capture(&db, &key, basis)?.context("Missing capture stamp")?;
         let selected = db.query_row("SELECT selected FROM queue_state", [], |row| row.get(0))?;
+        let released_work = i64::MAX;
+        db.execute(
+            "INSERT INTO study_order_game_scan(singleton,day,revision,after_goal,waiting_work)
+             VALUES(1,?1,?2,0,?3)",
+            (&key, revision, released_work),
+        )?;
+        let authoring = super::super::clock(&db)?.authoring;
         let mut template = serde_json::json!({
             "line": "line", "version": "version", "route": {"fen":"", "moves":["e2e4"]},
             "members": [], "balances": [], "padding": "",
@@ -1871,7 +1995,12 @@ mod tests {
         let publication = DuePublication {
             basis, key, revision, selected, captured_size: 0, entries,
             complete: false, opening_unavailable: false,
-            witnesses: WitnessRecovery::default(),
+            witnesses: WitnessRecovery {
+                authoring: Some(authoring),
+                missing: (0..DEFER_BATCH).map(|i| (format!("missing-{i}"), 1, 1)).collect(),
+                game_scan_after: None,
+                game_waiting_work: Some(released_work),
+            },
         };
         let writer = Writer::start(db, None)?;
         let (claimed, wait_for_claim) = tokio::sync::oneshot::channel();
@@ -1893,6 +2022,15 @@ mod tests {
             db.progress_handler(0, None::<fn() -> bool>);
             ensure!(result?, "Maximum-sized replacement was not published");
             let commit = DUE_COMMIT_STARTED.take().context("Missing commit timestamp")?;
+            let (deferrals, scan_removed, release_fenced_and_woken) = db.query_row(
+                "SELECT (SELECT count(*) FROM study_order_route_defer WHERE day=?1),
+                        NOT EXISTS(SELECT 1 FROM study_order_game_scan),
+                        basis IS NULL AND head=(SELECT generation FROM study_order_witness_progress)
+                 FROM study_order_state WHERE singleton=1",
+                [&publication.key],
+                |row| Ok((row.get::<_, usize>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?)),
+            )?;
+            assert_eq!((deferrals, scan_removed, release_fenced_and_woken), (DEFER_BATCH, true, true));
             Ok((commit - started, finished - commit, steps.load(Relaxed), db.total_changes() - before))
         })?;
         tokio::time::timeout(Duration::from_secs(2), wait_for_claim).await??;
@@ -1913,7 +2051,7 @@ mod tests {
             "16 MiB Due/Order: apply {sql:?}, commit {commit:?}, about {steps} SQL VM steps, {writes} writes; foreground Answer queue wait {queue_wait:?}, handling {answer_handling:?}"
         );
         assert_eq!(receipt["rating"], "Good");
-        assert_eq!(writes, WINDOW as u64 + 4);
+        assert_eq!(writes, DUE_PUBLICATION_WRITE_LIMIT);
         assert!(queue_wait < Duration::from_secs(1), "foreground wait was {queue_wait:?}");
         writer.close();
         Ok(())

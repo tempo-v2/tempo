@@ -2,6 +2,7 @@
 
 pub(crate) mod add_new;
 pub(crate) mod focus;
+pub(crate) mod game_openings;
 pub(crate) mod forecast;
 pub(crate) mod opening_pass;
 pub(crate) mod order;
@@ -333,6 +334,9 @@ fn claim_day(tx: &Connection, key: &str, now: i64) -> Result<()> {
           FROM (SELECT card_id,kind,availability_version
                 FROM prepared_queue INDEXED BY prepared_reserved_regular_new
                 WHERE active=1 AND reserved=1 AND due_at IS NULL AND tactic_source IS NULL
+                  AND NOT (EXISTS(SELECT 1 FROM queue_issued i CROSS JOIN opening_game_lease g ON g.work=i.work
+                      WHERE i.card_id=prepared_queue.card_id AND g.introduction=1)
+                    AND NOT EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=prepared_queue.card_id))
                   AND (kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=prepared_queue.card_id))
                 ORDER BY kind,card_id LIMIT 21) p",
             [key],
@@ -700,10 +704,38 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
          WHERE p.active=1 AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
            AND NOT EXISTS(SELECT 1 FROM daily_due d
-             WHERE d.day=?1 AND d.generation=?2 AND d.card_id=c.card_id)",
-        (&day.key, day.due_head),
+             WHERE d.day=?1 AND d.generation=?2 AND d.card_id=c.card_id)
+           AND NOT (?3 AND p.due_at IS NULL
+             AND EXISTS(SELECT 1 FROM queue_issued q CROSS JOIN opening_game_lease g ON g.work=q.work
+                        WHERE q.card_id=c.card_id AND g.introduction=1)
+             AND EXISTS(SELECT 1 FROM daily_new n
+                        WHERE (n.day,n.generation,n.card_id)=(?1,?4,p.card_id) AND n.committed=0))",
+        (&day.key, day.due_head, openings, day.opening_head),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
+    // Count the addressed Game offer when the regular summary has not
+    // already counted that card. An empty Study tab uses the same read-back.
+    let game_offer: Option<bool> = db.query_row(
+        "SELECT p.due_at IS NULL FROM study_order_state s
+         CROSS JOIN study_order_entry e ON (e.generation,e.ordinal)=(s.head,s.cursor)
+         CROSS JOIN prepared_queue p ON p.card_id=e.card
+         WHERE s.singleton=1 AND s.day=?1 AND s.basis=s.revision AND s.cursor<s.size
+           AND e.kind='opening'
+           AND CASE WHEN octet_length(e.opening_pass)<=262144 AND json_valid(e.opening_pass)
+                    THEN json_type(e.opening_pass,'$.members[0].game')='object' END
+           AND NOT EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id)
+           AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)
+           AND NOT EXISTS(SELECT 1 FROM daily_due d WHERE (d.day,d.generation,d.card_id)=(?1,?2,p.card_id))
+           AND NOT (?3 AND EXISTS(SELECT 1 FROM daily_new n
+               WHERE (n.day,n.generation,n.card_id)=(?1,?4,p.card_id) AND n.committed=0))",
+        (&day.key, day.due_head, openings, day.opening_head),
+        |r| r.get(0),
+    ).optional()?;
+    match game_offer {
+        Some(true) => new += 1,
+        Some(false) => reviews += 1,
+        None => {}
+    }
     let incomplete_due = due_window == 10001 && reviews != due_window;
     let (captured, games): (u32, u32) = db.query_row(
         "SELECT (SELECT count(*) FROM (
@@ -2947,7 +2979,7 @@ mod tests {
             // Priority uses only the published reply epoch and Queue-owned
             // goal/completion facts for the proposed allowance.
             (Lane::AddNew, false, "current_opening_catalog_reply") => &["card", "epoch"],
-            (Lane::AddNew, false, "opening_priority") => &["completion_cards", "id", "reply_epoch", "state", "summary", "target"],
+            (Lane::AddNew, false, "opening_priority") => &["completion_cards", "game_line", "id", "reply_epoch", "state", "summary", "target"],
             (Lane::AddNew, false, "opening_priority_introduction") => &["authoring", "card_id", "introduction_reset", "schedule_version"],
             (Lane::AddNew, true, "opening_priority") => &["id", "state"],
             (Lane::AddNew, true, "opening_priority_projection") => &["revision", "singleton"],
@@ -2987,7 +3019,7 @@ mod tests {
             (Lane::Day, true, "opening_catalog_reply") => &["card", "color", "context", "generation", "quarantined", "repertoire", "title"],
             (Lane::Day, true, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "tactic_source"],
             (Lane::Day, true, "study_order_state") => &["basis", "captured_revision", "revision", "singleton"],
-            (Lane::Due, false, "active_cards") => &["answers", "color", "id", "kind", "position_id", "repertoire_id"],
+            (Lane::Due, false, "active_cards") => &["answer_version", "answers", "fen", "color", "id", "kind", "position_id", "repertoire_id"],
             (Lane::Due, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
             (Lane::Due, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
             (Lane::Due, false, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
@@ -3004,6 +3036,16 @@ mod tests {
             // join the resulting teachable IDs to exact Focus pending work.
             // Its whole exact route is capped at MAX_PLIES and 32 KiB, and
             // Catalog reply payloads at 16 KiB each under CAPTURE_BYTES.
+            // The prepared order may include the one verified Game opening
+            // offer. Its owner is Queue and its route and reply are Catalog facts.
+            (Lane::Due | Lane::Order, false, "opening_priority") => &["game_after", "game_generation", "game_line", "game_prefix", "id", "reply_epoch", "state", "target"],
+            (Lane::Due | Lane::Order, false, "study_order_game_scan") => &["after_goal", "day", "revision", "singleton", "waiting_work"],
+            (Lane::Due | Lane::Order, true, "study_order_game_scan") => &["singleton"],
+            (Lane::Due | Lane::Order, false, "current_opening_catalog_reply") => &["card", "epoch"],
+            (Lane::Day, true, "queue_issued") => &["card_id", "work"],
+            (Lane::Day, true, "queue_pending") => &["card_id"],
+            (Lane::Day, true, "opening_game_lease") => &["introduction", "work"],
+            (Lane::Due | Lane::Order, false, "opening_game_goals") => &["game_after", "game_generation", "game_prefix", "id", "reply_epoch", "target"],
             (Lane::Due, false, "json_each") => &["value"],
             (Lane::Due, false, "learning") => &["card_id"],
             (Lane::Due, false, "new_opening_settings") => &["paused"],
@@ -3011,12 +3053,12 @@ mod tests {
             (Lane::Due, false, "opening_catalog_line") => &["color", "generation", "line", "repertoire"],
             (Lane::Due, false, "opening_reply_line") => &["card", "line"],
             (Lane::Due, false, "study_order_route_defer") => &["authoring", "availability", "card", "day", "schedule"],
-            (Lane::Due, false, "opening_catalog_reply") => &["card", "color", "context", "generation", "position", "quarantined", "repertoire", "title"],
+            (Lane::Due, false, "opening_catalog_reply") => &["card", "color", "context", "epoch", "generation", "position", "quarantined", "repertoire", "title"],
             (Lane::Due, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire", "request"],
             (Lane::Due, false, "openings") => &["canonical_route", "id", "start_at"],
             (Lane::Due, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "game_played_day", "kind", "reserved", "schedule_version", "scope_a", "slot_a", "tactic_hold_until", "tactic_source"],
             (Lane::Due, false, "prepared_queue_state") => &["ready", "singleton"],
-            (Lane::Due, false, "queue_issued") => &["card_id"],
+            (Lane::Due, false, "queue_issued") => &["card_id", "work"],
             (Lane::Due, false, "queue_pending") => &["accepted_at", "availability", "available_after", "card_id", "kind", "obligation", "opening_focus"],
             (Lane::Due, false, "queue_state") => &["last_kind", "selected", "singleton"],
             (Lane::Due, false, "study_card_holds") => &["card", "until_day"],
@@ -3025,7 +3067,7 @@ mod tests {
             (Lane::Due, true, "active_cards") => &["id"],
             (Lane::Due, true, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
             (Lane::Due, true, "prepared_queue") => &["active", "availability_version", "card_id", "game_played_day", "kind", "reserved", "schedule_version", "tactic_source"],
-            (Lane::Due, true, "queue_issued") => &["card_id"],
+            (Lane::Due, true, "queue_issued") => &["card_id", "work"],
             (Lane::Due, true, "study_card_holds") => &["card", "until_day"],
             (Lane::Due, true, "daily_clock") => &["authoring", "coverage", "current_day", "due_generation", "last_order_day", "openings", "priority", "sequence", "singleton", "tactics"],
             (Lane::Due, true, "daily_day") => &["day", "due_head"],
@@ -3076,7 +3118,7 @@ mod tests {
             (Lane::Openings, true, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "tactic_source"],
             (Lane::Openings, true, "study_card_holds") => &["card", "until_day"],
             (Lane::Openings, true, "study_order_state") => &["basis", "captured_revision", "revision", "singleton"],
-            (Lane::Order, false, "active_cards") => &["answers", "color", "id", "kind", "position_id", "repertoire_id"],
+            (Lane::Order, false, "active_cards") => &["answer_version", "answers", "fen", "color", "id", "kind", "position_id", "repertoire_id"],
             (Lane::Order, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
             (Lane::Order, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
             (Lane::Order, false, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
@@ -3096,17 +3138,19 @@ mod tests {
             (Lane::Order, false, "opening_catalog_line") => &["color", "generation", "line", "repertoire"],
             (Lane::Order, false, "opening_reply_line") => &["card", "line"],
             (Lane::Order, false, "study_order_route_defer") => &["authoring", "availability", "card", "day", "schedule"],
-            (Lane::Order, false, "opening_catalog_reply") => &["card", "color", "context", "generation", "position", "quarantined", "repertoire", "title"],
+            (Lane::Order, false, "opening_catalog_reply") => &["card", "color", "context", "epoch", "generation", "position", "quarantined", "repertoire", "title"],
             (Lane::Order, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire", "request"],
             (Lane::Order, false, "openings") => &["canonical_route", "id", "start_at"],
             (Lane::Order, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "game_played_day", "kind", "reserved", "schedule_version", "tactic_hold_until", "tactic_source"],
             (Lane::Order, false, "prepared_queue_state") => &["ready", "singleton"],
+            (Lane::Order, false, "queue_issued") => &["card_id", "work"],
             (Lane::Order, false, "queue_pending") => &["accepted_at", "availability", "available_after", "card_id", "kind", "obligation", "opening_focus"],
             (Lane::Order, false, "queue_state") => &["last_kind", "selected", "singleton"],
             (Lane::Order, false, "study_card_holds") => &["card", "until_day"],
             (Lane::Order, false, "study_order_state") => &["authored_prefix_ready", "basis", "complete", "cursor", "day", "grouped_ready", "head", "opening_unavailable", "revision", "singleton", "size"],
             (Lane::Order, false, "study_order_witness_progress") => &["generation", "singleton"],
             (Lane::Order, true, "daily_clock") => &["authoring", "current_day", "singleton"],
+            (Lane::Order, true, "queue_issued") => &["work"],
             (Lane::Order, true, "queue_state") => &["selected", "singleton"],
             (Lane::Order, true, "study_order_entry") => &["generation", "ordinal"],
             (Lane::Order, true, "study_order_state") => &["authored_prefix_ready", "basis", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "required_stage", "revision", "singleton", "size"],
@@ -3165,11 +3209,12 @@ mod tests {
             (Lane::Openings, true, "daily_day") => &["opening_charged", "opening_new_head", "opening_order", "openings_version", "tactic_charged"],
             (Lane::Openings, true, "daily_new_size") => &["ready", "total"],
             (Lane::Openings, true, "study_order_state") => &["revision"],
-            (Lane::Order, true, "study_order_state") => &["authored_prefix_ready", "basis", "captured_revision", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "required_stage", "size"],
+            (Lane::Order, true, "study_order_state") => &["authored_prefix_ready", "basis", "captured_revision", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "required_stage", "revision", "size"],
             (Lane::Tactics, true, "daily_day") => &["opening_charged", "tactic_charged", "tactic_new_head", "tactics_version"],
             (Lane::Tactics, true, "daily_new_size") => &["ready", "total"],
             (Lane::Tactics, true, "study_order_state") => &["revision"],
             (Lane::Due | Lane::Order, true, "study_order_witness_progress") => &["generation"],
+            (Lane::Due | Lane::Order, true, "study_order_game_scan") => &["after_goal", "day", "revision", "waiting_work"],
             _ => &[],
         }
     }
@@ -3250,16 +3295,16 @@ mod tests {
                 (Lane::Day, true) => matches!(name, "daily_day" | "daily_new" | "daily_new_size"),
                 (Lane::AddNew, true) => matches!(name, "daily_new" | "daily_new_parent" | "daily_new_size" | "daily_new_stage" | "opening_priority_projection"),
                 (Lane::TacticAddNew, true) => matches!(name, "daily_new" | "daily_new_size" | "daily_new_stage"),
-                (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size" | "study_order_entry" | "study_order_route_defer" | "study_order_witness_progress"),
+                (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size" | "study_order_entry" | "study_order_game_scan" | "study_order_route_defer" | "study_order_witness_progress"),
                 (Lane::Openings, true) => matches!(name, "daily_new" | "daily_new_size"),
-                (Lane::Order, true) => matches!(name, "study_order_entry" | "study_order_route_defer" | "study_order_witness_progress"),
+                (Lane::Order, true) => matches!(name, "study_order_entry" | "study_order_game_scan" | "study_order_route_defer" | "study_order_witness_progress"),
                 (Lane::Tactics, true) => matches!(name, "daily_new" | "daily_new_size"),
                 _ => false,
             },
             AuthAction::Delete { table_name: name } => match (lane, writer) {
-                (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size" | "study_order_witness_progress"),
+                (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size" | "study_order_game_scan" | "study_order_witness_progress"),
                 (Lane::Openings | Lane::AddNew | Lane::TacticAddNew, true) => matches!(name, "daily_new"),
-                (Lane::Order, true) => matches!(name, "study_order_entry" | "study_order_witness_progress"),
+                (Lane::Order, true) => matches!(name, "study_order_entry" | "study_order_game_scan" | "study_order_witness_progress"),
                 (Lane::Tactics, true) => matches!(name, "daily_new"),
                 _ => false,
             },
