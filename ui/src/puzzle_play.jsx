@@ -4,6 +4,7 @@ import { useSuccessContinuation } from "./success_continuation.js";
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { ExerciseLayout } from "./exercise_layout.jsx";
+import { ActionMenuButton } from "./floating_actions.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { commandAttempt } from "./api.js";
 import { MoveSteps, stepBoard, ChessBoard, play, position } from "./board.jsx";
@@ -319,11 +320,12 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
       ? <ExerciseFeedback fen={answerFen} answers={answers} rating={view.result.rating}>
         {continuation}
         {view.solution.moves.length > 1 && cursor === null &&
-          <button onClick={() => setCursor(displayedIndex)}>Review solution</button>}
+          <ActionMenuButton group="exercise" onClick={() => setCursor(displayedIndex)}>Review solution</ActionMenuButton>}
         {retryControl}
       </ExerciseFeedback>
       : <div className="controls">
-        <button disabled={blocked || pending || Boolean(issue)} onClick={() => move(null)}>Reveal answer</button>
+        <ActionMenuButton group="exercise" icon="reveal" disabled={blocked || pending || Boolean(issue)}
+          onClick={() => move(null)}>Reveal answer</ActionMenuButton>
         {retryControl}
       </div>}
     {reviewMove && <div className="controls" aria-label="Solution review">

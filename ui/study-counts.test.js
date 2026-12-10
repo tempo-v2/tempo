@@ -30,7 +30,9 @@ test("Study shows provisional counts without granting them queue or command auth
                export const nextSavedAnswer = async () => null;
                export const nextOpeningAction = async () => null;
                export const savedOpeningLeave = async () => null;
-               export const importPredecessorAnswer = async () => {};`
+               export const importPredecessorAnswer = async () => {};
+               export const saveAnswer = async intent => intent;
+               export const resolveAnswer = async () => {};`
             : `export * from "./src/puzzle-journal.js";
                export const nextPuzzleCommand = async () => null;
                export const importPuzzleCommand = async () => {};`,
@@ -39,12 +41,19 @@ test("Study shows provisional counts without granting them queue or command auth
     }],
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
-  window.matchMedia = () => ({ matches: true });
+  const desktopMedia = Object.assign(new window.EventTarget(), { matches: true });
+  window.matchMedia = () => desktopMedia;
+  const journal = new Map();
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
-    ResizeObserver: class { observe() {} disconnect() {} }, sessionStorage: { getItem: () => null },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    sessionStorage: {
+      getItem: key => journal.get(key) ?? null,
+      setItem: (key, value) => journal.set(key, value),
+      removeItem: key => journal.delete(key),
+    },
   };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));
   Object.assign(globalThis, globals);
@@ -57,15 +66,18 @@ test("Study shows provisional counts without granting them queue or command auth
     const chess = new Chess();
     const dataset = "retained";
     const day = "2026-12-08";
-    let current = {
+    const prompt = {
       dataset, attempt: 19, kind: "tactic", activity_mode: "single_answer", color: "white",
       fen: chess.fen(), legal: chess.moves({ verbose: true }).map(move => move.lan), result: null,
     };
+    let current = prompt;
     let totals = null;
     let countsUnavailable = false;
     let nextUnavailable = false;
     const commands = [];
     const unexpected = [];
+    const answer = Promise.withResolvers();
+    let additionAttempts = 0;
     t.mock.method(globalThis, "fetch", async (path, options) => {
       const endpoint = new URL(path, "http://tempo.test").pathname;
       if (options?.method === "POST") commands.push({ path: endpoint, body: JSON.parse(options.body) });
@@ -78,6 +90,13 @@ test("Study shows provisional counts without granting them queue or command auth
           ? Response.json({ code: "view_unavailable" }, { status: 503 }) : Response.json(totals);
         case "/api/study/opening-focus": return Response.json({ focus: null });
         case "/api/study/card-notes": return Response.json(null);
+        case "/api/study/tactic-feedback/19":
+        case "/api/move-glyphs/study/19":
+        case "/api/study/notes/19/address": return Response.json(null);
+        case "/api/study/answer": return answer.promise;
+        case "/api/study/add-new": return ++additionAttempts === 1
+          ? Response.json({ code: "study_preparation_unavailable" }, { status: 503 })
+          : Response.json({ status: "added", added: 5 });
         default:
           unexpected.push(endpoint);
           assert.fail("Unexpected Study request " + path);
@@ -159,6 +178,91 @@ test("Study shows provisional counts without granting them queue or command auth
     assert.match(main.textContent, /Study can’t load another card right now/);
     assert.doesNotMatch(main.textContent, /No study cards are ready now|Preparing today’s study cards/);
     assert.equal(commands.length, 1, "incomplete lower bounds cannot drive another selection");
+
+    await t.test("phone Study moves controls without changing accepted commands or recovery", async () => {
+      await act(async () => root.render(null));
+      commands.length = 0;
+      current = prompt;
+      totals = completeTotals;
+      function setDesktop(matches) {
+        desktopMedia.matches = matches;
+        desktopMedia.dispatchEvent(new window.Event("change"));
+      }
+      setDesktop(false);
+      t.mock.method(window.HTMLElement.prototype, "focus", function () {
+        Object.defineProperty(document, "activeElement", { configurable: true, value: this });
+      });
+      await mount();
+
+      function mountNativeDialog() {
+        const dialog = main.querySelector(".floating-action-dialog");
+        dialog.showModal = () => { dialog.open = true; };
+        dialog.close = () => { dialog.open = false; };
+        return dialog;
+      }
+      const dialog = mountNativeDialog();
+      const trigger = main.querySelector(".floating-action-trigger");
+      const click = element => act(async () => element.click());
+      const opened = () => trigger.getAttribute("aria-expanded") === "true";
+      const inline = name => main.querySelector(".study-detail").contains(button(name));
+
+      assert.match(main.querySelector(".study-detail").textContent, /White to move/);
+      assert.ok(dialog.contains(button("Reveal answer")));
+      assert.equal(inline("Add more"), false);
+      await click(trigger);
+      assert.equal(opened(), true);
+      assert.equal(document.activeElement.getAttribute("aria-label"), "Close actions");
+      await act(async () => dialog.dispatchEvent(new window.Event("cancel", { cancelable: true })));
+      assert.equal(opened(), false);
+      assert.equal(document.activeElement, trigger);
+      await click(trigger);
+      await click(dialog);
+      assert.equal(opened(), false);
+      assert.deepEqual(commands, []);
+
+      await click(trigger);
+      await click(button("Add more"));
+      assert.equal(opened(), false);
+      assert.equal(document.activeElement.localName, "select");
+      const form = main.querySelector("form[aria-label='Add cards for today']");
+      await act(async () => form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
+      const addition = commands[0];
+      assert.equal(addition.path, "/api/study/add-new");
+      assert.equal(addition.body.quantity, 5);
+      assert.ok(inline("Retry addition"));
+      await click(trigger);
+      assert.equal(button("Add more").disabled, true);
+      await act(async () => setDesktop(true));
+      assert.equal(main.querySelector(".floating-action-dialog"), null);
+      assert.ok(inline("Reveal answer"));
+      assert.ok(inline("Retry addition"));
+      await act(async () => setDesktop(false));
+      mountNativeDialog();
+      assert.ok(inline("Retry addition"));
+      await click(button("Retry addition"));
+      assert.deepEqual(commands, [addition, addition]);
+      assert.equal(journal.size, 0, "only the matching receipt clears the saved addition");
+
+      const currentTrigger = main.querySelector(".floating-action-trigger");
+      await click(currentTrigger);
+      const reveal = button("Reveal answer");
+      await click(reveal);
+      assert.equal(currentTrigger.getAttribute("aria-expanded"), "false");
+      assert.deepEqual(commands[2], {
+        path: "/api/study/answer", body: { dataset, attempt: prompt.attempt, played: null },
+      });
+      await click(currentTrigger);
+      assert.equal(reveal.disabled, true);
+      await click(reveal);
+      assert.equal(commands.length, 3);
+      await act(async () => answer.resolve(Response.json({
+        answers: ["e2e4"], display_move: "e2e4", rating: "Again", feedback_title: "Tactic",
+      })));
+      assert.equal(currentTrigger.getAttribute("aria-expanded"), "false");
+      assert.equal(reveal.isConnected, false);
+      assert.ok(inline("Next card"));
+      assert.equal(commands.length, 3, "rendering the accepted answer adds no delivery");
+    });
     assert.deepEqual(unexpected, []);
   } finally {
     await act(async () => root.unmount());

@@ -7,7 +7,8 @@ import {
   settledOpeningLeave,
 } from "./opening_line.jsx";
 import { StudyAddNew } from "./study_add_new.jsx";
-import { ExerciseLayout } from "./exercise_layout.jsx";
+import { ExerciseLayout, useDesktopBoard } from "./exercise_layout.jsx";
+import { ActionMenuButton, ActionMenuSlot, FloatingActionMenu } from "./floating_actions.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { decodePuzzle, deliverPuzzleCommand, payoffDescription, PuzzleBoard } from "./puzzle_play.jsx";
@@ -31,6 +32,7 @@ const nextRetryDelayMs = 300;
 const nextRetryWindowMs = 1500;
 const recoveryPage = 8;
 const openingConfirmationMs = 5000;
+const studyActionGroups = ["exercise", "card", "session"];
 
 function positionIdentity(fen) {
   return fen?.split(" ", 4).join(" ");
@@ -307,6 +309,7 @@ function readOpeningFocusLabel() {
 }
 
 export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpening, onBrowseTactics, onCapture, onOpenGame, onEditCard, onMarkedCards, openingEdited, showLichessAnalysis = true, tacticBacklog, openingFocusSelection, onOpeningFocusStop }) {
+  const desktop = useDesktopBoard();
   const { notify, dismiss } = useNotifications();
   const [card, setCard] = useState(null);
   const [resuming, setResuming] = useState(false);
@@ -1062,7 +1065,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           event.code !== "Space" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       const target = event.target;
       if (target instanceof HTMLElement && target !== button &&
-          (target.isContentEditable || target.closest("button, a[href], input, select, textarea, summary, [role=button]"))) return;
+          (target.isContentEditable || target.closest("dialog, button, a[href], input, select, textarea, summary, [role=button]"))) return;
       event.preventDefault();
       if (!event.repeat) button.click();
     }
@@ -1211,13 +1214,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const annotations = cardFeedback && <CardAnnotations
     key={cardFeedback.target.version} annotation={cardFeedback} />;
   const cardActions = unavailable => card && <div className="controls study-card-controls" aria-label="Card actions">
-    <button disabled={unavailable || pending || overlayOpen || Boolean(staleDataset || error)}
-      onClick={() => manageCard("bury")}>Bury</button>
-    <button disabled={unavailable || pending || marking || overlayOpen || Boolean(staleDataset || error)}
-      onClick={() => manageCard("mark")}>Mark</button>
+    <ActionMenuButton group="card" disabled={unavailable || pending || overlayOpen || Boolean(staleDataset || error)}
+      onClick={() => manageCard("bury")}>Bury</ActionMenuButton>
+    <ActionMenuButton group="card" icon="mark" disabled={unavailable || pending || marking || overlayOpen || Boolean(staleDataset || error)}
+      onClick={() => manageCard("mark")}>Mark</ActionMenuButton>
     {onEditCard && (card.opening || card.editable === true) &&
-      <button disabled={unavailable || pending || overlayOpen || Boolean(staleDataset || error)}
-        onClick={() => manageCard("edit")}>Edit</button>}
+      <ActionMenuButton group="card" icon="edit" disabled={unavailable || pending || overlayOpen || Boolean(staleDataset || error)}
+        onClick={() => manageCard("edit")}>Edit</ActionMenuButton>}
   </div>;
 
   useEffect(() => {
@@ -1238,9 +1241,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const hidesPreviousNote = card && !atResult && lastTacticNote?.position === positionIdentity(card.fen);
   const activeNote = lastTacticNote?.dataset === recoveryDataset && !staleDataset && !hidesPreviousNote && lastTacticNote;
   const showingTacticResult = atResult && activeNote && card.attempt === activeNote.attempt;
-  const noteButton = activeNote && <button type="button" disabled={overlayOpen || pending}
-    onClick={() => setNoteAddress(activeNote)}>{showingTacticResult ? "Add note" : "Last tactic note"}</button>;
-  const withNote = exercise => <>{exercise}{noteAddress &&
+  const noteButton = activeNote && <ActionMenuButton group="session" icon="note" disabled={overlayOpen || pending}
+    onClick={() => setNoteAddress(activeNote)}>{showingTacticResult ? "Add note" : "Last tactic note"}</ActionMenuButton>;
+  const actionIdentity = JSON.stringify([recoveryDataset, studyDecision(card), focus?.request, focus?.day]);
+  const withNote = exercise => <><FloatingActionMenu enabled={!desktop && !tacticBacklog} label="Study actions"
+    identity={actionIdentity} covered={studyCovered || Boolean(staleDataset)} groups={studyActionGroups}>
+    {exercise}
+  </FloatingActionMenu>{noteAddress &&
     <PositionNote key={`${noteAddress.dataset}/${noteAddress.attempt}`}
       address={noteAddress} onOpenGame={onOpenGame} onClose={() => setNoteAddress(null)} />}</>;
   const heading = <>
@@ -1265,8 +1272,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           ready={!staleDataset && Boolean(freshCounts)}
           canSubmit={() => matchesStudyDataset(recoveryDataset) && !covered.current}
           refreshCounts={invalidateCounts} />}
-        {onMarkedCards && <button disabled={pending || overlayOpen || !recoveryDataset}
-          onClick={() => onMarkedCards(recoveryDataset)}>Marked cards</button>}
+        {onMarkedCards && <ActionMenuButton group="session" disabled={pending || overlayOpen || !recoveryDataset}
+          onClick={() => onMarkedCards(recoveryDataset)}>Marked cards</ActionMenuButton>}
       </div>}
     </div>
     {tacticBacklog && resuming && card && <p>Continuing your active Study card before the backlog.</p>}
@@ -1294,7 +1301,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         <StudyAddNew key={focus.dataset} day={focus.day} dataset={focus.dataset} ready canSubmit={canChangeFocus} refreshCounts={invalidateCounts}
           focusRequest={focus.request} needsSlot={!focus.paused && !focus.remaining_slots && scopeUnseen !== false}
           onAdded={count => { if (count > 0 && !shownCard.current) void next(); }} />
-        <button onClick={stopOpeningFocus} disabled={stoppingFocus}>End focused study</button>
+        <ActionMenuButton group="session" onClick={stopOpeningFocus} disabled={stoppingFocus}>End focused study</ActionMenuButton>
       </div>
     </section>}
   </>;
@@ -1339,7 +1346,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     }}
     blocked={pending || Boolean(noteAddress || error || staleDataset)} holdContinuation={studyCovered}
     continuation={<>{showingTacticResult && noteButton}
-      {canAnalyze && card.puzzle.result && <LichessAnalysis route={card.puzzle.solution} color={card.puzzle.color} />}
+      {canAnalyze && card.puzzle.result && <ActionMenuSlot group="exercise">
+        <LichessAnalysis route={card.puzzle.solution} color={card.puzzle.color} />
+      </ActionMenuSlot>}
       {card.puzzle.result?.rating === "Again" &&
       <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"
         disabled={pending || Boolean(error || staleDataset)} onClick={() => next(card.attempt)}>Next card</button>}</>}>
@@ -1390,11 +1399,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         visible={!studyCovered && !staleDataset} /> : <h2>{movePrompt}</h2>}
       {card.result ? <ExerciseFeedback fen={card.fen} answers={card.result.answers} rating={card.result.rating}>
         {showingTacticResult && noteButton}
-        {canAnalyze && <LichessAnalysis route={{ fen: card.fen, moves: [card.result.display_move] }} color={card.color} />}
+        {canAnalyze && <ActionMenuSlot group="exercise">
+          <LichessAnalysis route={{ fen: card.fen, moves: [card.result.display_move] }} color={card.color} />
+        </ActionMenuSlot>}
         {!correctSingle && <button ref={nextButton} className="primary" aria-keyshortcuts="Space" title="Next card (Space)"
           disabled={pending || Boolean(error || staleDataset)} onClick={() => next(card.attempt)}>Next card</button>}
       </ExerciseFeedback> : <div className="controls">
-        <button disabled={pending || Boolean(error || staleDataset)} onClick={() => answer(null)}>Reveal answer</button>
+        <ActionMenuButton group="exercise" icon="reveal" disabled={pending || Boolean(error || staleDataset)}
+          onClick={() => answer(null)}>Reveal answer</ActionMenuButton>
       </div>}
       {submittedGlyphs.length > 0 &&
         <p className="feedback">Played in Study <MoveGlyphs glyphs={submittedGlyphs} /></p>}

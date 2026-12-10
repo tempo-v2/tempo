@@ -26,6 +26,9 @@
   --focus: #5074b8;
   --emphasis: #214d36;
   --navigation-border: #a3b6a8;
+  --floating-action-size: 3rem;
+  --floating-action-left: calc(.75rem + env(safe-area-inset-left));
+  --floating-action-bottom: calc(.75rem + env(safe-area-inset-bottom));
 }
 :root[data-appearance="dark"] {
   color-scheme: dark;
@@ -83,6 +86,60 @@ button, input, select, textarea { font: inherit; }
 button, .lichess-analysis-link { border: 1px solid var(--border); border-radius: .35rem; padding: .35rem .65rem; background: var(--surface); color: var(--surface-ink); cursor: pointer; }
 button:disabled { opacity: .55; cursor: default; }
 button:not(:disabled):hover, .lichess-analysis-link:hover { border-color: var(--border-hover); }
+.floating-action-icon { display: none; }
+.floating-actions:not(:has(.floating-action-group:not(:empty))) { display: none; }
+.floating-action-trigger {
+  position: fixed;
+  z-index: 6;
+  bottom: var(--floating-action-bottom);
+  left: var(--floating-action-left);
+  width: var(--floating-action-size);
+  height: var(--floating-action-size);
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--primary);
+  color: white;
+  box-shadow: 0 .2rem .8rem rgb(0 0 0 / .28);
+}
+.floating-action-dialog {
+  position: fixed;
+  inset: auto auto calc(var(--floating-action-bottom) + var(--floating-action-size) + .5rem) var(--floating-action-left);
+  width: min(21rem, calc(100vw - var(--floating-action-left) - .75rem - env(safe-area-inset-right)));
+  max-height: calc(100dvh - var(--floating-action-bottom) - var(--floating-action-size) - 1.25rem - env(safe-area-inset-top));
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border);
+  border-radius: .85rem;
+  background: var(--surface);
+  color: var(--surface-ink);
+  box-shadow: 0 .35rem 1.2rem rgb(0 0 0 / .3);
+}
+.floating-action-dialog::backdrop { background: rgb(0 0 0 / .25); }
+.floating-action-panel { padding: .5rem; }
+.floating-action-heading { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding-inline: .45rem 0; }
+.floating-action-heading button { width: 44px; min-height: 44px; padding: 0; font-size: 1.25rem; }
+.floating-action-group { display: grid; }
+.floating-action-group:empty { display: none; }
+.floating-action-group:not(:empty) ~ .floating-action-group:not(:empty) {
+  margin-top: .25rem;
+  padding-top: .25rem;
+  border-top: 1px solid var(--divider);
+}
+.floating-action-slot { display: contents; }
+.floating-action-slot > :is(button, a) {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  min-height: 44px;
+  padding: .35rem .55rem;
+  border-color: transparent;
+  text-align: left;
+}
+.floating-action-slot .floating-action-icon { display: block; flex: none; width: 1.15rem; height: 1.15rem; }
 .lichess-analysis-link { text-decoration: none; }
 button.primary { background: var(--primary); border-color: var(--primary); color: white; }
 button.selected { background: var(--selected); }
@@ -388,6 +445,11 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
     padding: .2rem .5rem;
   }
   .study-main .study-detail :is(input, select, textarea) { font-size: 1rem; }
+  .study-main .controls:empty,
+  .study-main .study-queue-summary > div:empty { display: none; }
+  .study-main:has(~ .floating-actions .floating-action-group:not(:empty)) .study-detail {
+    padding-bottom: calc(var(--floating-action-bottom) + var(--floating-action-size));
+  }
 }
 
 @media (orientation: landscape) and (540px <= width <= 760px) and (max-height: 500px),
@@ -397,6 +459,10 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
     grid-template-rows: minmax(0, 1fr);
   }
   .study-main .study-board { width: min(100%, 570px, 100cqh); }
+  .study-main:has(~ .floating-actions .floating-action-group:not(:empty)) .study-board {
+    width: min(100cqh, calc(100% - var(--floating-action-left) - var(--floating-action-size)));
+    margin-inline: auto 0;
+  }
 }
 
 @media (max-width: 360px) and (max-height: 640px) {
