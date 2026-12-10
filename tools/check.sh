@@ -50,6 +50,8 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::unavailable_opening_work_leaves_personal_backlogs_available
     check_boundary preview_tests::study_next_serves_personal_tactics_when_opening_witness_is_unavailable
     check_boundary review::tests::unavailable_group_member_keeps_the_first_opening_issuable
+    check_boundary review::tests::next_recovers_from_stale_game_and_failed_single_opening
+    check_boundary review::tests::next_recovers_from_stale_game_and_failed_grouped_opening
     check_boundary daily_store::tests::saturated_pending_counts_report_lower_bounds_without_scanning_the_suffix
     check_boundary daily_store::order::tests::bounded_window_refills_without_returning_false_empty
     check_boundary daily_store::order::tests::worker_stops_reserving_an_unchanged_deferred_order
