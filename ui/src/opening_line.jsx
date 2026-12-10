@@ -9,6 +9,7 @@ import {
 } from "./answer-journal.js";
 import { ChessBoard, play, useBoardPlayback } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
+import { ActionMenuButton } from "./floating_actions.jsx";
 import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
 import { openingPause } from "./opening_playback.js";
 import { moveCue } from "./sounds.js";
@@ -321,6 +322,7 @@ function useOpeningLabel(dataset, run, overlay, issuedValue) {
 
 export function OpeningLineBoard({
   card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, isHandoff, cardActions, children,
+  pauseContinuation,
 }) {
   const line = card.opening;
   const auto = useRef(null);
@@ -352,14 +354,14 @@ export function OpeningLineBoard({
     if (held) sounds.cancel();
   }, [held, sounds]);
   useEffect(() => {
-    if ((line.phase !== "accepted" && !replay) || blocked || held || moving ||
+    if ((line.phase !== "accepted" && !replay) || blocked || held || moving || pauseContinuation ||
         auto.current === line.revision) return;
     auto.current = line.revision;
     send({ kind: replay ? "replay" : "advance" });
-  }, [line, replay, held, blocked, moving, send]);
+  }, [line, replay, held, blocked, moving, send, pauseContinuation]);
 
   const complete = line.phase === "complete";
-  const completionReady = complete && !blocked && !held && !moving;
+  const completionReady = complete && !blocked && !held && !moving && !pauseContinuation;
   const leaveCompleted = useEffectEvent(revision => {
     if (!completionReady || document.hidden || line.revision !== revision || auto.current === revision) return;
     auto.current = revision;
@@ -404,9 +406,13 @@ export function OpeningLineBoard({
     locked={locked} badges={badges}
     shapes={shapes}
     onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
-  const leave = <button ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}
-    disabled={blocked || held || animating || motion.queued}
-    onClick={() => send({ kind: "leave" })}>{changed ? "Next card" : "Leave line"}</button>;
+  const leaveProps = {
+    disabled: blocked || held || animating || motion.queued,
+    onClick: () => send({ kind: "leave" }),
+  };
+  const leave = changed
+    ? <button ref={nextButton} aria-keyshortcuts="Space" {...leaveProps}>Next card</button>
+    : <ActionMenuButton group="exercise" {...leaveProps}>Leave line</ActionMenuButton>;
   const context = <div className="opening-board-heading">
     <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>
     <span className="study-side">Play as {card.color === "black" ? "Black" : "White"}</span>
@@ -448,7 +454,8 @@ export function OpeningLineBoard({
         {blind && <p>Reveal shows the saved move and marks this move for review.</p>}
         {changed && <p role="status">Opening work changed. Continue to the next card.</p>}
         <div className="controls">
-          {blind && <button disabled={locked} onClick={() => send({ kind: "reveal" })}>Reveal answer</button>}
+          {blind && <ActionMenuButton group="exercise" icon="reveal" disabled={locked}
+            onClick={() => send({ kind: "reveal" })}>Reveal answer</ActionMenuButton>}
           {leave}
         </div>
       </>}

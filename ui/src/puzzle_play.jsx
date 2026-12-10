@@ -4,6 +4,7 @@ import { useSuccessContinuation } from "./success_continuation.js";
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { ExerciseLayout } from "./exercise_layout.jsx";
+import { ActionMenuButton } from "./floating_actions.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { commandAttempt } from "./api.js";
 import { MoveSteps, stepBoard, ChessBoard, play, position } from "./board.jsx";
@@ -198,7 +199,10 @@ export async function recoverPuzzleActions(scope, {
   return false;
 }
 
-export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved, onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, cardActions }) {
+export function PuzzleBoard({
+  tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved,
+  onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, pauseContinuation, cardActions,
+}) {
   const [delivery, setDelivery] = useState(null);
   const inFlight = useRef(null);
   const mounted = useRef(false);
@@ -282,7 +286,7 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
   const solved = onSolved && view.result?.rating === "Good";
   const setCursor = cursor => setReview({ decision, cursor });
   useSuccessContinuation(solved ? JSON.stringify([view.dataset, view.play, view.step]) : null,
-    blocked || pending || Boolean(issue) || holdContinuation || cursor !== null, onSolved);
+    blocked || pending || Boolean(issue) || holdContinuation || pauseContinuation || cursor !== null, onSolved);
   // The receipt remains at the failed decision. Only its presentation applies
   // the shown answer; rendering or resuming this result never submits a move.
   const failed = view.result?.rating === "Again";
@@ -319,11 +323,12 @@ export function PuzzleBoard({ tacticFeedback, view, scope, sounds, onView, onRef
       ? <ExerciseFeedback fen={answerFen} answers={answers} rating={view.result.rating}>
         {continuation}
         {view.solution.moves.length > 1 && cursor === null &&
-          <button onClick={() => setCursor(displayedIndex)}>Review solution</button>}
+          <ActionMenuButton group="exercise" onClick={() => setCursor(displayedIndex)}>Review solution</ActionMenuButton>}
         {retryControl}
       </ExerciseFeedback>
       : <div className="controls">
-        <button disabled={blocked || pending || Boolean(issue)} onClick={() => move(null)}>Reveal answer</button>
+        <ActionMenuButton group="exercise" icon="reveal" disabled={blocked || pending || Boolean(issue)}
+          onClick={() => move(null)}>Reveal answer</ActionMenuButton>
         {retryControl}
       </div>}
     {reviewMove && <div className="controls" aria-label="Solution review">
