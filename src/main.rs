@@ -4430,8 +4430,12 @@ mod preview_tests {
                     axum::serve(listener, router(root.path(), port, app)).into_future(),
                 );
                 let result = async {
-                    let mut optional = Vec::new();
-                    for reader in [Reader::OpeningHandoff, Reader::CoverageApplyReceipt] {
+                    let mut occupied = Vec::new();
+                    for reader in [
+                        Reader::OpeningHandoff, Reader::CoverageApplyReceipt,
+                        Reader::TacticForEdit, Reader::OpeningForEdit,
+                        Reader::OpeningBrowserConflict, Reader::OpeningBrowserAnchor,
+                    ] {
                         let (started, running) = oneshot::channel();
                         let (release, held) = oneshot::channel::<()>();
                         let database = database.clone();
@@ -4446,7 +4450,7 @@ mod preview_tests {
                             optional_read::encode,
                         ));
                         tokio::time::timeout(Duration::from_secs(1), running).await??;
-                        optional.push((release, task));
+                        occupied.push((release, task));
                     }
                     let http = reqwest::Client::builder()
                         .timeout(Duration::from_secs(3))
@@ -4454,35 +4458,33 @@ mod preview_tests {
                     let origin = format!("http://127.0.0.1:{port}");
                     let get = |path: &str| http.get(format!("{origin}/api/{path}")).send();
 
-                    // The duplicate is allowed to wait behind the physical route.
-                    let held = Reader::Repertoires.slot().try_acquire()?;
-                    let first = tokio::spawn(get("openings/repertoires"));
-                    let second = tokio::spawn(get("openings/repertoires"));
+                    let queued: Vec<_> = [
+                        "openings/repertoires", "tactics/capture-context", "games", "tactics/packs",
+                        "games/jobs", "settings/new-openings", "study/counts", "settings",
+                    ].into_iter().map(|path| tokio::spawn(get(path))).collect();
                     tokio::time::timeout(Duration::from_millis(500), async {
-                        while Reader::Repertoires.admitted_deliveries() != 2 {
+                        while !Reader::primary_queue_full() {
                             tokio::task::yield_now().await;
                         }
                     })
                     .await
-                    .context("both HTTP repertoire requests must be admitted")?;
-                    let excess = get("openings/repertoires").await?;
-                    assert_eq!(excess.status(), StatusCode::SERVICE_UNAVAILABLE);
-                    assert!(excess.headers()["x-tempo-read-diagnostic"].to_str()?.contains("reason=admission_refused"));
-                    drop(held);
+                    .context("the eight HTTP requests must occupy the primary queue")?;
+                    let duplicate = get("openings/repertoires").await?;
+                    assert_eq!(duplicate.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert!(duplicate.headers()["x-tempo-read-diagnostic"].to_str()?.contains("reason=admission_refused"));
+                    let overflow = get("tactics").await?;
+                    assert_eq!(overflow.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert!(overflow.headers()["x-tempo-read-diagnostic"].to_str()?.contains("reason=queue_full"));
 
-                    let (study, context, capture, archive) = tokio::join!(
-                        get("study"), get("context"), get("tactics/capture-context"), get("games"),
-                    );
+                    let (study, context) = tokio::join!(get("study"), get("context"));
                     assert_eq!(study?.error_for_status()?.json::<Value>().await?, Value::Null);
                     assert_eq!(context?.error_for_status()?.json::<Value>().await?, json!({"dataset":dataset}));
-                    assert_eq!(capture?.error_for_status()?.json::<Value>().await?, json!({"dataset":dataset}));
-                    archive?.error_for_status()?;
-                    for delivery in [first, second] {
-                        assert_eq!(delivery.await??.error_for_status()?.json::<Value>().await?, json!([]));
-                    }
-                    for (release, task) in optional {
+                    for (release, task) in occupied {
                         let _ = release.send(());
                         task.await??;
+                    }
+                    for delivery in queued {
+                        delivery.await??.error_for_status()?;
                     }
 
                     Database::open(&database)?.execute("DELETE FROM metadata", [])?;

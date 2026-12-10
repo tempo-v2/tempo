@@ -102,6 +102,7 @@ pub enum Reader {
 const LANES: usize = Reader::OpeningPatterns as usize + 1;
 static SLOTS: [Semaphore; LANES] = [const { Semaphore::const_new(1) }; LANES];
 static DELIVERIES: [Semaphore; LANES] = [const { Semaphore::const_new(2) }; LANES];
+static WAITING_ROUTES: [Semaphore; LANES] = [const { Semaphore::const_new(1) }; LANES];
 
 struct ReadExecutor {
     runtime: tokio::runtime::Runtime,
@@ -158,6 +159,7 @@ impl Reader {
             | OpeningSettings
             | CoverageGaps
             | RepertoireChoice
+            | VariantList
             | CaptureContext
             | BookMissSettings
             | GameSyncSettings
@@ -191,8 +193,8 @@ impl Reader {
     }
 
     #[cfg(test)]
-    pub(super) fn admitted_deliveries(self) -> usize {
-        2 - DELIVERIES[self as usize].available_permits()
+    pub(super) fn primary_queue_full() -> bool {
+        INTERACTIVE_READS.waiting.available_permits() == 0
     }
 
     fn hides_read_errors(self) -> bool {
@@ -431,6 +433,9 @@ impl Admission {
             (Some(route), Ok(worker)) => return Ok((route, worker)),
             (route, _) => route,
         };
+        let _route_waiter = WAITING_ROUTES[self.reader as usize]
+            .try_acquire()
+            .map_err(|_| Self::refused(&self.trace, "admission_refused", true))?;
         let _waiting = executor
             .waiting
             .try_acquire()

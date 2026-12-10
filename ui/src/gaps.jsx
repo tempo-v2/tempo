@@ -153,14 +153,16 @@ function keepReportFreshness(report, observed) {
 }
 
 // A retained selection and an explicit append may address the same Coverage page.
-function subscribeGapPage(requests, view, id, offset) {
-  const key = JSON.stringify([view, offset]);
+function subscribeGapPage(requests, dataset, view, id, offset) {
+  const key = JSON.stringify([dataset, view, offset]);
   let request = requests.get(key);
   if (!request || request.controller.signal.aborted) {
     const controller = new AbortController();
     const result = readViewWithRetry("coverage/" + id + "/gaps?offset=" + offset, controller.signal)
       .then(page => {
-        if (page?.id !== id || !Array.isArray(page.gaps)) throw new Error("The gap page was incomplete.");
+        if (page?.id !== id || page.dataset !== dataset || !Array.isArray(page.gaps)) {
+          throw new Error("The gap page does not match this Coverage report.");
+        }
         return page;
       }).finally(() => {
         if (requests.get(key)?.controller === controller) requests.delete(key);
@@ -365,6 +367,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
   const selectedVariant = draft.variantDataset === variantSave.dataset
     ? variantChoices.rows.find(row => row.id === draft.variant) : null;
   const selectedId = selectedVariant?.id;
+  const variantPending = draft.variant && draft.variantDataset === dataset && !selectedId && !variantChoices.confirmed;
   const canRetryReport = !report?.scan.variant || Boolean(
     reportDataset === variantSave.dataset && book?.id === report.scan.repertoire && book?.color === report.scan.color
     && variantChoices.rows.some(row => row.id === report.scan.variant),
@@ -395,7 +398,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     const offset = Math.floor(gapIndex / 30) * 30;
     const generation = reportGeneration.current;
     return visibleRead(async signal => {
-      const request = subscribeGapPage(gapPages.current, reportView, requestedReport, offset);
+      const request = subscribeGapPage(gapPages.current, dataset, reportView, requestedReport, offset);
       const release = request.release;
       signal.addEventListener("abort", release, { once: true });
       try {
@@ -412,7 +415,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
         if (!signal.aborted) release();
       }
     });
-  }, [reload, requestedReport, reportView, gapIndex, needsGapPage]);
+  }, [dataset, reload, requestedReport, reportView, gapIndex, needsGapPage]);
   const reportId = report?.id;
   useEffect(() => {
     if (!reportId || report.scan.variant) return;
@@ -749,7 +752,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     const offset = gaps.length;
     const view = viewIdentity(currentDraft());
     const generation = reportGeneration.current;
-    const request = subscribeGapPage(gapPages.current, view, id, offset);
+    const request = subscribeGapPage(gapPages.current, dataset, view, id, offset);
     appendRequest.current = request;
     setAppendState({ view, offset, busy: true });
     try {
@@ -803,13 +806,15 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
       </button>}
       {book && <VariantPicker dataset={variantSave.dataset} retryContext={variantSave.retryContext} key={repertoireKey(book)} book={book} choices={variantChoices} variant={selectedId}
         onSelect={variant => {setShowOverride(false);update({variant,variantDataset:variantSave.dataset});}} />}
-      {book && draft.variant && !selectedId && <p role="status">The saved variant is unavailable. Scans use the base repertoire.</p>}
+      {book && draft.variant && !selectedId && <p role="status">{variantPending
+        ? "Waiting to confirm the saved variant."
+        : "The saved variant is unavailable. Scans use the base repertoire."}</p>}
       {book && selectedId && <button type="button" onClick={() => setShowOverride(value => !value)}>
         {showOverride ? "Close variant editor" : "Edit variant"}
       </button>}
       <label>Starting line (PGN) <input disabled={locked} placeholder="1. e4 e5 2. Nf3 Nc6 3. Bc4" value={draft.line??""} onChange={e=>update({line:e.target.value})}/></label>
       <label>Through my move <input disabled={locked} type="number" min="1" max="100" value={draft.through??10} onChange={e=>update({through:e.target.value})}/></label>
-      <button disabled={locked || !book} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button></fieldset>
+      <button disabled={locked || !book || Boolean(variantPending)} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button></fieldset>
     {showOverride && book && selectedId && <React.Fragment key={variantChoices.scope + ":" + selectedId + ":" + variantEditRevision}>
       <VariantReplacements address={{ base:book.id,color:book.color,variant:selectedId }}
         saveBlocked={variantSaveBlocked} dataset={variantSave.dataset} save={variantSave.save} />

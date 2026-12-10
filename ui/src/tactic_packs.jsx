@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { readViewWithRetry } from "./api.js";
+import { readViewWithRetry, visibleRead } from "./api.js";
 import { ChessBoard, position } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { hasPendingPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
@@ -307,7 +307,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
       setIndexIssue({
         message: error.message,
         selectedFirstPlay,
-        retry: () => restoreCatalog(savedPackSession(), signal),
+        retry: () => restoreCatalog(savedPackSession(), manualReads.current.signal),
       });
       return;
     }
@@ -322,12 +322,19 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   useEffect(() => {
     mounted.current = true;
     const initialSession = savedPackSession();
-    const catalogRequest = new AbortController();
+    let catalogRequest = new AbortController();
     manualReads.current = catalogRequest;
+    let catalogNeedsLoad = true;
     let contextRequest = new AbortController();
     const visible = () => mounted.current && !document.hidden && !covered.current;
     restoringSelection.current = Number.isSafeInteger(initialSession?.band);
-    void restoreCatalog(initialSession, catalogRequest.signal, true);
+    function loadVisibleCatalog(retryOnce) {
+      const request = catalogRequest;
+      catalogNeedsLoad = true;
+      void restoreCatalog(savedPackSession(), request.signal, retryOnce).finally(() => {
+        if (!request.signal.aborted) catalogNeedsLoad = false;
+      });
+    }
 
     let contextRead;
     function readContext() {
@@ -341,7 +348,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         if (catalogBasis.current && catalogBasis.current.dataset !== dataset) {
           catalogBasis.current = null;
           setIndex(null); setSelected(null); setPacks(null); setRestoredPack(null); setMorePacks(false); setMembers(null);
-          void restoreCatalog(savedPackSession(), catalogRequest.signal);
+          loadVisibleCatalog(false);
         }
         return dataset;
       }).finally(() => { if (contextRequest === request) contextRead = null; });
@@ -718,6 +725,9 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         clearTimeout(timer);
         timer = undefined;
         recoveryRequest.current?.abort();
+        catalogRequest.abort();
+        catalogRequest = new AbortController();
+        manualReads.current = catalogRequest;
         contextRequest.abort();
         contextRequest = new AbortController();
         contextRead = null;
@@ -728,6 +738,7 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
         startRequest.current = null;
         return;
       }
+      if (catalogNeedsLoad) loadVisibleCatalog(true);
       // A completed pass is a snapshot of the work it saw. Other tabs may
       // have since added an earlier journal key.
       if (complete || sweep?.deferred) sweep = undefined;
@@ -790,48 +801,46 @@ export function TacticPacks({ sounds, overlayOpen = false }) {
   }, []);
   useEffect(() => {
     if (!index?.revision || playing || !index.themes.some(({ key }) => key === theme)) return;
-    const request = new AbortController();
-    setPacksIssue("");
-    async function load() {
-      const next = await readViewWithRetry(`${packsUrl}/${encodeURIComponent(theme)}`, request.signal);
-      if (next.revision !== index.revision) { await readIndex(request.signal); return; }
-      const last = next.packs.at(-1)?.band;
-      setPacks((old) => [...next.packs, ...(old ?? []).filter((pack) => pack.band > last)]);
-      if (!packs || packs.length <= 50) setMorePacks(next.packs.length === 50);
-      // A restored selection can sit outside the contiguous pages. Keep the
-      // addressed row separate so More packs still visits every intervening band.
-      if (selected !== null && next.packs.length === 50 && selected > last &&
-          !packs?.some(pack => pack.band === selected)) {
-        const addressed = await readViewWithRetry(`${packsUrl}/${encodeURIComponent(theme)}?after=${selected - 1}`, request.signal);
-        if (addressed.revision !== index.revision) { await readIndex(request.signal); return; }
-        setRestoredPack(addressed.packs.find(pack => pack.band === selected) ?? null);
+    return visibleRead(async signal => {
+      setPacksIssue("");
+      try {
+        const next = await readViewWithRetry(`${packsUrl}/${encodeURIComponent(theme)}`, signal);
+        if (next.revision !== index.revision) { await readIndex(signal); return; }
+        const last = next.packs.at(-1)?.band;
+        setPacks((old) => [...next.packs, ...(old ?? []).filter((pack) => pack.band > last)]);
+        if (!packs || packs.length <= 50) setMorePacks(next.packs.length === 50);
+        // A restored selection can sit outside the contiguous pages. Keep the
+        // addressed row separate so More packs still visits every intervening band.
+        if (selected !== null && next.packs.length === 50 && selected > last &&
+            !packs?.some(pack => pack.band === selected)) {
+          const addressed = await readViewWithRetry(`${packsUrl}/${encodeURIComponent(theme)}?after=${selected - 1}`, signal);
+          if (addressed.revision !== index.revision) { await readIndex(signal); return; }
+          setRestoredPack(addressed.packs.find(pack => pack.band === selected) ?? null);
+        }
+        await readPending(0, signal);
+      } catch (error) {
+        if (!signal.aborted) setPacksIssue(error.message);
       }
-      await readPending(0, request.signal);
-    }
-    load().catch((error) => {
-      if (!request.signal.aborted) setPacksIssue(error.message);
     });
-    return () => request.abort();
   }, [index, theme, refresh, retryPacks, playing]);
   useEffect(() => {
     if (selected === null || (playing && members) || !index?.revision) return;
-    const request = new AbortController();
-    setMembersIssue("");
-    async function load() {
-      const reply = await readViewWithRetry(`${packsUrl}/${encodeURIComponent(theme)}/${selected}`, request.signal);
-      if (reply.revision !== index.revision) { await readIndex(request.signal); return; }
-      const current = currentView.current;
-      if (current && !reply.puzzles.some(member => member.puzzle === current.puzzle)) {
-        setSelected(null);
-        remember(current.play, null);
-        return;
+    return visibleRead(async signal => {
+      setMembersIssue("");
+      try {
+        const reply = await readViewWithRetry(`${packsUrl}/${encodeURIComponent(theme)}/${selected}`, signal);
+        if (reply.revision !== index.revision) { await readIndex(signal); return; }
+        const current = currentView.current;
+        if (current && !reply.puzzles.some(member => member.puzzle === current.puzzle)) {
+          setSelected(null);
+          remember(current.play, null);
+          return;
+        }
+        setMembers(reply.puzzles);
+      } catch (error) {
+        if (!signal.aborted) setMembersIssue(error.message);
       }
-      setMembers(reply.puzzles);
-    }
-    load().catch((error) => {
-      if (!request.signal.aborted) setMembersIssue(error.message);
     });
-    return () => request.abort();
   }, [selected, theme, index, refresh, retryMembers, playing]);
   useEffect(() => {
     if (playing || !returnFocus.current || (selected !== null && !expandedHeader.current && !packsIssue)) return;

@@ -98,7 +98,8 @@ export async function retryView(deliver, signal) {
     return await deliver();
   } catch (error) {
     const unavailable = error.status === 503 && error.code === "view_unavailable";
-    if (signal?.aborted || (!unavailable && error.name !== "TimeoutError")) throw error;
+    if (signal?.aborted || globalThis.document?.hidden ||
+        (!unavailable && error.name !== "TimeoutError")) throw error;
   }
   signal?.throwIfAborted();
   await new Promise(resolve => {
@@ -111,6 +112,7 @@ export async function retryView(deliver, signal) {
     signal?.addEventListener("abort", finish, { once: true });
   });
   signal?.throwIfAborted();
+  if (globalThis.document?.hidden) throw new DOMException("View is hidden.", "AbortError");
   return deliver();
 }
 

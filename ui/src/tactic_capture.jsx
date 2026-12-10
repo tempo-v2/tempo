@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { api, AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, readViewWithRetry } from "./api.js";
+import { api, AUTHORING_ATTEMPT_MS, commandAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { ToastOutlet, useNotifications } from "./notifications.jsx";
 import {
   editableTacticCapture, pendingTacticCapture, resolveTacticCapture, saveEditableTacticCapture, saveTacticCapture,
@@ -67,38 +67,33 @@ export function TacticCapture({ onSaved, onViewSaved, onClose }) {
     if (!settingsLocked && !reading) editor.current?.focus({ preventScroll: true });
   }, [focus, settingsLocked, reading]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    async function load() {
-      setLoadError("");
-      try {
-        const { dataset } = await readViewWithRetry("tactics/capture-context", controller.signal);
-        const command = await pendingTacticCapture(dataset);
-        const editable = command ? null : await editableTacticCapture(dataset);
-        if (controller.signal.aborted) return;
-        setDataset(dataset);
-        const draft = command?.input ?? editable?.input;
-        if (draft) {
-          setPending(command ?? null);
-          setInput(draft.pgn ?? draft.id);
-          setName(draft.name ?? "");
-          setUrl(draft.puzzle_url ?? "");
-          setFormatChoice(draft.format ?? null);
-          setSetupChoice(draft.first_move_is_setup ?? null);
-          if (editable) {
-            retainsDraft.current = true;
-            setError(editable.message);
-            setVerification(editable.verification);
-            if (editable.verification) optionsPanel.current.open = true;
-          }
+  useEffect(() => visibleRead(async signal => {
+    setLoadError("");
+    try {
+      const { dataset } = await readViewWithRetry("tactics/capture-context", signal);
+      const command = await pendingTacticCapture(dataset);
+      const editable = command ? null : await editableTacticCapture(dataset);
+      if (signal.aborted) return;
+      setDataset(dataset);
+      const draft = command?.input ?? editable?.input;
+      if (draft) {
+        setPending(command ?? null);
+        setInput(draft.pgn ?? draft.id);
+        setName(draft.name ?? "");
+        setUrl(draft.puzzle_url ?? "");
+        setFormatChoice(draft.format ?? null);
+        setSetupChoice(draft.first_move_is_setup ?? null);
+        if (editable) {
+          retainsDraft.current = true;
+          setError(editable.message);
+          setVerification(editable.verification);
+          if (editable.verification) optionsPanel.current.open = true;
         }
-      } catch (failure) {
-        if (!controller.signal.aborted) setLoadError(failure.message);
       }
+    } catch (failure) {
+      if (!signal.aborted) setLoadError(failure.message);
     }
-    void load();
-    return () => controller.abort();
-  }, [loadRetry]);
+  }), [loadRetry]);
 
   useEffect(() => {
     if (settingsLocked || !hasPgn || tooLarge) return;

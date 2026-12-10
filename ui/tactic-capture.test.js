@@ -24,12 +24,15 @@ test("Capture previews the server's inferred start and saves without a setup cho
     write: false,
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { get: () => hidden });
   window.HTMLElement.prototype.showModal = function () { this.setAttribute("open", ""); };
   window.HTMLElement.prototype.close = function () { this.removeAttribute("open"); };
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
   const root = createRoot(document.querySelector("main"));
   const pgn = "1. e4 e5 *";
   const saves = [];
+  let contexts = 0;
 
   try {
     const module = { exports: {} };
@@ -47,6 +50,7 @@ test("Capture previews the server's inferred start and saves without a setup cho
     t.mock.method(globalThis, "fetch", async (path, init) => {
       switch (path) {
         case "/api/tactics/capture-context":
+          if (++contexts === 1) return Response.json({ code: "view_unavailable" }, { status: 503 });
           return Response.json({ dataset: "capture-test" });
         case "/api/tactics/import-options":
           assert.deepEqual(JSON.parse(init.body), { pgn, puzzle_url: "", include_starts: true });
@@ -72,6 +76,15 @@ test("Capture previews the server's inferred start and saves without a setup cho
         onSaved: puzzle => views.push(puzzle),
       })));
     });
+    const show = value => act(async () => {
+      hidden = !value;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    await show(false);
+    await act(() => new Promise(resolve => setTimeout(resolve, 350)));
+    assert.equal(contexts, 1, "a hidden Capture dialog must not retry context");
+    await show(true);
+    assert.equal(contexts, 2, "resuming the dialog restarts its visible read");
     await act(() => new Promise(resolve => setTimeout(resolve, 250)));
 
     assert.match(document.querySelector(".puzzle-start-summary").textContent, /Black to move.*e4/);
