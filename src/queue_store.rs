@@ -473,7 +473,13 @@ pub(crate) use daily_store::order::DeferredHead;
 pub(crate) fn defer_opening_head(
     db: &Connection, card: &str, now: i64,
 ) -> Result<DeferredHead> {
-    daily_store::order::defer_route(db, &daily_store::day_at(now)?, card)
+    let day = daily_store::day_at(now)?;
+    let Some(entry) = valid_order_head(db, &day)?
+        .filter(|entry| entry.kind == "opening" && entry.card == card)
+    else {
+        return Ok(DeferredHead::Missing);
+    };
+    daily_store::order::defer_route(db, &day, &entry)
 }
 
 /// Select one actual target and acquire its lease atomically. Every source uses
@@ -516,7 +522,12 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
         anyhow::ensure!(prepared(db)?, Preparing);
         let key = daily_store::day_at(now)?;
         loop {
-            let Some(entry) = daily_store::order::head(db, &key)? else {
+            let head = if singleton.is_some() {
+                valid_order_head(db, &key)?
+            } else {
+                daily_store::order::head(db, &key)?
+            };
+            let Some(entry) = head else {
                 return Ok(None);
             };
             if let Some(card) = singleton {
@@ -838,6 +849,21 @@ fn game_offer_current(
     pass_member_current(db, day, member, false, pass.focus.as_deref())
 }
 
+// A stale optional offer can mask the ordinary head, including after a
+// hydration rollback restores the optional row. Check its addressed versions,
+// then discard and read behind at most one optional offer.
+fn valid_order_head(db: &Connection, day: &str) -> Result<Option<daily_store::order::Entry>> {
+    let head = daily_store::order::head(db, day)?;
+    if let Some(entry) = &head
+        && entry.ordinal == daily_store::order::GAME_ORDINAL
+        && !game_offer_current(db, day, entry)?
+    {
+        daily_store::order::discard_game_entry(db, entry)?;
+        return daily_store::order::head(db, day);
+    }
+    Ok(head)
+}
+
 pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Result<Option<i64>> {
     let day = daily_store::day_at(now)?;
     let Some((plan, cursor)) = db
@@ -860,22 +886,11 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     };
     // Only the first member has a lease. Every continuation must consume
     // the current published head, including passes saved by older releases.
-    let read_head = || match daily_store::order::head(db, &day) {
-        Err(error) if error.is::<Preparing>() => Ok(None),
-        result => result,
-    };
-    let mut head = read_head()?;
-    // The single optional entry can become stale without changing the ordinary
-    // order. Drop only that entry before comparing the retained member.
-    if let Some(entry) = &head
-        && entry.ordinal == daily_store::order::GAME_ORDINAL
-        && !game_offer_current(db, &day, entry)?
-    {
-        daily_store::order::discard_game_entry(db, entry)?;
-        head = read_head()?;
-    }
-    let Some(head) = head.filter(|entry| member.matches(entry)) else {
-        return Ok(None);
+    let head = match valid_order_head(db, &day) {
+        Ok(Some(entry)) if member.matches(&entry) => entry,
+        Ok(_) => return Ok(None),
+        Err(error) if error.is::<Preparing>() => return Ok(None),
+        Err(error) => return Err(error),
     };
     let Ok(current) = head.opening_pass.as_deref().map(serde_json::from_str::<opening_pass::Pass>)
         .transpose() else { return Ok(None) };

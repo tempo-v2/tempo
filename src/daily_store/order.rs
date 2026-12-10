@@ -142,23 +142,17 @@ pub(crate) enum DeferredHead {
     Preparing,
 }
 
-pub(crate) fn defer_route(db: &Connection, key: &str, card: &str) -> Result<DeferredHead> {
-    let Some(entry) = head(db, key)? else {
-        return Ok(DeferredHead::Missing);
-    };
-    if entry.kind != "opening" || entry.card != card {
-        return Ok(DeferredHead::Missing);
-    }
+pub(crate) fn defer_route(db: &Connection, key: &str, entry: &Entry) -> Result<DeferredHead> {
     if entry.ordinal == GAME_ORDINAL {
-        discard_game_entry(db, &entry)?;
+        discard_game_entry(db, entry)?;
         return Ok(DeferredHead::RetrySelection);
     }
     db.execute(
         "INSERT OR IGNORE INTO study_order_route_defer(day,card,availability,schedule,authoring)
          VALUES(?1,?2,?3,?4,(SELECT authoring FROM daily_clock))",
-        (key, card, entry.availability, entry.schedule),
+        (key, &entry.card, entry.availability, entry.schedule),
     )?;
-    invalidate_head(db, &entry)?;
+    invalidate_head(db, entry)?;
     Ok(DeferredHead::Preparing)
 }
 

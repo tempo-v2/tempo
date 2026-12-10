@@ -452,6 +452,98 @@ mod tests {
     }
 
     #[test]
+    fn next_recovers_from_stale_game_and_failed_single_opening() -> Result<()> {
+        next_after_stale_game_and_failed_opening(false)
+    }
+
+    #[test]
+    fn next_recovers_from_stale_game_and_failed_grouped_opening() -> Result<()> {
+        next_after_stale_game_and_failed_opening(true)
+    }
+
+    fn next_after_stale_game_and_failed_opening(grouped: bool) -> Result<()> {
+        use crate::{catalog, daily_store::{game_openings, opening_pass, order}, opening_catalog};
+        let directory = tempfile::tempdir()?;
+        let mut db = db::Database::init(&directory.path().join("next-opening-recovery.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let ordinary_pgn = if grouped { "1. e4 e5 2. Nf3 *" } else { "1. e4 *" };
+        for (name, pgn) in [("Ordinary opening", ordinary_pgn), ("Game opening", "1. d4 *")] {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: name.into(), color: "white".into(), start_at: 0,
+                route: chess::parse_gap_pgn(pgn)?.main,
+            }, None)?;
+        }
+        let root = chess::position("")?;
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+             VALUES('tactic','tactic','Independent tactic','white',?1,'tactic',json_array('c2c4'),1)",
+            [chess::fen(&root)],
+        )?;
+        let game_card: String = db.query_row(
+            "SELECT id FROM cards WHERE kind='opening' AND answers=json_array('d2d4')", [], |r| r.get(0),
+        )?;
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?2,?2+(answers<>json_array('e2e4'))
+             FROM active_cards WHERE kind='opening' AND id<>?1",
+            (&game_card, now - 86_400),
+        )?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0", [])?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_required_test_day(&mut db, now)?;
+        db.execute("UPDATE daily_day SET mix_balance=-1000000", [])?;
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        order::prepare_test(&mut db, now)?;
+
+        let day = daily_store::day_at(now)?;
+        let ordinary = order::head(&db, &day)?.context("prepared ordinary opening")?;
+        let pass: opening_pass::Pass = serde_json::from_str(ordinary.opening_pass.as_deref().context("authored pass")?)?;
+        assert_eq!(pass.members.len(), if grouped { 2 } else { 1 });
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM study_order_entry WHERE generation=?1 AND ordinal>?2 AND card='tactic')",
+            (ordinary.generation, ordinary.ordinal), |r| r.get::<_, bool>(0),
+        )?);
+        let epoch = opening_catalog::reply_epoch(&db, &game_card)?.context("game target reply epoch")?;
+        let route = opening_catalog::MissRoute {
+            line: db.query_row("SELECT id FROM openings WHERE name='Game opening'", [], |r| r.get(0))?,
+            root: chess::position_id(&root), moves: vec!["d2d4".into()],
+        };
+        let (goal, true) = game_openings::accept(&db, &game_card, epoch, &route)? else {
+            anyhow::bail!("fixture Game goal was not created");
+        };
+        game_openings::prepare_test(&mut db, now)?;
+        let optional = order::head(&db, &day)?.context("published Game offer")?;
+        assert_eq!((optional.generation, optional.ordinal, optional.card), (ordinary.generation, order::GAME_ORDINAL, game_card.clone()));
+        assert_eq!(game_openings::accept(&db, &game_card, epoch, &route)?, (goal, false));
+
+        // Preserve the published order while making its ordinary witness fail hydration.
+        for member in &pass.members {
+            db.execute("UPDATE cards SET fen='invalid' WHERE id=?1", [&member.card])?;
+        }
+        let next = || Next { after: None, dataset: None };
+        let result = next_at(&mut db, next(), now);
+        assert!(matches!(&result, Err(error) if error.is::<Preparing>()), "expected addressed recovery, got {}",
+            result.as_ref().err().map_or_else(|| "a Study view".into(), |error| format!("{error:#}")));
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM study_order_route_defer WHERE (day,card,availability,schedule)=(?1,?2,?3,?4))",
+            (&day, &ordinary.card, ordinary.availability, ordinary.schedule), |r| r.get::<_, bool>(0),
+        )?, "Next returned preparing without deferring the failed opening");
+        assert_eq!(db.query_row("SELECT count(*) FROM study_order_entry WHERE generation=?1 AND ordinal=-1", [ordinary.generation], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM attempts", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM queue_issued", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT selected FROM queue_state", [], |r| r.get::<_, i64>(0))?, 0);
+
+        order::prepare_test(&mut db, now)?;
+        let tactic = next_at(&mut db, next(), now)?.context("independent tactic after rebuilding order")?;
+        assert_eq!(tactic.kind, "tactic");
+        assert_eq!(study_store::test_attempt_card(&db, tactic.attempt)?, "tactic");
+        assert_eq!(db.query_row(
+            "SELECT state,game_generation FROM opening_priority WHERE id=?1", [goal],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )?, ("preparing".into(), 2));
+        Ok(())
+    }
+
+    #[test]
     fn issued_branch_finishes_only_at_its_payoff_and_replays() -> Result<()> {
         use crate::full_line::{Branch, PublishedExercise};
         use rusqlite::hooks::{AuthContext, Authorization};
