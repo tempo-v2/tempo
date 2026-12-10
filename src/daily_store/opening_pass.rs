@@ -27,9 +27,6 @@ pub(crate) struct Pass {
     pub focus: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exhausted_focus_repeat: bool,
-    /// Older issued passes may still contain nonconsecutive members.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ordered: bool,
 }
 
 impl Pass {
@@ -205,7 +202,6 @@ pub(super) async fn prepare_one(
                     balances: vec![entry.balance],
                     focus: focus_request,
                     exhausted_focus_repeat: focus.is_some(),
-                    ordered: true,
                 };
                 let reserved = serde_json::to_vec(&witness)?.len() + 24;
                 ensure!(reserved <= MAX_PASS_BYTES, Preparing);

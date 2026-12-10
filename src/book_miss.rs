@@ -1292,39 +1292,46 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn game_priority_replaces_an_unissued_ordinary_group_member() -> Result<()> {
         use crate::{daily_store, learning::Rating};
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("group.sqlite3");
-        let mut db = db::Database::init(&path)?;
-        let now = Utc::now().timestamp();
-        let cards = study_fixture(&mut db, now, 20)?;
-        for card in &cards[..2] {
-            crate::review::record_rating(&db, card, 1, None, Rating::Good, now - 86400, None)?;
+        for publish_before_advance in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("group.sqlite3");
+            let mut db = db::Database::init(&path)?;
+            let now = Utc::now().timestamp();
+            let cards = study_fixture(&mut db, now, 20)?;
+            for card in &cards[..2] {
+                crate::review::record_rating(&db, card, 1, None, Rating::Good, now - 86400, None)?;
+            }
+            db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&cards[0], now - 60))?;
+            db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&cards[1], now + 86400))?;
+            daily_store::prepare_test_day(&mut db, now)?;
+            db.execute("UPDATE daily_day SET mix_balance=-1000000", [])?;
+            db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+            daily_store::order::prepare_test(&mut db, now)?;
+            let parent = next_opening(&mut db, now)?;
+            assert_eq!(parent["opening"]["role"], "scheduled");
+            assert_eq!(
+                db.query_row("SELECT json_extract(plan,'$.members[1].card') FROM queue_opening_pass", [], |r| r.get::<_, String>(0))?,
+                cards[2],
+            );
+            // A retained pass from before ordered continuations has no marker.
+            db.execute("UPDATE queue_opening_pass SET plan=json_remove(plan,'$.ordered')", [])?;
+            let accepted = study_command(&mut db, now, &parent, json!({"kind":"play","movement":"e2e4"}))?;
+            imported_game(&db, now, "Bb5")?;
+            recover_forward(&path)?;
+            if publish_before_advance {
+                daily_store::prepare_test_day(&mut db, now)?;
+            }
+            let context = study_command(&mut db, now, &accepted, json!({"kind":"advance"}))?;
+            let displaced = play_parent(&mut db, now, &context, "g1f3", "recall")?;
+            assert_eq!(displaced["opening"]["phase"], "changed");
+            study_command(&mut db, now, &displaced, json!({"kind":"leave"}))?;
+            daily_store::prepare_test_day(&mut db, now)?;
+            let next = next_opening(&mut db, now)?;
+            assert_eq!(next["opening"]["role"], "replay");
+            assert_eq!(db.query_row("SELECT card_id FROM queue_issued", [], |r| r.get::<_, String>(0))?, cards[2]);
+            assert_eq!(db.query_row("SELECT count(*) FROM opening_game_lease", [], |r| r.get::<_, i64>(0))?, 1);
+            assert_eq!(db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get::<_, i64>(0))?, 0);
         }
-        db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&cards[0], now - 60))?;
-        db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&cards[1], now + 86400))?;
-        daily_store::prepare_test_day(&mut db, now)?;
-        db.execute("UPDATE daily_day SET mix_balance=-1000000", [])?;
-        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
-        daily_store::order::prepare_test(&mut db, now)?;
-        let parent = next_opening(&mut db, now)?;
-        assert_eq!(parent["opening"]["role"], "scheduled");
-        assert_eq!(
-            db.query_row("SELECT json_extract(plan,'$.members[1].card') FROM queue_opening_pass", [], |r| r.get::<_, String>(0))?,
-            cards[2],
-        );
-        let accepted = study_command(&mut db, now, &parent, json!({"kind":"play","movement":"e2e4"}))?;
-        imported_game(&db, now, "Bb5")?;
-        recover_forward(&path)?;
-        daily_store::prepare_test_day(&mut db, now)?;
-        let context = study_command(&mut db, now, &accepted, json!({"kind":"advance"}))?;
-        let displaced = play_parent(&mut db, now, &context, "g1f3", "recall")?;
-        assert_eq!(displaced["opening"]["phase"], "changed");
-        study_command(&mut db, now, &displaced, json!({"kind":"leave"}))?;
-        let next = next_opening(&mut db, now)?;
-        assert_eq!(next["opening"]["role"], "replay");
-        assert_eq!(db.query_row("SELECT card_id FROM queue_issued", [], |r| r.get::<_, String>(0))?, cards[2]);
-        assert_eq!(db.query_row("SELECT count(*) FROM opening_game_lease", [], |r| r.get::<_, i64>(0))?, 1);
-        assert_eq!(db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get::<_, i64>(0))?, 0);
         Ok(())
     }
 

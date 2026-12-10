@@ -309,7 +309,6 @@ impl Goal {
                                             balances: vec![None],
                                             focus,
                                             exhausted_focus_repeat: false,
-                                            ordered: true,
                                         })?),
                                     };
                                     let bytes = entry.opening_pass.as_ref().map_or(0, String::len);

@@ -797,40 +797,26 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     else {
         return Ok(None);
     };
+    // Only the first member has a lease. Every continuation must consume
+    // the current published head, including passes saved by older releases.
     let head = match daily_store::order::head(db, &day) {
-        Ok(Some(entry)) if member.matches(&entry) => {
-            let Ok(current) = entry.opening_pass.as_deref().map(serde_json::from_str::<opening_pass::Pass>)
-                .transpose() else { return Ok(None) };
-            let current_game = current.as_ref().and_then(|pass| pass.members.first())
-                .and_then(|member| member.game.as_ref());
-            if current_game != member.game.as_ref() {
-                return Ok(None);
-            }
-            Some(entry)
-        }
-        Ok(_) => None,
-        Err(error) if error.is::<Preparing>() => None,
+        Ok(Some(entry)) if member.matches(&entry) => entry,
+        Ok(_) => return Ok(None),
+        Err(error) if error.is::<Preparing>() => return Ok(None),
         Err(error) => return Err(error),
     };
-    if plan.ordered && head.is_none() {
-        // The member remains in Queue. A changed order can end this optional
-        // continuation without consuming the now differently ordered work.
+    let Ok(current) = head.opening_pass.as_deref().map(serde_json::from_str::<opening_pass::Pass>)
+        .transpose() else { return Ok(None) };
+    let current_game = current.as_ref().and_then(|pass| pass.members.first())
+        .and_then(|member| member.game.as_ref());
+    if current_game != member.game.as_ref() {
         return Ok(None);
     }
     let Some(selected) = issue_pass_member(db, &day, member, now, false, plan.focus.as_deref())?
     else {
         return Ok(None);
     };
-    if let Some(entry) = head {
-        daily_store::order::advance(db, &day, &entry)?;
-    } else {
-        // The retained pass can continue through its original addressed
-        // members even when a membership change invalidated the projection.
-        db.execute("UPDATE study_order_state SET basis=NULL WHERE singleton=1", [])?;
-        if let Some(balance) = plan.balances.get(cursor).copied().flatten() {
-            db.execute("UPDATE daily_day SET mix_balance=?2 WHERE day=?1", (&day, balance))?;
-        }
-    }
+    daily_store::order::advance(db, &day, &head)?;
     db.execute(
         "UPDATE queue_opening_pass SET cursor=cursor+1,work=?1 WHERE singleton=1",
         [selected.work],
