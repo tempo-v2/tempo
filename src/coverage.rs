@@ -834,6 +834,7 @@ mod tests {
             assert_eq!(body["model_superseded"], superseded);
             assert_eq!(body["stale"], false);
         }
+        let optional_reads = crate::optional_read::hold_optional_projections(&database).await?;
         let replay = order("old", accepted).await.map_err(|error| error.0)?;
         assert_eq!(replay["command"], accepted);
         let rejected = order("old", next)
@@ -864,6 +865,7 @@ mod tests {
         server.abort();
         assert_eq!(replay?.error_for_status()?.json::<Value>().await?, applied.0);
         assert_eq!(writer_changes(&app)?.wait().await?, before_replay);
+        drop(optional_reads);
         drop(held_apply);
 
         let draft = json!({"report":"old","gap":0,"pgn":"1. e4 e5 2. Nf3"});

@@ -54,6 +54,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   let pickerFailures = 0;
   let repertoireName = "Italian";
   let foreignPage = true;
+  let wrongScanReport = false;
   const gapPageReads = [];
   let saveReceipt = null;
   const saveDeliveries = [];
@@ -91,6 +92,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       return Response.json(report("old-report"));
     }
     if (path === "/api/coverage/b-report/gaps") return Response.json(report("b-report"));
+    if (path === "/api/coverage/new-report/gaps") return Response.json(report("b-report"));
     if (path === "/api/coverage/b-report/gaps?offset=30") {
       gapPageReads.push(dataset);
       return Response.json({ ...report("b-report"), gaps: [gap],
@@ -99,7 +101,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     if (path.endsWith("/studied")) return Response.json({ id: path.split("/")[3], studied: 0 });
     if (path === "/api/coverage") {
       scans.push(JSON.parse(request.body));
-      return Response.json({ id: "b-report" });
+      return Response.json({ id: wrongScanReport ? "new-report" : "b-report" });
     }
     if (path === "/api/coverage/save") {
       mutations.push(JSON.parse(request.body));
@@ -143,6 +145,12 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     await click("Retry loading repertoires");
     assert.match(document.querySelector("select").textContent, /Updated Italian/);
     assert.equal(values.get(journal + ":B"), draft);
+    wrongScanReport = true;
+    await click("Scan repertoire");
+    assert.equal(values.get(journal + ":B"), draft, "a wrong report ID cannot overwrite the current draft");
+    assert.match(document.body.textContent, /The gap page does not match this Coverage report/);
+    assert.match(document.body.textContent, /Maia/, "the current report survives an invalid replacement");
+    wrongScanReport = false;
     await click("Recover previous Coverage order");
     assert.equal(values.get(journal + ".apply"), predecessor, "a copied report cannot rebind the predecessor");
     assert.equal(button("Retry applying order"), undefined);

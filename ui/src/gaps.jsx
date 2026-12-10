@@ -152,6 +152,13 @@ function keepReportFreshness(report, observed) {
     : { ...report, stale, model_superseded };
 }
 
+function requireReportPage(page, id, dataset) {
+  if (page?.id !== id || page.dataset !== dataset || !Array.isArray(page.gaps)) {
+    throw new Error("The gap page does not match this Coverage report.");
+  }
+  return page;
+}
+
 // A retained selection and an explicit append may address the same Coverage page.
 function subscribeGapPage(requests, dataset, view, id, offset) {
   const key = JSON.stringify([dataset, view, offset]);
@@ -159,12 +166,7 @@ function subscribeGapPage(requests, dataset, view, id, offset) {
   if (!request || request.controller.signal.aborted) {
     const controller = new AbortController();
     const result = readViewWithRetry("coverage/" + id + "/gaps?offset=" + offset, controller.signal)
-      .then(page => {
-        if (page?.id !== id || page.dataset !== dataset || !Array.isArray(page.gaps)) {
-          throw new Error("The gap page does not match this Coverage report.");
-        }
-        return page;
-      }).finally(() => {
+      .then(page => requireReportPage(page, id, dataset)).finally(() => {
         if (requests.get(key)?.controller === controller) requests.delete(key);
       });
     request = { view, controller, result, consumers: 0 };
@@ -383,8 +385,8 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
       try {
         const result = await readViewWithRetry("coverage/" + requestedReport + "/gaps", signal);
         if (!signal.aborted && reportOf(currentDraft()) === requestedReport) {
-          if (result?.dataset !== dataset) throw new Error("The Coverage profile changed. Reconnect before loading this report.");
-          setReport(current => keepReportFreshness(result, current));
+          const page = requireReportPage(result, requestedReport, dataset);
+          setReport(current => keepReportFreshness(page, current));
           setReportDataset(variantSave.dataset);
         }
       } catch (error) {
@@ -465,8 +467,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     try {
       const { id } = await disposableAttempt("coverage", { ...baseRequest, ...(confirmedVariant ? { variant } : {}), dataset },
         signal, AUTHORING_ATTEMPT_MS);
-      const next = await readViewWithRetry("coverage/" + id + "/gaps", signal);
-      if (next?.dataset !== dataset) throw new Error("The Coverage profile changed. Reconnect before scanning.");
+      const next = requireReportPage(await readViewWithRetry("coverage/" + id + "/gaps", signal), id, dataset);
       signal.throwIfAborted();
       if (scanOwner.current?.controller !== controller || localStorage.getItem(storage) !== scanDraft ||
           localStorage.getItem(acknowledgementKey(storage, "save")) !== acceptedSave ||

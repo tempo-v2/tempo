@@ -130,6 +130,8 @@ static INTERACTIVE_READS: LazyLock<ReadExecutor> =
     LazyLock::new(|| ReadExecutor::new("tempo-read-interactive", 4, 8));
 static OPTIONAL_READS: LazyLock<ReadExecutor> =
     LazyLock::new(|| ReadExecutor::new("tempo-read-optional", 2, 0));
+static COMMAND_READS: LazyLock<ReadExecutor> =
+    LazyLock::new(|| ReadExecutor::new("tempo-read-command", 2, 0));
 
 pub(crate) async fn drain() {
     // HTTP delivery and background admission have already stopped.
@@ -144,6 +146,16 @@ impl Reader {
         use Reader::*;
         match self {
             CurrentStudy | ApplicationContext => &STUDY_READS,
+            Coverage
+            | CoverageApplyReceipt
+            | VariantSave
+            | RepertoireReviewSave
+            | OpeningBrowserSaveReceipt
+            | OpeningEditStatus
+            | OpeningMissReceipt
+            | OpeningHandoff
+            | StudyAddition
+            | CaptureReceipt => &COMMAND_READS,
             Counts
             | GamesStatus
             | Repertoires
@@ -176,7 +188,8 @@ impl Reader {
     }
 
     fn is_interactive(self) -> bool {
-        !std::ptr::eq(self.executor(), &OPTIONAL_READS)
+        let executor = self.executor();
+        std::ptr::eq(executor, &STUDY_READS) || std::ptr::eq(executor, &INTERACTIVE_READS)
     }
 
     pub(crate) fn deadline(self) -> Instant {
@@ -317,7 +330,7 @@ struct ReadTrace {
 
 impl ReadTrace {
     fn new(reader: Reader) -> Option<Arc<Self>> {
-        reader.is_interactive().then(|| {
+        (!std::ptr::eq(reader.executor(), &OPTIONAL_READS)).then(|| {
             Arc::new(Self {
                 reader,
                 started: Instant::now(),
@@ -615,6 +628,32 @@ async fn run_before<T: Send + 'static>(
         .await
         .map_err(|_| Unavailable)?
         .map_err(|_| Unavailable)?
+}
+
+#[cfg(test)]
+pub(crate) async fn hold_optional_projections(
+    database: &std::path::Path,
+) -> Result<Vec<tokio::sync::oneshot::Sender<()>>> {
+    let mut releases = Vec::new();
+    for reader in [Reader::OpeningLabel, Reader::CoverageStudied] {
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        tokio::spawn(project_before(
+            reader,
+            database.to_owned(),
+            Instant::now() + Duration::from_secs(6),
+            VM_BUDGET,
+            move |_, _| {
+                let _ = started.send(());
+                let _ = held.blocking_recv();
+                Ok(())
+            },
+            |value, _, _| Ok(value),
+        ));
+        tokio::time::timeout(Duration::from_secs(1), running).await??;
+        releases.push(release);
+    }
+    Ok(releases)
 }
 
 #[cfg(test)]

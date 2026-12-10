@@ -4432,7 +4432,7 @@ mod preview_tests {
                 let result = async {
                     let mut occupied = Vec::new();
                     for reader in [
-                        Reader::OpeningHandoff, Reader::CoverageApplyReceipt,
+                        Reader::OpeningLabel, Reader::CoverageStudied,
                         Reader::TacticForEdit, Reader::OpeningForEdit,
                         Reader::OpeningBrowserConflict, Reader::OpeningBrowserAnchor,
                     ] {
