@@ -152,8 +152,8 @@ impl Database {
         db.execute_batch(
             "CREATE TEMP VIEW opening_game_goals AS
                SELECT NULL AS id,NULL AS target,NULL AS reply_epoch,NULL AS game_generation,
-                      NULL AS game_prefix WHERE 0;
-             CREATE TEMP TABLE opening_game_lease(work INTEGER PRIMARY KEY,goal INTEGER,
+                      NULL AS game_prefix,NULL AS game_after WHERE 0;
+             CREATE TEMP TABLE opening_game_lease(singleton INTEGER PRIMARY KEY,work INTEGER,goal INTEGER,
                  generation INTEGER,introduction INTEGER);
              CREATE TEMP TABLE study_order_game_scan(singleton INTEGER PRIMARY KEY,day TEXT,
                  revision INTEGER,after_goal INTEGER);",

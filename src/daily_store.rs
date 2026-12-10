@@ -3038,14 +3038,14 @@ mod tests {
             // Catalog reply payloads at 16 KiB each under CAPTURE_BYTES.
             // The prepared order may include the one verified Game opening
             // offer. Its owner is Queue and its route and reply are Catalog facts.
-            (Lane::Due | Lane::Order, false, "opening_priority") => &["game_generation", "game_line", "game_prefix", "id", "reply_epoch", "state", "target"],
+            (Lane::Due | Lane::Order, false, "opening_priority") => &["game_after", "game_generation", "game_line", "game_prefix", "id", "reply_epoch", "state", "target"],
             (Lane::Due | Lane::Order, false, "study_order_game_scan") => &["after_goal", "day", "revision", "singleton"],
             (Lane::Due | Lane::Order, true, "study_order_game_scan") => &["singleton"],
             (Lane::Due | Lane::Order, false, "current_opening_catalog_reply") => &["card", "epoch"],
             (Lane::Day, true, "queue_issued") => &["card_id", "work"],
             (Lane::Day, true, "queue_pending") => &["card_id"],
             (Lane::Day, true, "opening_game_lease") => &["introduction", "work"],
-            (Lane::Due | Lane::Order, false, "opening_game_goals") => &["game_generation", "game_prefix", "id", "reply_epoch", "target"],
+            (Lane::Due | Lane::Order, false, "opening_game_goals") => &["game_after", "game_generation", "game_prefix", "id", "reply_epoch", "target"],
             (Lane::Due, false, "json_each") => &["value"],
             (Lane::Due, false, "learning") => &["card_id"],
             (Lane::Due, false, "new_opening_settings") => &["paused"],

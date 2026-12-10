@@ -798,7 +798,17 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
         return Ok(None);
     };
     let head = match daily_store::order::head(db, &day) {
-        Ok(entry) => entry.filter(|entry| member.matches(entry)),
+        Ok(Some(entry)) if member.matches(&entry) => {
+            let Ok(current) = entry.opening_pass.as_deref().map(serde_json::from_str::<opening_pass::Pass>)
+                .transpose() else { return Ok(None) };
+            let current_game = current.as_ref().and_then(|pass| pass.members.first())
+                .and_then(|member| member.game.as_ref());
+            if current_game != member.game.as_ref() {
+                return Ok(None);
+            }
+            Some(entry)
+        }
+        Ok(_) => None,
         Err(error) if error.is::<Preparing>() => None,
         Err(error) => return Err(error),
     };
@@ -836,21 +846,12 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
     db.execute_batch("SAVEPOINT queue_finish")?;
     let result = (|| {
         let issued = db.query_row(
-            "SELECT q.kind,q.card_id,g.goal,g.generation,g.introduction
-             FROM queue_issued q LEFT JOIN opening_game_lease g ON g.work=q.work WHERE q.work=?1",
-            [work],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?,
-                r.get::<_, Option<i64>>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<bool>>(4)?)),
+            "SELECT kind,card_id FROM queue_issued WHERE work=?1", [work],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         ).optional()?;
-        let lease = if let Some((kind, card, goal, generation, introduction)) = issued {
-            if let Some((goal, generation)) = goal.zip(generation) {
-                daily_store::game_openings::finish(
-                    db, goal, generation, &card, introduction.unwrap_or_default(), completed,
-                )?;
-                None
-            } else {
-                (!completed).then_some((kind, card))
-            }
+        let lease = if let Some((kind, card)) = issued {
+            let game = kind == "opening" && daily_store::game_openings::finish(db, work, &card, completed)?;
+            (!game && !completed).then_some((kind, card))
         } else {
             None
         };

@@ -216,7 +216,7 @@ pub(crate) fn route_reply(
     let Some(answers) = answers else { return Err(crate::catalog::RouteUnavailable.into()) };
     *remaining = remaining.checked_sub(answers.len() + card.len())
         .ok_or(crate::catalog::RouteUnavailable)?;
-    let authorized = serde_json::from_str::<Vec<String>>(&answers)?
+    let authorized = serde_json::from_str::<Vec<String>>(&answers).map_err(|_| crate::catalog::RouteUnavailable)?
         .iter().any(|answer| answer == movement);
     Ok(authorized.then_some(card))
 }

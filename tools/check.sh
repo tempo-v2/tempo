@@ -149,6 +149,9 @@ case "${1:-develop}" in
     check_boundary book_miss::tests::imported_game_teaches_all_unseen_parents_outside_the_regular_allowance
     check_boundary book_miss::tests::game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart
     check_boundary book_miss::tests::focused_game_review_keeps_existing_retry_and_scopes_a_new_one
+    check_boundary book_miss::tests::leaving_game_work_yields_to_another_actual_selection
+    check_boundary book_miss::tests::game_priority_replaces_an_unissued_ordinary_group_member
+    check_boundary book_miss::tests::malformed_game_route_leaves_a_later_goal_issuable
     check_boundary book_miss::tests::retained_forward_preview_is_verified_on_upgrade_and_stale_route_leaves_study_available
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order

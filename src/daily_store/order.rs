@@ -174,6 +174,7 @@ struct Input {
     intro: [VecDeque<Entry>; 2],
     immediate: VecDeque<Entry>,
     game: Option<Entry>,
+    game_waiting: Option<(Entry, i64)>,
     game_scan_after: Option<i64>,
     pending: VecDeque<Pending>,
     day: Day,
@@ -397,33 +398,33 @@ async fn capture_game(
     }
     let remaining = input.remaining;
     quantum.limit_sql(db, deadline, stop);
-    let game = super::game_openings::prepare(
-        db, &input.day, input.focus.as_ref(), &mut input.remaining, deadline, quantum,
+    let scan = super::game_openings::prepare(
+        db, &input.day, input.focus.as_ref(), input.selected, &mut input.remaining, deadline, quantum,
     ).await;
     quantum.limit_sql(db, capture_deadline, stop);
     ensure!(!stop.is_some_and(|stop| *stop.borrow()), crate::writer::Unavailable);
-    let game = match game {
-        Ok(super::game_openings::Scan::Ready(game)) => game,
-        result => {
-            match result {
-                Ok(super::game_openings::Scan::More(after)) => input.game_scan_after = Some(after),
-                Err(error) if !error.is::<Preparing>() && !super::interrupted(&error) =>
-                    eprintln!("Daily Study Game opening route: {error:#}"),
-                _ => {}
+    let scan = match scan {
+        Ok(scan) => scan,
+        Err(error) => {
+            if !error.is::<Preparing>() && !super::interrupted(&error) {
+                eprintln!("Daily Study Game opening route: {error:#}");
             }
             input.remaining = remaining;
             return Ok(());
         }
     };
-    let card = &game.card;
-    let review_count = input.review[0].len();
-    input.review[0].retain(|entry| &entry.card != card);
-    input.reviews -= (review_count - input.review[0].len()) as i64;
-    let introduction_count = input.intro[0].len();
-    input.intro[0].retain(|entry| &entry.card != card);
-    input.introductions -= (introduction_count - input.intro[0].len()) as i64;
-    input.pending.retain(|pending| &pending.entry.card != card);
-    input.game = Some(game);
+    for entry in scan.ready.iter().chain(scan.waiting.iter().map(|(entry, _)| entry)) {
+        let review_count = input.review[0].len();
+        input.review[0].retain(|ordinary| ordinary.card != entry.card);
+        input.reviews -= (review_count - input.review[0].len()) as i64;
+        let introduction_count = input.intro[0].len();
+        input.intro[0].retain(|ordinary| ordinary.card != entry.card);
+        input.introductions -= (introduction_count - input.intro[0].len()) as i64;
+        input.pending.retain(|pending| pending.entry.card != entry.card);
+    }
+    input.game = scan.ready;
+    input.game_waiting = scan.waiting;
+    input.game_scan_after = scan.resume;
     Ok(())
 }
 
@@ -492,6 +493,7 @@ async fn capture_resumable(
             intro: [intro, VecDeque::new()],
             immediate: VecDeque::new(),
             game: None,
+            game_waiting: None,
             game_scan_after: None,
             pending,
             day,
@@ -551,6 +553,7 @@ async fn capture_resumable(
         intro,
         immediate,
         game: None,
+        game_waiting: None,
         game_scan_after: None,
         pending,
         day,
@@ -721,6 +724,9 @@ impl Input {
     }
 
     fn choose(&mut self, selected: i64) -> Option<Entry> {
+        if self.game_waiting.as_ref().is_some_and(|(_, after)| *after <= selected) {
+            return self.game_waiting.take().map(|(entry, _)| entry);
+        }
         if let Some(game) = self.game.take() {
             return Some(game);
         }
@@ -736,7 +742,7 @@ impl Input {
                 self.introductions -= 1;
                 return Some(entry);
             }
-            return self.lanes_ready.then(|| self.pop_pending()).flatten();
+            return self.exhausted_choice();
         }
         if self
             .pending
@@ -771,7 +777,20 @@ impl Input {
             return Some(entry);
         }
         // Only a complete basis can shorten an outstanding repeat's spacing.
-        self.lanes_ready.then(|| self.pop_pending()).flatten()
+        self.exhausted_choice()
+    }
+
+    fn exhausted_choice(&mut self) -> Option<Entry> {
+        if !self.lanes_ready {
+            return None;
+        }
+        self.pop_pending().or_else(|| {
+            if self.game_scan_after.is_none() {
+                self.game_waiting.take().map(|(entry, _)| entry)
+            } else {
+                None
+            }
+        })
     }
 
     async fn build_ready(
@@ -884,7 +903,7 @@ impl Input {
         let mut entries = Vec::with_capacity(WINDOW);
         while entries.len() < WINDOW {
             let Some(entry) = self.choose(self.selected + entries.len() as i64) else {
-                return (entries, self.lanes_ready);
+                return (entries, self.lanes_ready && self.game_scan_after.is_none());
             };
             if entry.affects_kind_order {
                 self.last = Some(entry.kind.clone());

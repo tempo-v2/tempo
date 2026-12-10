@@ -35,7 +35,7 @@ pub(crate) fn accept(
          VALUES(?1,?2,?3,?4,1)
          ON CONFLICT(target,reply_epoch,game_line,game_prefix)
            WHERE game_line IS NOT NULL AND state='preparing'
-         DO UPDATE SET game_generation=game_generation+1 RETURNING id,game_generation",
+         DO UPDATE SET game_generation=game_generation+1,game_after=0 RETURNING id,game_generation",
         (target, epoch, &route.line, prefix),
         |r| Ok((r.get(0)?, r.get::<_, i64>(1)?)),
     )?;
@@ -51,7 +51,7 @@ fn invalidate_order(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub(crate) struct Work {
     goal: i64,
     generation: i64,
@@ -65,20 +65,44 @@ struct Goal {
     route: MissRoute,
 }
 
-pub(super) enum Scan {
-    Ready(Entry),
-    More(i64),
-    Settled,
+#[derive(Default)]
+pub(super) struct Scan {
+    pub ready: Option<Entry>,
+    pub waiting: Option<(Entry, i64)>,
+    pub resume: Option<i64>,
 }
 
 pub(super) async fn prepare(
     db: &Connection,
     day: &Day,
     scope: Option<&Scope>,
+    selected: i64,
     remaining: &mut usize,
     deadline: Instant,
     quantum: &Quantum,
 ) -> Result<Scan> {
+    let mut scan = Scan::default();
+    // A release yields to one actual selection. There can be only one such
+    // goal waiting for that selection because issuance increments selected.
+    let mut waiting = db.prepare_cached(
+        "SELECT id,target,reply_epoch,game_generation,game_prefix,game_after
+         FROM opening_game_goals WHERE game_after>0 AND game_after>?1
+         ORDER BY game_after,id LIMIT 1",
+    )?;
+    let mut rows = waiting.query([selected])?;
+    if let Some(row) = rows.next()? {
+        let available_after = row.get(5)?;
+        if let Some(goal) = read_goal(row, remaining)? {
+            match goal
+                .offer(db, day, scope, remaining, deadline, quantum)
+                .await
+            {
+                Ok(entry) => scan.waiting = entry.map(|entry| (entry, available_after)),
+                Err(error) if error.is::<catalog::RouteUnavailable>() => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
     let after: i64 = db.query_row(
         "SELECT coalesce((SELECT after_goal FROM study_order_game_scan
              WHERE singleton=1 AND day=?1 AND revision=(SELECT revision FROM study_order_state)),0)",
@@ -87,43 +111,64 @@ pub(super) async fn prepare(
     )?;
     let mut goals = db.prepare_cached(
         "SELECT id,target,reply_epoch,game_generation,game_prefix
-         FROM opening_game_goals WHERE id>?1
-         ORDER BY id LIMIT ?2",
+         FROM opening_game_goals WHERE id>?1 AND game_after<=?2
+         ORDER BY id LIMIT ?3",
     )?;
-    let mut page = goals.query((after, PAGE + 1))?;
+    let mut page = goals.query((after, selected, PAGE + 1))?;
     let mut checked = after;
     let mut count = 0;
     while let Some(row) = page.next()? {
         quantum.checkpoint().await;
         if count == PAGE || Instant::now() >= deadline {
-            return Ok(Scan::More(checked));
+            scan.resume = Some(checked);
+            break;
         }
         let id = row.get(0)?;
-        let prefix = row.get_ref(4)?.as_str()?;
-        *remaining = remaining.checked_sub(prefix.len()).ok_or(Preparing)?;
-        let goal = Goal {
-            id,
-            target: row.get(1)?,
-            epoch: row.get(2)?,
-            generation: row.get(3)?,
-            route: serde_json::from_str(prefix)?,
-        };
-        match goal
-            .offer(db, day, scope, remaining, deadline, quantum)
-            .await
-        {
-            Ok(Some(entry)) => return Ok(Scan::Ready(entry)),
-            Ok(None) => {}
-            Err(error) if error.is::<catalog::RouteUnavailable>() => {}
-            Err(error) if error.is::<Preparing>() || super::interrupted(&error) => {
-                return Ok(Scan::More(checked));
+        if let Some(goal) = read_goal(row, remaining)? {
+            match goal
+                .offer(db, day, scope, remaining, deadline, quantum)
+                .await
+            {
+                Ok(Some(entry))
+                    if !scan
+                        .waiting
+                        .as_ref()
+                        .is_some_and(|(waiting, _)| waiting.card == entry.card) =>
+                {
+                    scan.ready = Some(entry);
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) if error.is::<catalog::RouteUnavailable>() => {}
+                Err(error) if error.is::<Preparing>() || super::interrupted(&error) => {
+                    scan.resume = Some(checked);
+                    break;
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         }
         checked = id;
         count += 1;
     }
-    Ok(Scan::Settled)
+    Ok(scan)
+}
+
+fn read_goal(row: &rusqlite::Row<'_>, remaining: &mut usize) -> Result<Option<Goal>> {
+    let prefix = row.get_ref(4)?.as_str()?;
+    *remaining = remaining.checked_sub(prefix.len()).ok_or(Preparing)?;
+    let Ok(route) = serde_json::from_str::<MissRoute>(prefix) else {
+        return Ok(None);
+    };
+    if route.moves.is_empty() || route.moves.len() > chess::MAX_PLIES {
+        return Ok(None);
+    }
+    Ok(Some(Goal {
+        id: row.get(0)?,
+        target: row.get(1)?,
+        epoch: row.get(2)?,
+        generation: row.get(3)?,
+        route,
+    }))
 }
 
 pub(super) fn publish_scan(db: &Connection, day: &str, after: Option<i64>) -> Result<()> {
@@ -180,8 +225,12 @@ impl Goal {
         let Some(raw) = line.route else {
             return Ok(None);
         };
-        let mut route: chess::Route = serde_json::from_str(&raw)?;
-        let mut board = chess::position(&route.fen)?;
+        let Ok(mut route) = serde_json::from_str::<chess::Route>(&raw) else {
+            return Ok(None);
+        };
+        let Ok(mut board) = chess::position(&route.fen) else {
+            return Ok(None);
+        };
         if chess::position_id(&board) != self.route.root
             || !route.moves.starts_with(&self.route.moves)
         {
@@ -274,7 +323,9 @@ impl Goal {
                     return Ok(None);
                 }
             }
-            let movement = chess::parse_move(&board, movement)?;
+            let Ok(movement) = chess::parse_move(&board, movement) else {
+                return Ok(None);
+            };
             board.play_unchecked(movement);
         }
         Ok(None)
@@ -349,7 +400,9 @@ pub(crate) fn current(db: &Connection, day: &str, member: &Member, work: &Work) 
 
 pub(crate) fn reserve(db: &Connection, lease: i64, member: &Member, work: &Work) -> Result<()> {
     db.execute(
-        "INSERT INTO opening_game_lease VALUES(?1,?2,?3,?4)",
+        "INSERT INTO opening_game_lease VALUES(1,?1,?2,?3,?4)
+         ON CONFLICT(singleton) DO UPDATE SET work=excluded.work,goal=excluded.goal,
+             generation=excluded.generation,introduction=excluded.introduction",
         (lease, work.goal, work.generation, member.introduction),
     )?;
     Ok(())
@@ -357,14 +410,11 @@ pub(crate) fn reserve(db: &Connection, lease: i64, member: &Member, work: &Work)
 
 /// Settle only the generation in this lease. A newer miss can arrive while
 /// the same target is open in Study and keeps a separate obligation.
-pub(crate) fn finish(
-    db: &Connection,
-    goal: i64,
-    generation: i64,
-    card: &str,
-    introduction: bool,
-    completed: bool,
-) -> Result<()> {
+pub(crate) fn finish(db: &Connection, lease: i64, card: &str, completed: bool) -> Result<bool> {
+    let Some((goal, generation, introduction)) = db.query_row(
+        "SELECT goal,generation,introduction FROM opening_game_lease WHERE singleton=1 AND work=?1",
+        [lease], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, bool>(2)?)),
+    ).optional()? else { return Ok(false) };
     if completed {
         db.execute(
             "UPDATE opening_priority SET state='fulfilled' WHERE id=?1 AND game_generation=?2
@@ -379,6 +429,17 @@ pub(crate) fn finish(
                 [],
             )?;
         }
+    } else {
+        db.execute(
+            "UPDATE opening_priority SET game_after=(SELECT selected+1 FROM queue_state WHERE singleton=1)
+             WHERE id=?1 AND game_generation=?2 AND state='preparing'",
+            (goal, generation),
+        )?;
     }
-    invalidate_order(db)
+    db.execute(
+        "DELETE FROM opening_game_lease WHERE singleton=1 AND work=?1",
+        [lease],
+    )?;
+    invalidate_order(db)?;
+    Ok(true)
 }
