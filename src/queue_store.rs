@@ -761,6 +761,30 @@ pub(crate) fn release_tactic_holds(db: &Connection, day: &str) -> Result<()> {
     Ok(())
 }
 
+fn pass_member_current(
+    db: &Connection,
+    day: &str,
+    member: &opening_pass::Member,
+    exhausted_focus_repeat: bool,
+    focus: Option<&str>,
+) -> Result<bool> {
+    if let Some(after) = member.pending_after.filter(|_| !exhausted_focus_repeat) {
+        let selected: i64 = db.query_row(
+            "SELECT selected FROM queue_state WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?;
+        if selected < after {
+            return Ok(false);
+        }
+    }
+    let current = match &member.game {
+        Some(work) => daily_store::game_openings::current(db, day, member, work)?,
+        None => opening_pass::member_current(db, day, member, focus)?,
+    };
+    Ok(current && opening_current(db, &member.card)?)
+}
+
 fn issue_pass_member(
     db: &Connection,
     day: &str,
@@ -769,21 +793,7 @@ fn issue_pass_member(
     exhausted_focus_repeat: bool,
     focus: Option<&str>,
 ) -> Result<Option<Selected>> {
-    if let Some(after) = member.pending_after.filter(|_| !exhausted_focus_repeat) {
-        let selected: i64 = db.query_row(
-            "SELECT selected FROM queue_state WHERE singleton=1",
-            [],
-            |row| row.get(0),
-        )?;
-        if selected < after {
-            return Ok(None);
-        }
-    }
-    let current = match &member.game {
-        Some(work) => daily_store::game_openings::current(db, day, member, work)?,
-        None => opening_pass::member_current(db, day, member, focus)?,
-    };
-    if !current || !opening_current(db, &member.card)? {
+    if !pass_member_current(db, day, member, exhausted_focus_repeat, focus)? {
         return Ok(None);
     }
     let entry = daily_store::order::Entry {
@@ -810,6 +820,24 @@ fn issue_pass_member(
     Ok(Some(selected))
 }
 
+fn game_offer_current(
+    db: &Connection,
+    day: &str,
+    entry: &daily_store::order::Entry,
+) -> Result<bool> {
+    let Some(pass) = entry.opening_pass.as_deref()
+        .and_then(|data| serde_json::from_str::<opening_pass::Pass>(data).ok())
+    else {
+        return Ok(false);
+    };
+    let Some(member) = pass.members.first()
+        .filter(|member| member.game.is_some() && member.matches(entry))
+    else {
+        return Ok(false);
+    };
+    pass_member_current(db, day, member, false, pass.focus.as_deref())
+}
+
 pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Result<Option<i64>> {
     let day = daily_store::day_at(now)?;
     let Some((plan, cursor)) = db
@@ -832,11 +860,22 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     };
     // Only the first member has a lease. Every continuation must consume
     // the current published head, including passes saved by older releases.
-    let head = match daily_store::order::head(db, &day) {
-        Ok(Some(entry)) if member.matches(&entry) => entry,
-        Ok(_) => return Ok(None),
-        Err(error) if error.is::<Preparing>() => return Ok(None),
-        Err(error) => return Err(error),
+    let read_head = || match daily_store::order::head(db, &day) {
+        Err(error) if error.is::<Preparing>() => Ok(None),
+        result => result,
+    };
+    let mut head = read_head()?;
+    // The single optional entry can become stale without changing the ordinary
+    // order. Drop only that entry before comparing the retained member.
+    if let Some(entry) = &head
+        && entry.ordinal == daily_store::order::GAME_ORDINAL
+        && !game_offer_current(db, &day, entry)?
+    {
+        daily_store::order::discard_game_entry(db, entry)?;
+        head = read_head()?;
+    }
+    let Some(head) = head.filter(|entry| member.matches(entry)) else {
+        return Ok(None);
     };
     let Ok(current) = head.opening_pass.as_deref().map(serde_json::from_str::<opening_pass::Pass>)
         .transpose() else { return Ok(None) };

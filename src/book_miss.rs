@@ -1290,30 +1290,36 @@ mod tests {
         Ok(())
     }
 
+    fn start_grouped_opening(db: &mut Connection, now: i64, cards: &[String]) -> Result<Value> {
+        use crate::{daily_store, learning::Rating};
+        for card in &cards[..2] {
+            crate::review::record_rating(db, card, 1, None, Rating::Good, now - 86400, None)?;
+        }
+        db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&cards[0], now - 60))?;
+        db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&cards[1], now + 86400))?;
+        daily_store::prepare_test_day(db, now)?;
+        db.execute("UPDATE daily_day SET mix_balance=-1000000", [])?;
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        daily_store::order::prepare_test(db, now)?;
+        let parent = next_opening(db, now)?;
+        assert_eq!(parent["opening"]["role"], "scheduled");
+        assert_eq!(
+            db.query_row("SELECT json_extract(plan,'$.members[1].card') FROM queue_opening_pass", [], |r| r.get::<_, String>(0))?,
+            cards[2],
+        );
+        Ok(parent)
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn published_game_priority_can_replace_an_unissued_ordinary_group_member() -> Result<()> {
-        use crate::{daily_store, learning::Rating};
+        use crate::daily_store;
         for publish_before_advance in [false, true] {
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("group.sqlite3");
             let mut db = db::Database::init(&path)?;
             let now = Utc::now().timestamp();
             let cards = study_fixture(&mut db, now, 20)?;
-            for card in &cards[..2] {
-                crate::review::record_rating(&db, card, 1, None, Rating::Good, now - 86400, None)?;
-            }
-            db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&cards[0], now - 60))?;
-            db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&cards[1], now + 86400))?;
-            daily_store::prepare_test_day(&mut db, now)?;
-            db.execute("UPDATE daily_day SET mix_balance=-1000000", [])?;
-            db.execute("UPDATE study_order_state SET basis=NULL", [])?;
-            daily_store::order::prepare_test(&mut db, now)?;
-            let parent = next_opening(&mut db, now)?;
-            assert_eq!(parent["opening"]["role"], "scheduled");
-            assert_eq!(
-                db.query_row("SELECT json_extract(plan,'$.members[1].card') FROM queue_opening_pass", [], |r| r.get::<_, String>(0))?,
-                cards[2],
-            );
+            let parent = start_grouped_opening(&mut db, now, &cards)?;
             // A retained pass from before ordered continuations has no marker.
             db.execute("UPDATE queue_opening_pass SET plan=json_remove(plan,'$.ordered')", [])?;
             let accepted = study_command(&mut db, now, &parent, json!({"kind":"play","movement":"e2e4"}))?;
@@ -1339,6 +1345,89 @@ mod tests {
             assert_eq!(db.query_row("SELECT count(*) FROM opening_game_lease", [], |r| r.get::<_, i64>(0))?, 1);
             assert_eq!(db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get::<_, i64>(0))?, 0);
         }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_game_offer_for_same_card_keeps_ordinary_opening_continuation() -> Result<()> {
+        ordinary_continuation_after_stale_game_offer(true)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_game_offer_for_different_card_keeps_ordinary_opening_continuation() -> Result<()> {
+        ordinary_continuation_after_stale_game_offer(false)
+    }
+
+    fn ordinary_continuation_after_stale_game_offer(same_card: bool) -> Result<()> {
+        use crate::{catalog, chess, daily_store, learning::Rating};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("stale-game-offer.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let cards = study_fixture(&mut db, now, 20)?;
+        let (game_card, first_game, later_game) = if same_card {
+            (cards[2].clone(), "1. e4 e5 2. Nf3 Nc6 3. Bb5", "1. e4 e5 2. Nf3 Nc6 3. d4")
+        } else {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: "Queen's Gambit".into(), color: "white".into(),
+                route: chess::parse_gap_pgn("1. d4 d5 2. c4 *")?.main, start_at: 0,
+            }, None)?;
+            let parent: String = db.query_row("SELECT id FROM cards WHERE answers=json_array('d2d4')", [], |r| r.get(0))?;
+            crate::review::record_rating(&db, &parent, 1, None, Rating::Good, now - 86400, None)?;
+            db.execute("UPDATE learning SET due_at=?2 WHERE card_id=?1", (&parent, now + 86400))?;
+            let target = db.query_row("SELECT id FROM cards WHERE answers=json_array('c2c4')", [], |r| r.get(0))?;
+            (target, "1. d4 d5 2. Nf3", "1. d4 d5 2. Nc3")
+        };
+        let parent = start_grouped_opening(&mut db, now, &cards)?;
+        let parent_attempt = parent["attempt"].as_i64().context("scheduled opening attempt")?;
+        let good = study_command(&mut db, now, &parent, json!({"kind":"play","movement":"e2e4"}))?;
+        assert_eq!(good["opening"]["feedback"]["rating"], "Good");
+        let accepted_rating = |db: &Connection| db.query_row(
+            "SELECT result FROM attempts WHERE id=?1", [parent_attempt], |r| r.get::<_, String>(0),
+        );
+        let receipt = accepted_rating(&db)?;
+
+        archive_pgn(&db, now, first_game)?;
+        recover_forward(&path)?;
+        daily_store::prepare_test_day(&mut db, now)?;
+        let context = study_command(&mut db, now, &good, json!({"kind":"advance"}))?;
+        assert_eq!(context["opening"]["role"], "recall");
+        let recalled = study_command(&mut db, now, &context, json!({"kind":"play","movement":"g1f3"}))?;
+        archive_pgn(&db, now, later_game)?;
+        recover_forward(&path)?;
+        let goal = |db: &Connection| db.query_row(
+            "SELECT state,game_generation FROM opening_priority WHERE target=?1", [&game_card],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        );
+        assert_eq!(goal(&db)?, ("preparing".into(), 2));
+        let published: (String, i64, String) = db.query_row(
+            "SELECT g.card,json_extract(g.opening_pass,'$.members[0].game.generation'),o.card
+             FROM study_order_state s
+             JOIN study_order_entry g ON (g.generation,g.ordinal)=(s.head,-1)
+             JOIN study_order_entry o ON (o.generation,o.ordinal)=(s.head,s.cursor)
+             WHERE s.basis=s.revision",
+            [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(published, (game_card.clone(), 1, cards[2].clone()));
+
+        let continued = study_command(&mut db, now, &recalled, json!({"kind":"advance"}))?;
+        assert_eq!(continued["opening"]["role"], "teach", "{continued}");
+        assert_eq!(continued["opening"]["guide"], "f1c4");
+        assert_eq!(continued["opening"]["run"], parent["opening"]["run"]);
+        let work: (i64, String) = db.query_row("SELECT work,card_id FROM queue_issued", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        assert_eq!(work.1, cards[2]);
+        let next = next_opening(&mut db, now)?;
+        assert_eq!(next["attempt"], continued["attempt"]);
+        let before_replay = db.total_changes();
+        assert_eq!(study_command(&mut db, now, &recalled, json!({"kind":"advance"}))?, continued);
+        assert_eq!(db.total_changes(), before_replay);
+        assert_eq!(db.query_row("SELECT work FROM queue_issued", [], |r| r.get::<_, i64>(0))?, work.0);
+        assert_eq!(db.query_row("SELECT count(*) FROM opening_game_lease", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM study_order_entry WHERE ordinal=-1", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM opening_miss_receipts", [], |r| r.get::<_, i64>(0))?, 2);
+        assert_eq!(goal(&db)?, ("preparing".into(), 2));
+        assert_eq!(accepted_rating(&db)?, receipt);
         Ok(())
     }
 
