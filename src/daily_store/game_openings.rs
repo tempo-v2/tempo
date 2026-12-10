@@ -117,14 +117,34 @@ pub(super) async fn prepare(
     let mut page = goals.query((after, selected, PAGE + 1))?;
     let mut checked = after;
     let mut count = 0;
-    while let Some(row) = page.next()? {
+    loop {
+        let row = match page.next() {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                if super::interrupted(&error) {
+                    scan.resume = Some(checked);
+                    break;
+                }
+                return Err(error);
+            }
+        };
         quantum.checkpoint().await;
         if count == PAGE || Instant::now() >= deadline {
             scan.resume = Some(checked);
             break;
         }
         let id = row.get(0)?;
-        if let Some(goal) = read_goal(row, remaining)? {
+        let goal = match read_goal(row, remaining) {
+            Ok(goal) => goal,
+            Err(error) if error.is::<Preparing>() => {
+                scan.resume = Some(checked);
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        if let Some(goal) = goal {
             match goal
                 .offer(db, day, scope, remaining, deadline, quantum)
                 .await

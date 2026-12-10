@@ -152,6 +152,7 @@ case "${1:-develop}" in
     check_boundary book_miss::tests::leaving_game_work_yields_to_another_actual_selection
     check_boundary book_miss::tests::game_priority_replaces_an_unissued_ordinary_group_member
     check_boundary book_miss::tests::malformed_game_route_leaves_a_later_goal_issuable
+    check_boundary book_miss::tests::paginated_game_priority_fences_regular_opening_intake
     check_boundary book_miss::tests::retained_forward_preview_is_verified_on_upgrade_and_stale_route_leaves_study_available
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order

@@ -422,6 +422,16 @@ async fn capture_game(
         input.introductions -= (introduction_count - input.intro[0].len()) as i64;
         input.pending.retain(|pending| pending.entry.card != entry.card);
     }
+    if scan.resume.is_some() {
+        // An incomplete opening priority scan cannot authorize a regular
+        // opening lease. Independent tactic offers can still publish.
+        input.reviews -= input.review[0].len() as i64;
+        input.introductions -= input.intro[0].len() as i64;
+        input.review[0].clear();
+        input.intro[0].clear();
+        input.pending.retain(|pending| pending.entry.kind != "opening");
+        input.lanes_ready = false;
+    }
     input.game = scan.ready;
     input.game_waiting = scan.waiting;
     input.game_scan_after = scan.resume;
@@ -1185,8 +1195,9 @@ pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
         crate::daily_plan::complete_inline(input.build_ready(
             db, Instant::now() + super::READ_BUDGET, None, &super::Quantum::default(),
         ));
+    let progress = WitnessRecovery::capture(db, &mut input)?;
     stage(db, generation, &entries)?;
-    publish(
+    if publish(
         db,
         generation,
         input.revision,
@@ -1195,7 +1206,9 @@ pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
         entries.len(),
         complete,
         opening_unavailable,
-    )?;
+    )? {
+        progress.apply(db, &key)?;
+    }
     Ok(())
 }
 

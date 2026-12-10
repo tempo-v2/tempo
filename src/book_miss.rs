@@ -1365,6 +1365,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn paginated_game_priority_fences_regular_opening_intake() -> Result<()> {
+        use crate::{catalog, chess, daily_store, opening_catalog, review, study};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("priority-pages.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let cards = study_fixture(&mut db, now, 20)?;
+        let root = chess::position_id(&chess::position("")?);
+        let epoch = opening_catalog::reply_epoch(&db, &cards[0])?.context("opening reply epoch")?;
+        for index in 0..12 {
+            daily_store::game_openings::accept(&db, &cards[0], epoch, &opening_catalog::MissRoute {
+                line: format!("retired-fixture-{index}"), root: root.clone(), moves: vec!["e2e4".into()],
+            })?;
+        }
+        catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Independent regular introduction".into(), color: "white".into(),
+            route: chess::parse_gap_pgn("1. d4 *")?.main, start_at: 0,
+        }, None)?;
+        imported_game(&db, now, "Bb5")?;
+        recover_forward(&path)?;
+        daily_store::prepare_test_day(&mut db, now)?;
+        let next = review::next_at(&mut db, study::Next { after: None, dataset: None }, now);
+        assert!(matches!(next, Err(error) if error.is::<daily_store::Preparing>()));
+        assert_eq!(db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get::<_, i64>(0))?, 0);
+        daily_store::order::prepare_test(&mut db, now)?;
+        let next = next_opening(&mut db, now)?;
+        assert_eq!(next["opening"]["guide"], "e2e4");
+        assert_eq!(db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn retained_forward_preview_is_verified_on_upgrade_and_stale_route_leaves_study_available() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("retained.sqlite3");
