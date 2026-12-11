@@ -1231,8 +1231,14 @@ mod tests {
             let position = chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6")?.main;
             let board = chess::board_at(&position, position.moves.len())?;
             let protected_route = chess::Route { fen: chess::fen(&board), moves: vec!["f1e2".into()] };
-            seed_gap(&db, "protected-variant", &base, id, "1. e4 e5 2. Nf3 Nc6 3. d4 a6", true)?;
-            seed_gap(&db, "protected-decision", &base, id, "1. e4 e5 2. Nf3 Nc6", true)?;
+            for (report, lead) in [
+                ("protected-variant", "1. e4 e5 2. Nf3 Nc6 3. d4 a6"),
+                ("protected-decision", "1. e4 e5 2. Nf3 Nc6"),
+            ] {
+                db.execute("DELETE FROM coverage_gap_page", [])?;
+                db.execute("DELETE FROM coverage_view", [])?;
+                seed_gap(&db, report, &base, id, lead, true)?;
+            }
             let occupied = async {
                 tokio::time::timeout(std::time::Duration::from_secs(2), gate.started.notified()).await?;
                 let result = writer.foreground(move |db| {
