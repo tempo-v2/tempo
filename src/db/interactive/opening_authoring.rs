@@ -80,6 +80,7 @@ pub(crate) fn apply_opening(
     Ok(apply_line(db, plan, repertoire, online.then_some(ONLINE_WRITE_LIMIT))?.id)
 }
 
+#[cfg(test)]
 pub(crate) fn save_opening(
     db: &Connection,
     input: &catalog::OpeningInput,

@@ -712,7 +712,7 @@ mod tests {
                 .movement,
             "d2d4"
         );
-        // The actual similarity export sees the effective publication. The
+        // The similarity reader sees the effective publication. The
         // retained hold still present in this generation remains excluded.
         assert_eq!(reply_epoch(&db, &unreleased)?, None);
         let snapshot = crate::repertoire_similarity::snapshot(&db, &root, "white")?;

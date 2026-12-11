@@ -227,18 +227,48 @@ impl std::fmt::Display for InvalidCardPublication {
 impl std::error::Error for InvalidCardPublication {}
 
 pub(crate) fn card_publication(db: &Connection, card: &str) -> Result<Option<CardPublication>> {
-    let row: Option<(String, String, Option<String>, Option<String>)> = db
+    read_card_publication(db, card, i64::MAX, |row, column| row.get(column))
+}
+
+/// Bound both opaque publication identifiers before reading audit evidence.
+pub(crate) fn audit_card_publication(
+    db: &Connection,
+    card: &str,
+) -> Result<Option<CardPublication>> {
+    read_card_publication(db, card, 1024, |row, column| {
+        Ok(row.get_ref(column)?.as_str().ok().map(str::to_owned))
+    })
+}
+
+fn read_card_publication(
+    db: &Connection,
+    card: &str,
+    identifier_bytes: i64,
+    text: impl Fn(&rusqlite::Row<'_>, usize) -> rusqlite::Result<Option<String>>,
+) -> Result<Option<CardPublication>> {
+    let row: Option<(
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = db
         .query_row(
-            "SELECT b.puzzle,b.version,
-                    CASE WHEN length(CAST(v.fen AS BLOB))<=256 THEN v.fen END,
-                    CASE WHEN length(CAST(v.moves AS BLOB))<=?2 THEN v.moves END
-             FROM lichess_cards b LEFT JOIN lichess_versions v USING(puzzle,version) WHERE b.card=?1",
-            params![card, chess::MAX_PLIES * 10 + 2],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            "WITH binding AS MATERIALIZED (
+                 SELECT CASE WHEN octet_length(puzzle)<=?3 THEN puzzle END AS puzzle,
+                        CASE WHEN octet_length(version)<=?3 THEN version END AS version
+                 FROM lichess_cards WHERE card=?1
+             )
+             SELECT b.puzzle,b.version,
+                    CASE WHEN octet_length(v.fen)<=256 THEN v.fen END,
+                    CASE WHEN octet_length(v.moves)<=?2 THEN v.moves END
+             FROM binding b LEFT JOIN lichess_versions v USING(puzzle,version)",
+            params![card, chess::MAX_PLIES * 10 + 2, identifier_bytes],
+            |row| Ok((text(row, 0)?, text(row, 1)?, text(row, 2)?, text(row, 3)?)),
         )
         .optional()?;
     row.map(|(puzzle, version, fen, moves)| {
-        let (Some(fen), Some(moves)) = (fen, moves) else {
+        let (Some(puzzle), Some(version), Some(fen), Some(moves)) = (puzzle, version, fen, moves)
+        else {
             return Err(InvalidCardPublication.into());
         };
         Ok(CardPublication {

@@ -1186,7 +1186,7 @@ pub(crate) struct LearningSnapshot {
     due_at: i64,
 }
 
-/// Preserve full floating-point round trips when a manifest crosses JSON.
+/// Preserve full floating-point round trips when comparing retained JSON receipts.
 pub(crate) fn learning_snapshot(db: &Connection, card: &str) -> Result<Option<LearningSnapshot>> {
     use rusqlite::OptionalExtension;
     Ok(db

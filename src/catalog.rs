@@ -1673,6 +1673,7 @@ pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
 }
 
 /// Save a validated authored import and return the catalog row in the same transaction.
+#[cfg(test)]
 pub fn apply_authored_tactic(
     db: &rusqlite::Transaction<'_>,
     plan: &TacticPlan,
@@ -1742,6 +1743,118 @@ pub(crate) struct AuthoredTacticRevision {
     pub answers: Vec<String>,
     pub retired: bool,
     pub capture_order: Option<i64>,
+}
+
+pub(crate) struct AuthoredTacticAuditContent {
+    pub color: Option<String>,
+    pub fen: Option<String>,
+    pub route: Option<String>,
+    pub answers: Option<String>,
+    pub position: Option<String>,
+    pub catalog_binding: bool,
+    pub retired: bool,
+}
+
+pub(crate) struct AuthoredTacticAuditRow {
+    pub id: String,
+    pub content: AuthoredTacticAuditContent,
+    pub source: Option<String>,
+    pub active: bool,
+}
+
+// Use the same bounded content and binding for the page and for each side of
+// a repair, even when the matching side lives on a different page.
+const AUTHORED_TACTIC_AUDIT_CONTENT: &str = "CASE WHEN octet_length(c.color)<=8 THEN c.color END,
+     CASE WHEN octet_length(c.fen)<=256 THEN c.fen END,
+     CASE WHEN octet_length(t.route)<=16384 THEN t.route END,
+     CASE WHEN octet_length(c.answers)<=16384 THEN c.answers END,
+     CASE WHEN octet_length(c.position_id)<=64 THEN c.position_id END,
+     COALESCE(c.kind='tactic' AND c.retired=t.retired AND t.game_ply IS NULL
+              AND c.source_game_id IS NULL AND c.source_ply IS NULL,0),
+     t.retired";
+
+fn authored_tactic_audit_content(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<AuthoredTacticAuditContent> {
+    let text = |column: usize| -> rusqlite::Result<Option<String>> {
+        Ok(row.get_ref(column)?.as_str().ok().map(str::to_owned))
+    };
+    Ok(AuthoredTacticAuditContent {
+        color: text(0)?,
+        fen: text(1)?,
+        route: text(2)?,
+        answers: text(3)?,
+        position: text(4)?,
+        catalog_binding: row.get(5)?,
+        retired: row.get(6)?,
+    })
+}
+
+pub(crate) fn authored_tactic_audit_page(
+    db: &Connection,
+    after: &str,
+    limit: usize,
+) -> Result<Vec<AuthoredTacticAuditRow>> {
+    let mut query = db.prepare(&format!(
+        "SELECT {AUTHORED_TACTIC_AUDIT_CONTENT},t.id,
+                CASE WHEN octet_length(t.source_url)<=4096 THEN t.source_url END,
+                COALESCE(c.quarantined=0 AND c.retired=0 AND c.opening_retired=0,0)
+         FROM tactics t LEFT JOIN cards c ON c.id=t.id
+         WHERE t.game_id IS NULL AND t.id>?1 ORDER BY t.id LIMIT ?2",
+    ))?;
+    Ok(query
+        .query_map((after, limit), |row| {
+            Ok(AuthoredTacticAuditRow {
+                content: authored_tactic_audit_content(row)?,
+                id: row.get(7)?,
+                source: row.get_ref(8)?.as_str().ok().map(str::to_owned),
+                active: row.get(9)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Read one authored revision within the audit page's field budget. Missing,
+/// incomplete or over-limit evidence cannot establish the retained revision.
+pub(crate) fn authored_tactic_audit_revision(
+    db: &Connection,
+    id: &str,
+) -> Result<Option<AuthoredTacticRevision>> {
+    let row = db
+        .query_row(
+            &format!(
+                "SELECT {AUTHORED_TACTIC_AUDIT_CONTENT},c.capture_order
+                 FROM tactics t JOIN cards c ON c.id=t.id
+                 WHERE t.id=?1 AND t.game_id IS NULL",
+            ),
+            [id],
+            |row| Ok((authored_tactic_audit_content(row)?, row.get(7)?)),
+        )
+        .optional()?;
+    let Some((
+        AuthoredTacticAuditContent {
+            color: Some(color),
+            fen: Some(fen),
+            route: Some(route),
+            answers: Some(answers),
+            position: Some(position),
+            catalog_binding: true,
+            retired,
+        },
+        capture_order,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    Ok(Some(AuthoredTacticRevision {
+        route: serde_json::from_str(&route)?,
+        fen,
+        color,
+        position,
+        answers: serde_json::from_str(&answers)?,
+        retired,
+        capture_order,
+    }))
 }
 
 pub(crate) fn authored_tactic_revision(

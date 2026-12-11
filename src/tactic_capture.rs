@@ -164,14 +164,6 @@ pub(crate) fn bind_solution(
     full_line_store::bind_existing_card(tx, &exercise, &puzzle.id)
 }
 
-pub(crate) fn record_capture_source(tx: &rusqlite::Transaction<'_>, card: &str) -> Result<()> {
-    tx.execute(
-        "UPDATE cards SET tactic_captured=1 WHERE id=?1 AND tactic_captured=0",
-        [card],
-    )?;
-    Ok(())
-}
-
 pub(crate) fn retain_source(
     tx: &rusqlite::Transaction<'_>,
     previous: &str,

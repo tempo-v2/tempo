@@ -32,7 +32,6 @@ mod job_store;
 mod jobs;
 mod json_view;
 mod learning;
-mod legacy;
 mod lichess_catalog;
 mod lichess_play;
 mod maia_model;
@@ -64,7 +63,6 @@ mod optional_read;
 mod position_notes;
 mod private_web;
 mod providers;
-mod puzzle_repair;
 mod queue;
 mod queue_store;
 mod repertoire_consistency;
@@ -99,7 +97,7 @@ use db::Database;
 use fs2::FileExt;
 #[cfg(test)]
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs::OpenOptions,
@@ -2471,18 +2469,6 @@ fn browser_routes(app: &App) -> Router<App> {
         )
 }
 
-fn print_similarity(result: Result<impl Serialize, repertoire_similarity::Error>) -> Result<()> {
-    let value = match result {
-        Ok(value) => serde_json::to_string(&value)?,
-        Err(error) => {
-            println!("{}", json!({"status":"error","error":error}));
-            std::process::exit(1);
-        }
-    };
-    println!("{value}");
-    Ok(())
-}
-
 fn bounded_file(path: &str, limit: usize) -> Result<Vec<u8>> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut input = Vec::new();
@@ -2593,32 +2579,6 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
-        [command, source, dest] if command == "import-openings" => {
-            let _lock = lock_database(Path::new(dest))?;
-            legacy::import(Path::new(source), Path::new(dest))
-        }
-        [command, db, mode] if command == "repair-captured-puzzles" && mode == "dry-run" => {
-            let manifest = puzzle_repair::dry_run(&mut Database::read(Path::new(db))?)?;
-            println!("{}", serde_json::to_string_pretty(&manifest)?);
-            Ok(())
-        }
-        [command, db, mode]
-            if command == "repair-captured-puzzles" && mode == "dry-run-mate-reversal" =>
-        {
-            let manifest =
-                puzzle_repair::dry_run_mate_reversal(&mut Database::read(Path::new(db))?)?;
-            println!("{}", serde_json::to_string_pretty(&manifest)?);
-            Ok(())
-        }
-        [command, db, mode, input] if command == "repair-captured-puzzles" && mode == "apply" => {
-            let manifest = serde_json::from_slice(&bounded_file(input, 64 * 1024)?)?;
-            let path = Path::new(db);
-            let _lock = lock_database(path)?;
-            let mut db = Database::open(path)?;
-            let receipts = puzzle_repair::apply(&mut db, &manifest)?;
-            println!("{}", serde_json::to_string_pretty(&receipts)?);
-            Ok(())
-        }
         [command, db] if command == "audit-authored-puzzles" => print_tactic_audit(db, "").await,
         [command, db, after] if command == "audit-authored-puzzles" => {
             print_tactic_audit(db, after).await
@@ -2667,21 +2627,8 @@ async fn main() -> Result<()> {
             println!("{id}");
             Ok(())
         }
-        [command] if command == "repertoire-similarity" => {
-            print_similarity(repertoire_similarity::cli(io::stdin().lock()))
-        }
-        [command, db, repertoire, color] if command == "repertoire-similarity-input" => {
-            print_similarity(
-                repertoire_similarity::export(Path::new(db), repertoire, color).map_err(|error| {
-                    error
-                        .downcast_ref()
-                        .copied()
-                        .unwrap_or(repertoire_similarity::Error::Unavailable)
-                }),
-            )
-        }
         _ => anyhow::bail!(
-            "usage: tempo serve NEW_DB [PORT [--no-worker]] | tempo daily-queue-worker DIRECTORY | tempo migrate-games DB | tempo import-lichess-packs DB CATALOG | tempo import-openings OLD_DB NEW_DB | tempo import-content DB opening|tactic|gap INPUT | tempo audit-authored-puzzles DB [AFTER] | tempo repair-captured-puzzles DB dry-run|dry-run-mate-reversal|apply [MANIFEST] | tempo repertoire-similarity | tempo repertoire-similarity-input DB REPERTOIRE COLOR"
+            "usage: tempo serve NEW_DB [PORT [--no-worker]] | tempo daily-queue-worker DIRECTORY | tempo migrate-games DB | tempo import-lichess-packs DB CATALOG | tempo import-content DB opening|tactic|gap INPUT | tempo audit-authored-puzzles DB [AFTER]"
         ),
     }
 }

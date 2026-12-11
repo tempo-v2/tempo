@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 case "${1:-develop}" in
   develop)
-    time cargo test --locked --test repertoire_similarity
+    time cargo test --locked --bin tempo repertoire_similarity::tests
     time cargo test --locked -p tempo-stockfish-analysis --bin tempo-tactic-worker --test contract
     time npm --prefix ui test
     ;;
@@ -142,7 +142,7 @@ case "${1:-develop}" in
     check_boundary daily_store::opening_pass::tests::planner_prerequisites_are_metered_and_recover_on_the_same_slot
     check_boundary daily_store::tests::held_forecast_socket_leaves_required_preparation_and_http_study_available
     check_boundary daily_store::tests::failed_forecast_capture_consumes_only_the_optional_daily_claim
-    check_boundary puzzle_repair::tests::schema_37_upgrade_repair_and_replay_preserve_original_and_destination_history
+    check_boundary tactic_audit::tests::retained_repair_verifies_without_writing_and_rejects_a_mismatched_receipt
     check_boundary db::tests::schema_60_opening_due_projection_preserves_addressed_work
     check_boundary review::tests::ready_tactic_next_survives_opening_route_preparation_denial
     check_boundary review::tests::ready_tactic_next_survives_oversized_waiting_opening_prerequisites
