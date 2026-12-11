@@ -275,7 +275,11 @@ pub(crate) enum CoverageReply<'a> {
 pub(crate) enum CoverageEncounter {
     OutsideScope,
     Reached,
-    Gap { position: String, suffix: Vec<String> },
+    Gap {
+        position: String,
+        suffix: Vec<String>,
+        traversed: Vec<String>,
+    },
 }
 
 /// Follow actual opponent moves and only the published learner replies after
@@ -291,6 +295,7 @@ pub(crate) fn coverage_encounter<'a>(
     let mut board = chess::position(game.start())?;
     let mut reached = false;
     let mut suffix = Vec::new();
+    let mut traversed = Vec::new();
     let mut moves = game.moves();
     loop {
         ensure!(!stopped(), Unavailable);
@@ -303,12 +308,13 @@ pub(crate) fn coverage_encounter<'a>(
         if reached {
             if board.turn() == learner {
                 match reply(&position) {
-                    CoverageReply::Missing => return Ok(CoverageEncounter::Gap { position, suffix }),
+                    CoverageReply::Missing => return Ok(CoverageEncounter::Gap { position, suffix, traversed }),
                     CoverageReply::Authored(expected) if expected == played => {}
                     _ => break,
                 }
             }
             suffix.push(played.clone());
+            traversed.push(position);
         }
         board.play_unchecked(chess::parse_move(&board, &played)?);
     }

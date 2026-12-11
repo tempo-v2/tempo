@@ -25,6 +25,9 @@ const MAX_SCOPES: usize = 128;
 const MAX_ROWS: usize = 32_768;
 // Games supplies at most 16 archive addresses per page.
 const MAX_ARCHIVE_PAGES: usize = 8_192;
+const MAX_ARCHIVE_PROOF_STEPS: usize = 262_144;
+const MAX_ROW_PROOF_POSITIONS: usize = 128;
+const MAX_PREPARATION_PROOF_POSITIONS: usize = 131_072;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const WORK_LIMIT: Duration = Duration::from_secs(600);
 static PREPARATION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -274,7 +277,25 @@ fn game_counts(
 /// captured Openings facts are shared by every game in this scope.
 pub(super) struct GameCounts {
     reached_anchor: u64,
-    by_position: BTreeMap<String, (Vec<String>, BTreeSet<String>)>,
+    by_position: BTreeMap<String, ArchiveGap>,
+    proof_steps: usize,
+}
+
+struct ArchiveGap {
+    suffix: Vec<String>,
+    encounters: BTreeSet<String>,
+    proof: Option<BTreeSet<String>>,
+}
+
+fn extend_proof(proof: &mut Option<BTreeSet<String>>, positions: impl IntoIterator<Item = String>) {
+    let Some(known) = proof else { return };
+    for position in positions {
+        known.insert(position);
+        if known.len() > MAX_ROW_PROOF_POSITIONS {
+            *proof = None;
+            return;
+        }
+    }
 }
 
 impl GameCounts {
@@ -282,6 +303,7 @@ impl GameCounts {
         Self {
             reached_anchor: 0,
             by_position: BTreeMap::new(),
+            proof_steps: MAX_ARCHIVE_PROOF_STEPS,
         }
     }
 
@@ -310,17 +332,56 @@ impl GameCounts {
         match occurrence {
             CoverageEncounter::OutsideScope => {}
             CoverageEncounter::Reached => self.reached_anchor += 1,
-            CoverageEncounter::Gap { position, suffix } => {
+            CoverageEncounter::Gap {
+                position,
+                suffix,
+                traversed,
+            } => {
                 self.reached_anchor += 1;
-                self.by_position
+                let gap = self
+                    .by_position
                     .entry(position)
-                    .or_insert_with(|| (suffix, BTreeSet::new()))
-                    .1
-                    .insert(game_id);
+                    .or_insert_with(|| ArchiveGap {
+                        suffix,
+                        encounters: BTreeSet::new(),
+                        proof: Some(BTreeSet::new()),
+                    });
+                gap.encounters.insert(game_id);
+                if let Some(remaining) = self.proof_steps.checked_sub(traversed.len()) {
+                    self.proof_steps = remaining;
+                    extend_proof(&mut gap.proof, traversed);
+                } else {
+                    gap.proof = None;
+                }
             }
         }
         Ok(())
     }
+}
+
+fn forecast_proof(
+    anchor: &pgn_reader::shakmaty::Chess,
+    gap: &super::Gap,
+    target: &str,
+    proof: &mut Option<BTreeSet<String>>,
+) -> Result<()> {
+    for suffix in std::iter::once(&gap.moves).chain(&gap.alternate_routes) {
+        if proof.is_none() {
+            break;
+        }
+        ensure!(suffix.len() <= super::MAX_PATH, optional_read::Unavailable);
+        let mut board = anchor.clone();
+        for movement in suffix {
+            extend_proof(proof, [chess::position_id(&board)]);
+            let legal = chess::parse_move(&board, movement)?;
+            board.play_unchecked(legal);
+        }
+        ensure!(
+            chess::position_id(&board) == target,
+            optional_read::Unavailable
+        );
+    }
+    Ok(())
 }
 
 /// One source scope joins model and Games evidence without requiring either
@@ -337,7 +398,7 @@ pub(super) fn scope_gaps(
     if let Some(forecast) = forecast {
         for gap in &forecast.gaps {
             let position = chess::position_id(&chess::position(&gap.fen)?);
-            model.insert(position, (gap.moves.clone(), gap.probability));
+            model.insert(position, gap);
         }
     }
     let positions = model
@@ -346,19 +407,27 @@ pub(super) fn scope_gaps(
         .cloned()
         .collect::<BTreeSet<_>>();
     let complete_forecast = forecast.is_some_and(|forecast| forecast.unresolved <= 0.000_000_01);
-    Ok(positions
+    let anchor = chess::board_at(&scan.route, scan.route.moves.len())?;
+    positions
         .into_iter()
-        .filter_map(|position| {
-            let prediction = model.get(&position);
+        .map(|position| -> Result<ScopeGap> {
+            let prediction = model.get(&position).copied();
             let observed = games
                 .as_ref()
                 .and_then(|games| games.by_position.get(&position));
             let suffix = prediction
-                .map(|(suffix, _)| suffix)
-                .or(observed.map(|(suffix, _)| suffix))?;
+                .map(|gap| &gap.moves)
+                .or(observed.map(|gap| &gap.suffix))
+                .context("Missing contributing route")?;
             let mut lead_in = scan.route.clone();
             lead_in.moves.extend_from_slice(suffix);
-            Some(ScopeGap {
+            let mut proof = observed.map_or_else(|| Some(BTreeSet::new()), |gap| gap.proof.clone());
+            if let Some(gap) = prediction {
+                if forecast_proof(&anchor, gap, &position, &mut proof).is_err() {
+                    proof = None;
+                }
+            }
+            Ok(ScopeGap {
                 lead_in,
                 position,
                 repertoire: scan.repertoire.clone(),
@@ -367,18 +436,21 @@ pub(super) fn scope_gaps(
                 reply_revision,
                 anchor_plies: scan.route.moves.len(),
                 anchor_line: anchor_line.into(),
+                proof,
                 maia: prediction
-                    .map(|(_, probability)| *probability)
+                    .map(|gap| gap.probability)
                     .or_else(|| complete_forecast.then_some(0.0)),
                 games: games.as_ref().map_or(GameEvidence::Unavailable, |games| {
                     GameEvidence::Complete {
                         reached_anchor: games.reached_anchor,
-                        encounters: observed.map(|(_, ids)| ids.clone()).unwrap_or_default(),
+                        encounters: observed
+                            .map(|gap| gap.encounters.clone())
+                            .unwrap_or_default(),
                     }
                 }),
             })
         })
-        .collect())
+        .collect()
 }
 
 pub(super) enum GameEvidence {
@@ -398,6 +470,7 @@ pub(super) struct ScopeGap {
     pub anchor_plies: usize,
     pub anchor_line: String,
     pub lead_in: Route,
+    proof: Option<BTreeSet<String>>,
     pub maia: Option<f64>,
     pub games: GameEvidence,
 }
@@ -414,6 +487,16 @@ pub(super) struct RankedGap {
     pub provisional: bool,
     pub ranking_repertoire: String,
     pub owners: Vec<Owner>,
+    #[serde(default)]
+    proof: Option<BTreeSet<String>>,
+}
+
+impl RankedGap {
+    fn public(&self) -> Value {
+        json!({"position":self.position,"color":self.color,"score":self.score,"maia":self.maia,
+            "encounters":self.encounters,"reached_anchor":self.reached_anchor,"distinct_games":self.distinct_games,
+            "provisional":self.provisional,"ranking_repertoire":self.ranking_repertoire,"owners":self.owners})
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -454,6 +537,7 @@ async fn prepare(path: PathBuf, writer: writer::Writer, expected_dataset: String
     let mut gaps = Vec::new();
     let mut summary = Vec::new();
     let mut archive_pages = MAX_ARCHIVE_PAGES;
+    let mut proof_positions = MAX_PREPARATION_PROOF_POSITIONS;
     for scope in scopes {
         ensure!(!stopped(), optional_read::Unavailable);
         let id = super::base_report_id(&captured.dataset, scope.revision, &scope.scan)?;
@@ -512,14 +596,24 @@ async fn prepare(path: PathBuf, writer: writer::Writer, expected_dataset: String
             "anchor":scope.scan.route,"maia":mass,
             "games":games.as_ref().map(|counts| counts.reached_anchor)
         }));
-        gaps.extend(scope_gaps(
+        let mut scope_rows = scope_gaps(
             &scope.scan,
             &id,
             &scope.anchor_line,
             scope.revision,
             forecast.as_ref(),
             games,
-        )?);
+        )?;
+        for row in &mut scope_rows {
+            if let Some(proof) = &row.proof {
+                if let Some(remaining) = proof_positions.checked_sub(proof.len()) {
+                    proof_positions = remaining;
+                } else {
+                    row.proof = None;
+                }
+            }
+        }
+        gaps.extend(scope_rows);
         ensure!(
             gaps.len() <= MAX_ROWS,
             "Priority gap projection exceeds its row budget"
@@ -671,6 +765,7 @@ fn selected_owner(
             fen,
             variant_owned: false,
             moves: vec![],
+            alternate_routes: vec![],
             probability: row.maia.unwrap_or_default(),
         },
     ))
@@ -719,7 +814,11 @@ fn row_withheld(
     protected: &[String],
     check: &dyn Fn() -> Result<()>,
 ) -> Result<bool> {
-    if protected.contains(&gap.position) {
+    if protected.is_empty() {
+        return Ok(false);
+    }
+    let Some(proof) = &gap.proof else { return Ok(true) };
+    if protected.contains(&gap.position) || protected.iter().any(|position| proof.contains(position)) {
         return Ok(true);
     }
     for owner in &gap.owners {
@@ -793,7 +892,7 @@ pub(crate) async fn list(
             }
             let mut displayed = BTreeSet::new();
             gap.owners.retain(|owner| displayed.insert(owner.repertoire.clone()));
-            gaps.push(serde_json::to_value(gap)?);
+            gaps.push(gap.public());
         }
         let mut summary: Vec<Value> = serde_json::from_str(&summary)?;
         ensure!(summary.len() <= MAX_SCOPES, optional_read::Unavailable);
@@ -896,9 +995,15 @@ pub(super) fn rank(scopes: Vec<ScopeGap>) -> Result<Vec<RankedGap>> {
                 .any(|(scope, _, count, _)| scope.maia.is_none() || count.is_none()),
             ranking_repertoire: first.repertoire.clone(),
             owners: Vec::new(),
+            proof: Some(BTreeSet::new()),
         };
         // Every contributing route is needed to authorize the combined evidence.
         for (scope, _, _, _) in scopes {
+            if let Some(proof) = scope.proof {
+                extend_proof(&mut row.proof, proof);
+            } else {
+                row.proof = None;
+            }
             row.owners.push(Owner {
                 repertoire: scope.repertoire,
                 reply_revision: scope.reply_revision,
@@ -985,6 +1090,7 @@ mod tests {
             Ok(super::super::Gap {
                 fen,
                 moves: route.moves,
+                alternate_routes: vec![],
                 variant_owned: false,
                 probability,
             })
@@ -1176,7 +1282,7 @@ mod tests {
                 with_active.by_position.keys().collect::<Vec<_>>(),
                 vec![&gap]
             );
-            assert_eq!(with_active.by_position[&gap].1.len(), 1);
+            assert_eq!(with_active.by_position[&gap].encounters.len(), 1);
 
             let held_only = opening_catalog::reserve(&db, &repertoire, "white")?;
             let held = opening_catalog::stage_reply_payload(
@@ -1484,9 +1590,9 @@ mod tests {
             assert_eq!(counts.reached_anchor, 1, "{name}");
             let target = chess::position_id(&chess::board_at(&main, target_ply)?);
             assert_eq!(counts.by_position.len(), 1, "{name}");
-            let (suffix, games) = &counts.by_position[&target];
-            assert_eq!(suffix, &main.moves[start_at..target_ply]);
-            assert_eq!(games.len(), 1, "{name}");
+            let gap = &counts.by_position[&target];
+            assert_eq!(gap.suffix, main.moves[start_at..target_ply]);
+            assert_eq!(gap.encounters.len(), 1, "{name}");
             assert_eq!(archive_pages, MAX_ARCHIVE_PAGES - 1);
             assert!(
                 matches!(game_counts(&path, scan, &captured, Instant::now() + Duration::from_secs(5),
@@ -1601,6 +1707,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn transposed_archive_and_model_witnesses_withhold_the_combined_gap() -> Result<()> {
+        fn unprotected(_: &Connection) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+        fn protected(_: &Connection) -> Result<Vec<String>> {
+            let route = chess::parse_gap_pgn("1. Nf3")?.main;
+            Ok(vec![chess::position_id(&chess::board_at(&route, 1)?)])
+        }
+        async fn body(result: ViewResult) -> Result<Value> {
+            let response = result.map_err(|error| error.0)?;
+            Ok(serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 65536).await?,
+            )?)
+        }
+
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("transposed-witnesses.sqlite");
+        let db = Database::init(&path)?;
+        let mut base = None;
+        for pgn in ["1. g3 d5", "1. Nf3 d5", "1. c4 e5"] {
+            let line = catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: "Black repertoire".into(),
+                    color: "black".into(),
+                    start_at: 0,
+                    route: chess::parse_gap_pgn(pgn)?.main,
+                },
+                base.as_deref(),
+            )?;
+            base.get_or_insert(line);
+        }
+        let repertoire = base.unwrap();
+        let today = chrono::Local::now().date_naive();
+        for (opponent, pgn) in [
+            ("First witness", "1. g3 d5 2. Nf3 Nf6"),
+            ("Alternate witness", "1. Nf3 d5 2. g3 Nf6"),
+            ("Unrelated", "1. c4 e5 2. Nc3 Nc6"),
+        ] {
+            archive_for(&db, Color::Black, opponent, pgn, today)?;
+        }
+        let make_gap = |pgn, probability, alternate_routes| -> Result<Value> {
+            let route = chess::parse_gap_pgn(pgn)?.main;
+            Ok(
+                json!({"fen":chess::fen(&chess::board_at(&route, route.moves.len())?),
+                "moves":route.moves,"probability":probability,"alternate_routes":alternate_routes}),
+            )
+        };
+        let transposed = make_gap("1. g3 d5 2. Nf3", 0.7, json!([["g1f3", "d7d5", "g2g3"]]))?;
+        let unrelated = make_gap("1. c4 e5 2. Nc3", 0.3, json!([]))?;
+        let position = chess::position_id(&chess::position(transposed["fen"].as_str().unwrap())?);
+        let other_position =
+            chess::position_id(&chess::position(unrelated["fen"].as_str().unwrap())?);
+        let report = json!({"model":super::super::CURRENT_MODEL,"gaps":[transposed,unrelated],
+            "reach":{},"paths":[],"ended":0.,"conflict":0.,"unresolved":0.});
+        let dataset = db::dataset(&db)?;
+        let scopes = scopes(&db, &dataset, &|| false)?;
+        assert_eq!(scopes.len(), 1);
+        let scope = &scopes[0];
+        let id = super::super::base_report_id(&dataset, scope.revision, &scope.scan)?;
+        db.execute(
+            "INSERT INTO coverage_report VALUES(?1,?2,?3,?4,'malformed forecast')",
+            (
+                &id,
+                &repertoire,
+                scope.revision,
+                serde_json::to_string(&scope.scan)?,
+            ),
+        )?;
+        let writer = writer::Writer::start(Database::open(&path)?, None)?;
+        let page = || Page {
+            dataset: dataset.clone(),
+            offset: 0,
+            generation: None,
+        };
+        let mut disclosed = Vec::new();
+        for forecast_only in [false, true] {
+            if forecast_only {
+                db.execute(
+                    "UPDATE coverage_report SET report=?2 WHERE id=?1",
+                    (&id, report.to_string()),
+                )?;
+                db.execute("UPDATE games SET game_ir=X'0000000000000000'", [])?;
+            }
+            prepare(path.clone(), writer.clone(), dataset.clone()).await?;
+            let open = body(list(path.clone(), page(), unprotected).await).await?;
+            assert_eq!(open["total"], 2);
+            let rows = open["gaps"].as_array().unwrap();
+            let ordinal = rows
+                .iter()
+                .position(|row| row["position"] == position)
+                .unwrap();
+            let other = rows
+                .iter()
+                .position(|row| row["position"] == other_position)
+                .unwrap();
+            let row = &rows[ordinal];
+            if forecast_only {
+                assert_eq!(row["maia"], 0.7);
+                assert!(row["encounters"].is_null());
+            } else {
+                assert_eq!(row["encounters"], 2);
+                assert!(row["maia"].is_null());
+            }
+            assert!(row.get("proof").is_none());
+            let hidden = body(list(path.clone(), page(), protected).await).await?;
+            assert_eq!(hidden["gaps"][other], rows[other]);
+            let address = Address {
+                dataset: dataset.clone(),
+                generation: open["generation"].as_str().unwrap().into(),
+                ordinal,
+                repertoire: repertoire.clone(),
+            };
+            let inspected = body(inspect(path.clone(), address, protected).await).await?;
+            disclosed.push((
+                forecast_only,
+                hidden["gaps"][ordinal]["withheld"].as_bool(),
+                inspected["status"].clone(),
+            ));
+        }
+        assert_eq!(
+            disclosed,
+            [
+                (false, Some(true), json!("withheld")),
+                (true, Some(true), json!("withheld"))
+            ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ranked_list_and_inspection_withhold_evidence_from_any_contributing_route() -> Result<()>
     {
         fn first_owner_protected(_: &Connection) -> Result<Vec<String>> {
@@ -1655,6 +1892,7 @@ mod tests {
                 anchor_plies: 0,
                 anchor_line: repertoire.into(),
                 lead_in: chess::parse_gap_pgn(pgn)?.main,
+                proof: Some(BTreeSet::new()),
                 maia: Some(maia),
                 games: GameEvidence::Complete {
                     reached_anchor: 1,
@@ -1749,6 +1987,7 @@ mod tests {
             anchor_plies: 0,
             anchor_line: original.clone(),
             lead_in: route,
+            proof: Some(BTreeSet::new()),
             maia: Some(0.12),
             games: GameEvidence::Unavailable,
         }])?;
