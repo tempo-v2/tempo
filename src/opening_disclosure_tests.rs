@@ -158,7 +158,10 @@ async fn library_paging_rejects_an_old_basis_before_a_safe_later_cursor() -> Res
     let db = Database::init(&database)?;
     let dataset = db::dataset(&db)?;
     let protected = [&SICILIAN_LEAD[..], &["b1c3"]].concat();
-    let safe = white_line("Public route", &["e2e4", "e7e5", "g1f3"]).route;
+    let safe = chess::Route {
+        fen: chess::fen(&chess::position("")?),
+        moves: ["e2e4", "e7e5", "g1f3"].map(String::from).to_vec(),
+    };
     let book = catalog::save_opening(&db, &white_line("Mixed repertoire", &protected), None)?;
     let other = catalog::save_opening(
         &db,
@@ -171,8 +174,8 @@ async fn library_paging_rejects_an_old_basis_before_a_safe_later_cursor() -> Res
         "WITH RECURSIVE pages(n) AS (
              SELECT 1 UNION ALL SELECT n+1 FROM pages WHERE n<100
          )
-         INSERT INTO openings(id,repertoire_id,name,color,route,start_at)
-         SELECT ?1 || printf('-%03d',n), ?1, 'Public line ' || n, 'white', ?2, 0
+         INSERT INTO openings(id,repertoire_id,name,color,route,canonical_route,start_at)
+         SELECT ?1 || printf('-%03d',n), ?1, 'Public line ' || n, 'white', ?2, ?2, 0
          FROM pages",
         rusqlite::params![book, serde_json::to_string(&safe)?],
     )?;
@@ -195,7 +198,12 @@ async fn library_paging_rejects_an_old_basis_before_a_safe_later_cursor() -> Res
                 request = request.query(&[("disclosure_basis", basis)]);
             }
             let response = request.send().await?;
-            Ok((response.status(), response.json().await?))
+            let status = response.status();
+            let diagnostic = response.headers().get("x-tempo-read-diagnostic").cloned();
+            let body: Value = response.json().await?;
+            anyhow::ensure!(status != StatusCode::SERVICE_UNAVAILABLE,
+                "Library page unavailable: {body}; {diagnostic:?}");
+            Ok((status, body))
         };
         let (status, first) = page(&book, "", Some("")).await?;
         assert_eq!(status, StatusCode::OK);
