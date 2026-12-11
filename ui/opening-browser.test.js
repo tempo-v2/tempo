@@ -25,7 +25,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const departedMoves = ["e2e4", "e7e5", "g1f3"];
   const departedSan = ["1. e4", "1… e5", "2. Nf3"];
 
-  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld } of [
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape } of [
     { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
     { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
@@ -35,6 +35,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
     { label: "a differing saved learner reply remains a missed move", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: ["f1c4"] },
     { label: "protected book results preserve board input and hide claimed departures and authoring", dataset: "A",
       moves: departedMoves, san: departedSan, selected: true, next: [], repliesWithheld: true },
+    { label: "a mounted saved example disappears when Study becomes active while hidden", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], savedTape: true },
     { label: "a matching White repertoire opens the exact edit position", dataset: "A", moves: caroMoves.slice(0, 4),
       san: caroSan.slice(0, 4), selected: false, next: ["b1c3"], matched: 4, enterAtMatch: true },
     { label: "an uncovered repertoire does not offer a played continuation", dataset: "A", moves: caroMoves, san: caroSan,
@@ -47,6 +49,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
     await t.test(label, async t => {
       const { window, document } = parseHTML("<html><body><main></main></body></html>");
       window.matchMedia = () => ({ matches: true });
+      let hidden = false;
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
       const storageKey = "tempo-opening-browser";
       const savedBook = { id: "old-repertoire", color: "white", example_line: "Saved opening" };
       const savedMoves = next ? moves : ["e2e4"];
@@ -73,13 +77,17 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const requests = [];
       let confirmProfile;
       const bookReads = [];
+      let studyActive = Boolean(repliesWithheld);
+      const savedLines = savedTape ? [{
+        id: "disclosed-line", name: "Disclosed saved example", moves: [...departedMoves, "b8c6"],
+      }] : [];
       t.mock.method(globalThis, "fetch", (path, request) => {
         requests.push(path);
         if (path === "/api/context") return new Promise(resolve => { confirmProfile = resolve; });
         if (path === "/api/openings/browse") {
           bookReads.push(JSON.parse(request.body));
-          return Promise.resolve(Response.json({ kind: "page", replies_withheld: Boolean(repliesWithheld),
-            books: next ? [{ repertoire: savedBook, matched, next, lines: [] }] : [] }));
+          return Promise.resolve(Response.json({ kind: "page", replies_withheld: studyActive,
+            books: next ? [{ repertoire: savedBook, matched, next, lines: studyActive ? [] : savedLines }] : [] }));
         }
         if (String(path).startsWith("https://explorer.lichess.org/masters?")) return Response.json({ moves: [] });
         if (path === "/api/openings/explorer") return Response.json({ kind: "needs_token" });
@@ -158,6 +166,23 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           assert.equal(button("Check coverage from here"), undefined);
           assert.equal(board().getAttribute("aria-disabled"), "false", "local exploration stays available");
           assert.deepEqual(drafts, []);
+        } else if (savedTape) {
+          await act(async () => click("Disclosed saved example"));
+          assert.ok(button("2… Nc6"), "the fresh example displays the saved continuation");
+          assert.equal(JSON.parse(values.get(storageKey)).analysis, null, "saved examples do not become session board moves");
+          hidden = true;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          assert.equal(button("2… Nc6"), undefined, "the mounted tape is concealed on hide");
+          assert.deepEqual(played(), san, "locally entered moves remain on the board");
+          studyActive = true;
+          hidden = false;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          assert.equal(button("Disclosed saved example"), undefined, "old results are not shown while refreshing");
+          await act(async () => confirmProfile(Response.json({ dataset })));
+          await waitForBook(2);
+          assert.match(document.body.textContent, /Saved replies are hidden during your active Study exercise/);
+          assert.equal(button("2… Nc6"), undefined);
+          assert.deepEqual(played(), san);
         } else if (enterAtMatch) {
           await act(async () => click("Edit Saved opening at this position"));
           await waitForBook(2);
@@ -312,6 +337,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let switchAfterRename = false;
   let foreignSavedLinePage = false;
   let withheldSavedLinePage = false;
+  let libraryHidden = false;
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => libraryHidden });
   let replacementCase;
   let resolveReplacement;
   let manualGame;
@@ -872,16 +899,34 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Browse moves");
     assert.deepEqual(savedLineReads, [{ expected: "A", after: null }]);
     assert.match(document.body.textContent, /A saved line 0/);
+    await click("A saved line 0");
+    assert.ok(button("Analyze position"), "a disclosed replay is selected");
     withheldSavedLinePage = true;
     await click("Load more");
     assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99" });
     assert.match(document.body.textContent, /Finish the active Study exercise/);
     assert.doesNotMatch(document.body.textContent, /A saved line 0/);
     assert.equal(Boolean(button("Load more")), false);
+    assert.equal(button("Analyze position"), undefined, "a guarded list denial closes its selected replay");
+    assert.equal(button("Edit line"), undefined);
     withheldSavedLinePage = false;
     await click("Retry list");
     assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null });
     assert.match(document.body.textContent, /A saved line 0/);
+    await click("A saved line 0");
+    await click("Analyze position");
+    assert.ok(button("Back to saved line"), "the authorized saved line is mounted in analysis");
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(button("Back to saved line"), undefined, "the selected saved analysis is concealed on hide");
+    withheldSavedLinePage = true;
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null });
+    assert.match(document.body.textContent, /Finish the active Study exercise/);
+    assert.equal(button("Back to saved line"), undefined);
+    withheldSavedLinePage = false;
+    await click("Retry list");
     dataset = "B";
     await click("Load more");
     assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99" });

@@ -96,6 +96,10 @@ function useList(endpoint, dataset) {
     function visibilityChanged() {
       if (document.hidden) {
         if (request || dataset) refresh = true;
+        if (dataset) {
+          tail = undefined;
+          update(() => emptyList);
+        }
         request?.abort();
       } else if (refresh) {
         void read();
@@ -206,6 +210,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const [draft, setDraft] = useState(() => fromGame ? {
     fen: fromGame.fen, moves: fromGame.moves, start_at: fromGame.start_at,
   } : initial);
+  const [draftBranch, setDraftBranch] = useState(null);
   const [continuation, setContinuation] = useState(() => isContinuationDraft(fromGame) ? {
     source: fromGame.source, dataset: fromGame.dataset, id: fromGame.continuationId,
     uncoveredReply: fromGame.uncoveredReply,
@@ -293,7 +298,12 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   }, []);
   const [savedRevision, setSavedRevision] = useState(0);
   useLayoutEffect(() => sounds.cancel, [sounds, opening, color]);
-  const drafting = creating && !draftPaused && !opening;
+  const savedBranchVisible = !draftBranch || (canUseLibrary && list.rows.some(line =>
+    line.id === draftBranch.line && line.dataset === draftBranch.dataset &&
+    line.repertoire_id === draftBranch.repertoire && line.color === draftBranch.color &&
+    line.route.fen === draft.fen && draft.start_at <= line.route.moves.length &&
+    line.route.moves.slice(0, draft.start_at).every((move, ply) => draft.moves[ply] === move)));
+  const drafting = creating && !draftPaused && !opening && savedBranchVisible;
   const draftPresentation = useRef(0);
   useLayoutEffect(() => {
     draftPresentation.current += 1;
@@ -326,8 +336,31 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     sourceRequest.current = null;
     setCheckingReplacement(false);
   }
+  const concealSavedView = useEffectEvent(scope => {
+    const inScope = line => line && (!scope ||
+      line.repertoire_id === scope.id && line.color === scope.color && line.dataset === scope.dataset);
+    if (inScope(opening)) {
+      setOpening(null);
+      setAnalysisPly(null);
+      setAnalysisLineChanged(false);
+      setPly(0);
+    }
+    if (inScope(editing)) setEditing(null);
+    if (!scope || (confirmedReply?.book.id === scope.id && confirmedReply.book.color === scope.color)) {
+      setConfirmedReply(null);
+    }
+    if (!scope || (saveDestination?.id === scope.id && saveDestination.color === scope.color)) {
+      cancelSource();
+      setReplacementPreview(null);
+      setReplyConflict(null);
+    }
+  });
+  useLayoutEffect(() => {
+    if (catalogChanged) concealSavedView();
+    else if (list.error?.code === "opening_answer_withheld") concealSavedView(selectedRepertoire);
+  }, [catalogChanged, list.error?.code, selectedRepertoire]);
   useEffect(() => {
-    const hide = () => { if (document.hidden) cancelSource(); };
+    const hide = () => { if (document.hidden) concealSavedView(); };
     document.addEventListener("visibilitychange", hide);
     return () => {
       document.removeEventListener("visibilitychange", hide);
@@ -361,6 +394,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     setContinuation(null);
     setStartingText("");
     const branching = branchAt !== undefined;
+    setDraftBranch(branching ? { line: source.id, dataset: source.dataset,
+      repertoire: source.repertoire_id, color: source.color } : null);
     editDraft(branching ? {
       ...source.route, moves: source.route.moves.slice(0, branchAt), start_at: branchAt,
     } : initial);
@@ -405,6 +440,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       }
       if (!await detachGameDraft(request.signal) || request.signal.aborted) return;
       sounds.cancel();
+      setDraftBranch(null);
       setDraft({ ...draft, ...route, start_at: useExistingMoves ? 0 : route.moves.length });
       setOpening(null);
       notify(useExistingMoves && route.moves.length ? "Moves loaded." : "Position loaded. Play your continuation.");
@@ -611,17 +647,20 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   }
   const [contextFailure, setContextFailure] = useState("");
   const [contextAttempt, setContextAttempt] = useState(0);
+  const acceptContext = useEffectEvent(context => {
+    if (dataset && dataset !== context.dataset) { setLibraryProfileChanged(true); return; }
+    setDataset(context.dataset);
+    setContextFailure("");
+  });
   useEffect(() => visibleRead(async signal => {
     try {
       const context = await readViewWithRetry("context", signal);
       if (typeof context?.dataset !== "string" || !context.dataset) throw new Error("Could not check the current Tempo profile.");
-      if (dataset && dataset !== context.dataset) { setLibraryProfileChanged(true); return; }
-      setDataset(context.dataset);
-      setContextFailure("");
+      if (!signal.aborted) acceptContext(context);
     } catch (failure) {
       if (!signal.aborted) setContextFailure(failure.message);
     }
-  }), [contextAttempt]);
+  }, undefined, { refreshOnReturn: true }), [contextAttempt]);
   useEffect(() => {
     if (!nameRefresh) return;
     const { entry, view } = nameRefresh;
@@ -981,6 +1020,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       cancelSource();
       setOpening(null);
       setCreating(true);
+      setDraftBranch(null);
 
       resetDraft(initial);
       setContinuation(null);
@@ -1016,7 +1056,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     <button disabled={busy || holdDraft || draft.moves.length <= draft.start_at} onClick={() => resetDraft({ ...draft, moves: draft.moves.slice(0, -1) })}>Undo</button>
     {!browserDataset && <button disabled={busy || holdDraft} onClick={async () => {
       if (!await detachGameDraft()) return;
-      resetDraft(initial); setDraftDataset(null); setDestination(fromGame ? null : "new");
+      setDraftBranch(null); resetDraft(initial); setDraftDataset(null); setDestination(fromGame ? null : "new");
     }}>Start over</button>}
     <span>{showGameDraft && draft.moves.length ? `Line through ${game.moveNumber() - Number(game.turn() === "w")}${game.turn() === "w" ? "..." : "."}${game.history().at(-1)}` :
       `${draft.moves.length - draft.start_at} continuation plies`}</span>
@@ -1034,6 +1074,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         Review reply replacement
       </button>
     </section>}
+    {creating && !draftPaused && !opening && !savedBranchVisible && <p role="status">
+      This draft needs its saved starting line. Reopen that line to continue, or <button type="button"
+        onClick={() => { setDraftBranch(null); resetDraft(initial); setCreating(false); }}>Discard line draft</button>.
+    </p>}
     {onContinueReply && !opening && !drafting && canUseLibrary && confirmedReply?.dataset === dataset && <button className="primary" type="button"
       onClick={() => onContinueReply(confirmedReply)}>Continue from the saved reply</button>}
     {draftProfileChanged && <p role="alert">This draft belongs to another Tempo profile.</p>}
@@ -1126,6 +1170,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
               if (!await detachGameDraft()) return;
               cancelSource();
               setDraftDataset(null);
+              setDraftBranch(null);
               setCreating(false);
               setDraftPaused(false);
               setStartingText("");

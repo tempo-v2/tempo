@@ -20,7 +20,7 @@ function restore(dataset) {
     if (!saved || saved.dataset !== dataset) return fresh;
     // Saved example routes are disclosure-scoped server reads. Every visit
     // must obtain them again rather than restoring the previously shown tape.
-    if (saved.analysis?.sourceLine) saved.analysis = null;
+    if (usesSavedTape(saved.analysis)) saved.analysis = null;
     if (saved.game.length > MAX_PLIES || saved.analysis?.moves.length > MAX_PLIES ||
       !Number.isInteger(saved.gamePly) || saved.gamePly < 0 || saved.gamePly > saved.game.length) return fresh;
     if (saved.analysis && (!Number.isInteger(saved.analysis.ply) ||
@@ -38,6 +38,10 @@ function address(book) {
   return book ? { id: book.id, color: book.color } : null;
 }
 
+function usesSavedTape(analysis) {
+  return Boolean(analysis?.sourceLine || analysis?.savedReply);
+}
+
 function useBook(dataset, moves, selected) {
   const key = JSON.stringify([dataset, moves, address(selected)]);
   const [result, setResult] = useState(null);
@@ -48,7 +52,13 @@ function useBook(dataset, moves, selected) {
   useEffect(() => {
     if (!dataset) return;
     setExtra(null);
-    return visibleRead(async parent => {
+    const hide = () => {
+      if (!document.hidden) return;
+      pending.current?.controller.abort();
+      setResult(null);
+    };
+    document.addEventListener("visibilitychange", hide);
+    const cleanup = visibleRead(async parent => {
       // The move itself is local. Collapse rapid play and seek only the latest prefix.
       if (parent.aborted) return;
       const delayed = AbortSignal.any([parent, AbortSignal.timeout(70)]);
@@ -56,6 +66,10 @@ function useBook(dataset, moves, selected) {
       if (parent.aborted) return;
       await load({}, parent);
     }, undefined, { refreshOnReturn: true });
+    return () => {
+      document.removeEventListener("visibilitychange", hide);
+      cleanup();
+    };
   }, [key, reload]);
 
   async function load(page, signal) {
@@ -86,7 +100,8 @@ function useBook(dataset, moves, selected) {
         });
       } catch (error) {
         if (!signal.aborted && !controller.signal.aborted) {
-          setResult(prior => ({ ...(prior?.key === key ? prior : {}), key, error: error.message }));
+          const replies_withheld = error.code === "opening_answer_withheld";
+          setResult({ key, error: error.message, replies_withheld });
         }
       } finally {
         if (pending.current === request) pending.current = null;
@@ -127,7 +142,7 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
     } catch (error) {
       if (!signal.aborted) setContext({ error: error.message });
     }
-  }), [retry]);
+  }, undefined, { refreshOnReturn: true }), [retry]);
   return <OpeningBoard dataset={context?.dataset}
     contextError={context?.error} retryContext={() => setRetry(n => n + 1)}
     sounds={sounds} onDraft={onDraft} onSettings={onSettings} readParkedDraft={readParkedDraft}
@@ -149,8 +164,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     // The accepted reply provides a starting route. Browse still confirms current coverage.
     if (start?.dataset === dataset && start.route.fen === rootFen && session === fresh && !notation) {
       const { moves } = start.route;
-      setSession({ ...fresh, game: moves, gamePly: moves.length, selected: start.book,
-        analysis: { moves, ply: moves.length } });
+      setSession({ ...restore(dataset), selected: start.book, flipped: false,
+        analysis: { moves, ply: moves.length, savedReply: true } });
     // Every local session edit replaces fresh, including a reset back to the starting position.
     } else if (activeDataset || (session === fresh && !notation)) {
       setSession(restore(dataset));
@@ -189,6 +204,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const chosen = selected ? groups[0] : null;
   const matched = chosen?.matched;
   const replyWithheld = Boolean(current?.replies_withheld);
+  if (replyWithheld && usesSavedTape(analysis)) setSession({ ...session, analysis: null });
   const departed = !replyWithheld && typeof matched === "number" && matched < queryMoves.length;
   const catalogChoices = useRef(new Map());
   if (selected && !catalogChoices.current.has(repertoireKey(selected))) {
@@ -210,14 +226,25 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const canAddPlayedLine = dataset && departureMove && !current.error && !resumableDraft && continuationStart < entered.length;
   useLayoutEffect(() => sounds.cancel, [sounds, selected?.id, flipped, Boolean(analysis)]);
   useEffect(() => {
+    const hide = () => {
+      if (document.hidden) {
+        setSession(prior => usesSavedTape(prior.analysis) ? { ...prior, analysis: null } : prior);
+      }
+    };
+    document.addEventListener("visibilitychange", hide);
+    return () => document.removeEventListener("visibilitychange", hide);
+  }, []);
+  useEffect(() => {
     if (!dataset) return;
-    const retainedSession = analysis?.sourceLine ? { ...session, analysis: null } : session;
+    const retainedSession = usesSavedTape(session.analysis) ? { ...session, analysis: null } : session;
     try { sessionStorage.setItem(storageKey, JSON.stringify({ ...retainedSession, dataset })); }
     catch { /* The current session is still usable without browser storage. */ }
-  }, [session, dataset, analysis?.sourceLine]);
+  }, [session, dataset]);
 
   function select(book) {
-    setSession(prior => ({ ...prior, selected: book, flipped: false }));
+    setSession(prior => ({ ...prior, selected: book, flipped: false,
+      analysis: usesSavedTape(prior.analysis) && (book?.id !== prior.selected?.id || book?.color !== prior.selected?.color)
+        ? null : prior.analysis }));
   }
 
   function seek(next) {
