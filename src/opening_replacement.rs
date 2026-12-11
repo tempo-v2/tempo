@@ -9,6 +9,31 @@ use std::collections::{BTreeMap, BTreeSet};
 pub type Choices = BTreeMap<String, String>;
 pub(crate) const RETIRE_WRITES: usize = 12;
 
+#[derive(Debug)]
+pub(crate) enum EditRejected {
+    OtherDataset,
+    Invalid(String),
+    Stale,
+    Superseded,
+    OverBudget,
+}
+impl std::fmt::Display for EditRejected {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::OtherDataset => {
+                "This save belongs to a different dataset. Retry it in the original dataset."
+            }
+            Self::Invalid(message) => message,
+            Self::Stale => {
+                "The saved repertoire changed. Reopen the line to edit its current moves."
+            }
+            Self::Superseded => "Reopen the saved line to use the current editor.",
+            Self::OverBudget => "This edit exceeds the online limit for changing a saved line.",
+        })
+    }
+}
+impl std::error::Error for EditRejected {}
+
 #[derive(Serialize)]
 pub struct ChangedLine {
     pub id: String,

@@ -5,7 +5,7 @@ use catalog::{
     ONLINE_WRITE_LIMIT, OPENING_LINE_WRITES, OPENING_REPLY_WRITES, OpeningCard, OpeningDestination,
     OpeningPlan, OverBudget, ReplyPublication, SavedOpening,
 };
-use opening_replacement::RETIRE_WRITES;
+use opening_replacement::{EditRejected as Rejected, RETIRE_WRITES};
 use rusqlite::{Connection, TransactionBehavior::Immediate};
 
 fn reply_writes(
@@ -121,7 +121,6 @@ impl SaveIdentity {
         destination: Option<&OpeningDestination>,
         source: Option<&str>,
     ) -> Result<Self> {
-        use crate::opening_edit::Rejected;
         ensure!(
             !dataset.is_empty()
                 && dataset.len() <= 64
@@ -144,7 +143,6 @@ impl SaveIdentity {
     }
 
     pub(crate) fn replay(&self, db: &Connection) -> Result<Option<SavedOpening>> {
-        use crate::opening_edit::Rejected;
         ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
         let Some(result) = opening_replacement::receipt(db, &self.key)? else {
             return Ok(None);
@@ -173,7 +171,7 @@ pub(crate) fn apply_in_destination(
     if let Some(dataset) = dataset {
         ensure!(
             db::dataset(&tx)? == dataset,
-            crate::opening_edit::Rejected::OtherDataset
+            Rejected::OtherDataset
         );
     }
     if let Some(identity) = identity

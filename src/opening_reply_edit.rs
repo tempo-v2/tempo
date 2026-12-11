@@ -1,6 +1,9 @@
 //! Prepare one explicit replacement of a repertoire's canonical learner reply.
 //! The planner reads a coherent authored snapshot; publication owns all writes.
-use crate::{catalog, chess, db, opening_catalog, opening_edit::Rejected, opening_replacement};
+use crate::{
+    catalog, chess, db, opening_catalog,
+    opening_replacement::{self, EditRejected as Rejected},
+};
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};

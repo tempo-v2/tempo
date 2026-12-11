@@ -1,38 +1,17 @@
 //! Replace one saved line. Authored routes and reply identities are immutable:
 //! archive the old route and publish its replacement in the same transaction.
 use crate::db::interactive::opening_authoring;
-use crate::{catalog, chess, db, opening_catalog, opening_replacement, study_disclosure};
+use crate::{
+    catalog, chess, db, opening_catalog,
+    opening_replacement::{self, EditRejected as Rejected},
+    study_disclosure,
+};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Debug)]
-pub enum Rejected {
-    OtherDataset,
-    Invalid(String),
-    Stale,
-    Superseded,
-    OverBudget,
-}
-impl std::fmt::Display for Rejected {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str(match self {
-            Self::OtherDataset => {
-                "This save belongs to a different dataset. Retry it in the original dataset."
-            }
-            Self::Invalid(message) => message,
-            Self::Stale => {
-                "The saved repertoire changed. Reopen the line to edit its current moves."
-            }
-            Self::Superseded => "Reopen the saved line to use the current editor.",
-            Self::OverBudget => "This edit exceeds the online limit for changing a saved line.",
-        })
-    }
-}
-impl std::error::Error for Rejected {}
 
 #[derive(Deserialize)]
 pub struct Locate {
