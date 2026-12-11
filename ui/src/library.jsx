@@ -225,8 +225,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const [renameError, setRenameError] = useState("");
   const [nameRefreshFailure, setNameRefreshFailure] = useState(null);
   const [nameRefresh, setNameRefresh] = useState(null);
-  const list = useList(selectedRepertoire ? repertoireLinesPath(selectedRepertoire, selectedRepertoire.dataset) : null,
-    selectedRepertoire?.dataset);
   const [draft, setDraft] = useState(() => fromGame ? {
     fen: fromGame.fen, moves: fromGame.moves, start_at: fromGame.start_at,
   } : initial);
@@ -243,32 +241,40 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const [draftPaused, setDraftPaused] = useState(false);
   const [analysisPly, setAnalysisPly] = useState(null);
   const [analysisLineChanged, setAnalysisLineChanged] = useState(false);
-  const [editing, setEditing] = useState(null);
+  const [selectedEdit, setEditing] = useState(null);
   const [confirmedReply, setConfirmedReply] = useState(null);
-  const [opening, setOpening] = useState(null);
+  const [selectedLine, setOpening] = useState(null);
   const [dataset, setDataset] = useState(null);
+  const [contextVerified, setContextVerified] = useState(false);
   const [libraryProfileChanged, setLibraryProfileChanged] = useState(false);
+  const catalogDataset = contextVerified && !libraryProfileChanged ? dataset : null;
+  const scopedRepertoire = catalogDataset && selectedRepertoire?.dataset === catalogDataset ? selectedRepertoire : null;
+  const list = useList(scopedRepertoire ? repertoireLinesPath(scopedRepertoire, catalogDataset) : null, catalogDataset);
   const [draftDataset, setDraftDataset] = useState(fromGame?.dataset ?? null);
   const matchingDraftDataset = !draftDataset || dataset === draftDataset;
   const { rows: repertoires, more: moreRepertoires, busy: loadingRepertoires,
     error: repertoireFailure, load: loadRepertoires, updateName } = useRepertoirePages(
-    undefined, Boolean(dataset && matchingDraftDataset && !libraryProfileChanged && list.error?.code !== "stale_dataset"), undefined, dataset);
+    undefined, Boolean(catalogDataset && matchingDraftDataset && list.error?.code !== "stale_dataset"), undefined, catalogDataset);
   const catalogChanged = libraryProfileChanged || repertoireFailure?.code === "stale_dataset" || list.error?.code === "stale_dataset";
   useEffect(() => {
     if (catalogChanged) setLibraryProfileChanged(true);
   }, [catalogChanged]);
-  const canUseLibrary = Boolean(dataset) && !catalogChanged;
+  const canUseLibrary = Boolean(catalogDataset) && !catalogChanged;
+  const editing = canUseLibrary ? selectedEdit : null;
+  const opening = canUseLibrary ? selectedLine : null;
   const draftProfileChanged = Boolean(draftDataset &&
     (dataset && !matchingDraftDataset || catalogChanged));
-  const canUseDraftProfile = matchingDraftDataset && !catalogChanged &&
+  const canUseDraftProfile = contextVerified && matchingDraftDataset && !catalogChanged &&
     (!continuation || Boolean(continuationDataset && continuationId));
-  const selectedBook = repertoires.find(entry => repertoireKey(entry) === selectedRepertoire?.key)
-    ?? selectedRepertoire;
+  const selectedBook = canUseLibrary && scopedRepertoire
+    ? repertoires.find(entry => repertoireKey(entry) === scopedRepertoire.key) ?? scopedRepertoire : null;
   const [destination, setDestination] = useState(fromGame?.destination ?? (fromGame ? null : "new"));
   const choiceKey = repertoireKey;
   const saveDestination = destination === "new" || !destination ? null
     : repertoires.find(entry => choiceKey(entry) === choiceKey(destination)) ?? destination;
-  const choices = saveDestination && !repertoires.some((entry) => choiceKey(entry) === choiceKey(saveDestination))
+  const canShowDestination = canUseLibrary && canUseDraftProfile;
+  const choices = !canShowDestination ? [] : saveDestination &&
+    !repertoires.some(entry => choiceKey(entry) === choiceKey(saveDestination))
     ? [saveDestination, ...repertoires] : repertoires;
   const [name, setName] = useState(fromGame?.name ?? "");
   const [color, setColor] = useState(fromGame?.color ?? "white");
@@ -357,15 +363,19 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     setCheckingReplacement(false);
   }
   const concealSavedView = useEffectEvent(scope => {
+    if (!scope && renameToast.current) {
+      dismiss(renameToast.current);
+      renameToast.current = null;
+    }
     const inScope = line => line && (!scope ||
       line.repertoire_id === scope.id && line.color === scope.color && line.dataset === scope.dataset);
-    if (inScope(opening)) {
+    if (inScope(selectedLine)) {
       setOpening(null);
       setAnalysisPly(null);
       setAnalysisLineChanged(false);
       setPly(0);
     }
-    if (inScope(editing)) setEditing(null);
+    if (inScope(selectedEdit)) setEditing(null);
     if (!scope || (confirmedReply?.book.id === scope.id && confirmedReply.book.color === scope.color)) {
       setConfirmedReply(null);
     }
@@ -376,13 +386,13 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     }
   });
   useLayoutEffect(() => {
-    if (catalogChanged) concealSavedView();
+    if (!canUseLibrary) concealSavedView();
     else if (list.disclosureChange || list.error?.code === "opening_answer_withheld") {
       concealSavedView(selectedRepertoire);
     }
-  }, [catalogChanged, list.disclosureChange, list.error?.code, selectedRepertoire]);
+  }, [canUseLibrary, list.disclosureChange, list.error?.code, selectedRepertoire]);
   useEffect(() => {
-    const hide = () => { if (document.hidden) concealSavedView(); };
+    const hide = () => { if (document.hidden) setContextVerified(false); };
     document.addEventListener("visibilitychange", hide);
     return () => {
       document.removeEventListener("visibilitychange", hide);
@@ -672,9 +682,12 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const acceptContext = useEffectEvent(context => {
     if (dataset && dataset !== context.dataset) { setLibraryProfileChanged(true); return; }
     setDataset(context.dataset);
+    setContextVerified(true);
     setContextFailure("");
   });
   useEffect(() => visibleRead(async signal => {
+    setContextVerified(false);
+    setContextFailure("");
     try {
       const context = await readViewWithRetry("context", signal);
       if (typeof context?.dataset !== "string" || !context.dataset) throw new Error("Could not check the current Tempo profile.");
@@ -684,7 +697,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     }
   }, undefined, { refreshOnReturn: true }), [contextAttempt]);
   useEffect(() => {
-    if (!nameRefresh) return;
+    if (!nameRefresh || !canUseLibrary) return;
     const { entry, view } = nameRefresh;
     return visibleRead(async signal => {
       try {
@@ -700,7 +713,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         } else if (renameView.current === view) setNameRefreshFailure(entry);
       }
     });
-  }, [nameRefresh]);
+  }, [nameRefresh, canUseLibrary]);
   const lineEditRecovery = usePendingLineEdit(dataset);
   const renameRecovery = usePendingRename(dataset);
   const pendingEdit = lineEditRecovery.entry;
@@ -961,6 +974,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   }
   const savedLines = <section aria-label={selectedBook ? "Saved repertoire lines" : "Repertoires"} className="saved-repertoire-lines">
     {catalogChanged && <p role="status">The Tempo profile changed. Reopen Openings to use the active repertoire library.</p>}
+    {contextFailure && <p role="alert">{contextFailure}{" "}
+      <button onClick={() => setContextAttempt(attempt => attempt + 1)}>Retry profile check</button></p>}
+    {canUseLibrary && <>
     {renameError && <p className="error" role="alert">{renameError}</p>}
     {canUseLibrary && nameRefreshFailure && <p className="error" role="alert">Could not refresh the current repertoire name.{" "}
       <button onClick={() => refreshName(nameRefreshFailure)}>Retry name refresh</button></p>}
@@ -970,8 +986,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       <button onClick={() => retryRenameCleanup(dataset)}>Retry rename cleanup</button></p>}
     {pendingRename && <p role="status">Rename confirmation pending for “{pendingRename.command.name}”.{" "}
       <button disabled={renameBusy || !canUseLibrary} onClick={() => sendRename(pendingRename, true)}>Retry rename</button></p>}
-    {contextFailure && <p role="alert">{contextFailure}{" "}
-      <button onClick={() => setContextAttempt(attempt => attempt + 1)}>Retry profile check</button></p>}
     {lineEditRecovery.kind === "unavailable" && <p role="alert" className="error">Saved line edit recovery is unavailable.{" "}
       <button onClick={checkLineEditRecovery}>Check line edit recovery again</button></p>}
     {lineEditRecovery.kind === "cleanup" && <p role="alert" className="error">Could not clear the saved line edit recovery entry.{" "}
@@ -1052,6 +1066,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       setDestination(selectedBook ?? "new");
       setColor(selectedBook?.color ?? "white");
     }}>{selectedBook ? "Add a line" : "Create a line"}</button>}
+    </>}
   </section>;
   async function discardBrowserDraft() {
     try { await settleLineSave(browserDataset, continuationId, null, true); }
@@ -1083,7 +1098,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     <span>{showGameDraft && draft.moves.length ? `Line through ${game.moveNumber() - Number(game.turn() === "w")}${game.turn() === "w" ? "..." : "."}${game.history().at(-1)}` :
       `${draft.moves.length - draft.start_at} continuation plies`}</span>
   </div>;
-  const reviewReply = browserDataset && drafting && !holdDraft &&
+  const reviewReply = canShowDestination && browserDataset && drafting && !holdDraft &&
     (replacementPreview || fromGame?.possibleReplacement && saveDestination && !replacementSaved);
   return <section aria-label="Openings"><h1>{browserDataset ? "Save analysis line" : "Openings"}</h1>
     {browserDataset && <button type="button" disabled={busy || holdDraft} onClick={onBackToBoard}>Back to analysis</button>}
@@ -1168,7 +1183,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
               onClick={() => loadRepertoires(repertoireFailure?.append ?? true)}>
               {repertoireFailure ? "Retry loading repertoires" : "Load more repertoires"}
             </button>}
-            {saveDestination && !busy && !holdDraft && <SimilarMoves
+            {canShowDestination && saveDestination && !busy && !holdDraft && <SimilarMoves
               key={JSON.stringify([dataset, draft, saveDestination.id, saveDestination.color, savedRevision])}
               dataset={canUseDraftProfile ? dataset : null}
               game={game} repertoire={saveDestination} onUse={appendMove} />}
@@ -1178,7 +1193,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             <label>Practice color<select disabled={Boolean(saveDestination) || holdDraft || busy} value={color} onChange={(e) => setColor(e.target.value)}>
               <option value="white">White</option><option value="black">Black</option>
             </select></label>
-            {saveDestination && !reviewReply && <p>Add this line to <strong>{saveDestination.example_line}</strong>. Existing replies stay as they are.</p>}
+            {canShowDestination && saveDestination && !reviewReply && <p>Add this line to <strong>{saveDestination.example_line}</strong>. Existing replies stay as they are.</p>}
             {draft.moves.length <= draft.start_at && <p>{showGameDraft
               ? "Play your reply on the board or ask Stockfish for suggestions."
               : "Play a move on the board or use moves from a PGN to start the line."}</p>}
@@ -1202,7 +1217,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             }}>Discard line draft</button>
           </form>}
           {drafting && <>
-            {!browserDataset && replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
+            {canShowDestination && !browserDataset && replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
 
             {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}
             {!browserDataset && !holdDraft && <details><summary>Start from PGN or FEN</summary>
@@ -1215,7 +1230,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
           </>}
         </div>
         {savedLines}
-        {lineEditError && <p className="error" role="alert">{lineEditError}</p>}
+        {canUseLibrary && lineEditError && <p className="error" role="alert">{lineEditError}</p>}
       </div>
     </div>
   </section>;

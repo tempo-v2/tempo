@@ -445,7 +445,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     if (url.hostname === "explorer.lichess.org") return Response.json({ moves: [] });
     switch (url.pathname) {
       case "/api/context": return holdContext
-        ? new Promise(resolve => { confirmContext = () => resolve(Response.json({ dataset })); })
+        ? new Promise(resolve => { confirmContext = (response = Response.json({ dataset })) => resolve(response); })
         : Response.json({ dataset });
       case "/api/openings/browse": {
         if (browseHandoff) {
@@ -799,10 +799,9 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Add line");
     await playA3();
     assert.match(document.body.textContent, /belongs to another Tempo profile/);
-    assert.match(document.body.textContent, /A repertoire/);
-    assert.doesNotMatch(document.body.textContent, /B repertoire/);
+    assert.doesNotMatch(document.body.textContent, /[AB] repertoire/);
     assert.equal(repertoireReads.length, readsBeforeSwitch, "foreign Library cannot query destination choices");
-    assert.equal(button("Find similar moves").disabled, true);
+    assert.equal(Boolean(button("Find similar moves")), false);
     assert.equal(Boolean(button("Build a line with Stockfish")), false);
     assert.equal(engineRequests.length, engineBeforeSwitch, "a foreign draft cannot query its position");
     assert.equal(button("Add line").disabled, true);
@@ -1046,6 +1045,46 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Browse moves");
     assert.deepEqual(savedLineReads, [{ expected: "A", after: null, basis: "" }]);
     assert.match(document.body.textContent, /A saved line 0/);
+    await click("Add a line");
+    await playA3();
+    assert.match(document.body.textContent, /1 continuation plies/);
+    const exactRenameKey = "tempo-repertoire-rename:A";
+    const exactRename = JSON.stringify({ id: "saved", color: "white", command: {
+      dataset: "A", request: "f".repeat(32), revision: 1, name: "Pending private book name",
+    } });
+    await act(async () => {
+      local.set(exactRenameKey, exactRename);
+      window.dispatchEvent(new window.Event("tempo-repertoire-rename"));
+    });
+    assert.match(document.body.textContent, /Pending private book name/);
+    holdContext = true;
+    const readsBeforeRecheck = savedLineReads.length;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.doesNotMatch(document.body.textContent, /A repertoire|A saved line 0|Pending private book name/,
+      "pending profile verification cannot present the old Library catalog");
+    assert.equal(savedLineReads.length, readsBeforeRecheck, "unverified context cannot refresh a stale catalog address");
+    assert.match(document.body.textContent, /1 continuation plies/, "the locally entered draft move remains");
+    await act(async () => confirmContext(Response.json({ error: "Library profile unavailable." }, { status: 502 })));
+    assert.match(document.body.textContent, /Library profile unavailable/);
+    assert.doesNotMatch(document.body.textContent, /A repertoire|A saved line 0|Pending private book name/);
+    assert.match(document.body.textContent, /1 continuation plies/, "the locally entered draft move remains");
+    assert.equal(local.get(exactRenameKey), exactRename, "failed verification preserves the exact command journal");
+    await click("Retry profile check");
+    await act(async () => confirmContext());
+    holdContext = false;
+    assert.match(document.body.textContent, /A saved line 0/, "same-profile verification refreshes the authorized lines");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null, basis: "" });
+    assert.match(document.body.textContent, /Pending private book name/);
+    assert.match(document.body.textContent, /1 continuation plies/, "the locally entered draft move remains");
+    assert.equal(local.get(exactRenameKey), exactRename);
+    await act(async () => {
+      local.delete(exactRenameKey);
+      window.dispatchEvent(new window.Event("tempo-repertoire-rename"));
+    });
+    await click("Discard line draft");
     await click("A saved line 0");
     assert.ok(button("Analyze position"), "a disclosed replay is selected");
     await click("Load more");
@@ -1108,6 +1147,21 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.match(document.body.textContent, /Tempo profile changed/);
     assert.doesNotMatch(document.body.textContent, /[AB] saved line 0/);
     assert.equal(Boolean(button("Retry list")), false);
+
+    dataset = "A";
+    await openLibrary();
+    await click("Browse moves");
+    assert.match(document.body.textContent, /A repertoire/);
+    holdContext = true;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    dataset = "B";
+    await act(async () => confirmContext());
+    holdContext = false;
+    assert.match(document.body.textContent, /Tempo profile changed/);
+    assert.doesNotMatch(document.body.textContent, /[AB] repertoire|[AB] saved line 0/);
 
     dataset = "A";
     foreignSavedLinePage = true;
