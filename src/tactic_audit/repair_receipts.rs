@@ -111,27 +111,31 @@ struct IssuedWork {
 }
 
 pub(super) fn mapping(db: &Connection, card: &str) -> Result<Option<(String, String)>> {
-    Ok(db
+    let row: Option<(Option<String>, Option<String>)> = db
         .query_row(
-            "SELECT old_card,corrected_card FROM captured_tactic_repairs
+            "SELECT CASE WHEN octet_length(old_card)<=64 THEN old_card END,
+                    CASE WHEN octet_length(corrected_card)<=64 THEN corrected_card END
+             FROM captured_tactic_repairs
              WHERE old_card=?1 OR corrected_card=?1 ORDER BY old_card LIMIT 1",
             [card],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?)
+        .optional()?;
+    row.map(|(old, corrected)| Ok((old.ok_or(Invalid)?, corrected.ok_or(Invalid)?)))
+        .transpose()
 }
 
 pub(super) fn verifies(db: &Connection, original: &str, corrected: &str) -> Result<bool> {
-    let row: Option<(String, Option<String>)> = db
+    let row: Option<(bool, Option<String>)> = db
         .query_row(
-            "SELECT corrected_card,
-                    CASE WHEN length(CAST(receipt AS BLOB))<=?2 THEN receipt END
+            "SELECT corrected_card=?2,
+                    CASE WHEN octet_length(receipt)<=?3 THEN receipt END
              FROM captured_tactic_repairs WHERE old_card=?1",
-            (original, MAX_RECEIPT_BYTES),
+            (original, corrected, MAX_RECEIPT_BYTES),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((mapped_card, encoded)) = row else {
+    let Some((mapping_matches, encoded)) = row else {
         return Ok(false);
     };
     let AcceptedRepair {
@@ -139,7 +143,7 @@ pub(super) fn verifies(db: &Connection, original: &str, corrected: &str) -> Resu
         destination_after,
     } = serde_json::from_str(encoded.as_deref().ok_or(Invalid)?)?;
     ensure!(
-        entry.old_card == original && entry.corrected_card == corrected && mapped_card == corrected,
+        entry.old_card == original && entry.corrected_card == corrected && mapping_matches,
         Invalid
     );
     let facts = (
@@ -166,10 +170,10 @@ pub(super) fn verifies(db: &Connection, original: &str, corrected: &str) -> Resu
 fn matches_retained_content(db: &Connection, entry: &Entry, saved: &CardBasis) -> Result<bool> {
     let original = entry.old_card.as_str();
     let corrected = entry.corrected_card.as_str();
-    let Some(mut old) = catalog::authored_tactic_revision(db, original)? else {
+    let Some(mut old) = catalog::authored_tactic_audit_revision(db, original)? else {
         return Ok(false);
     };
-    let Some(mut destination) = catalog::authored_tactic_revision(db, corrected)? else {
+    let Some(mut destination) = catalog::authored_tactic_audit_revision(db, corrected)? else {
         return Ok(false);
     };
     if !old.retired || destination.retired {
@@ -179,8 +183,9 @@ fn matches_retained_content(db: &Connection, entry: &Entry, saved: &CardBasis) -
     // Ordinary scheduling and capture order can progress on the destination.
     destination.capture_order = saved.content.capture_order;
     Ok(old == entry.old.content
-        && full_line_store::card_publication(db, original)? == entry.old.publication
+        && full_line_store::audit_card_publication(db, original)? == entry.old.publication
         && db::learning_snapshot(db, original)? == entry.old.learning
         && destination == saved.content
-        && full_line_store::card_publication(db, corrected)?.as_ref() == Some(&entry.corrected))
+        && full_line_store::audit_card_publication(db, corrected)?.as_ref()
+            == Some(&entry.corrected))
 }

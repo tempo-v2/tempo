@@ -10,20 +10,10 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 
 const PAGE: usize = 16;
-const ROUTE_LIMIT: usize = 16 * 1024;
 const PROVENANCE_LIMIT: usize = 4;
 
 struct Saved {
-    id: String,
-    color: Option<String>,
-    fen: Option<String>,
-    route: Option<String>,
-    answers: Option<String>,
-    position: Option<String>,
-    source: Option<String>,
-    catalog_binding: bool,
-    active: bool,
-    retired: bool,
+    catalog: catalog::AuthoredTacticAuditRow,
     publication: Option<full_line_store::CardPublication>,
     publication_error: Option<String>,
     expects_capture_publication: bool,
@@ -52,56 +42,30 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
         schema == db::SCHEMA,
         "Authored puzzle audit requires the current schema."
     );
-    let mut statement = tx.prepare(
-        "SELECT t.id, CASE WHEN length(c.color)<=8 THEN c.color END,
-                CASE WHEN length(CAST(c.fen AS BLOB))<=256 THEN c.fen END,
-                CASE WHEN length(CAST(t.route AS BLOB))<=?2 THEN t.route END,
-                CASE WHEN length(CAST(c.answers AS BLOB))<=?2 THEN c.answers END,
-                CASE WHEN length(c.position_id)<=64 THEN c.position_id END,
-                CASE WHEN length(CAST(t.source_url AS BLOB))<=4096 THEN t.source_url END,
-                COALESCE(c.kind='tactic' AND c.retired=t.retired AND t.game_ply IS NULL
-                         AND c.source_game_id IS NULL AND c.source_ply IS NULL,0),
-                COALESCE(c.quarantined=0 AND c.retired=0 AND c.opening_retired=0,0),
-                t.retired
-         FROM tactics t LEFT JOIN cards c ON c.id=t.id
-         WHERE t.game_id IS NULL AND t.id>?1 ORDER BY t.id LIMIT ?3",
-    )?;
-    let mut rows = statement
-        .query_map(rusqlite::params![after, ROUTE_LIMIT, PAGE + 1], |row| {
-            Ok(Saved {
-                id: row.get(0)?,
-                color: row.get(1)?,
-                fen: row.get(2)?,
-                route: row.get(3)?,
-                answers: row.get(4)?,
-                position: row.get(5)?,
-                source: row.get(6)?,
-                catalog_binding: row.get(7)?,
-                active: row.get(8)?,
-                retired: row.get(9)?,
-                publication: None,
-                publication_error: None,
-                expects_capture_publication: false,
-                decisions: vec![],
-                repair: None,
-                repair_verified: false,
-                repair_error: None,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let next = if rows.len() > PAGE {
-        rows.pop();
-        rows.last().map(|row| row.id.clone())
+    let mut catalog_rows = catalog::authored_tactic_audit_page(&tx, after, PAGE + 1)?;
+    let next = if catalog_rows.len() > PAGE {
+        catalog_rows.pop();
+        catalog_rows.last().map(|row| row.id.clone())
     } else {
         None
     };
-    drop(statement);
     let mut decisions = tx.prepare(
         "SELECT decision_id, CASE WHEN length(CAST(decision AS BLOB))<=?2 THEN decision END
          FROM tactic_import_provenance WHERE card_id=?1 ORDER BY decision_id LIMIT ?3",
     )?;
-    for row in &mut rows {
-        match full_line_store::card_publication(&tx, &row.id) {
+    let mut rows = Vec::with_capacity(catalog_rows.len());
+    for catalog in catalog_rows {
+        let mut row = Saved {
+            catalog,
+            publication: None,
+            publication_error: None,
+            expects_capture_publication: false,
+            decisions: vec![],
+            repair: None,
+            repair_verified: false,
+            repair_error: None,
+        };
+        match full_line_store::audit_card_publication(&tx, &row.catalog.id) {
             Ok(publication) => row.publication = publication,
             Err(error)
                 if error.is::<serde_json::Error>()
@@ -111,7 +75,13 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
             }
             Err(error) => return Err(error),
         }
-        row.repair = repair_receipts::mapping(&tx, &row.id)?;
+        match repair_receipts::mapping(&tx, &row.catalog.id) {
+            Ok(mapping) => row.repair = mapping,
+            Err(error) if error.is::<repair_receipts::Invalid>() => {
+                row.repair_error = Some(error.to_string());
+            }
+            Err(error) => return Err(error),
+        }
         if let Some((old, corrected)) = &row.repair {
             match repair_receipts::verifies(&tx, old, corrected) {
                 Ok(verified) => row.repair_verified = verified,
@@ -124,14 +94,16 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
                 Err(error) => return Err(error),
             }
         }
-        row.expects_capture_publication =
-            row.repair.is_some() || tactic_capture::requires_publication(&tx, &row.id)?;
+        row.expects_capture_publication = row.repair.is_some()
+            || row.repair_error.is_some()
+            || tactic_capture::requires_publication(&tx, &row.catalog.id)?;
         row.decisions = decisions
             .query_map(
-                rusqlite::params![row.id, tactic_import::MAX_PGN, PROVENANCE_LIMIT + 1],
+                rusqlite::params![row.catalog.id, tactic_import::MAX_PGN, PROVENANCE_LIMIT + 1],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.push(row);
     }
     Ok(Page {
         dataset,
@@ -147,19 +119,20 @@ async fn evaluate_row(
     answers: Option<&[String]>,
     endpoint: Option<&opening_engine::Endpoint>,
 ) -> (&'static str, Value) {
+    let content = &saved.catalog.content;
     let (Some(route), Some(answers)) = (route, answers) else {
-        let reason = if saved.route.is_none() || saved.answers.is_none() {
+        let reason = if content.route.is_none() || content.answers.is_none() {
             "The authored route or answers are missing or exceed the field byte limit."
         } else {
             "The authored route or answers could not be decoded."
         };
         return ("structural_invalid", json!({"reason":reason}));
     };
-    let catalog_matches = saved.catalog_binding
+    let catalog_matches = content.catalog_binding
         && chess::position(&route.fen).ok().is_some_and(|board| {
-            saved.fen.as_deref() == Some(chess::fen(&board).as_str())
-                && saved.color.as_deref() == Some(chess::color_name(board.turn()))
-                && saved.position.as_deref() == Some(chess::position_id(&board).as_str())
+            content.fen.as_deref() == Some(chess::fen(&board).as_str())
+                && content.color.as_deref() == Some(chess::color_name(board.turn()))
+                && content.position.as_deref() == Some(chess::position_id(&board).as_str())
         })
         && chess::validate_solver_route(route.clone()).is_ok_and(|canonical| canonical == *route)
         && catalog::prepare_tactic(catalog::TacticInput {
@@ -168,9 +141,9 @@ async fn evaluate_row(
             answers,
             source: None,
         })
-        .is_ok_and(|plan| plan.id() == saved.id);
+        .is_ok_and(|plan| plan.id() == saved.catalog.id);
     let exact_capture = saved.publication.as_ref().is_some_and(|entry| {
-        entry.puzzle == format!("capture:{}", saved.id)
+        entry.puzzle == format!("capture:{}", saved.catalog.id)
             && entry.version == "1"
             && entry.route == *route
     });
@@ -196,7 +169,7 @@ async fn evaluate_row(
         && saved.repair_verified
         && exact_capture
     {
-        return if *original == saved.id {
+        return if *original == saved.catalog.id {
             (
                 "retired_confirmed_original",
                 json!({"policy":"exact-incident-repair-v1","whole_route_legal":true}),
@@ -212,7 +185,7 @@ async fn evaluate_row(
             )
         };
     }
-    if saved.repair.is_some() && !saved.repair_verified {
+    if saved.repair_error.is_some() || (saved.repair.is_some() && !saved.repair_verified) {
         return (
             "structural_invalid",
             json!({
@@ -224,10 +197,10 @@ async fn evaluate_row(
     for (id, decision) in saved.decisions.iter().take(PROVENANCE_LIMIT) {
         let Some(decision) = decision.as_deref().and_then(|decision| {
             tactic_import::matches_retained_decision(
-                &saved.id,
+                &saved.catalog.id,
                 route,
                 answers,
-                saved.color.as_deref().unwrap_or_default(),
+                content.color.as_deref().unwrap_or_default(),
                 id,
                 decision,
             )
@@ -262,10 +235,14 @@ pub async fn evaluate(page: Page, endpoint: Option<&opening_engine::Endpoint>) -
     let mut puzzles = Vec::with_capacity(page.rows.len());
     for saved in page.rows {
         let route: Option<chess::Route> = saved
+            .catalog
+            .content
             .route
             .as_deref()
             .and_then(|text| serde_json::from_str(text).ok());
         let answers: Option<Vec<String>> = saved
+            .catalog
+            .content
             .answers
             .as_deref()
             .and_then(|text| serde_json::from_str(text).ok());
@@ -273,10 +250,11 @@ pub async fn evaluate(page: Page, endpoint: Option<&opening_engine::Endpoint>) -
             evaluate_row(&saved, route.as_ref(), answers.as_deref(), endpoint).await;
         *counts.entry(status).or_insert(0) += 1;
         puzzles.push(json!({
-            "card_id":saved.id, "solver":saved.color, "active":saved.active, "retired":saved.retired,
+            "card_id":saved.catalog.id, "solver":saved.catalog.content.color,
+            "active":saved.catalog.active, "retired":saved.catalog.content.retired,
             "status":status, "route":route, "first_answer":route.as_ref().and_then(|r| r.moves.first()),
             "accepted_answers":answers, "published":saved.publication.map(|p| json!({"key":p.puzzle,"version":p.version})),
-            "publication_error":saved.publication_error, "source_url":saved.source,
+            "publication_error":saved.publication_error, "source_url":saved.catalog.source,
             "repair_error":saved.repair_error,
             "provenance":saved.decisions.iter().take(PROVENANCE_LIMIT).map(|(id, text)| {
                 let summary = text.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok());
@@ -296,6 +274,7 @@ pub async fn evaluate(page: Page, endpoint: Option<&opening_engine::Endpoint>) -
 mod tests {
     use super::*;
     use crate::{db::Database, tactic_capture};
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use rusqlite::params;
 
     fn capture_pair(db: &mut Connection) -> Result<Vec<String>> {
@@ -331,6 +310,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("audit.sqlite3");
         let mut db = Database::init(&path)?;
+        let unrelated = capture_pair(&mut db)?;
         let source = chess::Route {
             fen: "7Q/pp2b1pp/1kp2q2/3p1B2/n7/5N2/PPP3PP/1K2R2R w - - 0 1".into(),
             moves: vec!["f3h4".into(), "f6b2".into()],
@@ -355,6 +335,10 @@ mod tests {
         };
         let original = &publish(&source)?;
         let corrected = &publish(&solution)?;
+        db.execute(
+            "INSERT INTO learning VALUES (?1,0.25,6.0,100,200)",
+            [original],
+        )?;
         let publication = full_line_store::card_publication(&db, corrected)?;
         let receipt = json!({
             "entry": {
@@ -365,7 +349,7 @@ mod tests {
                 "old": {
                     "content": catalog::authored_tactic_revision(&db, original)?,
                     "publication": full_line_store::card_publication(&db, original)?,
-                    "learning": null
+                    "learning": db::learning_snapshot(&db, original)?
                 },
                 "corrected": publication,
                 "corrected_solver": chess::color_name(solver.turn()),
@@ -388,7 +372,68 @@ mod tests {
             )
         };
         store(&receipt)?;
+        db.execute(
+            "INSERT INTO learning VALUES (?1,1.0,5.0,200,300)",
+            [corrected],
+        )?;
         let mut read = Database::read(&path)?;
+        read.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read {
+                table_name,
+                column_name,
+            } => {
+                let allowed = match table_name {
+                    "metadata" => matches!(column_name, "dataset"),
+                    "tactics" => matches!(
+                        column_name,
+                        "id" | "route" | "source_url" | "game_id" | "game_ply" | "retired"
+                    ),
+                    "cards" => matches!(
+                        column_name,
+                        "id" | "color"
+                            | "fen"
+                            | "answers"
+                            | "position_id"
+                            | "kind"
+                            | "retired"
+                            | "source_game_id"
+                            | "source_ply"
+                            | "quarantined"
+                            | "opening_retired"
+                            | "capture_order"
+                    ),
+                    "lichess_cards" => matches!(column_name, "card" | "puzzle" | "version"),
+                    "lichess_versions" => {
+                        matches!(column_name, "puzzle" | "version" | "fen" | "moves")
+                    }
+                    "captured_tactic_repairs" => {
+                        matches!(column_name, "old_card" | "corrected_card" | "receipt")
+                    }
+                    "tactic_capture_receipts" => matches!(column_name, "card_id"),
+                    "tactic_import_provenance" => {
+                        matches!(column_name, "card_id" | "decision_id" | "decision")
+                    }
+                    "learning" => matches!(
+                        column_name,
+                        "card_id" | "stability" | "difficulty" | "last_at" | "due_at"
+                    ),
+                    _ => false,
+                };
+                if allowed {
+                    Authorization::Allow
+                } else {
+                    Authorization::Deny
+                }
+            }
+            AuthAction::Select
+            | AuthAction::Transaction { .. }
+            | AuthAction::Function { .. }
+            | AuthAction::Pragma {
+                pragma_name: "user_version",
+                pragma_value: None,
+            } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
         let report = evaluate(load(&mut read, "")?, None).await;
         assert_eq!(report["counts"]["retired_confirmed_original"], 1);
         assert_eq!(report["counts"]["verified_retained_repair"], 1);
@@ -409,6 +454,58 @@ mod tests {
             assert_eq!(report["counts"]["structural_invalid"], 2);
             assert_eq!(read.total_changes(), 0);
         }
+        store(&receipt)?;
+        db.execute(
+            "UPDATE learning SET due_at=201 WHERE card_id=?1",
+            [original],
+        )?;
+        let report = evaluate(load(&mut read, "")?, None).await;
+        assert_eq!(report["counts"]["structural_invalid"], 2);
+        assert_eq!(report["counts"]["verified_retained_provenance"], 2);
+        assert_eq!(read.total_changes(), 0);
+        db.execute(
+            "UPDATE learning SET due_at=200 WHERE card_id=?1",
+            [original],
+        )?;
+        for (card, table, column) in [
+            (corrected, "tactics", "route"),
+            (original, "tactics", "route"),
+            (corrected, "cards", "answers"),
+            (original, "cards", "answers"),
+        ] {
+            let saved: String = db.query_row(
+                &format!("SELECT {column} FROM {table} WHERE id=?1"),
+                [card],
+                |row| row.get(0),
+            )?;
+            db.execute(
+                &format!("UPDATE {table} SET {column}={column}||?2 WHERE id=?1"),
+                params![card, " ".repeat(16 * 1024)],
+            )?;
+            let report = evaluate(load(&mut read, "")?, None).await;
+            let rows = report["puzzles"].as_array().unwrap();
+            for id in [original, corrected] {
+                let row = rows.iter().find(|row| row["card_id"] == *id).unwrap();
+                assert_eq!(
+                    row["repair"]["verified"], false,
+                    "oversized {column} on {card}"
+                );
+                assert_eq!(row["status"], "structural_invalid");
+            }
+            for id in &unrelated {
+                let row = rows.iter().find(|row| row["card_id"] == *id).unwrap();
+                assert_eq!(row["status"], "verified_retained_provenance");
+            }
+            assert_eq!(read.total_changes(), 0);
+            db.execute(
+                &format!("UPDATE {table} SET {column}=?2 WHERE id=?1"),
+                params![card, saved],
+            )?;
+        }
+        let report = evaluate(load(&mut read, "")?, None).await;
+        assert_eq!(report["counts"]["retired_confirmed_original"], 1);
+        assert_eq!(report["counts"]["verified_retained_repair"], 1);
+        assert_eq!(read.total_changes(), 0);
         Ok(())
     }
 
@@ -419,6 +516,34 @@ mod tests {
         let path = directory.path().join("audit.sqlite3");
         let mut db = Database::init(&path)?;
         let imported = capture_pair(&mut db)?;
+        let puzzle = format!("capture:{}", imported[0]);
+        let oversized = "é".repeat(513);
+        for (new_key, new_version) in [(&oversized[..], "1"), (&puzzle, &oversized)] {
+            db.execute(
+                "INSERT INTO lichess_versions(puzzle,version,fen,moves)
+                 SELECT ?2,?3,fen,moves FROM lichess_versions WHERE puzzle=?1 AND version='1'",
+                params![puzzle, new_key, new_version],
+            )?;
+            db.execute(
+                "UPDATE lichess_cards SET puzzle=?2,version=?3 WHERE card=?1",
+                params![imported[0], new_key, new_version],
+            )?;
+            let report = evaluate(load(&mut Database::read(&path)?, "")?, None).await;
+            assert_eq!(report["counts"]["verified_retained_provenance"], 1);
+            let damaged = report["puzzles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["card_id"] == imported[0])
+                .unwrap();
+            assert_eq!(damaged["status"], "structural_invalid");
+            assert!(damaged["publication_error"].is_string());
+            assert!(damaged["published"].is_null());
+        }
+        db.execute(
+            "UPDATE lichess_cards SET puzzle=?2,version='1' WHERE card=?1",
+            params![imported[0], puzzle],
+        )?;
         for replacement in [r#"["g1f3"]"#, "malformed"] {
             db.execute(
                 "UPDATE lichess_versions SET moves=?1 WHERE puzzle=?2",
