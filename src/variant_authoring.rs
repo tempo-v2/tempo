@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -86,7 +86,7 @@ struct Edit {
     comparison: Option<(String, [String; 2])>,
     variant_name: String,
     shared_reentry: bool,
-    addressed_positions: Vec<String>,
+    addressed_positions: BTreeSet<String>,
 }
 
 enum Mutation {
@@ -113,20 +113,20 @@ fn command(dataset: &str, draft: &Draft, basis: &Basis) -> Result<String> {
 
 struct Disclosure {
     withheld: Vec<String>,
-    addressed: Vec<String>,
+    addressed: BTreeSet<String>,
 }
 
 impl Disclosure {
     fn current(db: &Connection) -> Result<Self> {
         Ok(Self {
             withheld: withheld_opening_positions(db)?,
-            addressed: Vec::new(),
+            addressed: BTreeSet::new(),
         })
     }
 
     fn position(&mut self, position: String) -> Result<()> {
         ensure!(!self.withheld.contains(&position), OpeningAnswerWithheld);
-        self.addressed.push(position);
+        self.addressed.insert(position);
         Ok(())
     }
 
@@ -138,10 +138,10 @@ impl Disclosure {
     }
 }
 
-fn check_disclosure(db: &Connection, addressed: &[String]) -> Result<()> {
+fn check_disclosure(db: &Connection, addressed: &BTreeSet<String>) -> Result<()> {
     let withheld = withheld_opening_positions(db)?;
     ensure!(
-        !addressed.iter().any(|position| withheld.contains(position)),
+        !withheld.iter().any(|position| addressed.contains(position)),
         OpeningAnswerWithheld
     );
     Ok(())
@@ -178,7 +178,9 @@ fn prepare_edit(
     {
         disclosure.position(position.clone())?;
         let basis = basis(db, base, color, variant)?;
-        let selected = opening_variants::removal(db, variant, position, alternate)?;
+        let selected = opening_variants::removal(db, variant, position, alternate, stopped, |route| {
+            disclosure.route(route, stopped)
+        })?;
         return Ok(Edit {
             command: command(&dataset, draft, &basis)?,
             dataset,
@@ -728,6 +730,102 @@ mod tests {
             (id, variant, scan_basis.lines, scan_basis.variant),
         )?;
         crate::coverage::backfill_views(db)
+    }
+
+    #[tokio::test]
+    async fn variant_removal_protects_the_saved_lead_in_at_preview_and_write_claim() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("variant-removal.sqlite");
+        let db = Database::init(&database)?;
+        let dataset = crate::db::dataset(&db)?;
+        let route = |pgn| -> Result<chess::Route> { Ok(chess::parse_gap_pgn(pgn)?.main) };
+        let base = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Queen's Gambit".into(), color: "white".into(), start_at: 0,
+            route: route("1. d4 d5 2. c4 e6 3. Nc3")?,
+        }, None)?;
+        catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Italian".into(), color: "white".into(), start_at: 0,
+            route: route("1. e4 e5 2. Nf3 Nc6 3. Bc4")?,
+        }, Some(&base))?;
+        let variant = "removal-fixture";
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES(?1,?2,'white','Fixture')",
+            (variant, &base))?;
+        let hidden = route("1. d4 d5 2. c4 e6 3. Nf3")?;
+        let public = route("1. e4 e5 2. Nf3 Nc6 3. Bb5")?;
+        for candidate in [&hidden, &public] {
+            let (line, _) = prepare_line(&db, &base, "white", variant, Line {
+                start_at: 4, route: candidate.clone(), replaces: true,
+            }, &|| false)?;
+            insert_line(&db, variant, &line)?;
+        }
+        let preferred = |candidate: &chess::Route| -> Result<Value> {
+            let target = chess::position_id(&chess::board_at(candidate, 4)?);
+            Ok(json!({"address":{"kind":"remove","base":base,"color":"white","variant":variant,
+                "position":target,"dataset":dataset,"alternate":candidate.moves[4]},"pgn":""}))
+        };
+        let hidden_draft = preferred(&hidden)?;
+        let public_draft = preferred(&public)?;
+        let mut wrong_draft = hidden_draft.clone();
+        wrong_draft["address"]["alternate"] = json!("b1c3");
+        let prior = basis(&db, &base, "white", variant)?;
+        let writer = crate::writer::Writer::start(db, None)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build()?;
+            let post = async |action: &str, input: &Value| -> Result<(StatusCode, Value)> {
+                let response = http.post(format!("http://127.0.0.1:{port}/api/coverage/variants/{action}"))
+                    .json(input).send().await?;
+                Ok((response.status(), response.json().await?))
+            };
+            let (status, preview) = post("preview", &hidden_draft).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(preview["removes"], 1);
+            let save = json!({"draft":hidden_draft,"command":preview["command"],"dataset":dataset});
+            let staged = serde_json::from_value::<Save>(save.clone())?;
+            let draft_id = draft_identity(&staged.draft)?;
+            let PreparedSave::Pending(edit) = prepare_save(&mut Database::read(&database)?, &staged, &draft_id, &|| false)? else {
+                anyhow::bail!("Expected an unsettled removal");
+            };
+            let protected_fen = chess::fen(&chess::board_at(&hidden, 2)?);
+            writer.foreground(move |db| {
+                let tx = db.transaction()?;
+                let route = chess::Route { fen: protected_fen, moves: vec!["c2c4".into()] };
+                let puzzle = catalog::apply_authored_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+                    name: "Protected removal lead-in", route: &route, answers: &route.moves, source: None,
+                })?, None)?;
+                crate::tactic_capture::bind_solution(&tx, &puzzle)?;
+                crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+                tx.commit()?;
+                Ok(())
+            }).await?;
+            let address = staged.draft.address;
+            let blocked = writer.foreground(move |db| commit_save(db, edit, &draft_id, address)).await;
+            assert!(matches!(blocked, Err(error) if error.is::<OpeningAnswerWithheld>()),
+                "a prepared removal must check the saved lead-in at write claim");
+
+            let denied = post("preview", &hidden_draft).await?;
+            assert_eq!(denied.0, StatusCode::CONFLICT);
+            assert_eq!(denied.1["code"], "opening_answer_withheld");
+            assert_eq!(post("preview", &wrong_draft).await?, denied, "wrong alternate must disclose the same outcome");
+            assert_eq!(post("save", &save).await?, denied);
+            let db = Database::read(&database)?;
+            assert_eq!(basis(&db, &base, "white", variant)?, prior);
+            assert!(crate::opening_replacement::receipt(&db, save["command"].as_str().unwrap())?.is_none());
+
+            let (status, preview) = post("preview", &public_draft).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(preview["removes"], 1);
+            let public_save = json!({"draft":public_draft,"command":preview["command"],"dataset":dataset});
+            let accepted = post("save", &public_save).await?;
+            assert_eq!(accepted.0, StatusCode::OK);
+            assert_eq!(post("save", &public_save).await?, accepted);
+            Ok(())
+        }.await;
+        server.abort();
+        result
     }
 
     #[tokio::test]

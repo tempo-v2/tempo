@@ -621,7 +621,7 @@ mod tests {
         // A save from the exact local FEN recovered an authored lead-in so
         // removing the explicit replacement also finds its continuation.
         assert_eq!(
-            crate::opening_variants::removal(&db, "variant", &replacement, "f1b5")?.len(),
+            crate::opening_variants::removal(&db, "variant", &replacement, "f1b5", &|| false, |_| Ok(()))?.len(),
             2
         );
         shared_transposition_can_save_to_local_endpoint().await

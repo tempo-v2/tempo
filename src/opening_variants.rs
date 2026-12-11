@@ -430,6 +430,12 @@ fn resolve_lines(
     })
 }
 
+fn limit_to_reply(route: &mut chess::Route, ply: usize) -> Result<()> {
+    ensure!(ply < PLY_LIMIT && ply < route.moves.len(), "Variant replacement is incomplete.");
+    route.moves.truncate(ply + 1);
+    Ok(())
+}
+
 #[derive(Serialize)]
 pub(crate) struct Replacement {
     position: String,
@@ -453,13 +459,8 @@ pub(crate) fn replacement_page(
             Ok(())
         };
         check()?;
-        ensure!(
-            line.start_at < PLY_LIMIT && line.start_at < line.route.moves.len(),
-            "Variant replacement is incomplete."
-        );
-        // The saved-override surface displays the addressed reply. Its later
-        // continuation belongs to authored content, outside this projection.
-        line.route.moves.truncate(line.start_at + 1);
+        // Display the addressed reply through its saved route prefix.
+        limit_to_reply(&mut line.route, line.start_at)?;
         if chess::route_crosses_positions(&line.route, withheld, &check)? {
             hidden = true;
             continue;
@@ -546,30 +547,43 @@ pub fn removal(
     variant: &str,
     target: &str,
     alternate: &str,
+    stopped: &dyn Fn() -> bool,
+    mut authorize: impl FnMut(&chess::Route) -> Result<()>,
 ) -> Result<Vec<String>> {
-    let moves = replacement_page(db, variant, &[], &|| false)?
-        .0
-        .into_iter()
-        .map(|replacement| (replacement.position, replacement.alternate))
-        .collect::<BTreeMap<_, _>>();
-    ensure!(
-        moves.get(target).map(String::as_str) == Some(alternate),
-        catalog::Stale
-    );
+    let check = || {
+        ensure!(!stopped(), crate::optional_read::Unavailable);
+        Ok(())
+    };
+    let mut moves = BTreeMap::new();
+    for mut line in lines(db, variant)?.into_iter().filter(|line| line.replaces) {
+        check()?;
+        limit_to_reply(&mut line.route, line.start_at)?;
+        let board = chess::board_at(&line.route, line.start_at)?;
+        let position = chess::position_id(&board);
+        if position == target {
+            authorize(&line.route)?;
+        }
+        let movement = chess::parse_move(&board, &line.route.moves[line.start_at])?;
+        moves.entry(position).or_insert_with(|| chess::uci(movement));
+    }
+
     let mut query = db.prepare(
         "SELECT id,route,start_at FROM opening_variant_line WHERE variant=?1 AND archived=0 LIMIT ?2"
     )?;
     let mut rows = query.query((variant, LINE_LIMIT + 1))?;
     let mut removed = Vec::new();
     for count in 0..=LINE_LIMIT {
+        check()?;
         let Some(row) = rows.next()? else {
             break;
         };
         ensure!(count < LINE_LIMIT, "Variant exceeds its line limit.");
-        let route: chess::Route = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        let mut route: chess::Route = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
         let start_at: usize = row.get(2)?;
+        limit_to_reply(&mut route, start_at)?;
         let mut owner = None;
         walk(&route, |board, movement, ply| {
+            check()?;
             if ply > start_at {
                 return Ok(false);
             }
@@ -580,9 +594,11 @@ pub fn removal(
             Ok(true)
         })?;
         if owner.as_deref() == Some(target) {
+            authorize(&route)?;
             removed.push(row.get(0)?);
         }
     }
+    ensure!(moves.get(target).map(String::as_str) == Some(alternate), catalog::Stale);
     Ok(removed)
 }
 
@@ -919,7 +935,7 @@ mod tests {
         };
         let (independent, _) = prepare_line(&db, &base, "white", "v", independent, &|| false)?;
         insert_line(&db, "v", &independent)?;
-        let removed = removal(&db, "v", &canonical("1. Nf3 c5")?, "g2g3")?;
+        let removed = removal(&db, "v", &canonical("1. Nf3 c5")?, "g2g3", &|| false, |_| Ok(()))?;
         assert_eq!(removed.len(), 1);
         archive_lines(&db, "v", &removed)?;
         let book = resolve(&db, &base, "white", "v", &|| false)?;
