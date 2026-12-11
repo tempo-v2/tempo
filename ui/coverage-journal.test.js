@@ -1529,3 +1529,145 @@ for (const { kind, withheld, originVerified } of [
     }
   });
 }
+
+for (const { kind, outcome } of [
+  { kind: "save", outcome: "changed" },
+  { kind: "apply", outcome: "changed" },
+  { kind: "save", outcome: "withheld" },
+  { kind: "apply", outcome: "withheld" },
+  { kind: "apply", outcome: "continued pagination" },
+  { kind: "apply", outcome: "unrelated report" },
+]) {
+  test(`mounted Coverage keeps first-page authorization coherent during predecessor ${kind} recovery (${outcome})`, async t => {
+    const report = outcome === "unrelated report" ? "another-report" : "test-report";
+    const pgn = "1. e4 e5 2. Nf3";
+    const index = outcome === "continued pagination" ? 30 : 0;
+    const draft = JSON.stringify({ book: "italian/white", report: "test-report", index, pgn });
+    const key = "tempo-lean-gap-draft-v1." + kind;
+    const command = kind === "save"
+      ? { draft: { report, gap: index, pgn }, command: "previous-save" }
+      : { report, command: "previous-order" };
+    const values = new Map([[draftKey, draft], [key, JSON.stringify(command)]]);
+    const view = await coverageView(values);
+    const older = Promise.withResolvers();
+    const first = index === 30 ? page(Array(30).fill(gapPosition), 31) : page([gapPosition], 1);
+    const latest = { ...(index === 30 ? first : page([], 0)), disclosure_basis: "new-basis", verified_dataset: "B" };
+    const withheld = report => ({ id: report, dataset: "B", ...(report === "test-report" ? { verified_dataset: "B" } : {}),
+      withheld: true, disclosure_basis: "new-basis" });
+    let firstReads = 0;
+    let offsetReads = 0;
+    let firstSignal;
+    t.mock.method(globalThis, "fetch", async (path, request) => {
+      if (path === "/api/coverage/test-report/gaps") {
+        if (!firstReads++) {
+          firstSignal = request.signal;
+          return older.promise;
+        }
+        return Response.json(outcome === "withheld" ? withheld(report) : latest);
+      }
+      if (path === "/api/coverage/another-report/gaps") return Response.json(withheld(report));
+      if (path === "/api/coverage/test-report/gaps?offset=30") {
+        offsetReads++;
+        return Response.json({ ...page([gapPosition], 31), disclosure_basis: "new-basis" });
+      }
+      return coverageRead(path);
+    });
+    try {
+      await view.render();
+      await view.click("Recover previous Coverage " + (kind === "save" ? "save" : "order"));
+      if (report === "test-report") {
+        assert.deepEqual(JSON.parse(values.get(draftKey + "." + kind)), { ...command, dataset: "B" });
+        assert.equal(values.has(key), false);
+      } else {
+        assert.equal(values.get(key), JSON.stringify(command));
+        assert.equal(values.has(draftKey + "." + kind), false);
+      }
+      await act(async () => older.resolve(Response.json(first)));
+      if (index === 30) {
+        assert.equal(offsetReads, 1, "the recovered first-page basis passed to the retained pagination read");
+        assert.doesNotMatch(view.document.body.textContent, /Coverage changed while loading gaps/);
+      }
+      const links = view.document.querySelectorAll('a[href*="lichess.org"]');
+      assert.equal(links.length, index === 30 || outcome === "unrelated report" ? 1 : 0);
+      if (outcome !== "unrelated report" && outcome !== "withheld") assert.equal(firstSignal.aborted, true);
+      assert.equal(values.get(draftKey), draft);
+    } finally {
+      await view.unmount();
+    }
+  });
+}
+
+for (const { variant, schedule } of [
+  { variant: true, schedule: "first page" },
+  { variant: false, schedule: "return to profile" },
+  { variant: true, schedule: "return to profile" },
+  { variant: false, schedule: "switch profile" },
+]) {
+  test(`mounted Coverage routes exact ${variant ? "variant" : "base"} Save withholding on ${schedule}`, async t => {
+    const report = "test-report";
+    const pgn = "1. e4 e5 2. Nf3";
+    const address = { kind: "gap", report, gap: 0 };
+    const baseCommand = { draft: { report, gap: 0, pgn }, command: "save-command", dataset: "B" };
+    const variantCommand = { draft: { address, pgn }, command: "save-command",
+      expected: { address, dataset: "B", command: "save-command", draft: "save-draft", destination: "variant" } };
+    const pendingKey = variant ? "tempo-lean-variant-save-v1:B" : draftKey + ".save";
+    const savedDraft = { book: "italian/white", report, index: 0, pgn,
+      ...(variant ? { variant: "linked", variantDataset: "B" } : {}) };
+    const pending = JSON.stringify(variant ? variantCommand : baseCommand);
+    const values = new Map([[draftKey, JSON.stringify(savedDraft)], [pendingKey, pending]]);
+    if (schedule === "switch profile") values.set("tempo-lean-gap-draft-v1:A", JSON.stringify(savedDraft));
+    const view = await coverageView(values);
+    const first = Promise.withResolvers();
+    const save = Promise.withResolvers();
+    let activeDataset = "B";
+    let reads = 0;
+    let attempts = 0;
+    const reportPage = () => {
+      const result = { ...page([gapPosition], 1), dataset: activeDataset };
+      return variant ? { ...result, scan: { ...result.scan, variant: "linked" } } : result;
+    };
+    t.mock.method(globalThis, "fetch", async path => {
+      if (path === "/api/context") return Response.json({ dataset: activeDataset });
+      if (path === "/api/coverage/test-report/gaps") {
+        reads++;
+        return schedule === "first page" ? first.promise : Response.json(reportPage());
+      }
+      if (path === (variant ? "/api/coverage/variants/save" : "/api/coverage/save")) {
+        attempts++;
+        return save.promise;
+      }
+      if (path === "/api/coverage/variants/italian/white?dataset=B") {
+        return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+      }
+      if (path === "/api/coverage/variants/italian/white?dataset=A") {
+        return Response.json({ dataset: "A", variants: [] });
+      }
+      if (path === "/api/openings/repertoires?dataset=A") {
+        return Response.json([{ id: "italian", color: "white", example_line: "Italian in A" }]);
+      }
+      return coverageRead(path);
+    });
+    try {
+      await view.render();
+      await view.click(variant ? "Retry same variant save" : "Retry same save");
+      assert.equal(attempts, 1);
+      if (schedule !== "first page") {
+        for (const hidden of [true, false]) {
+          await act(async () => {
+            if (hidden && schedule === "switch profile") activeDataset = "A";
+            view.setHidden(hidden);
+            view.document.dispatchEvent(new view.window.Event("visibilitychange"));
+          });
+        }
+        assert.equal(reads, 2);
+        assert.ok(view.document.querySelector('a[href*="lichess.org"]'));
+      }
+      await act(async () => save.resolve(withheldPreview()));
+      if (schedule === "first page") await act(async () => first.resolve(Response.json(reportPage())));
+      assert.equal(Boolean(view.document.querySelector('a[href*="lichess.org"]')), schedule === "switch profile");
+      assert.equal(values.get(pendingKey), pending);
+    } finally {
+      await view.unmount();
+    }
+  });
+}

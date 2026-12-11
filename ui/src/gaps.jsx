@@ -178,13 +178,17 @@ function isWithheldReportPage(page, id, dataset) {
   return page?.id === id && page.dataset === dataset && page.withheld === true;
 }
 
+function isReportPage(page, id, dataset) {
+  return page?.id === id && page.dataset === dataset && page.scan?.route && Array.isArray(page.gaps) &&
+    typeof page.disclosure_basis === "string" && Boolean(page.disclosure_basis);
+}
+
 function requireReportPage(page, id, dataset) {
   if (isWithheldReportPage(page, id, dataset)) {
     throw Object.assign(new Error(withheldReportMessage),
       { code: "opening_answer_withheld" });
   }
-  if (page?.id !== id || page.dataset !== dataset || !Array.isArray(page.gaps) ||
-      typeof page.disclosure_basis !== "string" || !page.disclosure_basis) {
+  if (!isReportPage(page, id, dataset)) {
     throw new Error("The gap page does not match this Coverage report.");
   }
   return page;
@@ -251,6 +255,7 @@ function useVariantDraft({ dataset, receipt, save }) {
 
 export function Gaps({ start }) {
   const onVariantSaved = useRef(null);
+  const onDurableDenial = useRef(null);
   const variantSave = useVariantSave(() => onVariantSaved.current?.());
   const gapDraft = useVariantDraft(variantSave);
   const overrideDraft = useVariantDraft(variantSave);
@@ -260,12 +265,13 @@ export function Gaps({ start }) {
       : <p role="status">Loading Coverage for the current profile…</p>}
   </section>;
   return <DatasetGaps key={variantSave.dataset} variantSave={variantSave} onVariantSaved={onVariantSaved}
+    onDurableDenial={onDurableDenial}
     gapDraft={gapDraft} overrideDraft={overrideDraft}
     start={start?.dataset === variantSave.dataset ? start : null} />;
 }
 
 function DatasetGaps({
-  variantSave, onVariantSaved, start, gapDraft, overrideDraft,
+  variantSave, onVariantSaved, onDurableDenial, start, gapDraft, overrideDraft,
 }) {
   const dataset = variantSave.dataset;
   const storage = storageFor(dataset);
@@ -324,6 +330,17 @@ function DatasetGaps({
     };
     return () => { onVariantSaved.current = null; };
   }, [onVariantSaved]);
+  useLayoutEffect(() => {
+    const receive = (profile, address, message) => {
+      if (profile !== dataset) return;
+      if (address.kind === "report") withholdReport(address.report, message);
+      else withholdVariantReport(address, message);
+    };
+    onDurableDenial.current = receive;
+    return () => {
+      if (onDurableDenial.current === receive) onDurableDenial.current = null;
+    };
+  }, [dataset, onDurableDenial]);
   const [loadedReport,setReport] = useState(null);
   const [reportDataset, setReportDataset] = useState(null);
   const [selectedGap, setSelectedGap] = useState(null);
@@ -485,11 +502,11 @@ function DatasetGaps({
       const ownsRead = () => !signal.aborted && generation === reportGeneration.current &&
         viewIdentity(currentDraft()) === view;
       try {
-        await readReportPage(requestedReport, signal, (result, revoked) => {
+        await readReportPage(requestedReport, signal, (result, denial) => {
           if (!ownsRead()) return;
           const page = requireReportPage(result, requestedReport, dataset);
-          if (revoked) {
-            rejectReport(withheldReportMessage);
+          if (denial) {
+            rejectReport(denial);
             return;
           }
           const observed = observedReport();
@@ -595,7 +612,7 @@ function DatasetGaps({
       const { id } = await disposableAttempt("coverage", { ...baseRequest, ...(confirmedVariant ? { variant } : {}), dataset },
         signal, AUTHORING_ATTEMPT_MS);
       verifyVariantDraft();
-      await readReportPage(id, signal, (page, revoked) => {
+      await readReportPage(id, signal, (page, denial) => {
         signal.throwIfAborted();
         if (scanOwner.current?.controller !== controller) return;
         let next, pageError;
@@ -609,9 +626,9 @@ function DatasetGaps({
           rejectReport(withheldReportMessage);
           return;
         }
-        if (revoked && next) {
-          withholdReport(id, withheldReportMessage);
-          throw new Error(withheldReportMessage);
+        if (denial && next) {
+          withholdReport(id, denial);
+          throw new Error(denial);
         }
         if (changedBasis) {
           // A new disclosure observation retires the old projection even if a local edit wins draft arbitration.
@@ -708,7 +725,7 @@ function DatasetGaps({
       if (e.code === "opening_answer_withheld") {
         const latest = currentDraft();
         if (latest.pending?.command === command.command) {
-          withholdReport(command.draft.report, e.message);
+          onDurableDenial.current?.(dataset, { kind: "report", report: command.draft.report }, e.message);
         }
       }
       const stale = e.code === "stale_gap" || e.code === "gap_save_interrupted";
@@ -824,12 +841,24 @@ function DatasetGaps({
     const report = kind === "save" ? candidate?.draft?.report : candidate?.report;
     if (!report) return;
     await run(async () => {
+      const generation = reportGeneration.current;
       const proof = await readView("coverage/" + encodeURIComponent(report) + "/gaps");
       if (!mounted.current) return;
       if (proof?.id !== report) throw new Error("Coverage recovery could not verify the original report.");
-      if (proof.dataset === dataset && reportOf(currentDraft()) === report) {
-        if (isWithheldReportPage(proof, report, dataset)) withholdReport(report, withheldReportMessage);
-        else if (reportBasisChanged(proof)) rejectReport(changedReportMessage);
+      if (proof.dataset === dataset) {
+        observeReportDisclosure(proof);
+        if (reportOf(currentDraft()) === report) {
+          if (isWithheldReportPage(proof, report, dataset)) withholdReport(report, withheldReportMessage);
+          else if (reportBasisChanged(proof)) rejectReport(changedReportMessage);
+          else if (generation === reportGeneration.current && proof.verified_dataset === dataset &&
+              !observedReport() && isReportPage(proof, report, dataset)) {
+            const earlier = [...readingReportPages.current].filter(reading => reading.id === report);
+            if (earlier.length) {
+              for (const reading of earlier) reading.controller.abort();
+              publishReport(proof);
+            }
+          }
+        }
       }
       if (proof.dataset !== dataset || proof.verified_dataset !== dataset) {
         throw new Error("Return to the original Tempo profile to recover this Coverage command.");
@@ -861,13 +890,35 @@ function DatasetGaps({
   const hasReplacements = Object.keys(replacements).length > 0;
 
   async function readReportPage(id, signal, consume) {
-    const revokedVariants = new Set();
-    readingReportPages.current.add(revokedVariants);
+    const controller = new AbortController();
+    const reading = { id, controller, revokedVariants: new Set(), observedBasis: null, denial: null };
+    readingReportPages.current.add(reading);
     try {
-      const page = await readViewWithRetry("coverage/" + encodeURIComponent(id) + "/gaps", signal);
-      return consume(page, revokedVariants.has(reportVariantScope(page)));
+      const page = await readViewWithRetry("coverage/" + encodeURIComponent(id) + "/gaps",
+        AbortSignal.any([signal, controller.signal]));
+      if (controller.signal.aborted) return;
+      let denial = reading.denial;
+      if (reading.revokedVariants.has(reportVariantScope(page))) denial = withheldReportMessage;
+      if (!denial && reading.observedBasis !== null && reading.observedBasis !== page?.disclosure_basis) {
+        denial = changedReportMessage;
+      }
+      return consume(page, denial);
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
     } finally {
-      readingReportPages.current.delete(revokedVariants);
+      readingReportPages.current.delete(reading);
+    }
+  }
+
+  function observeReportDisclosure(proof) {
+    // A recovery proof can arrive before the same report's first page has published an owner.
+    for (const reading of readingReportPages.current) {
+      if (reading.id !== proof.id) continue;
+      if (proof.withheld === true) reading.denial = withheldReportMessage;
+      else if (typeof proof.disclosure_basis === "string" && proof.disclosure_basis) {
+        if (reading.observedBasis === null) reading.observedBasis = proof.disclosure_basis;
+        else if (reading.observedBasis !== proof.disclosure_basis) reading.denial ??= changedReportMessage;
+      }
     }
   }
 
@@ -942,6 +993,7 @@ function DatasetGaps({
     if (!mounted.current || reportOf(currentDraft()) !== id ||
         (basis !== undefined && observedReport()?.basis !== basis)) return;
     // An addressed denial can cover the lead-in as well as the optional result.
+    observeReportDisclosure({ id, withheld: true });
     rejectReport(message);
   }
   function withholdVariantReport(address, message, source) {
@@ -950,16 +1002,25 @@ function DatasetGaps({
     const scope = address.kind === "gap"
       ? (owner && address.report === owner.id ? owner.variant : null)
       : variantScope(address);
+    if (address.kind === "gap") {
+      observeReportDisclosure({ id: address.report, withheld: true });
+      if (!scope) {
+        withholdReport(address.report, message);
+        return;
+      }
+    }
     if (!scope) return;
     // A first page has no published owner yet. Check its delivered variant against denials received during the read.
-    for (const revoked of readingReportPages.current) revoked.add(scope);
+    for (const reading of readingReportPages.current) reading.revokedVariants.add(scope);
     // Concealment retires the projection, but a reload still addresses the retained report owner.
     if (scope === owner?.variant) rejectReport(message, source);
     else resetVariantEvidence(scope, source);
   }
   async function submitVariant(payload, submit = variantSave.save) {
     const result = await submit(payload);
-    if (result?.status === "withheld") withholdVariantReport(payload.draft.address, result.message);
+    if (result?.status === "withheld") {
+      onDurableDenial.current?.(payload.expected.dataset, payload.draft.address, result.message);
+    }
   }
   function isCurrent(candidate, choices) {
     const latest = currentDraft();
