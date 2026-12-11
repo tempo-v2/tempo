@@ -293,14 +293,12 @@ pub(crate) fn coverage_encounter<'a>(
     let mut suffix = Vec::new();
     for played in game.moves() {
         ensure!(!stopped(), Unavailable);
+        if !chess::within_learner_horizon(&board, learner, horizon) {
+            break;
+        }
         let position = chess::position_id(&board);
         reached |= position == anchor;
         if reached {
-            if board.fullmoves().get() > horizon ||
-                board.fullmoves().get() == horizon && board.turn() != learner
-            {
-                break;
-            }
             if board.turn() == learner {
                 match reply(&position) {
                     CoverageReply::Missing => return Ok(CoverageEncounter::Gap { position, suffix }),

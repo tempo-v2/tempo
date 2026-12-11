@@ -23,6 +23,8 @@ const MAIA_PRIOR_GAMES: f64 = 20.0;
 const HORIZON: u32 = 10;
 const MAX_SCOPES: usize = 128;
 const MAX_ROWS: usize = 32_768;
+// Games supplies at most 16 archive addresses per page.
+const MAX_ARCHIVE_PAGES: usize = 8_192;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const WORK_LIMIT: Duration = Duration::from_secs(600);
 static PREPARATION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -55,7 +57,8 @@ struct Scope {
 
 fn scopes(db: &Connection, dataset: &str, stopped: &dyn Fn() -> bool) -> Result<Vec<Scope>> {
     let mut result = Vec::new();
-    for color in ["white", "black"] {
+    for learner in [Color::White, Color::Black] {
+        let color = chess::color_name(learner);
         let mut after = String::new();
         while let Some(id) = catalog::next_repertoire(db, color, &after)? {
             ensure!(!stopped(), optional_read::Unavailable);
@@ -63,10 +66,7 @@ fn scopes(db: &Connection, dataset: &str, stopped: &dyn Fn() -> bool) -> Result<
             let complete =
                 catalog::visit_coverage_anchors(db, &id, color, stopped, |line, route| {
                     let board = chess::board_at(&route, route.moves.len())?;
-                    if board.fullmoves().get() < HORIZON
-                        || board.fullmoves().get() == HORIZON
-                            && chess::color_name(board.turn()) == color
-                    {
+                    if chess::within_learner_horizon(&board, learner, HORIZON) {
                         anchors.push((line, route));
                     }
                     Ok(())
@@ -164,9 +164,15 @@ fn game_counts(
     captured: &Basis,
     deadline: Instant,
     shutdown: &tokio::sync::watch::Receiver<bool>,
+    archive_pages: &mut usize,
 ) -> Result<GameCounts> {
     let stopped = || Instant::now() >= deadline || *shutdown.borrow();
     let mut db = Database::read_with_busy_timeout(path, Duration::ZERO)?;
+    let db_shutdown = shutdown.clone();
+    db.progress_handler(
+        1000,
+        Some(move || Instant::now() >= deadline || *db_shutdown.borrow()),
+    );
     let anchor = chess::position_id(&chess::board_at(&scan.route, scan.route.moves.len())?);
     let last_day = chrono::NaiveDate::parse_from_str(&captured.day, "%Y-%m-%d")?;
     let floor = (last_day - chrono::Days::new(29)).to_string();
@@ -188,6 +194,8 @@ fn game_counts(
     let mut admitted = 0;
     while after < through {
         ensure!(!stopped(), optional_read::Unavailable);
+        ensure!(*archive_pages > 0, optional_read::Unavailable);
+        *archive_pages -= 1;
         let tx = db.transaction()?;
         let page = games::coverage_archive_page(&tx, after, through)?;
         after = page.last().map_or(through, |game| game.ordinal);
@@ -405,6 +413,7 @@ async fn prepare(path: PathBuf, writer: writer::Writer, expected_dataset: String
     let captured = std::sync::Arc::new(captured);
     let mut gaps = Vec::new();
     let mut summary = Vec::new();
+    let mut archive_pages = MAX_ARCHIVE_PAGES;
     for scope in scopes {
         ensure!(!stopped(), optional_read::Unavailable);
         let id = super::base_report_id(&captured.dataset, scope.revision, &scope.scan)?;
@@ -413,13 +422,15 @@ async fn prepare(path: PathBuf, writer: writer::Writer, expected_dataset: String
         let games_basis = captured.clone();
         let games_shutdown = shutdown.clone();
         let games = tokio::task::spawn_blocking(move || {
-            game_counts(
+            let result = game_counts(
                 &games_path,
                 &games_scope,
                 &games_basis,
                 deadline,
                 &games_shutdown,
-            )
+                &mut archive_pages,
+            );
+            (result, archive_pages)
         });
         let report = tokio::time::timeout_at(
             deadline.into(),
@@ -433,7 +444,9 @@ async fn prepare(path: PathBuf, writer: writer::Writer, expected_dataset: String
         .await
         .ok()
         .and_then(Result::ok);
-        let games = games.await?.ok();
+        let (games, remaining_pages) = games.await?;
+        archive_pages = remaining_pages;
+        let games = games.ok();
         let forecast = if let Some(report) = report.filter(|report| report == &id) {
             let forecast_path = path.clone();
             tokio::task::spawn_blocking(move || read_forecast(&forecast_path, &report))
@@ -443,6 +456,10 @@ async fn prepare(path: PathBuf, writer: writer::Writer, expected_dataset: String
             None
         };
         ensure!(!stopped(), optional_read::Unavailable);
+        ensure!(
+            forecast.is_some() || games.is_some(),
+            optional_read::Unavailable
+        );
         let mass = forecast.as_ref().map(|forecast| {
             json!({
                 "authored":forecast.paths.iter().map(|(_, mass)| mass).sum::<f64>(),
@@ -536,9 +553,16 @@ pub(crate) fn selected(
     ordinal: usize,
     repertoire: &str,
 ) -> Result<(super::Scan, i64, super::Gap)> {
+    selected_owner(db, published_gap(db, generation, ordinal)?, repertoire)
+}
+
+fn published_gap(db: &Connection, generation: &str, ordinal: usize) -> Result<RankedGap> {
     let payload: Option<String> = db
         .query_row(
-            "SELECT payload FROM priority_gap_row WHERE generation=?1 AND ordinal=?2",
+            "SELECT gap.payload FROM priority_gap_row AS gap
+             JOIN priority_gap_stage AS stage ON stage.generation=gap.generation
+             WHERE gap.generation=?1 AND gap.ordinal=?2
+               AND stage.published=1 AND gap.ordinal<stage.next_ordinal",
             (generation, ordinal),
             |row| row.get(0),
         )
@@ -546,7 +570,14 @@ pub(crate) fn selected(
     let Some(payload) = payload else {
         return Err(catalog::Stale.into());
     };
-    let row: RankedGap = serde_json::from_str(&payload)?;
+    Ok(serde_json::from_str(&payload)?)
+}
+
+fn selected_owner(
+    db: &Connection,
+    row: RankedGap,
+    repertoire: &str,
+) -> Result<(super::Scan, i64, super::Gap)> {
     let owner = row
         .owners
         .into_iter()
@@ -643,6 +674,22 @@ pub(crate) struct Address {
     repertoire: String,
 }
 
+fn row_withheld(
+    gap: &RankedGap,
+    protected: &[String],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<bool> {
+    if protected.contains(&gap.position) {
+        return Ok(true);
+    }
+    for owner in &gap.owners {
+        if chess::route_crosses_positions(&owner.lead_in, protected, check)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) async fn inspect(
     path: PathBuf,
     address: Address,
@@ -651,13 +698,14 @@ pub(crate) async fn inspect(
     optional_read::read_until(optional_read::Reader::CoverageGaps, path, move |db, stopped| {
         let tx = db.transaction()?;
         db::check_dataset(&tx, &address.dataset)?;
-        let (scan, _, gap) = selected(&tx, &address.generation, address.ordinal, &address.repertoire)?;
+        let gap = published_gap(&tx, &address.generation, address.ordinal)?;
         let protected = withheld(&tx)?;
-        let position = chess::position_id(&chess::position(&gap.fen)?);
         let check = || { ensure!(!stopped(), optional_read::Unavailable); Ok(()) };
-        if protected.contains(&position) || chess::route_crosses_positions(&scan.route, &protected, &check)? {
+        if row_withheld(&gap, &protected, &check)? {
             return Ok(json!({"status":"withheld"}));
         }
+        let position = gap.position.clone();
+        let (scan, _, _) = selected_owner(&tx, gap, &address.repertoire)?;
         Ok(json!({"status":"ready","route":scan.route,"color":scan.color,"position":position,
             "disclosure_basis":crate::opening_disclosure::basis(&protected),
             "dataset":address.dataset,"generation":address.generation,"ordinal":address.ordinal,"repertoire":address.repertoire}))
@@ -694,16 +742,13 @@ pub(crate) async fn list(
         let mut gaps = Vec::new();
         while let Some(row) = rows.next()? {
             let mut gap: RankedGap = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
-            let mut allowed = Vec::new();
-            for owner in gap.owners {
-                if !protected.contains(&gap.position) && !chess::route_crosses_positions(&owner.lead_in, &protected, &check)? {
-                    allowed.push(owner);
-                }
+            if row_withheld(&gap, &protected, &check)? {
+                gaps.push(json!({"withheld":true}));
+                continue;
             }
-            gap.owners = allowed;
-            gaps.push(if gap.owners.is_empty() {
-                json!({"withheld":true})
-            } else { serde_json::to_value(gap)? });
+            let mut displayed = BTreeSet::new();
+            gap.owners.retain(|owner| displayed.insert(owner.repertoire.clone()));
+            gaps.push(serde_json::to_value(gap)?);
         }
         let mut summary: Vec<Value> = serde_json::from_str(&summary)?;
         for scope in &mut summary {
@@ -803,17 +848,15 @@ pub(super) fn rank(scopes: Vec<ScopeGap>) -> Result<Vec<RankedGap>> {
             ranking_repertoire: first.repertoire.clone(),
             owners: Vec::new(),
         };
-        let mut seen = BTreeSet::new();
+        // Every contributing route is needed to authorize the combined evidence.
         for (scope, _, _, _) in scopes {
-            if seen.insert(scope.repertoire.clone()) {
-                row.owners.push(Owner {
-                    repertoire: scope.repertoire,
-                    reply_revision: scope.reply_revision,
-                    anchor_plies: scope.anchor_plies,
-                    anchor_line: scope.anchor_line,
-                    lead_in: scope.lead_in,
-                });
-            }
+            row.owners.push(Owner {
+                repertoire: scope.repertoire,
+                reply_revision: scope.reply_revision,
+                anchor_plies: scope.anchor_plies,
+                anchor_line: scope.anchor_line,
+                lead_in: scope.lead_in,
+            });
         }
         rows.push(row);
     }
@@ -831,10 +874,26 @@ pub(super) fn rank(scopes: Vec<ScopeGap>) -> Result<Vec<RankedGap>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
 
     fn archive(db: &Connection, opponent: &str, moves: &str, day: chrono::NaiveDate) -> Result<()> {
+        archive_for(db, Color::White, opponent, moves, day)
+    }
+
+    fn archive_for(
+        db: &Connection,
+        learner: Color,
+        opponent: &str,
+        moves: &str,
+        day: chrono::NaiveDate,
+    ) -> Result<()> {
+        let (white, black) = if learner == Color::White {
+            ("Learner", opponent)
+        } else {
+            (opponent, "Learner")
+        };
         let pgn = format!(
-            "[White \"Learner\"]\n[Black \"{opponent}\"]\n[Date \"{}\"]\n[Result \"1-0\"]\n\n{moves} 1-0",
+            "[White \"{white}\"]\n[Black \"{black}\"]\n[Date \"{}\"]\n[Result \"1-0\"]\n\n{moves} 1-0",
             day.format("%Y.%m.%d")
         );
         let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
@@ -899,12 +958,14 @@ mod tests {
         let (_stop, shutdown) = tokio::sync::watch::channel(false);
         let run = || -> Result<Vec<RankedGap>> {
             let snapshot = basis(&c)?;
+            let mut archive_pages = MAX_ARCHIVE_PAGES;
             let games = game_counts(
                 &path,
                 &scan,
                 &snapshot,
                 Instant::now() + Duration::from_secs(10),
                 &shutdown,
+                &mut archive_pages,
             )?;
             let mut scopes = scope_gaps(
                 &scan,
@@ -922,6 +983,7 @@ mod tests {
                 &snapshot,
                 Instant::now() + Duration::from_secs(10),
                 &shutdown,
+                &mut archive_pages,
             )?;
             scopes.extend(scope_gaps(
                 &second,
@@ -956,6 +1018,262 @@ mod tests {
         c.execute("UPDATE games SET white='New label', source_url='https://example.invalid' WHERE ordinal=1", [])?;
         assert_eq!(games::coverage_archive_revision(&c)?, revision);
         assert_eq!(run()?[0].position, weaker_id);
+        Ok(())
+    }
+
+    #[test]
+    fn archive_scopes_include_the_tenth_learner_decision_for_either_color() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("horizon.sqlite");
+        let db = Database::init(&path)?;
+        let prefix = "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 6. Re1 b5 7. Bb3 d6 8. c3 O-O 9. h3 Nb8";
+        let played = format!("{prefix} 10. d4 Nbd7 11. a4 Bb7");
+        let main = chess::parse_gap_pgn(&played)?.main;
+        let today = chrono::Local::now().date_naive();
+        archive_for(&db, Color::White, "Black opponent", &played, today)?;
+        archive_for(&db, Color::Black, "White opponent", &played, today)?;
+        let mut fixtures = Vec::new();
+        for (name, color, start_at, pgn, target_ply) in [
+            ("White from the start", "white", 0, prefix.to_string(), 18),
+            ("Black from the start", "black", 0, prefix.to_string(), 19),
+            (
+                "Black at the horizon",
+                "black",
+                18,
+                format!("{prefix} 10. a4 Nbd7"),
+                19,
+            ),
+        ] {
+            let repertoire = catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: name.into(),
+                    color: color.into(),
+                    start_at,
+                    route: chess::parse_gap_pgn(&pgn)?.main,
+                },
+                None,
+            )?;
+            fixtures.push((name, repertoire, start_at, target_ply));
+        }
+        let captured = basis(&db)?;
+        let scopes = scopes(&db, &captured.dataset, &|| false)?;
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        for (name, repertoire, start_at, target_ply) in fixtures {
+            let scan = &scopes
+                .iter()
+                .find(|scope| scope.scan.repertoire == repertoire)
+                .with_context(|| format!("Missing authored scope for {name}"))?
+                .scan;
+            assert_eq!(scan.route.moves, main.moves[..start_at]);
+            let mut archive_pages = MAX_ARCHIVE_PAGES;
+            let counts = game_counts(
+                &path,
+                scan,
+                &captured,
+                Instant::now() + Duration::from_secs(5),
+                &shutdown,
+                &mut archive_pages,
+            )?;
+            assert_eq!(counts.reached_anchor, 1, "{name}");
+            let target = chess::position_id(&chess::board_at(&main, target_ply)?);
+            assert_eq!(counts.by_position.len(), 1, "{name}");
+            let (suffix, games) = &counts.by_position[&target];
+            assert_eq!(suffix, &main.moves[start_at..target_ply]);
+            assert_eq!(games.len(), 1, "{name}");
+            assert_eq!(archive_pages, MAX_ARCHIVE_PAGES - 1);
+            assert!(
+                matches!(game_counts(&path, scan, &captured, Instant::now() + Duration::from_secs(5),
+                &shutdown, &mut 0), Err(error) if error.is::<optional_read::Unavailable>())
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preparation_keeps_the_last_head_when_an_active_scope_loses_both_sources() -> Result<()>
+    {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("sources.sqlite");
+        let db = Database::init(&path)?;
+        let repertoire = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Italian".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3")?.main,
+            },
+            None,
+        )?;
+        let dataset = db::dataset(&db)?;
+        let scopes = scopes(&db, &dataset, &|| false)?;
+        let scope = scopes
+            .iter()
+            .find(|scope| scope.scan.repertoire == repertoire)
+            .unwrap();
+        let id = super::super::base_report_id(&dataset, scope.revision, &scope.scan)?;
+        // A cached but unreadable forecast fails without starting an external model process.
+        db.execute(
+            "INSERT INTO coverage_report VALUES(?1,?2,?3,?4,'malformed forecast')",
+            (
+                &id,
+                &repertoire,
+                scope.revision,
+                serde_json::to_string(&scope.scan)?,
+            ),
+        )?;
+        archive(
+            &db,
+            "Opponent",
+            "1. e4 c5 2. Nf3",
+            chrono::Local::now().date_naive(),
+        )?;
+        let head = || -> Result<Option<(String, usize)>> {
+            Ok(db
+                .query_row(
+                    "SELECT generation,row_count FROM priority_gap_head WHERE singleton=1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        };
+        let writer = writer::Writer::start(Database::open(&path)?, None)?;
+
+        prepare(path.clone(), writer.clone(), dataset.clone()).await?;
+        let (generation, total) = head()?.context("Missing Games-backed head")?;
+        assert_eq!(total, 1);
+        let original = published_gap(&db, &generation, 0)?;
+        assert_eq!(original.encounters, Some(1));
+        assert!(original.provisional);
+
+        db.execute("UPDATE games SET game_ir=X'0000000000000000'", [])?;
+        let outcome = prepare(path.clone(), writer.clone(), dataset.clone()).await;
+        assert_eq!(head()?, Some((generation.clone(), total)));
+        assert!(matches!(outcome, Err(error) if error.is::<optional_read::Unavailable>()));
+        assert_eq!(
+            published_gap(&db, &generation, 0)?.position,
+            original.position
+        );
+
+        db.execute("DELETE FROM priority_gap_head", [])?;
+        assert!(matches!(prepare(path, writer, dataset).await,
+            Err(error) if error.is::<optional_read::Unavailable>()));
+        assert_eq!(head()?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ranked_list_and_inspection_withhold_evidence_from_any_contributing_route() -> Result<()>
+    {
+        fn first_owner_protected(_: &Connection) -> Result<Vec<String>> {
+            Ok(vec![position_after("1. Nf3 d5")?])
+        }
+        fn secondary_scope_protected(_: &Connection) -> Result<Vec<String>> {
+            Ok(vec![position_after("1. d4 d5")?])
+        }
+        fn unprotected(_: &Connection) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+        fn position_after(pgn: &str) -> Result<String> {
+            let route = chess::parse_gap_pgn(pgn)?.main;
+            Ok(chess::position_id(&chess::board_at(
+                &route,
+                route.moves.len(),
+            )?))
+        }
+        async fn body(response: ViewResult) -> Result<Value> {
+            let response = response.map_err(|error| error.0)?;
+            Ok(serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 128 * 1024).await?,
+            )?)
+        }
+
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("disclosure.sqlite");
+        let db = Database::init(&path)?;
+        let captured = basis(&db)?;
+        let save_opening = |name, pgn| -> Result<String> {
+            catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: String::from(name),
+                    color: "white".into(),
+                    start_at: 0,
+                    route: chess::parse_gap_pgn(pgn)?.main,
+                },
+                None,
+            )
+        };
+        let first = save_opening("Knight opening", "1. Nf3 d5 2. d4")?;
+        let second = save_opening("Queen's pawn", "1. d4 Nf6 2. Nf3")?;
+        let unrelated = save_opening("Sicilian", "1. e4 c5 2. Nc3")?;
+        let make_gap = |repertoire: &str, scope: &str, pgn: &str, maia| -> Result<ScopeGap> {
+            Ok(ScopeGap {
+                position: position_after(pgn)?,
+                repertoire: repertoire.into(),
+                color: "white".into(),
+                scope: scope.into(),
+                reply_revision: super::super::revision(&db, repertoire)?,
+                anchor_plies: 0,
+                anchor_line: repertoire.into(),
+                lead_in: chess::parse_gap_pgn(pgn)?.main,
+                maia: Some(maia),
+                games: GameEvidence::Complete {
+                    reached_anchor: 1,
+                    encounters: BTreeSet::from([scope.into()]),
+                },
+            })
+        };
+        let rows = rank(vec![
+            make_gap(&first, "a", "1. Nf3 d5 2. d4 Nf6", 0.9)?,
+            make_gap(&second, "b", "1. d4 Nf6 2. Nf3 d5", 0.8)?,
+            make_gap(&second, "c", "1. d4 d5 2. Nf3 Nf6", 0.5)?,
+            make_gap(&unrelated, "d", "1. e4 c5", 0.2)?,
+        ])?;
+        assert_eq!(rows.len(), 2);
+        db.execute("INSERT INTO priority_gap_stage(generation,next_ordinal,published) VALUES('snapshot',?1,1)", [rows.len()])?;
+        db.execute(
+            "INSERT INTO priority_gap_head VALUES(1,'snapshot',?1,'[]',?2)",
+            (serde_json::to_string(&captured)?, rows.len()),
+        )?;
+        for (ordinal, row) in rows.iter().enumerate() {
+            db.execute(
+                "INSERT INTO priority_gap_row VALUES('snapshot',?1,?2)",
+                (ordinal, serde_json::to_string(row)?),
+            )?;
+        }
+        let page = |offset| Page {
+            dataset: captured.dataset.clone(),
+            generation: Some("snapshot".into()),
+            offset,
+        };
+        let address = || Address {
+            dataset: captured.dataset.clone(),
+            generation: "snapshot".into(),
+            ordinal: 0,
+            repertoire: second.clone(),
+        };
+        let open = body(list(path.clone(), page(0), unprotected).await).await?;
+        assert_eq!(open["gaps"][0]["ranking_repertoire"], first);
+        assert_eq!(open["gaps"][0]["owners"].as_array().unwrap().len(), 2);
+        assert_eq!(open["gaps"][0]["distinct_games"], 3);
+        let inspected = body(inspect(path.clone(), address(), unprotected).await).await?;
+        assert_eq!(inspected["position"], rows[0].position);
+        for withheld in [
+            first_owner_protected as super::super::WithheldPositions,
+            secondary_scope_protected,
+        ] {
+            let private = body(list(path.clone(), page(0), withheld).await).await?;
+            assert_eq!(private["gaps"][0], json!({"withheld":true}));
+            assert_eq!(private["gaps"][1], open["gaps"][1]);
+            let paged = body(list(path.clone(), page(1), withheld).await).await?;
+            assert_eq!(paged["gaps"], json!([open["gaps"][1]]));
+            assert_eq!(
+                body(inspect(path.clone(), address(), withheld).await).await?,
+                json!({"status":"withheld"})
+            );
+        }
         Ok(())
     }
 
@@ -1000,6 +1318,17 @@ mod tests {
         db.execute(
             "INSERT INTO priority_gap_row VALUES('snapshot',0,?1)",
             [serde_json::to_string(&rows.remove(0))?],
+        )?;
+        db.execute(
+            "INSERT INTO priority_gap_stage(generation,next_ordinal) VALUES('snapshot',1)",
+            [],
+        )?;
+        assert!(
+            matches!(selected(&db, "snapshot", 0, &original), Err(error) if error.is::<catalog::Stale>())
+        );
+        db.execute(
+            "UPDATE priority_gap_stage SET published=1 WHERE generation='snapshot'",
+            [],
         )?;
         assert!(selected(&db, "snapshot", 0, &original).is_ok());
         db.execute("UPDATE openings SET archived=1 WHERE id=?1", [&original])?;
