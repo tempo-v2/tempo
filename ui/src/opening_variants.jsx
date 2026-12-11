@@ -474,7 +474,7 @@ export function VariantEditor({
   </fieldset>;
 }
 
-export function VariantReplacements({ address, disabled, dataset, save, saveBlocked }) {
+export function VariantReplacements({ address, disabled, dataset, save, saveBlocked, onWithheld }) {
   const [listing, setListing] = useState(null);
   const [confirmation, setConfirmation] = useState(null);
   const [error, setError] = useState("");
@@ -520,7 +520,10 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
               || !/^[a-h][1-8][a-h][1-8][nbrq]?$/.test(row.alternate ?? ""))) {
           throw new Error("Saved replacement moves no longer match this dataset.");
         }
-        if (!signal.aborted) setListing({ scope, rows: result.replacements, withheld: result.withheld === true });
+        if (signal.aborted) return;
+        const withheld = result.withheld === true;
+        if (withheld) onWithheld?.(address, "Some replacement moves are hidden during your active Study exercise.");
+        setListing({ scope, rows: result.replacements, withheld });
       } catch (error) {
         if (!signal.aborted) setListError(error.message);
       }
@@ -553,6 +556,7 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
       if (["stale_gap", "variant_dataset_changed", "opening_answer_withheld"].includes(error.code)) {
         setListing(null);
         setListError(error.message);
+        if (error.code === "opening_answer_withheld") onWithheld?.(address, error.message);
       } else {
         setError(error.message);
       }

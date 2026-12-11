@@ -1018,47 +1018,49 @@ for (const crossesLeadIn of [true, false]) {
   });
 }
 
-test("mounted Coverage honors withheld scan after another tab changes the draft", async t => {
-  const draft = { book: "italian/white", report: "test-report", index: 0, pgn: "1. e4 e5 2. Nf3" };
-  const values = new Map([[draftKey, JSON.stringify(draft)]]);
-  const view = await coverageView(values);
-  const { document, window, click } = view;
-  const scanPage = Promise.withResolvers();
-  let reads = 0;
-  let scanSignal;
-  t.mock.method(globalThis, "fetch", async (path, request) => {
-    if (path === "/api/coverage/test-report/gaps") {
-      if (!reads++) return Response.json(page([gapPosition], 1));
-      scanSignal = request.signal;
-      return scanPage.promise;
-    }
-    if (path === "/api/coverage") return Response.json({ id: "test-report" });
-    return coverageRead(path);
-  });
-  try {
-    await view.render();
-    await click("Scan repertoire");
-    assert.equal(reads, 2);
-    const edited = JSON.stringify({ ...draft, pgn: "1. e4 e5 2. Bc4" });
-    await act(async () => {
-      values.set(draftKey, edited);
-      const event = new window.Event("storage");
-      Object.defineProperty(event, "key", { value: draftKey });
-      window.dispatchEvent(event);
+for (const scanWithheld of [true, false]) {
+  test("mounted Coverage honors " + (scanWithheld ? "withheld scan" : "a changed scan basis") + " after another tab changes the draft", async t => {
+    const draft = { book: "italian/white", report: "test-report", index: 0, pgn: "1. e4 e5 2. Nf3" };
+    const values = new Map([[draftKey, JSON.stringify(draft)]]);
+    const view = await coverageView(values);
+    const { document, window, click } = view;
+    const scanPage = Promise.withResolvers();
+    let reads = 0;
+    let scanSignal;
+    t.mock.method(globalThis, "fetch", async (path, request) => {
+      if (path === "/api/coverage/test-report/gaps") {
+        if (!reads++) return Response.json(page([gapPosition], 1));
+        scanSignal = request.signal;
+        return scanPage.promise;
+      }
+      if (path === "/api/coverage") return Response.json({ id: "test-report" });
+      return coverageRead(path);
     });
-    assert.equal(scanSignal.aborted, false, "changing PGN keeps the report address current");
-    assert.match(document.body.textContent, /Your white reply/);
-    await act(async () => scanPage.resolve(Response.json({
-      id: "test-report", dataset: "B", withheld: true, disclosure_basis: "active-study",
-    })));
-    assert.match(document.body.textContent, /before viewing these coverage gaps/);
-    assert.doesNotMatch(document.body.textContent, /Your white reply|1\. e4 e5/);
-    assert.equal(document.querySelector('a[href*="lichess.org"]'), null);
-    assert.equal(values.get(draftKey), edited);
-  } finally {
-    await view.unmount();
-  }
-});
+    try {
+      await view.render();
+      await click("Scan repertoire");
+      assert.equal(reads, 2);
+      const edited = JSON.stringify({ ...draft, pgn: "1. e4 e5 2. Bc4" });
+      await act(async () => {
+        values.set(draftKey, edited);
+        const event = new window.Event("storage");
+        Object.defineProperty(event, "key", { value: draftKey });
+        window.dispatchEvent(event);
+      });
+      assert.equal(scanSignal.aborted, false, "changing PGN keeps the report address current");
+      assert.match(document.body.textContent, /Your white reply/);
+      await act(async () => scanPage.resolve(Response.json(scanWithheld ? {
+        id: "test-report", dataset: "B", withheld: true, disclosure_basis: "active-study",
+      } : { ...page([], 0), disclosure_basis: "active-study" })));
+      assert.match(document.body.textContent, scanWithheld ? /before viewing these coverage gaps/ : /Coverage changed while loading gaps/);
+      assert.doesNotMatch(document.body.textContent, /Your white reply|1\. e4 e5/);
+      assert.equal(document.querySelector('a[href*="lichess.org"]'), null);
+      assert.equal(values.get(draftKey), edited);
+    } finally {
+      await view.unmount();
+    }
+  });
+}
 
 test("mounted Coverage honors withheld scan after the addressed variant draft changes", async t => {
   const draft = JSON.stringify({
@@ -1231,6 +1233,144 @@ for (const action of ["gap preview", "override compare", "gap save", "another va
           await click("Preview");
           assert.deepEqual(previewBodies.map(body => body.pgn), [edited, edited]);
         }
+      }
+    } finally {
+      await view.unmount();
+    }
+  });
+}
+
+for (const trigger of ["gap preview", "override compare", "changed scan basis", "replacement listing", "removal preview", "removal save"]) {
+  test("mounted Coverage retires same-variant sibling evidence after " + trigger, async t => {
+    const draft = JSON.stringify({
+      book: "italian/white", report: "test-report", index: 0, variant: "linked", variantDataset: "B",
+    });
+    const values = new Map([[draftKey, draft]]);
+    const view = await coverageView(values);
+    const { document, window, click, button } = view;
+    const form = legend => [...document.querySelectorAll("fieldset")]
+      .find(node => node.querySelector("legend")?.textContent === legend);
+    const override = () => form("Add a replacement move");
+    const edit = (node, pgn) => act(async () => {
+      const textarea = node.querySelector("textarea");
+      textarea.value = pgn;
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    const clickInside = (node, label) => act(async () => {
+      const control = [...node.querySelectorAll("button")].find(candidate => candidate.textContent.trim() === label);
+      assert.equal(control?.disabled, false);
+      control.click();
+    });
+    const deniedListing = Promise.withResolvers();
+    const replacement = { position: "replacement-position", movement: "Bc4", alternate: "f1c4",
+      route: { ...route, moves: ["e2e4", "e7e5", "f1c4"] }, ply: 2 };
+    let changed = false;
+    let listingReads = 0;
+    const saves = [];
+    const safePage = () => {
+      const result = page([gapPosition], 1);
+      return Response.json({ ...result, scan: { ...result.scan, variant: "linked" }, variant_name: "Linked repertoire",
+        disclosure_basis: changed ? "new-basis" : "test-basis" });
+    };
+    const list = (replacements, withheld) => Response.json({ dataset: "B", replacements, withheld });
+    t.mock.method(globalThis, "fetch", async (path, request) => {
+      if (path === "/api/coverage/test-report/gaps") return safePage();
+      if (path === "/api/coverage") return Response.json({ id: "test-report" });
+      if (path === "/api/coverage/variants/italian/white?dataset=B") {
+        return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+      }
+      if (path === "/api/coverage/variants/linked?dataset=B") {
+        listingReads++;
+        if (trigger === "replacement listing") return deniedListing.promise;
+        if (changed) return list([], trigger !== "changed scan basis");
+        return list([replacement], false);
+      }
+      if (path === "/api/coverage/variants/preview") {
+        const body = JSON.parse(request.body);
+        if (changed && (body.address.kind === "gap" || body.address.kind === "remove")) return withheldPreview();
+        return Response.json({ address: body.address, dataset: "B", command: body.address.kind + "-command",
+          draft: body.address.kind + "-draft", destination: "variant", variant_name: "Linked repertoire",
+          comparison: body.address.kind === "override", removes: body.address.kind === "remove" ? 1 : null,
+          moves: body.address.kind === "override" ? ["Nc3", "Nf3"] : null });
+      }
+      if (path === "/api/coverage/variants/compare") {
+        if (changed) return withheldPreview();
+        return Response.json({
+          command: "override-command", dataset: "B", notation: { g1f3: "Nf3" },
+          evaluation: { status: "evaluated", lines: [{ first_move: "g1f3", score: { kind: "centipawns", white: 20 },
+            variation: ["Nf3", "Nc6"] }] },
+        });
+      }
+      if (path === "/api/coverage/variants/save") {
+        saves.push(request.body);
+        if (saves.length === 1) return withheldPreview();
+        const body = JSON.parse(request.body);
+        return Response.json({ address: body.draft.address, dataset: "B", command: body.command,
+          draft: "remove-draft", destination: "variant" });
+      }
+      return coverageRead(path);
+    });
+    try {
+      await view.render();
+      await click("Edit variant");
+      const overridePgn = "1. e4 e5 2. Nf3";
+      await edit(override(), overridePgn);
+      await act(async () => {
+        const select = override().querySelector("select");
+        select.querySelector('option[value="2"]').selected = true;
+        select.dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+      await clickInside(override(), "Preview");
+      await click("Compare with Stockfish");
+      assert.match(override().textContent, /Italian plays Nc3/);
+      assert.match(override().textContent, /Nf3 Nc6/);
+      assert.match(document.body.textContent, /Your white reply/);
+      if (trigger !== "replacement listing") {
+        assert.match(form("Saved replacement moves").textContent, /e4 e5 Bc4/);
+        if (trigger !== "removal preview") {
+          await click("Review removal");
+          assert.ok(button("Confirm removal"));
+        }
+      }
+      changed = true;
+      if (trigger === "gap preview") {
+        await edit(form("Fill this gap"), "1. e4 e5 2. d4");
+        await clickInside(form("Fill this gap"), "Preview");
+      } else if (trigger === "override compare") {
+        await click("Compare with Stockfish");
+      } else if (trigger === "changed scan basis") {
+        await click("Scan repertoire");
+      } else if (trigger === "replacement listing") {
+        await act(async () => deniedListing.resolve(list([{ position: "other", movement: "d4", alternate: "d2d4" }], true)));
+      } else if (trigger === "removal preview") {
+        await click("Review removal");
+      } else {
+        await click("Confirm removal");
+      }
+      assert.doesNotMatch(override().textContent, /Italian plays Nc3|Nf3 Nc6/);
+      assert.equal(override().querySelector("textarea").value || override().querySelector("textarea").defaultValue,
+        overridePgn, "cached evidence is discarded while the exact override draft survives");
+      assert.doesNotMatch(form("Saved replacement moves").textContent, /e4 e5 Bc4|Remove Bc4/);
+      assert.equal(button("Confirm removal"), undefined);
+      if (trigger === "replacement listing") {
+        assert.equal(listingReads, 1, "the withholding listing keeps its newly authorized rows without rereading");
+        assert.match(form("Saved replacement moves").textContent, /d4/);
+      }
+      if (trigger === "changed scan basis") {
+        assert.match(document.body.textContent, /1 gap to cover/);
+      } else {
+        assert.equal(document.querySelector('a[href*="lichess.org"]'), null);
+        assert.equal(values.get(draftKey), draft);
+      }
+      if (trigger === "removal save") {
+        const pendingKey = "tempo-lean-variant-save-v1:B";
+        const pending = JSON.parse(values.get(pendingKey));
+        assert.equal(pending.draft.address.kind, "remove");
+        assert.equal(pending.draft.address.variant, "linked");
+        await click("Retry same variant save");
+        assert.deepEqual(saves, [saves[0], saves[0]]);
+        assert.equal(values.has(pendingKey), false);
+        assert.equal(JSON.parse(values.get(pendingKey + ".accepted")).command, pending.command);
       }
     } finally {
       await view.unmount();
