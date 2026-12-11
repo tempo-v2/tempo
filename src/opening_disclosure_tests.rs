@@ -512,3 +512,186 @@ async fn queued_opening_replacement_withholds_fresh_and_retained_guesses() -> Re
     }
     Ok(())
 }
+
+
+#[tokio::test]
+async fn routed_tactic_disclosure_reads_only_the_current_issued_position() -> Result<()> {
+    use full_line::{Branch, Move, PublishedExercise};
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let directory = tempfile::tempdir()?;
+    let database = directory.path().join("tactic-disclosure.sqlite3");
+    let db = Database::init(&database)?;
+    let dataset = db::dataset(&db)?;
+    let mut fixture = Database::open(&database)?;
+    issue_blind_reply(&mut fixture)?;
+    let denied = Arc::new(std::sync::Mutex::new(Vec::new()));
+    db.flush_prepared_statement_cache();
+    db.authorizer(Some({
+        let denied = denied.clone();
+        move |event: AuthContext<'_>| match event.action {
+            AuthAction::Read {
+                table_name,
+                column_name,
+                ..
+            } if matches!(
+                (table_name, column_name),
+                ("study_work", _)
+                    | ("attempts", "issued_answers" | "submission")
+                    | ("lichess_plays", "branch" | "final_move")
+                    | ("lichess_versions", "moves" | "branches")
+                    | ("lichess_moves", "action")
+            ) =>
+            {
+                denied
+                    .lock()
+                    .unwrap()
+                    .push(format!("{table_name}.{column_name}"));
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }
+    }));
+    let app = Arc::new(Runtime::new(
+        database.clone(),
+        writer::Writer::start(db, None)?,
+        None,
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server =
+        tokio::spawn(axum::serve(listener, router(directory.path(), port, app)).into_future());
+    let result = async {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let save =
+            async |number, color: &str, fen: &str, moves: &[&str]| -> Result<(StatusCode, Value)> {
+                let response = client
+                    .post(format!("http://127.0.0.1:{port}/api/openings"))
+                    .json(&json!({
+                        "name": "Tactical disclosure fixture", "color": color, "start_at": 0,
+                        "route": {"fen": fen, "moves": moves},
+                        "dataset": dataset, "destination": {"kind": "new"},
+                        "request": format!("f8019d47-76aa-4636-9e09-1c7cafef00{number:02x}")
+                    }))
+                    .send()
+                    .await?;
+                Ok((response.status(), response.json().await?))
+            };
+        let withheld = |(status, body): (StatusCode, Value)| {
+            assert_eq!(
+                (status, body["code"].as_str()),
+                (StatusCode::CONFLICT, Some("opening_answer_withheld")),
+                "the authoring response must withhold the issued position; denied reads: {:?}",
+                denied.lock().unwrap()
+            );
+        };
+        let ordinary = [&SICILIAN_LEAD[..], &["b1c3"]].concat();
+        withheld(save(1u8, "white", "", &ordinary).await?);
+
+        let root = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
+        let exercise = PublishedExercise::from_source(
+            "fixture",
+            "tactical-disclosure",
+            "1".into(),
+            chess::Route {
+                fen: root.into(),
+                moves: vec!["d8d4".into()],
+            },
+        )?
+        .with_branches(vec![
+            Branch {
+                moves: vec!["d8d4".into()],
+                endings: vec![],
+                checkmate_finish: false,
+            },
+            Branch {
+                moves: ["d8h4", "g2g3", "h4d4"].map(String::from).to_vec(),
+                endings: vec![],
+                checkmate_finish: false,
+            },
+        ])?;
+        let tx = fixture.transaction()?;
+        full_line_store::publish(&tx, &exercise)?;
+        let card = full_line_store::register_card(&tx, &exercise, "Issued alternate branch")?;
+        study_store::issue(&tx, Some((&card, "tactic")))?;
+        tx.commit()?;
+        let attempt = study_store::state(&fixture)?.unwrap();
+        let play = full_line_store::for_review(&fixture, attempt)?.unwrap();
+        withheld(save(2u8, "black", root, &["d8h4"]).await?);
+
+        let movement = |step, played: &str| Move {
+            dataset: dataset.clone(),
+            play,
+            step,
+            played: Some(played.into()),
+        };
+        let first = review::move_full_line(
+            &mut fixture,
+            movement(0, "d8h4"),
+            review::FullLineSurface::Study,
+        )?;
+        assert_eq!(first.view.step, 2);
+        assert!(first.view.result.is_none());
+        assert_ne!(
+            chess::position_id(&chess::position(root)?),
+            chess::position_id(&chess::position(&first.view.fen)?)
+        );
+        withheld(save(3u8, "black", &first.view.fen, &["h4d4"]).await?);
+        let (status, saved) = save(4u8, "black", root, &["d8h4"]).await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the previous position is now available: {saved}"
+        );
+
+        let receipt: String = fixture.query_row(
+            "SELECT reply FROM lichess_moves WHERE play=?1 AND step=0",
+            [play],
+            |row| row.get(0),
+        )?;
+        fixture.execute(
+            "UPDATE lichess_moves SET reply=json_set(reply,'$.step',4) WHERE play=?1 AND step=0",
+            [play],
+        )?;
+        let (status, malformed) = save(5u8, "white", "", &["d2d4"]).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(malformed["code"], study::Conflict::Attempt.code());
+        fixture.execute("DELETE FROM lichess_moves WHERE play=?1 AND step=0", [play])?;
+        let (status, missing) = save(5u8, "white", "", &["d2d4"]).await?;
+        assert_eq!((status, missing), (StatusCode::CONFLICT, malformed));
+
+        // Restore the exact receipt so the terminal move follows the ordinary retained path.
+        fixture.execute(
+            "INSERT INTO lichess_moves VALUES (?1,0,?2,?3)",
+            (
+                play,
+                serde_json::to_string(&study::AnswerAction::Play("d8h4".into()))?,
+                &receipt,
+            ),
+        )?;
+        let finished = review::move_full_line(
+            &mut fixture,
+            movement(2, "h4d4"),
+            review::FullLineSurface::Study,
+        )?;
+        assert!(finished.view.result.is_some());
+        let (status, saved) = save(6u8, "black", &first.view.fen, &["h4d4"]).await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the finished position is available: {saved}"
+        );
+        assert!(denied.lock().unwrap().is_empty());
+        assert_eq!(
+            fixture.query_row("SELECT count(*) FROM gap_save_receipt", [], |row| row
+                .get::<_, i64>(0))?,
+            2
+        );
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    server.abort();
+    result
+}

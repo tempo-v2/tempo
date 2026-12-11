@@ -275,6 +275,7 @@ case "${1:-develop}" in
     check_boundary preview_tests::routed_required_reads_survive_optional_dispatch_deadline
     check_boundary preview_tests::reply_replacement_preview_reports_both_branches_and_withholds_blind_routes
     check_boundary opening_disclosure_tests::queued_opening_replacement_withholds_fresh_and_retained_guesses
+    check_boundary opening_disclosure_tests::routed_tactic_disclosure_reads_only_the_current_issued_position
     check_boundary opening_reply_job::tests::replacement_publication_rechecks_newly_protected_affected_route
     check_boundary opening_reply_job::tests::removal_publication_rechecks_newly_protected_affected_route
     check_boundary opening_reply_job::tests::replaced_then_restored_reply_cannot_revive_the_open_study_prompt
