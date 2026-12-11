@@ -238,7 +238,9 @@ pub(crate) fn blind_position(db: &Connection) -> Result<Option<(ActivityAddress,
             let fen = db
                 .query_row(
                     "SELECT CASE WHEN octet_length(c.fen)<=512 THEN c.fen END
-                     FROM attempts a JOIN cards c ON c.id=a.card_id WHERE a.id=?1 AND c.kind='tactic'",
+                     FROM attempts a JOIN cards c ON c.id=a.card_id
+                     WHERE a.id=?1 AND c.kind='tactic'
+                       AND NOT EXISTS(SELECT 1 FROM lichess_cards WHERE card=c.id)",
                     [attempt],
                     |row| row.get::<_, Option<String>>(0),
                 )

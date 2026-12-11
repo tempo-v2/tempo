@@ -238,7 +238,7 @@ pub(crate) fn blind_review_position(db: &Connection, review: i64) -> Result<Revi
             "SELECT CASE WHEN octet_length(reply)<=16384 THEN
                CASE WHEN json_valid(reply) THEN
                  CASE WHEN json_extract(reply,'$.play')=?1 AND json_extract(reply,'$.step')=?2
-                    AND json_type(reply,'$.result')='null' AND json_type(reply,'$.fen')='text'
+                    AND json_extract(reply,'$.result') IS NULL AND json_type(reply,'$.fen')='text'
                     AND octet_length(json_extract(reply,'$.fen'))<=512
                    THEN json_extract(reply,'$.fen') END
                END

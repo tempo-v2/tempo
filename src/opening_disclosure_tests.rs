@@ -618,8 +618,14 @@ async fn routed_tactic_disclosure_reads_only_the_current_issued_position() -> Re
         study_store::issue(&tx, Some((&card, "tactic")))?;
         tx.commit()?;
         let attempt = study_store::state(&fixture)?.unwrap();
-        let play = full_line_store::for_review(&fixture, attempt)?.unwrap();
+        let original_play = full_line_store::for_review(&fixture, attempt)?.unwrap();
         withheld(save(2u8, "black", root, &["d8h4"]).await?);
+        fixture.execute("DELETE FROM lichess_plays WHERE id=?1", [original_play])?;
+        let (status, orphaned) = save(7u8, "white", "", &["d2d4"]).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(orphaned["code"], study::Conflict::Attempt.code());
+        full_line_store::issue_review(&fixture, &card, attempt)?;
+        let play = full_line_store::for_review(&fixture, attempt)?.unwrap();
 
         let movement = |step, played: &str| Move {
             dataset: dataset.clone(),
