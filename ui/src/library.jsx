@@ -435,6 +435,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     const reply = await disposableAttempt("openings/browse/anchor", {
       dataset: browserDataset, moves: draft.moves, book: { id: saveDestination.id, color: saveDestination.color },
     }, signal);
+    if (reply.kind === "withheld") throw new Error("Finish the active Study exercise before checking this position.");
     if (reply.kind === "covered") throw new Error("These moves are already in this repertoire.");
     if (reply.kind !== "branch") throw new Error("Could not check this repertoire. Try again.");
     return reply.start_at;

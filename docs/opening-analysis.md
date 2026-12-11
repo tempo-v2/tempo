@@ -38,3 +38,16 @@ Gaps. Gaps scans only after a separate user action and uses its existing
 through-move input, request budget, report freshness and cancellation checks.
 A current gap draft stays intact if it exists before dispatch or changes
 during delivery. The Lichess action uses the same PGN export as Gaps.
+
+
+Browse and positioned authoring share the active Study disclosure boundary.
+Application reads the authoritative withheld positions after confirming the
+profile, in the same read snapshot used to project published paths. Catalog
+compares only the supplied legal tape through the first protected position.
+Browse omits protected replies, examples whose routes cross that position,
+and their cursor data. Paged results inspect at most one page plus one
+candidate and resume at a public path boundary when skipping a protected
+subtree. A cursor acquired before a new protected exercise is checked again
+before reuse. Browser state retains the user's own moves while saved-example
+playback is fetched again under current disclosure authority. The branch anchor returns an explicit withheld outcome for any
+proposal played through the protected position.

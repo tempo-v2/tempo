@@ -25,7 +25,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const departedMoves = ["e2e4", "e7e5", "g1f3"];
   const departedSan = ["1. e4", "1… e5", "2. Nf3"];
 
-  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch } of [
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld } of [
     { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
     { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
@@ -33,6 +33,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
     { label: "profile failure and retry preserve local moves", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], failedCheck: true },
     { label: "a learner move after the saved line ends is a neutral departure", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: [] },
     { label: "a differing saved learner reply remains a missed move", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: ["f1c4"] },
+    { label: "protected book results preserve board input and hide claimed departures and authoring", dataset: "A",
+      moves: departedMoves, san: departedSan, selected: true, next: [], repliesWithheld: true },
     { label: "a matching White repertoire opens the exact edit position", dataset: "A", moves: caroMoves.slice(0, 4),
       san: caroSan.slice(0, 4), selected: false, next: ["b1c3"], matched: 4, enterAtMatch: true },
     { label: "an uncovered repertoire does not offer a played continuation", dataset: "A", moves: caroMoves, san: caroSan,
@@ -49,6 +51,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const savedBook = { id: "old-repertoire", color: "white", example_line: "Saved opening" };
       const savedMoves = next ? moves : ["e2e4"];
       const values = new Map([[storageKey, JSON.stringify({ dataset: "A", game: savedMoves, gamePly: savedMoves.length,
+        analysis: repliesWithheld ? { moves: ["e2e4", "e7e5", "f1c4"], ply: 3, sourceLine: { id: "cached-saved-line" } } : null,
         selected: enterAtMatch ? null : savedBook })]]);
       const reads = [];
       const writes = [];
@@ -75,7 +78,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         if (path === "/api/context") return new Promise(resolve => { confirmProfile = resolve; });
         if (path === "/api/openings/browse") {
           bookReads.push(JSON.parse(request.body));
-          return Promise.resolve(Response.json({ kind: "page", books: next ? [{ repertoire: savedBook, matched, next, lines: [] }] : [] }));
+          return Promise.resolve(Response.json({ kind: "page", replies_withheld: Boolean(repliesWithheld),
+            books: next ? [{ repertoire: savedBook, matched, next, lines: [] }] : [] }));
         }
         if (String(path).startsWith("https://explorer.lichess.org/masters?")) return Response.json({ moves: [] });
         if (path === "/api/openings/explorer") return Response.json({ kind: "needs_token" });
@@ -143,7 +147,18 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         assert.deepEqual(requests, failedCheck
           ? ["/api/context", "/api/context", "/api/openings/browse"]
           : ["/api/context", "/api/openings/browse"]);
-        if (enterAtMatch) {
+        if (repliesWithheld) {
+          assert.equal(persisted.analysis, null, "a previously viewed server example needs a fresh disclosed read");
+          assert.deepEqual(played(), departedSan, "the user's own board remains available");
+          assert.match(document.body.textContent, /Saved replies are hidden during your active Study exercise/);
+          assert.doesNotMatch(document.body.textContent, /Book ends here|First move out of book/);
+          assert.equal(button("Add played line through 2. Nf3"), undefined);
+          await act(async () => click("Analyze position"));
+          assert.equal(button("Add to repertoire"), undefined);
+          assert.equal(button("Check coverage from here"), undefined);
+          assert.equal(board().getAttribute("aria-disabled"), "false", "local exploration stays available");
+          assert.deepEqual(drafts, []);
+        } else if (enterAtMatch) {
           await act(async () => click("Edit Saved opening at this position"));
           await waitForBook(2);
           assert.deepEqual(bookReads[1], { dataset, moves, book: { id: savedBook.id, color: savedBook.color } });

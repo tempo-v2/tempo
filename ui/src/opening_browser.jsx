@@ -18,6 +18,9 @@ function restore(dataset) {
   try {
     const saved = JSON.parse(sessionStorage.getItem(storageKey));
     if (!saved || saved.dataset !== dataset) return fresh;
+    // Saved example routes are disclosure-scoped server reads. Every visit
+    // must obtain them again rather than restoring the previously shown tape.
+    if (saved.analysis?.sourceLine) saved.analysis = null;
     if (saved.game.length > MAX_PLIES || saved.analysis?.moves.length > MAX_PLIES ||
       !Number.isInteger(saved.gamePly) || saved.gamePly < 0 || saved.gamePly > saved.game.length) return fresh;
     if (saved.analysis && (!Number.isInteger(saved.analysis.ply) ||
@@ -185,7 +188,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const groups = current?.books ?? [];
   const chosen = selected ? groups[0] : null;
   const matched = chosen?.matched;
-  const departed = typeof matched === "number" && matched < queryMoves.length;
+  const replyWithheld = Boolean(current?.replies_withheld);
+  const departed = !replyWithheld && typeof matched === "number" && matched < queryMoves.length;
   const catalogChoices = useRef(new Map());
   if (selected && !catalogChoices.current.has(repertoireKey(selected))) {
     catalogChoices.current.set(repertoireKey(selected), selected);
@@ -207,9 +211,10 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   useLayoutEffect(() => sounds.cancel, [sounds, selected?.id, flipped, Boolean(analysis)]);
   useEffect(() => {
     if (!dataset) return;
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ ...session, dataset })); }
+    const retainedSession = analysis?.sourceLine ? { ...session, analysis: null } : session;
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ ...retainedSession, dataset })); }
     catch { /* The current session is still usable without browser storage. */ }
-  }, [session, dataset]);
+  }, [session, dataset, analysis?.sourceLine]);
 
   function select(book) {
     setSession(prior => ({ ...prior, selected: book, flipped: false }));
@@ -268,13 +273,13 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   }
 
   function draft(moves) {
-    if (!dataset || resumableDraft || matched === moves.length || continuationStart >= moves.length) return;
+    if (!dataset || replyWithheld || resumableDraft || matched === moves.length || continuationStart >= moves.length) return;
     onDraft({ fen: rootFen, moves, start_at: continuationStart, color: selected?.color, possibleReplacement,
       destination: selected, dataset, source: "browser", continuationId: crypto.randomUUID() });
   }
 
-  const next = matched === shown.length ? chosen.next : [];
-  const savedNext = chosen?.next;
+  const next = !replyWithheld && matched === shown.length ? chosen.next : [];
+  const savedNext = replyWithheld ? undefined : chosen?.next;
   const savedMoves = useMemo(() => {
     if (!savedNext?.length) return "";
     const board = matched === shown.length && shown.every((move, index) => move === queryMoves[index])
@@ -285,10 +290,10 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const replacementMove = possibleReplacement ? history[matched].san : null;
   const replacementLabel = replacementMove && (savedNext.length === 1
     ? `Replace ${savedMoves} with ${replacementMove}` : `Review replacement with ${replacementMove}`);
-  const matchingBooks = groups.filter(group => group.matched === shown.length);
+  const matchingBooks = replyWithheld ? [] : groups.filter(group => group.matched === shown.length);
   const canReviewReply = selected && game.turn() === selected.color[0] && next.length > 0;
   const choosingReply = replacementPrompt?.route === route && replacementPrompt?.book === selected;
-  const noNewMove = !dataset || !shown.length || (selected && (!current || current.error ||
+  const noNewMove = replyWithheld || !dataset || !shown.length || (selected && (!current || current.error ||
     matched === shown.length || continuationStart >= shown.length));
   const matchingGroups = groups.filter(item => item.matched === entered.length);
   const priorGroups = groups.filter(item => item.matched !== null)
@@ -334,17 +339,18 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         </button>}
         {current?.error && <p role="alert">{current.error}{" "}<button type="button" onClick={retry}>Retry book lookup</button></p>}
         {!current && dataset && <p role="status">Checking saved lines…</p>}
+        {replyWithheld && <p role="status">Saved replies are hidden during your active Study exercise.</p>}
         {!analysis && <>
           {!entered.length && <p>Play both sides on the board. Your saved lines narrow as you enter the moves.</p>}
           {chosen && <>
             {departureMove && <p role="status"><strong>{chosen.next.length ? "First move out of book" : "Book ends here"}</strong>
               {" · "}{moveLabel(departureMove)}{" · "}{departureMove.color === selected.color[0] ? "Your move" : "Opponent’s move"}</p>}
             {matched === null && <p>No standard-start line in this repertoire.</p>}
-            {typeof matched === "number" && !departed && !chosen.next.length && <p>Book ends here.</p>}
+            {!replyWithheld && typeof matched === "number" && !departed && !chosen.next.length && <p>Book ends here.</p>}
             {savedMoves && <p>Book moves · {savedMoves}</p>}
           </>}
           <div className="controls">
-            <button className="primary" type="button" onClick={() => analyze()}>{missedMove ? "Review your missed move" : departureMove ? "Analyze departure" : chosen && matched === shown.length ? "Edit repertoire at this position" : "Analyze position"}</button>
+            <button className="primary" type="button" onClick={() => analyze()}>{missedMove ? "Review your missed move" : departureMove ? "Analyze departure" : !replyWithheld && chosen && matched === shown.length ? "Edit repertoire at this position" : "Analyze position"}</button>
             {canAddPlayedLine && <button type="button" onClick={() => draft(entered)}>
               {replacementLabel || `Add played line through ${moveLabel(history.at(-1))}`}
             </button>}
@@ -360,8 +366,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               onClick={() => setExtra({ line_after: chosen.more_lines })}>More saved lines</button>}
           </> : <>
             {matchingGroups.length > 0 && <h2>Matching repertoires</h2>}
-            {!matchingGroups.length && priorGroups.length > 0 && <h2>Check a repertoire for the departure</h2>}
-            {!matchingGroups.length && !priorGroups.length && current && !current.error &&
+            {!replyWithheld && !matchingGroups.length && priorGroups.length > 0 && <h2>Check a repertoire for the departure</h2>}
+            {!replyWithheld && !matchingGroups.length && !priorGroups.length && current && !current.error &&
               <p>{current.more_books ? "No matches on this page." : "No saved lines match these moves."}</p>}
             <ul>{(matchingGroups.length ? matchingGroups : priorGroups).map(group => <li key={repertoireKey(group.repertoire)}>
               <button type="button" onClick={() => select(group.repertoire)}>
@@ -390,14 +396,14 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               onClick={() => draft(shown)}>{replacementLabel || "Add to repertoire"}</button>}
           </div>
           {choosingReply && canReviewReply && <p role="status">Choose the new reply from Move analysis, or play it on the board. You can review the affected variations before saving.</p>}
-          {chosen && !current.error && <div aria-label="Coverage at this position">
+          {chosen && !replyWithheld && !current.error && <div aria-label="Coverage at this position">
             {matched === shown.length
               ? <p>{next.length === 1 ? "1 saved continuation" : `${next.length} saved continuations`}{savedMoves && ` · ${savedMoves}`}.
                 {" "}{game.turn() !== selected.color[0] && "Play an opponent reply to build the next branch."}</p>
               : <p>This route has no saved continuation here.{replacementMove && " Preview the affected variations before confirming a replacement."}</p>}
           </div>}
           <div className="controls">
-            {onCoverage && dataset && selected && <button type="button"
+            {onCoverage && dataset && selected && !replyWithheld && <button type="button"
               onClick={() => onCoverage({ dataset, book: address(selected), route })}>Check coverage from here</button>}
             <LichessAnalysis route={route} color={orientation} opening />
           </div>

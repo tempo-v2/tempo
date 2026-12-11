@@ -1318,7 +1318,14 @@ impl OpeningBrowser {
         crate::optional_read::read_until(
             crate::optional_read::Reader::OpeningBrowser,
             self.0.clone(),
-            move |db, stopped| crate::opening_browser::read(db, input, stopped),
+            move |db, stopped| {
+                let tx = db.transaction()?;
+                if !input.matches_dataset(&tx)? {
+                    return Ok(crate::opening_browser::View::OtherDataset);
+                }
+                let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
+                crate::opening_browser::read(&tx, input, &withheld, stopped)
+            },
         )
         .await
         .map(json_view)
@@ -1329,7 +1336,14 @@ impl OpeningBrowser {
         crate::optional_read::read_until(
             crate::optional_read::Reader::OpeningBrowserAnchor,
             self.0.clone(),
-            move |db, stopped| crate::opening_browser::anchor(db, input, stopped),
+            move |db, stopped| {
+                let tx = db.transaction()?;
+                if !input.matches_dataset(&tx)? {
+                    return Ok(crate::opening_browser::Anchor::OtherDataset);
+                }
+                let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
+                crate::opening_browser::anchor(&tx, input, &withheld, stopped)
+            },
         )
         .await
         .map(json_view)

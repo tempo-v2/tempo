@@ -3867,7 +3867,35 @@ mod preview_tests {
         };
         let book = save("Nc3 and Nf6", &old_line, None)?;
         save("Nc3 and e6", &other_line, Some(&book))?;
-        save("d6 survives", &["e2e4", "c7c5", "g1f3", "d7d6", "d2d4"], Some(&book))?;
+        let d6 = ["e2e4", "c7c5", "g1f3", "d7d6", "d2d4"];
+        save("d6 survives", &d6, Some(&book))?;
+        let paging_root = [&prefix[..], &["b1c3", "d7d6", "f1b5"]].concat();
+        let paging_book = save("Paging book", &paging_root, None)?;
+        assert_ne!(paging_book, book);
+        // More than one page's worth of public and protected continuations.
+        for common in [&old_line[..5], &d6[..]] {
+            let route = chess::Route { fen: "".into(), moves: common.iter().map(ToString::to_string).collect() };
+            let board = chess::board_at(&route, route.moves.len())?;
+            let replies = chess::legal(&board);
+            assert!(replies.len() > 20);
+            for reply in replies {
+                let mut route = route.clone();
+                route.moves.push(reply);
+                let board = chess::board_at(&route, route.moves.len())?;
+                let next = if route.moves[5] == "d7d6" && common == &old_line[..5] {
+                    "f1b5".into()
+                } else {
+                    let Some(next) = chess::legal(&board).into_iter().next() else { continue };
+                    next
+                };
+                route.moves.push(next);
+                if route.moves.iter().map(String::as_str).eq(paging_root.iter().copied()) {
+                    continue;
+                }
+                let moves: Vec<_> = route.moves.iter().map(String::as_str).collect();
+                save("Paged continuation", &moves, Some(&paging_book))?;
+            }
+        }
         let root = Arc::new(Runtime::new(database.clone(), writer::Writer::start(db, None)?, None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
@@ -3880,6 +3908,16 @@ mod preview_tests {
             };
             let check = json!({"dataset":dataset,"moves":proposed,"start_at":4,
                 "book":{"id":book,"color":"white"}});
+            let selected = json!({"id":book,"color":"white"});
+            let paged = json!({"id":paging_book,"color":"white"});
+            let browse = async |moves: &[&str], selected: &Value| {
+                post("browse", &json!({"dataset":dataset,"moves":moves,"book":selected})).await
+            };
+            assert_eq!(browse(&prefix, &selected).await?["books"][0]["next"], json!(["b1c3"]));
+            assert_eq!(post("browse/anchor", &json!({"dataset":dataset,"moves":&old_line[..5],"book":selected})).await?["kind"], "covered");
+            let before_page = browse(&prefix, &paged).await?;
+            let stale_cursor = &before_page["books"][0]["more_lines"];
+            assert!(stale_cursor["path"].as_str().is_some_and(|path| path.contains("b1c3")));
             let conflict = post("browse/conflict", &check).await?;
             assert_eq!(conflict["saved"], "b1c3");
             assert_eq!(conflict["proposed"], "c2c3");
@@ -3912,6 +3950,39 @@ mod preview_tests {
             study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
             tx.commit()?;
             let hidden_check = json!({"kind":"withheld"});
+            for selection in [&selected, &Value::Null] {
+                let at_reply = browse(&prefix, selection).await?;
+                assert_eq!(at_reply["replies_withheld"], true);
+                assert_eq!(browse(&old_line[..5], selection).await?, at_reply);
+                assert_eq!(browse(&proposed, selection).await?, at_reply);
+                for row in at_reply["books"].as_array().unwrap() {
+                    assert_eq!(row["next"], json!([]));
+                    assert_eq!(row["lines"], json!([]));
+                    assert!(row["more_lines"].is_null());
+                }
+            }
+            for guess in [&old_line[..5], &proposed[..]] {
+                assert_eq!(post("browse/anchor",
+                    &json!({"dataset":dataset,"moves":guess,"book":selected})).await?, hidden_check);
+            }
+            assert_eq!(post("browse",
+                &json!({"dataset":dataset,"moves":prefix,"book":paged,"line_after":stale_cursor})).await?,
+                json!({"kind":"changed"}));
+            let public_page = browse(&prefix[..3], &paged).await?;
+            assert_eq!(public_page["replies_withheld"], false);
+            assert!(public_page["books"][0]["next"].as_array().unwrap().contains(&json!("d7d6")));
+            let public_lines = public_page["books"][0]["lines"].as_array().unwrap();
+            assert_eq!(public_lines.len(), 20);
+            let cursor = &public_page["books"][0]["more_lines"];
+            assert!(cursor["path"].as_str().is_some_and(|path| path.contains("d7d6")));
+            let second = post("browse",
+                &json!({"dataset":dataset,"moves":&prefix[..3],"book":paged,"line_after":cursor})).await?;
+            let more = second["books"][0]["lines"].as_array().unwrap();
+            assert!(!more.is_empty());
+            for line in public_lines.iter().chain(more) {
+                assert_eq!(line["moves"][3], "d7d6");
+                assert!(line["moves"].as_array().unwrap().iter().all(|movement| movement != "b1c3"));
+            }
             assert_eq!(post("browse/conflict", &check).await?, hidden_check);
             let mut matching = check;
             matching["moves"] = json!(&old_line[..5]);
