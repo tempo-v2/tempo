@@ -416,6 +416,33 @@ pub fn next_repertoire(db: &Connection, color: &str, after: &str) -> Result<Opti
         .optional()?)
 }
 
+/// Bounded published replies for an offline Coverage traversal. Conflicted
+/// publications are explicit and must stop the traversal.
+pub(crate) fn coverage_replies(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Result<std::collections::BTreeMap<String, Option<String>>> {
+    const LIMIT: usize = 16_384;
+    let mut statement = db.prepare(
+        "SELECT position_id,
+                CASE WHEN quarantined=0 AND octet_length(answers)<=32 THEN answers END
+         FROM current_opening_cards WHERE repertoire_id=?1 AND color=?2 LIMIT ?3",
+    )?;
+    let mut rows = statement.query((repertoire, color, LIMIT + 1))?;
+    let mut replies = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        ensure!(!stopped() && replies.len() < LIMIT, crate::optional_read::Unavailable);
+        let answer: Option<String> = row.get(1)?;
+        let movement = answer.as_deref()
+            .map(serde_json::from_str::<[String; 1]>)
+            .transpose()?.map(|[movement]| movement);
+        replies.insert(row.get(0)?, movement);
+    }
+    Ok(replies)
+}
+
 pub struct CurrentOpeningReply {
     pub id: String,
     pub version: String,

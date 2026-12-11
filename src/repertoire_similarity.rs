@@ -510,6 +510,8 @@ pub struct BrowseRequest {
     other_positions: bool,
     #[serde(default)]
     nearby: bool,
+    #[serde(default)]
+    all_repertoires: bool,
 }
 
 #[derive(Serialize)]
@@ -568,6 +570,8 @@ impl BrowseRequest {
             return Ok(BrowseReply::Unavailable { status: BrowseStatus::Withheld });
         }
         let snapshot = snapshot(db, &self.repertoire_id, &self.color)?;
+        ensure!(!self.all_repertoires || (self.other_positions && !self.nearby), Error::InvalidRequest);
+        let mut remaining = MAX_REPLIES - snapshot.replies.len();
         let coverage = match catalog::current_opening_reply(db, &self.repertoire_id, &id)? {
             None => Coverage::Gap,
             Some(reply) if reply.quarantined => Coverage::Conflict,
@@ -589,6 +593,34 @@ impl BrowseRequest {
             position, snapshot, self.other_positions || self.nearby,
             (self.nearby && on_repertoire_turn).then_some(&mut examples), withheld, stopped,
         )?;
+        if self.all_repertoires && let Outcome::Ranked { moves } = &mut analysis.outcome {
+            let mut best: BTreeMap<String, Candidate> = moves.drain(..)
+                .map(|move_| (move_.first_move.clone(), move_)).collect();
+            let mut after = String::new();
+            let mut visited = 0;
+            while let Some(repertoire) = catalog::next_repertoire(db, &self.color, &after)? {
+                ensure!(!stopped(), Error::Unavailable);
+                visited += 1;
+                ensure!(visited <= 128, Error::WorkLimit);
+                if repertoire != self.repertoire_id {
+                    let source = snapshot_with_limit(db, &repertoire, &self.color, remaining)?;
+                    remaining -= source.replies.len();
+                    let target = PositionIr::parse(&self.fen)?;
+                    if let Outcome::Ranked { moves } = analyze_all(target, source, true, None, withheld, stopped)?.outcome {
+                        for move_ in moves {
+                            if best.get(&move_.first_move).is_none_or(|existing| {
+                                (move_.distance, &move_.example.position_id) < (existing.distance, &existing.example.position_id)
+                            }) {
+                                best.insert(move_.first_move.clone(), move_);
+                            }
+                        }
+                    }
+                }
+                after = repertoire;
+            }
+            *moves = best.into_values().collect();
+            moves.sort_by(|a, b| (a.distance, &a.first_move).cmp(&(b.distance, &b.first_move)));
+        }
         if !self.nearby && !self.other_positions
             && let Outcome::Ranked { moves } = &mut analysis.outcome
         {

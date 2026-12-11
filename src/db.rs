@@ -19,7 +19,8 @@ const GAME_PAYLOAD_SCHEMA: i32 = 82;
 pub(crate) const GAME_PAYLOAD_INCOMPLETE: i32 = 83;
 const STUDY_ROUTE_DEFER_SCHEMA: i32 = 84;
 const GAME_OPENING_PRIORITY_SCHEMA: i32 = 85;
-pub(crate) const SCHEMA: i32 = 86;
+const RESPONSIVE_STUDY_SCHEMA: i32 = 86;
+pub(crate) const SCHEMA: i32 = 87;
 const RESPONSIVE_STUDY_ORDER: &str = include_str!("responsive_study_order.sql");
 const GAME_OPENING_PRIORITY: &str = include_str!("game_opening_priority.sql");
 const STUDY_ORDER_ROUTE_DEFER: &str = include_str!("study_order_route_defer.sql");
@@ -519,8 +520,11 @@ impl Database {
         if version >= GAME_OPENING_PRIORITY_SCHEMA {
             db.execute_batch(GAME_OPENING_PRIORITY)?;
         }
-        if version >= SCHEMA {
+        if version >= RESPONSIVE_STUDY_SCHEMA {
             db.execute_batch(RESPONSIVE_STUDY_ORDER)?;
+        }
+        if version >= SCHEMA {
+            db.execute_batch(include_str!("priority_gap_projection.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -568,6 +572,7 @@ impl Database {
                 tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
                 install_game_opening_priority(&tx)?;
                 upgrade_responsive_study_order(&tx)?;
+                tx.execute_batch(include_str!("priority_gap_projection.sql"))?;
                 if matches!(version, GAME_PAYLOAD_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
                     tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
                 }
@@ -831,6 +836,7 @@ impl Database {
             tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
             install_game_opening_priority(&tx)?;
             upgrade_responsive_study_order(&tx)?;
+            tx.execute_batch(include_str!("priority_gap_projection.sql"))?;
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
@@ -956,6 +962,7 @@ impl Database {
         tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
         install_game_opening_priority(&tx)?;
         upgrade_responsive_study_order(&tx)?;
+        tx.execute_batch(include_str!("priority_gap_projection.sql"))?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;

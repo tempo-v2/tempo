@@ -430,6 +430,16 @@ pub async fn start(
     shutdown: watch::Receiver<bool>,
     scan: Scan,
 ) -> ApiResult {
+    let id = prepare(database, writer, shutdown, scan).await?;
+    Ok(Json(json!({"id":id})))
+}
+
+pub(super) async fn prepare(
+    database: PathBuf,
+    writer: crate::writer::Writer,
+    shutdown: watch::Receiver<bool>,
+    scan: Scan,
+) -> Result<String, ApiError> {
     let permit = SLOT
         .try_acquire()
         .map_err(|_| ApiError(ScanFailure::Busy.into()))?;
@@ -449,7 +459,7 @@ pub async fn start(
         .map_err(|_| ApiError(ScanFailure::Timeout.into()))?
         .map_err(|e| ApiError(e.into()))?;
     drop(owner);
-    Ok(Json(json!({"id":result.map_err(ApiError)?})))
+    result.map_err(ApiError)
 }
 
 #[cfg(test)]
