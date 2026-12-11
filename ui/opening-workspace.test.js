@@ -18,6 +18,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   const journal = new Map();
   const saved = [];
   const calls = [];
+  let withholdPreview = true;
   const globals = {
     window, document, IS_REACT_ACT_ENVIRONMENT: true, HTMLElement: window.HTMLElement, Event: window.Event,
     ResizeObserver: class { observe() {} disconnect() {} },
@@ -86,6 +87,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
         return Response.json({ status: "busy" });
       case "/api/openings/edit/preview":
         assert.equal(input.line_id, right.id);
+        if (withholdPreview) return Response.json({ kind: "blind" });
         return Response.json({ kind: "ready", basis: "a".repeat(64), affected: [{ name: right.name, route: right.route, keep: 15 }] });
       default:
         throw new Error("Unexpected call " + path);
@@ -138,6 +140,11 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await settle();
     await click("Bxc3");
     await click("Use Bxc3 in this edit");
+    await click("Preview reply replacement");
+    assert.match(document.body.textContent, /Finish the current Study exercise, then retry the preview/);
+    assert.equal(document.querySelector('[aria-label="Replacement preview"]'), null);
+    assert.equal(saved.length, 0);
+    withholdPreview = false;
     await click("Preview reply replacement");
     assert.equal(saved.length, 0, "preview is read-only");
     assert.match(document.querySelector('[aria-label="Replacement preview"]').textContent, /King moved/);

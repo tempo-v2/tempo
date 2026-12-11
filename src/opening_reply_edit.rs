@@ -312,15 +312,6 @@ impl ReplaceReply {
         })
     }
 
-    pub(crate) fn selected_version(
-        &self,
-        tx: &Connection,
-        selection: &ReplySelection,
-    ) -> Result<(String, String)> {
-        let (_, existing) = self.selected_reply(selection)?;
-        current_reply_version(tx, &selection.repertoire, &existing)
-    }
-
     pub(crate) fn prepare_selected(
         &self,
         tx: &Connection,

@@ -3,7 +3,8 @@ use crate::{
     card_revision::{opening_version, tactic_version},
     catalog, chess, db, full_line_store, learning, opening_line, queue_store,
     study::{self, ActivityAddress, Conflict, IssuedCard},
-    study_disclosure::blind_positions, study_marks, study_store, tactic_capture, tactic_import,
+    study_disclosure::{blind_positions, withheld_opening_positions}, study_marks, study_store,
+    tactic_capture, tactic_import,
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate};
@@ -346,7 +347,7 @@ pub(crate) fn preview_opening_removal(
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum OpeningReplacementPreview {
     Ready { basis: String, affected: Vec<crate::opening_reply_edit::RemovedContinuation> },
-    Blind { target: CardKey, activity: ActivityAddress, authorization: String },
+    Blind,
 }
 
 pub(crate) fn preview_opening_replacement(
@@ -356,25 +357,19 @@ pub(crate) fn preview_opening_replacement(
 ) -> Result<OpeningReplacementPreview> {
     let tx = db.transaction()?;
     let selection = input.selection(&tx)?;
-    let (card, version) = input.selected_version(&tx, &selection)?;
-    let target = CardKey { card, version };
-    let disclosure = |failure: anyhow::Error| match failure.downcast::<Rejected>() {
-        Ok(Rejected::Blind(activity, Some(authorization))) =>
-            Ok(OpeningReplacementPreview::Blind { target: target.clone(), activity, authorization }),
-        Ok(rejected) => Err(rejected.into()),
-        Err(other) => Err(other),
-    };
-    if let Err(failure) = check_disclosure(&tx, &target, "authoring", [&selection.route], stopped) {
-        return disclosure(failure);
-    }
-    let plan = input.prepare_selected(&tx, selection, &|| {
+    let hidden = withheld_opening_positions(&tx)?;
+    let check = || {
         ensure!(!stopped(), crate::optional_read::Unavailable);
         Ok(())
-    })?;
-    match check_disclosure(&tx, &target, "authoring", plan.impact.iter().map(|impact| &impact.route), stopped) {
-        Ok(()) => Ok(OpeningReplacementPreview::Ready { basis: input.preview_basis(&plan), affected: plan.impact }),
-        Err(failure) => disclosure(failure),
+    };
+    if !hidden.is_empty() && chess::route_crosses_positions(&selection.route, &hidden, &check)? {
+        return Ok(OpeningReplacementPreview::Blind);
     }
+    let plan = input.prepare_selected(&tx, selection, &check)?;
+    if hidden.iter().any(|position| plan.affected_positions.contains(position)) {
+        return Ok(OpeningReplacementPreview::Blind);
+    }
+    Ok(OpeningReplacementPreview::Ready { basis: input.preview_basis(&plan), affected: plan.impact })
 }
 
 fn validate_identity(db: &Connection, dataset: &str, request: &str) -> Result<()> {

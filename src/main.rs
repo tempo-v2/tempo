@@ -4045,8 +4045,8 @@ mod preview_tests {
                 "dataset":dataset,"moves":d6,"start_at":0,"book":selected,
             })).await?, json!({"kind":"clear"}));
             let protected = post("edit/preview", &edit).await?;
-            assert_eq!(protected["kind"], "blind");
-            assert!(protected.get("affected").is_none());
+            assert_eq!(protected, json!({"kind":"blind"}),
+                "a withheld preview cannot provide a verifier for the saved answer");
             let mut matching_edit = edit;
             matching_edit["movement"] = json!("b1c3");
             assert_eq!(post("edit/preview", &matching_edit).await?, protected);

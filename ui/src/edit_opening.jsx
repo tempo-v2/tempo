@@ -369,8 +369,8 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
       if (result?.kind === "ready" && Array.isArray(result.affected) && /^[a-f0-9]{64}$/.test(result.basis ?? "")) {
         setImpact({ key: previewKey, entry: { ...entry, command: { ...entry.command, preview: result.basis } },
           affected: result.affected });
-      } else if (result?.kind === "blind" && result.target && result.activity && result.authorization) {
-        setImpact({ key: previewKey, entry, problem: result });
+      } else if (result?.kind === "blind") {
+        setImpact({ key: previewKey, withheld: true });
       } else {
         setFailure("Tempo could not confirm the affected saved lines.");
       }
@@ -382,18 +382,6 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     }
   }
 
-  async function authorizePreview() {
-    const { problem, entry } = approvedImpact;
-    setCheckingImpact(true);
-    try {
-      await authorizeCardEditor({ dataset: line.dataset, ...problem.target }, problem);
-      if (mounted.current) await previewReplacement(entry);
-    } catch (error) {
-      if (mounted.current) setFailure(error.message);
-    } finally {
-      if (mounted.current) setCheckingImpact(false);
-    }
-  }
   function finish(result, entry) {
     if (!mounted.current) return;
     const route = entry.command.kind === "edit_route" ? { ...line.route, moves: entry.command.moves } : undefined;
@@ -508,10 +496,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
             "Retain through " + (moveLabels(position(entry.route, entry.keep)).at(-1) ?? "the starting position")}
         </li>)}</ul>
       </section>}
-      {approvedImpact?.problem && <p role="alert">Previewing these lines reveals the answer to the current exercise.{" "}
-        {approvedImpact.problem.target && <button type="button" disabled={checkingImpact}
-          onClick={authorizePreview}>End exercise and preview changes</button>}
-      </p>}
+      {approvedImpact?.withheld && <p role="alert">Finish the current Study exercise, then retry the preview.</p>}
       {stale && <p role="alert">This saved line changed. Copy any unsaved notation before reopening the line.</p>}
       {(issue || failure) && <p role="alert" className="error">{issue || failure}</p>}
       {recoveryUnavailable && <p role="alert" className="error">Saved line edit recovery is unavailable.{" "}
@@ -520,7 +505,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
         <button type="button" onClick={() => retryLineEditCleanup(line.dataset)}>Retry line edit cleanup</button></p>}
       {awaitingStatus && <p role="status">{statusError ? "Could not check this save yet. Tempo will retry." : "Saving the repertoire…"}</p>}
       <div className="controls"><button className="primary" disabled={saving || awaitingStatus || stale || comparingEdit ||
-        checkingImpact || Boolean(approvedImpact?.problem) || recoveryUnavailable || cleanupBlockingSave || !!issue || !canSave}
+        checkingImpact || recoveryUnavailable || cleanupBlockingSave || !!issue || !canSave}
         onClick={save}>{saving || awaitingStatus ? "Saving…" : attempt ? "Retry save" :
           checkingImpact ? "Checking affected lines…" : replacement && !approvedImpact?.affected ? "Preview reply replacement" : saveLabel}</button>
         <button disabled={saving || comparingEdit} onClick={stale || attempt ? onReload : onCancel}>
