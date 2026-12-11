@@ -52,7 +52,7 @@ test("variant gap preview names the destination and preserves the exact draft fo
     });
     assert.deepEqual(requests, []);
     await act(async () => click("Preview"));
-    assert.deepEqual(requests, [{ path: "/api/coverage/variants/preview", body: intended }]);
+    assert.deepEqual(requests, [{ path: "/api/coverage/variants/preview", body: { ...intended, dataset: expected.dataset } }]);
     assert.doesNotMatch(document.body.textContent, /then uses the shared continuation/);
     await act(async () => click("Save to Italian · shared by its variants"));
     assert.deepEqual(submitted, { draft: intended, command: "confirmed", expected });
@@ -183,6 +183,7 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
     if (delay === 7000) expireComparison = callback;
     return armTimer(callback, delay, ...args);
   });
+  let previews = 0;
   t.mock.method(globalThis, "fetch", async (path, request) => {
     requests.push({ path, body: JSON.parse(request.body) });
     if (path.endsWith("/compare")) {
@@ -196,6 +197,10 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
       }
       return new Promise(resolve => pendingComparisons.push({ resolve, signal: request.signal }));
     }
+    if (++previews === 1) return Response.json({
+      command: "foreign", address: draft.address, dataset: "other-dataset", draft: "draft-digest",
+      destination: "variant", variant_name: "Other profile override", comparison: true, moves: ["c4", "d4"],
+    });
     return Response.json({
       command: "confirmed", address: draft.address, dataset: "dataset-1", draft: "draft-digest",
       destination: "variant", variant_name: "Ruy Lopez", comparison: true, shared_reentry: true,
@@ -215,6 +220,15 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
       select.querySelector('option[value="4"]').selected = true;
       select.dispatchEvent(new window.Event("change", { bubbles: true }));
     });
+    assert.equal(button("Preview").disabled, true, "Preview waits for the active dataset");
+    await act(async () => button("Preview").click());
+    assert.deepEqual(requests, []);
+    await act(async () => render("dataset-1"));
+    await act(async () => button("Preview").click());
+    assert.deepEqual(requests.at(-1).body, { ...draft, dataset: "dataset-1" });
+    assert.match(document.body.textContent, /Preview belongs to another Tempo profile/);
+    assert.doesNotMatch(document.body.textContent, /Other profile override|Save to/);
+    assert.equal(Boolean(button("Compare with Stockfish")), false);
     await act(async () => button("Preview").click());
     assert.match(document.body.textContent, /then uses the shared continuation/);
     await act(async () => button("Compare with Stockfish").click());
@@ -222,8 +236,6 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
     assert.deepEqual(requests.at(-1).body, authorizedComparison);
     assert.match(document.body.textContent, /Comparison no longer matches this preview/);
     assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
-    assert.equal(button("Save to Ruy Lopez").hasAttribute("disabled"), true, "Save waits for the dataset");
-    await act(async () => render("dataset-1"));
     await act(async () => button("Compare with Stockfish").click());
     assert.match(document.body.textContent, /Comparison no longer matches this preview/);
     assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
@@ -241,12 +253,15 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
     assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
     await act(async () => button("Compare with Stockfish").click());
     await act(async () => render("other-dataset"));
-    assert.equal(button("Compare with Stockfish").hasAttribute("disabled"), true);
+    assert.equal(Boolean(button("Compare with Stockfish")), false);
+    assert.equal(Boolean(button("Save to Ruy Lopez")), false);
     assert.equal(pendingComparisons[1].signal.aborted, true);
     await act(async () => pendingComparisons[1].resolve(Response.json(comparisonReply)));
     assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
 
     await act(async () => render("dataset-1"));
+    assert.equal(Boolean(button("Save to Ruy Lopez")), false, "return needs a fresh scoped preview");
+    await act(async () => button("Preview").click());
     await act(async () => button("Compare with Stockfish").click());
     assert.equal(pendingComparisons[2].signal.aborted, false);
     const save = button("Save to Ruy Lopez");
@@ -262,10 +277,10 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
     assert.equal(pendingComparisons[2].signal.aborted, true);
     await act(async () => pendingComparisons[2].resolve(Response.json(comparisonReply)));
     assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
-    assert.deepEqual(requests, [
-      { path: "/api/coverage/variants/preview", body: draft },
-      ...Array.from({ length: 6 }, () => ({ path: "/api/coverage/variants/compare", body: authorizedComparison })),
-    ]);
+    assert.deepEqual(requests.filter(request => request.path.endsWith("/preview")).map(request => request.body),
+      Array.from({ length: 3 }, () => ({ ...draft, dataset: "dataset-1" })));
+    assert.deepEqual(requests.filter(request => request.path.endsWith("/compare")).map(request => request.body),
+      Array.from({ length: 6 }, () => authorizedComparison));
     await act(async () => button("Preview").click());
     assert.match(document.body.textContent, /Italian plays Bc4/);
     await act(async () => button("Compare with Stockfish").click());

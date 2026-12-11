@@ -154,7 +154,7 @@ pub(super) async fn create_variant(
 
 pub(super) async fn preview_variant(
     State(app): State<application::PreviewVariantEdit>,
-    Json(input): Json<crate::variant_authoring::Draft>,
+    Json(input): Json<crate::variant_authoring::Preview>,
 ) -> ApiResult {
     app.call(input).await
 }

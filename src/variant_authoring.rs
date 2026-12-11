@@ -54,6 +54,13 @@ pub struct Draft {
 }
 
 #[derive(Deserialize)]
+pub struct Preview {
+    #[serde(flatten)]
+    pub(crate) draft: Draft,
+    pub(crate) dataset: String,
+}
+
+#[derive(Deserialize)]
 pub struct Compare {
     draft: Draft,
     command: String,
@@ -345,20 +352,22 @@ fn prepare_edit(
     })
 }
 
-async fn prepare_preview(database: std::path::PathBuf, draft: Draft) -> Result<Edit> {
+async fn prepare_preview(database: std::path::PathBuf, draft: Draft, expected_dataset: String) -> Result<Edit> {
     crate::optional_read::read_value(Reader::VariantPreview, database, move |db, stopped| {
         let tx = db.transaction()?;
         let dataset = crate::db::dataset(&tx)?;
+        ensure!(dataset == expected_dataset, DatasetChanged);
         draft.address.check_dataset(&dataset)?;
         prepare_edit(&tx, &draft, dataset, stopped)
     })
     .await
 }
 
-pub async fn preview(database: std::path::PathBuf, draft: Draft) -> crate::ApiResult {
+pub async fn preview(database: std::path::PathBuf, input: Preview) -> crate::ApiResult {
+    let Preview { draft, dataset } = input;
     let draft_id = draft_identity(&draft).map_err(ApiError)?;
     let address = draft.address.clone();
-    let edit = prepare_preview(database, draft).await.map_err(ApiError)?;
+    let edit = prepare_preview(database, draft, dataset).await.map_err(ApiError)?;
     let moves = edit
         .comparison
         .as_ref()
@@ -776,10 +785,24 @@ mod tests {
         let result = async {
             let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build()?;
             let post = async |action: &str, input: &Value| -> Result<(StatusCode, Value)> {
+                let mut body = input.clone();
+                if action == "preview" && body.get("dataset").is_none() {
+                    body["dataset"] = json!(dataset);
+                }
                 let response = http.post(format!("http://127.0.0.1:{port}/api/coverage/variants/{action}"))
-                    .json(input).send().await?;
+                    .json(&body).send().await?;
                 Ok((response.status(), response.json().await?))
             };
+            let mut foreign = json!({"address":{"kind":"override","base":base,"color":"white","variant":variant,"ply":4},
+                "pgn":"1. d4 d5 2. c4 e6 3. Nf3"});
+            let missing = http.post(format!("http://127.0.0.1:{port}/api/coverage/variants/preview"))
+                .json(&foreign).send().await?;
+            assert_eq!(missing.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            foreign["dataset"] = json!("different-dataset");
+            let (status, rejection) = post("preview", &foreign).await?;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(rejection["code"], "variant_dataset_changed");
+            assert!(rejection.get("variant_name").is_none());
             let (status, preview) = post("preview", &hidden_draft).await?;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(preview["removes"], 1);
@@ -861,14 +884,15 @@ mod tests {
             let http = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()?;
-            let post = |suffix: &str, input: Value| {
+            let dataset = crate::db::dataset(&Database::read(&database)?)?;
+            let post = |suffix: &str, mut input: Value| {
+                if suffix == "/preview" { input["dataset"] = json!(dataset); }
                 http.post(format!(
                     "http://127.0.0.1:{port}/api/coverage/variants{suffix}"
                 ))
                 .json(&input)
                 .send()
             };
-            let dataset = crate::db::dataset(&Database::read(&database)?)?;
             use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
             writer.foreground(|db| {
                 db.flush_prepared_statement_cache();

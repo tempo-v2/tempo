@@ -321,8 +321,10 @@ export function VariantEditor({
   const pgn = editedPgn ?? localPgn;
   const setPgn = onEditPgn ?? setLocalPgn;
   const [ply, setPly] = useState("");
-  const [preview, setPreview] = useState(null);
-  const [comparison, setComparison] = useState(null);
+  const [loadedPreview, setPreview] = useState(null);
+  const [loadedComparison, setComparison] = useState(null);
+  const preview = loadedPreview?.expected.dataset === dataset ? loadedPreview : null;
+  const comparison = loadedComparison?.dataset === dataset ? loadedComparison : null;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const previewRequest = useRef(null);
@@ -346,7 +348,7 @@ export function VariantEditor({
   const choices = override ? plyOptions(pgn, override.color) : [];
   const address = override ? { kind: "override", ...override, ply: Number(ply) } : { kind: "gap", ...gap };
   const draft = { address, pgn };
-  const valid = pgn.trim() && (!override || choices.some(choice => String(choice.ply) === ply));
+  const valid = dataset && pgn.trim() && (!override || choices.some(choice => String(choice.ply) === ply));
 
   function clearComparison() {
     comparisonRequest.current?.abort();
@@ -360,17 +362,17 @@ export function VariantEditor({
     setBusy(false);
   }
 
-  const previewDataset = preview?.expected.dataset;
-  const comparisonBlocked = Boolean(dataset && dataset !== previewDataset);
   useLayoutEffect(() => {
-    if (lastDataset.current !== dataset && (lastDataset.current || comparisonBlocked)) {
-      cancelPreview();
-      clearComparison();
-    }
+    if (lastDataset.current === dataset) return;
     lastDataset.current = dataset;
-  }, [dataset, comparisonBlocked]);
+    cancelPreview();
+    clearComparison();
+    setPreview(null);
+    setError("");
+  }, [dataset]);
 
   async function readPreview() {
+    if (!valid) return;
     clearComparison();
     previewRequest.current?.abort();
     const controller = new AbortController();
@@ -379,10 +381,11 @@ export function VariantEditor({
     setPreview(null);
     setError("");
     try {
-      const preview = await disposableAttempt("coverage/variants/preview", draft, controller.signal, 3000);
-      const expected = addressedOutcome(preview, draft);
+      const result = await disposableAttempt("coverage/variants/preview", { ...draft, dataset }, controller.signal, 3000);
+      const expected = addressedOutcome(result, draft);
       if (!expected) throw new Error("Preview was incomplete. Try again.");
-      if (previewRequest.current === controller) setPreview({ ...preview, expected });
+      if (expected.dataset !== dataset) throw new Error("Preview belongs to another Tempo profile.");
+      if (previewRequest.current === controller) setPreview({ ...result, expected });
     } catch (error) {
       if (!controller.signal.aborted) setError(error.message);
     } finally {
@@ -394,11 +397,11 @@ export function VariantEditor({
   }
 
   async function compare() {
-    if (!preview?.comparison || comparisonBlocked || comparisonRequest.current) return;
+    if (!preview?.comparison || comparisonRequest.current) return;
     const { command, dataset } = preview.expected;
     const controller = new AbortController();
     comparisonRequest.current = controller;
-    setComparison({ pending: true });
+    setComparison({ pending: true, dataset });
     try {
       const result = await disposableAttempt("coverage/variants/compare", { draft, command, dataset }, controller.signal, 7000);
       if (comparisonRequest.current !== controller) return;
@@ -409,7 +412,7 @@ export function VariantEditor({
     } catch (error) {
       if (!controller.signal.aborted) {
         if (error.code === "opening_answer_withheld") setPreview(null);
-        setComparison({ error: error.message });
+        setComparison({ error: error.message, dataset });
       }
     } finally {
       if (comparisonRequest.current === controller) comparisonRequest.current = null;
@@ -436,9 +439,9 @@ export function VariantEditor({
       {choices.map(choice => <option key={choice.ply} value={choice.ply}>{choice.label}</option>)}
     </select></label>}
     <button type="button" disabled={!valid} onClick={readPreview}>Preview</button>
-    {preview?.moves && !comparisonBlocked && <p>{baseName} plays {preview.moves[0]}. {selectedName} plays {preview.moves[1]}.</p>}
+    {preview?.moves && <p>{baseName} plays {preview.moves[0]}. {selectedName} plays {preview.moves[1]}.</p>}
     {preview?.shared_reentry === true && <p>Tempo saves this line up to where it rejoins the base repertoire, then uses the shared continuation.</p>}
-    {preview?.comparison && <button type="button" disabled={comparisonBlocked || comparison?.pending} onClick={compare}>Compare with Stockfish</button>}
+    {preview?.comparison && <button type="button" disabled={comparison?.pending} onClick={compare}>Compare with Stockfish</button>}
     {comparison?.pending && <p role="status">Comparing with Stockfish…</p>}
     {comparison?.error && <p role="status">{comparison.error}</p>}
     {preview && <button type="button" disabled={saveBlocked || dataset !== preview.expected.dataset} onClick={() => {
@@ -523,7 +526,7 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
         address: { kind: "remove", ...address, dataset, position: row.position, alternate: row.alternate },
         pgn: "",
       };
-      const result = await disposableAttempt("coverage/variants/preview", draft, controller.signal, 3000);
+      const result = await disposableAttempt("coverage/variants/preview", { ...draft, dataset }, controller.signal, 3000);
       const expected = addressedOutcome(result, draft);
       if (!expected || expected.dataset !== dataset || !Number.isSafeInteger(result.removes) || result.removes < 0) {
         throw new Error("Removal preview no longer matches this replacement. Try again.");
