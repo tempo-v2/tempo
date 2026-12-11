@@ -26,7 +26,7 @@ pub(super) struct Invalid;
 
 impl std::fmt::Display for Invalid {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Repair receipt is over limit or disagrees with its mapping")
+        f.write_str("Repair receipt or mapping is unreadable, over limit, or inconsistent")
     }
 }
 
@@ -118,7 +118,12 @@ pub(super) fn mapping(db: &Connection, card: &str) -> Result<Option<(String, Str
              FROM captured_tactic_repairs
              WHERE old_card=?1 OR corrected_card=?1 ORDER BY old_card LIMIT 1",
             [card],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok((
+                    row.get_ref(0)?.as_str().ok().map(str::to_owned),
+                    row.get_ref(1)?.as_str().ok().map(str::to_owned),
+                ))
+            },
         )
         .optional()?;
     row.map(|(old, corrected)| Ok((old.ok_or(Invalid)?, corrected.ok_or(Invalid)?)))
@@ -132,7 +137,12 @@ pub(super) fn verifies(db: &Connection, original: &str, corrected: &str) -> Resu
                     CASE WHEN octet_length(receipt)<=?3 THEN receipt END
              FROM captured_tactic_repairs WHERE old_card=?1",
             (original, corrected, MAX_RECEIPT_BYTES),
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get_ref(1)?.as_str().ok().map(str::to_owned),
+                ))
+            },
         )
         .optional()?;
     let Some((mapping_matches, encoded)) = row else {

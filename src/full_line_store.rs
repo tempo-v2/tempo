@@ -227,7 +227,7 @@ impl std::fmt::Display for InvalidCardPublication {
 impl std::error::Error for InvalidCardPublication {}
 
 pub(crate) fn card_publication(db: &Connection, card: &str) -> Result<Option<CardPublication>> {
-    read_card_publication(db, card, i64::MAX)
+    read_card_publication(db, card, i64::MAX, |row, column| row.get(column))
 }
 
 /// Bound both opaque publication identifiers before reading audit evidence.
@@ -235,13 +235,16 @@ pub(crate) fn audit_card_publication(
     db: &Connection,
     card: &str,
 ) -> Result<Option<CardPublication>> {
-    read_card_publication(db, card, 1024)
+    read_card_publication(db, card, 1024, |row, column| {
+        Ok(row.get_ref(column)?.as_str().ok().map(str::to_owned))
+    })
 }
 
 fn read_card_publication(
     db: &Connection,
     card: &str,
     identifier_bytes: i64,
+    text: impl Fn(&rusqlite::Row<'_>, usize) -> rusqlite::Result<Option<String>>,
 ) -> Result<Option<CardPublication>> {
     let row: Option<(
         Option<String>,
@@ -260,7 +263,7 @@ fn read_card_publication(
                     CASE WHEN octet_length(v.moves)<=?2 THEN v.moves END
              FROM binding b LEFT JOIN lichess_versions v USING(puzzle,version)",
             params![card, chess::MAX_PLIES * 10 + 2, identifier_bytes],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |row| Ok((text(row, 0)?, text(row, 1)?, text(row, 2)?, text(row, 3)?)),
         )
         .optional()?;
     row.map(|(puzzle, version, fen, moves)| {

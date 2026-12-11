@@ -1776,12 +1776,15 @@ const AUTHORED_TACTIC_AUDIT_CONTENT: &str = "CASE WHEN octet_length(c.color)<=8 
 fn authored_tactic_audit_content(
     row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<AuthoredTacticAuditContent> {
+    let text = |column: usize| -> rusqlite::Result<Option<String>> {
+        Ok(row.get_ref(column)?.as_str().ok().map(str::to_owned))
+    };
     Ok(AuthoredTacticAuditContent {
-        color: row.get(0)?,
-        fen: row.get(1)?,
-        route: row.get(2)?,
-        answers: row.get(3)?,
-        position: row.get(4)?,
+        color: text(0)?,
+        fen: text(1)?,
+        route: text(2)?,
+        answers: text(3)?,
+        position: text(4)?,
         catalog_binding: row.get(5)?,
         retired: row.get(6)?,
     })
@@ -1804,7 +1807,7 @@ pub(crate) fn authored_tactic_audit_page(
             Ok(AuthoredTacticAuditRow {
                 content: authored_tactic_audit_content(row)?,
                 id: row.get(7)?,
-                source: row.get(8)?,
+                source: row.get_ref(8)?.as_str().ok().map(str::to_owned),
                 active: row.get(9)?,
             })
         })?

@@ -17,7 +17,7 @@ struct Saved {
     publication: Option<full_line_store::CardPublication>,
     publication_error: Option<String>,
     expects_capture_publication: bool,
-    decisions: Vec<(String, Option<String>)>,
+    decisions: Vec<(Option<String>, Option<String>)>,
     repair: Option<(String, String)>,
     repair_verified: bool,
     repair_error: Option<String>,
@@ -50,7 +50,8 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
         None
     };
     let mut decisions = tx.prepare(
-        "SELECT decision_id, CASE WHEN length(CAST(decision AS BLOB))<=?2 THEN decision END
+        "SELECT CASE WHEN octet_length(decision_id)<=64 THEN decision_id END,
+                CASE WHEN octet_length(decision)<=?2 THEN decision END
          FROM tactic_import_provenance WHERE card_id=?1 ORDER BY decision_id LIMIT ?3",
     )?;
     let mut rows = Vec::with_capacity(catalog_rows.len());
@@ -100,7 +101,12 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
         row.decisions = decisions
             .query_map(
                 rusqlite::params![row.catalog.id, tactic_import::MAX_PGN, PROVENANCE_LIMIT + 1],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |row| {
+                    Ok((
+                        row.get_ref(0)?.as_str().ok().map(str::to_owned),
+                        row.get_ref(1)?.as_str().ok().map(str::to_owned),
+                    ))
+                },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.push(row);
@@ -122,7 +128,7 @@ async fn evaluate_row(
     let content = &saved.catalog.content;
     let (Some(route), Some(answers)) = (route, answers) else {
         let reason = if content.route.is_none() || content.answers.is_none() {
-            "The authored route or answers are missing or exceed the field byte limit."
+            "The authored route or answers are missing, unreadable, or over the field byte limit."
         } else {
             "The authored route or answers could not be decoded."
         };
@@ -195,16 +201,17 @@ async fn evaluate_row(
         );
     }
     for (id, decision) in saved.decisions.iter().take(PROVENANCE_LIMIT) {
-        let Some(decision) = decision.as_deref().and_then(|decision| {
-            tactic_import::matches_retained_decision(
-                &saved.catalog.id,
-                route,
-                answers,
-                content.color.as_deref().unwrap_or_default(),
-                id,
-                decision,
-            )
-        }) else {
+        let (Some(id), Some(decision)) = (id.as_deref(), decision.as_deref()) else {
+            continue;
+        };
+        let Some(decision) = tactic_import::matches_retained_decision(
+            &saved.catalog.id,
+            route,
+            answers,
+            content.color.as_deref().unwrap_or_default(),
+            id,
+            decision,
+        ) else {
             continue;
         };
         return (
@@ -257,7 +264,8 @@ pub async fn evaluate(page: Page, endpoint: Option<&opening_engine::Endpoint>) -
             "publication_error":saved.publication_error, "source_url":saved.catalog.source,
             "repair_error":saved.repair_error,
             "provenance":saved.decisions.iter().take(PROVENANCE_LIMIT).map(|(id, text)| {
-                let summary = text.as_deref().and_then(|text| serde_json::from_str::<Value>(text).ok());
+                let summary = id.as_ref().zip(text.as_deref())
+                    .and_then(|(_, text)| serde_json::from_str::<Value>(text).ok());
                 json!({"decision_id":id,"policy":summary.as_ref().and_then(|s| s["policy"].as_str()),
                     "readable":summary.is_some()})
             }).collect::<Vec<_>>(),
@@ -302,6 +310,15 @@ mod tests {
             imported.push(reply["id"].as_str().unwrap().to_owned());
         }
         Ok(imported)
+    }
+
+    fn reported_card<'a>(report: &'a Value, card: &str) -> &'a Value {
+        report["puzzles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["card_id"] == card)
+            .unwrap()
     }
 
     #[tokio::test]
@@ -438,6 +455,37 @@ mod tests {
         assert_eq!(report["counts"]["retired_confirmed_original"], 1);
         assert_eq!(report["counts"]["verified_retained_repair"], 1);
         assert_eq!(read.total_changes(), 0);
+        let baseline = report;
+        db.execute(
+            "UPDATE captured_tactic_repairs SET receipt=CAST(x'7B2261223A22FF227D' AS TEXT)
+             WHERE old_card=?1",
+            [original],
+        )?;
+        let report = evaluate(load(&mut read, "")?, None).await;
+        for card in [original, corrected] {
+            let row = reported_card(&report, card);
+            assert_eq!(row["status"], "structural_invalid");
+            assert_eq!(row["repair"]["verified"], false);
+            assert!(row["repair_error"].is_string());
+        }
+        for card in &unrelated {
+            assert_eq!(reported_card(&report, card), reported_card(&baseline, card));
+        }
+        assert_eq!(read.total_changes(), 0);
+        db.pragma_update(None, "foreign_keys", false)?;
+        db.execute(
+            "UPDATE captured_tactic_repairs SET corrected_card=CAST(x'FF' AS TEXT) WHERE old_card=?1",
+            [original],
+        )?;
+        let report = evaluate(load(&mut read, "")?, None).await;
+        let row = reported_card(&report, original);
+        assert_eq!(row["status"], "structural_invalid");
+        assert!(row["repair_error"].is_string());
+        for card in &unrelated {
+            assert_eq!(reported_card(&report, card), reported_card(&baseline, card));
+        }
+        assert_eq!(read.total_changes(), 0);
+        db.pragma_update(None, "foreign_keys", true)?;
         for (path, value) in [
             ("/entry/corrected_card", json!("different-card")),
             ("/entry/incident_play", json!("invalid")),
@@ -467,20 +515,26 @@ mod tests {
             "UPDATE learning SET due_at=200 WHERE card_id=?1",
             [original],
         )?;
-        for (card, table, column) in [
-            (corrected, "tactics", "route"),
-            (original, "tactics", "route"),
-            (corrected, "cards", "answers"),
-            (original, "cards", "answers"),
+        for (card, table, column, replacement) in [
+            (corrected, "tactics", "route", "route||?2"),
+            (original, "tactics", "route", "route||?2"),
+            (corrected, "cards", "answers", "answers||?2"),
+            (original, "cards", "answers", "answers||?2"),
+            (corrected, "cards", "fen", "CAST(?2 AS TEXT)"),
         ] {
             let saved: String = db.query_row(
                 &format!("SELECT {column} FROM {table} WHERE id=?1"),
                 [card],
                 |row| row.get(0),
             )?;
+            let bytes = if column == "fen" {
+                vec![255]
+            } else {
+                vec![b' '; 16 * 1024]
+            };
             db.execute(
-                &format!("UPDATE {table} SET {column}={column}||?2 WHERE id=?1"),
-                params![card, " ".repeat(16 * 1024)],
+                &format!("UPDATE {table} SET {column}={replacement} WHERE id=?1"),
+                params![card, bytes],
             )?;
             let report = evaluate(load(&mut read, "")?, None).await;
             let rows = report["puzzles"].as_array().unwrap();
@@ -488,7 +542,7 @@ mod tests {
                 let row = rows.iter().find(|row| row["card_id"] == *id).unwrap();
                 assert_eq!(
                     row["repair"]["verified"], false,
-                    "oversized {column} on {card}"
+                    "unreadable or oversized {column} on {card}"
                 );
                 assert_eq!(row["status"], "structural_invalid");
             }
@@ -506,6 +560,91 @@ mod tests {
         assert_eq!(report["counts"]["retired_confirmed_original"], 1);
         assert_eq!(report["counts"]["verified_retained_repair"], 1);
         assert_eq!(read.total_changes(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn malformed_text_in_audit_fields_does_not_abort_the_page() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("audit.sqlite3");
+        let mut db = Database::init(&path)?;
+        let imported = capture_pair(&mut db)?;
+        let card = &imported[0];
+        let puzzle = format!("capture:{card}");
+        let mut read = Database::read(&path)?;
+        let baseline = evaluate(load(&mut read, "")?, None).await;
+        let unaffected = reported_card(&baseline, &imported[1]);
+        assert_eq!(unaffected["status"], "verified_retained_provenance");
+        for (table, address, key, field, malformed, expected) in [
+            (
+                "tactics",
+                "id",
+                card.as_str(),
+                "route",
+                "FF",
+                Some("structural_invalid"),
+            ),
+            (
+                "tactics",
+                "id",
+                card,
+                "source_url",
+                "FF",
+                Some("verified_retained_provenance"),
+            ),
+            (
+                "lichess_versions",
+                "puzzle",
+                &puzzle,
+                "moves",
+                "FF",
+                Some("structural_invalid"),
+            ),
+            (
+                "tactic_import_provenance",
+                "card_id",
+                card,
+                "decision",
+                "7B2261223A22FF227D",
+                None,
+            ),
+            (
+                "tactic_import_provenance",
+                "card_id",
+                card,
+                "decision_id",
+                "FF",
+                None,
+            ),
+        ] {
+            let stored: String = db.query_row(
+                &format!("SELECT {field} FROM {table} WHERE {address}=?1"),
+                [key],
+                |row| row.get(0),
+            )?;
+            db.execute(
+                &format!(
+                    "UPDATE {table} SET {field}=CAST(x'{malformed}' AS TEXT) WHERE {address}=?1"
+                ),
+                [key],
+            )?;
+            let report = evaluate(load(&mut read, "")?, None).await;
+            let damaged = reported_card(&report, card);
+            if let Some(status) = expected {
+                assert_eq!(damaged["status"], status, "{table}.{field}");
+            } else {
+                assert_ne!(damaged["status"], "verified_retained_provenance");
+                assert_eq!(damaged["provenance"][0]["readable"], false, "{field}");
+            }
+            assert_eq!(reported_card(&report, &imported[1]), unaffected);
+            assert_eq!(read.total_changes(), 0);
+            db.execute(
+                &format!("UPDATE {table} SET {field}=?2 WHERE {address}=?1"),
+                params![key, stored],
+            )?;
+        }
+        let restored = evaluate(load(&mut read, "")?, None).await;
+        assert_eq!(restored, baseline);
         Ok(())
     }
 
