@@ -55,20 +55,28 @@ export function WorkspaceBoard({ identity, game, orientation, history, ply, seek
 export function WorkspaceTools({ game, analysis, enabled, setEnabled, next = [], dataset, book,
   onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true }) {
   const [compare, setCompare] = useState(false);
-  const [editing, setEditing] = useState(false);
+  const [editorScope, setEditorScope] = useState(null);
+  const scope = comparison && dataset ? JSON.stringify([dataset, book?.id, book?.color ?? game.turn()]) : null;
+  const editing = editorScope !== null && editorScope === scope;
   function editState(value) {
-    setEditing(value);
+    setEditorScope(value ? scope : null);
     onEditing?.(value);
   }
-  return <div hidden={!visible}>
-    {!editing && <OpeningAnalysis data={analysis.data} book={book} side={analysis.side} game={game} dataset={dataset}
+  useLayoutEffect(() => {
+    if (editorScope === null || editing) return;
+    setEditorScope(null);
+    onEditing?.(false);
+  }, [editorScope, editing, onEditing]);
+  if (!visible && !editing) return null;
+  return <div>
+    {visible && !editing && <OpeningAnalysis data={analysis.data} book={book} side={analysis.side} game={game} dataset={dataset}
       next={next} onMove={onMove} onSettings={onSettings} enabled={enabled} setEnabled={setEnabled} />}
     {comparison && dataset && <>
-      {!editing && <button type="button" aria-expanded={compare} onClick={() => setCompare(value => !value)}>
+      {visible && !editing && <button type="button" aria-expanded={compare} onClick={() => setCompare(value => !value)}>
         Similar positions
       </button>}
-      {compare && visible && <NearbyPositions key={JSON.stringify([dataset, book?.id, book?.color ?? game.turn()])}
-        dataset={dataset} game={game} book={book} renderEditor={renderEditor} onEdited={onEdited} onEditing={editState} />}
+      {compare && (visible || editing) && <NearbyPositions key={scope}
+        visible={visible} dataset={dataset} game={game} book={book} renderEditor={renderEditor} onEdited={onEdited} onEditing={editState} />}
     </>}
   </div>;
 }
@@ -79,7 +87,7 @@ function findNearby(dataset, fen, book, signal) {
   }, 1500, signal).then(reply => ({ ...reply, kind: reply.status }));
 }
 
-function NearbyPositions({ dataset, game, book, renderEditor, onEdited, onEditing }) {
+function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited, onEditing }) {
   const turn = game.turn() === "w" ? "white" : "black";
   const color = book?.color ?? turn;
   const relevant = color === turn;
@@ -87,16 +95,16 @@ function NearbyPositions({ dataset, game, book, renderEditor, onEdited, onEditin
   const [pinned, pin] = useState(null);
   const [editor, openEditor] = useState(null);
   const [revision, refresh] = useState(0);
-  const pages = useRepertoirePages(revision, relevant && !editor, color, dataset);
+  const pages = useRepertoirePages(revision, visible && relevant && !editor, color, dataset);
   const origin = book?.color === color ? book : null;
   const choices = [...new Map([origin, ...pages.rows].filter(Boolean).map(entry => [repertoireKey(entry), entry])).values()];
   const repertoire = choices.find(entry => repertoireKey(entry) === selected) ?? origin ?? choices[0];
   const fen = game.fen();
   const scope = JSON.stringify([dataset, fen, repertoire?.id, color]);
-  const nearby = useAnalysisSource(JSON.stringify([scope, revision]), relevant && Boolean(repertoire) && !editor, signal => findNearby(dataset, fen, repertoire, signal));
+  const nearby = useAnalysisSource(JSON.stringify([scope, revision]), visible && relevant && Boolean(repertoire) && !editor, signal => findNearby(dataset, fen, repertoire, signal));
   const distinctBook = origin && repertoire && origin.id !== repertoire.id;
   const source = useAnalysisSource(JSON.stringify([dataset, fen, origin?.id, color, revision]),
-    relevant && Boolean(distinctBook && pinned?.scope === scope) && !editor, signal =>
+    visible && relevant && Boolean(distinctBook && pinned?.scope === scope) && !editor, signal =>
       analysisRead("openings/consistency/reply", { dataset, fen, repertoire: origin.id, color }, 1500, signal));
   const example = pinned?.scope === scope
     ? nearby.value.nearby?.find(item => item.example.position_id === pinned.position) : null;
@@ -110,8 +118,10 @@ function NearbyPositions({ dataset, game, book, renderEditor, onEdited, onEditin
     openEditor(null);
     onEditing(false);
   }
-  return <section aria-label="Similar positions" className="opening-nearby">
+  if (!visible && !editor) return null;
+  return <section aria-label={visible ? "Similar positions" : undefined} className="opening-nearby">
     {editor ? renderEditor(editor, {
+      authorized: visible,
       onCancel: closeEditor,
       onSaved: updated => { closeEditor(); refresh(value => value + 1); onEdited?.(updated); },
     }) : !relevant ? <p>Step to your repertoire’s turn to compare saved replies.</p> : <>

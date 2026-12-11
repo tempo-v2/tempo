@@ -264,7 +264,7 @@ export function useLineEditStatus(entry, { onSaved, onDetachedSaved, onRejected,
 
 export function EditOpening({ line, initialPly = null, initialMovement, saveLabel = "Save changes",
   sounds, onCancel, onReload, onSaved, onAttempt, onTerminalRejection, onDetachedAcceptance,
-  cancelLabel = "Cancel", allowComparison = true }) {
+  cancelLabel = "Cancel", allowComparison = true, authorized = true }) {
   const desktop = useDesktopBoard();
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
   const [cursor, setCursor] = useState(initialMovement ? initialPly + 1 : initialPly);
@@ -307,7 +307,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   const route = useMemo(() => ({ fen: viewingRoute.fen, moves: viewingRoute.moves.slice(0, ply) }), [viewingRoute, ply]);
   const board = useMemo(() => position(route), [route]);
   const book = line.repertoire_id ? { id: line.repertoire_id, color: line.color, example_line: line.repertoire_example ?? line.name } : null;
-  const activeSources = toolsOpen && !comparingEdit ? enabled : {};
+  const activeSources = authorized && toolsOpen && !comparingEdit ? enabled : {};
   const analysis = useWorkspaceAnalysis({ game: board, route, book, dataset: line.dataset, enabled: activeSources });
   const invalidPrefix = line.route.moves.slice(0, line.start_at).some((move, i) => move !== moves[i]);
   const issue = error || (invalidPrefix ? "Keep the moves leading to this line’s starting position." : "") ||
@@ -333,6 +333,11 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
       document.removeEventListener("visibilitychange", hide);
     };
   }, []);
+  useLayoutEffect(() => {
+    if (authorized) return;
+    impactRead.current?.abort();
+    setImpact(null);
+  }, [authorized]);
   function comparison(labels) {
     return <>{labels.slice(0, firstChanged).join(" ")}{" "}
       <mark>{labels.slice(firstChanged).join(" ")}</mark></>;
@@ -356,7 +361,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   }
 
   async function previewReplacement(entry = editEntry()) {
-    if (impactRead.current || document.hidden) return;
+    if (!authorized || impactRead.current || document.hidden) return;
     const controller = new AbortController();
     impactRead.current = controller;
     setCheckingImpact(true);
@@ -406,7 +411,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     onMissing: () => { setPendingCommand(null); setFailure("The save could not be found. Retry the original save."); },
   });
   async function save() {
-    if (!mounted.current || saving) return;
+    if (!mounted.current || !authorized || document.hidden || saving) return;
     if (replacement && !attempt && !approvedImpact?.affected) {
       await previewReplacement();
       return;
@@ -461,8 +466,9 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   function stageMove() {
     if (canStage && alternative) change(notation(position(viewingRoute, basePly + 1)));
   }
-  return <section aria-label="Edit repertoire line"><h1>Edit line</h1>{!desktop && <h2>{line.name}</h2>}
-    <div className="split"><div inert={comparingEdit || undefined}>
+  return <section aria-label={authorized ? "Edit repertoire line" : undefined}>
+    {authorized && <><h1>Edit line</h1>{!desktop && <h2>{line.name}</h2>}</>}
+    <div className="split">{authorized && <div inert={comparingEdit || undefined}>
       <WorkspaceBoard game={board} focusTimeline orientation={line.color} identity={line.id} analysis={analysis}
         history={history} ply={ply} seek={setCursor} enabled={toolsOpen && !comparingEdit ? enabled : null}
         onRejectedMove={() => sounds.play("illegal")} onMove={comparingEdit || ply >= 1024 ? undefined : explore}>
@@ -475,8 +481,9 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
           {canStage && alternative && <button type="button" onClick={stageMove}>Use {alternative.san} in this edit</button>}
         </div>}
       </WorkspaceBoard>
-    </div><div tabIndex={desktop ? 0 : undefined} role="region" aria-label="Line details">
-      <div inert={comparingEdit || undefined}>
+    </div>}<div tabIndex={authorized && desktop ? 0 : undefined} role={authorized ? "region" : undefined}
+      aria-label={authorized ? "Line details" : undefined}>
+      {authorized && <div inert={comparingEdit || undefined}>
       {desktop && <h2>{line.name}</h2>}
       <label>Line moves<textarea value={text} readOnly={Boolean(initialMovement)} disabled={Boolean(saving || attempt)} maxLength={16384}
         onChange={event => change(event.target.value)} /></label>
@@ -512,8 +519,8 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
           {stale || attempt ? "Return to saved lines" : cancelLabel}</button></div>
       <button type="button" aria-expanded={toolsOpen} disabled={comparingEdit}
         onClick={() => setToolsOpen(value => !value)}>{toolsOpen ? "Hide analysis" : "Show analysis"}</button>
-      </div>
-      {toolsOpen && <WorkspaceTools game={board} analysis={analysis} enabled={enabled}
+      </div>}
+      {toolsOpen && <WorkspaceTools visible={authorized} game={board} analysis={analysis} enabled={enabled}
         setEnabled={setEnabled} next={savedNext} dataset={line.dataset} book={book} onMove={explore}
         comparison={allowComparison} onEdited={updated => {
           if (updated.repertoire?.id === line.repertoire_id) {
@@ -525,51 +532,76 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     </div></div></section>;
 }
 
+function editorAddress({ dataset, card, version }) {
+  return new URLSearchParams({ dataset, card, ...(version ? { version } : {}) }).toString();
+}
+
 export function renderComparisonEditor(target, handlers) {
-  return <AddressedOpeningEditor key={target.card + "/" + target.version} target={target}
+  return <AddressedOpeningEditor key={editorAddress(target)} target={target}
     saveLabel="Save and return to comparison" cancelLabel="Back to comparison"
     onReload={handlers.onCancel} {...handlers} allowComparison={false} />;
 }
 
 function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
-  saveLabel, cancelLabel, allowComparison }) {
+  saveLabel, cancelLabel, allowComparison, authorized: parentAuthorized = true }) {
   const [state, setState] = useState(null);
+  const [witness, setWitness] = useState(null);
   const [load, setLoad] = useState(0);
+  const query = editorAddress(target);
+  const dataset = target.dataset;
+  useLayoutEffect(() => {
+    const hide = () => { if (document.hidden) setState(null); };
+    document.addEventListener("visibilitychange", hide);
+    return () => document.removeEventListener("visibilitychange", hide);
+  }, []);
+  function failed(error) {
+    setState({ kind: "failed", message: error.message, code: error.code,
+      activity: error.activity, authorization: error.authorization });
+  }
   useEffect(() => visibleRead(async signal => {
-    const qs = new URLSearchParams({ dataset: target.dataset, card: target.card,
-      ...(target.version ? { version: target.version } : {}) });
     try {
-      const line = await readViewWithRetry("openings/edit?" + qs, signal);
-      if (!signal.aborted) setState(line);
+      const line = await readViewWithRetry("openings/edit?" + query, signal);
+      if (signal.aborted || document.hidden) return;
+      if (line?.kind === "editable" && line.dataset === dataset) {
+        const key = JSON.stringify([line.dataset, line.id, line.revision, line.ply, line.route]);
+        setWitness(previous => previous?.key === key ? previous : { key, line });
+        setState({ kind: "editable" });
+      } else {
+        setState({ kind: "unavailable" });
+      }
     } catch (error) {
-      if (!signal.aborted) setState({ kind: "failed", message: error.message, code: error.code, activity: error.activity, authorization: error.authorization });
+      if (!signal.aborted && !document.hidden) failed(error);
     }
-  }), [target, load]);
+  }, undefined, { refreshOnReturn: true }), [query, dataset, load]);
   async function unlock() {
     setState(null);
     try {
       await authorizeCardEditor(target, state);
-      setLoad(load + 1);
+      setLoad(value => value + 1);
     } catch (error) {
-      setState({ kind: "failed", message: error.message, code: error.code, activity: error.activity, authorization: error.authorization });
+      if (!document.hidden) failed(error);
     }
   }
-  if (state?.kind === "editable") return <EditOpening line={state} initialPly={state.ply} saveLabel={saveLabel} cancelLabel={cancelLabel}
-    sounds={sounds} onCancel={onCancel} onReload={onReload} onSaved={onSaved} allowComparison={allowComparison} />;
+
+  const authorized = parentAuthorized && !document.hidden && state?.kind === "editable";
   const message = !state ? "Loading the saved line…"
     : state.kind === "failed" ? state.message : "The saved line for this move is unavailable.";
-  return <section aria-label="Edit repertoire line"><h1>Edit line</h1>
-    <p role={state ? "alert" : "status"}>{message}</p>
-    {state?.kind === "failed" && (state.code === "card_answer_hidden"
-      ? <button onClick={unlock}>End exercise and open editor</button>
-      : <button onClick={() => { setState(null); setLoad(load + 1); }}>Retry</button>)}
-    <button onClick={onCancel}>{cancelLabel}</button>
-  </section>;
+  return <>
+    {witness && <EditOpening key={witness.key} authorized={authorized} line={witness.line}
+      initialPly={witness.line.ply} saveLabel={saveLabel} cancelLabel={cancelLabel}
+      sounds={sounds} onCancel={onCancel} onReload={onReload} onSaved={onSaved} allowComparison={allowComparison} />}
+    {parentAuthorized && !authorized && <section aria-label="Edit repertoire line"><h1>Edit line</h1>
+      <p role={state ? "alert" : "status"}>{message}</p>
+      {state?.kind === "failed" && (state.code === "card_answer_hidden" && state.activity && state.authorization
+        ? <button onClick={unlock}>End exercise and open editor</button>
+        : <button onClick={() => { setState(null); setLoad(value => value + 1); }}>Retry</button>)}
+      <button onClick={onCancel}>{cancelLabel}</button>
+    </section>}
+  </>;
 }
 
-
-export function StudyOpeningEditor({ onPendingSave, ...props }) {
-  return <AddressedOpeningEditor {...props} onReload={onPendingSave}
+export function StudyOpeningEditor({ target, onPendingSave, ...props }) {
+  return <AddressedOpeningEditor key={editorAddress(target)} target={target} {...props} onReload={onPendingSave}
     saveLabel="Save and return to Study" cancelLabel="Back to Study" />;
 }
 
