@@ -21,46 +21,36 @@ use the same puzzle controller as Tactics pack play. An opening-shaped ordinary
 card is an invalid reply: it cannot open a position-only exercise, autoplay a
 lead-in, or enter a guided introduction fallback.
 
-Study has one answer-feedback presentation for single answers, contextual
-openings and tactical solutions. Sharing only a chessboard or page layout is
-insufficient.
+Study uses shared answer presentation helpers for single answers, contextual
+openings and tactical solutions. Contextual openings use the board for move
+cues and the Study actions menu for commands.
 
 ## Visible behavior
 
-- A missed or revealed answer appears immediately on the existing board, marked
-  in green and named in chess notation. A completed single answer or tactic
-  demonstrates the answer. A continuing opening guides its correction with
-  `Play <move>` and **Play shown move** on the same board.
+- A completed single answer or tactic demonstrates the missed or revealed move
+  with a green board cue and chess notation. A continuing opening shows its
+  correction on the same board and offers **Play shown move** in Study actions.
 - A published missed-capture lesson can accept more than one move for the
   same material win. Feedback lists all issued answers and demonstrates one.
   Any optional engine preference is displayed separately from the assessment.
 - `ExerciseFeedback` owns result status and answer notation; `moveShapes` owns
   the answer arrow and destination ring. `answerPresentation` demonstrates an
   issued answer without submitting another move.
-- Prompts use **Reveal answer**. Completed ordinary Study cards use **Next card**.
-  Opening progression automatically continues after the opponent animation and
-  leaves after the selected target. It never asks for a later route suffix.
-- Compact Study puts secondary actions in the bottom-left **Study actions**
-  menu. The move or repertoire prompt, progression, recovery, and active
-  solution playback stay in the Study details. Opening or dismissing the menu
-  sends no requests of its own. The open menu pauses automatic exercise
-  progression while receipt recovery continues.
-  Each action uses its existing availability and command identity. A new
-  exercise decision dismisses the menu.
-- Correct scheduled results show **Good**. Ungraded context and automatic replay
-  have no Good label or assessment. A valid alternate prefix reply may require
-  returning to the route's shown continuation; that correction does not invent
-  a failed assessment.
-- Correct results retain automatic continuation and visibility, overlay,
-  pending-command and failure holds. Space activates the available correction
-  or Next action. New and resumed results use the same presentation. Study
-  displays the practised SAN in the shared bottom-right toast for five seconds
-  starting when Leave settles after an opening result. For Again, it confirms
-  the review finished and the corrected move is marked for review. A prefix
-  correction has no completion notice. The toast survives the handoff to the
-  next card or an empty queue and applies to directly delivered and resumed
-  Leave when the accepted result is still available. Study exit or dataset
-  invalidation dismisses it. Display adds zero reads, commands or durable state.
+- Opening Study keeps the board, Study heading and counts, and repertoire name.
+  The **Study actions** menu hosts Reveal, card and focus commands, saved card
+  notes and any correction or recovery actions. An open menu holds automatic
+  exercise progression while receipt recovery continues. Each action uses its
+  existing availability and command identity. A new exercise decision dismisses
+  the menu. Space activates the available correction or Next action.
+- Opening progression continues after the last staged move settles. Once the
+  selected target is complete, Study sends Leave and proceeds through its
+  receipt to Next. Visibility, overlay, pending-command and failure holds
+  apply to new and resumed results. Opening playback and completion have no
+  inline prompts or completion toast.
+- Completed ordinary Study cards use **Next card** and show **Good** when
+  accepted. Ungraded opening context and automatic replay carry no assessment.
+  An accepted alternate prefix reply may require a guided return to the
+  authored route.
 
 ## Queue summary
 
@@ -134,17 +124,14 @@ The worker writes only cue columns and its cursor, with its own slot and no
 dependency on the automatic Learning setting or the recovery worker.
 
 The read uses one dedicated optional slot, the 250 ms server deadline and one
-indexed latest occurrence. It orders and displays the archived source date.
+indexed latest occurrence ordered by archived source date.
 An automatic Show or Replay produces no cue. For an accepted prefix, Study
 checks the Play receipt for the immediately preceding run revision. Same-day ties use game identity then ply. A null,
 failed or late read has zero Study effects. Only a displayed cue refreshes,
 after five seconds. Leaving the step, hiding the page or opening an overlay
 cancels its read. A red arrow and destination ring appear on the pre-move board.
 When promotions share both squares, the prepared color outlines the narrower
-red arrow. The dated sentence uses the historical move's legal SAN in the
-same panel as the prepared move or accepted result. Opening Study's help
-explains when this context can appear. It is the same across opening prompts
-and uses no observations or selection facts.
+red arrow. Blind prompts and routine playback carry no explanatory text.
 
 ## Position notes
 
@@ -204,7 +191,7 @@ steps, SQLite error code when available, and observed slot occupancy. The
 browser bases retry decisions on the existing HTTP status and response code.
 
 The opening heading displays the addressed repertoire name carried by Current
-or Next before input, alongside the issued practice color. A view without an
+or Next before input. The board uses the issued practice color. A view without an
 inline name may read the optional label for that visible run. It defaults to
 **Opening line** and keeps input available while that read is pending or fails.
 For an accepted command, the browser keeps the name already displayed for the
@@ -282,7 +269,8 @@ marked list uses newest-first keyset pages of up to 30 entries with opaque
 list addresses. Card detail loads one addressed published route. Each card
 can hold 4 KiB of explanation, 4 KiB of annotation text and 32 arrows or square
 highlights associated with exact route positions. Study requests this optional
-projection separately. The server returns notes and markings only for the
+projection separately. Opening Study requests it while the actions menu
+is open. The server returns notes and markings only for the
 matching issued revision after its scheduled answer is shown. A failed read
 leaves Study available and creates no accepted effect.
 

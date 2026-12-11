@@ -8,7 +8,7 @@ function ActionGroup({ name, setTarget }) {
   return <div className="floating-action-group" ref={ref} />;
 }
 
-export function FloatingActionMenu({ enabled, label, groups, identity, covered, open, onOpenChange, children }) {
+export function FloatingActionMenu({ enabled, label, groups, identity, covered, open, onOpenChange, attention, children }) {
   const id = useId();
   const trigger = useRef(null);
   const dialog = useRef(null);
@@ -42,9 +42,11 @@ export function FloatingActionMenu({ enabled, label, groups, identity, covered, 
     {enabled && <div className="floating-actions">
       <button type="button" className="floating-action-trigger" ref={trigger}
         aria-label={label} aria-haspopup="dialog" aria-controls={id} aria-expanded={open}
+        aria-describedby={attention ? `${id}-attention` : undefined}
         disabled={covered} onClick={show}>
         <span aria-hidden="true">•••</span>
       </button>
+      <span id={`${id}-attention`} className="floating-action-attention" role="status">{attention}</span>
       <dialog ref={dialog} id={id} className="floating-action-dialog" aria-label={label}
         onCancel={event => { event.preventDefault(); close(); }}
         onClick={event => { if (event.target === event.currentTarget) close(); }}>
@@ -60,12 +62,12 @@ export function FloatingActionMenu({ enabled, label, groups, identity, covered, 
   </ActionTargets.Provider>;
 }
 
-export function ActionMenuSlot({ group, children }) {
+export function ActionMenuSlot({ group, children, keepOpen = false }) {
   const menu = useContext(ActionTargets);
   if (!menu) return children;
   const target = menu.targets[group];
   return target ? createPortal(<div className="floating-action-slot" onClickCapture={event => {
-    if (event.target.closest("button:enabled, a[href]")) menu.close();
+    if (!keepOpen && event.target.closest("button:enabled, a[href]")) menu.close();
   }}>{children}</div>, target) : null;
 }
 

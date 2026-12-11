@@ -29,7 +29,7 @@ export function useBoardDetails(identity, alwaysScroll = false) {
   return { desktop, ref };
 }
 
-export function ExerciseLayout({ label, board, top, context, boardNote, detailIdentity, children }) {
+export function ExerciseLayout({ label, board, top, context, detailIdentity, children }) {
   const studyLayout = Boolean(top);
   const { desktop, ref: detailRef } = useBoardDetails(detailIdentity, studyLayout);
   const viewportOwner = useRef(null);
@@ -58,8 +58,7 @@ export function ExerciseLayout({ label, board, top, context, boardNote, detailId
       role="region" aria-label={label + " details"}>
       {top && <div className="study-top">{top}</div>}
       {context && <div className="study-context">{context}</div>}
-      <div className="study-panel">{children}</div>
-      {boardNote && <div className="study-board-note">{boardNote}</div>}
+      {children && <div className="study-panel">{children}</div>}
     </div>
   </section>;
 }

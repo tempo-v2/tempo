@@ -3,11 +3,12 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { build } from "esbuild";
+import { Chess } from "chess.js";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
-async function withDrill({ repertoirePage, filterReply }, exercise) {
+async function withDrill({ repertoirePage, filterReply, reply, props, boardGlobals }, exercise) {
   const { outputFiles: [bundle] } = await build({
     stdin: { contents: 'export { Drill } from "./src/drill.jsx";',
       resolveDir: fileURLToPath(new URL(".", import.meta.url)) },
@@ -29,9 +30,11 @@ async function withDrill({ repertoirePage, filterReply }, exercise) {
       }
       const rejection = path === "/api/drill/filter" && await filterReply(body);
       if (rejection) return rejection;
+      if (reply) return reply(path, body);
       return Response.json({ session_id: body.session_id, incarnation: "issued",
         color: "white", revision: revision++, status: "empty", fen: "", legal_moves: [] });
     },
+    ...boardGlobals,
   };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, globalThis[key]]));
   Object.assign(globalThis, globals);
@@ -43,9 +46,10 @@ async function withDrill({ repertoirePage, filterReply }, exercise) {
     element.dispatchEvent(new window.Event("click", { bubbles: true }));
   });
   const button = text => [...document.querySelectorAll("button")].find(node => node.textContent.trim() === text);
+  const render = extra => act(async () => root.render(createElement(mod.exports.Drill, { ...props, ...extra })));
   try {
-    await act(async () => root.render(createElement(mod.exports.Drill, {})));
-    await exercise({ document, calls, click, button });
+    await render();
+    await exercise({ document, calls, click, button, render });
   } finally {
     await act(async () => root.unmount());
     Object.assign(globalThis, previous);
@@ -53,6 +57,69 @@ async function withDrill({ repertoirePage, filterReply }, exercise) {
 }
 
 const choice = (id, example_line = id) => ({ id, color: "white", example_line, name_revision: 0 });
+
+test("mounted Drill keeps the learner glide when a fast reply advances playback", async t => {
+  const position = new Chess();
+  const before = position.fen();
+  position.move("e4");
+  const preview = position.fen();
+  position.move("e5");
+  const after = position.fen();
+  const accepted = Promise.withResolvers();
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
+  t.mock.method(performance, "now", () => Date.now());
+  const tick = ms => act(async () => t.mock.timers.tick(ms));
+  await withDrill({
+    props: { opening: { color: "white", dataset: "test", repertoire: "open", line: "line" }, playbackDelayMs: 100 },
+    boardGlobals: {
+      getComputedStyle: () => ({ getPropertyValue: () => "" }),
+      requestAnimationFrame: callback => setTimeout(() => callback(performance.now()), 1),
+      cancelAnimationFrame: clearTimeout,
+      ResizeObserver: class { observe() {} disconnect() {} },
+    },
+    reply: async (path, body) => {
+      if (path === "/api/drill/stop") return Response.json(null);
+      const session = { session_id: body.session_id, incarnation: "issued", color: "white", status: "playing" };
+      if (path === "/api/drill/start") return Response.json({
+        ...session, revision: 0, fen: before, revealed_uci: "e2e4", legal_moves: ["e2e4"],
+      });
+      assert.equal(path, "/api/drill/move");
+      await accepted.promise;
+      return Response.json({ ...session, revision: 1, fen: after, last_move: "e7e5", legal_moves: ["g1f3"],
+        playback: { before, moves: ["e2e4", "e7e5"], reset: false } });
+    },
+  }, async ({ document, calls, click, button, render }) => {
+    const board = () => document.querySelector('[aria-label="Interactive chessboard"]');
+    const fen = () => board().getAttribute("data-fen");
+    assert.equal(fen(), before);
+    await click(button("Play shown move"));
+    assert.equal(fen(), preview, "the learner move previews immediately");
+    await tick(1);
+    await tick(69);
+    await act(async () => accepted.resolve());
+    assert.equal(fen(), preview, "the accepted reply must stage the opponent move");
+    assert.deepEqual(calls.slice(1), [{ path: "/api/drill/move", body: {
+      session_id: calls[0].body.session_id, incarnation: "issued", revision: 0, uci: "e2e4",
+    } }]);
+    await render({ playbackDelayMs: 125 });
+
+    await tick(110);
+    await tick(1);
+    await tick(124);
+    assert.equal(fen(), preview, "the updated pause applies before the automatic reply");
+    await tick(1);
+    assert.equal(fen(), after, "a fast receipt does not restart the learner glide");
+    assert.equal(board().getAttribute("aria-disabled"), "true");
+    await render({ overlayOpen: true });
+    await tick(500);
+    assert.equal(board().getAttribute("aria-disabled"), "true", "the overlay holds input");
+    await render({ overlayOpen: false });
+    await tick(1);
+    assert.equal(fen(), after);
+    assert.equal(board().getAttribute("aria-disabled"), "false", "an elapsed glide does not start over after the hold");
+    assert.equal(calls.length, 2, "playback never resubmits an accepted ply");
+  });
+});
 
 test("mounted Drill loads choices on open and only reopens the confirmed filter", async () => {
   const firstApply = Promise.withResolvers();

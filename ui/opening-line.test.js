@@ -79,7 +79,7 @@ function italianCommands(title, miss, nudge, label) {
 test("mounted Study delivers the same opening commands and effects for every title", { timeout: 40000 }, async t => {
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
-    stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications } from "./src/notifications.jsx";',
+    stdin: { contents: 'export { Study } from "./src/study.jsx"; export { Notifications, ToastOutlet } from "./src/notifications.jsx";',
       resolveDir: uiDir },
     bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
     loader: { ".svg": "dataurl" }, write: false,
@@ -118,9 +118,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
     }],
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
-  window.matchMedia = () => ({ matches: true });
-  window.HTMLElement.prototype.showModal = function () { this.setAttribute("open", ""); };
-  window.HTMLElement.prototype.close = function () { this.removeAttribute("open"); };
+  let desktop = true;
+  window.matchMedia = () => ({ matches: desktop });
+  window.HTMLElement.prototype.showModal = function () { this.open = true; this.setAttribute("open", ""); };
+  window.HTMLElement.prototype.close = function () { this.open = false; this.removeAttribute("open"); };
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
@@ -140,6 +141,22 @@ test("mounted Study delivers the same opening commands and effects for every tit
   function click(name) {
     assert.ok(button(name) && !button(name).disabled, name);
     button(name).dispatchEvent(new window.Event("click", { bubbles: true }));
+  }
+  function menuTrigger() { return document.querySelector('button[aria-label="Study actions"]'); }
+  async function openMenu() {
+    if (menuTrigger().getAttribute("aria-expanded") === "true") return;
+    await act(async () => menuTrigger().click());
+    assert.ok(document.querySelector("dialog[open]"));
+  }
+  async function clickAction(name) {
+    await openMenu();
+    assert.equal(button(name)?.closest("dialog"), document.querySelector("dialog[open]"), name);
+    await act(async () => click(name));
+  }
+  function assertQuietScreen() {
+    const detail = document.querySelector(".study-detail");
+    assert.equal(detail.lastElementChild, detail.querySelector(".study-context"));
+    assert.doesNotMatch(detail.textContent, /Play as (White|Black)|Your move|Playing the line|Next opening move|Reveal shows|Looking for a game miss/);
   }
   async function until(predicate, label, ticks = 180) {
     for (let tick = 0; tick < ticks && !predicate(); tick += 1) {
@@ -161,8 +178,11 @@ test("mounted Study delivers the same opening commands and effects for every tit
 
   const armTimer = globalThis.setTimeout;
   let holdFocusRetry = false;
-  const attemptTimers = t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) =>
-    armTimer(callback, holdFocusRetry && delay === 100 ? 300 : delay === 3000 || delay === 5000 ? 25 : delay, ...args));
+  let completionTimers = 0;
+  const attemptTimers = t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
+    if (delay === 800) completionTimers += 1;
+    return armTimer(callback, holdFocusRetry && delay === 100 ? 300 : delay === 3000 || delay === 5000 ? 25 : delay, ...args);
+  });
   try {
     for (const { miss, nudge } of [{}, { miss: true }, { nudge: true }]) {
       let baseline;
@@ -171,13 +191,16 @@ test("mounted Study delivers the same opening commands and effects for every tit
         revision => revision === 6 ? "Before rename" : "After rename",
         () => undefined,
       ]) {
+        desktop = title(6) !== undefined;
         const module = { exports: {} };
         new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
-        const { Study, Notifications } = module.exports;
+        const { Study, Notifications, ToastOutlet } = module.exports;
         const label = title(6) ? "Italian repertoire" : null;
         const { initial, steps } = italianCommands(title, miss, nudge, label);
         let current = initial;
         const trace = { commands: [], posted: [], next: [], saved: [], resolved: [], effects: [] };
+        let notesReads = 0;
+        const leaveReply = !miss && !nudge && title(6) === "Italian opening" ? Promise.withResolvers() : null;
         let lostReviewReceipt;
         let malformedAdvanceReceipt;
         globalThis.openingJournal = {
@@ -211,6 +234,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
               return Response.json({ dataset, day, reviews: 1, new: 1, captured: 0, games: 0, immediate: 0, preparing: false });
             case "/api/study/opening-label": return Response.json(label);
             case "/api/study/card-notes":
+              notesReads += 1;
+              return Response.json({ target: { version: 57 }, saved_notes: {
+                notes: { explanation: "Saved opening note", annotation: "", shapes: [] },
+              } });
             case "/api/study/game-departure": return Response.json(null);
             case "/api/study/next": {
               const next = JSON.parse(options.body);
@@ -247,6 +274,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
                   ...view, opening: { ...view.opening, repertoire_nudge: true },
                 } });
               }
+              if (leaveReply && action.kind === "leave") await leaveReply.promise;
               return Response.json(receipt);
             }
             default:
@@ -261,30 +289,38 @@ test("mounted Study delivers the same opening commands and effects for every tit
         try {
           const sounds = { play() {}, cancel() {} };
           await act(async () => root.render(createElement(Notifications, null,
-            createElement(Study, { sounds, playbackDelayMs: 0 }))));
+            createElement(Study, { sounds, playbackDelayMs: 0 }), createElement(ToastOutlet, { surface: "page" }))));
           await until(() => button("Reveal answer") &&
             document.querySelector(".study-queue-summary").textContent.includes("1 review"),
           "blind c3 review and aggregate counts arrive");
+          assertQuietScreen();
           assertNoActiveCount();
           if (miss) {
-            await act(async () => click("Reveal answer"));
+            await clickAction("Reveal answer");
             await until(() => button("Retry") || button("Play shown move"), "uncertain answer can recover");
             assert.equal(trace.next.length, 0);
             if (!button("Play shown move")) {
+              assert.ok(menuTrigger().hasAttribute("aria-describedby"));
               assert.match(document.querySelector("main").textContent, /outcome is unknown/);
-              await act(async () => click("Retry"));
+              await clickAction("Retry");
             }
             await until(() => button("Play shown move"), "Again produces guided correction");
             assert.match(document.querySelector("main").textContent, /Marked for review/);
+            assertQuietScreen();
             assertNoActiveCount();
-            await act(async () => click("Play shown move"));
+            if (desktop) await clickAction("Play shown move");
+            else await act(async () => {
+              const space = new window.Event("keydown", { cancelable: true });
+              Object.defineProperty(space, "code", { value: "Space" });
+              window.dispatchEvent(space);
+            });
           } else {
             if (nudge) {
               await move(["ArrowRight", "ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
               const reminder = () => document.querySelector("main").textContent.includes(
                 `Try the move for ${label ?? "this repertoire"}.`);
               await until(() => button("Retry") || reminder(), "uncertain nudge can recover");
-              if (!reminder()) await act(async () => click("Retry"));
+              if (!reminder()) await clickAction("Retry");
               await until(reminder,
                 "the restored prompt shows a repertoire reminder");
               assert.equal(button("Play shown move"), undefined);
@@ -296,20 +332,38 @@ test("mounted Study delivers the same opening commands and effects for every tit
           if (nudge) {
             await until(() => button("Retry"), "Advance cannot report a repertoire nudge");
             assert.doesNotMatch(document.querySelector("main").textContent, /Try the move for/);
-            await act(async () => click("Retry"));
+            await clickAction("Retry");
           }
           await until(() => current?.opening.role === "recall" && button("Reveal answer"), "d4 remains a blind recall");
           assert.doesNotMatch(document.querySelector("main").textContent, /Play b4/);
           assertNoActiveCount();
           await move(["ArrowRight", "ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
-          await until(() => current?.opening.role === "teach" && document.querySelector("main").textContent.includes("Play b4"), "b4 is taught in the same run");
+          await until(() => current?.opening.role === "teach" && !button("Reveal answer"), "b4 is taught in the same run");
           assert.equal(button("Reveal answer"), undefined);
+          assertQuietScreen();
+          assert.equal(notesReads, 0, "saved notes stay unloaded until requested in the menu");
+          await openMenu();
+          await until(() => document.querySelector("dialog[open]")?.textContent.includes("Saved opening note"),
+            "the actions menu shows the saved note");
+          assert.match(document.querySelector("dialog[open]").textContent, /Play b4/);
+          assert.equal(notesReads, 1);
+          await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
           assertNoActiveCount();
           await move(["ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
+          if (leaveReply) {
+            await until(() => trace.commands.at(-1)?.action.kind === "leave", "final glide sends Leave");
+            await openMenu();
+            await act(async () => leaveReply.resolve());
+            await until(() => globalThis.openingJournal.leave, "Leave settles while the menu is open");
+            assert.equal(trace.next.length, 0, "a settled Leave cannot select while the menu is open");
+            await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
+          }
           await until(() => trace.next.length === 1 && button("Retry next card"),
             "accepted Teach and Leave lead to the interrupted Next");
           assert.match(document.querySelector("main").textContent, /selection timed out/i);
           assert.equal(trace.commands.length, steps.length);
+          assert.equal(completionTimers, 0, "opening Leave has no separate completion-display timer");
+          assert.doesNotMatch(document.querySelector("main").textContent, /Opening review complete|Practiced b4/);
           assert.equal(globalThis.openingJournal.pending, null);
           assert.deepEqual(trace.effects, [[21, miss ? "Again" : "Good"], [22, "Good"]]);
           assert.deepEqual(trace.resolved, trace.commands);
@@ -319,7 +373,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               ? [intent, intent] : [intent]);
           assert.deepEqual(trace.posted, deliveries);
           const beforeNextRetry = trace.posted.length;
-          await act(async () => click("Retry next card"));
+          await clickAction("Retry next card");
           await until(() => trace.next.length === 2 && !globalThis.openingJournal.leave,
             "retry Next and finish the opening handoff");
           assert.equal(trace.posted.length, beforeNextRetry, "known answers and Leave are never resent for a failed Next");
@@ -327,11 +381,13 @@ test("mounted Study delivers the same opening commands and effects for every tit
           if (baseline) assert.deepEqual(trace, baseline);
           else baseline = trace;
         } finally {
+          leaveReply?.resolve();
           await act(async () => root.unmount());
           http.mock.restore();
         }
       }
     }
+    desktop = true;
     for (const [bucket, captured, games, immediate, expected] of [
       ["immediate", { at_least: 10_000 }, 0, { at_least: 10_000 }, "10,000+ captured puzzles · 0 game puzzles"],
       ["immediate", 0, { at_least: 10_000 }, { at_least: 10_000 }, "0 captured puzzles · 10,000+ game puzzles"],
@@ -559,6 +615,7 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
+  window.HTMLElement.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 500 });
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
@@ -595,7 +652,7 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
     }
     if (url.pathname === `/api/move-glyphs/opening/${run}`) return glyphs();
     if (url.pathname === "/api/study/game-departure") {
-      return Response.json(deferFeedback ? { movement: "d2d4", day } : null);
+      return Response.json({ movement: "d2d4", day });
     }
     assert.fail(`unexpected request: ${url}`);
   });
@@ -618,12 +675,10 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
           assert.deepEqual(requests, []);
           assert.equal(document.querySelector('[alt="Only move"]'), null);
         } else {
-          assert.deepEqual(requests.sort(), [
-            `/api/move-glyphs/opening/${run}?dataset=${dataset}&step=4`,
-            `/api/study/game-departure?dataset=${dataset}&run=${run}&revision=4`,
-          ].sort());
+          assert.deepEqual(requests, [`/api/move-glyphs/opening/${run}?dataset=${dataset}&step=4`],
+            "the accepted position can show a glyph, while the departure arrow belongs to an earlier position");
           assert.ok(document.querySelector('[alt="Only move"]'));
-          assert.ok(document.querySelector('p.feedback [alt="White is better"]'));
+          assert.equal(document.querySelector('p.feedback'), null);
         }
       } finally {
         await act(async () => root.unmount());
@@ -631,23 +686,37 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
     }
     assert.deepEqual(commands, [{ kind: "advance" }, { kind: "advance" }]);
 
-    deferFeedback = true;
     const root = createRoot(document.querySelector("main"));
     const view = structuredClone(retained);
-    view.opening.settled_feedback = true;
+    view.fen = before;
+    view.legal = new Chess(before).moves({ verbose: true }).map(move => move.lan);
+    Object.assign(view.opening, {
+      phase: "correction", guide: "e2e4", settled_feedback: true, assessment: 21,
+      feedback: { before, moves: [], correct: false, rating: "Again", shown: "e2e4" },
+    });
     const card = decodeOpeningLine(view, dataset);
     const sounds = { cancel() {}, play() {}, activation() {} };
     const render = blocked => act(async () => root.render(createElement(OpeningLineBoard, {
-      card, blocked, send: () => {}, playbackDelayMs: 0, sounds,
+      card, blocked, send: () => {}, playbackDelayMs: 0, sounds, actionsOpen: true,
     })));
     try {
       await render(false);
+      await act(() => new Promise(resolve => requestAnimationFrame(resolve)));
+      assert.equal(document.querySelectorAll(".cg-shapes line").length, 2,
+        "both the repertoire move and the game departure appear on the board");
+      await render(true);
+      deferFeedback = true;
+      await render(false);
       assert.equal(signals.length, 2, "the current result starts one of each optional read");
+      assert.equal([...document.querySelectorAll("button")].find(button => button.textContent === "Play shown move")?.disabled,
+        false, "optional reads do not gate a correction");
       await render(true);
       assert.ok(signals.every(signal => signal.aborted), "an invalidated Study card cancels both reads");
       await act(async () => deferred.resolve());
+      await act(() => new Promise(resolve => requestAnimationFrame(resolve)));
       assert.equal(document.querySelector('[alt="Only move"]'), null);
-      assert.equal(document.querySelector('.opening-game-move'), null);
+      assert.equal(document.querySelector('p.feedback'), null);
+      assert.equal(document.querySelectorAll(".cg-shapes line").length, 1, "the stale departure arrow is cleared");
       assert.equal(signals.length, 2, "the invalidated card does not start replacement reads");
     } finally {
       deferred.resolve();
