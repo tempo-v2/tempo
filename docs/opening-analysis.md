@@ -83,10 +83,13 @@ line edit checks the addressed saved route before comparing the proposal,
 then checks both old and proposed route positions in the writer before
 publishing a fresh edit. Offline import uses its separately locked entry point.
 
-Checking coverage transfers the profile, repertoire address and visible board
-route to Gaps. A separate user action authorizes the scan. The existing
-through-move input, report freshness and cancellation rules apply. A current
-gap draft stays intact if it exists before dispatch or changes during delivery.
+Checking coverage transfers the profile, repertoire address and locally entered
+board route to Gaps. Browse keeps saved-example playback in its guarded view.
+Library draft handoffs use locally entered moves. A separate user action
+authorizes the scan. The existing through-move input, report freshness and
+cancellation rules apply. A current base or linked-variant gap draft stays
+intact if it has edits before dispatch or changes during delivery. A variant
+receipt clears only the unchanged draft that submitted that exact command.
 
 Coverage can withhold a report page while retaining its addressed identity for
 receipt recovery. Gaps clears disclosed pages and selected gap evidence when the
