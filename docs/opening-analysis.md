@@ -6,7 +6,7 @@ Arrow keys step through the move list and a read-only replay board. Shift with e
 
 ## Position evidence and comparison
 
-The active board provides its canonical FEN and exact root and move prefix. Stockfish, Maia, repertoire similarity, rated Explorer and Masters have independent visible reads. Results use the applicable FEN, root and prefix, dataset and repertoire. Changing position aborts obsolete delivery and coalesces seeks for 110 ms before fetching. Hidden sources stop polling or requesting. Each source uses its existing server admission and deadline. Engine variations request two distinct legal roots through the same Stockfish companion, with its single physical slot and five-second deadline.
+The active board provides its canonical FEN and exact root and move prefix. Stockfish, Maia, repertoire similarity, rated Explorer and Masters have independent visible reads. Results use the applicable FEN, root and prefix, dataset and repertoire. All five sources start enabled for each visible analysis operation. Source controls apply to that operation. Browse restores the route, cursor, repertoire and orientation independently of the source controls. Changing position aborts obsolete delivery and coalesces seeks for 110 ms before fetching. Hidden sources stop polling or requesting. Each source uses its existing server admission and deadline. Engine variations request two distinct legal roots through the same Stockfish companion, with its single physical slot and five-second deadline.
 
 Opening comparison begins with the current repertoire. The comparison selector pages same-color repertoires using the current dataset. The explicit nearby request reads only one selected repertoire's published position snapshot. It uses the existing two-million-step SQL limit, 250 ms deadline, zero admission wait, one physical reader and 16,384-reply cap. It returns up to ten distinct positions ranked by the existing distance threshold and resolves only those positions and the current reply to published card versions. The lookup and its published reply addresses share one read transaction. An alternate repertoire uses a separate addressed lookup for the original published reply. Empty results and unavailable evidence leave the draft available.
 
@@ -32,54 +32,45 @@ A related edit can change the original draft's published revision. Keep the draf
 
 ## Repertoire decisions from the board
 
-Browse can enter analysis at an exact matching repertoire position. The saved
-continuations shown there are indexed route facts. The Replace action at the
-matched position prompts for a new legal move on the board or in the move table.
-The editor still resolves
-the canonical reply and asks for confirmation after the affected-line preview.
-The conflict lookup receives withheld positions from application composition
-in the same profile snapshot. It returns the same withheld result for any
-proposal at a protected learner position. Its editing witness ends at the
-addressed reply. Preview verifies disclosure for the addressed route before
-comparing replies and for all affected routes before returning impact.
+Browse can open analysis at an exact matching repertoire position. The Replace
+action prompts for a new legal move on the board or in the move table. The
+editor resolves the canonical reply and previews all affected routes before
+confirmation. After acceptance, the confirmed route can reopen Browse.
 
-The Library authorizes one addressed saved-lines page against the active
-Study disclosure facts in the same dataset snapshot. It refuses a page
-containing a protected move and accepts a continuation cursor only if its
-addressed line is still visible. Safe pages retain the 100-line limit and
-the existing cursor. A refusal drops cached rows and can be retried from
-the first page.
+Browse, its branch anchor and its conflict lookup use authoritative withheld
+positions supplied by application composition in the same read snapshot as
+the addressed catalog. Browse matches only the public prefix and omits saved
+replies, example routes and cursor data that would reveal a protected move.
+Paging examines at most one page plus one candidate and resumes at a public
+path boundary. Reusing a cursor checks its route against current disclosure
+facts. The branch anchor and conflict lookup return the same withheld result
+for any proposal through a protected position. An allowed editing witness ends
+at the addressed reply. Browse restores the user's own moves. It clears saved
+tapes and page results when the document hides and checks the current profile
+and disclosure again on return.
 
-For a foreground Save, preparation records one canonical position identity
-per submitted ply while interpreting the route, including lead-in moves.
-The writer resolves an accepted exact receipt first. For a fresh request,
-it intersects those positions with the withheld Study positions inside
-the Save transaction before comparing Catalog replies or writing. A
-protected Save leaves the active exercise and authored rows intact. Offline
-import retains its separately locked entry point.
+The Library checks its addressed page and cursor in the same dataset snapshot
+as the active Study disclosure facts. Safe pages retain the 100-line limit
+and the existing cursor. Hiding the document or receiving a withheld page clears
+the affected replay and editing witnesses. A Branch Here draft resumes when
+its saved prefix is confirmed again. Exact save journals remain available for
+receipt recovery.
 
-Direct line edits check the addressed saved route before comparing the
-proposed continuation. The writer checks the old and proposed positions
-again using the current Study disclosure facts before a fresh edit commits.
-Exact accepted receipts resolve before either disclosure check.
+Foreground Save preparation records the submitted route's legal position
+identities, including lead-in moves. The writer resolves an accepted exact
+receipt first. A fresh Save checks those identities against current Study
+facts within the write transaction before comparing catalog replies. A direct
+line edit checks the addressed saved route before comparing the proposal,
+then checks both old and proposed route positions in the writer before
+publishing a fresh edit. Offline import uses its separately locked entry point.
 
-After a replacement, the confirmed route can reopen the Browse workspace.
-Normal Browse reads check the current repertoire for that exact route. Checking
-coverage transfers the profile, repertoire address and visible board route to
-Gaps. Gaps scans only after a separate user action and uses its existing
-through-move input, request budget, report freshness and cancellation checks.
-A current gap draft stays intact if it exists before dispatch or changes
-during delivery. The Lichess action uses the same PGN export as Gaps.
+Checking coverage transfers the profile, repertoire address and visible board
+route to Gaps. A separate user action authorizes the scan. The existing
+through-move input, report freshness and cancellation rules apply. A current
+gap draft stays intact if it exists before dispatch or changes during delivery.
 
-
-Browse and positioned authoring share the active Study disclosure boundary.
-Application reads the authoritative withheld positions after confirming the
-profile, in the same read snapshot used to project published paths. Catalog
-compares only the supplied legal tape through the first protected position.
-Browse omits protected replies, examples whose routes cross that position,
-and their cursor data. Paged results inspect at most one page plus one
-candidate and resume at a public path boundary when skipping a protected
-subtree. A cursor acquired before a new protected exercise is checked again
-before reuse. Browser state retains the user's own moves while saved-example
-playback is fetched again under current disclosure authority. The branch anchor returns an explicit withheld outcome for any
-proposal played through the protected position.
+Coverage can withhold a report page while retaining its addressed identity for
+receipt recovery. Gap reviews and authoring previews check the legal positions
+of disclosed moves and examples, then recheck outgoing results after optional
+work. A save can resolve its accepted receipt while the current position is
+protected. Browse and Gaps use the same PGN link export for disclosed routes.
