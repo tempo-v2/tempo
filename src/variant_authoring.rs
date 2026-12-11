@@ -744,14 +744,14 @@ mod tests {
             route: route("1. d4 d5 2. c4 e6 3. Nc3")?,
         }, None)?;
         catalog::save_opening(&db, &catalog::OpeningInput {
-            name: "Italian".into(), color: "white".into(), start_at: 0,
-            route: route("1. e4 e5 2. Nf3 Nc6 3. Bc4")?,
+            name: "King's Indian".into(), color: "white".into(), start_at: 0,
+            route: route("1. d4 Nf6 2. c4 g6 3. Nc3")?,
         }, Some(&base))?;
         let variant = "removal-fixture";
         db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES(?1,?2,'white','Fixture')",
             (variant, &base))?;
         let hidden = route("1. d4 d5 2. c4 e6 3. Nf3")?;
-        let public = route("1. e4 e5 2. Nf3 Nc6 3. Bb5")?;
+        let public = route("1. d4 Nf6 2. c4 g6 3. Nf3")?;
         for candidate in [&hidden, &public] {
             let (line, _) = prepare_line(&db, &base, "white", variant, Line {
                 start_at: 4, route: candidate.clone(), replaces: true,
