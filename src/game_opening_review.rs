@@ -1,7 +1,7 @@
 //! A game review observes the first departure from one selected repertoire.
 use crate::{catalog, chess, db, game_feedback::Pair, games, optional_read::Unavailable};
 use anyhow::{Result, ensure};
-use pgn_reader::shakmaty::{Color, Position, san::SanPlus};
+use pgn_reader::shakmaty::{Chess, Color, Position, san::SanPlus};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -282,43 +282,86 @@ pub(crate) enum CoverageEncounter {
     },
 }
 
+const ARCHIVE_ANCHOR_PLIES: usize = 20;
+
+pub(crate) struct CoverageAnchor {
+    position: String,
+    learner: Color,
+    remaining: u64,
+}
+
+impl CoverageAnchor {
+    pub(crate) fn new(board: &Chess, learner: Color, horizon: u32) -> Result<Self> {
+        ensure!(
+            chess::within_learner_horizon(board, learner, horizon),
+            Unavailable
+        );
+        let remaining = 2 * u64::from(horizon - board.fullmoves().get())
+            + u64::from(learner == Color::Black)
+            - u64::from(board.turn() == Color::Black);
+        Ok(Self {
+            position: chess::position_id(board),
+            learner,
+            remaining,
+        })
+    }
+}
+
 /// Follow actual opponent moves and only the published learner replies after
-/// the anchor. Count an anchor on the final board without issuing a gap there.
+/// matching the canonical anchor within the archived opening prefix. The
+/// authored clock determines how many plies remain through the last decision.
 pub(crate) fn coverage_encounter<'a>(
     game: &crate::game_ir::Mainline,
-    learner: Color,
-    anchor: &str,
-    horizon: u32,
+    anchor: &CoverageAnchor,
     mut reply: impl FnMut(&str) -> CoverageReply<'a>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<CoverageEncounter> {
     let mut board = chess::position(game.start())?;
-    let mut reached = false;
+    let mut search_plies = ARCHIVE_ANCHOR_PLIES;
+    let mut remaining = None;
     let mut suffix = Vec::new();
     let mut traversed = Vec::new();
     let mut moves = game.moves();
     loop {
         ensure!(!stopped(), Unavailable);
-        if !chess::within_learner_horizon(&board, learner, horizon) {
+        let position = chess::position_id(&board);
+        if remaining.is_none() && position == anchor.position {
+            remaining = Some(anchor.remaining);
+        }
+        if remaining.is_none() && search_plies == 0 {
             break;
         }
-        let position = chess::position_id(&board);
-        reached |= position == anchor;
         let Some(played) = moves.next() else { break };
-        if reached {
-            if board.turn() == learner {
+        if let Some(plies) = &mut remaining {
+            if board.turn() == anchor.learner {
                 match reply(&position) {
-                    CoverageReply::Missing => return Ok(CoverageEncounter::Gap { position, suffix, traversed }),
+                    CoverageReply::Missing => {
+                        return Ok(CoverageEncounter::Gap {
+                            position,
+                            suffix,
+                            traversed,
+                        });
+                    }
                     CoverageReply::Authored(expected) if expected == played => {}
                     _ => break,
                 }
             }
+            if *plies == 0 {
+                break;
+            }
+            *plies -= 1;
             suffix.push(played.clone());
             traversed.push(position);
+        } else {
+            search_plies -= 1;
         }
         board.play_unchecked(chess::parse_move(&board, &played)?);
     }
-    Ok(if reached { CoverageEncounter::Reached } else { CoverageEncounter::OutsideScope })
+    Ok(if remaining.is_some() {
+        CoverageEncounter::Reached
+    } else {
+        CoverageEncounter::OutsideScope
+    })
 }
 
 pub(crate) struct OpeningObservation {

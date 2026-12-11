@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 case "${1:-develop}" in
   develop)
     time cargo test --locked --bin tempo repertoire_similarity::tests
-    time cargo test --locked --bin tempo coverage::priority::tests
+    time cargo test --locked --bin tempo coverage::priority::tests -- --test-threads=1
     time cargo test --locked -p tempo-stockfish-analysis --bin tempo-tactic-worker --test contract
     time npm --prefix ui test
     ;;
@@ -277,6 +277,8 @@ case "${1:-develop}" in
     check_boundary coverage::priority::tests::archives_ending_at_the_authored_anchor_add_exposure_without_a_gap
     check_boundary coverage::priority::tests::authored_starts_through_learner_deviations_keep_independent_archive_scopes
     check_boundary coverage::priority::tests::archive_scopes_include_the_tenth_learner_decision_for_either_color
+    check_boundary coverage::priority::tests::archive_horizon_uses_the_authored_clock_at_the_matching_position
+    check_boundary coverage::priority::tests::retained_priority_horizon_rejects_fresh_use_and_replays_an_accepted_save
     check_boundary coverage::priority::tests::preparation_keeps_the_last_head_when_an_active_scope_loses_both_sources
     check_boundary coverage::priority::tests::ranked_list_and_inspection_withhold_evidence_from_any_contributing_route
     check_boundary coverage::priority::tests::transposed_archive_and_model_witnesses_withhold_the_combined_gap

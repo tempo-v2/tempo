@@ -16,7 +16,7 @@ use std::{
 use crate::chess::Route;
 use crate::{
     chess,
-    game_opening_review::{self, CoverageEncounter, CoverageReply},
+    game_opening_review::{self, CoverageAnchor, CoverageEncounter, CoverageReply},
 };
 
 const MAIA_PRIOR_GAMES: f64 = 20.0;
@@ -25,6 +25,7 @@ const MAX_SCOPES: usize = 128;
 const MAX_ROWS: usize = 32_768;
 // Games supplies at most 16 archive addresses per page.
 const MAX_ARCHIVE_PAGES: usize = 8_192;
+const ARCHIVE_INPUT_VERSION: &str = "authored-horizon-v1";
 const MAX_ARCHIVE_PROOF_STEPS: usize = 262_144;
 const MAX_ROW_PROOF_POSITIONS: usize = 128;
 const MAX_PREPARATION_PROOF_POSITIONS: usize = 131_072;
@@ -38,6 +39,7 @@ struct Basis {
     day: String,
     openings: i64,
     archive: i64,
+    archive_input: &'static str,
     model: &'static str,
     forecast_input: &'static str,
 }
@@ -48,6 +50,7 @@ fn basis(db: &Connection) -> Result<Basis> {
         day: chrono::Local::now().date_naive().to_string(),
         openings: crate::opening_book::revision(db)?,
         archive: games::coverage_archive_revision(db)?,
+        archive_input: ARCHIVE_INPUT_VERSION,
         model: super::CURRENT_MODEL,
         forecast_input: super::FORECAST_INPUT_VERSION,
     })
@@ -216,7 +219,6 @@ fn game_counts(
         1000,
         Some(move || Instant::now() >= deadline || *db_shutdown.borrow()),
     );
-    let anchor = chess::position_id(&chess::board_at(&scan.route, scan.route.moves.len())?);
     let last_day = chrono::NaiveDate::parse_from_str(&captured.day, "%Y-%m-%d")?;
     let floor = (last_day - chrono::Days::new(29)).to_string();
     let learner = if scan.color == "white" {
@@ -224,6 +226,9 @@ fn game_counts(
     } else {
         Color::Black
     };
+    let anchor = CoverageAnchor::new(
+        &chess::board_at(&scan.route, scan.route.moves.len())?, learner, scan.through,
+    )?;
     let (replies, through) = {
         let tx = db.transaction()?;
         ensure!(basis(&tx)? == *captured, catalog::Stale);
@@ -262,9 +267,7 @@ fn game_counts(
             counts.observe(
                 row.id,
                 &game,
-                color,
                 &anchor,
-                scan.through,
                 &replies,
                 &stopped,
             )?;
@@ -311,17 +314,13 @@ impl GameCounts {
         &mut self,
         game_id: String,
         game: &crate::game_ir::Mainline,
-        learner: pgn_reader::shakmaty::Color,
-        anchor: &str,
-        horizon: u32,
+        anchor: &CoverageAnchor,
         replies: &BTreeMap<String, Option<String>>,
         stopped: &dyn Fn() -> bool,
     ) -> Result<()> {
         let occurrence = game_opening_review::coverage_encounter(
             game,
-            learner,
             anchor,
-            horizon,
             |position| match replies.get(position) {
                 None => CoverageReply::Missing,
                 Some(Some(reply)) => CoverageReply::Authored(reply),
@@ -742,9 +741,11 @@ fn selected_owner(
             catalog::Stale
         );
     }
-    let fen = chess::fen(&chess::board_at(&owner.lead_in, owner.lead_in.moves.len())?);
+    let board = chess::board_at(&owner.lead_in, owner.lead_in.moves.len())?;
     ensure!(
-        chess::position_id(&chess::position(&fen)?) == row.position,
+        chess::color_name(board.turn()) == row.color
+            && chess::within_learner_horizon(&board, board.turn(), HORIZON)
+            && chess::position_id(&board) == row.position,
         catalog::Stale
     );
     ensure!(
@@ -762,7 +763,7 @@ fn selected_owner(
         },
         revision,
         super::Gap {
-            fen,
+            fen: chess::fen(&board),
             variant_owned: false,
             moves: vec![],
             alternate_routes: vec![],
@@ -870,6 +871,7 @@ pub(crate) async fn list(
         let usable = head.filter(|(_, prepared_basis, _, _)| {
             serde_json::from_str::<Value>(prepared_basis).is_ok_and(|stored| {
                 stored["forecast_input"] == super::FORECAST_INPUT_VERSION
+                    && stored["archive_input"] == ARCHIVE_INPUT_VERSION
             })
         });
         let Some((generation, prepared_basis, summary, total)) = usable else {
@@ -1534,6 +1536,166 @@ mod tests {
     }
 
     #[test]
+    fn archive_horizon_uses_the_authored_clock_at_the_matching_position() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("authored-horizon.sqlite");
+        let db = Database::init(&path)?;
+        let today = chrono::Local::now().date_naive();
+        archive(&db, "Opponent", "1. e4 c5 2. Nf3", today)?;
+        let archive_pgn = format!(
+            "[White \"Learner\"]\n[Black \"Clock-shifted opponent\"]\n[Date \"{}\"]\n[Result \"1-0\"]\n[SetUp \"1\"]\n[FEN \"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 40\"]\n\n40. e4 c5 41. Nf3 1-0",
+            today.format("%Y.%m.%d"),
+        );
+        let shifted = games::archive_game(
+            chess::parse_pgn(&archive_pgn, false, 1)?.remove(0)?,
+            "Learner",
+        )?;
+        assert!(matches!(
+            games::accept_game(&db, &shifted)?,
+            games::Acceptance::Added(_)
+        ));
+        let mut repertoires = Vec::new();
+        for fullmove in [9, 10] {
+            let route = Route {
+                fen: format!("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 {fullmove}"),
+                moves: vec!["e2e4".into()],
+            };
+            let repertoire = catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: format!("White from {fullmove}"),
+                    color: "white".into(),
+                    start_at: 0,
+                    route,
+                },
+                None,
+            )?;
+            repertoires.push(repertoire);
+        }
+        let captured = basis(&db)?;
+        let prepared = scopes(&db, &captured.dataset, &|| false)?;
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        for (repertoire, (fullmove, expected_gaps)) in
+            repertoires.into_iter().zip([(9, 1), (10, 0)])
+        {
+            let scan = &prepared
+                .iter()
+                .find(|scope| scope.scan.repertoire == repertoire)
+                .unwrap()
+                .scan;
+            assert_eq!(chess::board_at(&scan.route, 0)?.fullmoves().get(), fullmove);
+            let mut archive_pages = MAX_ARCHIVE_PAGES;
+            let counts = game_counts(
+                &path,
+                scan,
+                &captured,
+                Instant::now() + Duration::from_secs(5),
+                &shutdown,
+                &mut archive_pages,
+            )?;
+            assert_eq!(counts.reached_anchor, 2, "authored fullmove {fullmove}");
+            assert_eq!(
+                counts.by_position.len(),
+                expected_gaps,
+                "authored fullmove {fullmove}"
+            );
+            if let Some(gap) = counts.by_position.values().next() {
+                assert_eq!(gap.suffix, ["e2e4", "c7c5"]);
+                assert_eq!(gap.encounters.len(), 2);
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_priority_horizon_rejects_fresh_use_and_replays_an_accepted_save() -> Result<()>
+    {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("retained-horizon.sqlite");
+        let db = Database::init(&path)?;
+        let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 10";
+        let root = Route {
+            fen: fen.into(),
+            moves: vec!["e2e4".into()],
+        };
+        let repertoire = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "White from ten".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: root.clone(),
+            },
+            None,
+        )?;
+        let mut lead_in = root;
+        lead_in.moves.push("c7c5".into());
+        let position = chess::position_id(&chess::board_at(&lead_in, 2)?);
+        let row = rank(vec![ScopeGap {
+            position,
+            repertoire: repertoire.clone(),
+            color: "white".into(),
+            scope: "old".into(),
+            reply_revision: super::super::revision(&db, &repertoire)?,
+            anchor_plies: 0,
+            anchor_line: repertoire.clone(),
+            lead_in,
+            proof: Some(BTreeSet::new()),
+            maia: None,
+            games: GameEvidence::Complete {
+                reached_anchor: 1,
+                encounters: BTreeSet::from(["one".into()]),
+            },
+        }])?
+        .pop()
+        .unwrap();
+        db.execute("INSERT INTO priority_gap_stage(generation,next_ordinal,published) VALUES('retained',1,1)", [])?;
+        db.execute(
+            "INSERT INTO priority_gap_row VALUES('retained',0,?1)",
+            [serde_json::to_string(&row)?],
+        )?;
+        let dataset = db::dataset(&db)?;
+        let draft = json!({"report":"retained","gap":0,"priority_repertoire":repertoire,
+            "pgn":format!("[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n10. e4 c5 11. Nf3 *")});
+        let command = chess::id(&[
+            "gap-save-v1",
+            &serde_json::to_string(&serde_json::from_value::<crate::gap_edit::Draft>(
+                draft.clone(),
+            )?)?,
+        ]);
+        let receipt = json!({"command":command,"lines":["accepted line"]});
+        crate::opening_replacement::record_receipt(&db, &command, &receipt)?;
+        let writer = writer::Writer::start(Database::open(&path)?, None)?;
+        let mut fresh = Vec::new();
+        fresh.push(matches!(inspect(path.clone(), Address {
+            dataset: dataset.clone(), generation: "retained".into(), ordinal: 0, repertoire: repertoire.clone(),
+        }, |_| Ok(vec![])).await, Err(error) if error.0.is::<catalog::Stale>()));
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        fresh.push(
+            matches!(crate::gap_edit::preview(path.clone(), slots.clone(), stop,
+            serde_json::from_value(draft.clone())?, |_| Ok(vec![])).await,
+            Err(error) if error.0.is::<catalog::Stale>()),
+        );
+        let replay = crate::gap_edit::save(
+            path,
+            writer,
+            slots,
+            serde_json::from_value(json!({"dataset":dataset,"command":command,"draft":draft}))?,
+            |_| Ok(vec![]),
+        )
+        .await
+        .map_err(|error| error.0)?;
+        assert_eq!(replay.0, receipt);
+        assert_eq!(
+            fresh,
+            [true, true],
+            "retained inspect and preview must each be stale"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn archive_scopes_include_the_tenth_learner_decision_for_either_color() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("horizon.sqlite");
@@ -1680,14 +1842,16 @@ mod tests {
         }
 
         let current_basis: String = db.query_row("SELECT basis FROM priority_gap_head WHERE singleton=1", [], |row| row.get(0))?;
-        let mut old_basis: Value = serde_json::from_str(&current_basis)?;
-        old_basis.as_object_mut().unwrap().remove("forecast_input");
-        db.execute("UPDATE priority_gap_head SET basis=?1 WHERE singleton=1", [old_basis.to_string()])?;
-        let response = page().await.map_err(|error| error.0)?;
-        let old: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await?)?;
-        assert_eq!(old["status"], "unavailable");
-        assert!(old.get("gaps").is_none());
-        assert_eq!(published_gap(&db, &generation, 0)?.position, original.position);
+        for missing in ["forecast_input", "archive_input"] {
+            let mut old_basis: Value = serde_json::from_str(&current_basis)?;
+            old_basis.as_object_mut().unwrap().remove(missing);
+            db.execute("UPDATE priority_gap_head SET basis=?1 WHERE singleton=1", [old_basis.to_string()])?;
+            let response = page().await.map_err(|error| error.0)?;
+            let old: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await?)?;
+            assert_eq!(old["status"], "unavailable");
+            assert!(old.get("gaps").is_none());
+            assert_eq!(published_gap(&db, &generation, 0)?.position, original.position);
+        }
         db.execute("UPDATE priority_gap_head SET basis=?1 WHERE singleton=1", [current_basis])?;
 
         db.execute("UPDATE games SET game_ir=X'0000000000000000'", [])?;
