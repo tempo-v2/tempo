@@ -1673,6 +1673,7 @@ pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
 }
 
 /// Save a validated authored import and return the catalog row in the same transaction.
+#[cfg(test)]
 pub fn apply_authored_tactic(
     db: &rusqlite::Transaction<'_>,
     plan: &TacticPlan,
