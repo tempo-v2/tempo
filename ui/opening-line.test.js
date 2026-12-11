@@ -153,6 +153,13 @@ test("mounted Study delivers the same opening commands and effects for every tit
     assert.equal(button(name)?.closest("dialog"), document.querySelector("dialog[open]"), name);
     await act(async () => click(name));
   }
+  function assertDepartedActions(other = []) {
+    assert.ok(document.querySelector("dialog[open]"), "the accepted Leave preserves the open menu");
+    for (const name of ["Bury", "Mark", "Edit", ...other]) {
+      assert.equal(button(name)?.disabled, true, `${name} stays disabled after Leave was accepted`);
+    }
+    assert.equal(document.querySelector('[aria-label="Interactive chessboard"]').getAttribute("aria-disabled"), "true");
+  }
   function assertQuietScreen() {
     const detail = document.querySelector(".study-detail");
     assert.equal(detail.lastElementChild, detail.querySelector(".study-context"));
@@ -184,25 +191,23 @@ test("mounted Study delivers the same opening commands and effects for every tit
     return armTimer(callback, holdFocusRetry && delay === 100 ? 300 : delay === 3000 || delay === 5000 ? 25 : delay, ...args);
   });
   try {
-    for (const { miss, nudge } of [{}, { miss: true }, { nudge: true }]) {
+    const titles = [() => "Italian opening", revision => revision === 6 ? "Before rename" : "After rename", () => undefined];
+    for (const { miss, nudge, earlyLeave } of [{}, { miss: true }, { nudge: true }, { earlyLeave: true }]) {
       let baseline;
-      for (const title of [
-        () => "Italian opening",
-        revision => revision === 6 ? "Before rename" : "After rename",
-        () => undefined,
-      ]) {
+      for (const title of earlyLeave ? titles.slice(0, 1) : titles) {
         desktop = title(6) !== undefined;
         const module = { exports: {} };
         new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
         const { Study, Notifications, ToastOutlet } = module.exports;
         const label = title(6) ? "Italian repertoire" : null;
-        const { initial, steps } = italianCommands(title, miss, nudge, label);
+        const { initial, steps: lineSteps } = italianCommands(title, miss, nudge, label);
+        const steps = earlyLeave ? [[{ kind: "leave" }, null]] : lineSteps;
         let current = initial;
         const trace = { commands: [], posted: [], next: [], saved: [], resolved: [], effects: [] };
         let notesReads = 0;
-        const probeMenu = !miss && !nudge && title(6) === "Italian opening";
+        const probeMenu = !miss && !nudge && !earlyLeave && title(6) === "Italian opening";
         const playReply = probeMenu ? Promise.withResolvers() : null;
-        const leaveReply = probeMenu ? Promise.withResolvers() : null;
+        const leaveReply = probeMenu || earlyLeave ? Promise.withResolvers() : null;
         const nextReply = probeMenu ? Promise.withResolvers() : null;
         let lostReviewReceipt;
         let malformedAdvanceReceipt;
@@ -294,13 +299,28 @@ test("mounted Study delivers the same opening commands and effects for every tit
         try {
           const sounds = { play() {}, cancel() {} };
           await act(async () => root.render(createElement(Notifications, null,
-            createElement(Study, { sounds, playbackDelayMs: 0 }), createElement(ToastOutlet, { surface: "page" }))));
+            createElement(Study, { sounds, playbackDelayMs: 0, onEditCard: () => assert.fail("unexpected editor") }),
+            createElement(ToastOutlet, { surface: "page" }))));
           await until(() => button("Reveal answer") &&
             document.querySelector(".study-queue-summary").textContent.includes("1 review"),
           "blind c3 review and aggregate counts arrive");
           assertQuietScreen();
           assertNoActiveCount();
           assert.equal(menuTrigger().closest(".floating-actions").getAttribute("data-side"), desktop ? "right" : null);
+          if (earlyLeave) {
+            await clickAction("Leave line");
+            await until(() => trace.posted.length === 1, "manual Leave is in flight");
+            await openMenu();
+            await act(async () => leaveReply.resolve());
+            await until(() => globalThis.openingJournal.leave, "the blind prompt's Leave settles with the menu open");
+            assertDepartedActions(["Reveal answer", "Leave line"]);
+            assert.equal(trace.next.length, 0);
+            assert.deepEqual(trace.effects, []);
+            await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
+            await until(() => button("Retry next card"), "manual Leave leads to Next-only recovery");
+            assert.equal(trace.posted.length, 1);
+            continue;
+          }
           if (miss) {
             await clickAction("Reveal answer");
             await until(() => button("Retry") || button("Play shown move"), "uncertain answer can recover");
@@ -371,6 +391,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
             await openMenu();
             await act(async () => leaveReply.resolve());
             await until(() => globalThis.openingJournal.leave, "Leave settles while the menu is open");
+            assertDepartedActions();
+            assert.equal(notesReads, 1, "the departed opening result starts no new card note reads");
             assert.equal(trace.next.length, 0, "a settled Leave cannot select while the menu is open");
             await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
           }
@@ -393,6 +415,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           if (nextReply) {
             await until(() => trace.next.length === 2, "the retried Next is in flight");
             await openMenu();
+            assertDepartedActions();
             await act(async () => nextReply.resolve());
             await until(() => !document.querySelector("dialog[open]"), "leaving the opening exercise dismisses the menu");
           }

@@ -1213,7 +1213,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const tacticFeedback = useGameTacticFeedback(card, !studyCovered && !staleDataset);
   const moveGlyphs = useMoveGlyphs("study", card?.dataset, card?.attempt, 0,
     card?.activity_mode === "single_answer" && Boolean(card.result) && !studyCovered && !staleDataset);
-  const cardFeedback = useCardFeedback(card, !overlayOpen && (!opening || actionMenuOpen && !studyCovered && !staleDataset));
+  const leaving = queuedNext?.leave;
+  // The accepted Leave ends the run even when the menu holds Next and the
+  // previous board still fills the Study viewport.
+  const openingDeparted = opening && leaving?.dataset === card.dataset && leaving.run === opening.run;
+  const openingBlocked = pending || openingDeparted || Boolean(staleDataset || error);
+  const cardFeedback = useCardFeedback(card, !overlayOpen && (!opening || actionMenuOpen && !studyCovered && !openingBlocked));
   const annotations = cardFeedback && <CardAnnotations
     key={cardFeedback.target.version} annotation={cardFeedback} />;
   const cardActions = unavailable => {
@@ -1335,7 +1340,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   </ExerciseLayout>);
   if (opening) return withNote(<>
     <OpeningLineBoard key={`${card.dataset}/${opening.run}`} card={card} heading={heading} sounds={sounds}
-      blocked={pending || Boolean(staleDataset || error)} overlay={studyCovered} nextButton={nextButton}
+      blocked={openingBlocked} overlay={studyCovered} nextButton={nextButton}
       actionsOpen={actionMenuOpen} playbackDelayMs={playbackDelayMs} cardActions={cardActions}
       send={action => run(() => applyOpeningAction(card, action))} />
     {(error || failedMark || recoveryError) && <ActionMenuSlot group="exercise">{continuationError}{savedCommandRecovery}</ActionMenuSlot>}
