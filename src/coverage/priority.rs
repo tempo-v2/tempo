@@ -173,7 +173,7 @@ impl RankedGap {
     fn public(&self) -> Value {
         json!({"position":self.position,"color":self.color,"score":self.score,"maia":self.maia,
             "encounters":self.encounters,"reached_anchor":self.reached_anchor,"distinct_games":self.distinct_games,
-            "provisional":self.provisional,"combined":true,"route":self.route,"destination":self.destination,"destinations":self.destinations})
+            "provisional":self.provisional,"route":self.route,"destination":self.destination,"destinations":self.destinations})
     }
 }
 
@@ -603,7 +603,6 @@ pub(crate) struct Address {
     dataset: String,
     generation: String,
     ordinal: usize,
-    repertoire: String,
 }
 
 fn row_withheld(
@@ -631,20 +630,32 @@ pub(crate) async fn inspect(
     address: Address,
     withheld: super::WithheldPositions,
 ) -> ViewResult {
-    optional_read::read_until(optional_read::Reader::CoverageGaps, path, move |db, stopped| {
-        let tx = db.transaction()?;
-        db::check_dataset(&tx, &address.dataset)?;
-        let gap = published_gap(&tx, &address.generation, address.ordinal)?;
-        let protected = withheld(&tx)?;
-        let check = || { ensure!(!stopped(), optional_read::Unavailable); Ok(()) };
-        if row_withheld(&gap, &protected, &check)? {
-            return Ok(json!({"status":"withheld"}));
-        }
-        let route = gap.route.ok_or(catalog::Stale)?;
-        Ok(json!({"status":"ready","route":route,"color":gap.color,"position":gap.position,
+    optional_read::read_until(
+        optional_read::Reader::CoverageGaps,
+        path,
+        move |db, stopped| {
+            let tx = db.transaction()?;
+            db::check_dataset(&tx, &address.dataset)?;
+            let gap = published_gap(&tx, &address.generation, address.ordinal)?;
+            let protected = withheld(&tx)?;
+            let check = || {
+                ensure!(!stopped(), optional_read::Unavailable);
+                Ok(())
+            };
+            if row_withheld(&gap, &protected, &check)? {
+                return Ok(json!({"status":"withheld"}));
+            }
+            let route = gap.route.ok_or(catalog::Stale)?;
+            Ok(
+                json!({"status":"ready","route":route,"color":gap.color,"position":gap.position,
             "disclosure_basis":crate::opening_disclosure::basis(&protected),
-            "dataset":address.dataset,"generation":address.generation,"ordinal":address.ordinal,"repertoire":address.repertoire}))
-    }).await.map(crate::json_view::json_view).map_err(ApiError)
+            "dataset":address.dataset,"generation":address.generation,"ordinal":address.ordinal}),
+            )
+        },
+    )
+    .await
+    .map(crate::json_view::json_view)
+    .map_err(ApiError)
 }
 
 pub(crate) async fn list(
@@ -877,7 +888,7 @@ mod tests {
         let writer = writer::Writer::start(Database::open(&path)?, None)?;
         let mut fresh = Vec::new();
         fresh.push(matches!(inspect(path.clone(), Address {
-            dataset: dataset.clone(), generation: "retained".into(), ordinal: 0, repertoire: repertoire.clone(),
+            dataset: dataset.clone(), generation: "retained".into(), ordinal: 0,
         }, |_| Ok(vec![])).await, Err(error) if error.0.is::<catalog::Stale>()));
         let (stop, _) = tokio::sync::watch::channel(false);
         let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
@@ -947,7 +958,7 @@ mod tests {
             )
         };
         save_opening("Knight opening", "1. Nf3 d5 2. d4")?;
-        let second = save_opening("Queen's pawn", "1. d4 Nf6 2. Nf3")?;
+        save_opening("Queen's pawn", "1. d4 Nf6 2. Nf3")?;
         save_opening("Sicilian", "1. e4 c5 2. Nc3")?;
         let route_a = chess::parse_gap_pgn("1. Nf3 d5 2. d4 Nf6")?.main;
         let route_b = chess::parse_gap_pgn("1. d4 Nf6 2. Nf3 d5")?.main;
@@ -1004,7 +1015,6 @@ mod tests {
             dataset: captured.dataset.clone(),
             generation: "snapshot".into(),
             ordinal: 0,
-            repertoire: second.clone(),
         };
         let open = body(list(path.clone(), page(0), unprotected).await).await?;
         assert_eq!(open["gaps"][0]["destinations"], json!([0, 1]));

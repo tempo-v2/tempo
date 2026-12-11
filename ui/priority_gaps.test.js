@@ -42,14 +42,17 @@ async function mountPriorityGaps(t, { list, inspect, preview, save, exclusions, 
   const denial = { current: null };
   const render = () => root.render(createElement(module.exports.OpeningGaps, { onDurableDenial: denial }));
   const fen = new Chess().fen();
-  const gap = (position, moves, books) => ({
-    position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4, ranking_repertoire: books[0],
-    owners: books.map(repertoire => ({ repertoire, lead_in: { fen, moves } })),
+  const gap = (position, moves, destinations) => ({
+    position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4,
+    destinations, route: { fen, moves },
   });
   const fixture = {
     status: "ready", dataset: "profile", generation: "current", disclosure_basis: "private-basis", input_version: 1, total: 2,
-    gaps: [gap("sicilian", ["e2e4", "c7c5"], ["a", "b"]), gap("queen", ["d2d4", "d7d5"], ["b"])],
-    summary: [{ repertoire: "a", name: "Italian" }, { repertoire: "b", name: "My White book" }],
+    gaps: [gap("sicilian", ["e2e4", "c7c5"], [0, 1]), gap("queen", ["d2d4", "d7d5"], [1])],
+    summary: [{ color: "white", targets: [
+      { id: "a", name: "Italian", base: "a", variant: false },
+      { id: "b", name: "My White book", base: "b", variant: false },
+    ] }],
   };
   const inspected = [];
   t.mock.method(globalThis, "fetch", async (path, request) => {
@@ -61,11 +64,10 @@ async function mountPriorityGaps(t, { list, inspect, preview, save, exclusions, 
       case "/api/coverage/priority": return body ? reply({ status: "preparing" }) : list(fixture, url, request.signal);
       case "/api/coverage/priority/gap": {
         const index = Number(url.searchParams.get("ordinal"));
-        const repertoire = url.searchParams.get("repertoire");
-        inspected.push([index, repertoire]);
+        inspected.push(index);
         const row = fixture.gaps[index];
-        return inspect?.(index, repertoire) ?? reply({ status: "ready", position: row.position, repertoire,
-          route: row.owners.find(owner => owner.repertoire === repertoire).lead_in,
+        return inspect?.(index) ?? reply({ status: "ready", position: row.position,
+          route: row.route,
           color: row.color, disclosure_basis: fixture.disclosure_basis });
       }
       case "/api/openings/engine-moves": return reply(analysis.engine?.(body) ?? { status: "unavailable" });
@@ -140,7 +142,7 @@ test("the board uses the similarity owner's distance limit and requests complete
       },
     },
   });
-  assert.match(screen.document.body.textContent, /Ranked using Italian/);
+  assert.match(screen.document.body.textContent, /White · Maia 10%/);
   await screen.click(/^e4 c5$/);
   await screen.waitFor(/^Confirm Nf3 and next$/);
   await screen.until(() => ratedRequest, "complete rated request");
@@ -151,32 +153,17 @@ test("the board uses the similarity owner's distance limit and requests complete
   assert.match(screen.document.body.textContent, /Most played move in Masters games/);
 });
 
-test("a stale addressed destination leaves another repertoire available on the same gap", async t => {
-  const stale = "The selected gap is no longer open in this repertoire.";
-  const screen = await mountPriorityGaps(t, {
-    list: fixture => Response.json(fixture),
-    inspect: (index, repertoire) => {
-      if (index === 0 && repertoire === "b") return Response.json({ code: "stale_gap", error: stale }, { status: 409 });
-    },
-  });
-
+test("choosing a different save destination preserves the authorized board", async t => {
+  const screen = await mountPriorityGaps(t, { list: fixture => Response.json(fixture) });
   await screen.click(/^e4 c5$/);
   await screen.waitFor(/^Confirm Nf3 and next$/);
   await screen.chooseOwner("b");
   assert.match(screen.document.body.textContent, /Gap 1 of 2/);
-  assert.equal(screen.document.querySelector('[role="alert"]').textContent, stale);
-  assert.deepEqual(screen.inspected, [[0, "a"], [0, "b"]]);
-  assert.equal(screen.document.querySelector("select").disabled, false);
-  assert.equal(screen.button(/^Back to list$/).disabled, false);
-  assert.equal(screen.button(/^Skip$/).disabled, false);
-  assert.equal(screen.button(/^Confirm Nf3 and next$/), undefined);
-
-  await screen.chooseOwner("a");
   assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, false);
-  assert.equal(screen.document.querySelector('[role="alert"]'), null);
-  assert.deepEqual(screen.inspected, [[0, "a"], [0, "b"], [0, "a"]]);
+  assert.deepEqual(screen.inspected, [0]);
   await screen.click(/^Skip$/);
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+  assert.deepEqual(screen.inspected, [0, 1]);
   await screen.click(/^Back to list$/);
   assert.ok(screen.button(/^e4 c5$/));
 });
@@ -225,7 +212,7 @@ test("an exact save receipt advances across a page while the routine first-page 
   assert.equal(saves.length, 2);
   assert.equal(saves[0], saves[1]);
   assert.deepEqual(appended, [["1", "current", true]]);
-  assert.deepEqual(screen.inspected.at(-1), [1, "b"]);
+  assert.deepEqual(screen.inspected.at(-1), 1);
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
   await act(async () => poll.resolve({ ...screen.fixture, disclosure_basis: "obsolete" }));
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
@@ -253,7 +240,7 @@ for (const code of ["stale_gap", "opening_reply_conflict"]) {
     await screen.click(/^Confirm Nf3 and next$/);
     assert.equal(screen.document.querySelector('[role="alert"]').textContent, rejection);
     assert.match(screen.document.body.textContent, /Gap 1 of 2/);
-    assert.deepEqual(screen.inspected, [[0, "a"], [0, "b"]]);
+    assert.deepEqual(screen.inspected, [0]);
     assert.equal(screen.journal.has(priorityStorage + ".save"), false);
     assert.equal(screen.journal.has(priorityStorage + ".saved"), false);
     const destinations = screen.document.querySelector("select");
@@ -394,7 +381,7 @@ test("a newly prepared generation can show a previously saved position and owner
   let generation = "current";
   const screen = await mountPriorityGaps(t, {
     list: fixture => Response.json({ ...fixture, generation, total: 1,
-      gaps: [{ ...fixture.gaps[0], owners: fixture.gaps[0].owners.slice(1) }] }),
+      gaps: [{ ...fixture.gaps[0], destinations: [1] }] }),
     preview: () => Response.json(previewResult),
     save: () => Response.json(saveReceipt),
   });
@@ -421,9 +408,9 @@ test("combined coverage shows both sides and an outside move survives a lost rec
     list: fixture => Response.json({ ...fixture, exclusion_revision: 0, summary: [
       side("white", [{ id: "a", name: "Italian", base: "a", variant: false }]),
       side("black", [{ id: "slav", name: "Slav", base: "slav", variant: false }]),
-    ], gaps: fixture.gaps.map(({ owners, ranking_repertoire, ...row }) => ({ ...row, combined: true, route: owners[0].lead_in, destinations: [0] })) }),
-    inspect: (index, repertoire) => Response.json({
-      status: "ready", position: index === 0 ? "sicilian" : "queen", repertoire,
+    ], gaps: fixture.gaps.map(row => ({ ...row, destinations: [0] })) }),
+    inspect: index => Response.json({
+      status: "ready", position: index === 0 ? "sicilian" : "queen",
       route: { fen, moves: index === 0 ? ["e2e4", "c7c5"] : ["d2d4", "d7d5"] },
       color: "white", disclosure_basis: "private-basis",
     }),

@@ -165,30 +165,30 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
     }, 1800, { refreshOnReturn: true });
   }, [dataset, refresh]);
 
-  function openOwners(snapshot, row, settled = closed) {
-    const saved = settled?.generation === snapshot.generation ? settled.rows[row.position] : undefined;
-    if (row.combined && saved?.includes("*")) return [];
-    if (row.combined) return snapshot.summary.find(side => side.color === row.color)?.targets
-      ?.filter((_, index) => !row.destinations || row.destinations.includes(index))
-      .map(target => ({ ...target, repertoire: target.id })) ?? [];
-    return row.owners?.filter(entry => !saved?.includes(entry.repertoire)) ?? [];
+  function visibleRow(snapshot, row, settled = closed) {
+    return !row.withheld && !(settled?.generation === snapshot.generation && settled.positions.has(row.position));
+  }
+
+  function openOwners(snapshot, row) {
+    return snapshot.summary.find(side => side.color === row.color)?.targets
+      .filter((_, index) => row.destinations.includes(index)) ?? [];
   }
 
   function open(snapshot, index, settled = closed) {
     if (document.hidden || latest.current?.disclosure_basis !== snapshot.disclosure_basis) return;
     const row = snapshot.gaps[index];
-    const options = openOwners(snapshot, row, settled);
-    if (!options.length && !row.combined) return;
+    if (!visibleRow(snapshot, row, settled)) return;
+    const options = openOwners(snapshot, row);
     preview.current?.abort();
     setError("");
     setActive({ snapshot, index, row });
-    setOwner(options.find(option => option.repertoire === row.destination)?.repertoire
-      ?? (options.length === 1 ? options[0].repertoire : ""));
+    setOwner(options.find(option => option.id === row.destination)?.id
+      ?? (options.length === 1 ? options[0].id : ""));
   }
   useEffect(() => {
-    if (!active?.row.combined || !view?.gaps || view.generation === active.snapshot.generation ||
+    if (!active || !view?.gaps || view.generation === active.snapshot.generation ||
         pending || pendingMark || busy || document.hidden) return;
-    const visible = row => row.combined && !row.withheld;
+    const visible = row => visibleRow(view, row);
     const same = view.gaps.findIndex(row => visible(row) && row.color === active.row.color && row.position === active.row.position);
     const index = same < 0 ? view.gaps.findIndex(visible) : same;
     if (index < 0) returnToList();
@@ -198,9 +198,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
   function next(current, direction = 1, settled = closed) {
     if (document.hidden || append.current) return;
     for (let index = current.index + direction; index >= 0 && index < current.snapshot.gaps.length; index += direction) {
-      const row = current.snapshot.gaps[index];
-      const resolved = settled?.generation === current.snapshot.generation && settled.rows[row.position]?.includes("*");
-      if (!resolved && (row.combined || openOwners(current.snapshot, row, settled).length)) {
+      if (visibleRow(current.snapshot, current.snapshot.gaps[index], settled)) {
         open(current.snapshot, index, settled);
         return;
       }
@@ -255,11 +253,11 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
     return command.draft.address ?? command.draft;
   }
 
-  function closeGap(current, destination, revision) {
-    const key = current.row.position;
+  function closeGap(current, revision) {
     const generation = current.snapshot.generation;
-    const rows = closed?.generation === generation ? closed.rows : {};
-    const settled = { generation, rows: { ...rows, [key]: [...(rows[key] ?? []), destination] } };
+    const positions = new Set(closed?.generation === generation ? closed.positions : []);
+    positions.add(current.row.position);
+    const settled = { generation, positions };
     setClosed(settled);
     if (revision === authorization.current && !document.hidden &&
         latest.current?.disclosure_basis === current.snapshot.disclosure_basis) next(current, 1, settled);
@@ -292,7 +290,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
     }
     const accepted = await settleCommand(storage, "save", command, { report: address.report });
     if (!accepted || !mounted.current) return;
-    if (current) closeGap(current, current.row.combined ? "*" : address.priority_repertoire, revision);
+    if (current) closeGap(current, revision);
     setRefresh(value => value + 1);
   }
 
@@ -322,7 +320,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       play(board, move);
       const report = current.snapshot.generation;
       const gap = current.index;
-      const target = openOwners(current.snapshot, current.row).find(item => item.repertoire === owner);
+      const target = openOwners(current.snapshot, current.row).find(item => item.id === owner);
       const variant = target?.variant;
       const draft = variant ? { address: { kind: "priority", report, gap, variant: owner }, pgn: board.pgn() }
         : { report, gap, pgn: board.pgn(), priority_repertoire: owner };
@@ -382,10 +380,8 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
   }
 
   const targets = view?.summary?.flatMap(side => side.targets ?? []) ?? [];
-  const names = new Map([...(view?.summary?.map(scope => [scope.repertoire, scope.name]) ?? []),
-    ...targets.map(target => [target.id, target.name])]);
   const currentTargets = active ? openOwners(active.snapshot, active.row) : [];
-  const selectedTarget = currentTargets.find(item => item.repertoire === owner);
+  const selectedTarget = currentTargets.find(item => item.id === owner);
   const markTargets = active?.snapshot.summary?.find(side => side.color === active.row.color)?.targets ?? [];
   const retryAddress = pending && draftAddress(pending);
   return <>
@@ -416,11 +412,11 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       {currentTargets.length > 0 && <label>Save to repertoire <select value={owner} disabled={busy || appending || Boolean(pending || pendingMark)}
         onChange={event => setOwner(event.target.value)}>
         {!owner && <option value="">Choose repertoire</option>}
-        {currentTargets.map(item => <option key={item.repertoire} value={item.repertoire}>
-          {names.get(item.repertoire) ?? item.repertoire}</option>)}
+        {currentTargets.map(item => <option key={item.id} value={item.id}>
+          {item.name}</option>)}
       </select></label>}
-      {active.row.combined && !currentTargets.length && <p>{markTargets.length ? "No repertoire can receive this route. Restore an outside move or choose another gap." : "Create a repertoire for " + active.row.color + " to save a reply."}</p>}
-      <AddressedBoard key={JSON.stringify([active.snapshot.generation, active.index, owner])}
+      {!currentTargets.length && <p>{markTargets.length ? "No repertoire can receive this route. Restore an outside move or choose another gap." : "Create a repertoire for " + active.row.color + " to save a reply."}</p>}
+      <AddressedBoard key={JSON.stringify([active.snapshot.generation, active.index])}
         dataset={dataset} active={active} owner={owner} target={selectedTarget} targets={markTargets}
         onSettings={onSettings} onConfirm={confirm} onMark={mark}
         onWithheld={invalidate} busy={busy || appending || Boolean(pending || pendingMark)} />
@@ -435,7 +431,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       {(!view || view.status === "preparing" || view.refreshing) && <p role="status">Preparing coverage and game evidence…</p>}
       {view?.stale && <p role="status">Showing the last prepared priorities.</p>}
       {view?.status === "unavailable" && <p role="status">Priorities are not ready. Refresh to try again.</p>}
-      {!!view?.summary?.some(side => side.targets) && <section aria-label="Combined repertoire coverage">
+      {!!view?.summary?.length && <section aria-label="Combined repertoire coverage">
         <h3>Combined coverage</h3>
         {view.summary_withheld ? <p>Coverage totals are hidden during Study.</p> : view.summary.map(side => <div key={side.color}>
           <h4>{side.color === "white" ? "White" : "Black"}</h4>
@@ -449,16 +445,12 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       </section>}
       {view?.status === "ready" && !view.total && <p>No gaps in the available evidence.</p>}
       <ol>{view?.gaps?.map((row, index) => {
-        const owners = openOwners(view, row);
         if (row.withheld) return <li key={index}>Hidden during Study</li>;
-        if (!owners.length && !row.combined) return null;
-        if (row.combined && closed?.generation === view.generation && closed.rows[row.position]?.includes("*")) return null;
-        const line = position(row.route ?? owners[0].lead_in).history().join(" ") || "Starting position";
-        const rankingName = !row.combined && row.owners?.length > 1 && names.get(row.ranking_repertoire);
+        if (!visibleRow(view, row)) return null;
+        const line = position(row.route).history().join(" ") || "Starting position";
         return <li key={row.color + row.position}><button type="button" onClick={() => open(view, index)}>{line}</button>
-          <div>{row.combined ? row.color === "white" ? "White" : "Black"
-            : owners.map(item => names.get(item.repertoire) ?? item.repertoire).join(", ")}
-            {rankingName ? " · Ranked using " + rankingName : ""} · Maia {pct(row.maia)} · Games {row.encounters ?? "Unavailable"}{row.reached_anchor != null ? " of " + row.reached_anchor : ""}
+          <div>{row.color === "white" ? "White" : "Black"} · Maia {pct(row.maia)} ·
+            Games {row.encounters ?? "Unavailable"}{row.reached_anchor != null ? " of " + row.reached_anchor : ""}
             {row.provisional ? " · Provisional" : ""}</div>
         </li>;
       })}</ol>
@@ -469,26 +461,25 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
 
 function AddressedBoard({ dataset, active, owner, target, targets, onSettings, onConfirm, onMark, onWithheld, busy }) {
   const [result, setResult] = useState(null);
-  const book = active.row.combined ? target?.base ?? targets[0]?.base : owner || active.row.owners[0].repertoire;
-  const addressTarget = active.row.combined ? "" : book;
+  const book = target?.base ?? targets[0]?.base;
   useEffect(() => visibleRead(async signal => {
     setResult(null);
     try {
-      const query = new URLSearchParams({ dataset, generation: active.snapshot.generation, ordinal: active.index, repertoire: addressTarget });
+      const query = new URLSearchParams({ dataset, generation: active.snapshot.generation, ordinal: active.index });
       const page = await readViewWithRetry(endpoint + "/gap?" + query, signal);
       if (signal.aborted) return;
       if (page.status === "withheld" || page.disclosure_basis !== active.snapshot.disclosure_basis) onWithheld();
-      else if (page.position !== active.row.position || page.repertoire !== addressTarget) setResult({ error: "The selected position changed." });
+      else if (page.position !== active.row.position || page.color !== active.row.color) setResult({ error: "The selected position changed." });
       else setResult(page);
     } catch (error) {
       if (!signal.aborted) setResult({ error: error.message });
     }
-  }, undefined, { refreshOnReturn: true }), [dataset, active, addressTarget]);
+  }, undefined, { refreshOnReturn: true }), [dataset, active]);
   if (result?.error) return <p role="alert">{result.error}</p>;
   if (result?.status !== "ready") return <p role="status">Opening the gap…</p>;
   return <PriorityAnalysis route={result.route} color={result.color} dataset={dataset}
     book={book} owner={owner} targets={targets} busy={busy} onSettings={onSettings} onConfirm={onConfirm}
-    onMark={active.row.combined ? onMark : null} onWithheld={onWithheld} />;
+    onMark={onMark} onWithheld={onWithheld} />;
 }
 
 function PriorityAnalysis({ route, color, dataset, book, owner, targets, busy, onSettings, onConfirm, onMark, onWithheld }) {
@@ -512,7 +503,7 @@ function PriorityAnalysis({ route, color, dataset, book, owner, targets, busy, o
   if (withheld) return null;
   return <div className="split">
     <WorkspaceBoard identity={game.fen()} game={game} orientation={color} history={history}
-      ply={ply} seek={seek} onMove={atGap || onMark ? select : undefined} enabled={enabled} analysis={analysis}>
+      ply={ply} seek={seek} onMove={select} enabled={enabled} analysis={analysis}>
       <LichessAnalysis route={route} color={color} opening />
     </WorkspaceBoard>
     <div>
@@ -520,11 +511,11 @@ function PriorityAnalysis({ route, color, dataset, book, owner, targets, busy, o
       <button type="button" disabled={!owner || !selected || busy} onClick={() => onConfirm(route, selected)}>
         {selected ? "Confirm " + (analysis.data.legal.get(selected)?.san ?? selected) + " and next" : "Confirm and next"}
       </button>
-      {onMark && <OutsideMove key={JSON.stringify([ply, forMark, owner])}
+      <OutsideMove key={JSON.stringify([ply, forMark, owner])}
         targets={targets} owner={owner} san={san} disabled={busy}
-        onMark={target => onMark({ fen: route.fen, moves: route.moves.slice(0, ply) }, forMark, target)} />}
+        onMark={target => onMark({ fen: route.fen, moves: route.moves.slice(0, ply) }, forMark, target)} />
       <WorkspaceTools game={game} analysis={analysis} enabled={enabled} setEnabled={setEnabled}
-        dataset={dataset} book={book ? { id: book, color } : null} onMove={atGap || onMark ? select : () => {}}
+        dataset={dataset} book={book ? { id: book, color } : null} onMove={select}
         onSettings={onSettings} comparison={false} selectedMove={selected} gapMode />
     </div>
   </div>;
