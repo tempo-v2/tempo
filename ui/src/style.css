@@ -135,6 +135,16 @@ button:not(:disabled):hover, .lichess-analysis-link:hover { border-color: var(--
   color: var(--surface-ink);
   box-shadow: 0 .35rem 1.2rem rgb(0 0 0 / .3);
 }
+.floating-actions[data-side="right"] {
+  --floating-action-right: calc(.75rem + env(safe-area-inset-right));
+}
+.floating-actions[data-side="right"] :is(.floating-action-trigger, .floating-action-dialog) {
+  left: auto;
+  right: var(--floating-action-right);
+}
+.floating-actions[data-side="right"] .floating-action-dialog {
+  width: min(21rem, calc(100vw - var(--floating-action-right) - .75rem - env(safe-area-inset-left)));
+}
 .floating-action-dialog::backdrop { background: rgb(0 0 0 / .25); }
 .floating-action-panel { padding: .5rem; }
 .floating-action-heading { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding-inline: .45rem 0; }

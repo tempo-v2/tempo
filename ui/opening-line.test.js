@@ -200,7 +200,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
         let current = initial;
         const trace = { commands: [], posted: [], next: [], saved: [], resolved: [], effects: [] };
         let notesReads = 0;
-        const leaveReply = !miss && !nudge && title(6) === "Italian opening" ? Promise.withResolvers() : null;
+        const probeMenu = !miss && !nudge && title(6) === "Italian opening";
+        const playReply = probeMenu ? Promise.withResolvers() : null;
+        const leaveReply = probeMenu ? Promise.withResolvers() : null;
+        const nextReply = probeMenu ? Promise.withResolvers() : null;
         let lostReviewReceipt;
         let malformedAdvanceReceipt;
         globalThis.openingJournal = {
@@ -244,6 +247,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               assert.deepEqual(next, { dataset, after: null });
               trace.next.push(next);
               if (trace.next.length === 1) return new Promise(() => {});
+              if (nextReply) await nextReply.promise;
               return Response.json(null);
             }
             case "/api/study/opening-line": {
@@ -274,6 +278,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
                   ...view, opening: { ...view.opening, repertoire_nudge: true },
                 } });
               }
+              if (playReply && intent.revision === initial.opening.revision) await playReply.promise;
               if (leaveReply && action.kind === "leave") await leaveReply.promise;
               return Response.json(receipt);
             }
@@ -295,6 +300,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           "blind c3 review and aggregate counts arrive");
           assertQuietScreen();
           assertNoActiveCount();
+          assert.equal(menuTrigger().closest(".floating-actions").getAttribute("data-side"), desktop ? "right" : null);
           if (miss) {
             await clickAction("Reveal answer");
             await until(() => button("Retry") || button("Play shown move"), "uncertain answer can recover");
@@ -328,6 +334,16 @@ test("mounted Study delivers the same opening commands and effects for every tit
               assert.deepEqual(trace.effects, []);
             }
             await move(["ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "Enter"]);
+          }
+          if (playReply) {
+            await until(() => trace.posted.length === 1, "the opening Play is in flight");
+            await openMenu();
+            await act(async () => playReply.resolve());
+            await until(() => trace.resolved.length === 1 && !button("Reveal answer"),
+              "the updated opening revision is mounted while the menu is open");
+            assert.ok(document.querySelector("dialog[open]"), "a receipt in the same opening run keeps the dialog open");
+            assert.deepEqual(trace.posted.map(intent => intent.action.kind), ["play"]);
+            await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
           }
           if (nudge) {
             await until(() => button("Retry"), "Advance cannot report a repertoire nudge");
@@ -374,6 +390,12 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assert.deepEqual(trace.posted, deliveries);
           const beforeNextRetry = trace.posted.length;
           await clickAction("Retry next card");
+          if (nextReply) {
+            await until(() => trace.next.length === 2, "the retried Next is in flight");
+            await openMenu();
+            await act(async () => nextReply.resolve());
+            await until(() => !document.querySelector("dialog[open]"), "leaving the opening exercise dismisses the menu");
+          }
           await until(() => trace.next.length === 2 && !globalThis.openingJournal.leave,
             "retry Next and finish the opening handoff");
           assert.equal(trace.posted.length, beforeNextRetry, "known answers and Leave are never resent for a failed Next");
@@ -381,7 +403,9 @@ test("mounted Study delivers the same opening commands and effects for every tit
           if (baseline) assert.deepEqual(trace, baseline);
           else baseline = trace;
         } finally {
+          playReply?.resolve();
           leaveReply?.resolve();
+          nextReply?.resolve();
           await act(async () => root.unmount());
           http.mock.restore();
         }

@@ -8,7 +8,7 @@ function ActionGroup({ name, setTarget }) {
   return <div className="floating-action-group" ref={ref} />;
 }
 
-export function FloatingActionMenu({ enabled, label, groups, identity, covered, open, onOpenChange, attention, children }) {
+export function FloatingActionMenu({ enabled, label, groups, identity, covered, open, onOpenChange, attention, side, children }) {
   const id = useId();
   const trigger = useRef(null);
   const dialog = useRef(null);
@@ -39,7 +39,7 @@ export function FloatingActionMenu({ enabled, label, groups, identity, covered, 
 
   return <ActionTargets.Provider value={enabled ? { targets, close } : null}>
     {children}
-    {enabled && <div className="floating-actions">
+    {enabled && <div className="floating-actions" data-side={side}>
       <button type="button" className="floating-action-trigger" ref={trigger}
         aria-label={label} aria-haspopup="dialog" aria-controls={id} aria-expanded={open}
         aria-describedby={attention ? `${id}-attention` : undefined}

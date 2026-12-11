@@ -39,9 +39,11 @@ cues and the Study actions menu for commands.
 - Opening Study keeps the board, Study heading and counts, and repertoire name.
   The **Study actions** menu hosts Reveal, card and focus commands, saved card
   notes and any correction or recovery actions. An open menu holds automatic
-  exercise progression while receipt recovery continues. Each action uses its
-  existing availability and command identity. A new exercise decision dismisses
-  the menu. Space activates the available correction or Next action.
+  exercise progression while receipt recovery continues. A new revision of the
+  same opening run updates the available actions and keeps the menu open. A new
+  exercise or dataset dismisses the menu. The trigger sits at the lower right
+  on desktop and the lower left on narrow screens. Space activates the
+  available correction or Next action.
 - Opening progression continues after the last staged move settles. Once the
   selected target is complete, Study sends Leave and proceeds through its
   receipt to Next. Visibility, overlay, pending-command and failure holds

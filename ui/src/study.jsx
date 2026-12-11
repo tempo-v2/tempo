@@ -1248,7 +1248,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const showingTacticResult = atResult && activeNote && card.attempt === activeNote.attempt;
   const noteButton = activeNote && <ActionMenuButton group="session" icon="note" disabled={overlayOpen || pending}
     onClick={() => setNoteAddress(activeNote)}>{showingTacticResult ? "Add note" : "Last tactic note"}</ActionMenuButton>;
-  const actionIdentity = JSON.stringify([recoveryDataset, studyDecision(card), focus?.request, focus?.day]);
+  const actionIdentity = JSON.stringify([recoveryDataset, opening ? attemptKey : studyDecision(card), focus?.request, focus?.day]);
   const openingAttention = opening && ((Boolean(error) && retryDelay === undefined || failedMark || recoveryError || focusStatusFailed || focusError)
     ? "Study action needs attention"
     : opening.phase === "changed" ? "Next card available"
@@ -1256,7 +1256,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     : opening.repertoire_nudge ? "Repertoire reminder available" : undefined);
   const withNote = exercise => <><FloatingActionMenu enabled={Boolean(opening) || !desktop && !tacticBacklog} label="Study actions"
     identity={actionIdentity} covered={studyCovered || !opening && Boolean(staleDataset)} groups={studyActionGroups}
-    open={actionMenuOpen} onOpenChange={changeActionMenu} attention={openingAttention}>
+    open={actionMenuOpen} onOpenChange={changeActionMenu} attention={openingAttention}
+    side={opening && desktop ? "right" : undefined}>
     {exercise}
   </FloatingActionMenu>{noteAddress &&
     <PositionNote key={`${noteAddress.dataset}/${noteAddress.attempt}`}
