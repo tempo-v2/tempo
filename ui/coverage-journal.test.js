@@ -516,6 +516,20 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     assert.equal(button("Scan from board position").disabled, false,
       "an exact receipt accepted while hidden clears only the unchanged saved text on return");
 
+    const retainedVariantInput = "1. e4 e5 2. Bb5";
+    await act(async () => enterVariant(retainedVariantInput));
+    assert.equal(button("Scan from board position").disabled, true);
+    boardReportWithheld = false;
+    await publishDraft(JSON.stringify({ book: "italian/white", report: "b-report", index: 0, through: 8 }));
+    const otherReportScans = scans.length;
+    await click("Scan from board position");
+    assert.equal(scans.length, otherReportScans + 1, "another report's scan stays independent of the retained variant text");
+    await publishDraft(linkedDraft);
+    assert.equal(button("Scan from board position").disabled, true);
+    await click("Preview");
+    assert.equal(variantPreviewReads.at(-1)?.pgn, retainedVariantInput, "the other report cannot clear the original draft");
+
+
 
   } finally {
     await act(async () => root.unmount());

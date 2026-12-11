@@ -30,6 +30,9 @@ function restore(storage, dataset) {
 function reportOf(draft) {
   return draft.pending?.draft.report ?? draft.report;
 }
+function gapOf(draft) {
+  return draft.pending?.draft.gap ?? draft.index;
+}
 
 function viewIdentity(draft) {
   const report = reportOf(draft);
@@ -215,9 +218,9 @@ export function Gaps({ start }) {
     }
     return variantSave.save(payload);
   }
-  function readVariantGapInput(dataset) {
+  function readVariantGapInput(dataset, report, gap) {
     const input = latestVariantGapInput.current;
-    return input?.dataset === dataset ? input : null;
+    return input?.dataset === dataset && input.report === report && input.index === gap ? input : null;
   }
   if (!variantSave.dataset) return <section><h2>Repertoire gaps</h2>
     {variantSave.contextError ? <><p role="alert">{variantSave.contextError}</p>
@@ -344,7 +347,7 @@ function DatasetGaps({
     if (previewOwner.current && !previewOwner.current.owns()) previewOwner.current.controller.abort();
     if (saveProgress.current && !saveProgress.current.owns(current)) saveProgress.current.stop();
     setRequestedReview(request => request?.report === reportOf(current) &&
-      request?.index === (current.pending?.draft.gap ?? current.index) ? request : null);
+      request?.index === gapOf(current) ? request : null);
     setDraft(current);
   }
   function cancelGapPages() {
@@ -360,7 +363,7 @@ function DatasetGaps({
   const report = loadedReport && loadedReport.id === requestedReport
     && (!loadedReport.scan.variant || (variantSave.dataset && reportDataset === variantSave.dataset)) ? loadedReport : null;
   const pendingSave = draft.pending;
-  const gapIndex = pendingSave?.draft.gap ?? draft.index;
+  const gapIndex = gapOf(draft);
   const disclosureBasis = report?.disclosure_basis;
   const gap = report?.gaps[gapIndex] ?? (disclosureBasis && selectedGap?.basis === disclosureBasis &&
     selectedGap.report === requestedReport && selectedGap.index === gapIndex ? selectedGap.gap : null);
@@ -456,7 +459,7 @@ function DatasetGaps({
       const ownsRead = () => {
         if (signal.aborted || request.signal.aborted || generation !== reportGeneration.current) return false;
         const current = currentDraft();
-        return viewIdentity(current) === reportView && (current.pending?.draft.gap ?? current.index) === gapIndex;
+        return viewIdentity(current) === reportView && gapOf(current) === gapIndex;
       };
       try {
         const page = await request.result;
@@ -510,12 +513,14 @@ function DatasetGaps({
   }
   async function scan(request, previous, boardForm) {
     if (!mounted.current || document.hidden) return;
-    const scanVariantInput = readVariantGapInput(dataset);
-    if ((boardForm && currentDraft().pgn?.trim()) || scanVariantInput?.pgn.trim()) {
+    const before = currentDraft();
+    const currentVariantInput = () => readVariantGapInput(dataset, reportOf(before), gapOf(before));
+    const scanVariantInput = currentVariantInput();
+    if ((boardForm && before.pgn?.trim()) || scanVariantInput?.pgn.trim()) {
       throw new Error("Save or clear the current gap draft before scanning.");
     }
     const verifyVariantDraft = () => {
-      if (readVariantGapInput(dataset) !== scanVariantInput) {
+      if (currentVariantInput() !== scanVariantInput) {
         throw new Error("The gap draft changed during the scan. Save or clear it before scanning again.");
       }
     };
@@ -898,7 +903,8 @@ function DatasetGaps({
     gapHeading.current.focus({ preventScroll: true });
     gapHeading.current.scrollIntoView({ block: "start" });
   }, [reviewStart, hasGap]);
-  const variantDraftDirty = Boolean(variantGapInput?.pgn.trim());
+  const variantDraftDirty = Boolean(variantGapInput && variantGapInput.report === requestedReport &&
+    variantGapInput.index === gapIndex && variantGapInput.pgn.trim());
   const boardDraftDirty = variantDraftDirty || Boolean(draft.pgn?.trim());
   const throughMove = <label>Through my move <input disabled={locked} type="number" min="1" max="100"
     value={draft.through ?? 10} onChange={event => update({ through: event.target.value })} /></label>;
