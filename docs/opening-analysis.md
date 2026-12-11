@@ -81,11 +81,17 @@ through-move input, report freshness and cancellation rules apply. A current
 gap draft stays intact if it exists before dispatch or changes during delivery.
 
 Coverage can withhold a report page while retaining its addressed identity for
-receipt recovery. Gap reviews and authoring previews check the legal positions
-of disclosed moves and examples, then recheck outgoing results after optional
-work. A save can resolve its accepted receipt while the current position is
-protected. Browse and Gaps use the same PGN link export for disclosed routes.
+receipt recovery. Gaps clears disclosed pages and selected gap evidence when the
+document hides. On return it reauthorizes the first page and the exact selected
+page before displaying either gap details or export. Typed PGN in a base or
+variant draft stays private until the addressed gap is available again.
 
+Gap reviews and authoring previews check the legal positions of disclosed
+moves and examples, then recheck outgoing results after optional work.
+Coverage replacement checks all affected routes. For a fresh save, the writer
+checks the prepared positions against current disclosure before its first effect.
+An exact accepted receipt or admitted batch checkpoint resolves first.
+Browse and Gaps use the same PGN link export for disclosed routes.
 
 Browse and Coverage page sets carry an opaque disclosure basis from their
 read snapshot. The server changes it when the protected position set changes.

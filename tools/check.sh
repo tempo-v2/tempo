@@ -34,6 +34,7 @@ case "${1:-develop}" in
     check_boundary preview_tests::tactic_preparation_shutdown_reaches_the_parser_before_releasing_its_slot
     check_boundary gap_pgn::tests::correction_stops_inside_its_second_pgn_pass
     check_boundary gap_edit::tests::preview_and_replace_transposed_reply_preserves_history_and_replays
+    check_boundary gap_edit::tests::gap_save_rechecks_at_first_write_and_keeps_checkpoint_and_receipt_authority
     check_boundary tactic_import::tests::post_verification_provenance_stops_during_encoding_and_keeps_receipt_bytes
     check_boundary job_store::tests::manual_upload_cancels_during_whitespace_validation
     check_boundary preview_tests::disconnected_upload_holds_its_decode_slot_until_the_worker_exits
@@ -273,6 +274,8 @@ case "${1:-develop}" in
     check_boundary preview_tests::reply_replacement_preview_reports_both_branches_and_withholds_blind_routes
     check_boundary opening_disclosure_tests::queued_opening_replacement_withholds_fresh_and_retained_guesses
     check_boundary opening_reply_job::tests::replacement_publication_rechecks_newly_protected_affected_route
+    check_boundary opening_reply_job::tests::removal_publication_rechecks_newly_protected_affected_route
+    check_boundary opening_reply_job::tests::replaced_then_restored_reply_cannot_revive_the_open_study_prompt
     check_boundary coverage::tests::routed_coverage_withholds_retained_answers_and_preserves_unrelated_reports
     check_boundary preview_tests::study_current_and_opening_label_have_independent_admission
     check_boundary opening_line::tests::addressed_repertoire_label_and_answer_are_independent_at_the_same_position
