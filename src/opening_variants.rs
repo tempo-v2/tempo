@@ -32,7 +32,7 @@ pub struct Variant {
     pub revision: i64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Basis {
     pub replies: i64,
     pub lines: i64,
@@ -277,41 +277,55 @@ pub fn resolve(
     resolve_lines(db, base, color, &local_lines, &anchors, stopped, None)
 }
 
-pub(crate) struct AddressedCoverage {
-    pub(crate) replies: BTreeMap<String, Reply>,
-    pub(crate) quarantined: BTreeSet<String>,
+pub(crate) fn has_local_coverage_address(db: &Connection, variant: &str, position: &str) -> Result<bool> {
+    const LOOKAHEAD: usize = 129;
+    let (examined, present): (usize, bool) = db.query_row(
+        "WITH candidates AS MATERIALIZED (
+             SELECT line FROM opening_variant_position WHERE (variant,position)=(?1,?2)
+             ORDER BY line LIMIT ?3
+         )
+         SELECT count(*), coalesce(max(l.archived=0),0)
+         FROM candidates p CROSS JOIN opening_variant_line l ON l.variant=?1 AND l.id=p.line",
+        (variant, position, LOOKAHEAD), |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    ensure!(present || examined < LOOKAHEAD, crate::optional_read::Unavailable);
+    Ok(present)
 }
 
-/// Probe only the relevant positions. Resolve an overlay when one of its
-/// authored lines can speak to the addressed decisions, or when inherited
-/// coverage may survive a mark applied to its base alone.
-pub(crate) fn coverage_at(
-    db: &Connection, base: &str, color: &str, variant: &str, positions: &BTreeSet<String>,
-    inherited: bool, budget: &BranchCaptureBudget, stopped: &dyn Fn() -> bool,
-) -> Result<Option<AddressedCoverage>> {
-    budget.scopes(1)?;
-    let lines = lines(db, variant)?;
-    if !inherited {
-        let mut found = false;
-        for line in &lines {
-            budget.plies(line.route.moves.len())?;
-            walk(&line.route, |board, movement, ply| {
-                ensure!(!stopped(), crate::optional_read::Unavailable);
-                if ply >= line.start_at && !movement.is_empty() && chess::color_name(board.turn()) == color
-                    && positions.contains(&chess::position_id(board)) {
-                    found = true;
-                }
-                Ok(!found)
-            })?;
-            if found { break; }
+fn local_reply_addresses(line: &Line, color: &str) -> Result<BTreeSet<String>> {
+    ensure!(line.route.moves.len() <= PLY_LIMIT && line.start_at < line.route.moves.len(),
+        "Invalid saved variant route");
+    let mut positions = BTreeSet::new();
+    walk(&line.route, |board, movement, ply| {
+        if ply >= line.start_at && !movement.is_empty() && chess::color_name(board.turn()) == color {
+            positions.insert(chess::position_id(board));
         }
-        if !found { return Ok(None); }
+        Ok(true)
+    })?;
+    Ok(positions)
+}
+
+fn index_local_replies(db: &Connection, id: &str, variant: &str, positions: BTreeSet<String>) -> Result<()> {
+    let mut insert = db.prepare_cached("INSERT OR IGNORE INTO opening_variant_position VALUES(?1,?2,?3)")?;
+    for position in positions {
+        insert.execute((variant, position, id))?;
     }
-    let anchors = explicit_replies(color, &lines)?;
-    let mut book = resolve_lines(db, base, color, &lines, &anchors, stopped, Some(budget))?;
-    book.replies.retain(|position, _| positions.contains(position));
-    book.quarantined.retain(|position| positions.contains(position));
-    Ok(Some(AddressedCoverage { replies: book.replies, quarantined: book.quarantined }))
+    Ok(())
+}
+
+/// Stopped migration for retained authored variant lines.
+pub(crate) fn backfill_coverage_positions(db: &Connection) -> Result<()> {
+    let mut query = db.prepare(
+        "SELECT l.variant,l.id,l.route,l.start_at,l.replaces,v.color
+         FROM opening_variant_line l CROSS JOIN opening_variant v ON v.id=l.variant",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let line = Line { route: serde_json::from_str(row.get_ref(2)?.as_str()?)?, start_at: row.get(3)?, replaces: row.get(4)? };
+        index_local_replies(db, row.get_ref(1)?.as_str()?, row.get_ref(0)?.as_str()?,
+            local_reply_addresses(&line, row.get_ref(5)?.as_str()?)?)?;
+    }
+    Ok(())
 }
 
 pub(crate) struct BranchCaptureBudget {
@@ -326,14 +340,6 @@ impl BranchCaptureBudget {
             scopes: Cell::new(128),
             plies: Cell::new(250_000),
             replies: Cell::new(100_000),
-        }
-    }
-
-    pub(crate) fn coverage_edit() -> Self {
-        Self {
-            scopes: Cell::new(128),
-            plies: Cell::new(25_000),
-            replies: Cell::new(8_192),
         }
     }
 
@@ -714,6 +720,8 @@ pub fn prepare_line(
 }
 
 pub fn insert_line(db: &Connection, variant: &str, line: &Line) -> Result<()> {
+    let color: String = db.query_row("SELECT color FROM opening_variant WHERE id=?1", [variant], |row| row.get(0))?;
+    let positions = local_reply_addresses(line, &color)?;
     let encoded = serde_json::to_string(&line.route)?;
     let id = chess::id(&[
         "variant-line-v1",
@@ -724,9 +732,10 @@ pub fn insert_line(db: &Connection, variant: &str, line: &Line) -> Result<()> {
     if db.execute(
         "INSERT INTO opening_variant_line(variant,id,route,start_at,replaces) VALUES (?1,?2,?3,?4,?5)
          ON CONFLICT(variant,id) DO UPDATE SET archived=0 WHERE archived=1",
-        (variant, id, encoded, line.start_at, line.replaces),
+        (variant, &id, encoded, line.start_at, line.replaces),
     )? != 0
     {
+        index_local_replies(db, &id, variant, positions)?;
         db.execute(
             "UPDATE opening_variant SET revision=revision+1 WHERE id=?1",
             [variant],
@@ -916,7 +925,7 @@ mod tests {
         let before = db.total_changes();
         let (line, _) = prepare_line(&db, &base, "white", "ruy", line, &|| false)?;
         insert_line(&db, "ruy", &line)?;
-        assert_eq!(db.total_changes() - before, 3); // Line, variant revision, branch dirtiness.
+        assert_eq!(db.total_changes() - before, 5); // Line, indexed reply, two revisions, branch dirtiness.
         let book = resolve(&db, &base, "white", "ruy", &|| false)?;
         let fork = canonical("1. e4 e5 2. Nf3 Nc6")?;
         assert_eq!(book.replies[&fork].movement, "f1b5");

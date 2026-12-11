@@ -454,7 +454,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
         if (!owners.length && !row.combined) return null;
         if (row.combined && closed?.generation === view.generation && closed.rows[row.position]?.includes("*")) return null;
         const line = position(row.route ?? owners[0].lead_in).history().join(" ") || "Starting position";
-        const rankingName = row.owners.length > 1 && names.get(row.ranking_repertoire);
+        const rankingName = !row.combined && row.owners?.length > 1 && names.get(row.ranking_repertoire);
         return <li key={row.color + row.position}><button type="button" onClick={() => open(view, index)}>{line}</button>
           <div>{row.combined ? row.color === "white" ? "White" : "Black"
             : owners.map(item => names.get(item.repertoire) ?? item.repertoire).join(", ")}

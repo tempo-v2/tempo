@@ -65,6 +65,12 @@ fn install_game_opening_priority(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn upgrade_combined_coverage(db: &Connection) -> Result<()> {
+    db.execute_batch(COMBINED_COVERAGE)?;
+    db.execute_batch(COVERAGE_ARCHIVE_INDEX)?;
+    crate::opening_variants::backfill_coverage_positions(db)
+}
+
 fn upgrade_responsive_study_order(db: &Connection) -> Result<()> {
     let needs_upgrade: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('study_order_game_scan') WHERE name='revision')",
@@ -555,8 +561,7 @@ impl Database {
             // This serving schema already has converted Games and validated Study order.
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
-            tx.execute_batch(COMBINED_COVERAGE)?;
-            tx.execute_batch(COVERAGE_ARCHIVE_INDEX)?;
+            upgrade_combined_coverage(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -591,8 +596,7 @@ impl Database {
                 install_game_opening_priority(&tx)?;
                 upgrade_responsive_study_order(&tx)?;
                 tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
-            tx.execute_batch(COMBINED_COVERAGE)?;
-            tx.execute_batch(COVERAGE_ARCHIVE_INDEX)?;
+            upgrade_combined_coverage(&tx)?;
                 if matches!(version, GAME_PAYLOAD_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
                     tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
                 }
@@ -857,8 +861,7 @@ impl Database {
             install_game_opening_priority(&tx)?;
             upgrade_responsive_study_order(&tx)?;
             tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
-            tx.execute_batch(COMBINED_COVERAGE)?;
-            tx.execute_batch(COVERAGE_ARCHIVE_INDEX)?;
+            upgrade_combined_coverage(&tx)?;
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
@@ -985,8 +988,7 @@ impl Database {
         install_game_opening_priority(&tx)?;
         upgrade_responsive_study_order(&tx)?;
         tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
-            tx.execute_batch(COMBINED_COVERAGE)?;
-            tx.execute_batch(COVERAGE_ARCHIVE_INDEX)?;
+            upgrade_combined_coverage(&tx)?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;

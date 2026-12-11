@@ -124,6 +124,8 @@ pub(super) struct RankedGap {
     destinations: Option<Vec<usize>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     authority: Option<AuthoringBasis>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) variant_witnesses: Vec<super::combined::VariantWitness>,
     #[serde(default)]
     proof: Option<BTreeSet<String>>,
 }
@@ -149,6 +151,7 @@ impl RankedGap {
             destination: None,
             destinations: None,
             authority: None,
+            variant_witnesses: Vec::new(),
             distinct_games: encounters,
             score: score(maia, encounters, games).unwrap_or_default(),
             provisional: maia.is_none() || games.is_none(),
@@ -453,7 +456,14 @@ fn selected_owner(
         catalog::Stale
     );
     if captured != AuthoringBasis::capture(db)? {
-        super::combined::revalidate(db, &row.color, &route, &row.position, stopped)?;
+        super::combined::revalidate(
+            db,
+            &row.color,
+            &route,
+            &row.position,
+            &row.variant_witnesses,
+            stopped,
+        )?;
     }
     let base = crate::opening_variants::coverage_base(db, repertoire, &row.color)?;
     let variant = base.as_ref().map(|_| repertoire.to_owned());
@@ -777,15 +787,28 @@ mod tests {
             route: chess::parse_gap_pgn("1. c4 e5")?.main,
         };
         catalog::save_opening(&db, &unrelated, None)?;
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('queen-variant',?1,'white','Queen variant')", [&second])?;
+        crate::opening_variants::insert_line(
+            &db,
+            "queen-variant",
+            &crate::opening_variants::Line {
+                route: chess::parse_gap_pgn("1. d4 d5 2. Nf3")?.main,
+                start_at: 2,
+                replaces: true,
+            },
+        )?;
         // This old ranking row is usable after an unrelated edit, even with
         // neither report preparation nor archive/model evidence available.
         db.authorizer(Some(
             |context: rusqlite::hooks::AuthContext<'_>| match context.action {
-                rusqlite::hooks::AuthAction::Read { table_name, .. }
-                    if matches!(
-                        table_name,
-                        "games" | "coverage_report" | "priority_gap_head"
-                    ) =>
+                rusqlite::hooks::AuthAction::Read {
+                    table_name,
+                    column_name,
+                    ..
+                } if matches!(
+                    table_name,
+                    "games" | "coverage_report" | "priority_gap_head"
+                ) || (table_name == "opening_variant_line" && column_name == "route") =>
                 {
                     rusqlite::hooks::Authorization::Deny
                 }

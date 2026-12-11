@@ -70,6 +70,8 @@ struct Target {
     name: String,
     variant: bool,
     base: String,
+    #[serde(skip)]
+    basis: Option<opening_variants::Basis>,
 }
 
 fn record(
@@ -124,6 +126,7 @@ pub(super) fn capture(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<Vec
                 name: name.clone(),
                 variant: false,
                 base: base.clone(),
+                basis: None,
             });
             for reply in catalog::coverage_forecast_replies(db, &base, color, &check)? {
                 record(
@@ -179,6 +182,7 @@ pub(super) fn capture(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<Vec
                     name: format!("{} · {}", name, variant.name),
                     variant: true,
                     base: base.clone(),
+                    basis: Some(opening_variants::basis(db, &base, color, &variant.id)?),
                 });
                 targets.push(variant.id);
             }
@@ -213,6 +217,15 @@ pub(super) fn capture(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<Vec
         });
     }
     Ok(sides)
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct VariantWitness {
+    position: String,
+    movement: String,
+    variant: String,
+    base: String,
+    basis: opening_variants::Basis,
 }
 
 struct DecisionProbe {
@@ -257,6 +270,7 @@ pub(super) fn revalidate(
     color: &str,
     route: &chess::Route,
     position: &str,
+    witnesses: &[VariantWitness],
     stopped: &dyn Fn() -> bool,
 ) -> Result<()> {
     let mut marked = BTreeSet::new();
@@ -294,7 +308,7 @@ pub(super) fn revalidate(
             scopes <= MAX_TARGETS && !stopped(),
             optional_read::Unavailable
         );
-        let mut inherited = BTreeSet::new();
+        let mut inherited_terminal = None;
         for probe in probes.iter_mut().filter(|probe| !probe.covered) {
             ensure!(!stopped(), optional_read::Unavailable);
             let Some(reply) = catalog::current_opening_reply(db, &base, &probe.position)? else {
@@ -306,54 +320,64 @@ pub(super) fn revalidate(
                 let [movement]: [String; 1] = serde_json::from_str(&reply.answers)?;
                 Some(movement)
             };
-            inherited.insert(probe.position.clone());
+            if probe.played.is_none() {
+                inherited_terminal = Some(reply_move.clone());
+            }
             probe.observe(db, color, &base, reply_move.as_deref(), reply.quarantined)?;
         }
         after.clone_from(&base);
         if !variants.is_empty() {
-            roster.push((base, variants, inherited));
+            roster.push((base, variants, inherited_terminal));
         }
     }
 
-    let budget = opening_variants::BranchCaptureBudget::coverage_edit();
-    for (base, variants, inherited) in roster {
+    let terminal = probes.last().expect("the addressed decision is included");
+    for (_, variants, inherited) in &roster {
         for variant in variants {
-            let positions = probes
-                .iter()
-                .filter(|probe| !probe.covered && !probe.marked.contains(&variant.id))
-                .map(|probe| probe.position.clone())
-                .collect::<BTreeSet<_>>();
-            if positions.is_empty() {
-                continue;
+            ensure!(!stopped(), optional_read::Unavailable);
+            if !terminal.marked.contains(&variant.id) {
+                let possible_shared = match inherited {
+                    Some(Some(reply)) => {
+                        !exclusion::covers_edge(db, color, position, &variant.id, reply)?
+                    }
+                    Some(None) => true,
+                    None => false,
+                };
+                // At the exact gap, raw local ancestry or possible inheritance
+                // needs a currently resolved witness before declaring it open.
+                ensure!(
+                    !possible_shared
+                        && !opening_variants::has_local_coverage_address(
+                            db,
+                            &variant.id,
+                            position
+                        )?,
+                    catalog::Stale
+                );
             }
-            let inherited = !inherited.is_disjoint(&positions);
-            let Some(facts) = opening_variants::coverage_at(
-                db,
-                &base,
-                color,
-                &variant.id,
-                &positions,
-                inherited,
-                &budget,
-                stopped,
-            )?
-            else {
-                continue;
-            };
-            for probe in probes
-                .iter_mut()
-                .filter(|probe| positions.contains(&probe.position))
+        }
+    }
+
+    for probe in probes
+        .iter_mut()
+        .filter(|probe| probe.played.is_some() && !probe.covered)
+    {
+        for witness in witnesses.iter().filter(|witness| {
+            witness.position == probe.position
+                && probe.played.as_ref() == Some(&witness.movement)
+                && !probe.marked.contains(&witness.variant)
+        }) {
+            ensure!(!stopped(), optional_read::Unavailable);
+            let still_live = roster.iter().any(|(base, variants, _)| {
+                base == &witness.base
+                    && variants.iter().any(|variant| variant.id == witness.variant)
+            });
+            if still_live
+                && opening_variants::basis(db, &witness.base, color, &witness.variant)?
+                    == witness.basis
             {
-                probe.observe(
-                    db,
-                    color,
-                    &variant.id,
-                    facts
-                        .replies
-                        .get(&probe.position)
-                        .map(|reply| reply.movement.as_str()),
-                    facts.quarantined.contains(&probe.position),
-                )?;
+                probe.covered = true;
+                break;
             }
         }
     }
@@ -367,11 +391,15 @@ pub(super) fn revalidate(
 }
 
 impl Side {
-    fn destinations(&self, route: &chess::Route) -> Result<(Vec<usize>, Option<String>)> {
+    fn destinations(
+        &self,
+        route: &chess::Route,
+    ) -> Result<(Vec<usize>, Option<String>, Vec<VariantWitness>)> {
         let mut active: Contributors = (0..self.target_count).collect();
         let mut reached = Contributors::new();
         let mut mismatched = Contributors::new();
         let mut last = Contributors::new();
+        let mut witnesses = Vec::new();
         chess::visit_route(route, |_, board, movement| {
             let fen = chess::fen(board);
             let key = chess::position_key(&fen);
@@ -393,6 +421,19 @@ impl Side {
                     .and_then(|rule| rule.authored.get(&movement))
                     .map(|owners| owners.intersection(&active).copied().collect())
                     .unwrap_or_default();
+                if let Some((target, basis)) = last
+                    .iter()
+                    .filter_map(|owner| self.targets.get(*owner))
+                    .find_map(|target| target.basis.as_ref().map(|basis| (target, basis)))
+                {
+                    witnesses.push(VariantWitness {
+                        position: chess::position_id(board),
+                        movement: movement.clone(),
+                        variant: target.id.clone(),
+                        base: target.base.clone(),
+                        basis: basis.clone(),
+                    });
+                }
                 if let Some(rule) = rule {
                     for (reply, contributors) in &rule.authored {
                         if reply != &movement {
@@ -431,7 +472,7 @@ impl Side {
         } else {
             None
         };
-        Ok((active.into_iter().collect(), default))
+        Ok((active.into_iter().collect(), default, witnesses))
     }
 }
 
@@ -758,10 +799,11 @@ pub(super) fn projection(
                     false
                 }
             });
-            let (destinations, destination) = side.destinations(&route)?;
+            let (destinations, destination, witnesses) = side.destinations(&route)?;
             let mut row =
                 RankedGap::combined(position, side.color.clone(), maia, count, games, proof)
                     .with_route(route, destinations, destination);
+            row.variant_witnesses = witnesses;
             row.provisional |= forecast.is_some_and(|forecast| forecast.totals.unresolved > 1e-8);
             ranked.push(row);
         }
@@ -914,7 +956,7 @@ mod tests {
         db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('slav-variant',?1,'black','Linked')", [&other])?;
         let route = chess::parse_gap_pgn("1. e4")?.main;
         let side = black(&db)?;
-        let (destinations, _) = side.destinations(&route)?;
+        let (destinations, _, _) = side.destinations(&route)?;
         assert_eq!(
             destinations
                 .into_iter()

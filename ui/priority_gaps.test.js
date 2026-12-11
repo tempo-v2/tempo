@@ -421,7 +421,7 @@ test("combined coverage shows both sides and an outside move survives a lost rec
     list: fixture => Response.json({ ...fixture, exclusion_revision: 0, summary: [
       side("white", [{ id: "a", name: "Italian", base: "a", variant: false }]),
       side("black", [{ id: "slav", name: "Slav", base: "slav", variant: false }]),
-    ], gaps: fixture.gaps.map(row => ({ ...row, combined: true, route: row.owners[0].lead_in, owners: [] })) }),
+    ], gaps: fixture.gaps.map(({ owners, ranking_repertoire, ...row }) => ({ ...row, combined: true, route: owners[0].lead_in, destinations: [0] })) }),
     inspect: (index, repertoire) => Response.json({
       status: "ready", position: index === 0 ? "sicilian" : "queen", repertoire,
       route: { fen, moves: index === 0 ? ["e2e4", "c7c5"] : ["d2d4", "d7d5"] },

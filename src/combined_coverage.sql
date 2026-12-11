@@ -43,3 +43,12 @@ CREATE TABLE IF NOT EXISTS coverage_nightly (
     day TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('preparing','ready','unavailable'))
 ) STRICT;
+
+-- Raw local reply addresses owned by the variant publication. Active
+-- membership is checked against the immutable line address at lookup.
+CREATE TABLE IF NOT EXISTS opening_variant_position (
+    variant TEXT NOT NULL,
+    position TEXT NOT NULL,
+    line TEXT NOT NULL,
+    PRIMARY KEY(variant,position,line)
+) STRICT, WITHOUT ROWID;

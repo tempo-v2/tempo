@@ -282,9 +282,21 @@ mod tests {
             },
             None,
         )?;
+        let variant_route = chess::parse_gap_pgn("1. e4 e5")?.main;
+        let variant_position = chess::position_id(&chess::board_at(&variant_route, 1)?);
+        predecessor.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('retained',?1,'black','Retained')", [&repertoires])?;
+        predecessor.execute(
+            "INSERT INTO opening_variant_line(variant,id,route,start_at,replaces) VALUES('retained','line',?1,1,1)",
+            [serde_json::to_string(&variant_route)?],
+        )?;
         drop(predecessor);
         crate::Database::migrate_games(&path)?;
         let mut db = crate::Database::init(&path)?;
+        assert!(crate::opening_variants::has_local_coverage_address(
+            &db,
+            "retained",
+            &variant_position
+        )?);
         let current_book = crate::opening_book::revision(&db)?;
         assert_eq!(db::dataset(&db)?, dataset);
         assert_eq!(db::Database::version(&db)?, 88);
