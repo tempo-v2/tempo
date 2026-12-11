@@ -3,10 +3,10 @@ use crate::{catalog, chess, db};
 use pgn_reader::shakmaty::{ByColor, ByRole, Chess, Position, san::SanPlus};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::Read};
+use std::collections::BTreeMap;
 
 const MAX_REPLIES: usize = 16_384;
-const MAX_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_RESULTS: usize = 5;
 
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,8 +33,7 @@ impl PositionIr {
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize)]
 pub struct Basis {
     dataset: String,
     repertoire_id: String,
@@ -42,40 +41,17 @@ pub struct Basis {
     reply_revision: i64,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct RepertoireIr {
-    schema_version: u8,
     basis: Basis,
     replies: Vec<Reply>,
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(Serialize))]
 struct Reply {
     fen: String,
     movement: String,
     answer_version: String,
-}
-
-#[derive(Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Options {
-    count: usize,
-}
-impl Default for Options {
-    fn default() -> Self {
-        Self { count: 5 }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    fen: String,
-    repertoire: RepertoireIr,
-    #[serde(default)]
-    options: Options,
 }
 
 #[derive(Serialize)]
@@ -330,30 +306,6 @@ pub fn close_pairs(
     })
 }
 
-pub fn analyze(
-    position: PositionIr,
-    repertoire: RepertoireIr,
-    options: Options,
-) -> Result<Analysis, Error> {
-    analyze_until(position, repertoire, options, || false)
-}
-
-pub fn analyze_until(
-    position: PositionIr,
-    repertoire: RepertoireIr,
-    options: Options,
-    cancelled: impl Fn() -> bool,
-) -> Result<Analysis, Error> {
-    if !(1..=10).contains(&options.count) {
-        return Err(Error::InvalidRequest);
-    }
-    let mut analysis = analyze_all(position, repertoire, false, None, &[], cancelled)?;
-    if let Outcome::Ranked { moves } = &mut analysis.outcome {
-        moves.truncate(options.count);
-    }
-    Ok(analysis)
-}
-
 pub fn all_candidates(
     position: PositionIr,
     repertoire: RepertoireIr,
@@ -373,8 +325,7 @@ fn analyze_all(
     withheld: &[String],
     cancelled: impl Fn() -> bool,
 ) -> Result<Analysis, Error> {
-    if repertoire.schema_version != 1
-        || !matches!(repertoire.basis.color.as_str(), "white" | "black")
+    if !matches!(repertoire.basis.color.as_str(), "white" | "black")
         || repertoire.basis.dataset.is_empty()
         || repertoire.basis.repertoire_id.is_empty()
         || repertoire.basis.reply_revision < 0
@@ -542,37 +493,9 @@ fn snapshot_with_limit(
         return Err(Error::InvalidSnapshot.into());
     }
     Ok(RepertoireIr {
-        schema_version: 1,
         basis,
         replies,
     })
-}
-
-pub fn export(
-    path: &std::path::Path,
-    repertoire: &str,
-    color: &str,
-) -> anyhow::Result<RepertoireIr> {
-    let db = db::Database::read(path)?;
-    let tx = db.unchecked_transaction()?;
-    snapshot(&tx, repertoire, color)
-}
-
-pub fn cli(input: impl Read) -> Result<Analysis, Error> {
-    let mut bytes = Vec::new();
-    input
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| Error::InvalidRequest)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(Error::WorkLimit);
-    }
-    let Request {
-        fen,
-        repertoire,
-        options,
-    } = serde_json::from_slice(&bytes).map_err(|_| Error::InvalidRequest)?;
-    analyze(PositionIr::parse(&fen)?, repertoire, options)
 }
 
 #[derive(Deserialize)]
@@ -668,7 +591,7 @@ impl BrowseRequest {
         if !self.nearby && !self.other_positions
             && let Outcome::Ranked { moves } = &mut analysis.outcome
         {
-            moves.truncate(Options::default().count);
+            moves.truncate(DEFAULT_RESULTS);
         }
         let nearby = if self.nearby {
             let mut matches = Vec::with_capacity(examples.len());
@@ -728,5 +651,104 @@ impl PositionReplyRequest {
         };
         let reply = catalog::opening_comparison_reply(db, &target)?.ok_or(Error::InvalidSnapshot)?;
         Ok(PositionReply::Saved { first_move: reply.movement, target })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    const AFTER_E5: &str = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2";
+    const AFTER_C5: &str = "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2";
+
+    fn query(fen: &str, rows: &[(&str, &str)]) -> (bool, Value) {
+        let repertoire = RepertoireIr {
+            basis: Basis {
+                dataset: "test".into(),
+                repertoire_id: "test".into(),
+                color: "white".into(),
+                reply_revision: 3,
+            },
+            replies: rows.iter().map(|(fen, movement)| Reply {
+                fen: (*fen).into(),
+                movement: (*movement).into(),
+                answer_version: "test".into(),
+            }).collect(),
+        };
+        match PositionIr::parse(fen)
+            .and_then(|position| analyze_all(position, repertoire, false, None, &[], || false))
+        {
+            Ok(result) => (true, serde_json::to_value(result).unwrap()),
+            Err(error) => (false, json!({"error": error})),
+        }
+    }
+
+    #[test]
+    fn ranks_the_closest_example_once_per_legal_saved_move() {
+        let clock_variant = AFTER_C5.replace("0 2", "1 4");
+        let rows = [
+            (START, "e2e4"),
+            (START, "e2e4"),
+            (AFTER_E5, "g1f3"),
+            (&clock_variant, "d2d4"),
+        ];
+        let (success, result) = query(AFTER_C5, &rows);
+        assert!(success);
+        let moves = result["moves"].as_array().unwrap();
+        assert_eq!(moves.len(), 2);
+        assert_eq!(moves[0]["first_move"], "d2d4");
+        assert_eq!(moves[0]["distance"], 0);
+        assert_eq!(moves[1]["san"], "Nf3");
+        assert_eq!(moves[1]["distance"], 12);
+        let (_, result) = query(START, &[(AFTER_E5, "g1f3"), (AFTER_C5, "g1f3")]);
+        assert_eq!(result["moves"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn distinguishes_empty_terminal_and_invalid() {
+        assert_eq!(query(START, &[]).1["moves"], json!([]));
+        let mate = "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1";
+        assert_eq!(
+            query(mate, &[]).1["outcome"],
+            json!({"kind":"checkmate","winner":"white"})
+        );
+        let (success, error) = query(START, &[(START, "e2e5")]);
+        assert!(!success);
+        assert_eq!(error["error"], "invalid_snapshot");
+    }
+
+    #[test]
+    fn compares_exact_special_move_identity() {
+        let castle = "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1";
+        assert_eq!(
+            query(castle, &[(castle, "e1g1")]).1["moves"][0]["first_move"],
+            "e1g1"
+        );
+        let check = "7k/P7/8/8/8/8/8/7K w - - 0 1";
+        assert_eq!(
+            query(check, &[(check, "a7a8q")]).1["moves"][0]["san"],
+            "a8=Q+"
+        );
+        let promotion = "7k/P7/8/8/8/8/8/7K w - - 0 1";
+        assert_eq!(
+            query(promotion, &[(promotion, "a7a8n")]).1["moves"][0]["first_move"],
+            "a7a8n"
+        );
+    }
+
+    #[test]
+    fn rejects_variant_encoding_and_zero_fullmove() {
+        let variant = START.replace("RNBQKBNR", "RNBQKBNR[N]");
+        let zero = START.replace("0 1", "0 0");
+        for fen in [&variant, &zero] {
+            let (success, reply) = query(fen, &[]);
+            assert!(!success);
+            assert_eq!(reply["error"], "invalid_request");
+            let (success, reply) = query(START, &[(fen, "e2e4")]);
+            assert!(!success);
+            assert_eq!(reply["error"], "invalid_snapshot");
+        }
     }
 }

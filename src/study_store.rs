@@ -1,7 +1,6 @@
 use crate::{chess, learning::Rating, study::*};
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
 
 pub fn current(db: &Connection) -> Result<Option<Review>> {
     if let Some(opening) = crate::opening_line::current(db)? {
@@ -242,52 +241,6 @@ pub(crate) fn close_card_controls(db: &Connection, attempt: i64) -> Result<()> {
         db.execute("UPDATE study SET active=NULL WHERE active=?1", [attempt])? == 1,
         Conflict::Attempt
     );
-    Ok(())
-}
-
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct ActiveRepairAttempt {
-    attempt: i64,
-    accepted: bool,
-    play: Option<i64>,
-    step: Option<usize>,
-}
-
-pub(crate) fn active_repair_attempt(
-    db: &Connection,
-    card: &str,
-) -> Result<Option<ActiveRepairAttempt>> {
-    let attempt = db
-        .query_row(
-            "SELECT a.id,a.result IS NOT NULL FROM study s JOIN attempts a ON a.id=s.active
-         WHERE a.card_id=?1",
-            [card],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let Some((attempt, accepted)) = attempt else {
-        return Ok(None);
-    };
-    let play = crate::full_line_store::for_review(db, attempt)?;
-    let step = play
-        .map(|id| crate::full_line_store::load(db, id).map(|play| play.ply))
-        .transpose()?;
-    Ok(Some(ActiveRepairAttempt {
-        attempt,
-        accepted,
-        play,
-        step,
-    }))
-}
-
-/// Close presentation only. Issued content and every accepted result stay replayable.
-pub(crate) fn close_repair_attempt(
-    db: &Connection,
-    attempt: Option<&ActiveRepairAttempt>,
-) -> Result<()> {
-    if let Some(attempt) = attempt {
-        close_card_controls(db, attempt.attempt)?;
-    }
     Ok(())
 }
 

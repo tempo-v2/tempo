@@ -2855,27 +2855,6 @@ pub(crate) fn prepare_required_test_day(db: &mut Connection, now: i64) -> Result
 }
 
 #[cfg(test)]
-pub(crate) fn prepare_tactic_repair_fixture_day(db: &mut Connection, now: i64) -> Result<()> {
-    anyhow::ensure!(
-        !db.query_row("SELECT EXISTS(SELECT 1 FROM cards WHERE kind='opening')", [], |row| row.get::<_, bool>(0))?,
-        "The tactic repair fixture must contain only tactics"
-    );
-    let (day, clock) = prepare_test_tactic_lanes(db, now)?;
-    // The retained schema predates authored Catalog generations. Publish its
-    // known-empty opening lane without installing any future schema objects.
-    let empty_openings = Draft {
-        selected: Vec::new(),
-        kind: "opening",
-        version: clock.openings,
-        source: "standard",
-        priority: clock.priority,
-        staged: None,
-    };
-    activate_new(db, &day, &empty_openings)?;
-    order::prepare_test(db, now)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{

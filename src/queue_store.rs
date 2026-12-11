@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 pub(crate) use daily_store::{MaintenanceOrder, order::ReadyGeneration};
 
@@ -1036,56 +1036,6 @@ pub(crate) fn activate_opening(db: &Connection, card: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct RepairWork {
-    pending: Option<PendingRepairWork>,
-    issued: Option<IssuedRepairWork>,
-}
-
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct PendingRepairWork {
-    availability: i64,
-    available_after: i64,
-    accepted_at: i64,
-    obligation: Option<i64>,
-}
-
-#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct IssuedRepairWork {
-    work: i64,
-    availability: i64,
-    schedule: i64,
-    issued_at: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    obligation: Option<i64>,
-}
-
-pub(crate) fn repair_work(db: &Connection, card: &str) -> Result<RepairWork> {
-    let pending = db.query_row(
-        "SELECT availability,available_after,accepted_at,obligation FROM queue_pending WHERE card_id=?1",
-        [card],
-        |r| Ok(PendingRepairWork { availability: r.get(0)?, available_after: r.get(1)?, accepted_at: r.get(2)?, obligation: r.get(3)? }),
-    ).optional()?;
-    // Older dry-run source schemas predate the issued retry identity.
-    let issued_sql = if crate::db::Database::version(db)? >= 45 {
-        "SELECT work,availability,schedule,issued_at,obligation FROM queue_issued WHERE card_id=?1"
-    } else {
-        "SELECT work,availability,schedule,issued_at,NULL FROM queue_issued WHERE card_id=?1"
-    };
-    let issued = db
-        .query_row(issued_sql, [card], |r| {
-            Ok(IssuedRepairWork {
-                work: r.get(0)?,
-                availability: r.get(1)?,
-                schedule: r.get(2)?,
-                issued_at: r.get(3)?,
-                obligation: r.get(4)?,
-            })
-        })
-        .optional()?;
-    Ok(RepairWork { pending, issued })
-}
-
 /// Every seeded row and its cursor are committed together. Ordinary writes maintain
 /// already-seeded entries in their own transactions, including inserts behind the cursor.
 #[cfg(test)]
@@ -1902,9 +1852,14 @@ mod tests {
         save_repeat(&db, "target", Some(42), now, 5)?;
         daily_store::order::prepare_test(&mut db, now)?;
         let first = select(&db, now)?.unwrap();
-        let repair = serde_json::to_value(repair_work(&db, "target")?)?;
-        assert_eq!(repair["issued"]["obligation"], 42);
-        assert!(repair["pending"].is_null());
+        let issued: i64 = db.query_row(
+            "SELECT obligation FROM queue_issued WHERE card_id='target'", [], |row| row.get(0),
+        )?;
+        assert_eq!(issued, 42);
+        let pending: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_pending WHERE card_id='target')", [], |row| row.get(0),
+        )?;
+        assert!(!pending);
         finish(&db, first.work, false, now)?;
         let obligation = |db: &Connection| {
             db.query_row(

@@ -3,7 +3,7 @@
 Use `npm --prefix ui ci` once per checkout and again when its lockfile changes.
 Run `tools/check.sh` for these short tests.
 
-- Repertoire similarity uses the real Tempo command.
+- Repertoire similarity tests the production ranking and position parser.
 - The tactic worker and its engine protocol use Rust fixture tests. The
   separate tests requiring host Stockfish remain ignored by default.
 - `npm --prefix ui test` runs JavaScript unit tests with Node's test runner.
@@ -31,6 +31,8 @@ execute and pass:
   real Games page in a local DOM fixture to check archive requests and rendering
   during Runner progress and malformed or unavailable status. It uses the locked
   UI dev dependencies and runs without launching a browser.
+- The read-only Capture audit verifies retained repair receipts against the
+  addressed original and corrected content.
 - Coverage forecast fixtures run with the locked chess-only Python tools project.
   Use `uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py`
   to run them directly. They check ownership of shared and variant gaps with

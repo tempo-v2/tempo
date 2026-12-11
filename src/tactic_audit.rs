@@ -1,9 +1,8 @@
 //! Keyset pages of authored Catalog content, immutable publication and retained
 //! evidence. A page holds its read snapshot only while loading addressed facts.
-use crate::{
-    catalog, chess, db, full_line_store, opening_engine, puzzle_repair, tactic_capture,
-    tactic_import,
-};
+mod repair_receipts;
+
+use crate::{catalog, chess, db, full_line_store, opening_engine, tactic_capture, tactic_import};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::Connection;
@@ -112,13 +111,13 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
             }
             Err(error) => return Err(error),
         }
-        row.repair = puzzle_repair::audit_mapping(&tx, &row.id)?;
+        row.repair = repair_receipts::mapping(&tx, &row.id)?;
         if let Some((old, corrected)) = &row.repair {
-            match puzzle_repair::verifies_mapping(&tx, old, corrected) {
+            match repair_receipts::verifies(&tx, old, corrected) {
                 Ok(verified) => row.repair_verified = verified,
                 Err(error)
                     if error.is::<serde_json::Error>()
-                        || error.is::<puzzle_repair::InvalidRepairReceipt>() =>
+                        || error.is::<repair_receipts::Invalid>() =>
                 {
                     row.repair_error = Some(error.to_string());
                 }
@@ -193,25 +192,25 @@ async fn evaluate_row(
             }),
         );
     }
-    if exact_capture && puzzle_repair::confirms(&saved.id, route) {
-        let repaired = saved.retired && saved.repair_verified;
-        return (
-            if repaired {
-                "retired_confirmed_original"
-            } else {
-                "strong_setup_mismatch"
-            },
-            json!({"policy":"exact-incident-repair-v1","whole_route_legal":true}),
-        );
-    }
-    if saved.repair_verified && exact_capture {
-        return (
-            "verified_retained_repair",
-            json!({
-                "policy":"exact-incident-repair-v1","whole_route_legal":true,
-                "whole_solution_engine_checked":false,
-            }),
-        );
+    if let Some((original, _)) = &saved.repair
+        && saved.repair_verified
+        && exact_capture
+    {
+        return if *original == saved.id {
+            (
+                "retired_confirmed_original",
+                json!({"policy":"exact-incident-repair-v1","whole_route_legal":true}),
+            )
+        } else {
+            (
+                "verified_retained_repair",
+                json!({
+                    "policy":"exact-incident-repair-v1",
+                    "whole_route_legal":true,
+                    "whole_solution_engine_checked":false,
+                }),
+            )
+        };
     }
     if saved.repair.is_some() && !saved.repair_verified {
         return (
@@ -299,16 +298,11 @@ mod tests {
     use crate::{db::Database, tactic_capture};
     use rusqlite::params;
 
-    #[tokio::test]
-    async fn one_unreadable_or_inconsistent_publication_does_not_certify_or_block_its_page()
-    -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("audit.sqlite3");
-        let mut db = Database::init(&path)?;
+    fn capture_pair(db: &mut Connection) -> Result<Vec<String>> {
         let mut imported = Vec::new();
         for (number, pgn) in [(1, "1. e4 e5 *"), (2, "1. d4 d5 *")] {
             let command = tactic_capture::Command::<tactic_import::Input> {
-                dataset: db::dataset(&db)?,
+                dataset: db::dataset(db)?,
                 request: format!("00000000-0000-4000-8000-{number:012}"),
                 input: serde_json::from_value(json!({"pgn":pgn}))?,
             };
@@ -325,9 +319,102 @@ mod tests {
                 "https://lichess.org/training/Ab123".into(),
                 &command.request,
             )?;
-            let reply = key.apply(&mut db, &prepared)?;
+            let reply = key.apply(db, &prepared)?;
             imported.push(reply["id"].as_str().unwrap().to_owned());
         }
+        Ok(imported)
+    }
+
+    #[tokio::test]
+    async fn retained_repair_verifies_without_writing_and_rejects_a_mismatched_receipt()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("audit.sqlite3");
+        let mut db = Database::init(&path)?;
+        let source = chess::Route {
+            fen: "7Q/pp2b1pp/1kp2q2/3p1B2/n7/5N2/PPP3PP/1K2R2R w - - 0 1".into(),
+            moves: vec!["f3h4".into(), "f6b2".into()],
+        };
+        let solver = chess::board_at(&source, 1)?;
+        let solution = chess::Route {
+            fen: chess::fen(&solver),
+            moves: source.moves[1..].to_vec(),
+        };
+        let mut publish = |route: &chess::Route| -> Result<String> {
+            let tx = db.transaction()?;
+            let plan = catalog::prepare_tactic(catalog::TacticInput {
+                name: "Capture repair fixture",
+                route,
+                answers: &route.moves[..1],
+                source: None,
+            })?;
+            let card = catalog::apply_authored_tactic(&tx, &plan, None)?;
+            tactic_capture::bind_solution(&tx, &card)?;
+            tx.commit()?;
+            Ok(card.id)
+        };
+        let original = &publish(&source)?;
+        let corrected = &publish(&solution)?;
+        let publication = full_line_store::card_publication(&db, corrected)?;
+        let receipt = json!({
+            "entry": {
+                "old_card": original,
+                "corrected_card": corrected,
+                "incident_attempt": 1903,
+                "incident_play": 46,
+                "old": {
+                    "content": catalog::authored_tactic_revision(&db, original)?,
+                    "publication": full_line_store::card_publication(&db, original)?,
+                    "learning": null
+                },
+                "corrected": publication,
+                "corrected_solver": chess::color_name(solver.turn()),
+                "corrected_answers": solution.moves[..1],
+                "destination": null,
+                "active": null,
+                "queue": {"pending": null, "issued": null}
+            },
+            "destination_after": {
+                "content": catalog::authored_tactic_revision(&db, corrected)?,
+                "publication": publication,
+                "learning": null
+            }
+        });
+        catalog::retire_authored_tactic(&db, original)?;
+        let store = |receipt: &Value| {
+            db.execute(
+                "INSERT OR REPLACE INTO captured_tactic_repairs VALUES (?1,?2,?3)",
+                params![original, corrected, receipt.to_string()],
+            )
+        };
+        store(&receipt)?;
+        let mut read = Database::read(&path)?;
+        let report = evaluate(load(&mut read, "")?, None).await;
+        assert_eq!(report["counts"]["retired_confirmed_original"], 1);
+        assert_eq!(report["counts"]["verified_retained_repair"], 1);
+        assert_eq!(read.total_changes(), 0);
+        for (field, value) in [
+            ("corrected_card", json!("different-card")),
+            ("incident_play", json!("invalid")),
+            ("queue", json!(false)),
+        ] {
+            let mut damaged = receipt.clone();
+            damaged["entry"][field] = value;
+            store(&damaged)?;
+            let report = evaluate(load(&mut read, "")?, None).await;
+            assert_eq!(report["counts"]["structural_invalid"], 2);
+            assert_eq!(read.total_changes(), 0);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_unreadable_or_inconsistent_publication_does_not_certify_or_block_its_page()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("audit.sqlite3");
+        let mut db = Database::init(&path)?;
+        let imported = capture_pair(&mut db)?;
         for replacement in [r#"["g1f3"]"#, "malformed"] {
             db.execute(
                 "UPDATE lichess_versions SET moves=?1 WHERE puzzle=?2",

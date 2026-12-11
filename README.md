@@ -16,7 +16,6 @@ reviews published opening and tactic cards using Good, Again, and FSRS.
 | Scan variant coverage | Coverage forecasts from a starting line and learner-move horizon using the effective replies supplied by Openings. A base transposition can rejoin a retained authored route. Coverage stores report pages on the original basis and identifies the owner of each gap. Variant forecasts produce authored coverage. |
 | Publish tactic | Tactics validates every move of the supplied PGN and publishes the solver position and accepted moves. Stable content identity makes imports and worker replay idempotent. |
 | Review | Study issues one durable attempt with a fixed answer set for the published card. The first legal answer or reveal accepts one Good/Again, writes FSRS and the repeat placement atomically, and saves a replayable receipt. Next is a separate operation. Source details are read separately after acceptance. |
-| Import old openings | One-time offline command takes a consistent read-only snapshot. It verifies and copies current repertoire content and starts schedules fresh. The new runtime cannot open a legacy database. |
 
 Position IDs hash a canonical orthodox position with side to move,
 castling rights and legal en passant. Games and the scanner share that
@@ -47,14 +46,8 @@ npm --prefix ui ci
 npm --prefix ui run build
 cargo build --locked
 mkdir -p .local
-target/debug/tempo import-openings /path/to/old.sqlite3 .local/tempo.sqlite3
 target/debug/tempo serve .local/tempo.sqlite3
 ```
-
-Omit the import command to start with an empty library. The migration
-prints reconciled routes and response counts per repertoire. Any
-unreconciled repertoire rolls back the whole import. Repeating the
-migration reuses existing lines and does not reset their new schedules.
 
 Open **http://127.0.0.1:41823**. Settings stores public player names. Games
 can import an entire provider archive, resume a failed import, or scan all
@@ -104,21 +97,12 @@ miss receives Again. Every opening selection uses this same study interface.
 Run `tempo audit-authored-puzzles DATABASE [AFTER]` on a consistent, read-only
 SQLite backup. Each page reads up to 16 authored IDs and returns the cursor
 for the next page. The output includes the saved route, answers, publication,
-retirement, provenance and repair mapping. Catalog validation replays the
+retirement, provenance and retained repair mapping. Catalog validation replays the
 whole route. Retained evidence and fresh comparisons are reported separately.
 A fresh comparison evaluates the solver start only and leaves unclear
 orientation or incomplete engine results unresolved. Use an isolated companion
 and allow at most 1.5 seconds per record for quick comparisons. External
 callers can cancel a page and resume from the last completed cursor.
-
-The separate `repair-captured-puzzles DATABASE dry-run-mate-reversal` command
-produces an addressed manifest for the confirmed two-ply mate reversal.
-The stopped-writer apply command accepts its exact dataset, schema,
-publication, Learning and affected work preconditions. A single transaction
-publishes the corrected solver start, retires the original, withdraws its
-addressed active work and records the repair receipt. Historical grades and
-original Learning remain attached to the original. A separately generated
-manifest is needed when the schema or preconditions change.
 
 ### Daily Study queue
 
@@ -338,19 +322,6 @@ highest-ranked eligible review when the next due opening belongs to that
 group. The command preserves committed attempts, Again placement and FSRS due
 times. Rank preparation runs outside the writer and activates in one commit
 after bounded staging turns.
-
-### Repertoire move similarity
-
-Export one repertoire's active replies with
-`tempo repertoire-similarity-input DATABASE REPERTOIRE COLOR`.
-Pass that JSON as `repertoire` in a request with the complete position `fen`
-to `tempo repertoire-similarity` on stdin. Optional `options.count` accepts
-1–10 and defaults to 5. The reply gives the closest saved example for each
-distinct legal move, using the repertoire's practice side. Distance compares
-piece placement, castling rights and legally available en passant. Zero
-distance means the same chess position. A ranked result can be empty.
-Terminal and opponent-turn results have their own statuses. Errors are JSON
-and exit nonzero. These commands leave the repertoire and Study data untouched.
 
 ### Private web access
 
