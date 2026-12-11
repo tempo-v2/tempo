@@ -99,9 +99,12 @@ checks the prepared positions against current disclosure before its first effect
 An exact accepted receipt or admitted batch checkpoint resolves first.
 Browse and Gaps use the same PGN link export for disclosed routes.
 
-Browse and Coverage page sets carry an opaque disclosure basis from their
-read snapshot. The server changes it when the protected position set changes.
-Browse requests for further pages carry the previous basis and restart if it
-changed. Clients use equality only to retire previous pages and saved tapes
-before showing a newly disclosed view. Entered moves and accepted command
+Browse, Coverage and Library page sets carry an opaque disclosure basis from
+their read snapshot. The server changes it when the protected position set
+changes. Browse and Library requests for further pages carry the previous basis.
+A changed basis withdraws the previous pages and saved replay. A Library page
+without a basis can start a fresh list, and unbound pagination is unavailable
+while a Study answer is protected. Scoped Library reads check the addressed
+profile before the basis, then check the cursor and at most 100 saved routes
+against the same Study disclosure snapshot. Entered moves and accepted command
 recovery remain independent.

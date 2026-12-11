@@ -180,6 +180,7 @@ case "${1:-develop}" in
     check_boundary opening_reply_job::tests::schema_52_reclaims_only_unpublished_queue_rows_from_saved_reply_jobs
     check_boundary preview_tests::direct_opening_edit_tags_current_http_receipt_and_preserves_legacy_replay
     check_boundary opening_disclosure_tests::library_page_and_additive_save_withhold_active_opening_reply
+    check_boundary opening_disclosure_tests::library_paging_rejects_an_old_basis_before_a_safe_later_cursor
     check_boundary opening_disclosure_tests::direct_route_edit_withholds_guesses_and_replays_accepted_receipts
     check_boundary opening_disclosure_tests::direct_route_edit_rechecks_disclosure_after_preparation
     check_boundary queue_store::tests::opening_daily_preparation_and_selection_cannot_read_study_state

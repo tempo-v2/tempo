@@ -20,6 +20,23 @@ macro_rules! query {
     };
 }
 
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum RepertoireLinesView {
+    Legacy(Vec<catalog::Opening>),
+    Scoped(RepertoireLinePages),
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RepertoireLinePages {
+    Page {
+        rows: Vec<catalog::Opening>,
+        disclosure_basis: String,
+    },
+    Changed,
+}
+
 pub(crate) struct RepertoireLines(PathBuf);
 
 pub(crate) fn repertoire_lines(database: PathBuf) -> RepertoireLines {
@@ -29,7 +46,7 @@ pub(crate) fn repertoire_lines(database: PathBuf) -> RepertoireLines {
 impl RepertoireLines {
     pub(crate) async fn execute(
         &self,
-        (id, color, dataset, after): (String, String, String, String),
+        (id, color, dataset, after, presented_basis): (String, String, String, String, Option<String>),
     ) -> anyhow::Result<Vec<u8>> {
         optional_read::project_before(
             Reader::Openings,
@@ -40,6 +57,18 @@ impl RepertoireLines {
                 let snapshot = db.transaction()?;
                 db::check_dataset(&snapshot, &dataset)?;
                 let withheld = crate::study_disclosure::withheld_opening_positions(&snapshot)?;
+                let disclosure_basis = crate::opening_disclosure::basis(&withheld);
+                if !after.is_empty() {
+                    match presented_basis.as_deref() {
+                        Some(basis) if basis != disclosure_basis => {
+                            return Ok(RepertoireLinesView::Scoped(RepertoireLinePages::Changed));
+                        }
+                        None if !withheld.is_empty() => {
+                            return Err(crate::study_disclosure::OpeningAnswerWithheld.into());
+                        }
+                        _ => {}
+                    }
+                }
                 let check = || {
                     anyhow::ensure!(!stopped(), optional_read::Unavailable);
                     Ok(())
@@ -64,7 +93,13 @@ impl RepertoireLines {
                         crate::study_disclosure::OpeningAnswerWithheld
                     );
                 }
-                Ok(page)
+                Ok(match presented_basis {
+                    Some(_) => RepertoireLinesView::Scoped(RepertoireLinePages::Page {
+                        rows: page,
+                        disclosure_basis,
+                    }),
+                    None => RepertoireLinesView::Legacy(page),
+                })
             },
             optional_read::encode,
         )

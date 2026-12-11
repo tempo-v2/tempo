@@ -131,7 +131,7 @@ async fn library_page_and_additive_save_withhold_active_opening_reply() -> Resul
         assert_eq!(page(&book, hidden_id).await?, held_page);
         assert_eq!(page(&book, "unknown").await?, held_page);
         assert_eq!(page(&other_book, "").await?, (StatusCode::OK, unrelated_page.clone()));
-        assert_eq!(page(&other_book, visible_cursor).await?, (StatusCode::OK, json!([])));
+        assert_eq!(page(&other_book, visible_cursor).await?, held_page);
 
         let mut during_lead_in = request(6, "Protected lead-in", &saved_moves);
         during_lead_in["start_at"] = json!(6);
@@ -145,6 +145,92 @@ async fn library_page_and_additive_save_withhold_active_opening_reply() -> Resul
         assert_eq!(independent.0, StatusCode::OK, "{independent:?}");
         assert_eq!(counts()?, (before.0 + 1, before.1 + 1));
         assert_eq!(study_disclosure::withheld_opening_positions(&fixture)?, retained);
+        Ok(())
+    }.await;
+    server.abort();
+    result
+}
+
+#[tokio::test]
+async fn library_paging_rejects_an_old_basis_before_a_safe_later_cursor() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let database = directory.path().join("library-basis.sqlite3");
+    let db = Database::init(&database)?;
+    let dataset = db::dataset(&db)?;
+    let protected = [&SICILIAN_LEAD[..], &["b1c3"]].concat();
+    let safe = white_line("Public route", &["e2e4", "e7e5", "g1f3"]).route;
+    let book = catalog::save_opening(&db, &white_line("Mixed repertoire", &protected), None)?;
+    let other = catalog::save_opening(
+        &db,
+        &white_line("Unrelated repertoire", &["d2d4", "d7d5", "c2c4"]),
+        None,
+    )?;
+    // Place a safe cursor at the page boundary after the protected route,
+    // and one safe row after the cursor. No Study attempt exists yet.
+    db.execute(
+        "WITH RECURSIVE pages(n) AS (
+             SELECT 1 UNION ALL SELECT n+1 FROM pages WHERE n<100
+         )
+         INSERT INTO openings(id,repertoire_id,name,color,route,start_at)
+         SELECT ?1 || printf('-%03d',n), ?1, 'Public line ' || n, 'white', ?2, 0
+         FROM pages",
+        rusqlite::params![book, serde_json::to_string(&safe)?],
+    )?;
+    let app = Arc::new(Runtime::new(
+        database.clone(),
+        writer::Writer::start(db, None)?,
+        None,
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let server =
+        tokio::spawn(axum::serve(listener, router(directory.path(), port, app)).into_future());
+    let result = async {
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+        let page = async |repertoire: &str, after: &str, basis: Option<&str>| -> Result<(StatusCode, Value)> {
+            let mut request = client
+                .get(format!("http://127.0.0.1:{port}/api/openings/repertoires/{repertoire}/white/lines"))
+                .query(&[("dataset", dataset.as_str()), ("after", after)]);
+            if let Some(basis) = basis {
+                request = request.query(&[("disclosure_basis", basis)]);
+            }
+            let response = request.send().await?;
+            Ok((response.status(), response.json().await?))
+        };
+        let (status, first) = page(&book, "", Some("")).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["rows"].as_array().unwrap().len(), 100);
+        assert_eq!(first["rows"][0]["route"]["moves"], json!(protected));
+        let old_basis = first["disclosure_basis"].as_str().unwrap();
+        let later_cursor = first["rows"][99]["id"].as_str().unwrap();
+        let (status, later) = page(&book, later_cursor, Some(old_basis)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(later["disclosure_basis"], old_basis);
+        assert_eq!(later["rows"][0]["route"]["moves"], json!(safe.moves));
+        assert_eq!(page(&book, later_cursor, None).await?, (StatusCode::OK, later["rows"].clone()));
+
+        let mut fixture = Database::open(&database)?;
+        issue_blind_reply(&mut fixture)?;
+        assert_eq!(
+            page(&book, later_cursor, Some(old_basis)).await?,
+            (StatusCode::OK, json!({"kind":"changed"})),
+            "a still-public cursor cannot append to an older disclosure basis"
+        );
+        let legacy = page(&book, later_cursor, None).await?;
+        assert_eq!(legacy.0, StatusCode::CONFLICT);
+        assert_eq!(legacy.1["code"], "opening_answer_withheld");
+        let (status, unrelated_first) = page(&other, "", Some("")).await?;
+        assert_eq!(status, StatusCode::OK);
+        let current_basis = unrelated_first["disclosure_basis"].as_str().unwrap();
+        assert_ne!(current_basis, old_basis);
+        assert_eq!(
+            page(&book, later_cursor, Some(current_basis)).await?,
+            (StatusCode::OK, json!({"kind":"page", "rows":later["rows"], "disclosure_basis":current_basis})),
+            "a fresh basis still reaches the unrelated page beyond the safe cursor"
+        );
+        let protected_first = page(&book, "", Some("")).await?;
+        assert_eq!(protected_first.0, StatusCode::CONFLICT);
+        assert_eq!(protected_first.1["code"], "opening_answer_withheld");
         Ok(())
     }.await;
     server.abort();

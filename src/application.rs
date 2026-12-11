@@ -364,9 +364,10 @@ impl RepertoireLines {
         color: String,
         dataset: String,
         after: String,
+        disclosure_basis: Option<String>,
     ) -> ViewResult {
         self.0
-            .execute((id, color, dataset, after))
+            .execute((id, color, dataset, after, disclosure_basis))
             .await
             .map(json_view)
             .map_err(ApiError)

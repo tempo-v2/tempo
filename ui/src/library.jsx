@@ -22,7 +22,7 @@ import {
 
 const repertoireLinesPath = (book, dataset) => repertoirePath(book) + "/lines?" + new URLSearchParams({ dataset });
 
-const emptyList = { rows: [], error: null, busy: false, more: false };
+const emptyList = { rows: [], error: null, busy: false, more: false, disclosureChanged: false };
 
 function useList(endpoint, dataset) {
   const [list, setList] = useState(() => ({ ...emptyList, session: { endpoint, dataset } }));
@@ -49,6 +49,7 @@ function useList(endpoint, dataset) {
     let request;
     let refresh = true;
     let tail;
+    let basis;
     let retired = false;
     function update(project) {
       setList(prior => prior.session === session ? { ...prior, ...project(prior) } : prior);
@@ -63,14 +64,30 @@ function useList(endpoint, dataset) {
       refresh = false;
       update(() => ({ busy: true }));
       try {
-        const query = appendPage ? (endpoint.includes("?") ? "&" : "?") + new URLSearchParams({ after: tail }) : "";
-        const page = await readViewWithRetry(endpoint + query, current.signal);
+        const query = new URLSearchParams();
+        if (appendPage) query.set("after", tail);
+        if (dataset) query.set("disclosure_basis", appendPage ? basis : "");
+        const suffix = query.size ? (endpoint.includes("?") ? "&" : "?") + query : "";
+        const reply = await readViewWithRetry(endpoint + suffix, current.signal);
         if (!active || current.signal.aborted || refresh) return;
+        const page = dataset ? reply?.rows : reply;
+        if (dataset && (reply?.kind !== "page" || !Array.isArray(page) ||
+            typeof reply.disclosure_basis !== "string" || !reply.disclosure_basis ||
+            (appendPage && reply.disclosure_basis !== basis))) {
+          tail = undefined;
+          basis = undefined;
+          update(() => ({ ...emptyList, disclosureChanged: true,
+            error: { message: "Saved lines changed. Reload the list to continue.", append: false } }));
+          return;
+        }
         if (dataset && Array.isArray(page) && page.some(line => line?.dataset !== dataset)) {
           throw Object.assign(new Error("This repertoire belongs to another Tempo profile."), { code: "stale_dataset" });
         }
+        const disclosureChanged = Boolean(dataset && basis && reply.disclosure_basis !== basis);
+        if (dataset) basis = reply.disclosure_basis;
         tail = page.at(-1)?.id;
         update(({ rows }) => ({
+          disclosureChanged,
           rows: appendPage ? [...rows, ...page] : page,
           more: page.length === 100,
           error: null,
@@ -83,6 +100,7 @@ function useList(endpoint, dataset) {
           update(() => ({ ...emptyList, error }));
         } else if (error.code === "opening_answer_withheld") {
           tail = undefined;
+          basis = undefined;
           update(() => ({ ...emptyList, error: { ...error, append: false } }));
         } else if (!refresh) update(() => ({ error }));
       } finally {
@@ -98,6 +116,7 @@ function useList(endpoint, dataset) {
         if (request || dataset) refresh = true;
         if (dataset) {
           tail = undefined;
+          basis = undefined;
           update(() => emptyList);
         }
         request?.abort();
@@ -115,7 +134,7 @@ function useList(endpoint, dataset) {
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
   }, [session]);
-  return { rows: list.rows, busy: list.busy, more: list.more, error: list.error, load, refresh };
+  return { ...list, load, refresh };
 }
 
 export function More({ list }) {
@@ -357,8 +376,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   });
   useLayoutEffect(() => {
     if (catalogChanged) concealSavedView();
-    else if (list.error?.code === "opening_answer_withheld") concealSavedView(selectedRepertoire);
-  }, [catalogChanged, list.error?.code, selectedRepertoire]);
+    else if (list.disclosureChanged || list.error?.code === "opening_answer_withheld") {
+      concealSavedView(selectedRepertoire);
+    }
+  }, [catalogChanged, list.disclosureChanged, list.error?.code, selectedRepertoire]);
   useEffect(() => {
     const hide = () => { if (document.hidden) concealSavedView(); };
     document.addEventListener("visibilitychange", hide);

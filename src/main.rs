@@ -686,6 +686,7 @@ struct RepertoireLinesPage {
     dataset: String,
     #[serde(default)]
     after: String,
+    disclosure_basis: Option<String>,
 }
 
 async fn repertoires(
@@ -726,7 +727,8 @@ async fn repertoire_lines(
     UrlPath((id, color)): UrlPath<(String, String)>,
     Query(page): Query<RepertoireLinesPage>,
 ) -> ViewResult {
-    api.lines(id, color, page.dataset, page.after).await
+    api.lines(id, color, page.dataset, page.after, page.disclosure_basis)
+        .await
 }
 
 async fn rename_repertoire(

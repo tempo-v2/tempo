@@ -374,6 +374,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let switchAfterRename = false;
   let foreignSavedLinePage = false;
   let withheldSavedLinePage = false;
+  let savedLineBasis = "first disclosure";
+  let changedSavedLinePage = false;
   let libraryHidden = false;
   Object.defineProperty(document, "hidden", { configurable: true, get: () => libraryHidden });
   let replacementCase;
@@ -455,13 +457,21 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       case "/api/openings/repertoires/saved/white/lines": {
         const expected = url.searchParams.get("dataset");
         const after = url.searchParams.get("after");
-        savedLineReads.push({ expected, after });
+        const basis = url.searchParams.get("disclosure_basis");
+        savedLineReads.push({ expected, after, basis });
         if (expected !== dataset) return staleFeedback();
-        if (foreignSavedLinePage) return Response.json([{ dataset: "B", id: "foreign", name: "Foreign saved line" }]);
+        if (foreignSavedLinePage) return Response.json({ kind: "page", disclosure_basis: savedLineBasis,
+          rows: [{ dataset: "B", id: "foreign", name: "Foreign saved line" }] });
+        if (changedSavedLinePage) return Response.json({ kind: "changed" });
         if (withheldSavedLinePage) return Response.json({ code: "opening_answer_withheld",
           error: "Finish the active Study exercise before viewing or saving these opening moves." }, { status: 409 });
-        return Response.json(Array.from({ length: 100 }, (_, index) => ({ dataset, id: `line-${index}`,
-          name: `${dataset} saved line ${index}`, repertoire_id: "saved", color: "white", start_at: 0, route: gameRoute })));
+        const start = after ? Number(after.slice("line-".length)) + 1 : 0;
+        const rows = Array.from({ length: 100 }, (_, offset) => {
+          const number = start + offset;
+          return { dataset, id: `line-${number}`, name: `${dataset} saved line ${number}`,
+            repertoire_id: "saved", color: "white", start_at: 0, route: gameRoute };
+        });
+        return Response.json({ kind: "page", disclosure_basis: savedLineBasis, rows });
       }
       case "/api/openings/repertoires/saved/white": {
         if (request.method === "POST") {
@@ -934,13 +944,33 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await openLibrary();
     assert.deepEqual(repertoireReads.at(-1), { expected: "A", active: "A" });
     await click("Browse moves");
-    assert.deepEqual(savedLineReads, [{ expected: "A", after: null }]);
+    assert.deepEqual(savedLineReads, [{ expected: "A", after: null, basis: "" }]);
     assert.match(document.body.textContent, /A saved line 0/);
     await click("A saved line 0");
     assert.ok(button("Analyze position"), "a disclosed replay is selected");
+    await click("Load more");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99", basis: "first disclosure" });
+    assert.match(document.body.textContent, /Page 1 of 10/, "the stable basis keeps both loaded pages");
+    savedLineBasis = "next disclosure";
+    await click("Load more");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-199", basis: "first disclosure" });
+    assert.doesNotMatch(document.body.textContent, /A saved line 0/, "a safe later page cannot retain a protected first page");
+    assert.equal(Boolean(button("Analyze position")), false, "stale appended pages also retire their selected replay");
+    assert.match(document.body.textContent, /Saved lines changed/);
+    await click("Retry list");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null, basis: "" });
+    assert.match(document.body.textContent, /A saved line 0/);
+    await click("A saved line 0");
+    changedSavedLinePage = true;
+    await click("Load more");
+    assert.doesNotMatch(document.body.textContent, /A saved line 0/, "the server can invalidate a stale page set without rows");
+    assert.equal(Boolean(button("Analyze position")), false);
+    changedSavedLinePage = false;
+    await click("Retry list");
+    await click("A saved line 0");
     withheldSavedLinePage = true;
     await click("Load more");
-    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99" });
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99", basis: savedLineBasis });
     assert.match(document.body.textContent, /Finish the active Study exercise/);
     assert.doesNotMatch(document.body.textContent, /A saved line 0/);
     assert.equal(Boolean(button("Load more")), false);
@@ -948,7 +978,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(button("Edit line"), undefined);
     withheldSavedLinePage = false;
     await click("Retry list");
-    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null });
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null, basis: "" });
     assert.match(document.body.textContent, /A saved line 0/);
     await click("A saved line 0");
     await click("Analyze position");
@@ -959,14 +989,14 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     withheldSavedLinePage = true;
     libraryHidden = false;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
-    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null });
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null, basis: "" });
     assert.match(document.body.textContent, /Finish the active Study exercise/);
     assert.equal(button("Back to saved line"), undefined);
     withheldSavedLinePage = false;
     await click("Retry list");
     dataset = "B";
     await click("Load more");
-    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99" });
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99", basis: savedLineBasis });
     assert.match(document.body.textContent, /Tempo profile changed/);
     assert.doesNotMatch(document.body.textContent, /[AB] saved line 0/);
     assert.equal(Boolean(button("Retry list")), false);
