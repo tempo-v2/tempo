@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 case "${1:-develop}" in
   develop)
     time cargo test --locked --bin tempo repertoire_similarity::tests
+    time cargo test --locked --bin tempo coverage::tests::mounted_gap_review_withholds_a_covered_reply_during_blind_study -- --exact
     time cargo test --locked -p tempo-stockfish-analysis --bin tempo-tactic-worker --test contract
     time npm --prefix ui test
     ;;
@@ -33,6 +34,7 @@ case "${1:-develop}" in
     check_boundary preview_tests::writer_panic_keeps_service_lock_until_mounted_explorer_credential_write_exits
     check_boundary preview_tests::tactic_preparation_shutdown_reaches_the_parser_before_releasing_its_slot
     check_boundary gap_pgn::tests::correction_stops_inside_its_second_pgn_pass
+    check_boundary coverage::tests::mounted_gap_review_withholds_a_covered_reply_during_blind_study
     check_boundary gap_edit::tests::preview_and_replace_transposed_reply_preserves_history_and_replays
     check_boundary tactic_import::tests::post_verification_provenance_stops_during_encoding_and_keeps_receipt_bytes
     check_boundary job_store::tests::manual_upload_cancels_during_whitespace_validation

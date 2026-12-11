@@ -7,6 +7,7 @@ use crate::{
 use anyhow::{Result, ensure};
 use axum::Json;
 use pgn_reader::shakmaty::{Chess, Color, Position, san::SanPlus};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path, time::Duration};
 use tokio::sync::Semaphore;
@@ -15,6 +16,7 @@ static SLOT: Semaphore = Semaphore::const_new(1);
 const REVIEW_LIMIT: Duration = Duration::from_millis(5750);
 const DISPLAY_COUNT: usize = 5;
 const MAX_LOSS_CP: i64 = 30;
+type WithheldPositions = fn(&Connection) -> Result<Vec<String>>;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +48,7 @@ pub struct Reply {
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Review {
+    Withheld,
     Covered {
         san: String,
     },
@@ -81,10 +84,11 @@ pub async fn review(
     database: std::path::PathBuf,
     opening_engine: Option<crate::opening_engine::Endpoint>,
     address: Address,
+    withheld_positions: WithheldPositions,
 ) -> Result<Json<Reply>, ApiError> {
     let result = match SLOT.try_acquire() {
         Ok(_permit) => {
-            let work = inspect(&database, opening_engine.as_ref(), &address);
+            let work = inspect(&database, opening_engine.as_ref(), &address, withheld_positions);
             match tokio::time::timeout(REVIEW_LIMIT, work).await {
                 Ok(result) => result.map_err(ApiError)?,
                 Err(_) => Review::Unavailable,
@@ -102,6 +106,7 @@ async fn inspect(
     database: &Path,
     engine_endpoint: Option<&opening_engine::Endpoint>,
     address: &Address,
+    withheld_positions: WithheldPositions,
 ) -> Result<Review> {
     let report = address.report.clone();
     let index = address.gap;
@@ -117,10 +122,14 @@ async fn inspect(
                 chess::color_name(board.turn()) == scan.color,
                 "Unexpected gap side to move"
             );
+            let position = chess::position_id(&board);
+            if withheld_positions(&tx)?.contains(&position) {
+                return Ok(Target::Resolved(Review::Withheld));
+            }
             if let Some(reply) = crate::catalog::current_opening_reply(
                 &tx,
                 &scan.repertoire,
-                &chess::position_id(&board),
+                &position,
             )? {
                 if reply.quarantined {
                     return Ok(Target::Resolved(Review::Conflict));
@@ -148,6 +157,7 @@ async fn inspect(
     };
 
     let board = chess::position(&gap.fen)?;
+    let position_id = chess::position_id(&board);
     let position = PositionIr::parse(&gap.fen)?;
     let repertoire = gap.repertoire.clone();
     let candidates = optional_read::read_value(
@@ -156,8 +166,9 @@ async fn inspect(
         move |db, stopped| {
             let tx = db.transaction()?;
             let input = similarity::snapshot(&tx, &repertoire, &gap.color)?;
+            let withheld = withheld_positions(&tx)?;
             drop(tx);
-            Ok(similarity::all_candidates(position, input, stopped)?)
+            Ok(similarity::all_candidates(position, input, &withheld, stopped)?)
         },
     );
     let engine = opening_engine::evaluate(
@@ -180,13 +191,31 @@ async fn inspect(
         }
         _ => return Ok(Review::Unavailable),
     };
-    let fresh = optional_read::read_value(
+    let state = optional_read::read_value(
         optional_read::Reader::RepertoireSimilarity,
         database.to_owned(),
-        move |db, _| Ok(super::revision(db, &gap.repertoire)? == gap.revision),
+        move |db, _| {
+            let tx = db.transaction()?;
+            let withheld = withheld_positions(&tx)?;
+            if withheld.contains(&position_id) {
+                return Ok(Review::Withheld);
+            }
+            if let Review::Ranked { choices, .. } = &result
+                && choices.iter().any(|choice| choice.example.as_ref().is_some_and(
+                    |example| withheld.contains(&example.position_id)
+                ))
+            {
+                return Ok(Review::Withheld);
+            }
+            Ok(if super::revision(&tx, &gap.repertoire)? == gap.revision {
+                result
+            } else {
+                Review::Stale
+            })
+        },
     )
     .await?;
-    Ok(if fresh { result } else { Review::Stale })
+    Ok(state)
 }
 
 fn san(board: &Chess, movement: &str) -> Result<String> {

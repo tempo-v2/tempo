@@ -309,9 +309,10 @@ pub fn close_pairs(
 pub fn all_candidates(
     position: PositionIr,
     repertoire: RepertoireIr,
+    withheld: &[String],
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<Candidate>, Error> {
-    match analyze_all(position, repertoire, false, None, &[], cancelled)?.outcome {
+    match analyze_all(position, repertoire, false, None, withheld, cancelled)?.outcome {
         Outcome::Ranked { moves } => Ok(moves),
         Outcome::OpponentToMove | Outcome::Terminal { .. } => Ok(Vec::new()),
     }

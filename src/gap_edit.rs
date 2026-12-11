@@ -12,7 +12,7 @@ use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Draft {
@@ -43,6 +43,25 @@ struct Edit {
     conflicts: BTreeMap<String, Conflict>,
 }
 
+#[derive(Default)]
+struct Disclosure(BTreeSet<String>);
+
+impl Disclosure {
+    fn record_route(&mut self, route: &chess::Route, stopped: &dyn Fn() -> bool) -> Result<()> {
+        chess::visit_route(route, |_, board, _| {
+            ensure!(!stopped(), writer::Unavailable);
+            self.0.insert(chess::position_id(board));
+            Ok(())
+        })
+    }
+
+    fn check(&self, connection: &Connection, withheld: coverage::WithheldPositions) -> Result<()> {
+        ensure!(self.0.is_empty() || !withheld(connection)?.iter().any(|position| self.0.contains(position)),
+            coverage::Withheld);
+        Ok(())
+    }
+}
+
 struct GapPgnInput<'a> {
     bytes: &'a [u8],
     stopped: &'a dyn Fn() -> bool,
@@ -62,6 +81,12 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
 }
 
 fn build_until(c: &Connection, draft: Draft, stopped: &dyn Fn() -> bool) -> Result<Edit> {
+    build_edit(c, draft, stopped, None)
+}
+
+fn build_edit(
+    c: &Connection, draft: Draft, stopped: &dyn Fn() -> bool, mut disclosure: Option<&mut Disclosure>,
+) -> Result<Edit> {
     ensure!(!stopped(), writer::Unavailable);
     ensure!(
         draft.pgn.len() <= 128 * 1024,
@@ -158,6 +183,11 @@ fn build_until(c: &Connection, draft: Draft, stopped: &dyn Fn() -> bool) -> Resu
     for (position, cards) in responses {
         ensure!(!stopped(), writer::Unavailable);
         let prior = catalog::current_opening_reply(c, &scan.repertoire, &position)?;
+        if let Some(disclosure) = &mut disclosure
+            && prior.is_some()
+        {
+            disclosure.0.insert(position.clone());
+        }
         let unanimous = cards.iter().all(|card| card.version == cards[0].version);
         let status = match &prior {
             None if unanimous => {
@@ -207,6 +237,9 @@ fn build_until(c: &Connection, draft: Draft, stopped: &dyn Fn() -> bool) -> Resu
                 (_, current) => current,
             };
             let recorded = missing_current && saved_route.is_some();
+            if let (Some(disclosure), Some(route)) = (&mut disclosure, &saved_route) {
+                disclosure.record_route(route, stopped)?;
+            }
             let mut conflict = describe_conflict(&position, &cards, saved.as_ref(), saved_route)?;
             conflict.saved_route_limited =
                 missing_current && contexts.limited && conflict.saved.is_some();
@@ -429,15 +462,20 @@ pub async fn preview(
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     shutdown: tokio::sync::watch::Sender<bool>,
     input: Preview,
+    withheld: coverage::WithheldPositions,
 ) -> ApiResult {
     let deadline = preparation_deadline();
     if input.replacements.is_empty() {
-        let edit = prepare_gap(
+        let (edit, disclosure) = prepare_gap(
             database.clone(),
             &content_preparation,
             deadline,
             Some(shutdown.subscribe()),
-            move |snapshot, stopped| build_until(snapshot, input.draft, stopped),
+            move |snapshot, stopped| {
+                let mut disclosure = Disclosure::default();
+                let edit = build_edit(snapshot, input.draft, stopped, Some(&mut disclosure))?;
+                Ok((edit, disclosure))
+            },
         )
         .await?;
         check_fresh(
@@ -447,24 +485,27 @@ pub async fn preview(
             edit.repertoire,
             edit.revision,
             None,
+            disclosure,
+            withheld,
             shutdown.subscribe(),
         )
         .await?;
         return Ok(Json(edit.preview));
     }
-    let (repertoire, revision, line_revision, view) = prepare_gap(
+    let (repertoire, revision, line_revision, view, disclosure) = prepare_gap(
         database.clone(),
         &content_preparation,
         deadline,
         Some(shutdown.subscribe()),
         move |tx, stopped| {
-            let mut edit = build_until(tx, input.draft.clone(), stopped)?;
+            let mut disclosure = Disclosure::default();
+            let mut edit = build_edit(tx, input.draft.clone(), stopped, Some(&mut disclosure))?;
             let line_revision = opening_replacement::revision(tx, &edit.repertoire)?;
             let staged = stage(&mut edit, &input.replacements);
             edit.preview["conflicts"] = json!(edit.conflicts.values().collect::<Vec<_>>());
             edit.preview["staged"] = json!(staged);
             if !edit.has_conflicts && staged.iter().all(|choice| choice.valid) {
-                let replacement = plan_replacement(tx, &input, &edit, stopped)?;
+                let replacement = plan_replacement(tx, &input, &edit, Some(&mut disclosure), stopped)?;
                 let identity = replacement_id(
                     &input.draft,
                     &input.replacements,
@@ -484,7 +525,7 @@ pub async fn preview(
                     "over_budget":over_budget,
                 });
             }
-            Ok((edit.repertoire, edit.revision, line_revision, edit.preview))
+            Ok((edit.repertoire, edit.revision, line_revision, edit.preview, disclosure))
         },
     )
     .await?;
@@ -495,6 +536,8 @@ pub async fn preview(
         repertoire,
         revision,
         Some(line_revision),
+        disclosure,
+        withheld,
         shutdown.subscribe(),
     )
     .await?;
@@ -539,6 +582,7 @@ fn plan_replacement(
     c: &Connection,
     input: &Preview,
     edit: &Edit,
+    disclosure: Option<&mut Disclosure>,
     stopped: &dyn Fn() -> bool,
 ) -> Result<opening_replacement::Replacement> {
     let (scan, _, _) = coverage::selected(c, &input.draft.report, input.draft.gap)?;
@@ -548,6 +592,7 @@ fn plan_replacement(
         &scan.color,
         &input.replacements,
         &edit.plans,
+        disclosure.map(|disclosure| &mut disclosure.0),
         &|| {
             ensure!(!stopped(), writer::Unavailable);
             Ok(())
@@ -624,7 +669,7 @@ pub async fn replace(
                 !edit.has_conflicts && staged.iter().all(|choice| choice.valid),
                 Conflicts
             );
-            let replacement = plan_replacement(tx, &preview, &edit, stopped)?;
+            let replacement = plan_replacement(tx, &preview, &edit, None, stopped)?;
             edit.command = identity;
             Ok(Ok((edit, replacement)))
         },
@@ -678,9 +723,12 @@ async fn check_fresh(
     repertoire: String,
     revision: i64,
     line_revision: Option<i64>,
+    disclosure: Disclosure,
+    withheld: coverage::WithheldPositions,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ApiError> {
     prepare_gap(database, slots, deadline, Some(shutdown), move |snapshot, _| {
+        disclosure.check(snapshot, withheld)?;
         ensure!(
             coverage::revision(snapshot, &repertoire)? == revision,
             Stale
@@ -708,16 +756,18 @@ pub async fn correct(
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     shutdown: tokio::sync::watch::Sender<bool>,
     input: Correct,
+    withheld: coverage::WithheldPositions,
 ) -> ApiResult {
     use anyhow::Context;
     let deadline = preparation_deadline();
-    let (repertoire, revision, result) = prepare_gap(
+    let (repertoire, revision, result, disclosure) = prepare_gap(
         database.clone(),
         &content_preparation,
         deadline,
         Some(shutdown.subscribe()),
         move |tx, stopped| -> Result<_> {
-            let edit = build_until(tx, input.draft.clone(), stopped)?;
+            let mut disclosure = Disclosure::default();
+            let edit = build_edit(tx, input.draft.clone(), stopped, Some(&mut disclosure))?;
             let conflict = edit
                 .conflicts
                 .get(&input.position)
@@ -752,7 +802,7 @@ pub async fn correct(
                     stopped,
                 )?
             };
-            Ok((edit.repertoire, edit.revision, json!(correction)))
+            Ok((edit.repertoire, edit.revision, json!(correction), disclosure))
         },
     )
     .await?;
@@ -763,6 +813,8 @@ pub async fn correct(
         repertoire,
         revision,
         None,
+        disclosure,
+        withheld,
         shutdown.subscribe(),
     )
     .await?;
@@ -1249,6 +1301,46 @@ mod tests {
             ),
         )?;
         coverage::backfill_views(&c)?;
+        {
+            use axum::{body::{Body, to_bytes}, handler::Handler, http::{Request, StatusCode}};
+            let writer = crate::writer::Writer::start(Database::init(&database)?, None)?;
+            let runtime = std::sync::Arc::new(crate::Runtime::new(database.clone(), writer, None));
+            let preview = || Handler::call(
+                crate::http_analysis::preview_gap_edit,
+                Request::post("/api/coverage/preview")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&draft).unwrap())).unwrap(),
+                runtime.clone(),
+            );
+            let correct = || Handler::call(
+                crate::http_analysis::correct_gap,
+                Request::post("/api/coverage/correct")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"draft":draft,"position":old_position}).to_string())).unwrap(),
+                runtime.clone(),
+            );
+            let read = |response: axum::response::Response| async {
+                let status = response.status();
+                let bytes = to_bytes(response.into_body(), 128 * 1024).await?;
+                Ok::<_, anyhow::Error>((status, serde_json::from_slice::<Value>(&bytes)?))
+            };
+            c.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                VALUES('blind-transposition','tactic','Blind test','white',?1,?2,'[\"f1b5\"]')",
+                (chess::fen(&chess::board_at(&original, 6)?), &old_position))?;
+            crate::study_store::issue(&c, Some(("blind-transposition", "tactic")))?;
+            for (status, payload) in [read(preview().await).await?, read(correct().await).await?] {
+                assert_eq!(status, StatusCode::CONFLICT, "{payload}");
+                assert_eq!(payload["code"], "coverage_reply_withheld");
+                assert!(!payload.to_string().contains("Bb5"));
+            }
+            crate::study_store::issue(&c, None)?;
+            let (status, shown) = read(preview().await).await?;
+            assert_eq!(status, StatusCode::OK, "{shown}");
+            assert_eq!(shown["conflicts"][0]["saved"]["reply"], "4. Bb5");
+            let (status, shown) = read(correct().await).await?;
+            assert_eq!(status, StatusCode::OK, "{shown}");
+            assert!(shown["pgn"].as_str().unwrap().contains("Bb5"));
+        }
         let cancelled_draft = draft.clone();
         let cancelled = prepare_gap(
             database.clone(),
@@ -1364,7 +1456,7 @@ mod tests {
                     Authorization::Allow
                 }));
                 let cancelled = || stopped() || reading_sources.load(Ordering::Relaxed);
-                plan_replacement(snapshot, &replacement_input, &edit, &cancelled).map(|_| ())
+                plan_replacement(snapshot, &replacement_input, &edit, None, &cancelled).map(|_| ())
             },
         ).await;
         assert!(

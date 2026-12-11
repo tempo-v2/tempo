@@ -89,7 +89,8 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
         reportFailures++;
         return Response.json({ error: "Report unavailable" }, { status: 503 });
       }
-      return Response.json(report("old-report"));
+      const old = report("old-report");
+      return Response.json({ ...old, scan: { ...old.scan, route: null } });
     }
     if (path === "/api/coverage/b-report/gaps") return Response.json(report("b-report"));
     if (path === "/api/coverage/new-report/gaps") return Response.json(report("b-report"));

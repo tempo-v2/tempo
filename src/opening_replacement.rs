@@ -298,11 +298,22 @@ fn authored(input: &catalog::OpeningInput) -> Result<Option<catalog::OpeningPlan
     Ok(Some(catalog::prepare_opening(input)?))
 }
 
-fn format_route(route: &chess::Route) -> Result<String> {
+fn format_route(
+    route: &chess::Route,
+    disclosed: Option<&mut BTreeSet<String>>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<String> {
     let Some((reply, prefix)) = route.moves.split_last() else {
         return Ok("Starting position".into());
     };
     let position = chess::position_id(&chess::board_at(route, prefix.len())?);
+    if let Some(disclosed) = disclosed {
+        chess::visit_route(route, |_, board, _| {
+            check()?;
+            disclosed.insert(chess::position_id(board));
+            Ok(())
+        })?;
+    }
     gap_pgn::line_text(
         &chess::Route {
             fen: route.fen.clone(),
@@ -321,7 +332,7 @@ pub fn plan(
     selected: &Choices,
     incoming: &[catalog::OpeningPlan],
 ) -> Result<Replacement> {
-    plan_until(db, repertoire, color, selected, incoming, &|| Ok(()))
+    plan_until(db, repertoire, color, selected, incoming, None, &|| Ok(()))
 }
 
 pub(crate) fn plan_until(
@@ -330,6 +341,7 @@ pub(crate) fn plan_until(
     color: &str,
     selected: &Choices,
     incoming: &[catalog::OpeningPlan],
+    disclosed: Option<&mut BTreeSet<String>>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Replacement> {
     let proposed = incoming
@@ -358,6 +370,7 @@ pub(crate) fn plan_until(
         incoming,
         &proposed,
         None,
+        disclosed,
         check,
     )
 }
@@ -397,6 +410,7 @@ pub fn plan_reply(
         &[],
         &Choices::new(),
         Some(retain),
+        None,
         check,
     )
 }
@@ -410,6 +424,7 @@ fn plan_changes(
     incoming: &[catalog::OpeningPlan],
     proposed: &Choices,
     retain: Option<RetainReply<'_>>,
+    mut disclosed: Option<&mut BTreeSet<String>>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Replacement> {
     let lines = saved_lines(db, repertoire, color, check)?;
@@ -462,7 +477,7 @@ fn plan_changes(
             );
             continue;
         }
-        let before = format_route(&line.input.route)?;
+        let before = format_route(&line.input.route, disclosed.as_deref_mut(), check)?;
         removed.extend(
             previous
                 .cards
@@ -479,7 +494,7 @@ fn plan_changes(
             before,
             after: next
                 .as_ref()
-                .map(|_| format_route(&input.route))
+                .map(|_| format_route(&input.route, disclosed.as_deref_mut(), check))
                 .transpose()?,
             stopped_at: change.stopped_at,
         });

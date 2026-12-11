@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api } from "./api.js";
 import { ChessBoard } from "./board.jsx";
@@ -21,7 +21,7 @@ function compareScores(a, b) {
 function decodeReview(reply, report, index, fen) {
   const incomplete = new Error("The move review reply was incomplete.");
   if (reply?.report !== report || reply.gap !== index) throw incomplete;
-  if (["conflict", "stale", "terminal", "busy", "unavailable"].includes(reply.status)) return reply;
+  if (["conflict", "stale", "terminal", "busy", "unavailable", "withheld"].includes(reply.status)) return reply;
   const legal = new Map(new Chess(fen).moves({ verbose: true }).map(({ lan, san }) => [lan, san]));
   if (reply.status === "covered" && [...legal.values()].includes(reply.san)) return reply;
   if (reply.status !== "ranked" || typeof reply.winning_mate !== "boolean" ||
@@ -54,9 +54,12 @@ export function GapReview({ report, index, fen, color, start, staged, canReview,
   const [selection, setSelection] = useState(null);
   const [example, setExample] = useState(false);
   const [loading, setLoading] = useState(false);
+  const openExample = useRef(null);
 
   useEffect(() => {
     if ((!start && !retry) || document.hidden) return;
+    const requestedExample = openExample.current;
+    openExample.current = null;
     const request = new AbortController();
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(6000)]);
     const hide = () => {
@@ -68,11 +71,17 @@ export function GapReview({ report, index, fen, color, start, staged, canReview,
     document.addEventListener("visibilitychange", hide);
     setSortBy(null);
     setReview(null);
-    setSelection(null);
+    setSelection(requestedExample?.move ?? null);
     setExample(false);
     setLoading(true);
     api("coverage/gaps/review", { report, gap: index }, signal, { requireJson: true })
-      .then(reply => setReview(decodeReview(reply, report, index, fen)))
+      .then(reply => {
+        if (request.signal.aborted) return;
+        const current = decodeReview(reply, report, index, fen);
+        setReview(current);
+        setExample(Boolean(requestedExample && current.choices?.some(choice =>
+          choice.first_move === requestedExample.move && choice.example?.fen === requestedExample.fen)));
+      })
       .catch(() => {
         if (!request.signal.aborted) setReview({ status: "unavailable" });
       })
@@ -92,6 +101,7 @@ export function GapReview({ report, index, fen, color, start, staged, canReview,
   const shapes = arrow ? [{ orig: arrow.slice(0, 2), dest: arrow.slice(2, 4), brush: "green" }] : [];
   const stale = ["covered", "stale", "conflict"].includes(review?.status);
   const unavailable = ["busy", "unavailable"].includes(review?.status);
+  const withheld = review?.status === "withheld";
 
   return <section aria-label="Review gap">
     <div className="similar-moves-board">
@@ -99,9 +109,10 @@ export function GapReview({ report, index, fen, color, start, staged, canReview,
         identity={savedFen ? "saved-gap-example" : "coverage-gap"} shapes={shapes} />
     </div>
     {loading && <p role="status">Reviewing moves…</p>}
-    {!loading && (!review || unavailable) &&
+    {!loading && (!review || unavailable || withheld) &&
       <button type="button" disabled={!canReview} onClick={() => setRetry(value => value + 1)}>{review ? "Retry review" : "Review moves"}</button>}
     {unavailable && <p>Move review is temporarily unavailable.</p>}
+    {withheld && <p>Saved replies are hidden during your active Study exercise.</p>}
     {review?.status === "covered" && <p>Already covered · {review.san}</p>}
     {review?.status === "conflict" && <p>This position has an unresolved repertoire conflict.</p>}
     {review?.status === "stale" && <p>The repertoire has changed since this scan.</p>}
@@ -126,7 +137,14 @@ export function GapReview({ report, index, fen, color, start, staged, canReview,
               render: row => evaluation(row.score) },
           }} />
         <div className="controls">
-          {selected?.example && <button type="button" aria-pressed={!!savedFen} onClick={() => setExample(value => !value)}>
+          {selected?.example && <button type="button" aria-pressed={!!savedFen} onClick={() => {
+            if (savedFen) {
+              setExample(false);
+            } else {
+              openExample.current = { move: selected.first_move, fen: selected.example.fen };
+              setRetry(value => value + 1);
+            }
+          }}>
             {savedFen ? "Show gap position" : "Show closest saved position"}
           </button>}
           <button type="button" disabled={!canStage} onClick={() => onStage(selected.first_move)}>Use reply</button>

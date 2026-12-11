@@ -538,13 +538,18 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
       case "/api/coverage/variants/french-variant":
         return Response.json({ dataset: "A", replacements: [{ position: "pos", movement: "e4", alternate: "e2e4", route: { moves: [] }, ply: 0 }] });
       case "/api/coverage/variant-report/gaps": return Response.json(report("variant-report", "italian", "ruy"));
-      case "/api/coverage/base-report/gaps": return Response.json(report("base-report", "french", null));
+      case "/api/coverage/base-report/gaps": {
+        const base = report("base-report", "french", null);
+        return Response.json({ ...base, total: base.total + 1, gaps: [
+          { withheld: true, probability: 0.5 }, ...base.gaps,
+        ] });
+      }
       case "/api/coverage/base-report/studied": return Response.json({ id: "base-report", studied: 0 });
       case "/api/coverage/variants/save": return Response.json({ error: "Writer unavailable" }, { status: 503 });
       case "/api/coverage/variants/preview":
         return Response.json({ ...pending.expected, command: "second-save", address: body.address, variant_name: "Ruy", removes: 1 });
       case "/api/coverage": return Response.json({ id: "base-report" });
-      case "/api/coverage/gaps/review": return Response.json({ report: body.report, gap: body.gap, status: "unavailable" });
+      case "/api/coverage/gaps/review": return Response.json({ report: body.report, gap: body.gap, status: "withheld" });
       default: assert.fail("unexpected request " + path);
     }
   });
@@ -577,7 +582,10 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
     assert.ok(requests.some(({ path, body }) => path === "/api/coverage" && body.repertoire === "french" && !body.variant && body.dataset === "A"));
     assert.match(document.querySelector("h3").textContent, /French/);
     await click("Work on next gap");
-    assert.ok(requests.some(({ path, body }) => path === "/api/coverage/gaps/review" && body.report === "base-report"));
+    assert.ok(requests.some(({ path, body }) => path === "/api/coverage/gaps/review" && body.report === "base-report" && body.gap === 1));
+    assert.match(document.body.textContent, /Hidden during Study/);
+    assert.match(document.body.textContent, /Saved replies are hidden during your active Study exercise/);
+    assert.equal(document.querySelector('textarea').disabled, false, "withholding evidence leaves manual authoring available");
     assert.equal(button("Retry review").disabled, false);
     assert.deepEqual(JSON.parse(values.get(pendingKey)), pending);
 

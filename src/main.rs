@@ -500,6 +500,12 @@ impl IntoResponse for ApiError {
             }
             return (StatusCode::CONFLICT, Json(reply)).into_response();
         }
+        if self.0.is::<coverage::Withheld>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"coverage_reply_withheld","error":self.0.to_string()})),
+            ).into_response();
+        }
         if self.0.is::<gap_edit::Conflicts>() {
             return (
                 StatusCode::CONFLICT,
@@ -6143,6 +6149,7 @@ mod preview_tests {
         }))?;
         let delivery = tokio::spawn(gap_edit::preview(
             database.clone(), app.test_content_slots(), shutdown.clone(), request,
+            crate::study_card_actions::withheld_opening_positions,
         ));
         tokio::time::timeout(Duration::from_secs(2), preparing).await??;
         shutdown.send_replace(true);

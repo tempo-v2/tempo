@@ -152,6 +152,16 @@ function keepReportFreshness(report, observed) {
     : { ...report, stale, model_superseded };
 }
 
+function observedPage(report, page) {
+  const current = keepReportFreshness(report, page);
+  if (page.scan.route) return current;
+  return {
+    ...current,
+    scan: page.scan,
+    gaps: current.gaps.map(gap => ({ withheld: true, probability: gap.probability })),
+  };
+}
+
 function requireReportPage(page, id, dataset) {
   if (page?.id !== id || page.dataset !== dataset || !Array.isArray(page.gaps)) {
     throw new Error("The gap page does not match this Coverage report.");
@@ -322,8 +332,10 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     && (!loadedReport.scan.variant || (variantSave.dataset && reportDataset === variantSave.dataset)) ? loadedReport : null;
   const pendingSave = draft.pending;
   const gapIndex = pendingSave?.draft.gap ?? draft.index;
-  const gap = report?.gaps[gapIndex] ??
+  const selectedRow = report?.gaps[gapIndex] ??
     (selectedGap?.report === requestedReport && selectedGap?.index === gapIndex ? selectedGap?.gap : null);
+  const gap = !report?.scan.route || selectedRow?.withheld ? null : selectedRow;
+  const nextGap = report?.gaps.findIndex(row => !row.withheld) ?? -1;
   const headingKey = report && repertoireKey({ id: report.scan.repertoire, color: report.scan.color });
   const pagedSelection = picker.rows.find(book => repertoireKey(book) === draft.book);
   const pagedHeading = picker.rows.find(book => repertoireKey(book) === headingKey);
@@ -406,7 +418,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
       try {
         const page = await request.result;
         if (signal.aborted || request.signal.aborted || generation !== reportGeneration.current) return;
-        setReport(current => current?.id === requestedReport ? keepReportFreshness(current, page) : current);
+        setReport(current => current?.id === requestedReport ? observedPage(current, page) : current);
         const gap = page.gaps[gapIndex - offset];
         if (!gap) throw new Error("The saved gap was unavailable.");
         setSelectedGap({ report: requestedReport, index: gapIndex, gap });
@@ -759,9 +771,11 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     try {
       const page = await request.result;
       if (!mounted.current || request.signal.aborted || generation !== reportGeneration.current || viewIdentity(currentDraft()) !== view) return;
-      setReport(current => current?.id === id && current.gaps.length === offset
-        ? { ...keepReportFreshness(current, page), gaps: [...current.gaps, ...page.gaps] }
-        : current);
+      setReport(current => {
+        if (current?.id !== id || current.gaps.length !== offset) return current;
+        const observed = observedPage(current, page);
+        return { ...observed, gaps: [...observed.gaps, ...page.gaps] };
+      });
     } catch (failure) {
       if (mounted.current && !request.signal.aborted && generation === reportGeneration.current && viewIdentity(currentDraft()) === view) {
         setAppendState({ view, offset, error: failure.message });
@@ -839,14 +853,19 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     {draft.applyCommand && <button disabled={busy} onClick={() => applyOrder(draft.applyCommand)}>Retry applying order</button>}
     {pendingSave && (!report || !gap) && <button disabled={busy} onClick={() => save(pendingSave)}>Retry same save</button>}
     {report && <><h3>{report.variant_name ?? reportBook?.example_line ?? "Repertoire"} · {report.scan.color}</h3>
-      <p>From {notation(position(report.scan.route))||"the starting position"} through your move {report.scan.through} · {report.model}</p>
+      <p>{report.scan.route ? <>From {notation(position(report.scan.route)) || "the starting position"} </> :
+        <>Starting line hidden during Study · </>}through your move {report.scan.through} · {report.model}</p>
       <p>Authored {range(report.authored,report.unresolved)}
         {coverageChange?.report === report.id && ` (from ${percent(coverageChange.previous)} before save)`} {!report.scan.variant && <>· Personally studied {currentSummary?.unavailable ? <button onClick={() => setSummaryRetry(n => n + 1)}>Retry summary</button> : currentSummary ? range(currentSummary.studied,report.unresolved) : "Loading…"}</>}</p>
       <p>Ended early {percent(report.ended)} · Unresolved {percent(report.unresolved)} (conflicting replies {percent(report.conflict)})</p>
       {report.model_superseded && !report.scan.variant && <p>Rescan with the current model before applying this order to due opening reviews.</p>}
-      {(report.model_superseded||report.stale||error||saved||previous!=null) && <button disabled={locked || !canRetryReport} onClick={()=>run(()=>scan(report.scan,report.model_superseded ? null : previous))}>Retry scan</button>}
+      {(report.model_superseded||report.stale||error||saved||previous!=null) && <button disabled={locked || !canRetryReport || !report.scan.route} onClick={()=>run(()=>scan(report.scan,report.model_superseded ? null : previous))}>Retry scan</button>}
       {!report.scan.variant && <button disabled={blocked||report.model_superseded} onClick={()=>applyOrder({ report: report.id, command: crypto.randomUUID() })}>Apply to opening order for due reviews</button>}
-      {report.gaps.length>0 && <button disabled={blockedSelection} onClick={()=>open(0)}>Work on next gap</button>}
+      {nextGap >= 0 && <button disabled={blockedSelection} onClick={()=>open(nextGap)}>Work on next gap</button>}
+      {(!report.scan.route || selectedRow?.withheld || report.gaps.some(row => row.withheld)) && <p role="status">
+        Some lines are hidden during your active Study exercise.{" "}
+        <button type="button" onClick={() => setReload(value => value + 1)}>Reload gaps</button>
+      </p>}
       {gap && report.scan.variant && <section>
         <h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3>
         <p>{lead(report,gap).text}</p>
@@ -951,7 +970,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
           rowKey={index => index} columnOrder={["probability", "line"]} sortable maxRows={20} columns={{
             probability: { label: "Probability", compare: (a, b) => report.gaps[a].probability - report.gaps[b].probability,
               render: index => percent(report.gaps[index].probability) },
-            line: { label: "Lead-in", render: index =>
+            line: { label: "Lead-in", render: index => report.gaps[index].withheld ? "Hidden during Study" :
               <button type="button" aria-pressed={index === gapIndex} disabled={blockedSelection}
                 onClick={() => open(index)}>{gapLeadIn(report, report.gaps[index])}</button> },
           }} />
