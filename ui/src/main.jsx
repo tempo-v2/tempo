@@ -20,7 +20,7 @@ import { PieceGlideContext, usePieceGlide } from "./piece_glide.js";
 import { useOpeningPlayback } from "./opening_playback.js";
 import { Notifications, ToastOutlet, useNotifications } from "./notifications.jsx";
 
-import { Gaps } from "./gaps.jsx";
+import { OpeningGaps } from "./priority_gaps.jsx";
 import { OpeningPatterns } from "./opening_patterns.jsx";
 import { RepertoireConsistency } from "./repertoire_consistency.jsx";
 
@@ -369,7 +369,7 @@ function App({ privateAccess }) {
         onCoverage={start => { setCoverageStart(start); setOpeningTab("Gaps"); }}
         renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds })} />}
       {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onReplay={openGame} onDraft={addOpening} />}
-      {page === "Openings" && openingTab==="Gaps" && <Gaps start={coverageStart} />}
+      {page === "Openings" && openingTab==="Gaps" && <OpeningGaps start={coverageStart} onSettings={openExplorerSettings} />}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft}
         onStudyOpening={chooseOpeningStudy} initialRepertoire={openingStudyBook}

@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 case "${1:-develop}" in
   develop)
     time cargo test --locked --bin tempo repertoire_similarity::tests
+    time cargo test --locked --bin tempo coverage::priority::tests
     time cargo test --locked -p tempo-stockfish-analysis --bin tempo-tactic-worker --test contract
     time npm --prefix ui test
     ;;
@@ -267,6 +268,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::retained_generation_zero_answer_is_bounded_and_rebuilds_before_next
     check_boundary daily_store::tests::single_daily_statement_is_interrupted_within_its_lane_quantum
     check_boundary coverage::tests::predecessor_report_proves_only_its_original_dataset
+    check_boundary coverage::priority::tests::actual_archive_encounters_change_order_and_share_exact_position_identity
     check_boundary coverage::tests::old_report_preserves_commands_but_cannot_set_a_new_order
     check_boundary coverage::tests::apply_receipt_migration_preserves_count_and_rejects_inconsistent_sources
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots

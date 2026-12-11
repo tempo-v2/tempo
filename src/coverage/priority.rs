@@ -1,17 +1,23 @@
 //! Ranking for the first missing learner reply in a saved Coverage scope.
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::{ApiError, ApiResult, Database, ViewResult, catalog, db, games, optional_read, writer};
 use anyhow::{Result, ensure};
-use serde::Serialize;
-use serde::Deserialize;
-use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
-use rusqlite::{Connection, OptionalExtension};
-use serde_json::{Value, json};
 use pgn_reader::shakmaty::{Color, Position};
-use crate::{catalog, db, games, Database, ApiError, ApiResult, ViewResult, optional_read, writer};
+use rusqlite::{Connection, OptionalExtension};
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use crate::chess::Route;
-use crate::{chess, game_opening_review::{self, CoverageEncounter, CoverageReply}};
+use crate::{
+    chess,
+    game_opening_review::{self, CoverageEncounter, CoverageReply},
+};
 
 const MAIA_PRIOR_GAMES: f64 = 20.0;
 const HORIZON: u32 = 10;
@@ -26,7 +32,7 @@ struct Basis {
     dataset: String,
     day: String,
     openings: i64,
-    archive: String,
+    archive: i64,
     model: &'static str,
 }
 
@@ -35,7 +41,7 @@ fn basis(db: &Connection) -> Result<Basis> {
         dataset: db::dataset(db)?,
         day: chrono::Local::now().date_naive().to_string(),
         openings: crate::opening_book::revision(db)?,
-        archive: games::pattern_revision(db)?,
+        archive: games::coverage_archive_revision(db)?,
         model: super::CURRENT_MODEL,
     })
 }
@@ -53,33 +59,58 @@ fn scopes(db: &Connection, dataset: &str, stopped: &dyn Fn() -> bool) -> Result<
         while let Some(id) = catalog::next_repertoire(db, color, &after)? {
             ensure!(!stopped(), optional_read::Unavailable);
             let mut anchors = Vec::new();
-            let complete = catalog::visit_game_pattern_routes(db, &id, color, stopped, |mut route, start| {
-                route.moves.truncate(start);
-                let board = chess::board_at(&route, route.moves.len())?;
-                if board.fullmoves().get() < HORIZON ||
-                    board.fullmoves().get() == HORIZON && chess::color_name(board.turn()) == color
-                {
-                    anchors.push(route);
-                }
-                Ok(())
-            })?;
-            ensure!(complete, "Repertoire exceeds the priority scope input limit");
-            anchors.sort_by(|a, b| a.moves.len().cmp(&b.moves.len()).then(a.fen.cmp(&b.fen)).then(a.moves.cmp(&b.moves)));
+            let complete =
+                catalog::visit_game_pattern_routes(db, &id, color, stopped, |mut route, start| {
+                    route.moves.truncate(start);
+                    let board = chess::board_at(&route, route.moves.len())?;
+                    if board.fullmoves().get() < HORIZON
+                        || board.fullmoves().get() == HORIZON
+                            && chess::color_name(board.turn()) == color
+                    {
+                        anchors.push(route);
+                    }
+                    Ok(())
+                })?;
+            ensure!(
+                complete,
+                "Repertoire exceeds the priority scope input limit"
+            );
+            anchors.sort_by(|a, b| {
+                a.moves
+                    .len()
+                    .cmp(&b.moves.len())
+                    .then(a.fen.cmp(&b.fen))
+                    .then(a.moves.cmp(&b.moves))
+            });
             let mut roots: Vec<Route> = Vec::new();
             for route in anchors {
-                if roots.iter().any(|root| root.fen == route.fen && route.moves.starts_with(&root.moves)) {
+                if roots
+                    .iter()
+                    .any(|root| root.fen == route.fen && route.moves.starts_with(&root.moves))
+                {
                     continue;
                 }
-                ensure!(result.len() + roots.len() < MAX_SCOPES, "Too many active opening scopes");
+                ensure!(
+                    result.len() + roots.len() < MAX_SCOPES,
+                    "Too many active opening scopes"
+                );
                 roots.push(route);
             }
             let revision = super::revision(db, &id)?;
             let name = catalog::repertoire_label(db, &id, color)?.unwrap_or_default();
             for route in roots {
-                result.push(Scope { revision, name: name.clone(), scan: super::Scan {
-                    repertoire: id.clone(), color: color.into(), variant: None,
-                    dataset: Some(dataset.into()), route, through: HORIZON,
-                }});
+                result.push(Scope {
+                    revision,
+                    name: name.clone(),
+                    scan: super::Scan {
+                        repertoire: id.clone(),
+                        color: color.into(),
+                        variant: None,
+                        dataset: Some(dataset.into()),
+                        route,
+                        through: HORIZON,
+                    },
+                });
             }
             after = id;
         }
@@ -89,23 +120,66 @@ fn scopes(db: &Connection, dataset: &str, stopped: &dyn Fn() -> bool) -> Result<
 
 fn read_forecast(path: &Path, id: &str) -> Result<super::Forecast> {
     let db = Database::read_with_busy_timeout(path, Duration::ZERO)?;
-    let report: String = db.query_row("SELECT report FROM coverage_report WHERE id=?1", [id], |row| row.get(0))?;
+    let report: String = db.query_row(
+        "SELECT report FROM coverage_report WHERE id=?1",
+        [id],
+        |row| row.get(0),
+    )?;
     Ok(serde_json::from_str(&report)?)
 }
 
-fn game_counts(path: &Path, scan: &super::Scan, captured: &Basis, deadline: Instant,
-    shutdown: &tokio::sync::watch::Receiver<bool>) -> Result<GameCounts>
-{
+async fn reclaim(writer: &writer::Writer, deadline: Instant) -> Result<()> {
+    loop {
+        let more = writer.optional_until(deadline.min(Instant::now() + Duration::from_secs(2)), |db| {
+            let tx = db.transaction()?;
+            let retired: Option<String> = tx.query_row(
+                "SELECT generation FROM priority_gap_stage
+                 WHERE published=0 OR sequence NOT IN(
+                    SELECT sequence FROM priority_gap_stage WHERE published=1 ORDER BY sequence DESC LIMIT 2
+                 ) ORDER BY sequence LIMIT 1", [], |row| row.get(0),
+            ).optional()?;
+            let Some(retired) = retired else { return Ok(false) };
+            let removed = tx.execute(
+                "DELETE FROM priority_gap_row WHERE generation=?1 AND ordinal IN(
+                    SELECT ordinal FROM priority_gap_row WHERE generation=?1 ORDER BY ordinal LIMIT 96
+                 )", [&retired],
+            )?;
+            if removed == 0 {
+                tx.execute("DELETE FROM priority_gap_stage WHERE generation=?1", [&retired])?;
+            }
+            tx.commit()?;
+            Ok(true)
+        }).await?;
+        if !more {
+            return Ok(());
+        }
+    }
+}
+
+fn game_counts(
+    path: &Path,
+    scan: &super::Scan,
+    captured: &Basis,
+    deadline: Instant,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+) -> Result<GameCounts> {
     let stopped = || Instant::now() >= deadline || *shutdown.borrow();
     let mut db = Database::read_with_busy_timeout(path, Duration::ZERO)?;
     let anchor = chess::position_id(&chess::board_at(&scan.route, scan.route.moves.len())?);
     let last_day = chrono::NaiveDate::parse_from_str(&captured.day, "%Y-%m-%d")?;
     let floor = (last_day - chrono::Days::new(29)).to_string();
-    let learner = if scan.color == "white" { Color::White } else { Color::Black };
+    let learner = if scan.color == "white" {
+        Color::White
+    } else {
+        Color::Black
+    };
     let (replies, through) = {
         let tx = db.transaction()?;
         ensure!(basis(&tx)? == *captured, catalog::Stale);
-        (catalog::coverage_replies(&tx, &scan.repertoire, &scan.color, &stopped)?, games::pattern_high_water(&tx)?)
+        (
+            catalog::coverage_replies(&tx, &scan.repertoire, &scan.color, &stopped)?,
+            games::pattern_high_water(&tx)?,
+        )
     };
     let mut after = 0;
     let mut counts = GameCounts::new();
@@ -113,17 +187,34 @@ fn game_counts(path: &Path, scan: &super::Scan, captured: &Basis, deadline: Inst
     while after < through {
         ensure!(!stopped(), optional_read::Unavailable);
         let tx = db.transaction()?;
-        let page = games::pattern_page(&tx, after, through, 16)?;
+        let page = games::coverage_archive_page(&tx, after, through)?;
         after = page.last().map_or(through, |game| game.ordinal);
         for row in page {
-            if row.color != scan.color { continue; }
-            let Some(day) = games::pattern_day(&tx, &row.id)? else { continue };
-            if day < floor || day > captured.day { continue; }
-            ensure!(admitted < 32_768, "Games coverage exceeds its recent archive limit");
+            if row.color != scan.color {
+                continue;
+            }
+            let Some(day) = games::pattern_day(&tx, &row.id)? else {
+                continue;
+            };
+            if day < floor || day > captured.day {
+                continue;
+            }
+            ensure!(
+                admitted < 32_768,
+                "Games coverage exceeds its recent archive limit"
+            );
             admitted += 1;
             let (game, color) = games::book_game(&tx, &row.id)?;
             ensure!(color == learner, catalog::Stale);
-            counts.observe(row.id, &game, color, &anchor, scan.through, &replies, &stopped)?;
+            counts.observe(
+                row.id,
+                &game,
+                color,
+                &anchor,
+                scan.through,
+                &replies,
+                &stopped,
+            )?;
         }
     }
     Ok(counts)
@@ -138,7 +229,10 @@ pub(super) struct GameCounts {
 
 impl GameCounts {
     pub(super) fn new() -> Self {
-        Self { reached_anchor: 0, by_position: BTreeMap::new() }
+        Self {
+            reached_anchor: 0,
+            by_position: BTreeMap::new(),
+        }
     }
 
     pub(super) fn observe(
@@ -152,18 +246,27 @@ impl GameCounts {
         stopped: &dyn Fn() -> bool,
     ) -> Result<()> {
         let occurrence = game_opening_review::coverage_encounter(
-            game, learner, anchor, horizon, |position| match replies.get(position) {
+            game,
+            learner,
+            anchor,
+            horizon,
+            |position| match replies.get(position) {
                 None => CoverageReply::Missing,
                 Some(Some(reply)) => CoverageReply::Authored(reply),
                 Some(None) => CoverageReply::Unresolved,
-            }, stopped,
+            },
+            stopped,
         )?;
         match occurrence {
             CoverageEncounter::OutsideScope => {}
             CoverageEncounter::Reached => self.reached_anchor += 1,
             CoverageEncounter::Gap { position, suffix } => {
                 self.reached_anchor += 1;
-                self.by_position.entry(position).or_insert_with(|| (suffix, BTreeSet::new())).1.insert(game_id);
+                self.by_position
+                    .entry(position)
+                    .or_insert_with(|| (suffix, BTreeSet::new()))
+                    .1
+                    .insert(game_id);
             }
         }
         Ok(())
@@ -186,29 +289,51 @@ pub(super) fn scope_gaps(
             model.insert(position, (gap.moves.clone(), gap.probability));
         }
     }
-    let positions = model.keys().chain(games.iter().flat_map(|games| games.by_position.keys()))
-        .cloned().collect::<BTreeSet<_>>();
+    let positions = model
+        .keys()
+        .chain(games.iter().flat_map(|games| games.by_position.keys()))
+        .cloned()
+        .collect::<BTreeSet<_>>();
     let complete_forecast = forecast.is_some_and(|forecast| forecast.unresolved <= 0.000_000_01);
-    Ok(positions.into_iter().filter_map(|position| {
-        let prediction = model.get(&position);
-        let observed = games.as_ref().and_then(|games| games.by_position.get(&position));
-        let suffix = prediction.map(|(suffix, _)| suffix).or(observed.map(|(suffix, _)| suffix))?;
-        let mut lead_in = scan.route.clone();
-        lead_in.moves.extend_from_slice(suffix);
-        Some(ScopeGap {
-            lead_in, position, repertoire: scan.repertoire.clone(), color: scan.color.clone(),
-            scope: scope.into(), reply_revision, anchor_plies: scan.route.moves.len(),
-            maia: prediction.map(|(_, probability)| *probability).or_else(|| complete_forecast.then_some(0.0)),
-            games: games.as_ref().map_or(GameEvidence::Unavailable, |games| GameEvidence::Complete {
-                reached_anchor: games.reached_anchor,
-                encounters: observed.map(|(_, ids)| ids.clone()).unwrap_or_default(),
-            }),
+    Ok(positions
+        .into_iter()
+        .filter_map(|position| {
+            let prediction = model.get(&position);
+            let observed = games
+                .as_ref()
+                .and_then(|games| games.by_position.get(&position));
+            let suffix = prediction
+                .map(|(suffix, _)| suffix)
+                .or(observed.map(|(suffix, _)| suffix))?;
+            let mut lead_in = scan.route.clone();
+            lead_in.moves.extend_from_slice(suffix);
+            Some(ScopeGap {
+                lead_in,
+                position,
+                repertoire: scan.repertoire.clone(),
+                color: scan.color.clone(),
+                scope: scope.into(),
+                reply_revision,
+                anchor_plies: scan.route.moves.len(),
+                maia: prediction
+                    .map(|(_, probability)| *probability)
+                    .or_else(|| complete_forecast.then_some(0.0)),
+                games: games.as_ref().map_or(GameEvidence::Unavailable, |games| {
+                    GameEvidence::Complete {
+                        reached_anchor: games.reached_anchor,
+                        encounters: observed.map(|(_, ids)| ids.clone()).unwrap_or_default(),
+                    }
+                }),
+            })
         })
-    }).collect())
+        .collect())
 }
 
 pub(super) enum GameEvidence {
-    Complete { reached_anchor: u64, encounters: BTreeSet<String> },
+    Complete {
+        reached_anchor: u64,
+        encounters: BTreeSet<String>,
+    },
     Unavailable,
 }
 
@@ -255,15 +380,20 @@ async fn prepare(path: PathBuf, writer: writer::Writer, expected_dataset: String
         let stop = shutdown.clone();
         tokio::task::spawn_blocking(move || -> Result<_> {
             let mut db = Database::read_with_busy_timeout(&scope_path, Duration::ZERO)?;
-            db.progress_handler(1000, Some(move || Instant::now() >= deadline || *stop.borrow()));
+            db.progress_handler(
+                1000,
+                Some(move || Instant::now() >= deadline || *stop.borrow()),
+            );
             let tx = db.transaction()?;
             let captured = basis(&tx)?;
             ensure!(captured.dataset == expected_dataset, db::DatasetMismatch);
             let scopes = scopes(&tx, &captured.dataset, &|| Instant::now() >= deadline)?;
             Ok((captured, scopes))
-        }).await??
+        })
+        .await??
     };
     let encoded_basis = serde_json::to_string(&captured)?;
+    reclaim(&writer, deadline).await?;
     let generation = format!("{:032x}", rand::random::<u128>());
     let captured = std::sync::Arc::new(captured);
     let mut gaps = Vec::new();
@@ -276,39 +406,93 @@ async fn prepare(path: PathBuf, writer: writer::Writer, expected_dataset: String
         let games_basis = captured.clone();
         let games_shutdown = shutdown.clone();
         let games = tokio::task::spawn_blocking(move || {
-            game_counts(&games_path, &games_scope, &games_basis, deadline, &games_shutdown)
+            game_counts(
+                &games_path,
+                &games_scope,
+                &games_basis,
+                deadline,
+                &games_shutdown,
+            )
         });
-        let report = tokio::time::timeout_at(deadline.into(), super::scan::prepare(
-            path.clone(), writer.clone(), shutdown.clone(), scope.scan.clone(),
-        )).await.ok().and_then(Result::ok);
+        let report = tokio::time::timeout_at(
+            deadline.into(),
+            super::scan::prepare(
+                path.clone(),
+                writer.clone(),
+                shutdown.clone(),
+                scope.scan.clone(),
+            ),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
         let games = games.await?.ok();
         let forecast = if let Some(report) = report.filter(|report| report == &id) {
             let forecast_path = path.clone();
-            tokio::task::spawn_blocking(move || read_forecast(&forecast_path, &report)).await?.ok()
-        } else { None };
+            tokio::task::spawn_blocking(move || read_forecast(&forecast_path, &report))
+                .await?
+                .ok()
+        } else {
+            None
+        };
         ensure!(!stopped(), optional_read::Unavailable);
-        let mass = forecast.as_ref().map(|forecast| json!({
-            "authored":forecast.paths.iter().map(|(_, mass)| mass).sum::<f64>(),
-            "open":forecast.gaps.iter().map(|gap| gap.probability).sum::<f64>(),
-            "ended":forecast.ended,"unresolved":forecast.unresolved
-        }));
+        let mass = forecast.as_ref().map(|forecast| {
+            json!({
+                "authored":forecast.paths.iter().map(|(_, mass)| mass).sum::<f64>(),
+                "open":forecast.gaps.iter().map(|gap| gap.probability).sum::<f64>(),
+                "ended":forecast.ended,"unresolved":forecast.unresolved
+            })
+        });
         summary.push(json!({
             "repertoire":scope.scan.repertoire,"name":scope.name,"color":scope.scan.color,
             "anchor":scope.scan.route,"maia":mass,
             "games":games.as_ref().map(|counts| counts.reached_anchor)
         }));
-        gaps.extend(scope_gaps(&scope.scan, &id, scope.revision, forecast.as_ref(), games)?);
-        ensure!(gaps.len() <= MAX_ROWS, "Priority gap projection exceeds its row budget");
+        gaps.extend(scope_gaps(
+            &scope.scan,
+            &id,
+            scope.revision,
+            forecast.as_ref(),
+            games,
+        )?);
+        ensure!(
+            gaps.len() <= MAX_ROWS,
+            "Priority gap projection exceeds its row budget"
+        );
     }
-    let rows = rank(gaps)?;
+    let rows = tokio::task::spawn_blocking(move || rank(gaps)).await??;
+    let key = generation.clone();
+    writer
+        .optional_until(
+            deadline.min(Instant::now() + Duration::from_secs(2)),
+            move |db| {
+                db.execute(
+                    "INSERT INTO priority_gap_stage(generation) VALUES(?1)",
+                    [&key],
+                )?;
+                Ok(())
+            },
+        )
+        .await?;
     let mut encoded_bytes = 0usize;
     for (batch, chunk) in rows.chunks(96).enumerate() {
-        let entries = chunk.iter().map(serde_json::to_string).collect::<Result<Vec<_>, _>>()?;
+        let entries = chunk
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()?;
         encoded_bytes += entries.iter().map(String::len).sum::<usize>();
-        ensure!(encoded_bytes <= MAX_OUTPUT_BYTES, "Priority gap projection exceeds its byte budget");
+        ensure!(
+            encoded_bytes <= MAX_OUTPUT_BYTES,
+            "Priority gap projection exceeds its byte budget"
+        );
         let key = generation.clone();
         writer.optional_until(deadline.min(Instant::now() + Duration::from_secs(2)), move |db| {
             let tx = db.transaction()?;
+            let next = batch * 96 + entries.len();
+            ensure!(tx.execute(
+                "UPDATE priority_gap_stage SET next_ordinal=?2 WHERE generation=?1 AND next_ordinal=?3 AND published=0",
+                (&key, next, batch * 96),
+            )? == 1, catalog::Stale);
             for (index, data) in entries.into_iter().enumerate() {
                 tx.execute("INSERT INTO priority_gap_row VALUES(?1,?2,?3)", (&key, batch * 96 + index, data))?;
             }
@@ -321,6 +505,10 @@ async fn prepare(path: PathBuf, writer: writer::Writer, expected_dataset: String
     writer.optional_until(deadline.min(Instant::now() + Duration::from_secs(2)), move |db| {
         let tx = db.transaction()?;
         ensure!(basis(&tx)? == *captured, catalog::Stale);
+        ensure!(tx.execute(
+            "UPDATE priority_gap_stage SET published=1 WHERE generation=?1 AND next_ordinal=?2 AND published=0",
+            (&generation, total),
+        )? == 1, catalog::Stale);
         tx.execute(
             "INSERT OR REPLACE INTO priority_gap_head VALUES(1,?1,?2,?3,?4)",
             (&generation, encoded_basis, summary, total),
@@ -335,26 +523,45 @@ pub(crate) async fn drain() {
 }
 
 pub(crate) fn selected(
-    db: &Connection, generation: &str, ordinal: usize, repertoire: &str,
+    db: &Connection,
+    generation: &str,
+    ordinal: usize,
+    repertoire: &str,
 ) -> Result<(super::Scan, i64, super::Gap)> {
-    let payload: Option<String> = db.query_row(
-        "SELECT payload FROM priority_gap_row WHERE generation=?1 AND ordinal=?2",
-        (generation, ordinal), |row| row.get(0),
-    ).optional()?;
-    let Some(payload) = payload else { return Err(catalog::Stale.into()) };
+    let payload: Option<String> = db
+        .query_row(
+            "SELECT payload FROM priority_gap_row WHERE generation=?1 AND ordinal=?2",
+            (generation, ordinal),
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(payload) = payload else {
+        return Err(catalog::Stale.into());
+    };
     let row: RankedGap = serde_json::from_str(&payload)?;
-    let owner = row.owners.into_iter().find(|owner| owner.repertoire == repertoire)
+    let owner = row
+        .owners
+        .into_iter()
+        .find(|owner| owner.repertoire == repertoire)
         .ok_or(catalog::Stale)?;
     let revision = super::revision(db, repertoire)?;
+    ensure!(
+        crate::opening_browser::has_authored_prefix(
+            db,
+            repertoire,
+            &row.color,
+            &owner.lead_in,
+            owner.anchor_plies,
+        )?,
+        catalog::Stale
+    );
     if revision != owner.reply_revision {
-        ensure!(crate::opening_browser::has_authored_prefix(
-            db, repertoire, &row.color, &owner.lead_in, owner.anchor_plies,
-        )?, catalog::Stale);
         chess::visit_route(&owner.lead_in, |index, board, movement| {
             if index >= owner.anchor_plies && chess::color_name(board.turn()) == row.color {
                 let position = chess::position_id(board);
                 let expected = catalog::current_opening_reply(db, repertoire, &position)?
-                    .filter(|reply| !reply.quarantined).ok_or(catalog::Stale)?;
+                    .filter(|reply| !reply.quarantined)
+                    .ok_or(catalog::Stale)?;
                 let [reply]: [String; 1] = serde_json::from_str(&expected.answers)?;
                 ensure!(reply == chess::uci(movement), catalog::Stale);
             }
@@ -362,16 +569,41 @@ pub(crate) fn selected(
         })?;
     }
     let fen = chess::fen(&chess::board_at(&owner.lead_in, owner.lead_in.moves.len())?);
-    ensure!(catalog::current_opening_reply(db, repertoire, &row.position)?.is_none(), catalog::Stale);
-    Ok((super::Scan {
-        repertoire: repertoire.into(), color: row.color, variant: None, dataset: None,
-        route: owner.lead_in, through: HORIZON,
-    }, revision, super::Gap { fen, variant_owned: false, moves: vec![], probability: row.maia.unwrap_or_default() }))
+    ensure!(
+        chess::position_id(&chess::position(&fen)?) == row.position,
+        catalog::Stale
+    );
+    ensure!(
+        catalog::current_opening_reply(db, repertoire, &row.position)?.is_none(),
+        catalog::Stale
+    );
+    Ok((
+        super::Scan {
+            repertoire: repertoire.into(),
+            color: row.color,
+            variant: None,
+            dataset: None,
+            route: owner.lead_in,
+            through: HORIZON,
+        },
+        revision,
+        super::Gap {
+            fen,
+            variant_owned: false,
+            moves: vec![],
+            probability: row.maia.unwrap_or_default(),
+        },
+    ))
 }
 
 pub(crate) async fn refresh(path: PathBuf, writer: writer::Writer, dataset: String) -> ApiResult {
-    let actual = optional_read::read_value(optional_read::Reader::CoverageGaps, path.clone(), |db, _| db::dataset(db))
-        .await.map_err(ApiError)?;
+    let actual = optional_read::read_value(
+        optional_read::Reader::CoverageGaps,
+        path.clone(),
+        |db, _| db::dataset(db),
+    )
+    .await
+    .map_err(ApiError)?;
     if actual != dataset {
         return Err(ApiError(db::DatasetMismatch.into()));
     }
@@ -402,38 +634,52 @@ pub(crate) struct Address {
     repertoire: String,
 }
 
-pub(crate) async fn inspect(path: PathBuf, address: Address, withheld: super::WithheldPositions) -> ViewResult {
-    optional_read::read(optional_read::Reader::CoverageGaps, path, move |db| {
+pub(crate) async fn inspect(
+    path: PathBuf,
+    address: Address,
+    withheld: super::WithheldPositions,
+) -> ViewResult {
+    optional_read::read_until(optional_read::Reader::CoverageGaps, path, move |db, stopped| {
         let tx = db.transaction()?;
         db::check_dataset(&tx, &address.dataset)?;
         let (scan, _, gap) = selected(&tx, &address.generation, address.ordinal, &address.repertoire)?;
         let protected = withheld(&tx)?;
         let position = chess::position_id(&chess::position(&gap.fen)?);
-        if protected.contains(&position) || !super::route_disclosed(&scan.route, &protected)? {
+        let check = || { ensure!(!stopped(), optional_read::Unavailable); Ok(()) };
+        if protected.contains(&position) || chess::route_crosses_positions(&scan.route, &protected, &check)? {
             return Ok(json!({"status":"withheld"}));
         }
         Ok(json!({"status":"ready","route":scan.route,"color":scan.color,"position":position,
+            "disclosure_basis":crate::opening_disclosure::basis(&protected),
             "dataset":address.dataset,"generation":address.generation,"ordinal":address.ordinal,"repertoire":address.repertoire}))
     }).await.map(crate::json_view::json_view).map_err(ApiError)
 }
 
-pub(crate) async fn list(path: PathBuf, page: Page, withheld: super::WithheldPositions) -> ViewResult {
-    optional_read::read(optional_read::Reader::CoverageGaps, path, move |db| {
+pub(crate) async fn list(
+    path: PathBuf,
+    page: Page,
+    withheld: super::WithheldPositions,
+) -> ViewResult {
+    optional_read::read_until(optional_read::Reader::CoverageGaps, path, move |db, stopped| {
         let tx = db.transaction()?;
         let current = basis(&tx)?;
         ensure!(current.dataset == page.dataset, db::DatasetMismatch);
+        let encoded_basis = serde_json::to_string(&current)?;
+        let input_version = chess::id(&["priority-gap-input-v1", &encoded_basis]);
         let running = PREPARATION.available_permits() == 0;
         let head: Option<(String, String, String, usize)> = tx.query_row(
             "SELECT generation,basis,summary,row_count FROM priority_gap_head WHERE singleton=1",
             [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).optional()?;
         let Some((generation, prepared_basis, summary, total)) = head else {
-            return Ok(json!({"status":if running {"preparing"} else {"unavailable"},"dataset":current.dataset}));
+            return Ok(json!({"status":if running {"preparing"} else {"unavailable"},
+                "dataset":current.dataset,"input_version":input_version,"refreshing":running}));
         };
         if page.generation.as_ref().is_some_and(|requested| requested != &generation) {
             return Ok(json!({"status":"changed","dataset":current.dataset}));
         }
         let protected = withheld(&tx)?;
+        let check = || { ensure!(!stopped(), optional_read::Unavailable); Ok(()) };
         let mut query = tx.prepare("SELECT payload FROM priority_gap_row WHERE generation=?1 AND ordinal>=?2 ORDER BY ordinal LIMIT 30")?;
         let mut rows = query.query((&generation, page.offset))?;
         let mut gaps = Vec::new();
@@ -441,7 +687,7 @@ pub(crate) async fn list(path: PathBuf, page: Page, withheld: super::WithheldPos
             let mut gap: RankedGap = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
             let mut allowed = Vec::new();
             for owner in gap.owners {
-                if !protected.contains(&gap.position) && super::route_disclosed(&owner.lead_in, &protected)? {
+                if !protected.contains(&gap.position) && !chess::route_crosses_positions(&owner.lead_in, &protected, &check)? {
                     allowed.push(owner);
                 }
             }
@@ -453,12 +699,13 @@ pub(crate) async fn list(path: PathBuf, page: Page, withheld: super::WithheldPos
         let mut summary: Vec<Value> = serde_json::from_str(&summary)?;
         for scope in &mut summary {
             let route = serde_json::from_value(scope["anchor"].clone())?;
-            if !super::route_disclosed(&route, &protected)? {
+            if chess::route_crosses_positions(&route, &protected, &check)? {
                 scope["anchor"] = Value::Null;
             }
         }
         Ok(json!({"status":"ready","dataset":current.dataset,"generation":generation,
-            "refreshing":running,"stale":prepared_basis != serde_json::to_string(&current)?,
+            "disclosure_basis":crate::opening_disclosure::basis(&protected),
+            "input_version":input_version,"refreshing":running,"stale":prepared_basis != encoded_basis,
             "summary":summary,"total":total,"gaps":gaps}))
     }).await.map(crate::json_view::json_view).map_err(ApiError)
 }
@@ -485,44 +732,74 @@ fn score(maia: Option<f64>, count: Option<u64>, exposure: Option<u64>) -> Option
 pub(super) fn rank(scopes: Vec<ScopeGap>) -> Result<Vec<RankedGap>> {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for gap in scopes {
-        ensure!(gap.maia.is_none_or(|p| (0.0..=1.0).contains(&p)), "Invalid Maia probability");
+        ensure!(
+            gap.maia.is_none_or(|p| (0.0..=1.0).contains(&p)),
+            "Invalid Maia probability"
+        );
         let (count, exposure) = match &gap.games {
-            GameEvidence::Complete { reached_anchor, encounters } => {
+            GameEvidence::Complete {
+                reached_anchor,
+                encounters,
+            } => {
                 let count = encounters.len() as u64;
-                ensure!(count <= *reached_anchor, "Gap encounters exceed anchor exposure");
+                ensure!(
+                    count <= *reached_anchor,
+                    "Gap encounters exceed anchor exposure"
+                );
                 (Some(count), Some(*reached_anchor))
             }
             GameEvidence::Unavailable => (None, None),
         };
         if let Some(rank) = score(gap.maia, count, exposure) {
-            groups.entry((gap.color.clone(), gap.position.clone())).or_default()
+            groups
+                .entry((gap.color.clone(), gap.position.clone()))
+                .or_default()
                 .push((gap, rank, count, exposure));
         }
     }
     let mut rows = Vec::with_capacity(groups.len());
     for ((color, position), mut scopes) in groups {
-        scopes.sort_by(|a, b| compare((b.1, b.2, b.0.maia), (a.1, a.2, a.0.maia))
-            .then_with(|| a.0.repertoire.cmp(&b.0.repertoire))
-            .then_with(|| a.0.scope.cmp(&b.0.scope)));
+        scopes.sort_by(|a, b| {
+            compare((b.1, b.2, b.0.maia), (a.1, a.2, a.0.maia))
+                .then_with(|| a.0.repertoire.cmp(&b.0.repertoire))
+                .then_with(|| a.0.scope.cmp(&b.0.scope))
+        });
         let (first, score, encounters, reached_anchor) = &scopes[0];
         let all_games_ready = scopes.iter().all(|(_, _, count, _)| count.is_some());
         let distinct_games = all_games_ready.then(|| {
-            scopes.iter().flat_map(|(scope, _, _, _)| match &scope.games {
-                GameEvidence::Complete { encounters, .. } => Some(encounters.iter()),
-                GameEvidence::Unavailable => None,
-            }.into_iter().flatten()).collect::<BTreeSet<_>>().len() as u64
+            scopes
+                .iter()
+                .flat_map(|(scope, _, _, _)| {
+                    match &scope.games {
+                        GameEvidence::Complete { encounters, .. } => Some(encounters.iter()),
+                        GameEvidence::Unavailable => None,
+                    }
+                    .into_iter()
+                    .flatten()
+                })
+                .collect::<BTreeSet<_>>()
+                .len() as u64
         });
         let mut row = RankedGap {
-            position, color, score: *score, maia: first.maia, encounters: *encounters,
-            reached_anchor: *reached_anchor, distinct_games,
-            provisional: scopes.iter().any(|(scope, _, count, _)| scope.maia.is_none() || count.is_none()),
-            ranking_repertoire: first.repertoire.clone(), owners: Vec::new(),
+            position,
+            color,
+            score: *score,
+            maia: first.maia,
+            encounters: *encounters,
+            reached_anchor: *reached_anchor,
+            distinct_games,
+            provisional: scopes
+                .iter()
+                .any(|(scope, _, count, _)| scope.maia.is_none() || count.is_none()),
+            ranking_repertoire: first.repertoire.clone(),
+            owners: Vec::new(),
         };
         let mut seen = BTreeSet::new();
         for (scope, _, _, _) in scopes {
             if seen.insert(scope.repertoire.clone()) {
                 row.owners.push(Owner {
-                    repertoire: scope.repertoire, reply_revision: scope.reply_revision,
+                    repertoire: scope.repertoire,
+                    reply_revision: scope.reply_revision,
                     anchor_plies: scope.anchor_plies,
                     lead_in: scope.lead_in,
                 });
@@ -530,8 +807,137 @@ pub(super) fn rank(scopes: Vec<ScopeGap>) -> Result<Vec<RankedGap>> {
         }
         rows.push(row);
     }
-    rows.sort_by(|a, b| compare((b.score, b.encounters, b.maia), (a.score, a.encounters, a.maia))
+    rows.sort_by(|a, b| {
+        compare(
+            (b.score, b.encounters, b.maia),
+            (a.score, a.encounters, a.maia),
+        )
         .then_with(|| a.position.cmp(&b.position))
-        .then_with(|| a.color.cmp(&b.color)));
+        .then_with(|| a.color.cmp(&b.color))
+    });
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn archive(db: &Connection, opponent: &str, moves: &str, day: chrono::NaiveDate) -> Result<()> {
+        let pgn = format!(
+            "[White \"Learner\"]\n[Black \"{opponent}\"]\n[Date \"{}\"]\n[Result \"1-0\"]\n\n{moves} 1-0",
+            day.format("%Y.%m.%d")
+        );
+        let game = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        ensure!(
+            matches!(games::accept_game(db, &game)?, games::Acceptance::Added(_)),
+            "Duplicate fixture"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn actual_archive_encounters_change_order_and_share_exact_position_identity() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("priority.sqlite");
+        let c = Database::init(&path)?;
+        let repertoire = catalog::save_opening(
+            &c,
+            &catalog::OpeningInput {
+                name: "Italian".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4")?.main,
+            },
+            None,
+        )?;
+        let start = Route {
+            fen: chess::fen(&chess::position("")?),
+            moves: vec![],
+        };
+        let scan = super::super::Scan {
+            repertoire: repertoire.clone(),
+            color: "white".into(),
+            variant: None,
+            dataset: None,
+            route: start,
+            through: 10,
+        };
+        let make_gap = |pgn: &str, probability: f64| -> Result<super::super::Gap> {
+            let route = chess::parse_gap_pgn(pgn)?.main;
+            let fen = chess::fen(&chess::board_at(&route, route.moves.len())?);
+            Ok(super::super::Gap {
+                fen,
+                moves: route.moves,
+                variant_owned: false,
+                probability,
+            })
+        };
+        let weaker = make_gap("1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6", 0.10)?;
+        let stronger = make_gap("1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5", 0.20)?;
+        let stronger_id = chess::position_id(&chess::position(&stronger.fen)?);
+        let weaker_id = chess::position_id(&chess::position(&weaker.fen)?);
+        let forecast = super::super::Forecast {
+            model: super::super::ForecastModel::Maia3,
+            gaps: vec![stronger, weaker],
+            reach: Default::default(),
+            paths: vec![],
+            ended: 0.7,
+            conflict: 0.0,
+            unresolved: 0.0,
+        };
+        let revision = super::super::revision(&c, &repertoire)?;
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let run = || -> Result<Vec<RankedGap>> {
+            let snapshot = basis(&c)?;
+            let games = game_counts(
+                &path,
+                &scan,
+                &snapshot,
+                Instant::now() + Duration::from_secs(10),
+                &shutdown,
+            )?;
+            let mut scopes = scope_gaps(&scan, "italian", revision, Some(&forecast), Some(games))?;
+            let mut second = scan.clone();
+            second.repertoire = "other owner".into();
+            let shared = game_counts(
+                &path,
+                &scan,
+                &snapshot,
+                Instant::now() + Duration::from_secs(10),
+                &shutdown,
+            )?;
+            scopes.extend(scope_gaps(
+                &second,
+                "other",
+                revision,
+                Some(&forecast),
+                Some(shared),
+            )?);
+            rank(scopes)
+        };
+        assert_eq!(run()?[0].position, stronger_id);
+        let today = chrono::Local::now().date_naive();
+        archive(&c, "One", "1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. d3", today)?;
+        archive(&c, "Two", "1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. Ng5", today)?;
+        archive(&c, "Three", "1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. O-O", today)?;
+        archive(
+            &c,
+            "Old",
+            "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. b4",
+            today - chrono::Days::new(30),
+        )?;
+        archive(&c, "Deviation", "1. e4 e5 2. Nc3 Nc6 3. Bc4", today)?;
+        let ranked = run()?;
+        assert_eq!(ranked[0].position, weaker_id);
+        assert_eq!(ranked[0].encounters, Some(3));
+        assert_eq!(ranked[0].reached_anchor, Some(4));
+        assert_eq!(ranked[0].distinct_games, Some(3));
+        assert_eq!(ranked[0].owners.len(), 2);
+        assert_eq!(ranked[1].encounters, Some(0));
+        let revision = games::coverage_archive_revision(&c)?;
+        c.execute("UPDATE games SET white='New label', source_url='https://example.invalid' WHERE ordinal=1", [])?;
+        assert_eq!(games::coverage_archive_revision(&c)?, revision);
+        assert_eq!(run()?[0].position, weaker_id);
+        Ok(())
+    }
 }

@@ -1278,7 +1278,7 @@ mod tests {
             db.execute("INSERT INTO coverage_report VALUES('scan',?1,?2,?3,?4)",
                 (&repertoire, before, scan.to_string(), forecast.to_string()))?;
             coverage::backfill_views(&db)?;
-            let draft = Draft { report: "scan".into(), gap: 0, pgn: pgn.into(), anchor: None };
+            let draft = Draft { report: "scan".into(), gap: 0, pgn: pgn.into(), anchor: None, priority_repertoire: None };
             let initial = build(&db, draft.clone())?;
             assert_eq!(initial.batched, batched);
             let command = initial.command.clone();

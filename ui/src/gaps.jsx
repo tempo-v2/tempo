@@ -12,11 +12,8 @@ import { TempoDataTable } from "./tempo_data_table.jsx";
 import { ReplacementImpact } from "./replacement_impact.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 
-const predecessor = "tempo-lean-gap-draft-v1";
-const storageFor = dataset => predecessor + ":" + encodeURIComponent(dataset);
-function stored(key) {
-  try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
-}
+import { predecessor, storageFor, stored, journalChanged, acknowledgementKey, claimCommand, settleCommand } from "./gap_journal.js";
+
 function restore(storage, dataset) {
   const scoped = stored(storage);
   const { book, line, through, variant, variantDataset, report, index } = stored(predecessor) ?? {};
@@ -42,35 +39,6 @@ function viewIdentity(draft) {
   return JSON.stringify([report, accepted]);
 }
 
-const journalChanged = predecessor + ".changed";
-const acknowledgementKey = (storage, kind) => storage + (kind === "save" ? ".saved" : ".applied");
-
-async function claimCommand(storage, kind, command) {
-  return navigator.locks.request(storage + "." + kind, () => {
-    const key = storage + "." + kind;
-    const current = stored(key);
-    if (current) return JSON.stringify(current) === JSON.stringify(command);
-    if (stored(acknowledgementKey(storage, kind))?.command === command.command) return false;
-    localStorage.setItem(key, JSON.stringify(command));
-    window.dispatchEvent(new window.Event(journalChanged));
-    return true;
-  });
-}
-
-async function settleCommand(storage, kind, command, acknowledgement) {
-  return navigator.locks.request(storage + "." + kind, () => {
-    const key = storage + "." + kind;
-    if (JSON.stringify(stored(key)) !== JSON.stringify(command)) return false;
-    if (acknowledgement) {
-      localStorage.setItem(acknowledgementKey(storage, kind), JSON.stringify({
-        command: command.command, ...acknowledgement,
-      }));
-    }
-    localStorage.removeItem(key);
-    window.dispatchEvent(new window.Event(journalChanged));
-    return true;
-  });
-}
 function notation(game) {
   return game.history({verbose:true}).map(m => (m.color === "w" ? m.before.split(" ")[5] + ". " : "") + m.san).join(" ");
 }

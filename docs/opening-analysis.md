@@ -1,5 +1,13 @@
 # Opening analysis
 
+## Priority gaps
+
+Coverage prepares a ranked report for active base repertoires of both colors. The report uses the first uncovered learner decision through move 10 from each distinct authored starting scope. Games supplies canonical archived mainlines and dates for the last 30 local days. Each eligible archived game counts once in a scope. Learner deviations stop traversing the book and do not count as gaps. Qualified Games and Maia observations join by the learner's canonical reply position and the authored scope. The score uses an empirical blend with a 20-game Maia prior. Identical positions are shown once, with independent repertoire destinations and the highest eligible scope score. A missing source makes its scope provisional.
+
+A visible refresh request admits one optional preparation task, with a 600-second whole-operation deadline and the existing one-slot Maia process owner. Scope preparation visits at most 128 authored anchors, Games reads one page of 16 archive addresses at a time, and the projection limits 32,768 staged rows and 32 MiB of encoded rows. Each writer turn advances at most 96 rows and the addressed stage cursor. The head switches only after the exact input basis and recorded stage completeness match. Pages return at most 30 rows, and a changed disclosure basis retires displayed routes before they can be combined with other deliveries.
+
+Priority targets carry a generation, row and explicit repertoire owner. Fresh previews validate the current scope and author exactly one missing reply. The ordinary Coverage Save owner, exact receipt journal and addressed write checks apply to both modes. An accepted save moves the mounted view forward from its receipt. Rescans and independent analysis deliveries stay optional.
+
 Openings Browse, saved-line replay, game replay and the opening editor use the same board timeline and sources. The user can step through a published route, try moves in memory and return to the original route. Only the owning editor can stage or save a reply. Study supplies the authorized published card address and handles return after a save. Analysis receives an authorized route and never supplies a Study move, assessment or Queue input.
 
 Arrow keys step through the move list and a read-only replay board. Shift with either arrow steps through an interactive board, where the unmodified arrows still move the keyboard focus between squares. A board with no disclosed timeline does not register a replay action.

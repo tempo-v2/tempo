@@ -36,7 +36,9 @@ export function recommendGapMove({ legal, sources }, side) {
   if (best && legal.has(best.first_move) && lichess.complete) {
     const rows = (lichess.moves ?? []).filter(row => legal.has(row.uci) && games(row) > 0);
     const bestRated = rows.find(row => row.uci === best.first_move);
-    if (bestRated && rows.filter(row => row[side] * games(bestRated) > bestRated[side] * games(row)).length < 3) {
+    if (bestRated && rows.filter(row =>
+      BigInt(row[side]) * BigInt(games(bestRated)) > BigInt(bestRated[side]) * BigInt(games(row)),
+    ).length < 3) {
       return { kind: "stockfish", move: best.first_move };
     }
   }
