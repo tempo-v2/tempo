@@ -1148,7 +1148,7 @@ mod tests {
         let dataset = db::dataset(&db)?;
         let writer = Writer::start(db, None)?;
         let read = Database::read(&path)?;
-        let publish = async |line: &str, ply: usize, movement: &str| -> Result<String> {
+        let request = |line: &str, ply: usize, movement: &str| -> Result<ReplaceReply> {
             let mut input = ReplaceReply {
                 preview: None,
                 dataset: dataset.clone(),
@@ -1159,33 +1159,54 @@ mod tests {
                 movement: movement.into(),
             };
             input.preview = Some(input.preview_basis(&input.prepare(&read, &|| Ok(()))?));
-            let command = input.command_id();
-            assert!(matches!(
-                writer.foreground(move |db| submit(db, input, true)).await?,
-                Submission::Pending(_)
-            ));
-            assert!(run_worker(path.clone(), writer.clone()).await?);
-            let Status::Saved { receipt } = read_status(&read, &command)? else {
-                panic!("Replacement did not publish");
-            };
-            while run_worker(path.clone(), writer.clone()).await? {}
-            Ok(receipt["id"]
-                .as_str()
-                .context("Expected saved route")?
-                .to_owned())
+            Ok(input)
         };
-
-        // A generation change by itself does not expire an independently retained reply.
-        publish(&independent, 2, "c2c4").await?;
+        let attempted = request(&root, 0, "d2d4")?;
+        let refusal = writer
+            .foreground(move |db| submit(db, attempted, true))
+            .await
+            .err()
+            .context("a blind prompt must prevent the authoring operation")?;
+        assert!(refusal.is::<OpeningAnswerWithheld>());
+        // Inject the old Catalog transition to exercise retained Study after the original
+        // reply's incarnation was superseded by a predecessor.
+        let publish_predecessor = async |plan: ReplyEditPlan| -> Result<String> {
+            writer.foreground(move |db| {
+                let tx = db.transaction_with_behavior(Immediate)?;
+                let generation = opening_catalog::reserve(&tx, &plan.repertoire, &plan.color)?;
+                for step in staging(&plan) {
+                    if !matches!(step, Stage::RetiredReply(_)) {
+                        stage(&tx, "", &plan, generation, step)?;
+                    }
+                }
+                assert!(opening_catalog::publish(
+                    &tx,
+                    &plan.repertoire,
+                    &plan.color,
+                    plan.head,
+                    generation,
+                    plan.revision,
+                    plan.reply_revision,
+                )?);
+                let line = plan.destination.unwrap().line;
+                tx.commit()?;
+                Ok(line)
+            }).await
+        };
+        // A predecessor generation change by itself does not expire a retained reply.
+        let plan = request(&independent, 2, "c2c4")?.prepare(&read, &|| Ok(()))?;
+        publish_predecessor(plan).await?;
         assert_eq!(
             serde_json::to_value(crate::opening_line::current_at(&read, now)?)?["opening"]["phase"],
             "prompt"
         );
         assert_eq!(opening_catalog::reply_epoch(&read, &old)?, Some(0));
 
-        let changed = publish(&root, 0, "d2d4").await?;
+        let plan = request(&root, 0, "d2d4")?.prepare(&read, &|| Ok(()))?;
+        let changed = publish_predecessor(plan).await?;
         assert_eq!(opening_catalog::reply_epoch(&read, &old)?, None);
-        let restored = publish(&changed, 0, "e2e4").await?;
+        let plan = request(&changed, 0, "e2e4")?.prepare(&read, &|| Ok(()))?;
+        let restored = publish_predecessor(plan).await?;
         assert_eq!(restored, root);
         assert!(opening_catalog::reply_epoch(&read, &old)?.is_some_and(|epoch| epoch > 0));
         let passive = serde_json::to_value(crate::opening_line::current_at(&read, now)?)?;
