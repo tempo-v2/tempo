@@ -46,6 +46,11 @@ function variantScope(address) {
   return address?.variant ? JSON.stringify([address.base, address.color, address.variant]) : null;
 }
 
+function reportVariantScope(page) {
+  const scan = page?.scan;
+  return scan ? variantScope({ base: scan.repertoire, color: scan.color, variant: scan.variant }) : null;
+}
+
 function evidenceScope(draft, basis) {
   return JSON.stringify([viewIdentity(draft), gapOf(draft), basis]);
 }
@@ -274,8 +279,8 @@ function DatasetGaps({
   const previewOwner = useRef(null);
   const gapPages = useRef(new Map());
   const reportGeneration = useRef(0);
-  const observedReport = useRef(null);
   const reportOwner = useRef(null);
+  const readingReportPages = useRef(new Set());
   const appendRequest = useRef(null);
   const [appendState, setAppendState] = useState(null);
   const saveProgress = useRef(null);
@@ -480,14 +485,19 @@ function DatasetGaps({
       const ownsRead = () => !signal.aborted && generation === reportGeneration.current &&
         viewIdentity(currentDraft()) === view;
       try {
-        const result = await readViewWithRetry("coverage/" + requestedReport + "/gaps", signal);
-        if (!ownsRead()) return;
-        const page = requireReportPage(result, requestedReport, dataset);
-        const observed = observedReport.current;
-        if (observed && (observed.id !== page.id || observed.disclosure_basis !== page.disclosure_basis)) {
-          resetReportReads();
-        }
-        publishReport(page);
+        await readReportPage(requestedReport, signal, (result, revoked) => {
+          if (!ownsRead()) return;
+          const page = requireReportPage(result, requestedReport, dataset);
+          if (revoked) {
+            rejectReport(withheldReportMessage);
+            return;
+          }
+          const observed = observedReport();
+          if (observed && (observed.id !== page.id || observed.basis !== page.disclosure_basis)) {
+            resetReportReads();
+          }
+          publishReport(page);
+        });
       } catch (error) {
         if (ownsRead()) rejectReport(error.message);
       }
@@ -585,45 +595,47 @@ function DatasetGaps({
       const { id } = await disposableAttempt("coverage", { ...baseRequest, ...(confirmedVariant ? { variant } : {}), dataset },
         signal, AUTHORING_ATTEMPT_MS);
       verifyVariantDraft();
-      const page = await readViewWithRetry("coverage/" + id + "/gaps", signal);
-      signal.throwIfAborted();
-      if (scanOwner.current?.controller !== controller) return;
-      let next, pageError;
-      try {
-        next = requireReportPage(page, id, dataset);
-      } catch (failure) {
-        pageError = failure;
-      }
-      const observed = observedReport.current;
-      const ownsObserved = observed && observed.id === reportOf(currentDraft());
-      if (ownsObserved && pageError?.code === "opening_answer_withheld" &&
-          (observed.id === id || observed.disclosure_basis !== page.disclosure_basis)) {
-        rejectReport(withheldReportMessage);
-        return;
-      }
-      const changedBasis = ownsObserved && next && observed.disclosure_basis !== next.disclosure_basis;
-      if (changedBasis) {
-        // A new disclosure observation retires the old projection even if a local edit wins draft arbitration.
-        rejectReport(changedReportMessage);
-      }
-      verifyVariantDraft();
-      if (localStorage.getItem(storage) !== scanDraft ||
-          localStorage.getItem(acknowledgementKey(storage, "save")) !== acceptedSave ||
-          localStorage.getItem(acknowledgementKey(storage, "apply")) !== acceptedApply ||
-          stored(storage + ".save") || stored(storage + ".apply")) return;
-      if (pageError) throw pageError;
-      if (changedBasis) setError("");
-      reportGeneration.current++;
-      cancelGapPages();
-      setAppendState(null);
-      setSelectedGap(null);
-      if (scanVariantInput) gapDraft.update(null);
-      publishReport(next);
-      clearPreview();
-      if (reportId === id) setSummaryRetry(n => n + 1);
-      setRequestedReview(null);
-      update({ ...boardForm, report:id,index:null,pgn:"",stagedReply:null,replacements:noReplacements,previous:null,savedReport:null });
-      setCoverageChange(previous == null ? null : { report: id, previous });
+      await readReportPage(id, signal, (page, revoked) => {
+        signal.throwIfAborted();
+        if (scanOwner.current?.controller !== controller) return;
+        let next, pageError;
+        try {
+          next = requireReportPage(page, id, dataset);
+        } catch (failure) {
+          pageError = failure;
+        }
+        const changedBasis = (next || pageError?.code === "opening_answer_withheld") && reportBasisChanged(page);
+        if (pageError?.code === "opening_answer_withheld" && (reportOf(currentDraft()) === id || changedBasis)) {
+          rejectReport(withheldReportMessage);
+          return;
+        }
+        if (revoked && next) {
+          withholdReport(id, withheldReportMessage);
+          throw new Error(withheldReportMessage);
+        }
+        if (changedBasis) {
+          // A new disclosure observation retires the old projection even if a local edit wins draft arbitration.
+          rejectReport(changedReportMessage);
+        }
+        verifyVariantDraft();
+        if (localStorage.getItem(storage) !== scanDraft ||
+            localStorage.getItem(acknowledgementKey(storage, "save")) !== acceptedSave ||
+            localStorage.getItem(acknowledgementKey(storage, "apply")) !== acceptedApply ||
+            stored(storage + ".save") || stored(storage + ".apply")) return;
+        if (pageError) throw pageError;
+        if (changedBasis) setError("");
+        reportGeneration.current++;
+        cancelGapPages();
+        setAppendState(null);
+        setSelectedGap(null);
+        if (scanVariantInput) gapDraft.update(null);
+        publishReport(next);
+        clearPreview();
+        if (reportId === id) setSummaryRetry(n => n + 1);
+        setRequestedReview(null);
+        update({ ...boardForm, report:id,index:null,pgn:"",stagedReply:null,replacements:noReplacements,previous:null,savedReport:null });
+        setCoverageChange(previous == null ? null : { report: id, previous });
+      });
     } catch (failure) {
       if (["variant_dataset_changed", "stale_dataset"].includes(failure.code)) variantSave.retryContext();
       throw failure;
@@ -696,7 +708,7 @@ function DatasetGaps({
       if (e.code === "opening_answer_withheld") {
         const latest = currentDraft();
         if (latest.pending?.command === command.command) {
-          withholdReport(command.draft.report, disclosureBasis, e.message);
+          withholdReport(command.draft.report, e.message);
         }
       }
       const stale = e.code === "stale_gap" || e.code === "gap_save_interrupted";
@@ -815,6 +827,10 @@ function DatasetGaps({
       const proof = await readView("coverage/" + encodeURIComponent(report) + "/gaps");
       if (!mounted.current) return;
       if (proof?.id !== report) throw new Error("Coverage recovery could not verify the original report.");
+      if (proof.dataset === dataset && reportOf(currentDraft()) === report) {
+        if (isWithheldReportPage(proof, report, dataset)) withholdReport(report, withheldReportMessage);
+        else if (reportBasisChanged(proof)) rejectReport(changedReportMessage);
+      }
       if (proof.dataset !== dataset || proof.verified_dataset !== dataset) {
         throw new Error("Return to the original Tempo profile to recover this Coverage command.");
       }
@@ -844,11 +860,29 @@ function DatasetGaps({
   const replacements = draft.replacements ?? noReplacements;
   const hasReplacements = Object.keys(replacements).length > 0;
 
+  async function readReportPage(id, signal, consume) {
+    const revokedVariants = new Set();
+    readingReportPages.current.add(revokedVariants);
+    try {
+      const page = await readViewWithRetry("coverage/" + encodeURIComponent(id) + "/gaps", signal);
+      return consume(page, revokedVariants.has(reportVariantScope(page)));
+    } finally {
+      readingReportPages.current.delete(revokedVariants);
+    }
+  }
+
+  function observedReport() {
+    const owner = reportOwner.current;
+    return owner?.visible ? owner : null;
+  }
+
+  function reportBasisChanged(page) {
+    const owner = currentReportOwner();
+    return typeof page.disclosure_basis === "string" && owner?.basis && owner.basis !== page.disclosure_basis;
+  }
+
   function publishReport(page) {
-    const owner = { id: page.id,
-      variant: variantScope({ base: page.scan.repertoire, color: page.scan.color, variant: page.scan.variant }) };
-    reportOwner.current = owner;
-    observedReport.current = { ...owner, disclosure_basis: page.disclosure_basis };
+    reportOwner.current = { id: page.id, variant: reportVariantScope(page), basis: page.disclosure_basis, visible: true };
     setReport(current => keepReportFreshness(page, current));
     setReportDataset(dataset);
   }
@@ -862,10 +896,16 @@ function DatasetGaps({
     }));
   }
 
+  function currentReportOwner() {
+    const owner = reportOwner.current;
+    return owner && owner.id === reportOf(currentDraft()) ? owner : null;
+  }
+
   function resetReportReads(source) {
     reportGeneration.current++;
-    resetVariantEvidence(observedReport.current?.variant, source);
-    observedReport.current = null;
+    const owner = reportOwner.current;
+    resetVariantEvidence((observedReport() ?? currentReportOwner())?.variant, source);
+    if (owner) reportOwner.current = { ...owner, visible: false };
     scanOwner.current?.controller.abort();
     cancelGapPages();
     setAppendState(null);
@@ -898,26 +938,24 @@ function DatasetGaps({
     setTrim(null);
     setConfirmation(null);
   }
-  function withholdReport(id, basis, message) {
-    const observed = observedReport.current;
-    if (!mounted.current || !observed || observed.id !== id ||
-        observed.disclosure_basis !== basis || reportOf(currentDraft()) !== id) return;
+  function withholdReport(id, message, basis) {
+    if (!mounted.current || reportOf(currentDraft()) !== id ||
+        (basis !== undefined && observedReport()?.basis !== basis)) return;
     // An addressed denial can cover the lead-in as well as the optional result.
     rejectReport(message);
   }
   function withholdVariantReport(address, message, source) {
     if (!mounted.current) return;
-    const observed = observedReport.current;
-    const owner = reportOwner.current;
+    const owner = currentReportOwner();
     const scope = address.kind === "gap"
-      ? (owner && address.report === owner.id && address.report === reportOf(currentDraft()) ? owner.variant : null)
+      ? (owner && address.report === owner.id ? owner.variant : null)
       : variantScope(address);
     if (!scope) return;
-    if (scope === observed?.variant && observed.id === reportOf(currentDraft())) {
-      rejectReport(message, source);
-    } else {
-      resetVariantEvidence(scope, source);
-    }
+    // A first page has no published owner yet. Check its delivered variant against denials received during the read.
+    for (const revoked of readingReportPages.current) revoked.add(scope);
+    // Concealment retires the projection, but a reload still addresses the retained report owner.
+    if (scope === owner?.variant) rejectReport(message, source);
+    else resetVariantEvidence(scope, source);
   }
   async function submitVariant(payload, submit = variantSave.save) {
     const result = await submit(payload);
@@ -933,7 +971,7 @@ function DatasetGaps({
   }
   async function readDraftPreview(path, payload, candidate, choices, show) {
     const scope = currentEvidence;
-    const owns = () => scope === evidenceScope(currentDraft(), observedReport.current?.disclosure_basis) &&
+    const owns = () => scope === evidenceScope(currentDraft(), observedReport()?.basis) &&
       isCurrent(candidate, choices);
     if (document.hidden || !owns()) return;
     previewOwner.current?.controller.abort();
@@ -945,7 +983,7 @@ function DatasetGaps({
       if (previewOwner.current === request && request.owns()) return show(reply);
     } catch (error) {
       if (previewOwner.current === request && error.code === "opening_answer_withheld") {
-        withholdReport(candidate.report, disclosureBasis, error.message);
+        withholdReport(candidate.report, error.message, disclosureBasis);
       }
       throw error;
     } finally {
@@ -1127,8 +1165,8 @@ function DatasetGaps({
           key={currentEvidence}
           report={report.id} index={gapIndex} fen={gap.fen} color={report.scan.color}
           start={reviewStart}
-          onWithheld={() => withholdReport(report.id, disclosureBasis,
-            "Finish the active Study exercise before reviewing these moves.")}
+          onWithheld={() => withholdReport(report.id,
+            "Finish the active Study exercise before reviewing these moves.", disclosureBasis)}
           staged={staged ? draft.stagedReply.movement : null} canReview={!locked}
           canStage={!blocked && !hasReplacements && (!draft.pgn?.trim() || !!staged)}
           canRescan={!locked} onStage={stageReply}

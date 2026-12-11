@@ -879,40 +879,65 @@ for (const discoverViaAppend of [false, true]) {
   });
 }
 
-test("mounted Coverage keeps the exact Save recoverable after withholding", async t => {
-  const draft = JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "1. e4 e5 2. Nf3" });
-  const values = new Map([[draftKey, draft]]);
-  const view = await coverageView(values);
-  const { document, click } = view;
-  const saves = [];
-  t.mock.method(globalThis, "fetch", async (path, request) => {
-    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition], 1));
-    if (path === "/api/coverage/gaps/review") return review("covered", { san: "Bb5" });
-    if (path === "/api/coverage/preview") return visiblePreview();
-    if (path === "/api/coverage/save") {
-      saves.push(request.body);
-      return saves.length === 1 ? withheldPreview() : Response.json({ command: "preview", lines: ["accepted-line"] });
+for (const order of [null, "denial first", "reload first"]) {
+  test("mounted Coverage keeps the exact Save recoverable after withholding" + (order ? " with " + order : ""), async t => {
+    const draft = JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "1. e4 e5 2. Nf3" });
+    const values = new Map([[draftKey, draft]]);
+    const view = await coverageView(values);
+    const { document, click } = view;
+    const saves = [];
+    const heldReload = Promise.withResolvers();
+    const heldRetry = Promise.withResolvers();
+    let reportReads = 0;
+    const lichess = () => document.querySelector('a[href*="lichess.org"]');
+    t.mock.method(globalThis, "fetch", async (path, request) => {
+      if (path === "/api/coverage/test-report/gaps") {
+        return reportReads++ === 1 && order ? heldReload.promise : Response.json(page([gapPosition], 1));
+      }
+      if (path === "/api/coverage/gaps/review") return review("covered", { san: "Bb5" });
+      if (path === "/api/coverage/preview") return visiblePreview();
+      if (path === "/api/coverage/save") {
+        saves.push(request.body);
+        if (saves.length === 1) return withheldPreview();
+        if (saves.length === 2 && order) return heldRetry.promise;
+        return Response.json({ command: "preview", lines: ["accepted-line"] });
+      }
+      if (path === "/api/coverage") return Response.json({ id: "test-report" });
+      return coverageRead(path);
+    });
+    try {
+      await view.render();
+      await click("Review moves");
+      await click("Preview");
+      assert.match(document.body.textContent, /Already covered · Bb5/);
+      await click("Save to repertoire");
+      assert.doesNotMatch(document.body.textContent, /Already covered|Bb5|Nc3/);
+      assert.equal(values.get(draftKey + ".save"), saves[0]);
+      assert.equal(values.get(draftKey), draft);
+      if (order) {
+        await click("Reload gaps");
+        await click("Retry same save");
+        if (order === "denial first") {
+          await act(async () => heldRetry.resolve(withheldPreview()));
+          await act(async () => heldReload.resolve(Response.json(page([gapPosition], 1))));
+        } else {
+          await act(async () => heldReload.resolve(Response.json(page([gapPosition], 1))));
+          assert.ok(lichess());
+          await act(async () => heldRetry.resolve(withheldPreview()));
+        }
+        assert.equal(Boolean(lichess()), false, "the denied exact command retires the overlapping reload");
+        assert.equal(values.get(draftKey + ".save"), saves[0]);
+        assert.equal(values.get(draftKey), draft);
+      }
+      await click("Retry same save");
+      assert.deepEqual(saves, Array(order ? 3 : 2).fill(saves[0]));
+      assert.equal(values.has(draftKey + ".save"), false);
+      assert.equal(JSON.parse(values.get(draftKey + ".saved")).command, "preview");
+    } finally {
+      await view.unmount();
     }
-    if (path === "/api/coverage") return Response.json({ id: "test-report" });
-    return coverageRead(path);
   });
-  try {
-    await view.render();
-    await click("Review moves");
-    await click("Preview");
-    assert.match(document.body.textContent, /Already covered · Bb5/);
-    await click("Save to repertoire");
-    assert.doesNotMatch(document.body.textContent, /Already covered|Bb5|Nc3/);
-    assert.equal(values.get(draftKey + ".save"), saves[0]);
-    assert.equal(values.get(draftKey), draft);
-    await click("Retry same save");
-    assert.deepEqual(saves, [saves[0], saves[0]]);
-    assert.equal(values.has(draftKey + ".save"), false);
-    assert.equal(JSON.parse(values.get(draftKey + ".saved")).command, "preview");
-  } finally {
-    await view.unmount();
-  }
-});
+}
 
 test("mounted Coverage drops a variant gap preview when the report basis changes", async t => {
   const draft = JSON.stringify({
@@ -1372,6 +1397,133 @@ for (const trigger of ["gap preview", "override compare", "changed scan basis", 
         assert.equal(values.has(pendingKey), false);
         assert.equal(JSON.parse(values.get(pendingKey + ".accepted")).command, pending.command);
       }
+    } finally {
+      await view.unmount();
+    }
+  });
+}
+
+for (const read of ["retained reload", "first matching page", "first unrelated page"]) {
+  test("mounted Coverage fences a " + read + " during a variant denial", async t => {
+    const draft = JSON.stringify({
+      book: "italian/white", report: "test-report", index: 0, variant: "linked", variantDataset: "B",
+    });
+    const values = new Map([[draftKey, draft]]);
+    const view = await coverageView(values);
+    const { document, window, click } = view;
+    const retained = read === "retained reload";
+    const variant = read === "first unrelated page" ? "other-variant" : "linked";
+    const held = Promise.withResolvers();
+    let reportReads = 0;
+    const authorizedPage = () => {
+      const result = page([gapPosition], 1);
+      return Response.json({ ...result, scan: { ...result.scan, variant } });
+    };
+    const links = () => document.querySelectorAll('a[href*="lichess.org"]');
+    t.mock.method(globalThis, "fetch", async (path, request) => {
+      if (path === "/api/coverage/test-report/gaps") {
+        const readNumber = ++reportReads;
+        return readNumber === (retained ? 2 : 1) ? held.promise : authorizedPage();
+      }
+      if (path === "/api/coverage/variants/italian/white?dataset=B") {
+        return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+      }
+      if (path === "/api/coverage/variants/linked?dataset=B") {
+        return Response.json({ dataset: "B", replacements: [{
+          position: "replacement-position", movement: "Bc4", alternate: "f1c4",
+          route: { ...route, moves: ["e2e4", "e7e5", "f1c4"] }, ply: 2,
+        }] });
+      }
+      if (path === "/api/coverage/variants/preview") {
+        const body = JSON.parse(request.body);
+        if (body.address.kind === "remove") return withheldPreview();
+        assert.equal(body.address.kind, "override");
+        return Response.json({ address: body.address, dataset: "B", command: "override-command",
+          draft: "override-draft", destination: "variant", comparison: true });
+      }
+      if (path === "/api/coverage/variants/compare") return withheldPreview();
+      return coverageRead(path);
+    });
+    try {
+      await view.render();
+      await click("Edit variant");
+      if (retained) {
+        assert.equal(links().length, 1);
+        await click("Review removal");
+        assert.equal(links().length, 0);
+        await click("Reload gaps");
+      }
+      assert.equal(reportReads, retained ? 2 : 1);
+      const override = [...document.querySelectorAll("fieldset")]
+        .find(form => form.querySelector("legend")?.textContent === "Add a replacement move");
+      await act(async () => {
+        const textarea = override.querySelector("textarea");
+        textarea.value = "1. e4 e5 2. Nf3";
+        textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+      });
+      await act(async () => {
+        const select = override.querySelector("select");
+        select.querySelector('option[value="2"]').selected = true;
+        select.dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+      await act(async () => [...override.querySelectorAll("button")]
+        .find(control => control.textContent.trim() === "Preview").click());
+      await click("Compare with Stockfish");
+      assert.equal(links().length, 0);
+      await act(async () => held.resolve(authorizedPage()));
+      if (variant === "linked") {
+        assert.equal(links().length, 0, "an earlier allowed page cannot undo the matching denial");
+        assert.match(document.body.textContent, /Finish the active Study exercise/);
+        await click("Reload gaps");
+      }
+      assert.equal(links().length, 1, "a fresh or unrelated authorized page may publish");
+      assert.equal(values.get(draftKey), draft);
+    } finally {
+      await view.unmount();
+    }
+  });
+}
+
+for (const { kind, withheld, originVerified } of [
+  { kind: "save", withheld: true, originVerified: true },
+  { kind: "save", withheld: false, originVerified: true },
+  { kind: "apply", withheld: true, originVerified: true },
+  { kind: "apply", withheld: false, originVerified: true },
+  { kind: "apply", withheld: true, originVerified: false },
+]) {
+  test("mounted Coverage applies " + (withheld ? "withholding" : "a changed basis") +
+    " during predecessor " + kind + " recovery" + (originVerified ? "" : " with an unverified origin"), async t => {
+    const draft = JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "1. e4 e5 2. Nf3" });
+    const key = "tempo-lean-gap-draft-v1." + kind;
+    const command = kind === "save"
+      ? { draft: { report: "test-report", gap: 0, pgn: "1. e4 e5 2. Nf3" }, command: "old-save" }
+      : { report: "test-report", command: "old-order" };
+    const values = new Map([[draftKey, draft], [key, JSON.stringify(command)]]);
+    const view = await coverageView(values);
+    let reads = 0;
+    t.mock.method(globalThis, "fetch", async path => {
+      if (path === "/api/coverage/test-report/gaps") {
+        if (!reads++) return Response.json(page([gapPosition], 1));
+        return Response.json(withheld
+          ? { id: "test-report", dataset: "B", verified_dataset: originVerified ? "B" : null, withheld: true, disclosure_basis: "protected" }
+          : { ...page([], 0), verified_dataset: "B", disclosure_basis: "protected" });
+      }
+      return coverageRead(path);
+    });
+    try {
+      await view.render();
+      assert.ok(view.document.querySelector('a[href*="lichess.org"]'));
+      await view.click("Recover previous Coverage " + (kind === "apply" ? "order" : "save"));
+      assert.equal(Boolean(view.document.querySelector('a[href*="lichess.org"]')), false,
+        "the recovery observation retires the previously visible export");
+      if (originVerified) {
+        assert.deepEqual(JSON.parse(values.get(draftKey + "." + kind)), { ...command, dataset: "B" });
+        assert.equal(values.has(key), false);
+      } else {
+        assert.equal(values.has(draftKey + "." + kind), false);
+        assert.equal(values.get(key), JSON.stringify(command));
+      }
+      assert.equal(values.get(draftKey), draft);
     } finally {
       await view.unmount();
     }
