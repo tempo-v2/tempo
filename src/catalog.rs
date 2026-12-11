@@ -416,8 +416,8 @@ pub fn next_repertoire(db: &Connection, color: &str, after: &str) -> Result<Opti
         .optional()?)
 }
 
-/// Bounded published replies for an offline Coverage traversal. Conflicted
-/// publications are explicit and must stop the traversal.
+/// Bounded published replies for an offline Coverage traversal. At each
+/// position the active publication takes precedence over retained holds.
 pub(crate) fn coverage_replies(
     db: &Connection,
     repertoire: &str,
@@ -426,19 +426,34 @@ pub(crate) fn coverage_replies(
 ) -> Result<std::collections::BTreeMap<String, Option<String>>> {
     const LIMIT: usize = 16_384;
     let mut statement = db.prepare(
-        "SELECT position_id,
-                CASE WHEN quarantined=0 AND octet_length(answers)<=32 THEN answers END
-         FROM current_opening_cards WHERE repertoire_id=?1 AND color=?2 LIMIT ?3",
+        "SELECT r.position,r.quarantined,
+                CASE WHEN octet_length(c.answers)<=32 THEN c.answers END
+         FROM opening_catalog_head h
+         CROSS JOIN opening_catalog_reply r
+           ON (r.repertoire,r.color,r.generation)=(h.repertoire,h.color,h.generation)
+         LEFT JOIN cards c ON c.id=r.card AND r.quarantined=0
+         WHERE (h.repertoire,h.color)=(?1,?2) LIMIT ?3",
     )?;
     let mut rows = statement.query((repertoire, color, LIMIT + 1))?;
     let mut replies = std::collections::BTreeMap::new();
-    while let Some(row) = rows.next()? {
-        ensure!(!stopped() && replies.len() < LIMIT, crate::optional_read::Unavailable);
-        let answer: Option<String> = row.get(1)?;
-        let movement = answer.as_deref()
+    for checked in 0..=LIMIT {
+        let Some(row) = rows.next()? else { break };
+        ensure!(
+            checked < LIMIT && !stopped(),
+            crate::optional_read::Unavailable
+        );
+        let position = row.get(0)?;
+        if row.get::<_, bool>(1)? {
+            replies.entry(position).or_insert(None);
+            continue;
+        }
+        let answer: Option<String> = row.get(2)?;
+        let movement = answer
+            .as_deref()
             .map(serde_json::from_str::<[String; 1]>)
-            .transpose()?.map(|[movement]| movement);
-        replies.insert(row.get(0)?, movement);
+            .transpose()?
+            .map(|[movement]| movement);
+        replies.insert(position, movement);
     }
     Ok(replies)
 }

@@ -1063,6 +1063,191 @@ mod tests {
     }
 
     #[test]
+    fn archive_counts_follow_the_active_reply_alongside_a_retained_hold() -> Result<()> {
+        use crate::opening_catalog;
+
+        for held_first in [false, true] {
+            let folder = tempfile::tempdir()?;
+            let path = folder.path().join("retained-replies.sqlite");
+            let db = Database::init(&path)?;
+            let plan = |pgn| {
+                catalog::prepare_opening(&catalog::OpeningInput {
+                    name: "Queen's gambit".into(),
+                    color: "white".into(),
+                    start_at: 0,
+                    route: chess::parse_gap_pgn(pgn)?.main,
+                })
+            };
+            let repertoire = catalog::apply_opening(&db, &plan("1. e4")?, None, true)?;
+            let replacement = plan("1. d4")?;
+            let retained = plan("1. c4")?;
+            let generation = opening_catalog::reserve(&db, &repertoire, "white")?;
+            for held in [held_first, !held_first] {
+                let reply = if held { &retained } else { &replacement };
+                let card = opening_catalog::stage_reply_payload(
+                    &db,
+                    &repertoire,
+                    "Reply",
+                    "white",
+                    &reply.cards[0],
+                )?;
+                db.execute("UPDATE cards SET quarantined=1 WHERE id=?1", [&card])?;
+                if held {
+                    opening_catalog::stage_reply(
+                        &db,
+                        &repertoire,
+                        "white",
+                        generation,
+                        &card,
+                        None,
+                    )?;
+                } else {
+                    let line =
+                        opening_catalog::stage_route(&db, &repertoire, "white", generation, reply)?;
+                    opening_catalog::stage_line_card(&db, &line, &card)?;
+                    opening_catalog::stage_replacement_reply(
+                        &db,
+                        &repertoire,
+                        "white",
+                        generation,
+                        &card,
+                        "Chosen reply",
+                        None,
+                    )?;
+                }
+            }
+            let publish = |old, new| {
+                opening_catalog::publish(
+                    &db,
+                    &repertoire,
+                    "white",
+                    old,
+                    new,
+                    crate::opening_replacement::revision(&db, &repertoire)?,
+                    opening_catalog::reply_revision(&db, &repertoire)?,
+                )
+            };
+            assert!(publish(0, generation)?);
+            db.pragma_update(None, "reverse_unordered_selects", held_first)?;
+            let published = catalog::coverage_replies(&db, &repertoire, "white", &|| false)?;
+            assert_eq!(
+                published[&replacement.cards[0].position].as_deref(),
+                Some("d2d4")
+            );
+
+            let today = chrono::Local::now().date_naive();
+            archive(&db, "Followed the active reply", "1. d4 d5 2. c4", today)?;
+            archive(&db, "Played the held reply", "1. c4 e5 2. Nc3", today)?;
+            let gap_route = chess::parse_gap_pgn("1. d4 d5")?.main;
+            let gap = chess::position_id(&chess::board_at(&gap_route, gap_route.moves.len())?);
+            let scan = super::super::Scan {
+                repertoire: repertoire.clone(),
+                color: "white".into(),
+                variant: None,
+                dataset: None,
+                route: Route {
+                    fen: gap_route.fen,
+                    moves: vec![],
+                },
+                through: 10,
+            };
+            let (_stop, shutdown) = tokio::sync::watch::channel(false);
+            let counts = || {
+                let mut pages = MAX_ARCHIVE_PAGES;
+                game_counts(
+                    &path,
+                    &scan,
+                    &basis(&db)?,
+                    Instant::now() + Duration::from_secs(5),
+                    &shutdown,
+                    &mut pages,
+                )
+            };
+            let with_active = counts()?;
+            assert_eq!(with_active.reached_anchor, 2);
+            assert_eq!(
+                with_active.by_position.keys().collect::<Vec<_>>(),
+                vec![&gap]
+            );
+            assert_eq!(with_active.by_position[&gap].1.len(), 1);
+
+            let held_only = opening_catalog::reserve(&db, &repertoire, "white")?;
+            let held = opening_catalog::stage_reply_payload(
+                &db,
+                &repertoire,
+                "Reply",
+                "white",
+                &retained.cards[0],
+            )?;
+            opening_catalog::stage_reply(&db, &repertoire, "white", held_only, &held, None)?;
+            assert!(publish(generation, held_only)?);
+            let only_held = counts()?;
+            assert_eq!(only_held.reached_anchor, 2);
+            assert!(only_held.by_position.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn archive_counts_reject_truncated_duplicate_held_rows() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("oversize-replies.sqlite");
+        let db = Database::init(&path)?;
+        let root = chess::position("")?;
+        let position = chess::position_id(&root);
+        let scan = super::super::Scan {
+            repertoire: "held repertoire".into(),
+            color: "white".into(),
+            variant: None,
+            dataset: None,
+            route: Route {
+                fen: chess::fen(&root),
+                moves: vec![],
+            },
+            through: 10,
+        };
+        let insert = |first, last| -> Result<()> {
+            db.execute(
+                "WITH RECURSIVE copies(i) AS (
+                    SELECT ?1 UNION ALL SELECT i+1 FROM copies WHERE i<?2
+                 )
+                 INSERT INTO cards(id,kind,title,color,fen,position_id,answers,repertoire_id,quarantined)
+                 SELECT 'held-'||i,'opening','Held','white',?3,?4,'[]',?5,1 FROM copies",
+                (first, last, &scan.route.fen, &position, &scan.repertoire),
+            )?;
+            Ok(())
+        };
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let counts = || {
+            let mut pages = MAX_ARCHIVE_PAGES;
+            game_counts(
+                &path,
+                &scan,
+                &basis(&db)?,
+                Instant::now() + Duration::from_secs(5),
+                &shutdown,
+                &mut pages,
+            )
+        };
+        archive(
+            &db,
+            "Opponent",
+            "1. d4 d5 2. c4",
+            chrono::Local::now().date_naive(),
+        )?;
+        insert(1, 16_384)?;
+        let complete = counts()?;
+        assert_eq!(complete.reached_anchor, 1);
+        assert!(complete.by_position.is_empty());
+        insert(16_385, 16_385)?;
+        let Err(error) = counts() else {
+            panic!("Accepted a truncated publication")
+        };
+        assert!(error.is::<optional_read::Unavailable>(), "{error:#}");
+        Ok(())
+    }
+
+    #[test]
     fn archives_ending_at_the_authored_anchor_add_exposure_without_a_gap() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("anchor-exposure.sqlite");

@@ -270,6 +270,8 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::single_daily_statement_is_interrupted_within_its_lane_quantum
     check_boundary coverage::tests::predecessor_report_proves_only_its_original_dataset
     check_boundary coverage::priority::tests::actual_archive_encounters_change_order_and_share_exact_position_identity
+    check_boundary coverage::priority::tests::archive_counts_follow_the_active_reply_alongside_a_retained_hold
+    check_boundary coverage::priority::tests::archive_counts_reject_truncated_duplicate_held_rows
     check_boundary coverage::priority::tests::an_old_gap_cannot_use_a_surviving_line_with_a_later_authored_start
     check_boundary coverage::priority::tests::archives_ending_at_the_authored_anchor_add_exposure_without_a_gap
     check_boundary coverage::priority::tests::authored_starts_through_learner_deviations_keep_independent_archive_scopes
