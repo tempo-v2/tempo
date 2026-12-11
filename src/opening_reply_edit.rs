@@ -37,6 +37,7 @@ pub struct ReplyEditPlan {
     pub old_version: String,
     pub destination: Option<ReplacementReply>,
     pub impact: Vec<RemovedContinuation>,
+    pub(crate) affected_positions: BTreeSet<String>,
     pub live_lines: Vec<String>,
     pub(crate) rewritten: Vec<(String, catalog::OpeningPlan)>,
     pub live_cards: Vec<String>,
@@ -254,6 +255,7 @@ impl ReplaceReply {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn prepare(
         &self,
         db: &Connection,
@@ -273,7 +275,7 @@ impl ReplaceReply {
                         CASE WHEN octet_length(route)<=?2 THEN route END,
                         octet_length(route),start_at
                  FROM authored_openings WHERE id=?1",
-                (&self.line_id, MAX_ROUTE_BYTES),
+                (&self.line_id, catalog::MAX_PUBLISHED_ROUTE_BYTES),
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -287,7 +289,7 @@ impl ReplaceReply {
             .optional()?
             .ok_or(Rejected::Stale)?;
         let route_bytes = route_bytes.ok_or(catalog::RouteUnavailable)?;
-        ensure!(route_bytes <= MAX_ROUTE_BYTES, Rejected::OverBudget);
+        ensure!(route_bytes <= catalog::MAX_PUBLISHED_ROUTE_BYTES, Rejected::OverBudget);
         let revision = opening_replacement::revision(tx, &repertoire)?;
         ensure!(revision == self.revision, Rejected::Stale);
         Ok(ReplySelection {
@@ -377,6 +379,7 @@ fn prepare_change(
         .as_ref()
         .map(|(_, reply)| reply.card(&repertoire));
     let mut impact = Vec::new();
+    let mut affected_positions = BTreeSet::new();
     let mut live_lines = Vec::new();
     let mut rewritten = BTreeMap::new();
     let mut removed_support = BTreeSet::new();
@@ -385,22 +388,30 @@ fn prepare_change(
     let mut selected_line = None;
     for mut line in saved_lines(tx, &repertoire, &color, check)? {
         let mut replies = Vec::new();
+        let mut route_positions = Vec::new();
         let mut cut = None;
         chess::visit_route(&line.route, |ply, board, movement| {
             check()?;
-            if chess::color_name(board.turn()) == color {
+            let learner = chess::color_name(board.turn()) == color;
+            if learner || replacement.is_some() {
                 let position = chess::position_id(board);
-                let movement = chess::uci(movement);
-                if cut.is_none() && old.occurs(&position, &movement) {
-                    cut = Some(ply);
+                if learner {
+                    let movement = chess::uci(movement);
+                    if cut.is_none() && old.occurs(&position, &movement) {
+                        cut = Some(ply);
+                    }
+                    if ply >= line.start_at {
+                        replies.push((Reply { position: position.clone(), movement }.card(&repertoire), ply));
+                    }
                 }
-                if ply >= line.start_at {
-                    replies.push((Reply { position, movement }.card(&repertoire), ply));
+                if replacement.is_some() {
+                    route_positions.push(position);
                 }
             }
             Ok(())
         })?;
         if let Some(ply) = cut {
+            affected_positions.extend(route_positions);
             removed_support.extend(replies.iter().map(|(card, _)| card.clone()));
             replies.retain(|(_, reply_ply)| *reply_ply < ply);
             let selected = replacement.as_ref().is_some_and(|(id, _)| *id == line.id);
@@ -540,6 +551,7 @@ fn prepare_change(
         old_version,
         destination: selected_line,
         impact,
+        affected_positions,
         live_lines,
         rewritten: rewritten.into_iter().collect(),
         live_cards,

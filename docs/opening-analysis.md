@@ -28,6 +28,16 @@ recovers its receipt before this recheck.
 
 A staged replacement carries the existing dataset, line ID and revision, ply, legal UCI and immutable request. Preview runs the same read-only bounded planner used for replacement and verifies the current disclosure rule before delivering the affected routes. It shares the optional removal-preview slot, with a two-second deadline, eight-million-step SQL cap, 2 KiB request limit and existing 2 MiB output cap. A blind exercise can be closed only by the existing identity-bound authorization command. Save binds the preview to the exact request, published generation and reply revision, then publishes through the existing staged replacement writer and recovers through the exact journaled command and receipt.
 
+Exact admitted and accepted replacements resolve their existing job or
+receipt first. Fresh admission checks one addressed canonical line before
+queuing. Worker preparation repeats that disclosure check before comparing
+replies, using the same read snapshot as the bounded replacement plan. That
+plan records the legal positions of the affected routes off the writer. Both
+generation reservation and publication recheck current Study disclosure
+against that footprint. A withheld pending command settles through its
+existing terminal status. The preview basis does not grant disclosure after
+an exercise starts.
+
 A related edit can change the original draft's published revision. Keep the draft visible and disable saving against the stale revision. A replacement entering the job queue requires a preview basis. Previously admitted predecessor commands still resume through their original identities. A predecessor request that never reached admission requires a new preview. If the original visit closes, unsaved exploration is disposable. Accepted or uncertain saves keep their journal and normal recovery.
 
 ## Repertoire decisions from the board

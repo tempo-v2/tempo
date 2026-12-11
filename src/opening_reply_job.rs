@@ -1,13 +1,15 @@
 //! Durable Openings publication. The service computes one addressed plan off
 //! the writer and offers each sealed batch through the shared writer mailbox.
 use crate::{
-    catalog, daily_store,
+    catalog, chess, daily_store,
     db::{self, Database},
     opening_catalog,
     opening_edit::Rejected,
     opening_replacement,
-    opening_reply_edit::{RemoveReply, ReplaceReply, ReplyEditPlan},
-    queue_store, study_marks,
+    opening_reply_edit::{RemoveReply, ReplaceReply, ReplyEditPlan, ReplySelection},
+    queue_store,
+    study_card_actions::{OpeningAnswerWithheld, withheld_opening_positions},
+    study_marks,
     writer::Writer,
 };
 use anyhow::{Context, Result, ensure};
@@ -179,10 +181,39 @@ impl ReplyCommand {
 
     fn prepare(&self, db: &Connection, check: &dyn Fn() -> Result<()>) -> Result<ReplyEditPlan> {
         match self {
-            Self::Replace(input) => input.prepare(db, check),
+            Self::Replace(input) => {
+                let snapshot = db.unchecked_transaction()?;
+                let withheld = withheld_opening_positions(&snapshot)?;
+                let selection = disclosed_selection(&snapshot, input, &withheld, check)?;
+                let plan = input.prepare_selected(&snapshot, selection, check)?;
+                check_publication_disclosure(&plan, &withheld)?;
+                Ok(plan)
+            }
             Self::Remove(input) => input.prepare(db, check),
         }
     }
+}
+
+fn disclosed_selection(
+    db: &Connection,
+    input: &ReplaceReply,
+    withheld: &[String],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<ReplySelection> {
+    let selection = input.selection(db)?;
+    ensure!(
+        !chess::route_crosses_positions(&selection.route, withheld, check)?,
+        OpeningAnswerWithheld
+    );
+    Ok(selection)
+}
+
+fn check_publication_disclosure(plan: &ReplyEditPlan, withheld: &[String]) -> Result<()> {
+    ensure!(
+        !withheld.iter().any(|position| plan.affected_positions.contains(position)),
+        OpeningAnswerWithheld
+    );
+    Ok(())
 }
 
 pub(crate) fn submit(
@@ -202,6 +233,10 @@ pub(crate) fn submit(
             if let ReplyCommand::Replace(replacement) = &input {
                 ensure!(replacement.preview.is_some(),
                     Rejected::Invalid("Preview the affected saved lines before replacing this reply.".into()));
+                let withheld = withheld_opening_positions(&tx)?;
+                if !withheld.is_empty() {
+                    disclosed_selection(&tx, replacement, &withheld, &|| Ok(()))?;
+                }
             }
             ensure!(available, crate::writer::Unavailable);
             ensure!(!tx.query_row(
@@ -305,6 +340,7 @@ fn work(database: &Path, writer: &Writer, shutdown: &watch::Receiver<bool>) -> R
                 Some(Rejected::Invalid(_)) => ("invalid_opening_edit", error.to_string()),
                 Some(Rejected::OverBudget) => ("opening_edit_over_budget", error.to_string()),
                 Some(Rejected::OtherDataset) => ("other_opening_dataset", error.to_string()),
+                _ if error.is::<OpeningAnswerWithheld>() => ("opening_answer_withheld", error.to_string()),
                 _ if error.is::<Expired>() => ("opening_edit_expired", error.to_string()),
                 _ if error.is::<catalog::OverBudget>() => {
                     ("opening_edit_over_budget", Rejected::OverBudget.to_string())
@@ -404,6 +440,9 @@ fn execute(
             writer.recovery_until(deadline, shutdown, move |db| {
                 let tx = db.transaction_with_behavior(Immediate)?;
                 basis(&tx, &plan)?;
+                if plan.destination.is_some() {
+                    check_publication_disclosure(&plan, &withheld_opening_positions(&tx)?)?;
+                }
                 let generation = opening_catalog::reserve(&tx, &plan.repertoire, &plan.color)?;
                 ensure!(
                     tx.execute(
@@ -450,80 +489,95 @@ fn execute(
     let command = job.command.clone();
     let count = work.len();
     writer.recovery_until(deadline, shutdown, move |db| {
-        check(deadline, &stop)?;
-        let tx = db.transaction_with_behavior(Immediate)?;
-        let before = tx.total_changes();
-        basis(&tx, &plan)?;
-        ensure!(
-            tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM opening_reply_job
-              WHERE command=?1 AND state='pending' AND generation=?2 AND cursor=?3)",
-                (&command, generation, count),
-                |r| r.get::<_, bool>(0),
-            )?,
-            Rejected::Stale
-        );
-        let missed = plan.destination.is_some() && db::has_opening_miss(&tx, &plan.old_card)?;
-        let targeted = plan.destination.is_some()
-            && (missed || queue_store::has_opening_work(&tx, &plan.old_card)?);
-        queue_store::cancel(&tx, &plan.old_card)?;
-        db::withdraw_opening_miss(&tx, &plan.old_card)?;
-        ensure!(
-            opening_catalog::publish(
-                &tx,
-                &plan.repertoire,
-                &plan.color,
-                plan.head,
-                generation,
-                plan.revision,
-                plan.reply_revision,
-            )?,
-            Rejected::Stale
-        );
-        daily_store::opening_catalog_changed(&tx)?;
-        let revision = opening_replacement::revision(&tx, &plan.repertoire)?;
-        let repertoire = json!({"id":plan.repertoire,"color":plan.color});
-        let old = (plan.old_card.as_str(), plan.old_version.as_str());
-        let receipt = if let Some(destination) = &plan.destination {
-            queue_store::cancel(&tx, &destination.card)?;
-            db::withdraw_opening_miss(&tx, &destination.card)?;
-            queue_store::activate_opening(&tx, &destination.card)?;
-            if missed {
-                db::reset_review(&tx, &plan.old_card)?;
-                db::reset_review(&tx, &destination.card)?;
-            }
-            if targeted {
-                queue_store::requeue_corrected_opening(
-                    &tx,
-                    &destination.card,
-                    missed,
-                    chrono::Utc::now().timestamp(),
-                )?;
-            }
-            let (epoch, answer): (i64, String) = tx.query_row(
-                "SELECT r.epoch,c.answer_version FROM current_opening_catalog_reply r
-                 JOIN cards c ON c.id=r.card WHERE r.card=?1",
-                [&destination.card],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            let version = crate::card_revision::opening_version(epoch, &answer);
-            study_marks::replace(&tx, old, Some((&destination.card, &version)))?;
-            json!({"id":destination.line, "revision":revision, "requeued":usize::from(missed),
-                "repertoire":repertoire})
-        } else {
-            study_marks::replace(&tx, old, None)?;
-            json!({"kind":"removed", "revision":revision, "repertoire":repertoire})
-        };
-        opening_replacement::record_receipt(&tx, &command, &receipt)?;
-        tx.execute(
-            "UPDATE opening_reply_job SET state='saved',prune_generation=?2 WHERE command=?1",
-            (&command, plan.head),
-        )?;
-        catalog::check_opening_write_budget(&tx, before)?;
-        check(deadline, &stop)?;
-        tx.commit()?;
-        Ok(())
+        publish(db, &plan, &command, generation, count, deadline, &stop)
     })
+}
+
+fn publish(
+    db: &mut Connection,
+    plan: &ReplyEditPlan,
+    command: &str,
+    generation: i64,
+    count: usize,
+    deadline: Instant,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<()> {
+    check(deadline, shutdown)?;
+    let tx = db.transaction_with_behavior(Immediate)?;
+    let before = tx.total_changes();
+    basis(&tx, plan)?;
+    ensure!(
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM opening_reply_job
+          WHERE command=?1 AND state='pending' AND generation=?2 AND cursor=?3)",
+            (command, generation, count),
+            |r| r.get::<_, bool>(0),
+        )?,
+        Rejected::Stale
+    );
+    if plan.destination.is_some() {
+        check_publication_disclosure(plan, &withheld_opening_positions(&tx)?)?;
+    }
+    let missed = plan.destination.is_some() && db::has_opening_miss(&tx, &plan.old_card)?;
+    let targeted = plan.destination.is_some()
+        && (missed || queue_store::has_opening_work(&tx, &plan.old_card)?);
+    queue_store::cancel(&tx, &plan.old_card)?;
+    db::withdraw_opening_miss(&tx, &plan.old_card)?;
+    ensure!(
+        opening_catalog::publish(
+            &tx,
+            &plan.repertoire,
+            &plan.color,
+            plan.head,
+            generation,
+            plan.revision,
+            plan.reply_revision,
+        )?,
+        Rejected::Stale
+    );
+    daily_store::opening_catalog_changed(&tx)?;
+    let revision = opening_replacement::revision(&tx, &plan.repertoire)?;
+    let repertoire = json!({"id":plan.repertoire,"color":plan.color});
+    let old = (plan.old_card.as_str(), plan.old_version.as_str());
+    let receipt = if let Some(destination) = &plan.destination {
+        queue_store::cancel(&tx, &destination.card)?;
+        db::withdraw_opening_miss(&tx, &destination.card)?;
+        queue_store::activate_opening(&tx, &destination.card)?;
+        if missed {
+            db::reset_review(&tx, &plan.old_card)?;
+            db::reset_review(&tx, &destination.card)?;
+        }
+        if targeted {
+            queue_store::requeue_corrected_opening(
+                &tx,
+                &destination.card,
+                missed,
+                chrono::Utc::now().timestamp(),
+            )?;
+        }
+        let (epoch, answer): (i64, String) = tx.query_row(
+            "SELECT r.epoch,c.answer_version FROM current_opening_catalog_reply r
+             JOIN cards c ON c.id=r.card WHERE r.card=?1",
+            [&destination.card],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let version = crate::card_revision::opening_version(epoch, &answer);
+        study_marks::replace(&tx, old, Some((&destination.card, &version)))?;
+        json!({"id":destination.line, "revision":revision, "requeued":usize::from(missed),
+            "repertoire":repertoire})
+    } else {
+        study_marks::replace(&tx, old, None)?;
+        json!({"kind":"removed", "revision":revision, "repertoire":repertoire})
+    };
+    opening_replacement::record_receipt(&tx, command, &receipt)?;
+    tx.execute(
+        "UPDATE opening_reply_job SET state='saved',prune_generation=?2 WHERE command=?1",
+        (command, plan.head),
+    )?;
+    catalog::check_opening_write_budget(&tx, before)?;
+    check(deadline, shutdown)?;
+    tx.commit()?;
+    Ok(())
 }
 
 fn stage(
