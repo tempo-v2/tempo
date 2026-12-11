@@ -340,7 +340,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {savedMoves && <p>Book moves · {savedMoves}</p>}
           </>}
           <div className="controls">
-            <button className="primary" type="button" onClick={() => analyze()}>{missedMove ? "Review your missed move" : departureMove ? "Analyze departure" : chosen ? "Edit repertoire at this position" : "Analyze position"}</button>
+            <button className="primary" type="button" onClick={() => analyze()}>{missedMove ? "Review your missed move" : departureMove ? "Analyze departure" : chosen && matched === shown.length ? "Edit repertoire at this position" : "Analyze position"}</button>
             {canAddPlayedLine && <button type="button" onClick={() => draft(entered)}>
               {replacementLabel || `Add played line through ${moveLabel(history.at(-1))}`}
             </button>}
@@ -382,7 +382,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               setReplacementPrompt({ route, book: selected });
               notationInput.current?.focus();
             }}>{next.length === 1 ? `Replace ${savedMoves} and its variations` : "Replace a saved reply"}</button>}
-            {(!selected || departed) && <button className="primary" type="button" disabled={noNewMove || Boolean(resumableDraft)}
+            {(!selected || departed || !noNewMove) && <button className="primary" type="button" disabled={noNewMove || Boolean(resumableDraft)}
               onClick={() => draft(shown)}>{replacementLabel || "Add to repertoire"}</button>}
           </div>
           {choosingReply && canReviewReply && <p role="status">Choose the new reply from Move analysis, or play it on the board. You can review the affected variations before saving.</p>}

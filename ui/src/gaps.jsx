@@ -111,7 +111,7 @@ function stagedLead(report, gap, index, draft) {
     return null;
   }
 }
-const percent = n => (100*(n || 0)).toLocaleString(undefined,{maximumFractionDigits:2}) + "%";
+const percent = n => (100*(n === 0 ? 0 : n)).toLocaleString(undefined,{maximumFractionDigits:2}) + "%";
 const range = (value, unknown) => percent(value) + (unknown > 0.000001 ? " – " + percent(Math.min(1,value+unknown)) : "");
 
 const noReplacements = Object.freeze({});

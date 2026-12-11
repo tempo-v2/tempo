@@ -164,6 +164,11 @@ test("mounted Openings plays while profile confirmation is pending and restores 
             assert.deepEqual(drafts[0].moves, caroMoves);
             assert.equal(drafts[0].start_at, 10, "the anchor includes the opponent's departure");
             assert.equal(drafts[0].possibleReplacement, false);
+          } else if (matched === null) {
+            await act(async () => click("Analyze position"));
+            await act(async () => click("Add to repertoire"));
+            assert.deepEqual(drafts[0].moves, moves, "analysis can still add a standard-start line to this repertoire");
+            assert.equal(drafts[0].start_at, 0);
           }
         } else if (next) {
           const hasSavedReply = next.length > 0;
