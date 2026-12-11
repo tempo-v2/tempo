@@ -16,6 +16,10 @@ pub struct ChangedLine {
     before: String,
     after: Option<String>,
     stopped_at: Option<String>,
+    #[serde(skip)]
+    pub(crate) before_route: chess::Route,
+    #[serde(skip)]
+    pub(crate) after_route: Option<chess::Route>,
 }
 
 pub struct Replacement {
@@ -471,7 +475,10 @@ fn plan_changes(
         );
         archived.push(line.id.clone());
         let mut input = line.input;
-        input.route.moves = change.moves;
+        let before_route = chess::Route {
+            fen: input.route.fen.clone(),
+            moves: std::mem::replace(&mut input.route.moves, change.moves),
+        };
         let next = authored(&input)?;
         impact.push(ChangedLine {
             id: line.id,
@@ -482,6 +489,8 @@ fn plan_changes(
                 .map(|_| format_route(&input.route))
                 .transpose()?,
             stopped_at: change.stopped_at,
+            before_route,
+            after_route: next.as_ref().map(|_| input.route.clone()),
         });
         if let Some(next) = next {
             rewritten.push(next);

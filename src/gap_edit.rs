@@ -14,6 +14,41 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
+struct Disclosure {
+    withheld: Vec<String>,
+    exposed: HashSet<String>,
+}
+
+impl Disclosure {
+    fn new(withheld: Vec<String>) -> Self {
+        Self { withheld, exposed: HashSet::new() }
+    }
+
+    fn position(&mut self, position: String) -> Result<()> {
+        ensure!(
+            !self.withheld.contains(&position),
+            crate::study_card_actions::OpeningAnswerWithheld,
+        );
+        self.exposed.insert(position);
+        Ok(())
+    }
+
+    fn route(&mut self, route: &chess::Route, stopped: &dyn Fn() -> bool) -> Result<()> {
+        chess::visit_route(route, |_, board, _| {
+            ensure!(!stopped(), writer::Unavailable);
+            self.position(chess::position_id(board))
+        })
+    }
+
+    fn recheck(self, current: &[String]) -> Result<()> {
+        ensure!(
+            !current.iter().any(|position| self.exposed.contains(position)),
+            crate::study_card_actions::OpeningAnswerWithheld,
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Draft {
     report: String,
@@ -62,6 +97,15 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
 }
 
 fn build_until(c: &Connection, draft: Draft, stopped: &dyn Fn() -> bool) -> Result<Edit> {
+    build_with_disclosure(c, draft, stopped, None)
+}
+
+fn build_with_disclosure(
+    c: &Connection,
+    draft: Draft,
+    stopped: &dyn Fn() -> bool,
+    mut disclosure: Option<&mut Disclosure>,
+) -> Result<Edit> {
     ensure!(!stopped(), writer::Unavailable);
     ensure!(
         draft.pgn.len() <= 128 * 1024,
@@ -74,9 +118,13 @@ fn build_until(c: &Connection, draft: Draft, stopped: &dyn Fn() -> bool) -> Resu
         "Use the destination shown by the variant editor."
     );
     let target = chess::position_id(&chess::position(&gap.fen)?);
-    let prefix = draft
-        .anchor
-        .map(|DraftAnchor::RecordedLeadIn| coverage::recorded_lead_in(&scan, &gap));
+    let lead = (draft.anchor.is_some() || disclosure.is_some())
+        .then(|| coverage::recorded_lead_in(&scan, &gap));
+    if let Some(scope) = disclosure.as_deref_mut() {
+        scope.position(target.clone())?;
+        scope.route(lead.as_ref().expect("requested lead"), stopped)?;
+    }
+    let prefix = draft.anchor.and(lead);
     if let Some(prefix) = &prefix {
         let board = chess::board_at(prefix, prefix.moves.len())?;
         ensure!(
@@ -122,6 +170,9 @@ fn build_until(c: &Connection, draft: Draft, stopped: &dyn Fn() -> bool) -> Resu
         let Some(start_at) = anchor else { continue };
         if !included.insert((route.fen.clone(), route.moves.clone())) {
             continue;
+        }
+        if let Some(scope) = disclosure.as_deref_mut() {
+            scope.route(&route, stopped)?;
         }
         let plan = catalog::prepare_opening_until(
             &catalog::OpeningInput {
@@ -206,6 +257,9 @@ fn build_until(c: &Connection, draft: Draft, stopped: &dyn Fn() -> bool) -> Resu
                 }
                 (_, current) => current,
             };
+            if let (Some(scope), Some(route)) = (disclosure.as_deref_mut(), saved_route.as_ref()) {
+                scope.route(route, stopped)?;
+            }
             let recorded = missing_current && saved_route.is_some();
             let mut conflict = describe_conflict(&position, &cards, saved.as_ref(), saved_route)?;
             conflict.saved_route_limited =
@@ -429,75 +483,59 @@ pub async fn preview(
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     shutdown: tokio::sync::watch::Sender<bool>,
     input: Preview,
+    withheld: coverage::WithheldPositions,
 ) -> ApiResult {
     let deadline = preparation_deadline();
-    if input.replacements.is_empty() {
-        let edit = prepare_gap(
-            database.clone(),
-            &content_preparation,
-            deadline,
-            Some(shutdown.subscribe()),
-            move |snapshot, stopped| build_until(snapshot, input.draft, stopped),
-        )
-        .await?;
-        check_fresh(
-            database,
-            &content_preparation,
-            deadline,
-            edit.repertoire,
-            edit.revision,
-            None,
-            shutdown.subscribe(),
-        )
-        .await?;
-        return Ok(Json(edit.preview));
-    }
-    let (repertoire, revision, line_revision, view) = prepare_gap(
+    let (release, view) = prepare_gap(
         database.clone(),
         &content_preparation,
         deadline,
         Some(shutdown.subscribe()),
         move |tx, stopped| {
-            let mut edit = build_until(tx, input.draft.clone(), stopped)?;
-            let line_revision = opening_replacement::revision(tx, &edit.repertoire)?;
-            let staged = stage(&mut edit, &input.replacements);
-            edit.preview["conflicts"] = json!(edit.conflicts.values().collect::<Vec<_>>());
-            edit.preview["staged"] = json!(staged);
-            if !edit.has_conflicts && staged.iter().all(|choice| choice.valid) {
-                let replacement = plan_replacement(tx, &input, &edit, stopped)?;
-                let identity = replacement_id(
-                    &input.draft,
-                    &input.replacements,
-                    edit.revision,
-                    line_revision,
-                )?;
-                let over_budget = !opening_authoring::replacement_fits(
-                    tx,
-                    &replacement,
-                    catalog::ONLINE_WRITE_LIMIT,
-                )?;
-                edit.preview["replacement"] = json!({
-                    "command":identity,
-                    "revision":edit.revision,
-                    "line_revision":line_revision,
-                    "impact":replacement.impact,
-                    "over_budget":over_budget,
-                });
-            }
-            Ok((edit.repertoire, edit.revision, line_revision, edit.preview))
+            let mut disclosure = Disclosure::new(withheld(tx)?);
+            let mut edit = build_with_disclosure(tx, input.draft.clone(), stopped, Some(&mut disclosure))?;
+            let line_revision = if input.replacements.is_empty() {
+                None
+            } else {
+                let line_revision = opening_replacement::revision(tx, &edit.repertoire)?;
+                let staged = stage(&mut edit, &input.replacements);
+                edit.preview["conflicts"] = json!(edit.conflicts.values().collect::<Vec<_>>());
+                edit.preview["staged"] = json!(staged);
+                if !edit.has_conflicts && staged.iter().all(|choice| choice.valid) {
+                    let replacement = plan_replacement(tx, &input, &edit, stopped)?;
+                    for line in &replacement.impact {
+                        disclosure.route(&line.before_route, stopped)?;
+                        if let Some(route) = &line.after_route {
+                            disclosure.route(route, stopped)?;
+                        }
+                    }
+                    let identity = replacement_id(
+                        &input.draft,
+                        &input.replacements,
+                        edit.revision,
+                        line_revision,
+                    )?;
+                    let over_budget = !opening_authoring::replacement_fits(
+                        tx,
+                        &replacement,
+                        catalog::ONLINE_WRITE_LIMIT,
+                    )?;
+                    edit.preview["replacement"] = json!({
+                        "command":identity,
+                        "revision":edit.revision,
+                        "line_revision":line_revision,
+                        "impact":replacement.impact,
+                        "over_budget":over_budget,
+                    });
+                }
+                Some(line_revision)
+            };
+            Ok((Release { repertoire: edit.repertoire, revision: edit.revision,
+                line_revision, disclosure }, edit.preview))
         },
     )
     .await?;
-    check_fresh(
-        database,
-        &content_preparation,
-        deadline,
-        repertoire,
-        revision,
-        Some(line_revision),
-        shutdown.subscribe(),
-    )
-    .await?;
+    check_fresh(database, &content_preparation, deadline, release, withheld, shutdown.subscribe()).await?;
     Ok(Json(view))
 }
 
@@ -585,6 +623,7 @@ pub async fn replace(
     writer: crate::writer::Writer,
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     input: Replace,
+    withheld: coverage::WithheldPositions,
 ) -> ApiResult {
     let identity = replacement_id(
         &input.draft,
@@ -613,7 +652,8 @@ pub async fn replace(
                 draft: input.draft,
                 replacements: input.replacements,
             };
-            let mut edit = build_until(tx, preview.draft.clone(), stopped)?;
+            let mut disclosure = Disclosure::new(withheld(tx)?);
+            let mut edit = build_with_disclosure(tx, preview.draft.clone(), stopped, Some(&mut disclosure))?;
             ensure!(
                 edit.revision == input.revision
                     && opening_replacement::revision(tx, &edit.repertoire)? == input.line_revision,
@@ -671,23 +711,30 @@ fn commit_replacement(
     Ok(reply)
 }
 
+struct Release {
+    repertoire: String,
+    revision: i64,
+    line_revision: Option<i64>,
+    disclosure: Disclosure,
+}
+
 async fn check_fresh(
     database: std::path::PathBuf,
     slots: &std::sync::Arc<tokio::sync::Semaphore>,
     deadline: std::time::Instant,
-    repertoire: String,
-    revision: i64,
-    line_revision: Option<i64>,
+    release: Release,
+    withheld: coverage::WithheldPositions,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ApiError> {
     prepare_gap(database, slots, deadline, Some(shutdown), move |snapshot, _| {
+        release.disclosure.recheck(&withheld(snapshot)?)?;
         ensure!(
-            coverage::revision(snapshot, &repertoire)? == revision,
+            coverage::revision(snapshot, &release.repertoire)? == release.revision,
             Stale
         );
-        if let Some(line_revision) = line_revision {
+        if let Some(line_revision) = release.line_revision {
             ensure!(
-                opening_replacement::revision(snapshot, &repertoire)? == line_revision,
+                opening_replacement::revision(snapshot, &release.repertoire)? == line_revision,
                 Stale
             );
         }
@@ -708,16 +755,18 @@ pub async fn correct(
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     shutdown: tokio::sync::watch::Sender<bool>,
     input: Correct,
+    withheld: coverage::WithheldPositions,
 ) -> ApiResult {
     use anyhow::Context;
     let deadline = preparation_deadline();
-    let (repertoire, revision, result) = prepare_gap(
+    let (release, result) = prepare_gap(
         database.clone(),
         &content_preparation,
         deadline,
         Some(shutdown.subscribe()),
         move |tx, stopped| -> Result<_> {
-            let edit = build_until(tx, input.draft.clone(), stopped)?;
+            let mut disclosure = Disclosure::new(withheld(tx)?);
+            let edit = build_with_disclosure(tx, input.draft.clone(), stopped, Some(&mut disclosure))?;
             let conflict = edit
                 .conflicts
                 .get(&input.position)
@@ -750,9 +799,11 @@ pub async fn correct(
                     &input.position,
                     &reply.movement,
                     stopped,
+                    &mut |position| disclosure.position(position),
                 )?
             };
-            Ok((edit.repertoire, edit.revision, json!(correction)))
+            Ok((Release { repertoire: edit.repertoire, revision: edit.revision,
+                line_revision: None, disclosure }, json!(correction)))
         },
     )
     .await?;
@@ -760,9 +811,8 @@ pub async fn correct(
         database,
         &content_preparation,
         deadline,
-        repertoire,
-        revision,
-        None,
+        release,
+        withheld,
         shutdown.subscribe(),
     )
     .await?;
@@ -787,6 +837,7 @@ pub async fn save(
     writer: crate::writer::Writer,
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     input: Save,
+    withheld: coverage::WithheldPositions,
 ) -> ApiResult {
     let deadline = preparation_deadline();
     let identity = chess::id(&[
@@ -810,7 +861,12 @@ pub async fn save(
             if let Some(prior) = receipt(snapshot, &identity)? {
                 return Ok(Err(prior));
             }
-            build_until(snapshot, input.draft, stopped).map(Ok)
+            if has_checkpoint(snapshot, &identity)? {
+                // An admitted batch must remain recoverable even while Study is blind.
+                return build_until(snapshot, input.draft, stopped).map(Ok);
+            }
+            let mut disclosure = Disclosure::new(withheld(snapshot)?);
+            build_with_disclosure(snapshot, input.draft, stopped, Some(&mut disclosure)).map(Ok)
         },
     )
     .await?;

@@ -6305,6 +6305,7 @@ mod preview_tests {
         }))?;
         let delivery = tokio::spawn(gap_edit::preview(
             database.clone(), app.test_content_slots(), shutdown.clone(), request,
+            study_card_actions::withheld_opening_positions,
         ));
         tokio::time::timeout(Duration::from_secs(2), preparing).await??;
         shutdown.send_replace(true);

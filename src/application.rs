@@ -1933,7 +1933,13 @@ owned_operation!(CreateOpeningVariant { writer: writer::Writer }, crate::opening
 owned_operation!(PreviewVariantEdit { database: PathBuf }, crate::variant_authoring::preview, (input: crate::variant_authoring::Draft) -> ApiResult);
 owned_operation!(CompareVariantEdit { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::variant_authoring::compare, (input: crate::variant_authoring::Compare) -> ApiResult);
 owned_operation!(SaveVariantEdit { database: PathBuf, writer: writer::Writer }, crate::variant_authoring::save, (input: crate::variant_authoring::SaveDelivery) -> ApiResult);
-owned_operation!(CoverageGaps { database: PathBuf }, crate::coverage::gaps, (id: String, page: crate::coverage::Page) -> ViewResult);
+operation_state!(CoverageGaps { database: PathBuf });
+
+impl CoverageGaps {
+    pub(super) async fn call(self, id: String, page: crate::coverage::Page) -> ViewResult {
+        crate::coverage::gaps(self.database, id, page, crate::study_card_actions::withheld_opening_positions).await
+    }
+}
 owned_operation!(CoverageStudied { database: PathBuf }, crate::coverage::studied, (id: String) -> ViewResult);
 owned_operation!(ApplyCoverage { database: PathBuf, writer: writer::Writer }, crate::coverage::apply, (id: String, input: crate::coverage::Apply) -> ApiResult);
 pub(super) struct StartCoverage {
@@ -1958,11 +1964,45 @@ impl StartCoverage {
     }
 }
 
-owned_operation!(ReviewGap { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::coverage::review::review, (address: crate::coverage::review::Address) -> Result<Json<crate::coverage::review::Reply>, ApiError>);
-owned_operation!(PreviewGapEdit { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> }, crate::gap_edit::preview, (input: crate::gap_edit::Preview) -> ApiResult);
-owned_operation!(ReplaceGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::gap_edit::replace, (input: crate::gap_edit::Replace) -> ApiResult);
-owned_operation!(CorrectGap { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> }, crate::gap_edit::correct, (input: crate::gap_edit::Correct) -> ApiResult);
-owned_operation!(SaveGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::gap_edit::save, (input: crate::gap_edit::Save) -> ApiResult);
+operation_state!(ReviewGap { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> });
+
+impl ReviewGap {
+    pub(super) async fn call(self, address: crate::coverage::review::Address) -> Result<Json<crate::coverage::review::Reply>, ApiError> {
+        crate::coverage::review::review(self.database, self.opening_engine, address, crate::study_card_actions::withheld_opening_positions).await
+    }
+}
+operation_state!(PreviewGapEdit { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> });
+
+impl PreviewGapEdit {
+    pub(super) async fn call(self, input: crate::gap_edit::Preview) -> ApiResult {
+        crate::gap_edit::preview(self.database, self.content_preparation, self.shutdown, input,
+            crate::study_card_actions::withheld_opening_positions).await
+    }
+}
+operation_state!(ReplaceGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> });
+
+impl ReplaceGap {
+    pub(super) async fn call(self, input: crate::gap_edit::Replace) -> ApiResult {
+        crate::gap_edit::replace(self.database, self.writer, self.content_preparation, input,
+            crate::study_card_actions::withheld_opening_positions).await
+    }
+}
+operation_state!(CorrectGap { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> });
+
+impl CorrectGap {
+    pub(super) async fn call(self, input: crate::gap_edit::Correct) -> ApiResult {
+        crate::gap_edit::correct(self.database, self.content_preparation, self.shutdown, input,
+            crate::study_card_actions::withheld_opening_positions).await
+    }
+}
+operation_state!(SaveGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> });
+
+impl SaveGap {
+    pub(super) async fn call(self, input: crate::gap_edit::Save) -> ApiResult {
+        crate::gap_edit::save(self.database, self.writer, self.content_preparation, input,
+            crate::study_card_actions::withheld_opening_positions).await
+    }
+}
 owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> crate::ViewResult);
 owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest) -> ViewResult);
 pub(super) struct BrowseSimilarMoves(PathBuf);

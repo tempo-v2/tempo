@@ -25,6 +25,8 @@ pub struct Address {
 
 struct Gap {
     fen: String,
+    position: String,
+    lead: chess::Route,
     repertoire: String,
     color: String,
     revision: i64,
@@ -54,6 +56,7 @@ enum Review {
     Terminal,
     Busy,
     Unavailable,
+    Withheld,
     Ranked {
         best: EvaluatedMove,
         winning_mate: bool,
@@ -81,10 +84,11 @@ pub async fn review(
     database: std::path::PathBuf,
     opening_engine: Option<crate::opening_engine::Endpoint>,
     address: Address,
+    withheld: super::WithheldPositions,
 ) -> Result<Json<Reply>, ApiError> {
     let result = match SLOT.try_acquire() {
         Ok(_permit) => {
-            let work = inspect(&database, opening_engine.as_ref(), &address);
+            let work = inspect(&database, opening_engine.as_ref(), &address, withheld);
             match tokio::time::timeout(REVIEW_LIMIT, work).await {
                 Ok(result) => result.map_err(ApiError)?,
                 Err(_) => Review::Unavailable,
@@ -102,13 +106,14 @@ async fn inspect(
     database: &Path,
     engine_endpoint: Option<&opening_engine::Endpoint>,
     address: &Address,
+    withheld: super::WithheldPositions,
 ) -> Result<Review> {
     let report = address.report.clone();
     let index = address.gap;
     let target = optional_read::read_value(
         optional_read::Reader::RepertoireSimilarity,
         database.to_owned(),
-        move |db, _| {
+        move |db, stopped| {
             let tx = db.transaction()?;
             let (scan, revision, gap) = super::selected(&tx, &report, index)?;
             ensure!(scan.variant.is_none(), "Use the variant review for this report.");
@@ -117,11 +122,13 @@ async fn inspect(
                 chess::color_name(board.turn()) == scan.color,
                 "Unexpected gap side to move"
             );
-            if let Some(reply) = crate::catalog::current_opening_reply(
-                &tx,
-                &scan.repertoire,
-                &chess::position_id(&board),
-            )? {
+            let position = chess::position_id(&board);
+            let lead = super::recorded_lead_in(&scan, &gap);
+            let positions = withheld(&tx)?;
+            if !can_disclose(&position, &lead, &positions, stopped)? {
+                return Ok(Target::Resolved(Review::Withheld));
+            }
+            if let Some(reply) = crate::catalog::current_opening_reply(&tx, &scan.repertoire, &position)? {
                 if reply.quarantined {
                     return Ok(Target::Resolved(Review::Conflict));
                 }
@@ -135,6 +142,8 @@ async fn inspect(
             }
             Ok(Target::Fresh(Gap {
                 fen: gap.fen,
+                position,
+                lead,
                 repertoire: scan.repertoire,
                 color: scan.color,
                 revision,
@@ -155,9 +164,10 @@ async fn inspect(
         database.to_owned(),
         move |db, stopped| {
             let tx = db.transaction()?;
+            let positions = withheld(&tx)?;
             let input = similarity::snapshot(&tx, &repertoire, &gap.color)?;
             drop(tx);
-            Ok(similarity::all_candidates(position, input, stopped)?)
+            Ok(similarity::all_candidates(position, input, &positions, stopped)?)
         },
     );
     let engine = opening_engine::evaluate(
@@ -180,13 +190,41 @@ async fn inspect(
         }
         _ => return Ok(Review::Unavailable),
     };
-    let fresh = optional_read::read_value(
+    optional_read::read_value(
         optional_read::Reader::RepertoireSimilarity,
         database.to_owned(),
-        move |db, _| Ok(super::revision(db, &gap.repertoire)? == gap.revision),
-    )
-    .await?;
-    Ok(if fresh { result } else { Review::Stale })
+        move |db, stopped| {
+            let tx = db.transaction()?;
+            let positions = withheld(&tx)?;
+            if !can_disclose(&gap.position, &gap.lead, &positions, stopped)?
+                || matches!(&result, Review::Ranked { choices, .. } if choices.iter().any(|choice| {
+                    choice.example.as_ref().is_some_and(|example| positions.contains(&example.position_id))
+                }))
+            {
+                return Ok(Review::Withheld);
+            }
+            Ok(if super::revision(&tx, &gap.repertoire)? == gap.revision {
+                result
+            } else {
+                Review::Stale
+            })
+        },
+    ).await
+}
+
+fn can_disclose(
+    position: &str,
+    lead: &chess::Route,
+    withheld: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<bool> {
+    if withheld.iter().any(|held| held == position) {
+        return Ok(false);
+    }
+    Ok(!chess::route_crosses_positions(lead, withheld, &|| {
+        ensure!(!stopped(), optional_read::Unavailable);
+        Ok(())
+    })?)
 }
 
 fn san(board: &Chess, movement: &str) -> Result<String> {

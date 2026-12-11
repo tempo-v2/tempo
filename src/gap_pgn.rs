@@ -212,6 +212,7 @@ struct Repair<'a> {
     reply: &'a str,
     trims: Vec<Trim>,
     changes: usize,
+    observe_position: &'a mut dyn FnMut(String) -> Result<()>,
     stopped: &'a dyn Fn() -> bool,
 }
 
@@ -280,6 +281,7 @@ impl Repair<'_> {
             let Some((main, after, text)) = legal.next() else {
                 return Ok(());
             };
+            (self.observe_position)(chess::position_id(&board))?;
             self.write_move(main, &text, output);
             for (variation, variation_board, text) in legal {
                 output.push_str(" (");
@@ -361,7 +363,7 @@ fn correct(
     position: &str,
     reply: &str,
 ) -> Result<Correction> {
-    correct_until(pgn, anchor, recorded_moves, position, reply, &|| false)
+    correct_until(pgn, anchor, recorded_moves, position, reply, &|| false, &mut |_| Ok(()))
 }
 
 struct CorrectionInput<'a> {
@@ -385,6 +387,7 @@ pub(crate) fn correct_until(
     position: &str,
     reply: &str,
     stopped: &dyn Fn() -> bool,
+    observe_position: &mut dyn FnMut(String) -> Result<()>,
 ) -> Result<Correction> {
     ensure!(!stopped(), crate::writer::Unavailable);
     let (with_comments, marker, comments) = capture_line_comments(pgn, stopped)?;
@@ -420,6 +423,7 @@ pub(crate) fn correct_until(
         reply,
         trims: vec![],
         changes: 0,
+        observe_position,
         stopped,
     };
     let mut output = String::new();
@@ -475,7 +479,7 @@ mod tests {
             calls.set(calls.get() + 1);
             calls.get() > pgn.chars().count() + 1
         };
-        let error = correct_until(pgn, &root, None, &root, "d2d4", &stopped)
+        let error = correct_until(pgn, &root, None, &root, "d2d4", &stopped, &mut |_| Ok(()))
             .err()
             .expect("the physical PGN reader must stop");
         assert_eq!(

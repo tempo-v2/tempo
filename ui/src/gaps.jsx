@@ -154,6 +154,10 @@ function keepReportFreshness(report, observed) {
 }
 
 function requireReportPage(page, id, dataset) {
+  if (page?.id === id && page.dataset === dataset && page.withheld === true) {
+    throw Object.assign(new Error("Finish the active Study exercise before viewing these coverage gaps."),
+      { code: "opening_answer_withheld" });
+  }
   if (page?.id !== id || page.dataset !== dataset || !Array.isArray(page.gaps)) {
     throw new Error("The gap page does not match this Coverage report.");
   }
@@ -221,7 +225,7 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
       if (document.hidden) {
         cancelGapPages();
         scanOwner.current?.controller.abort();
-        previewOwner.current?.controller.abort();
+        clearPreview();
       }
     };
     document.addEventListener("visibilitychange", visibilityChanged);
@@ -383,8 +387,13 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
     if (active?.dataset && active.dataset !== variantSave.dataset) active.controller.abort();
   }, [variantSave.dataset]);
   useEffect(() => {
-    if (!requestedReport || (requestedReport === report?.id && !reload)) return;
+    if (!requestedReport) return;
+    let justLoaded = requestedReport === report?.id && !reload && !document.hidden;
     return visibleRead(async signal => {
+      if (justLoaded) {
+        justLoaded = false;
+        return;
+      }
       try {
         const result = await readViewWithRetry("coverage/" + requestedReport + "/gaps", signal);
         if (!signal.aborted && reportOf(currentDraft()) === requestedReport) {
@@ -393,9 +402,12 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
           setReportDataset(variantSave.dataset);
         }
       } catch (error) {
-        if (!signal.aborted && reportOf(currentDraft()) === requestedReport) setError(error.message);
+        if (!signal.aborted && reportOf(currentDraft()) === requestedReport) {
+          concealWithheldReport(error);
+          setError(error.message);
+        }
       }
-    });
+    }, undefined, { refreshOnReturn: true });
   }, [reload, requestedReport, variantSave.dataset]);
   const needsGapPage = Boolean(report && gapIndex >= report.gaps.length && gapIndex < report.total);
   useEffect(() => {
@@ -414,7 +426,10 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
         if (!gap) throw new Error("The saved gap was unavailable.");
         setSelectedGap({ report: requestedReport, index: gapIndex, gap });
       } catch (error) {
-        if (!signal.aborted && !request.signal.aborted && generation === reportGeneration.current) setError(error.message);
+        if (!signal.aborted && !request.signal.aborted && generation === reportGeneration.current) {
+          concealWithheldReport(error);
+          setError(error.message);
+        }
       } finally {
         signal.removeEventListener("abort", release);
         if (!signal.aborted) release();
@@ -703,6 +718,17 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
   const replacements = draft.replacements ?? noReplacements;
   const hasReplacements = Object.keys(replacements).length > 0;
 
+  function concealWithheldReport(error) {
+    if (error.code !== "opening_answer_withheld") return;
+    reportGeneration.current++;
+    cancelGapPages();
+    setReport(null);
+    setSelectedGap(null);
+    setRequestedReview(null);
+    setSummary(null);
+    clearPreview();
+  }
+
   function clearPreview() {
     previewOwner.current?.controller.abort();
     previewOwner.current = null;
@@ -727,6 +753,11 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
     try {
       const reply = await disposableAttempt(path, payload, controller.signal, AUTHORING_ATTEMPT_MS);
       if (previewOwner.current === request && request.owns()) return reply;
+    } catch (error) {
+      if (previewOwner.current === request && request.owns() && error.code === "opening_answer_withheld") {
+        clearPreview();
+      }
+      throw error;
     } finally {
       if (previewOwner.current === request) previewOwner.current = null;
     }

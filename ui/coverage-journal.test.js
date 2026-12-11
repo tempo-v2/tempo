@@ -49,6 +49,8 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   const scans = [];
   let heldProof = null;
   let reportUnavailable = false;
+  let oldReportWithheld = false;
+  let boardReportWithheld = false;
   let reportFailures = 0;
   let pickerUnavailable = true;
   let pickerFailures = 0;
@@ -89,9 +91,13 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
         reportFailures++;
         return Response.json({ error: "Report unavailable" }, { status: 503 });
       }
+      if (oldReportWithheld) return Response.json({
+        id: "old-report", dataset, verified_dataset: dataset, withheld: true,
+      });
       return Response.json(report("old-report"));
     }
-    if (path === "/api/coverage/b-report/gaps") return Response.json(report("b-report"));
+    if (path === "/api/coverage/b-report/gaps") return Response.json(boardReportWithheld
+      ? { id: "b-report", dataset, withheld: true } : report("b-report"));
     if (path === "/api/coverage/new-report/gaps") return Response.json(report("b-report"));
     if (path === "/api/coverage/b-report/gaps?offset=30") {
       gapPageReads.push(dataset);
@@ -182,6 +188,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     assert.equal(button("Retry applying order"), undefined);
     assert.deepEqual(mutations, []);
 
+    oldReportWithheld = true;
     await click("Recover previous Coverage order");
     assert.equal(values.has(journal + ".apply"), false);
     assert.deepEqual(JSON.parse(values.get(journal + ":A.apply")), { ...pending, dataset: "A" });
@@ -246,7 +253,12 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     await click("Scan from board position");
     assert.deepEqual(scans.at(-1), { dataset: "B", repertoire: "italian", color: "white", route, through: 8 });
     assert.match(document.body.textContent, /31 gaps to cover/);
-
+    const draftAfterScan = values.get(journal + ":B");
+    boardReportWithheld = true;
+    await switchDataset("B");
+    assert.doesNotMatch(document.body.textContent, /31 gaps to cover/);
+    assert.match(document.body.textContent, /Finish the active Study exercise before viewing these coverage gaps/);
+    assert.equal(values.get(journal + ":B"), draftAfterScan, "concealing an old report keeps its command journal");
 
   } finally {
     await act(async () => root.unmount());
