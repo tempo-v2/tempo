@@ -343,10 +343,17 @@ pub(crate) struct ConflictInput {
     start_at: usize,
 }
 
+impl ConflictInput {
+    pub(crate) fn matches_dataset(&self, db: &Connection) -> Result<bool> {
+        Ok(self.dataset == crate::db::dataset(db)?)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum ConflictView {
     Clear,
+    Withheld,
     OtherDataset,
     Conflict {
         ply: usize,
@@ -369,34 +376,37 @@ pub(crate) struct Witness {
 // Check the prospective authoring suffix against current learner replies,
 // including a conflict at a transposed position with a different route.
 pub(crate) fn conflict(
-    db: &mut Connection,
+    tx: &Connection,
     input: ConflictInput,
+    withheld: &[String],
     stopped: &dyn Fn() -> bool,
 ) -> Result<ConflictView> {
     input.book.validate()?;
-    let tx = db.transaction()?;
-    if db::dataset(&tx)? != input.dataset {
-        return Ok(ConflictView::OtherDataset);
-    }
-    let revision = catalog::game_review_revision(&tx, &input.book.id, &input.book.color)?;
+    let revision = catalog::game_review_revision(tx, &input.book.id, &input.book.color)?;
     let route = chess::Route {
         fen: "".into(),
         moves: input.moves,
     };
     let mut found = None;
+    let mut protected_position = false;
     chess::visit_route(&route, |ply, board, movement| {
         use pgn_reader::shakmaty::Position;
         ensure!(!stopped(), Unavailable);
         if found.is_some()
+            || protected_position
             || ply < input.start_at
             || chess::color_name(board.turn()) != input.book.color
         {
             return Ok(());
         }
         let position = chess::position_id(board);
+        if withheld.contains(&position) {
+            protected_position = true;
+            return Ok(());
+        }
         let proposed = chess::uci(movement);
         if let Some(saved) =
-            catalog::authored_reply_position(&tx, &input.book.id, &input.book.color, &position)?
+            catalog::authored_reply_position(tx, &input.book.id, &input.book.color, &position)?
             && saved.movement != proposed
         {
             let card = catalog::opening_card_id(&input.book.id, &position, &saved.version);
@@ -404,6 +414,9 @@ pub(crate) fn conflict(
         }
         Ok(())
     })?;
+    if protected_position {
+        return Ok(ConflictView::Withheld);
+    }
     let Some((ply, position, card, saved, proposed)) = found else {
         return Ok(ConflictView::Clear);
     };
@@ -422,6 +435,7 @@ pub(crate) fn conflict(
     )?;
     let mut rows = query.query((&card, &input.book.id, &input.book.color))?;
     let mut witness = None;
+    let mut protected_witness = false;
     for _ in 0..64 {
         let Some(row) = rows.next()? else {
             break;
@@ -432,15 +446,21 @@ pub(crate) fn conflict(
         let Some(encoded) = row.get::<_, Option<String>>(1)? else {
             continue;
         };
-        let Ok(route) = serde_json::from_str::<chess::Route>(&encoded) else {
+        let Ok(mut route) = serde_json::from_str::<chess::Route>(&encoded) else {
             continue;
         };
         let mut index_of_move = None;
+        let mut prefix_withheld = false;
         let visited = chess::visit_route(&route, |index, board, movement| {
             ensure!(!stopped(), Unavailable);
+            if index_of_move.is_some() {
+                return Ok(());
+            }
+            let candidate_position = chess::position_id(board);
+            prefix_withheld |= withheld.contains(&candidate_position);
             if index >= start_at
                 && chess::uci(movement) == saved
-                && chess::position_id(board) == position
+                && candidate_position == position
             {
                 index_of_move.get_or_insert(index);
             }
@@ -451,6 +471,13 @@ pub(crate) fn conflict(
             continue;
         }
         if let Some(ply) = index_of_move {
+            if prefix_withheld {
+                protected_witness = true;
+                continue;
+            }
+            // The editor only needs the route through the addressed reply.
+            // The independently guarded replacement preview owns later moves.
+            route.moves.truncate(ply + 1);
             let name = tx
                 .query_row(
                     "SELECT name FROM published_opening_payloads WHERE id=?1",
@@ -469,6 +496,9 @@ pub(crate) fn conflict(
             });
             break;
         }
+    }
+    if witness.is_none() && protected_witness {
+        return Ok(ConflictView::Withheld);
     }
     Ok(ConflictView::Conflict {
         ply,
@@ -558,7 +588,7 @@ mod tests {
         assert_eq!(lookup(&other_order)?["books"][0]["matched"], 0);
         let alternative = [&saved[..8], &["c2c4", "g8f6", "b1c3"]].concat();
         let conflict_lookup = || -> Result<Value> {
-            let mut reader = Database::read(&path)?;
+            let reader = Database::read(&path)?;
             reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
                 AuthAction::Read {
                     table_name: "openings",
@@ -567,11 +597,12 @@ mod tests {
                 _ => Authorization::Allow,
             }));
             let result = conflict(
-                &mut reader,
+                &reader,
                 serde_json::from_value(json!({
                     "dataset": dataset, "book": {"id":book, "color":"white"},
                     "moves": alternative, "start_at": 8,
                 }))?,
+                &[],
                 &|| false,
             )?;
             assert_eq!(reader.total_changes(), 0);

@@ -370,23 +370,26 @@ pub(crate) fn preview_opening_replacement(
     input: crate::opening_reply_edit::ReplaceReply,
     stopped: &dyn Fn() -> bool,
 ) -> Result<OpeningReplacementPreview> {
-    let plan = input.prepare(db, &|| {
+    let tx = db.transaction()?;
+    let selection = input.selection(&tx)?;
+    let (card, version) = input.selected_version(&tx, &selection)?;
+    let target = CardKey { card, version };
+    let disclosure = |failure: anyhow::Error| match failure.downcast::<Rejected>() {
+        Ok(Rejected::Blind(activity, Some(authorization))) =>
+            Ok(OpeningReplacementPreview::Blind { target: target.clone(), activity, authorization }),
+        Ok(rejected) => Err(rejected.into()),
+        Err(other) => Err(other),
+    };
+    if let Err(failure) = check_disclosure(&tx, &target, "authoring", [&selection.route], stopped) {
+        return disclosure(failure);
+    }
+    let plan = input.prepare_selected(&tx, selection, &|| {
         ensure!(!stopped(), crate::optional_read::Unavailable);
         Ok(())
     })?;
-    let tx = db.transaction()?;
-    ensure!(crate::opening_replacement::revision(&tx, &plan.repertoire)? == plan.revision,
-        crate::opening_edit::Rejected::Stale);
-    let basis = input.preview_basis(&plan);
-    let target = CardKey { card: plan.old_card, version: plan.old_version };
     match check_disclosure(&tx, &target, "authoring", plan.impact.iter().map(|impact| &impact.route), stopped) {
-        Ok(()) => Ok(OpeningReplacementPreview::Ready { basis, affected: plan.impact }),
-        Err(failure) => match failure.downcast::<Rejected>() {
-            Ok(Rejected::Blind(activity, Some(authorization))) =>
-                Ok(OpeningReplacementPreview::Blind { target, activity, authorization }),
-            Ok(rejected) => Err(rejected.into()),
-            Err(other) => Err(other),
-        },
+        Ok(()) => Ok(OpeningReplacementPreview::Ready { basis: input.preview_basis(&plan), affected: plan.impact }),
+        Err(failure) => disclosure(failure),
     }
 }
 

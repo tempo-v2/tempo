@@ -178,7 +178,7 @@ function decodeOpeningPreview(body) {
 }
 
 export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuationDraft, onDiscardContinuation, onBackToBoard,
-  continuationSettlement, onContinuationSaveSettled, onBrowserReplacementSettled, onStudyOpening, initialRepertoire }) {
+  continuationSettlement, onContinuationSaveSettled, onBrowserReplacementSettled, onStudyOpening, initialRepertoire, onContinueReply }) {
   const { notify, dismiss } = useNotifications();
   const renameToast = useRef(null);
   const renameView = useRef(0);
@@ -215,6 +215,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const [analysisPly, setAnalysisPly] = useState(null);
   const [analysisLineChanged, setAnalysisLineChanged] = useState(false);
   const [editing, setEditing] = useState(null);
+  const [confirmedReply, setConfirmedReply] = useState(null);
   const [opening, setOpening] = useState(null);
   const [dataset, setDataset] = useState(null);
   const [libraryProfileChanged, setLibraryProfileChanged] = useState(false);
@@ -446,6 +447,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     signal);
     if (preview.kind === "conflict" && preview.witness) return preview;
     if (preview.kind === "clear") return null;
+    if (preview.kind === "withheld") throw new Error("Finish the active Study exercise before reviewing this replacement.");
     throw new Error("The saved reply changed or could not be located. Review the repertoire and try again.");
   }
 
@@ -719,6 +721,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   }
 
   function openEditor(line) {
+    setConfirmedReply(null);
     cancelSource();
     setEditing(line);
   }
@@ -779,6 +782,11 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       }
       notify(updated.name + " saved.");
       setEditing(null);
+      if (entry.command.kind === "replace_reply" && editing.route.fen === initial.fen) {
+        const moves = [...editing.route.moves.slice(0, entry.command.ply), entry.command.movement];
+        setConfirmedReply({ dataset: entry.command.dataset, route: { fen: editing.route.fen, moves },
+          book: updated.repertoire });
+      }
       setOpening(updated.route ? updated : null);
       if (updated.route) setPly(updated.route.moves.length);
       refreshSavedRepertoire(updated.repertoire, entry.command.dataset);
@@ -789,6 +797,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const showGameDraft = gameDraft && drafting;
   function browseRepertoire(entry) {
     if (entry && !canUseLibrary) return;
+    setConfirmedReply(null);
     cancelSource();
     setOpening(null);
     setDraftPaused(creating);
@@ -1009,6 +1018,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   </div>;
   return <section aria-label="Openings"><h1>{browserDataset ? "Save analysis line" : "Openings"}</h1>
     {browserDataset && <button type="button" disabled={busy || holdDraft} onClick={onBackToBoard}>Back to analysis</button>}
+    {onContinueReply && !opening && !drafting && canUseLibrary && confirmedReply?.dataset === dataset && <button className="primary" type="button"
+      onClick={() => onContinueReply(confirmedReply)}>Continue from the saved reply</button>}
     {draftProfileChanged && <p role="alert">This draft belongs to another Tempo profile.</p>}
     <div className={hasBoard ? "split openings-layout" + (opening ? " opening-replay" : "") : undefined}>
       <div className="openings-board" hidden={!hasBoard}>
@@ -1046,7 +1057,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         {browserDataset && drafting && !holdDraft && (replacementPreview || fromGame?.possibleReplacement && saveDestination && !replacementSaved) &&
           <div className="controls">
             {replyConflict && <span>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></span>}
-            <button type="button" disabled={lineEditBlocked || busy || checkingReplacement || dataset !== browserDataset}
+            <button className="primary" type="button" disabled={lineEditBlocked || busy || checkingReplacement || dataset !== browserDataset}
               onClick={replacementPreview ? () => previewReplacement() : checkReplacement}>
               Review reply replacement
             </button>
@@ -1060,7 +1071,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         <div className="openings-controls" hidden={!hasBoard}>
           <div ref={setControlsTarget} />
           {drafting && draftControls}
-          {showGameDraft && Boolean(dataset) && canUseDraftProfile && !busy && !holdDraft && <PositionEngineReview key={JSON.stringify([dataset, draft.fen, draft.moves])}
+          {(showGameDraft || drafting && replacementSaved) && Boolean(dataset) && canUseDraftProfile && !busy && !holdDraft && <PositionEngineReview key={JSON.stringify([dataset, draft.fen, draft.moves])}
             board={game} onUse={appendMove} onUseLine={appendContinuation} />}
           {drafting && <form onSubmit={save}>
             <label>Repertoire<select required disabled={busy || holdDraft || !canUseDraftProfile}
@@ -1097,7 +1108,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             {draft.moves.length <= draft.start_at && <p>{showGameDraft
               ? "Play your reply on the board or ask Stockfish for suggestions."
               : "Play a move on the board or use moves from a PGN to start the line."}</p>}
-            {replacementSaved && <p role="status">Reply replaced. Your continuation is ready to save.</p>}
+            {replacementSaved && <p role="status">Reply replaced. Continue on the board or use Stockfish to find the next move.</p>}
             {!saveSuperseded && <button className="primary" disabled={busy || !destination || !canUseDraftProfile || (Boolean(saveDestination) && !canUseLibrary) ||
               draft.moves.length <= draft.start_at || Boolean(browserDataset && replacementEntry)}>
               {saveRequest && !busy ? "Retry save" : replacementSaved ? "Save continuation" : saveDestination ? "Add line" : "Save opening"}

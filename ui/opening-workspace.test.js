@@ -122,7 +122,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
 
     await click("d5");
     assert.equal(saved.length, 0);
-    assert.equal(button("Preview saved line changes"), undefined, "an exploratory move has not staged a save");
+    assert.equal(button("Preview reply replacement"), undefined, "an exploratory move has not staged a save");
     await click("Use d5 in this edit");
     const originalDraft = document.querySelector("textarea").value;
     assert.match(originalDraft, /O-O d5$/);
@@ -138,7 +138,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await settle();
     await click("Bxc3");
     await click("Use Bxc3 in this edit");
-    await click("Preview saved line changes");
+    await click("Preview reply replacement");
     assert.equal(saved.length, 0, "preview is read-only");
     assert.match(document.querySelector('[aria-label="Replacement preview"]').textContent, /King moved/);
     await click("Save and return to comparison");
@@ -150,7 +150,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     assert.equal(saved[0].preview, "a".repeat(64));
     assert.equal(document.querySelector("textarea").value, originalDraft);
     assert.match(document.body.textContent, /This saved line changed/);
-    assert.equal(button("Preview saved line changes").disabled, true);
+    assert.equal(button("Preview reply replacement").disabled, true);
     assert.ok(calls.every(call => !call.path.startsWith("/api/study/")), "analysis and authoring use no Study commands");
   } finally {
     await act(async () => root.unmount());

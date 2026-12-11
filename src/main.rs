@@ -3849,6 +3849,87 @@ mod preview_tests {
     }
 
     #[tokio::test]
+    async fn reply_replacement_preview_reports_both_branches_and_withholds_blind_routes() -> Result<()> {
+        let _preview = TACTIC_PREVIEW_TEST.lock().await;
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("opening-reply-preview.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let prefix = ["e2e4", "c7c5", "g1f3", "b8c6"];
+        let proposed = [&prefix[..], &["c2c3"]].concat();
+        let old_line = [&prefix[..], &["b1c3", "g8f6", "f1b5"]].concat();
+        let other_line = [&prefix[..], &["b1c3", "e7e6", "d2d4"]].concat();
+        let save = |name: &str, moves: &[&str], book: Option<&str>| {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: name.into(), color: "white".into(), start_at: 0,
+                route: chess::Route { fen: "".into(), moves: moves.iter().map(ToString::to_string).collect() },
+            }, book)
+        };
+        let book = save("Nc3 and Nf6", &old_line, None)?;
+        save("Nc3 and e6", &other_line, Some(&book))?;
+        save("d6 survives", &["e2e4", "c7c5", "g1f3", "d7d6", "d2d4"], Some(&book))?;
+        let root = Arc::new(Runtime::new(database.clone(), writer::Writer::start(db, None)?, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(axum::serve(listener, router(directory.path(), port, root)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+            let post = async |path: &str, body: &Value| -> Result<Value> {
+                Ok(client.post(format!("http://127.0.0.1:{port}/api/openings/{path}"))
+                    .json(body).send().await?.error_for_status()?.json().await?)
+            };
+            let check = json!({"dataset":dataset,"moves":proposed,"start_at":4,
+                "book":{"id":book,"color":"white"}});
+            let conflict = post("browse/conflict", &check).await?;
+            assert_eq!(conflict["saved"], "b1c3");
+            assert_eq!(conflict["proposed"], "c2c3");
+            let witness = &conflict["witness"];
+            assert_eq!(witness["route"]["moves"], json!(&old_line[..5]));
+            let edit = json!({"dataset":dataset,"line_id":witness["line_id"],"revision":witness["revision"],
+                "ply":witness["ply"],"movement":"c2c3","request":"80101c99-a004-48b3-8063-60d14daf1a01"});
+            let ready = post("edit/preview", &edit).await?;
+            assert_eq!(ready["kind"], "ready");
+            let affected = ready["affected"].as_array().unwrap();
+            assert_eq!(affected.len(), 2);
+            for (name, route) in [("Nc3 and Nf6", &old_line), ("Nc3 and e6", &other_line)] {
+                let line = affected.iter().find(|line| line["name"] == name).unwrap();
+                assert_eq!(line["route"]["moves"], json!(route));
+                assert_eq!(line["keep"], 4);
+            }
+            let mut fixture = Database::open(&database)?;
+            let tx = fixture.transaction()?;
+            let route = chess::Route {
+                fen: "".into(), moves: prefix.iter().map(ToString::to_string).collect(),
+            };
+            let blind_route = chess::Route {
+                fen: chess::fen(&chess::board_at(&route, prefix.len())?),
+                moves: vec!["b1c3".into()],
+            };
+            let puzzle = catalog::apply_authored_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+                name: "Blind fixture", route: &blind_route, answers: &blind_route.moves, source: None,
+            })?, None)?;
+            tactic_capture::bind_solution(&tx, &puzzle)?;
+            study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+            tx.commit()?;
+            let hidden_check = json!({"kind":"withheld"});
+            assert_eq!(post("browse/conflict", &check).await?, hidden_check);
+            let mut matching = check;
+            matching["moves"] = json!(&old_line[..5]);
+            assert_eq!(post("browse/conflict", &matching).await?, hidden_check);
+            let protected = post("edit/preview", &edit).await?;
+            assert_eq!(protected["kind"], "blind");
+            assert!(protected.get("affected").is_none());
+            let mut matching_edit = edit;
+            matching_edit["movement"] = json!("b1c3");
+            assert_eq!(post("edit/preview", &matching_edit).await?, protected);
+            assert_eq!(db::dataset(&fixture)?, dataset);
+            Ok(())
+        }.await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
     async fn personal_tactic_rename_preserves_learning_and_replays_without_engine() -> Result<()> {
         let _preview = TACTIC_PREVIEW_TEST.lock().await;
         let directory = tempfile::tempdir()?;

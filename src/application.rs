@@ -1343,7 +1343,14 @@ impl OpeningBrowser {
         crate::optional_read::read_until(
             crate::optional_read::Reader::OpeningBrowserConflict,
             self.0.clone(),
-            move |db, stopped| crate::opening_browser::conflict(db, input, stopped),
+            move |db, stopped| {
+                let tx = db.transaction()?;
+                if !input.matches_dataset(&tx)? {
+                    return Ok(crate::opening_browser::ConflictView::OtherDataset);
+                }
+                let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
+                crate::opening_browser::conflict(&tx, input, &withheld, stopped)
+            },
         )
         .await
         .map(json_view)

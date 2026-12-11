@@ -17,3 +17,22 @@ Stockfish comparison consumes exactly two versioned published card addresses in 
 A staged replacement carries the existing dataset, line ID and revision, ply, legal UCI and immutable request. Preview runs the same read-only bounded planner used for replacement and verifies the current disclosure rule before delivering the affected routes. It shares the optional removal-preview slot, with a two-second deadline, eight-million-step SQL cap, 2 KiB request limit and existing 2 MiB output cap. A blind exercise can be closed only by the existing identity-bound authorization command. Save binds the preview to the exact request, published generation and reply revision, then publishes through the existing staged replacement writer and recovers through the exact journaled command and receipt.
 
 A related edit can change the original draft's published revision. Keep the draft visible and disable saving against the stale revision. A replacement entering the job queue requires a preview basis. Previously admitted predecessor commands still resume through their original identities. A predecessor request that never reached admission requires a new preview. If the original visit closes, unsaved exploration is disposable. Accepted or uncertain saves keep their journal and normal recovery.
+
+## Repertoire decisions from the board
+
+Browse can enter analysis at an exact matching repertoire position. The saved
+continuations shown there are indexed route facts. The editor still resolves
+the canonical reply and asks for confirmation after the affected-line preview.
+The conflict lookup receives withheld positions from application composition
+in the same profile snapshot. It returns the same withheld result for any
+proposal at a protected learner position. Its editing witness ends at the
+addressed reply. Preview verifies disclosure for the addressed route before
+comparing replies and for all affected routes before returning impact.
+
+After a replacement, the confirmed route can reopen the Browse workspace.
+Normal Browse reads check the current repertoire for that exact route. Checking
+coverage transfers the profile, repertoire address and visible board route to
+Gaps. Gaps scans only after a separate user action and uses its existing
+through-move input, request budget, report freshness and cancellation checks.
+A current gap draft stays intact if it exists before dispatch or changes
+during delivery. The Lichess action uses the same PGN export as Gaps.

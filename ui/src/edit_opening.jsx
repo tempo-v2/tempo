@@ -492,7 +492,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
       {desktop && <h2>{line.name}</h2>}
       <label>Line moves<textarea value={text} readOnly={Boolean(initialMovement)} disabled={Boolean(saving || attempt)} maxLength={16384}
         onChange={event => change(event.target.value)} /></label>
-      <p>{initialMovement ? "Confirm the staged reply to continue." :
+      <p>{replacement ? "Preview all affected lines before replacing this reply. You can build new continuations after confirmation." :
         "Try moves on the board, then choose Use move to stage an edit. You can also edit the notation."}</p>
       {!focused && <button disabled={locked || moves.length <= line.start_at}
         onClick={() => change(notation(position({ fen: line.route.fen, moves: moves.slice(0, -1) })))}>
@@ -522,7 +522,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
       <div className="controls"><button className="primary" disabled={saving || awaitingStatus || stale || comparingEdit ||
         checkingImpact || Boolean(approvedImpact?.problem) || recoveryUnavailable || cleanupBlockingSave || !!issue || !canSave}
         onClick={save}>{saving || awaitingStatus ? "Saving…" : attempt ? "Retry save" :
-          checkingImpact ? "Checking affected lines…" : replacement && !approvedImpact?.affected ? "Preview saved line changes" : saveLabel}</button>
+          checkingImpact ? "Checking affected lines…" : replacement && !approvedImpact?.affected ? "Preview reply replacement" : saveLabel}</button>
         <button disabled={saving || comparingEdit} onClick={stale || attempt ? onReload : onCancel}>
           {stale || attempt ? "Return to saved lines" : cancelLabel}</button></div>
       <button type="button" aria-expanded={toolsOpen} disabled={comparingEdit}

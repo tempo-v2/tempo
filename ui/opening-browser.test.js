@@ -25,7 +25,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const departedMoves = ["e2e4", "e7e5", "g1f3"];
   const departedSan = ["1. e4", "1… e5", "2. Nf3"];
 
-  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine } of [
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch } of [
     { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
     { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
@@ -33,6 +33,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
     { label: "profile failure and retry preserve local moves", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], failedCheck: true },
     { label: "a learner move after the saved line ends is a neutral departure", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: [] },
     { label: "a differing saved learner reply remains a missed move", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: ["f1c4"] },
+    { label: "a matching White repertoire opens the exact edit position", dataset: "A", moves: caroMoves.slice(0, 4),
+      san: caroSan.slice(0, 4), selected: false, next: ["b1c3"], matched: 4, enterAtMatch: true },
     { label: "an uncovered repertoire does not offer a played continuation", dataset: "A", moves: caroMoves, san: caroSan,
       selected: true, next: [], matched: null, addPlayedLine: false },
     { label: "an opponent's departure without a played learner reply cannot be added", dataset: "A",
@@ -47,7 +49,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const savedBook = { id: "old-repertoire", color: "white", example_line: "Saved opening" };
       const savedMoves = next ? moves : ["e2e4"];
       const values = new Map([[storageKey, JSON.stringify({ dataset: "A", game: savedMoves, gamePly: savedMoves.length,
-        selected: savedBook, sources: { stockfish: false, similar: false, maia: false } })]]);
+        selected: enterAtMatch ? null : savedBook, sources: { stockfish: false, similar: false, maia: false, lichess: false, masters: false } })]]);
       const reads = [];
       const writes = [];
       const globals = {
@@ -89,8 +91,9 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         assert.equal(bookReads.length, count);
       }
       const drafts = [];
+      const coverageStarts = [];
       try {
-        await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} }, onDraft: draft => drafts.push(draft) })));
+        await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} }, onDraft: draft => drafts.push(draft), onCoverage: start => coverageStarts.push(start) })));
         assert.equal(board()?.getAttribute("aria-disabled"), "false", "board can play before profile confirmation");
         assert.deepEqual(played(), []);
         assert.equal(document.querySelector('[aria-label="Repertoire"]').options.length, 1);
@@ -134,7 +137,22 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         assert.deepEqual(requests, failedCheck
           ? ["/api/context", "/api/context", "/api/openings/browse"]
           : ["/api/context", "/api/openings/browse"]);
-        if (addPlayedLine !== undefined) {
+        if (enterAtMatch) {
+          await act(async () => click("Edit Saved opening at this position"));
+          await waitForBook(2);
+          assert.deepEqual(bookReads[1], { dataset, moves, book: { id: savedBook.id, color: savedBook.color } });
+          assert.match(document.body.textContent, /1 saved continuation · Nc3/);
+          await act(async () => click("Check coverage from here"));
+          const [start] = coverageStarts;
+          assert.deepEqual(start, { dataset, book: { id: savedBook.id, color: savedBook.color },
+            route: { fen: new Chess().fen(), moves } });
+          const exportLink = [...document.querySelectorAll("a")].find(link => link.textContent === "Analyze on Lichess");
+          const lichessRoute = new Chess();
+          lichessRoute.loadPgn(decodeURIComponent(new URL(exportLink.href).pathname.split("/pgn/")[1]));
+          assert.deepEqual(lichessRoute.history(), ["e4", "c6", "d4", "d5"]);
+          assert.equal(new URL(exportLink.href).searchParams.get("color"), "white");
+          assert.deepEqual(requests, ["/api/context", "/api/openings/browse", "/api/openings/browse"]);
+        } else if (addPlayedLine !== undefined) {
           const playedLineActions = [...document.querySelectorAll("button")]
             .filter(element => element.textContent.startsWith("Add played line"));
           assert.equal(playedLineActions.length, Number(addPlayedLine));
@@ -155,7 +173,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           await act(async () => click("Try your game move · Nf3"));
           await waitForBook(3);
           assert.deepEqual(bookReads[2].moves, moves);
-          await act(async () => click(hasSavedReply ? "Save line and review reply replacement" : "Add to repertoire"));
+          await act(async () => click(hasSavedReply ? "Replace Bc4 with Nf3" : "Add to repertoire"));
           assert.equal(drafts.length, 1);
           assert.deepEqual(drafts[0].moves, moves);
           assert.equal(drafts[0].start_at, 2);
@@ -280,6 +298,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   const staleFeedback = () => Response.json({ code: "stale_dataset", error: "Dataset changed." }, { status: 409 });
   t.mock.method(globalThis, "fetch", async (path, request) => {
     const url = new URL(path, "http://tempo.test");
+    if (url.hostname === "explorer.lichess.org") return Response.json({ moves: [] });
     switch (url.pathname) {
       case "/api/context": return holdContext
         ? new Promise(resolve => { confirmContext = () => resolve(Response.json({ dataset })); })
@@ -372,6 +391,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         return Response.json({ status: "evaluated", depth: 8, lines: [first, ...roots.filter(move => move !== first)]
           .map((first_move, index) => ({ first_move, score: { kind: "centipawns", white: index ? -24 : 118 } })) });
       }
+      case "/api/openings/explorer": return Response.json({ kind: "needs_token" });
       case "/api/openings/maia": return Response.json({ kind: "unavailable" });
       case "/api/openings/similar-moves":
         similar.push(JSON.parse(request.body));
@@ -559,7 +579,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await act(async () => root.unmount());
     await mount();
     await click("Resume line draft");
-    assert.match(document.body.textContent, /Reply replaced\. Your continuation is ready to save\./);
+    assert.match(document.body.textContent, /Reply replaced\. Continue on the board/);
     assert.equal(Boolean(button("Resume reply replacement")), false);
     await submit("Save continuation");
     assert.equal(deliveries.at(-1).name, "Edited suffix");
@@ -871,7 +891,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       await openReplacementDraft();
       await click("Review reply replacement");
       assert.equal(document.querySelector("h1").textContent, "Edit line");
-      await click("Preview saved line changes");
+      await click("Preview reply replacement");
       await click("Confirm reply replacement");
     }
     for (const outcome of ["direct", "polled", "detached", "lost"]) {
@@ -1288,7 +1308,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       await act(() => new Promise(resolve => setTimeout(resolve, 10)));
     }
     const beforePlayedLine = replacementRequests.length;
-    await click("Add played line through 6. Nc3");
+    await click("Replace Bd3 with c4");
     const parkedLine = session.get(parkedA);
     assert.ok(parkedLine, "Add played line opens a draft even from the rewound cursor");
     const playedLine = JSON.parse(parkedLine);
@@ -1299,7 +1319,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(playedLine.possibleReplacement, true);
     await click("Review reply replacement");
     assert.equal(document.querySelector("h1").textContent, "Edit line");
-    assert.equal(button("Preview saved line changes").disabled, false);
+    assert.equal(button("Preview reply replacement").disabled, false);
     assert.equal(replacementRequests.length, beforePlayedLine, "opening the replacement preview doesn't confirm it");
     assert.deepEqual(unexpected, []);
   } finally {

@@ -222,6 +222,32 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     assert.equal(JSON.parse(values.get(journal + ":A.saved")).command, previousSave.command);
     assert.equal(scans.length, priorScans, "the pending receipt does not authorize a scan without report inputs");
 
+    await switchDataset("B");
+    values.set(journal + ":B", JSON.stringify({ through: 8 }));
+    const route = { fen: report("b-report").scan.route.fen, moves: ["e2e4", "c7c5", "g1f3", "b8c6", "c2c3"] };
+    const renderBoardStart = dataset => act(async () => {
+      root.render(createElement(Notifications, null, createElement(Gaps, {
+        key: "board-start-" + dataset,
+        start: { dataset, book: { id: "italian", color: "white" }, route },
+      })));
+    });
+    await renderBoardStart("A");
+    assert.equal(button("Scan from board position"), undefined, "another profile cannot open this position");
+    await renderBoardStart("B");
+    assert.equal(button("Scan repertoire"), undefined, "the addressed board form owns the primary action");
+    assert.equal(scans.length, priorScans, "opening the form makes no scan request");
+    const fromOtherTab = JSON.stringify({ through: 8, pgn: "1. e4 e5" });
+    values.set(journal + ":B", fromOtherTab);
+    await click("Scan from board position");
+    assert.equal(scans.length, priorScans, "a fresh draft written before click prevents delivery");
+    assert.equal(values.get(journal + ":B"), fromOtherTab);
+    assert.match(document.body.textContent, /Save or clear the current gap draft/);
+    values.set(journal + ":B", JSON.stringify({ through: 8 }));
+    await click("Scan from board position");
+    assert.deepEqual(scans.at(-1), { dataset: "B", repertoire: "italian", color: "white", route, through: 8 });
+    assert.match(document.body.textContent, /31 gaps to cover/);
+
+
   } finally {
     await act(async () => root.unmount());
     for (const key of ["document", "window", "localStorage", "navigator", "IS_REACT_ACT_ENVIRONMENT", ...Object.keys(boardGlobals)]) {

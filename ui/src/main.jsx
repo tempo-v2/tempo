@@ -86,6 +86,8 @@ function App({ privateAccess }) {
   const [openingEdit, setOpeningEdit] = useState(null);
   const [marked, setMarked] = useState(null);
   const [openingEdited, setOpeningEdited] = useState(null);
+  const [coverageStart, setCoverageStart] = useState(null);
+  const [analysisStart, setAnalysisStart] = useState(null);
   const [openingTab,setOpeningTab] = useState("Browse");
   const [openingStudy, setOpeningStudy] = useState(null);
   const [openingStudyBook, setOpeningStudyBook] = useState(null);
@@ -236,6 +238,7 @@ function App({ privateAccess }) {
     openBoard();
   }
   function openBoard() {
+    setAnalysisStart(null);
     setOpeningTab("Browse");
     setPage("Openings");
   }
@@ -304,7 +307,7 @@ function App({ privateAccess }) {
       <span aria-hidden="true">☰</span>
     </button>
     <nav id="main-navigation" className={navigationOpen ? "navigation-open" : undefined} aria-label="Main navigation">
-      {tabs.map((tab) => <button key={tab} onClick={() => { closeNavigation(); openingStudyDelivery.current?.abort(); openingStudySelection.current = null; setPage(tab); setOpeningSettings(false); setOpeningStudy(null); setOpeningStudyBook(null); setOpeningStudyMode(null); if (tab === "Openings")
+      {tabs.map((tab) => <button key={tab} onClick={() => { closeNavigation(); setAnalysisStart(null); setCoverageStart(null); openingStudyDelivery.current?.abort(); openingStudySelection.current = null; setPage(tab); setOpeningSettings(false); setOpeningStudy(null); setOpeningStudyBook(null); setOpeningStudyMode(null); if (tab === "Openings")
         setOpeningTab("Browse"); setCreateOpening(false); setOpeningEdit(null); setMarked(null); setOpeningEdited(null); }}
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
@@ -355,17 +358,22 @@ function App({ privateAccess }) {
         onBrowseTactics={() => setPage("Tactics")} onCapture={privateAccess ? openCapture : undefined} />}
       {page === "Openings" && <nav aria-label="Openings">{["Browse","Library","Opening Patterns","Gaps","Review similar positions"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=> {
         if (t === "Library" && openingTab !== t && isContinuationDraft(draft)) setDraft(null);
+        setCoverageStart(null);
+        setAnalysisStart(null);
         setOpeningTab(t);
       }}>{t}</button>)}</nav>}
       {page === "Openings" && openingTab==="Browse" && <OpeningBrowser
         sounds={sounds} onDraft={openContinuation} onSettings={openExplorerSettings}
+        start={analysisStart} onStarted={() => setAnalysisStart(null)}
         readParkedDraft={readParkedDraft} onStudyOpening={chooseOpeningStudy}
+        onCoverage={start => { setCoverageStart(start); setOpeningTab("Gaps"); }}
         renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds })} />}
       {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onReplay={openGame} onDraft={addOpening} />}
-      {page === "Openings" && openingTab==="Gaps" && <Gaps/>}
+      {page === "Openings" && openingTab==="Gaps" && <Gaps start={coverageStart} />}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft}
         onStudyOpening={chooseOpeningStudy} initialRepertoire={openingStudyBook}
+        onContinueReply={start => { openBoard(); setAnalysisStart(start); }}
         onContinuationDraft={isContinuationDraft(draft) ? parkDraft : undefined}
         onDiscardContinuation={expected => updateParkedContinuation(expected, () => null)}
         onBackToBoard={draft?.source === "browser" ? backToBoard : undefined}

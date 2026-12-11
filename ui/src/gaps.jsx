@@ -1,3 +1,4 @@
+import { lichessPgnUrl } from "./lichess_analysis.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, readViewWithRetry, visibleRead } from "./api.js";
@@ -91,7 +92,7 @@ function lead(report, gap, reply) {
   return {
     pgn,
     text:notation(board) || board.fen(),
-    url:"https://lichess.org/analysis/pgn/" + encodeURIComponent(pgn.replaceAll("+", "")) + "?color=" + report.scan.color,
+    url:lichessPgnUrl(pgn, report.scan.color),
   };
 }
 
@@ -183,17 +184,17 @@ function subscribeGapPage(requests, dataset, view, id, offset) {
 }
 
 
-export function Gaps() {
+export function Gaps({ start }) {
   const onVariantSaved = useRef(null);
   const variantSave = useVariantSave(accepted => onVariantSaved.current?.(accepted));
   if (!variantSave.dataset) return <section><h2>Repertoire gaps</h2>
     {variantSave.contextError && <><p role="alert">{variantSave.contextError}</p>
       <button type="button" onClick={variantSave.retryContext}>Retry Coverage context</button></>}
   </section>;
-  return <DatasetGaps key={variantSave.dataset} variantSave={variantSave} onVariantSaved={onVariantSaved} />;
+  return <DatasetGaps key={variantSave.dataset} variantSave={variantSave} onVariantSaved={onVariantSaved} start={start?.dataset === variantSave.dataset ? start : null} />;
 }
 
-function DatasetGaps({ variantSave, onVariantSaved }) {
+function DatasetGaps({ variantSave, onVariantSaved, start }) {
   const dataset = variantSave.dataset;
   const storage = storageFor(dataset);
   const currentDraft = () => restore(storage, dataset);
@@ -241,6 +242,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
       window.removeEventListener("storage", storageChanged);
     };
   }, []);
+  const [boardStart, setBoardStart] = useState(start);
   const [showOverride, setShowOverride] = useState(false);
   const [variantEditRevision, setVariantEditRevision] = useState(0);
   useLayoutEffect(() => {
@@ -451,8 +453,11 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
       }
     }
   }
-  async function scan(request, previous) {
+  async function scan(request, previous, boardForm) {
     if (!mounted.current || document.hidden) return;
+    if (boardForm && currentDraft().pgn?.trim()) {
+      throw new Error("Save or clear the current gap draft before scanning from the board.");
+    }
     scanOwner.current?.controller.abort();
     const controller = new AbortController();
     const { variant, ...baseRequest } = request;
@@ -482,7 +487,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
       clearPreview();
       if (reportId === id) setSummaryRetry(n => n + 1);
       setRequestedReview(null);
-      update({report:id,index:null,pgn:"",stagedReply:null,replacements:noReplacements,previous:null,savedReport:null});
+      update({ ...boardForm, report:id,index:null,pgn:"",stagedReply:null,replacements:noReplacements,previous:null,savedReport:null });
       setCoverageChange(previous == null ? null : { report: id, previous });
     } catch (failure) {
       if (["variant_dataset_changed", "stale_dataset"].includes(failure.code)) variantSave.retryContext();
@@ -490,6 +495,13 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     } finally {
       if (scanOwner.current?.controller === controller) scanOwner.current = null;
     }
+  }
+  async function scanBoardPosition() {
+    const { route, book } = boardStart;
+    const through = Number(currentDraft().through ?? 10);
+    await scan({ repertoire: book.id, color: book.color, route, through }, undefined, {
+      book: repertoireKey(book), line: position(route).pgn(), variant: "", variantDataset: null,
+    });
   }
   function inputScan() {
     const game=new Chess();
@@ -793,8 +805,18 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     gapHeading.current.focus({ preventScroll: true });
     gapHeading.current.scrollIntoView({ block: "start" });
   }, [reviewStart, hasGap]);
+  const throughMove = <label>Through my move <input disabled={locked} type="number" min="1" max="100"
+    value={draft.through ?? 10} onChange={event => update({ through: event.target.value })} /></label>;
   return <section><h2>Repertoire gaps</h2>
-    <fieldset><label>Repertoire <select disabled={locked} value={book ? repertoireKey(book) : ""} onChange={e=>{setShowOverride(false);update({book:e.target.value,variant:"",variantDataset:null});}}>
+    {boardStart ? <fieldset>
+      <legend>Coverage from the board</legend>
+      <p>{notation(position(boardStart.route)) || "Starting position"} · {boardStart.book.color}</p>
+      {throughMove}
+      <button type="button" disabled={locked || Boolean(draft.pgn?.trim())}
+        onClick={() => run(scanBoardPosition)}>Scan from board position</button>
+      <button type="button" disabled={locked} onClick={() => setBoardStart(null)}>Choose another starting line</button>
+      {draft.pgn?.trim() && <p>Save or clear the current gap draft to scan from the board.</p>}
+    </fieldset> : <fieldset><label>Repertoire <select disabled={locked} value={book ? repertoireKey(book) : ""} onChange={e=>{setShowOverride(false);update({book:e.target.value,variant:"",variantDataset:null});}}>
       {!book && <option value="" disabled>Select a repertoire</option>}
       {books.map(b=><option key={repertoireKey(b)} value={repertoireKey(b)}>{b.example_line} ({b.color})</option>)}</select></label>
       {picker.error && <p role="alert">{picker.error.message}</p>}
@@ -814,8 +836,8 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
         {showOverride ? "Close variant editor" : "Edit variant"}
       </button>}
       <label>Starting line (PGN) <input disabled={locked} placeholder="1. e4 e5 2. Nf3 Nc6 3. Bc4" value={draft.line??""} onChange={e=>update({line:e.target.value})}/></label>
-      <label>Through my move <input disabled={locked} type="number" min="1" max="100" value={draft.through??10} onChange={e=>update({through:e.target.value})}/></label>
-      <button disabled={locked || !book || Boolean(variantPending)} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button></fieldset>
+      {throughMove}
+      <button disabled={locked || !book || Boolean(variantPending)} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button></fieldset>}
     {showOverride && book && selectedId && <React.Fragment key={variantChoices.scope + ":" + selectedId + ":" + variantEditRevision}>
       <VariantReplacements address={{ base:book.id,color:book.color,variant:selectedId }}
         saveBlocked={variantSaveBlocked} dataset={variantSave.dataset} save={variantSave.save} />
@@ -842,7 +864,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
       <p>From {notation(position(report.scan.route))||"the starting position"} through your move {report.scan.through} · {report.model}</p>
       <p>Authored {range(report.authored,report.unresolved)}
         {coverageChange?.report === report.id && ` (from ${percent(coverageChange.previous)} before save)`} {!report.scan.variant && <>· Personally studied {currentSummary?.unavailable ? <button onClick={() => setSummaryRetry(n => n + 1)}>Retry summary</button> : currentSummary ? range(currentSummary.studied,report.unresolved) : "Loading…"}</>}</p>
-      <p>Ended early {percent(report.ended)} · Unresolved {percent(report.unresolved)} (conflicting replies {percent(report.conflict)})</p>
+      <p>{report.total === 1 ? "1 gap to cover" : `${report.total} gaps to cover`} · Ended early {percent(report.ended)} · Unresolved {percent(report.unresolved)} (conflicting replies {percent(report.conflict)})</p>
       {report.model_superseded && !report.scan.variant && <p>Rescan with the current model before applying this order to due opening reviews.</p>}
       {(report.model_superseded||report.stale||error||saved||previous!=null) && <button disabled={locked || !canRetryReport} onClick={()=>run(()=>scan(report.scan,report.model_superseded ? null : previous))}>Retry scan</button>}
       {!report.scan.variant && <button disabled={blocked||report.model_superseded} onClick={()=>applyOrder({ report: report.id, command: crypto.randomUUID() })}>Apply to opening order for due reviews</button>}
