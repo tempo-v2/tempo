@@ -22,7 +22,9 @@ An engine comparison rechecks the profile, variant basis and addressed
 positions before returning notation or evaluation under one operation
 deadline. Fresh saves recheck the prepared protected-position addresses in
 the short writer transaction. An exact accepted or discarded command
-recovers its receipt before this recheck.
+recovers its receipt before this recheck. Removing an override first
+authorizes its saved lead-in and the affected continuation prefixes. The
+writer rechecks those exact positions before archiving a fresh removal.
 
 ## Edit and return
 
