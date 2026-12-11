@@ -16,6 +16,13 @@ pub(super) async fn coverage_gaps(
     app.call(id, page).await
 }
 
+pub(super) async fn coverage_report_identity(
+    State(app): State<application::CoverageReportIdentity>,
+    Path(id): Path<String>,
+) -> ViewResult {
+    app.call(id).await
+}
+
 pub(super) async fn coverage_studied(
     State(app): State<application::CoverageStudied>,
     Path(id): Path<String>,

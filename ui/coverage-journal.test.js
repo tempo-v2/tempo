@@ -83,14 +83,16 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       return Response.json([{ id: "italian", color: "white", example_line: repertoireName }]);
     }
     if (path === "/api/coverage/variants/italian/white") return Response.json({ dataset, variants: [] });
-    if (path === "/api/coverage/old-report/gaps") {
+    if (path === "/api/coverage/old-report/identity") {
       if (heldProof) return heldProof;
       if (reportUnavailable) {
         reportFailures++;
         return Response.json({ error: "Report unavailable" }, { status: 503 });
       }
-      const old = report("old-report");
-      return Response.json({ ...old, scan: { ...old.scan, route: null } });
+      return Response.json({ id: "old-report", dataset, ...(dataset === "A" ? { verified_dataset: "A" } : {}) });
+    }
+    if (path === "/api/coverage/old-report/gaps") {
+      return Response.json({ error: "Study disclosure unavailable" }, { status: 503 });
     }
     if (path === "/api/coverage/b-report/gaps") return Response.json(report("b-report"));
     if (path === "/api/coverage/new-report/gaps") return Response.json(report("b-report"));

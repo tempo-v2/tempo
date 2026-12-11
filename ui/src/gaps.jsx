@@ -216,6 +216,8 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
   const previewOwner = useRef(null);
   const gapPages = useRef(new Map());
   const reportGeneration = useRef(0);
+  const reportDelivery = useRef(0);
+  const observedDelivery = useRef(0);
   const appendRequest = useRef(null);
   const [appendState, setAppendState] = useState(null);
   const saveProgress = useRef(null);
@@ -321,6 +323,11 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
   function cancelGapPages() {
     for (const request of gapPages.current.values()) request.controller.abort();
   }
+  function observeDelivery(delivery) {
+    if (delivery < observedDelivery.current) return false;
+    observedDelivery.current = delivery;
+    return true;
+  }
   function update(patch) {
     const { pending, applyCommand, saveAcknowledgement, applyAcknowledgement, ...fields } = currentDraft();
     localStorage.setItem(storage, JSON.stringify({ ...fields, ...patch }));
@@ -394,10 +401,12 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
   useEffect(() => {
     if (!requestedReport || (requestedReport === report?.id && !reload)) return;
     return visibleRead(async signal => {
+      const delivery = ++reportDelivery.current;
       try {
         const result = await readViewWithRetry("coverage/" + requestedReport + "/gaps", signal);
         if (!signal.aborted && reportOf(currentDraft()) === requestedReport) {
           const page = requireReportPage(result, requestedReport, dataset);
+          if (!observeDelivery(delivery)) return;
           setReport(current => keepReportFreshness(page, current));
           setReportDataset(variantSave.dataset);
         }
@@ -412,12 +421,14 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     const offset = Math.floor(gapIndex / 30) * 30;
     const generation = reportGeneration.current;
     return visibleRead(async signal => {
+      const delivery = ++reportDelivery.current;
       const request = subscribeGapPage(gapPages.current, dataset, reportView, requestedReport, offset);
       const release = request.release;
       signal.addEventListener("abort", release, { once: true });
       try {
         const page = await request.result;
-        if (signal.aborted || request.signal.aborted || generation !== reportGeneration.current) return;
+        if (signal.aborted || request.signal.aborted || generation !== reportGeneration.current ||
+            !observeDelivery(delivery)) return;
         setReport(current => current?.id === requestedReport ? observedPage(current, page) : current);
         const gap = page.gaps[gapIndex - offset];
         if (!gap) throw new Error("The saved gap was unavailable.");
@@ -454,6 +465,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     } catch (failure) {
       if (failure.name === "AbortError" || !mounted.current ||
           running.current !== task || (task.view && task.view !== viewIdentity(currentDraft()))) return;
+      if (failure.code === "coverage_reply_withheld") clearPreview();
       if (command) setCommandFeedback({ command, error: failure.message });
       else setError(failure.message);
     } finally {
@@ -479,12 +491,13 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     try {
       const { id } = await disposableAttempt("coverage", { ...baseRequest, ...(confirmedVariant ? { variant } : {}), dataset },
         signal, AUTHORING_ATTEMPT_MS);
+      const delivery = ++reportDelivery.current;
       const next = requireReportPage(await readViewWithRetry("coverage/" + id + "/gaps", signal), id, dataset);
       signal.throwIfAborted();
       if (scanOwner.current?.controller !== controller || localStorage.getItem(storage) !== scanDraft ||
           localStorage.getItem(acknowledgementKey(storage, "save")) !== acceptedSave ||
           localStorage.getItem(acknowledgementKey(storage, "apply")) !== acceptedApply ||
-          stored(storage + ".save") || stored(storage + ".apply")) return;
+          stored(storage + ".save") || stored(storage + ".apply") || !observeDelivery(delivery)) return;
       reportGeneration.current++;
       cancelGapPages();
       setAppendState(null);
@@ -670,7 +683,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     const report = kind === "save" ? candidate?.draft?.report : candidate?.report;
     if (!report) return;
     await run(async () => {
-      const proof = await readView("coverage/" + encodeURIComponent(report) + "/gaps");
+      const proof = await readView("coverage/" + encodeURIComponent(report) + "/identity");
       if (!mounted.current) return;
       if (proof?.id !== report) throw new Error("Coverage recovery could not verify the original report.");
       if (proof.dataset !== dataset || proof.verified_dataset !== dataset) {
@@ -765,12 +778,14 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     const offset = gaps.length;
     const view = viewIdentity(currentDraft());
     const generation = reportGeneration.current;
+    const delivery = ++reportDelivery.current;
     const request = subscribeGapPage(gapPages.current, dataset, view, id, offset);
     appendRequest.current = request;
     setAppendState({ view, offset, busy: true });
     try {
       const page = await request.result;
-      if (!mounted.current || request.signal.aborted || generation !== reportGeneration.current || viewIdentity(currentDraft()) !== view) return;
+      if (!mounted.current || request.signal.aborted || generation !== reportGeneration.current ||
+          viewIdentity(currentDraft()) !== view || !observeDelivery(delivery)) return;
       setReport(current => {
         if (current?.id !== id || current.gaps.length !== offset) return current;
         const observed = observedPage(current, page);

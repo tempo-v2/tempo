@@ -330,9 +330,6 @@ fn page_view(db: &Connection, id: &str, offset: usize, withheld: &[String]) -> R
         header["variant_name"] = json!(crate::opening_variants::name(db, variant)?);
     }
     let dataset = crate::db::dataset(db)?;
-    if scan.variant.is_none() && base_report_id(&dataset, rev, &scan)? == id {
-        header["verified_dataset"] = json!(dataset);
-    }
     header["dataset"] = json!(dataset);
     header["id"] = json!(id);
     header["scan"] = serde_json::to_value(&scan)?;
@@ -432,6 +429,15 @@ pub async fn gaps(
     .map_err(crate::ApiError)
 }
 
+pub async fn report_identity(database: std::path::PathBuf, id: String) -> ViewResult {
+    crate::optional_read::read(optional_read::Reader::CoverageReportIdentity, database, move |db| {
+        allow_coverage_command_reads(db, false);
+        let tx = db.transaction()?;
+        let dataset = check_command_dataset(&tx, None, &id)?;
+        Ok(json!({"id":id,"dataset":dataset,"verified_dataset":dataset}))
+    }).await.map(crate::json_view::json_view).map_err(crate::ApiError)
+}
+
 pub async fn studied(database: std::path::PathBuf, id: String) -> ViewResult {
     crate::optional_read::read(optional_read::Reader::CoverageStudied, database, move |c| {
         let tx = c.transaction()?;
@@ -488,12 +494,13 @@ fn apply_receipt(db: &Connection, report: &str, command: &str) -> Result<Option<
     }).transpose()
 }
 
-fn allow_apply_receipt_reads(db: &Connection) {
+fn allow_coverage_command_reads(db: &Connection, receipt: bool) {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
-    db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+    db.authorizer(Some(move |event: AuthContext<'_>| match event.action {
+        AuthAction::Read { table_name: "applied_forecast", column_name: "command" | "report" | "cards" }
+            if receipt => Authorization::Allow,
         AuthAction::Read { table_name: "metadata", column_name: "dataset" }
-        | AuthAction::Read { table_name: "applied_forecast", column_name: "command" | "report" | "cards" }
         // Journals predating the dataset field still establish provenance
         // from the original immutable report identifier and its metadata.
         | AuthAction::Read { table_name: "coverage_report", column_name: "id" | "request" | "revision" }
@@ -519,7 +526,7 @@ pub async fn apply(
         crate::optional_read::Reader::CoverageApplyReceipt,
         database.clone(),
         move |db, _| {
-            allow_apply_receipt_reads(db);
+            allow_coverage_command_reads(db, true);
             let tx = db.transaction()?;
             check_command_dataset(&tx, probe.dataset.as_deref(), &probe_report)?;
             apply_receipt(&tx, &probe_report, &probe.command)
@@ -830,7 +837,10 @@ mod tests {
         let protected = read(Request::get(format!("/api/coverage/{protected_report}/gaps"))
             .header("host", "127.0.0.1:0").body(Body::empty())?).await?;
         assert!(protected["scan"]["route"].is_null());
-        assert_eq!(protected["verified_dataset"], dataset);
+        assert_eq!(protected["dataset"], dataset);
+        let identity = read(Request::get(format!("/api/coverage/{protected_report}/identity"))
+            .header("host", "127.0.0.1:0").body(Body::empty())?).await?;
+        assert_eq!(identity, json!({"id":protected_report,"dataset":dataset,"verified_dataset":dataset}));
         assert_eq!(read(gaps()?).await?["gaps"][1], json!({"withheld":true,"probability":0.6}));
         assert_eq!(read(review()?).await?, json!({"report":"fixture","gap":0,"status":"withheld"}));
         assert_eq!(data_version()?, before);

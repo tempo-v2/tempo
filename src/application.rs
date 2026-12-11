@@ -1912,6 +1912,7 @@ owned_operation!(PreviewVariantEdit { database: PathBuf }, crate::variant_author
 owned_operation!(CompareVariantEdit { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::variant_authoring::compare, (input: crate::variant_authoring::Compare) -> ApiResult);
 owned_operation!(SaveVariantEdit { database: PathBuf, writer: writer::Writer }, crate::variant_authoring::save, (input: crate::variant_authoring::SaveDelivery) -> ApiResult);
 owned_operation!(CoverageGaps { database: PathBuf }, coverage_gap_page, (id: String, page: crate::coverage::Page) -> ViewResult);
+owned_operation!(CoverageReportIdentity { database: PathBuf }, crate::coverage::report_identity, (id: String) -> ViewResult);
 
 async fn coverage_gap_page(database: PathBuf, id: String, page: crate::coverage::Page) -> ViewResult {
     crate::coverage::gaps(database, id, page, crate::study_card_actions::withheld_opening_positions).await

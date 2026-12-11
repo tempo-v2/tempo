@@ -45,6 +45,7 @@ pub enum Reader {
     OpeningSettings,
     Coverage,
     CoverageGaps,
+    CoverageReportIdentity,
     CoverageStudied,
     CoverageApplyReceipt,
     VariantList,
@@ -147,6 +148,7 @@ impl Reader {
         match self {
             CurrentStudy | ApplicationContext => &STUDY_READS,
             Coverage
+            | CoverageReportIdentity
             | CoverageApplyReceipt
             | VariantSave
             | RepertoireReviewSave
