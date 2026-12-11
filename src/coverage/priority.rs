@@ -1063,6 +1063,82 @@ mod tests {
     }
 
     #[test]
+    fn archives_ending_at_the_authored_anchor_add_exposure_without_a_gap() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("anchor-exposure.sqlite");
+        let db = Database::init(&path)?;
+        let anchor = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Queen's gambit".into(),
+                color: "white".into(),
+                start_at: 2,
+                route: chess::parse_gap_pgn("1. d4 d5 2. c4")?.main,
+            },
+            None,
+        )?;
+        let today = chrono::Local::now().date_naive();
+        archive(&db, "Continued", "1. d4 d5 2. c4 e6 3. Nc3", today)?;
+        archive(&db, "Outside scope", "1. d4 Nf6", today)?;
+        let target = chess::parse_gap_pgn("1. d4 d5 2. c4 e6")?.main;
+        let position = chess::position_id(&chess::board_at(&target, target.moves.len())?);
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let report = || -> Result<RankedGap> {
+            let captured = basis(&db)?;
+            let mut scopes = scopes(&db, &captured.dataset, &|| false)?;
+            assert_eq!(scopes.len(), 1);
+            let scope = scopes.pop().unwrap();
+            assert_eq!(scope.anchor_line, anchor);
+            let mut archive_pages = MAX_ARCHIVE_PAGES;
+            let counts = game_counts(
+                &path,
+                &scope.scan,
+                &captured,
+                Instant::now() + Duration::from_secs(5),
+                &shutdown,
+                &mut archive_pages,
+            )?;
+            let mut rows = rank(scope_gaps(
+                &scope.scan,
+                &anchor,
+                &anchor,
+                scope.revision,
+                None,
+                Some(counts),
+            )?)?;
+            assert_eq!(rows.len(), 1);
+            let row = rows.pop().unwrap();
+            assert_eq!(row.position, position);
+            assert_eq!(row.encounters, Some(1));
+            Ok(row)
+        };
+        let only_played = report()?;
+        assert_eq!(
+            (only_played.reached_anchor, only_played.score),
+            (Some(1), 1.0)
+        );
+        archive(&db, "Ended at gap", "1. d4 d5 2. c4 e6", today)?;
+        let without_terminal_anchor = report()?;
+        assert_eq!(
+            (
+                without_terminal_anchor.reached_anchor,
+                without_terminal_anchor.score
+            ),
+            (Some(2), 0.5)
+        );
+        archive(&db, "Ended at anchor", "1. d4 d5", today)?;
+        let with_terminal_anchor = report()?;
+        assert_eq!(
+            (
+                with_terminal_anchor.reached_anchor,
+                with_terminal_anchor.score
+            ),
+            (Some(3), 1.0 / 3.0)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn authored_starts_through_learner_deviations_keep_independent_archive_scopes() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("authored-scopes.sqlite");

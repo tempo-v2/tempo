@@ -279,7 +279,7 @@ pub(crate) enum CoverageEncounter {
 }
 
 /// Follow actual opponent moves and only the published learner replies after
-/// the anchor. The suffix ends before the learner's first uncovered decision.
+/// the anchor. Count an anchor on the final board without issuing a gap there.
 pub(crate) fn coverage_encounter<'a>(
     game: &crate::game_ir::Mainline,
     learner: Color,
@@ -291,13 +291,15 @@ pub(crate) fn coverage_encounter<'a>(
     let mut board = chess::position(game.start())?;
     let mut reached = false;
     let mut suffix = Vec::new();
-    for played in game.moves() {
+    let mut moves = game.moves();
+    loop {
         ensure!(!stopped(), Unavailable);
         if !chess::within_learner_horizon(&board, learner, horizon) {
             break;
         }
         let position = chess::position_id(&board);
         reached |= position == anchor;
+        let Some(played) = moves.next() else { break };
         if reached {
             if board.turn() == learner {
                 match reply(&position) {
