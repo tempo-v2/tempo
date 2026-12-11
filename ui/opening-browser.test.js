@@ -256,6 +256,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
           hidden = false;
           await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          assert.doesNotMatch(choices(), /Saved opening/, "pending profile verification cannot display the old repertoire name");
+          assert.deepEqual(played(), san, "profile verification preserves the locally entered board");
           await act(async () => confirmProfile(Response.json({ error: "Profile check unavailable." }, { status: 500 })));
           assert.doesNotMatch(choices(), /Saved opening/, "unconfirmed context cannot display a cached repertoire name");
           await act(async () => click("Retry profile"));

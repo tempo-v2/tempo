@@ -156,6 +156,7 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
   const [context, setContext] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
+    setContext(null);
     try {
       const result = await readViewWithRetry("context", signal);
       if (!signal.aborted) setContext(typeof result?.dataset === "string" && result.dataset
@@ -231,7 +232,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const replyWithheld = Boolean(current?.replies_withheld);
   if (usesSavedTape(analysis)) {
     const currentBasis = current?.disclosure_basis;
-    if (current?.error || contextError || replyWithheld ||
+    if (!dataset || current?.error || replyWithheld ||
         (currentBasis && analysis.disclosureBasis && currentBasis !== analysis.disclosureBasis)) {
       setSession({ ...session, analysis: null });
     } else if (currentBasis && !analysis.disclosureBasis) {
