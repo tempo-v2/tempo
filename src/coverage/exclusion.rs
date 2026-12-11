@@ -147,12 +147,12 @@ fn change(
         pgn_reader::shakmaty::Color::Black
     };
     ensure!(
-        chess::fen(&root) == super::combined::STARTING_FEN,
+        chess::fen(&root) == super::STARTING_FEN,
         "Use the standard opening board."
     );
     let board = chess::board_at(&mark.route, mark.route.moves.len())?;
     ensure!(
-        chess::within_learner_horizon(&board, learner, super::priority::HORIZON),
+        chess::within_learner_horizon(&board, learner, super::PRIORITY_HORIZON),
         "The move is after the coverage horizon."
     );
     let movement = chess::uci(chess::parse_move(&board, &mark.movement)?);

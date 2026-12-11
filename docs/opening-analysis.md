@@ -42,15 +42,20 @@ cursor match. It retains the last usable report when preparation fails.
 The report binds dataset, local Study day, base and variant publication,
 exclusion revision, accepted archive revision, and forecast policy. The archive
 reader seeks an indexed source-date window with the adjacent days needed for
-local time conversion and pages 16 addresses at a time. Preparation limits the
+local time conversion and pages 16 addresses at a time. Each page checks the
+captured Games archive revision. The Coverage publisher checks the full report
+basis before switching the head. Preparation limits the
 snapshot to 128 targets per side, 100,000 reply facts across both sides, 4,096
 active marks, at most 8,192 archive pages, and 32,768 standard games per side.
 The Maia worker evaluates up to 3,000 paths per side with its existing physical
 slot and process deadline. The projection stages up to 32,768 gap rows and
 32 MiB of encoded evidence. List pages return up to 30 rows. Every contributing
 path must be available to disclose a shared gap. The projection retains at most
-128 distinct proof positions per row and 131,072 across preparation. A row with
-incomplete proof is unavailable during protected Study.
+128 distinct proof positions per row and 131,072 across preparation. Archive
+replay charges each retained position as it builds the proof. Model paths add
+to those same sets after replay. An exhausted limit discards the affected
+row’s proof and releases its retained positions. The row keeps its ranking
+evidence and is unavailable during protected Study.
 
 A gap carries the prepared generation and exact canonical position. The user
 chooses a same-color destination. The existing Coverage editor starts a base

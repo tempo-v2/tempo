@@ -111,6 +111,7 @@ case "${1:-develop}" in
     check_boundary variant_authoring::tests::variant_removal_protects_the_saved_lead_in_at_preview_and_write_claim
     check_boundary coverage::combined::tests::published_union_skips_the_slav_e4_gap_and_counts_each_recent_game_once
     check_boundary coverage::combined::tests::scoped_mark_cuts_one_contributor_and_global_mark_cuts_the_branch
+    check_boundary coverage::combined::tests::archive_and_model_share_the_live_proof_budget
     check_boundary coverage::exclusion::tests::schema_87_and_coverage_receipts_preserve_opening_and_study_ownership
     check_boundary coverage::priority::tests::a_combined_address_loses_authority_when_another_repertoire_fills_the_gap
     check_boundary games::coverage_archive_deep_pages_seek_same_day_ordinals

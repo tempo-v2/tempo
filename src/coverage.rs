@@ -61,6 +61,9 @@ pub struct Forecast {
     unresolved: f64,
 }
 
+const STARTING_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+const PRIORITY_HORIZON: u32 = 10;
+
 const CURRENT_MODEL: &str = "maia3-5m-1500-history-v1";
 const FORECAST_INPUT_VERSION: &str = "published-replies-and-witnesses-v2";
 

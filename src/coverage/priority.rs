@@ -16,16 +16,18 @@ use std::{
 use crate::chess;
 use crate::chess::Route;
 
+use super::{
+    PRIORITY_HORIZON,
+    combined::{self, GapEvidence},
+};
+
 const MAIA_PRIOR_GAMES: f64 = 20.0;
-pub(super) const HORIZON: u32 = 10;
-pub(super) const MAX_ROWS: usize = 32_768;
 const ARCHIVE_INPUT_VERSION: &str = "combined-standard-horizon-v2";
-const MAX_ROW_PROOF_POSITIONS: usize = 128;
 const MAX_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const WORK_LIMIT: Duration = Duration::from_secs(600);
 static PREPARATION: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-#[derive(Clone, Serialize, PartialEq, Eq)]
+#[derive(Serialize, PartialEq, Eq)]
 struct Basis {
     dataset: String,
     day: String,
@@ -90,22 +92,8 @@ async fn reclaim(writer: &writer::Writer, deadline: Instant) -> Result<()> {
     }
 }
 
-pub(super) fn extend_proof(
-    proof: &mut Option<BTreeSet<String>>,
-    positions: impl IntoIterator<Item = String>,
-) {
-    let Some(known) = proof else { return };
-    for position in positions {
-        known.insert(position);
-        if known.len() > MAX_ROW_PROOF_POSITIONS {
-            *proof = None;
-            return;
-        }
-    }
-}
-
 #[derive(Deserialize, Serialize)]
-pub(super) struct RankedGap {
+struct RankedGap {
     pub position: String,
     pub color: String,
     pub score: f64,
@@ -125,49 +113,32 @@ pub(super) struct RankedGap {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     authority: Option<AuthoringBasis>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) variant_witnesses: Vec<super::combined::VariantWitness>,
+    variant_witnesses: Vec<combined::VariantWitness>,
     #[serde(default)]
     proof: Option<BTreeSet<String>>,
 }
 
 impl RankedGap {
-    pub(super) fn combined(
-        position: String,
-        color: String,
-        maia: Option<f64>,
-        encounters: Option<u64>,
-        games: Option<u64>,
-        proof: Option<BTreeSet<String>>,
-    ) -> Self {
+    fn combined(evidence: GapEvidence) -> Self {
         Self {
-            position,
-            color,
-            maia,
-            encounters,
-            reached_anchor: games,
-            proof,
+            position: evidence.position,
+            color: evidence.color,
+            maia: evidence.maia,
+            encounters: evidence.encounters,
+            reached_anchor: evidence.games,
+            proof: evidence.proof,
             combined: true,
-            route: None,
-            destination: None,
-            destinations: None,
+            route: Some(evidence.route),
+            destination: evidence.destination,
+            destinations: Some(evidence.destinations),
             authority: None,
-            variant_witnesses: Vec::new(),
-            distinct_games: encounters,
-            score: score(maia, encounters, games).unwrap_or_default(),
-            provisional: maia.is_none() || games.is_none(),
+            variant_witnesses: evidence.variant_witnesses,
+            distinct_games: evidence.encounters,
+            score: score(evidence.maia, evidence.encounters, evidence.games).unwrap_or_default(),
+            provisional: evidence.maia.is_none()
+                || evidence.games.is_none()
+                || evidence.forecast_incomplete,
         }
-    }
-
-    pub(super) fn with_route(
-        mut self,
-        route: Route,
-        destinations: Vec<usize>,
-        destination: Option<String>,
-    ) -> Self {
-        self.route = Some(route);
-        self.destination = destination;
-        self.destinations = Some(destinations);
-        self
     }
 
     fn public(&self) -> Value {
@@ -204,15 +175,14 @@ async fn prepare(
                 expected_day.is_none_or(|day| captured.day == day),
                 catalog::Stale
             );
-            let sides =
-                super::combined::capture(&tx, &|| Instant::now() >= deadline || *stop.borrow())?;
+            let sides = combined::capture(&tx, &|| Instant::now() >= deadline || *stop.borrow())?;
             Ok((captured, sides, games::pattern_high_water(&tx)?))
         })
         .await??
     };
     let input = serde_json::to_vec(&json!({"combined":sides}))?;
     let encoded_basis = serde_json::to_string(&captured)?;
-    let archive_basis = captured.clone();
+    let archive_revision = captured.archive;
     let day = captured.day.clone();
     let game_stop = shutdown.clone();
     let archive = tokio::task::spawn_blocking(move || {
@@ -224,9 +194,7 @@ async fn prepare(
                 1000,
                 Some(move || Instant::now() >= deadline || *sql_stop.borrow()),
             );
-            super::combined::archive(&mut db, &sides, &day, through, &stopped, |db| {
-                Ok(basis(db)? == archive_basis)
-            })
+            combined::archive(&mut db, &sides, &day, through, archive_revision, &stopped)
         };
         let observed = project().ok();
         (sides, observed)
@@ -235,10 +203,9 @@ async fn prepare(
     let model = loop {
         match super::scan::model(&input, shutdown.clone(), deadline).await {
             Ok(output) => {
-                let parsed = tokio::task::spawn_blocking(move || {
-                    super::combined::ModelReport::decode(&output)
-                })
-                .await?;
+                let parsed =
+                    tokio::task::spawn_blocking(move || combined::ModelReport::decode(&output))
+                        .await?;
                 if let Err(error) = &parsed {
                     eprintln!("Priority Gaps Maia report unavailable: {error:#}");
                 }
@@ -265,15 +232,22 @@ async fn prepare(
     };
     let (sides, archive) = archive.await?;
     let project_stop = shutdown.clone();
-    let (mut rows, summary) = tokio::task::spawn_blocking(move || {
-        super::combined::projection(sides, model, archive, &|| {
+    let authority = captured.authoring();
+    let (rows, summary) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (evidence, summary) = combined::projection(sides, model, archive, &|| {
             Instant::now() >= deadline || *project_stop.borrow()
-        })
+        })?;
+        let mut rows = evidence
+            .into_iter()
+            .map(RankedGap::combined)
+            .collect::<Vec<_>>();
+        for row in &mut rows {
+            row.authority = Some(authority.clone());
+        }
+        rows.sort_by(compare_rows);
+        Ok((rows, summary))
     })
     .await??;
-    for row in &mut rows {
-        row.authority = Some(captured.authoring());
-    }
     ensure!(!stopped(), optional_read::Unavailable);
     reclaim(&writer, deadline).await?;
     let generation = format!("{:032x}", rand::random::<u128>());
@@ -451,12 +425,12 @@ fn selected_owner(
     let board = chess::board_at(&route, route.moves.len())?;
     ensure!(
         chess::color_name(board.turn()) == row.color
-            && chess::within_learner_horizon(&board, board.turn(), HORIZON)
+            && chess::within_learner_horizon(&board, board.turn(), PRIORITY_HORIZON)
             && chess::position_id(&board) == row.position,
         catalog::Stale
     );
     if captured != AuthoringBasis::capture(db)? {
-        super::combined::revalidate(
+        combined::revalidate(
             db,
             &row.color,
             &route,
@@ -493,7 +467,7 @@ fn selected_owner(
             variant,
             dataset: None,
             route,
-            through: HORIZON,
+            through: PRIORITY_HORIZON,
         },
         revision,
         super::Gap {
@@ -742,7 +716,7 @@ fn score(maia: Option<f64>, count: Option<u64>, exposure: Option<u64>) -> Option
     }
 }
 
-pub(super) fn compare_rows(a: &RankedGap, b: &RankedGap) -> std::cmp::Ordering {
+fn compare_rows(a: &RankedGap, b: &RankedGap) -> std::cmp::Ordering {
     compare(
         (b.score, b.encounters, b.maia),
         (a.score, a.encounters, a.maia),
@@ -775,15 +749,19 @@ mod tests {
         let second = save("Queen pawn", "1. d4 d5 2. c4", None)?;
         let lead_in = chess::parse_gap_pgn("1. e4 c5")?.main;
         let position = chess::position_id(&chess::board_at(&lead_in, 2)?);
-        let mut row = RankedGap::combined(
+        let mut row = RankedGap::combined(GapEvidence {
             position,
-            "white".into(),
-            Some(0.12),
-            None,
-            None,
-            Some(BTreeSet::new()),
-        )
-        .with_route(lead_in, Vec::new(), None);
+            color: "white".into(),
+            maia: Some(0.12),
+            encounters: None,
+            games: None,
+            forecast_incomplete: false,
+            proof: Some(BTreeSet::new()),
+            route: lead_in,
+            destination: None,
+            destinations: Vec::new(),
+            variant_witnesses: Vec::new(),
+        });
         row.authority = Some(AuthoringBasis::capture(&db)?);
         db.execute("INSERT INTO priority_gap_stage(generation,next_ordinal,published) VALUES('snapshot',1,1)", [])?;
         db.execute(
@@ -966,28 +944,37 @@ mod tests {
         let position = position_after("1. Nf3 d5 2. d4 Nf6")?;
         let other = chess::parse_gap_pgn("1. e4 c5")?.main;
         let mut rows = [
-            RankedGap::combined(
+            RankedGap::combined(GapEvidence {
                 position,
-                "white".into(),
-                Some(0.9),
-                Some(3),
-                Some(4),
-                Some(BTreeSet::from([
+                color: "white".into(),
+                maia: Some(0.9),
+                encounters: Some(3),
+                games: Some(4),
+                forecast_incomplete: false,
+                proof: Some(BTreeSet::from([
                     chess::position_id(&chess::board_at(&route_a, 2)?),
                     chess::position_id(&chess::board_at(&route_c, 2)?),
                 ])),
-            )
-            .with_route(route_b, vec![0, 1], None),
-            RankedGap::combined(
-                position_after("1. e4 c5")?,
-                "white".into(),
-                Some(0.2),
-                Some(1),
-                Some(4),
-                Some(BTreeSet::new()),
-            )
-            .with_route(other, vec![2], None),
+                route: route_b,
+                destination: None,
+                destinations: vec![0, 1],
+                variant_witnesses: Vec::new(),
+            }),
+            RankedGap::combined(GapEvidence {
+                position: position_after("1. e4 c5")?,
+                color: "white".into(),
+                maia: Some(0.2),
+                encounters: Some(1),
+                games: Some(4),
+                forecast_incomplete: false,
+                proof: Some(BTreeSet::new()),
+                route: other,
+                destination: None,
+                destinations: vec![2],
+                variant_witnesses: Vec::new(),
+            }),
         ];
+        assert!((rows[0].score - (3. + 20. * 0.9) / 24.).abs() < 1e-8);
         for row in &mut rows {
             row.authority = Some(AuthoringBasis::capture(&db)?);
         }
@@ -1035,6 +1022,24 @@ mod tests {
                 json!({"status":"withheld"})
             );
         }
+
+        // A row whose contributing paths exceeded the proof budget is
+        // withheld anywhere Study is protecting an answer.
+        rows[1].proof = None;
+        db.execute(
+            "UPDATE priority_gap_row SET payload=?1 WHERE generation='snapshot' AND ordinal=1",
+            [serde_json::to_string(&rows[1])?],
+        )?;
+        let private = body(list(path.clone(), page(1), first_owner_protected).await).await?;
+        assert_eq!(private["gaps"], json!([{"withheld":true}]));
+        let inspect_address = Address {
+            ordinal: 1,
+            ..address()
+        };
+        assert_eq!(
+            body(inspect(path, inspect_address, first_owner_protected).await).await?,
+            json!({"status":"withheld"})
+        );
         Ok(())
     }
 }
