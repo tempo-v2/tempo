@@ -592,9 +592,15 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
   border-radius: 50%;
 }
 .opening-analysis .analysis-status:empty { display: none; }
-.opening-analysis .controls label { white-space: nowrap; }
+.opening-analysis .controls label {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+}
+.opening-analysis .tempo-data-table :is(th, td) { overflow-wrap: normal; }
+.opening-analysis .tempo-data-table td { font-variant-numeric: tabular-nums; }
+.opening-analysis .tempo-data-table :is(th, td) button { white-space: nowrap; }
 
-.opening-patterns { max-width: 74rem; margin: 0 auto; }
 .pattern-filters, .pattern-source-status {
   display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: center;
 }
@@ -623,4 +629,27 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
 .opening-nearby { margin-block: .75rem; }
 .opening-nearby-results { display: flex; flex-wrap: wrap; gap: .35rem; padding: 0; list-style: none; }
 .opening-nearby-results [aria-pressed="true"] { outline: 2px solid currentColor; }
-.opening-analysis td details { max-width: 14rem; white-space: normal; }
+@media (min-width: 1024px) and (not ((pointer: coarse) and (max-height: 500px))) {
+  .wide-workspace {
+    --workspace-gutter: clamp(1rem, 2vw, 2rem);
+  }
+  .wide-workspace > .app-header { padding-inline: var(--workspace-gutter); }
+  .wide-workspace > main { width: calc(100% - 2 * var(--workspace-gutter)); }
+  .wide-workspace > main > section > .split {
+    grid-template-columns: min(40%, 34rem, 64dvh) minmax(0, 1fr);
+    gap: 1.5rem;
+  }
+  .wide-workspace > main > section > .split > :first-child {
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+  }
+  .wide-workspace > main > section > .split > :first-child .board-shell {
+    width: min(100%, max(0px, 100cqh - 3.5rem));
+  }
+  .wide-workspace > main > section > .games-archive-only { grid-template-columns: minmax(0, 1fr); }
+  .wide-workspace > main > section > .games-archive-only > :first-child { display: none; }
+  .wide-workspace .repertoire-review-layout {
+    grid-template-columns: minmax(19rem, 28%) minmax(0, 1fr);
+    gap: 1.5rem;
+  }
+}

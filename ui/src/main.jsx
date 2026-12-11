@@ -289,8 +289,11 @@ function App({ privateAccess }) {
     setOpeningEdit(target);
     setPage("Study");
   }
+  const wideWorkspace = page === "Games" || (page === "Openings" &&
+    ["Browse", "Opening Patterns", "Gaps", "Review similar positions"].includes(openingTab));
   return <PieceGlideContext value={pieceGlide.duration}>
-  <div onPointerDownCapture={sounds.unlock} onPointerUpCapture={sounds.unlock} onKeyDownCapture={sounds.unlock}>
+  <div className={wideWorkspace ? "wide-workspace" : undefined}
+    onPointerDownCapture={sounds.unlock} onPointerUpCapture={sounds.unlock} onKeyDownCapture={sounds.unlock}>
     <header className="app-header" onKeyDown={event => {
       if (navigationOpen && event.key === "Escape") closeNavigation();
     }} onBlur={event => {

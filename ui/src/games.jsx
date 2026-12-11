@@ -388,7 +388,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     <button onClick={onOpeningPatterns}>Opening Patterns</button>
     {visibleGame && noteAddress?.game === game.id && noteAddress.dataset === game.dataset &&
       <PositionNote address={noteAddress} onClose={() => setNoteAddress(null)} />}
-    <div className="split">
+    <div className={visibleGame ? "split" : "split games-archive-only"}>
       <div>{visibleGame && <>
         {!desktop && <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>}
         <Replay sounds={sounds} route={reviewRoute} color={game.learner_color} ply={ply} onPly={setPly}
