@@ -1022,7 +1022,7 @@ mod tests {
                     if ordinal == 0 {
                         let receipt: Value = post(save_endpoint, save.clone()).await?.error_for_status()?.json().await?;
                         assert_eq!(receipt["command"], save["command"]);
-                        accepted = Some((save, receipt));
+                        accepted = Some((save.clone(), receipt));
                     }
                     if ordinal <= 1 {
                         post("exclusions", json!({
