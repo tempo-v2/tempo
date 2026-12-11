@@ -269,6 +269,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::single_daily_statement_is_interrupted_within_its_lane_quantum
     check_boundary coverage::tests::predecessor_report_proves_only_its_original_dataset
     check_boundary coverage::priority::tests::actual_archive_encounters_change_order_and_share_exact_position_identity
+    check_boundary coverage::priority::tests::an_old_gap_cannot_use_a_surviving_line_with_a_later_authored_start
     check_boundary coverage::tests::old_report_preserves_commands_but_cannot_set_a_new_order
     check_boundary coverage::tests::apply_receipt_migration_preserves_count_and_rejects_inconsistent_sources
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots

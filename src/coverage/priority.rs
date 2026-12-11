@@ -48,6 +48,7 @@ fn basis(db: &Connection) -> Result<Basis> {
 
 struct Scope {
     scan: super::Scan,
+    anchor_line: String,
     revision: i64,
     name: String,
 }
@@ -60,14 +61,13 @@ fn scopes(db: &Connection, dataset: &str, stopped: &dyn Fn() -> bool) -> Result<
             ensure!(!stopped(), optional_read::Unavailable);
             let mut anchors = Vec::new();
             let complete =
-                catalog::visit_game_pattern_routes(db, &id, color, stopped, |mut route, start| {
-                    route.moves.truncate(start);
+                catalog::visit_coverage_anchors(db, &id, color, stopped, |line, route| {
                     let board = chess::board_at(&route, route.moves.len())?;
                     if board.fullmoves().get() < HORIZON
                         || board.fullmoves().get() == HORIZON
                             && chess::color_name(board.turn()) == color
                     {
-                        anchors.push(route);
+                        anchors.push((line, route));
                     }
                     Ok(())
                 })?;
@@ -75,18 +75,19 @@ fn scopes(db: &Connection, dataset: &str, stopped: &dyn Fn() -> bool) -> Result<
                 complete,
                 "Repertoire exceeds the priority scope input limit"
             );
-            anchors.sort_by(|a, b| {
+            anchors.sort_by(|(a_line, a), (b_line, b)| {
                 a.moves
                     .len()
                     .cmp(&b.moves.len())
                     .then(a.fen.cmp(&b.fen))
                     .then(a.moves.cmp(&b.moves))
+                    .then(a_line.cmp(b_line))
             });
-            let mut roots: Vec<Route> = Vec::new();
-            for route in anchors {
+            let mut roots: Vec<(String, Route)> = Vec::new();
+            for (line, route) in anchors {
                 if roots
                     .iter()
-                    .any(|root| root.fen == route.fen && route.moves.starts_with(&root.moves))
+                    .any(|(_, root)| root.fen == route.fen && route.moves.starts_with(&root.moves))
                 {
                     continue;
                 }
@@ -94,13 +95,14 @@ fn scopes(db: &Connection, dataset: &str, stopped: &dyn Fn() -> bool) -> Result<
                     result.len() + roots.len() < MAX_SCOPES,
                     "Too many active opening scopes"
                 );
-                roots.push(route);
+                roots.push((line, route));
             }
             let revision = super::revision(db, &id)?;
             let name = catalog::repertoire_label(db, &id, color)?.unwrap_or_default();
-            for route in roots {
+            for (anchor_line, route) in roots {
                 result.push(Scope {
                     revision,
+                    anchor_line,
                     name: name.clone(),
                     scan: super::Scan {
                         repertoire: id.clone(),
@@ -278,6 +280,7 @@ impl GameCounts {
 pub(super) fn scope_gaps(
     scan: &super::Scan,
     scope: &str,
+    anchor_line: &str,
     reply_revision: i64,
     forecast: Option<&super::Forecast>,
     games: Option<GameCounts>,
@@ -315,6 +318,7 @@ pub(super) fn scope_gaps(
                 scope: scope.into(),
                 reply_revision,
                 anchor_plies: scan.route.moves.len(),
+                anchor_line: anchor_line.into(),
                 maia: prediction
                     .map(|(_, probability)| *probability)
                     .or_else(|| complete_forecast.then_some(0.0)),
@@ -344,6 +348,7 @@ pub(super) struct ScopeGap {
     pub scope: String,
     pub reply_revision: i64,
     pub anchor_plies: usize,
+    pub anchor_line: String,
     pub lead_in: Route,
     pub maia: Option<f64>,
     pub games: GameEvidence,
@@ -368,6 +373,8 @@ pub(super) struct Owner {
     repertoire: String,
     reply_revision: i64,
     anchor_plies: usize,
+    #[serde(default)]
+    anchor_line: String,
     lead_in: Route,
 }
 
@@ -451,6 +458,7 @@ async fn prepare(path: PathBuf, writer: writer::Writer, expected_dataset: String
         gaps.extend(scope_gaps(
             &scope.scan,
             &id,
+            &scope.anchor_line,
             scope.revision,
             forecast.as_ref(),
             games,
@@ -546,10 +554,11 @@ pub(crate) fn selected(
         .ok_or(catalog::Stale)?;
     let revision = super::revision(db, repertoire)?;
     ensure!(
-        crate::opening_browser::has_authored_prefix(
+        catalog::has_coverage_anchor(
             db,
             repertoire,
             &row.color,
+            &owner.anchor_line,
             &owner.lead_in,
             owner.anchor_plies,
         )?,
@@ -801,6 +810,7 @@ pub(super) fn rank(scopes: Vec<ScopeGap>) -> Result<Vec<RankedGap>> {
                     repertoire: scope.repertoire,
                     reply_revision: scope.reply_revision,
                     anchor_plies: scope.anchor_plies,
+                    anchor_line: scope.anchor_line,
                     lead_in: scope.lead_in,
                 });
             }
@@ -896,7 +906,14 @@ mod tests {
                 Instant::now() + Duration::from_secs(10),
                 &shutdown,
             )?;
-            let mut scopes = scope_gaps(&scan, "italian", revision, Some(&forecast), Some(games))?;
+            let mut scopes = scope_gaps(
+                &scan,
+                "italian",
+                &repertoire,
+                revision,
+                Some(&forecast),
+                Some(games),
+            )?;
             let mut second = scan.clone();
             second.repertoire = "other owner".into();
             let shared = game_counts(
@@ -909,6 +926,7 @@ mod tests {
             scopes.extend(scope_gaps(
                 &second,
                 "other",
+                &repertoire,
                 revision,
                 Some(&forecast),
                 Some(shared),
@@ -938,6 +956,62 @@ mod tests {
         c.execute("UPDATE games SET white='New label', source_url='https://example.invalid' WHERE ordinal=1", [])?;
         assert_eq!(games::coverage_archive_revision(&c)?, revision);
         assert_eq!(run()?[0].position, weaker_id);
+        Ok(())
+    }
+
+    #[test]
+    fn an_old_gap_cannot_use_a_surviving_line_with_a_later_authored_start() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Database::init(&root.path().join("anchor.sqlite"))?;
+        let original = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "From the start".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3")?.main,
+            },
+            None,
+        )?;
+        let later = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "After e5".into(),
+                color: "white".into(),
+                start_at: 2,
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bb5")?.main,
+            },
+            Some(&original),
+        )?;
+        let route = chess::parse_gap_pgn("1. e4 c5")?.main;
+        let position = chess::position_id(&chess::board_at(&route, 2)?);
+        let mut rows = rank(vec![ScopeGap {
+            position,
+            repertoire: original.clone(),
+            color: "white".into(),
+            scope: "original".into(),
+            reply_revision: super::super::revision(&db, &original)?,
+            anchor_plies: 0,
+            anchor_line: original.clone(),
+            lead_in: route,
+            maia: Some(0.12),
+            games: GameEvidence::Unavailable,
+        }])?;
+        db.execute(
+            "INSERT INTO priority_gap_row VALUES('snapshot',0,?1)",
+            [serde_json::to_string(&rows.remove(0))?],
+        )?;
+        assert!(selected(&db, "snapshot", 0, &original).is_ok());
+        db.execute("UPDATE openings SET archived=1 WHERE id=?1", [&original])?;
+        assert!(catalog::has_coverage_anchor(
+            &db,
+            &original,
+            "white",
+            &later,
+            &chess::parse_gap_pgn("1. e4 e5")?.main,
+            2
+        )?);
+        assert!(selected(&db, "snapshot", 0, &original).is_err());
         Ok(())
     }
 }
