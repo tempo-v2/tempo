@@ -1211,3 +1211,191 @@ fn opening_pattern_feed_counts_only_accepted_graded_plays() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn authoring_disclosure_reads_only_addressed_opening_facts() -> Result<()> {
+    use crate::study::ActivityAddress;
+    use axum::extract::{FromRef, State};
+
+    let fixture = tempfile::tempdir()?;
+    let path = fixture.path().join("opening-disclosure.sqlite");
+    let mut db = crate::Database::init(&path)?;
+    let dataset = db::dataset(&db)?;
+    let now = chrono::Utc::now().timestamp();
+    let route = chess::Route {
+        fen: "".into(),
+        moves: GP.map(str::to_owned).to_vec(),
+    };
+    let repertoire = catalog::save_opening(
+        &db,
+        &catalog::OpeningInput {
+            name: "Italian".into(),
+            color: "white".into(),
+            route: route.clone(),
+            start_at: 0,
+        },
+        None,
+    )?;
+    let (line, encoded): (String, String) = db.query_row(
+        "SELECT id,route FROM active_opening_routes WHERE repertoire_id=?1",
+        [&repertoire],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let position =
+        |ply| -> Result<String> { Ok(chess::position_id(&chess::board_at(&route, ply)?)) };
+    let card = |ply| -> Result<String> {
+        Ok(db.query_row(
+            "SELECT id FROM active_opening_position WHERE repertoire_id=?1 AND position_id=?2",
+            (&repertoire, position(ply)?),
+            |row| row.get(0),
+        )?)
+    };
+    let (prefix, first, last) = (card(0)?, card(4)?, card(6)?);
+    db.execute(
+        "INSERT INTO learning VALUES(?1,3.0,5.0,?2,?2)",
+        (&prefix, now),
+    )?;
+    let tx = db.transaction_with_behavior(Immediate)?;
+    let issued = serde_json::to_value(start_pass(
+        &tx,
+        &first,
+        1,
+        now,
+        Some(PassContent {
+            line,
+            version: chess::id(&[&encoded]),
+            route: serde_json::from_str(&encoded)?,
+            targets: vec![(4, first.clone()), (6, last)],
+        }),
+    )?)?;
+    tx.commit()?;
+    assert_eq!(issued["opening"]["role"], "recall");
+    let id = issued["opening"]["run"].as_i64().unwrap();
+    let expected = Some((
+        ActivityAddress::Opening {
+            run: id,
+            revision: 0,
+        },
+        vec![position(4)?, position(6)?, position(0)?],
+    ));
+    assert_eq!(
+        crate::study_disclosure::blind_positions(&db, now)?,
+        expected
+    );
+    db.execute(
+        "UPDATE opening_session_run
+         SET exercise=json_set(exercise,'$.repertoire_retries',json('[1]'),
+             '$.context_version',json('{}'), '$.content[0].answers',json('false'),
+             '$.steps[1].movement',json('{}')),
+             state=json_set(state,'$.feedback',json('[1]'), '$.repertoire_nudge',json('{}'))
+         WHERE id=?1",
+        [id],
+    )?;
+
+    db.flush_prepared_statement_cache();
+    db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        AuthAction::Select
+        | AuthAction::Read {
+            table_name: "opening_session_current",
+            column_name: "" | "singleton" | "run",
+            ..
+        }
+        | AuthAction::Read {
+            table_name: "opening_session_run",
+            column_name: "id" | "day" | "state" | "exercise",
+            ..
+        }
+        | AuthAction::Read {
+            table_name: "json_each",
+            column_name: "key" | "value" | "type",
+            ..
+        }
+        | AuthAction::Function {
+            function_name:
+                "json_extract" | "json_quote" | "json_type" | "json_array_length" | "octet_length",
+        } => Authorization::Allow,
+        _ => {
+            eprintln!("Opening disclosure attempted an unrelated SQLite capability: {event:?}");
+            Authorization::Deny
+        }
+    }));
+    let before = db.total_changes();
+    let projected = crate::study_disclosure::blind_positions(&db, now);
+    db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    assert_eq!(
+        projected?, expected,
+        "unrelated retained data cannot gate opening disclosure"
+    );
+    assert_eq!(db.total_changes(), before);
+
+    let writer = crate::writer::Writer::start(crate::Database::open(&path)?, None)?;
+    let app = std::sync::Arc::new(crate::Runtime::new(path, writer, None));
+    let browse = async |ply: usize| -> Result<Value> {
+        let reply = crate::http_analysis::opening_book(
+            State(FromRef::from_ref(&app)),
+            axum::Json(serde_json::from_value(json!({
+                "dataset":dataset,"book":{"id":repertoire,"color":"white"},"moves":&GP[..ply],
+            }))?),
+        )
+        .await
+        .map_err(|error| error.0)?;
+        Ok(serde_json::from_slice(
+            &axum::body::to_bytes(reply.into_body(), 64 * 1024).await?,
+        )?)
+    };
+    assert_eq!(browse(4).await?["replies_withheld"], true);
+    db.execute(
+        "UPDATE opening_session_run
+         SET state=json_set(state,'$.index',2,'$.revision',7,'$.role','teach') WHERE id=?1",
+        [id],
+    )?;
+    assert_eq!(
+        crate::study_disclosure::blind_positions(&db, now)?,
+        Some((
+            ActivityAddress::Opening {
+                run: id,
+                revision: 7
+            },
+            vec![position(6)?]
+        ))
+    );
+    assert_eq!(browse(4).await?["books"][0]["next"], json!(["f1c4"]));
+    assert_eq!(browse(6).await?["replies_withheld"], true);
+
+    db.execute("UPDATE opening_session_run SET exercise=json_set(exercise,'$.content[3]',NULL) WHERE id=?1", [id])?;
+    assert!(
+        crate::study_disclosure::blind_positions(&db, now)
+            .unwrap_err()
+            .is::<ContextUnavailable>(),
+        "a missing future target is unavailable rather than exposed"
+    );
+    assert_eq!(
+        crate::study_disclosure::blind_positions(&db, now + 172_800)?,
+        None
+    );
+    db.execute(
+        "UPDATE opening_session_run SET state=json_set(state,'$.index',9999) WHERE id=?1",
+        [id],
+    )?;
+    assert!(
+        crate::study_disclosure::blind_positions(&db, now)
+            .unwrap_err()
+            .is::<ContextUnavailable>()
+    );
+    db.execute("UPDATE opening_session_run SET state=json_set(state,'$.phase','closed','$.role',json('{}')) WHERE id=?1", [id])?;
+    db.flush_prepared_statement_cache();
+    db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+        AuthAction::Read {
+            table_name: "opening_session_run",
+            column_name: "exercise",
+            ..
+        } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    assert_eq!(
+        crate::study_disclosure::blind_positions(&db, now)?,
+        None,
+        "terminal Study never reads exercise content"
+    );
+    Ok(())
+}

@@ -800,15 +800,15 @@ pub(crate) fn blind_positions(
     )?;
     let mut current = current.query([learning::day_at(now)?])?;
     let Some(row) = current.next()? else { return Ok(None) };
-    let id: i64 = row.get(0)?;
-    let revision: i64 = row.get(1).context(ContextUnavailable)?;
-    let index: usize = row.get(2).context(ContextUnavailable)?;
     let phase: Phase = serde_json::from_str(row.get_ref(3)?.as_str()?).context(ContextUnavailable)?;
-    let role: Option<Role> =
-        serde_json::from_str(row.get_ref(4)?.as_str()?).context(ContextUnavailable)?;
     if matches!(phase, Phase::Changed | Phase::Closed | Phase::Complete) {
         return Ok(None);
     }
+    let id: i64 = row.get(0)?;
+    let revision: i64 = row.get(1).context(ContextUnavailable)?;
+    let index: usize = row.get(2).context(ContextUnavailable)?;
+    let role: Option<Role> =
+        serde_json::from_str(row.get_ref(4)?.as_str()?).context(ContextUnavailable)?;
     let current_shown = matches!(phase, Phase::Correction | Phase::Accepted)
         || phase == Phase::Prompt && role == Some(Role::Teach);
     let prefix_recall = phase == Phase::Prompt && role == Some(Role::Recall);
