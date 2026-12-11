@@ -113,6 +113,8 @@ async function mountPriorityGaps(t, { list, preview, save, analysis = {} }) {
 
 const previewResult = { command: "accepted-command", new_replies: 1, conflicts: [] };
 const saveReceipt = { command: "accepted-command", lines: ["saved-line"] };
+const scopedStorage = "tempo-lean-gap-draft-v1:profile";
+const priorityStorage = scopedStorage + ".priority";
 
 test("the board uses the similarity owner's distance limit and requests complete rated results separately", async t => {
   let similarityRequest;
@@ -202,7 +204,7 @@ test("hiding clears the disclosed routes and cancels optional deliveries while a
   let previewSignal;
   let saveSignal;
   let previews = 0;
-  const storage = "tempo-lean-gap-draft-v1:profile";
+  const storage = priorityStorage;
   const screen = await mountPriorityGaps(t, {
     list: (fixture, url, signal) => {
       if (url.searchParams.has("offset")) {
@@ -221,7 +223,7 @@ test("hiding clears the disclosed routes and cancels optional deliveries while a
     },
   });
   const retainedDraft = JSON.stringify({ dataset: "profile", report: "scoped-report" });
-  screen.journal.set(storage, retainedDraft);
+  screen.journal.set(scopedStorage, retainedDraft);
   await screen.click(/^Show more gaps$/);
   assert.equal(appendSignal.aborted, false);
   await screen.visibility(true);
@@ -255,8 +257,33 @@ test("hiding clears the disclosed routes and cancels optional deliveries while a
   await act(async () => save.resolve(saveReceipt));
   assert.equal(screen.journal.has(storage + ".save"), false);
   assert.equal(JSON.parse(screen.journal.get(storage + ".saved")).command, saveReceipt.command);
-  assert.equal(screen.journal.get(storage), retainedDraft);
+  assert.equal(screen.journal.get(scopedStorage), retainedDraft);
   assert.equal(screen.document.querySelector(".lichess-analysis-link"), null);
+});
+
+test("a withheld Priority save conceals the board and preserves the exact command for retry", async t => {
+  const sent = [];
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    preview: () => Response.json(previewResult),
+    save: request => {
+      sent.push(request.body);
+      return sent.length > 1 ? Response.json(saveReceipt) : Response.json({
+        code: "opening_answer_withheld", error: "This reply is hidden during Study.",
+      }, { status: 409 });
+    },
+  });
+  const scopedCommand = JSON.stringify({ dataset: "profile", command: "unrelated", draft: { report: "scoped" } });
+  screen.journal.set(scopedStorage + ".save", scopedCommand);
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  assert.equal(screen.journal.get(priorityStorage + ".save"), sent[0]);
+  assert.equal(screen.document.querySelector(".lichess-analysis-link"), null);
+  await screen.click(/^Retry same save$/);
+  assert.deepEqual(sent, [sent[0], sent[0]]);
+  assert.equal(screen.journal.has(priorityStorage + ".save"), false);
+  assert.equal(screen.journal.get(scopedStorage + ".save"), scopedCommand);
 });
 
 test("a newly prepared generation can show a previously saved position and owner again", async t => {

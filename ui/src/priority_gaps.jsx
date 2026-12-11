@@ -54,7 +54,7 @@ function PriorityGaps({ dataset, onSettings }) {
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const [appending, setAppending] = useState(false);
-  const storage = storageFor(dataset);
+  const storage = storageFor(dataset) + ".priority";
   const [pending, setPending] = useState(() => stored(storage + ".save"));
   const latest = useRef(null);
   const mounted = useRef(false);
@@ -217,10 +217,9 @@ function PriorityGaps({ dataset, onSettings }) {
     try {
       receipt = await commandAttempt("coverage/save", command, AUTHORING_ATTEMPT_MS);
     } catch (error) {
-      if (["stale_gap", "opening_reply_conflict", "opening_answer_withheld"].includes(error.code)) {
+      if (["stale_gap", "opening_reply_conflict"].includes(error.code)) {
         await settleCommand(storage, "save", command);
-        if (mounted.current && revision === authorization.current && current &&
-            error.code !== "opening_answer_withheld") next(current);
+        if (mounted.current && revision === authorization.current && current) next(current);
       }
       throw error;
     }
@@ -283,15 +282,13 @@ function PriorityGaps({ dataset, onSettings }) {
   }
 
   const names = new Map(view?.summary?.map(scope => [scope.repertoire, scope.name]));
-  const pendingPriority = pending?.draft.priority_repertoire;
   return <>
     <h2>Priority gaps</h2>
     {error && <p role="alert">{error}</p>}
-    {pendingPriority && <button type="button" disabled={busy} onClick={() => saveAction(() => pending,
+    {pending && <button type="button" disabled={busy} onClick={() => saveAction(() => pending,
       active?.snapshot.generation === pending.draft.report && active.index === pending.draft.gap ? active : null)}>
       Retry same save
     </button>}
-    {pending && !pendingPriority && <p>Open Scan a repertoire to recover your pending save.</p>}
     {active ? <>
       <nav aria-label="Gap navigation" className="opening-browser-actions">
         <button type="button" disabled={busy || appending} onClick={returnToList}>Back to list</button>
