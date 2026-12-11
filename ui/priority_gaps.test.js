@@ -8,13 +8,21 @@ import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
-test("mounted priority gaps selects one owner and advances on the original save receipt", async t => {
+function deferred() {
+  let resolve;
+  const response = new Promise(done => { resolve = done; });
+  return { response, resolve: value => resolve(Response.json(value)) };
+}
+
+async function mountPriorityGaps(t, { list, preview, save }) {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: dir, entryPoints: ["src/priority_gaps.jsx"], bundle: true, platform: "node",
     format: "cjs", external: ["react", "react-dom"], write: false,
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { get: () => hidden });
   const journal = new Map();
   const globals = {
     window, document, IS_REACT_ACT_ENVIRONMENT: true, HTMLElement: window.HTMLElement, Event: window.Event,
@@ -37,20 +45,18 @@ test("mounted priority gaps selects one owner and advances on the original save 
     owners: books.map(repertoire => ({ repertoire, lead_in: { fen, moves } })),
   });
   const fixture = {
-    status: "ready", dataset: "profile", generation: "current", disclosure_basis: "private-basis", total: 2,
+    status: "ready", dataset: "profile", generation: "current", disclosure_basis: "private-basis", input_version: 1, total: 2,
     gaps: [gap("sicilian", ["e2e4", "c7c5"], ["a", "b"]), gap("queen", ["d2d4", "d7d5"], ["b"])],
     summary: [{ repertoire: "a", name: "Italian" }, { repertoire: "b", name: "My White book" }],
   };
-  const saves = [];
   const inspected = [];
-  let preview;
   t.mock.method(globalThis, "fetch", async (path, request) => {
     const url = new URL(path, "https://tempo.test");
     const body = request?.body && JSON.parse(request.body);
     const reply = value => Response.json(value);
     switch (url.pathname) {
       case "/api/context": return reply({ dataset: "profile" });
-      case "/api/coverage/priority": return reply(body ? { status: "preparing" } : fixture);
+      case "/api/coverage/priority": return body ? reply({ status: "preparing" }) : list(fixture, url, request.signal);
       case "/api/coverage/priority/gap": {
         const index = Number(url.searchParams.get("ordinal"));
         const repertoire = url.searchParams.get("repertoire");
@@ -65,50 +71,180 @@ test("mounted priority gaps selects one owner and advances on the original save 
       case "/api/openings/maia": return reply({ kind: "ready", probabilities: {} });
       case "/api/openings/explorer": return reply({ kind: "needs_token" });
       case "/masters": return reply({ moves: [{ uci: "g1f3", white: 50, draws: 20, black: 30 }] });
-      case "/api/coverage/preview":
-        preview = body;
-        return reply({ command: "accepted-command", new_replies: 1, conflicts: [] });
-      case "/api/coverage/save":
-        saves.push(request.body);
-        return saves.length === 1 ? Response.json({ error: "Response lost" }, { status: 503 })
-          : reply({ command: "accepted-command", lines: ["saved-line"] });
+      case "/api/coverage/preview": return preview(body, request.signal);
+      case "/api/coverage/save": return save(request);
       default: throw new Error("Unexpected request " + url);
     }
   });
   const button = pattern => [...document.querySelectorAll("button")].find(item => pattern.test(item.textContent.trim()));
-  const waitFor = async pattern => {
-    for (let attempt = 0; attempt < 80; attempt++) {
-      if (button(pattern)) return button(pattern);
+  const until = async (check, description) => {
+    for (let attempt = 0; attempt < 180; attempt++) {
+      const result = check();
+      if (result) return result;
       await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
     }
-    assert.fail("Missing button " + pattern + " in " + document.body.textContent);
+    assert.fail("Missing " + description + " in " + document.body.textContent);
   };
-  try {
-    await act(async () => root.render(createElement(module.exports.OpeningGaps)));
-    assert.match(document.body.textContent, /Games 2 of 4/);
-    await act(async () => button(/^e4 c5$/).click());
-    const chosen = await waitFor(/^Confirm Nf3 and next$/);
-    assert.equal(chosen.disabled, true);
-    await act(async () => {
-      const select = document.querySelector("select");
-      select.querySelector('[value="b"]').selected = true;
-      select.dispatchEvent(new window.Event("change", { bubbles: true }));
-    });
-    const confirm = await waitFor(/^Confirm Nf3 and next$/);
-    await act(async () => confirm.click());
-    assert.equal(preview.priority_repertoire, "b");
-    assert.match(preview.pgn, /e4 c5 2. Nf3/);
-    assert.equal(saves.length, 1);
-    await act(async () => button(/^Retry same save$/).click());
-    assert.equal(saves.length, 2);
-    assert.equal(saves[0], saves[1]);
-    assert.deepEqual(inspected.at(-1), [1, "b"]);
-    assert.match(document.body.textContent, /Back to list/);
-  } finally {
+  const waitFor = pattern => until(() => button(pattern), "button " + pattern);
+  const click = async pattern => {
+    const control = await waitFor(pattern);
+    await act(async () => control.click());
+  };
+  t.after(async () => {
     await act(async () => root.unmount());
     for (const key of Object.keys(globals)) {
       if (previous[key]) Object.defineProperty(globalThis, key, previous[key]);
       else delete globalThis[key];
     }
-  }
+  });
+  await act(async () => root.render(createElement(module.exports.OpeningGaps)));
+  return { button, click, document, fixture, inspected, journal, until, waitFor,
+    chooseOwner: repertoire => act(async () => {
+      const select = document.querySelector("select");
+      select.querySelector(`[value="${repertoire}"]`).selected = true;
+      select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    }),
+    visibility: value => act(async () => {
+      hidden = value;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    }),
+  };
+}
+
+const previewResult = { command: "accepted-command", new_replies: 1, conflicts: [] };
+const saveReceipt = { command: "accepted-command", lines: ["saved-line"] };
+
+test("an exact save receipt advances across a page while the routine first-page poll is in flight", async t => {
+  const poll = deferred();
+  const saves = [];
+  let firstPages = 0;
+  let pollSignal;
+  let previewed;
+  const appended = [];
+  const screen = await mountPriorityGaps(t, {
+    list: (fixture, url, signal) => {
+      const offset = url.searchParams.get("offset");
+      if (offset) {
+        appended.push([offset, url.searchParams.get("generation"), pollSignal.aborted]);
+        return Response.json({ ...fixture, gaps: fixture.gaps.slice(Number(offset)) });
+      }
+      if (++firstPages === 2) {
+        pollSignal = signal;
+        return poll.response;
+      }
+      return Response.json({ ...fixture, gaps: fixture.gaps.slice(0, 1) });
+    },
+    preview: body => {
+      previewed = body;
+      return Response.json(previewResult);
+    },
+    save: request => {
+      saves.push(request.body);
+      return saves.length === 1 ? Response.json({ error: "Response lost" }, { status: 503 }) : Response.json(saveReceipt);
+    },
+  });
+  assert.match(screen.document.body.textContent, /Games 2 of 4/);
+  await screen.click(/^e4 c5$/);
+  assert.match(screen.document.body.textContent, /Gap 1 of 2/);
+  assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, true);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  assert.equal(previewed.priority_repertoire, "b");
+  assert.match(previewed.pgn, /e4 c5 2. Nf3/);
+  assert.equal(saves.length, 1);
+  await screen.until(() => pollSignal, "routine first-page poll");
+  assert.equal(pollSignal.aborted, false);
+  await screen.click(/^Retry same save$/);
+  assert.equal(saves.length, 2);
+  assert.equal(saves[0], saves[1]);
+  assert.deepEqual(appended, [["1", "current", true]]);
+  assert.deepEqual(screen.inspected.at(-1), [1, "b"]);
+  assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+  await act(async () => poll.resolve({ ...screen.fixture, disclosure_basis: "obsolete" }));
+  assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+});
+
+test("hiding clears the disclosed routes and cancels optional deliveries while a journaled save settles", async t => {
+  const append = deferred();
+  const preview = deferred();
+  const save = deferred();
+  let appendSignal;
+  let previewSignal;
+  let saveSignal;
+  let previews = 0;
+  const storage = "tempo-lean-gap-draft-v1:profile";
+  const screen = await mountPriorityGaps(t, {
+    list: (fixture, url, signal) => {
+      if (url.searchParams.has("offset")) {
+        appendSignal = signal;
+        return append.response;
+      }
+      return Response.json({ ...fixture, gaps: fixture.gaps.slice(0, 1) });
+    },
+    preview: (_body, signal) => {
+      previewSignal = signal;
+      return ++previews === 1 ? preview.response : Response.json(previewResult);
+    },
+    save: request => {
+      saveSignal = request.signal;
+      return save.response;
+    },
+  });
+  const retainedDraft = JSON.stringify({ dataset: "profile", report: "scoped-report" });
+  screen.journal.set(storage, retainedDraft);
+  await screen.click(/^Show more gaps$/);
+  assert.equal(appendSignal.aborted, false);
+  await screen.visibility(true);
+  assert.equal(appendSignal.aborted, true);
+  assert.equal(screen.button(/^e4 c5$/), undefined);
+  await act(async () => append.resolve({ ...screen.fixture, gaps: screen.fixture.gaps.slice(1) }));
+  assert.equal(screen.button(/^d4 d5$/), undefined);
+
+  await screen.visibility(false);
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  assert.ok(screen.document.querySelector(".lichess-analysis-link"));
+  assert.equal(previewSignal.aborted, false);
+  await screen.visibility(true);
+  assert.equal(previewSignal.aborted, true);
+  assert.equal(screen.button(/^Back to list$/), undefined);
+  assert.equal(screen.document.querySelector(".lichess-analysis-link"), null);
+  await act(async () => preview.resolve(previewResult));
+  assert.equal(saveSignal, undefined);
+  assert.equal(screen.journal.has(storage + ".save"), false);
+
+  await screen.visibility(false);
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  assert.equal(JSON.parse(screen.journal.get(storage + ".save")).command, saveReceipt.command);
+  await screen.visibility(true);
+  assert.equal(saveSignal.aborted, false);
+  assert.equal(JSON.parse(screen.journal.get(storage + ".save")).command, saveReceipt.command);
+  await act(async () => save.resolve(saveReceipt));
+  assert.equal(screen.journal.has(storage + ".save"), false);
+  assert.equal(JSON.parse(screen.journal.get(storage + ".saved")).command, saveReceipt.command);
+  assert.equal(screen.journal.get(storage), retainedDraft);
+  assert.equal(screen.document.querySelector(".lichess-analysis-link"), null);
+});
+
+test("a newly prepared generation can show a previously saved position and owner again", async t => {
+  let generation = "current";
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json({ ...fixture, generation, total: 1,
+      gaps: [{ ...fixture.gaps[0], owners: fixture.gaps[0].owners.slice(1) }] }),
+    preview: () => Response.json(previewResult),
+    save: () => Response.json(saveReceipt),
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.waitFor(/^Refresh priorities$/);
+  assert.equal(screen.button(/^e4 c5$/), undefined);
+
+  generation = "reopened";
+  await screen.click(/^Refresh priorities$/);
+  await screen.click(/^e4 c5$/);
+  assert.match(screen.document.body.textContent, /Gap 1 of 1/);
+  assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, false);
 });

@@ -49,7 +49,7 @@ function PriorityGaps({ dataset, onSettings }) {
   const [view, setView] = useState(null);
   const [active, setActive] = useState(null);
   const [owner, setOwner] = useState("");
-  const [closed, setClosed] = useState({});
+  const [closed, setClosed] = useState(null);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -60,7 +60,7 @@ function PriorityGaps({ dataset, onSettings }) {
   const mounted = useRef(false);
   const preview = useRef(null);
   const append = useRef(null);
-  const initialPage = useRef(false);
+  const initialPage = useRef(null);
   const authorization = useRef(0);
   useEffect(() => {
     const sync = () => setPending(stored(storage + ".save"));
@@ -83,11 +83,22 @@ function PriorityGaps({ dataset, onSettings }) {
   }
   function invalidate() {
     authorization.current += 1;
+    initialPage.current?.abort();
     append.current?.abort();
     returnToList();
     latest.current = null;
     setView(null);
   }
+  useEffect(() => {
+    function hide() {
+      if (!document.hidden) return;
+      invalidate();
+      setError("");
+    }
+    document.addEventListener("visibilitychange", hide);
+    return () => document.removeEventListener("visibilitychange", hide);
+  }, []);
+
   function adopt(next) {
     const prior = latest.current;
     if (next.dataset !== dataset) throw new Error("The Tempo profile changed.");
@@ -105,30 +116,41 @@ function PriorityGaps({ dataset, onSettings }) {
     return visibleRead(async signal => {
       if (append.current) return;
       const revision = authorization.current;
-      initialPage.current = true;
+      const request = new AbortController();
+      const pageSignal = AbortSignal.any([signal, request.signal]);
+      initialPage.current = request;
       try {
-        const page = await readViewWithRetry(endpoint + "?" + new URLSearchParams({ dataset }), signal);
-        if (signal.aborted || revision !== authorization.current) return;
+        const page = await readViewWithRetry(endpoint + "?" + new URLSearchParams({ dataset }), pageSignal);
+        if (initialPage.current === request) initialPage.current = null;
+        if (pageSignal.aborted || revision !== authorization.current) return;
         adopt(page);
+        const adopted = authorization.current;
         if (admitted !== page.input_version && !page.refreshing &&
             (refresh || page.stale || page.status === "unavailable")) {
           admitted = page.input_version;
-          await disposableAttempt(endpoint, { dataset }, signal, 2500);
+          try {
+            await disposableAttempt(endpoint, { dataset }, signal, 2500);
+          } catch (error) {
+            if (!signal.aborted && adopted === authorization.current) setError(error.message);
+          }
         }
       } catch (error) {
-        if (!signal.aborted) { invalidate(); setError(error.message); }
+        if (!pageSignal.aborted && revision === authorization.current) { invalidate(); setError(error.message); }
       } finally {
-        initialPage.current = false;
+        if (initialPage.current === request) initialPage.current = null;
       }
     }, 1800, { refreshOnReturn: true });
   }, [dataset, refresh]);
 
-  const openOwners = (row, settled = closed) =>
-    row?.owners?.filter(entry => !settled[row.position]?.includes(entry.repertoire)) ?? [];
+  function openOwners(snapshot, row, settled = closed) {
+    const saved = settled?.generation === snapshot.generation ? settled.rows[row.position] : undefined;
+    return row.owners?.filter(entry => !saved?.includes(entry.repertoire)) ?? [];
+  }
 
   function open(snapshot, index, settled = closed) {
+    if (document.hidden || latest.current?.disclosure_basis !== snapshot.disclosure_basis) return;
     const row = snapshot.gaps[index];
-    const options = openOwners(row, settled);
+    const options = openOwners(snapshot, row, settled);
     if (!options.length) return;
     preview.current?.abort();
     setError("");
@@ -136,8 +158,9 @@ function PriorityGaps({ dataset, onSettings }) {
     setOwner(options.length === 1 ? options[0].repertoire : "");
   }
   function next(current, direction = 1, settled = closed) {
+    if (document.hidden || append.current) return;
     for (let index = current.index + direction; index >= 0 && index < current.snapshot.gaps.length; index += direction) {
-      if (openOwners(current.snapshot.gaps[index], settled).length) {
+      if (openOwners(current.snapshot, current.snapshot.gaps[index], settled).length) {
         open(current.snapshot, index, settled);
         return;
       }
@@ -149,7 +172,9 @@ function PriorityGaps({ dataset, onSettings }) {
       if (currentView.gaps.length > first) {
         return next({ ...current, snapshot: currentView }, direction, settled);
       }
+      const revision = authorization.current;
       void more(currentView).then(page => {
+        if (revision !== authorization.current || document.hidden) return;
         if (page) next({ ...current, snapshot: page, index: first - 1 }, direction, settled);
         else returnToList();
       });
@@ -159,9 +184,11 @@ function PriorityGaps({ dataset, onSettings }) {
   }
 
   async function more(snapshot = view) {
-    if (!snapshot?.gaps || append.current || initialPage.current) return null;
+    if (!snapshot?.gaps || append.current || document.hidden) return null;
     const request = new AbortController();
     append.current = request;
+    // A requested continuation takes precedence over the periodic first page.
+    initialPage.current?.abort();
     setAppending(true);
     try {
       const query = new URLSearchParams({ dataset, generation: snapshot.generation, offset: snapshot.gaps.length });
@@ -184,7 +211,7 @@ function PriorityGaps({ dataset, onSettings }) {
     }
   }
 
-  async function save(command, current) {
+  async function save(command, current, revision) {
     if (!await claimCommand(storage, "save", command)) return;
     let receipt;
     try {
@@ -192,8 +219,8 @@ function PriorityGaps({ dataset, onSettings }) {
     } catch (error) {
       if (["stale_gap", "opening_reply_conflict", "opening_answer_withheld"].includes(error.code)) {
         await settleCommand(storage, "save", command);
-        if (error.code === "opening_answer_withheld") invalidate();
-        else if (current) next(current);
+        if (mounted.current && revision === authorization.current && current &&
+            error.code !== "opening_answer_withheld") next(current);
       }
       throw error;
     }
@@ -203,25 +230,31 @@ function PriorityGaps({ dataset, onSettings }) {
     }
     const accepted = await settleCommand(storage, "save", command, { report: command.draft.report });
     if (!accepted || !mounted.current) return;
-    if (current && latest.current?.disclosure_basis === current.snapshot.disclosure_basis) {
+    if (current) {
       const key = current.row.position;
-      const settled = { ...closed, [key]: [...(closed[key] ?? []), command.draft.priority_repertoire] };
+      const generation = current.snapshot.generation;
+      const rows = closed?.generation === generation ? closed.rows : {};
+      const settled = { generation, rows: { ...rows, [key]: [...(rows[key] ?? []), command.draft.priority_repertoire] } };
       setClosed(settled);
-      next(current, 1, settled);
+      if (revision === authorization.current && !document.hidden &&
+          latest.current?.disclosure_basis === current.snapshot.disclosure_basis) next(current, 1, settled);
     }
     setRefresh(value => value + 1);
   }
 
   async function saveAction(getCommand, current) {
-    if (busy) return;
+    if (busy || document.hidden) return;
+    const revision = authorization.current;
     setBusy(true);
     setError("");
     try {
       const command = await getCommand();
-      if (command && mounted.current) await save(command, current);
+      if (command && mounted.current && revision === authorization.current) await save(command, current, revision);
     } catch (error) {
-      if (error.code === "opening_answer_withheld") invalidate();
-      if (mounted.current && error.name !== "AbortError") setError(error.message);
+      if (mounted.current && !document.hidden && revision === authorization.current && error.name !== "AbortError") {
+        if (error.code === "opening_answer_withheld") invalidate();
+        setError(error.message);
+      }
     } finally {
       if (mounted.current) setBusy(false);
     }
@@ -261,19 +294,20 @@ function PriorityGaps({ dataset, onSettings }) {
     {pending && !pendingPriority && <p>Open Scan a repertoire to recover your pending save.</p>}
     {active ? <>
       <nav aria-label="Gap navigation" className="opening-browser-actions">
-        <button type="button" disabled={busy} onClick={returnToList}>Back to list</button>
-        <button type="button" disabled={busy || active.index === 0} onClick={() => next(active, -1)}>Previous gap</button>
-        <button type="button" disabled={busy} onClick={() => next(active)}>Skip</button>
+        <button type="button" disabled={busy || appending} onClick={returnToList}>Back to list</button>
+        <button type="button" disabled={busy || appending || active.index === 0} onClick={() => next(active, -1)}>Previous gap</button>
+        <button type="button" disabled={busy || appending} onClick={() => next(active)}>Skip</button>
       </nav>
-      <label>Save to repertoire <select value={owner} disabled={busy || Boolean(pending)}
+      <p>Gap {active.index + 1} of {active.snapshot.total}</p>
+      <label>Save to repertoire <select value={owner} disabled={busy || appending || Boolean(pending)}
         onChange={event => setOwner(event.target.value)}>
         {!owner && <option value="">Choose repertoire</option>}
-        {openOwners(active.row).map(item => <option key={item.repertoire} value={item.repertoire}>
+        {openOwners(active.snapshot, active.row).map(item => <option key={item.repertoire} value={item.repertoire}>
           {names.get(item.repertoire) ?? item.repertoire}</option>)}
       </select></label>
       <AddressedBoard key={JSON.stringify([active.snapshot.generation, active.index, owner])}
         dataset={dataset} active={active} owner={owner} onSettings={onSettings} onConfirm={confirm}
-        onWithheld={invalidate} onStale={() => next(active)} busy={busy || Boolean(pending)} />
+        onWithheld={invalidate} onStale={() => next(active)} busy={busy || appending || Boolean(pending)} />
     </> : <>
       <p>Through move 10 · Games from the last 30 days</p>
       <button type="button" disabled={view?.refreshing || view?.status === "preparing"} onClick={() => setRefresh(n => n + 1)}>
@@ -293,7 +327,7 @@ function PriorityGaps({ dataset, onSettings }) {
       </details>}
       {view?.status === "ready" && !view.total && <p>No gaps in the available evidence.</p>}
       <ol>{view?.gaps?.map((row, index) => {
-        const owners = openOwners(row);
+        const owners = openOwners(view, row);
         if (row.withheld) return <li key={index}>Hidden during Study</li>;
         if (!owners.length) return null;
         const line = position(owners[0].lead_in).history().join(" ") || "Starting position";
