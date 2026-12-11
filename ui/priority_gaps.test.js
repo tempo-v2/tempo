@@ -14,7 +14,7 @@ function deferred() {
   return { response, resolve: value => resolve(Response.json(value)) };
 }
 
-async function mountPriorityGaps(t, { list, preview, save }) {
+async function mountPriorityGaps(t, { list, preview, save, analysis = {} }) {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: dir, entryPoints: ["src/priority_gaps.jsx"], bundle: true, platform: "node",
@@ -41,7 +41,7 @@ async function mountPriorityGaps(t, { list, preview, save }) {
   const root = createRoot(document.querySelector("main"));
   const fen = new Chess().fen();
   const gap = (position, moves, books) => ({
-    position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4,
+    position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4, ranking_repertoire: books[0],
     owners: books.map(repertoire => ({ repertoire, lead_in: { fen, moves } })),
   });
   const fixture = {
@@ -66,10 +66,10 @@ async function mountPriorityGaps(t, { list, preview, save }) {
           route: row.owners.find(owner => owner.repertoire === repertoire).lead_in,
           color: row.color, disclosure_basis: fixture.disclosure_basis });
       }
-      case "/api/openings/engine-moves": return reply({ status: "unavailable" });
-      case "/api/openings/similar-moves": return reply({ status: "ranked", moves: [] });
+      case "/api/openings/engine-moves": return reply(analysis.engine?.(body) ?? { status: "unavailable" });
+      case "/api/openings/similar-moves": return reply(analysis.similar?.(body) ?? { status: "ranked", moves: [] });
       case "/api/openings/maia": return reply({ kind: "ready", probabilities: {} });
-      case "/api/openings/explorer": return reply({ kind: "needs_token" });
+      case "/api/openings/explorer": return reply(analysis.rated?.(body) ?? { kind: "needs_token" });
       case "/masters": return reply({ moves: [{ uci: "g1f3", white: 50, draws: 20, black: 30 }] });
       case "/api/coverage/preview": return preview(body, request.signal);
       case "/api/coverage/save": return save(request);
@@ -113,6 +113,36 @@ async function mountPriorityGaps(t, { list, preview, save }) {
 
 const previewResult = { command: "accepted-command", new_replies: 1, conflicts: [] };
 const saveReceipt = { command: "accepted-command", lines: ["saved-line"] };
+
+test("the board uses the similarity owner's distance limit and requests complete rated results separately", async t => {
+  let similarityRequest;
+  let ratedRequest;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    analysis: {
+      engine: ({ fen }) => ({ status: "evaluated", lines: new Chess(fen).moves({ verbose: true })
+        .map(({ lan }) => ({ first_move: lan, score: { kind: "centipawns", white: lan === "d2d4" ? 40 : 20 } }))
+        .sort((a, b) => b.score.white - a.score.white) }),
+      similar: body => {
+        similarityRequest = body;
+        return { status: "ranked", nearby_distance: 7, moves: [{ first_move: "d2d4", distance: 8 }] };
+      },
+      rated: body => {
+        ratedRequest = body;
+        return { kind: "ready", complete: true, moves: [] };
+      },
+    },
+  });
+  assert.match(screen.document.body.textContent, /Ranked using Italian/);
+  await screen.click(/^e4 c5$/);
+  await screen.waitFor(/^Confirm Nf3 and next$/);
+  await screen.until(() => ratedRequest, "complete rated request");
+  assert.equal(similarityRequest.all_repertoires, true);
+  assert.equal(similarityRequest.all_moves, undefined);
+  assert.equal(ratedRequest.all_moves, true);
+  assert.equal(ratedRequest.all_repertoires, undefined);
+  assert.match(screen.document.body.textContent, /Most played move in Masters games/);
+});
 
 test("an exact save receipt advances across a page while the routine first-page poll is in flight", async t => {
   const poll = deferred();

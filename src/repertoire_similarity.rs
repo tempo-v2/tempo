@@ -544,6 +544,8 @@ pub(crate) enum BrowseReply {
         current: Option<crate::catalog::OpeningReplyTarget>,
         #[serde(skip_serializing_if = "Option::is_none")]
         nearby: Option<Vec<NearbyExample>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nearby_distance: Option<u32>,
     },
 }
 
@@ -643,7 +645,10 @@ impl BrowseRequest {
         } else {
             None
         };
-        Ok(BrowseReply::Evidence { analysis, coverage, current, nearby })
+        Ok(BrowseReply::Evidence {
+            analysis, coverage, current, nearby,
+            nearby_distance: self.all_repertoires.then_some(MAX_DISTANCE),
+        })
     }
 }
 

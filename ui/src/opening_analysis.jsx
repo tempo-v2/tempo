@@ -64,7 +64,7 @@ function stockfish(reply) {
 
 function similar(reply) {
   return reply.status === "ranked" && Array.isArray(reply.moves)
-    ? { kind: "ready", moves: reply.moves, coverage: reply.coverage }
+    ? { kind: "ready", moves: reply.moves, coverage: reply.coverage, nearbyDistance: reply.nearby_distance }
     : { kind: reply.status };
 }
 
@@ -106,7 +106,8 @@ function SourceStatus({ source, state, onSettings }) {
   }
 }
 
-export function useOpeningAnalysis({ game, route, book, dataset, staleSources, onScopedDatasetChanged, enabled, allRepertoires = false }) {
+export function useOpeningAnalysis({ game, route, book, dataset, staleSources, onScopedDatasetChanged,
+  enabled, allRepertoires = false, allRatedMoves = false }) {
   const fen = game.fen();
   const bookKey = book ? book.id + "/" + book.color : "";
   const routeKey = JSON.stringify([route.fen, route.moves]);
@@ -128,9 +129,9 @@ export function useOpeningAnalysis({ game, route, book, dataset, staleSources, o
       ...(allRepertoires ? { all_repertoires: true } : {}),
     }, 1500, signal).then(similar), signal));
   const human = useAnalysisSource(routeKey, enabled.maia && legal.size > 0, signal => analysisRead("openings/maia", route, 9000, signal));
-  const community = useAnalysisSource(JSON.stringify([dataset, fen, allRepertoires]), enabled.lichess && scopedReads && !ratedChanged,
+  const community = useAnalysisSource(JSON.stringify([dataset, fen, allRatedMoves]), enabled.lichess && scopedReads && !ratedChanged,
     signal => checkDataset("lichess", analysisRead("openings/explorer",
-      { dataset, fen, ...(allRepertoires ? { all_moves: true } : {}) }, 5500, signal), signal));
+      { dataset, fen, ...(allRatedMoves ? { all_moves: true } : {}) }, 5500, signal), signal));
   const masters = useAnalysisSource(fen, enabled.masters && legal.size > 0, async signal => ({
     kind: "ready",
     moves: [...await mastersResults(fen, legal, AbortSignal.any([signal, AbortSignal.timeout(5000)]))]

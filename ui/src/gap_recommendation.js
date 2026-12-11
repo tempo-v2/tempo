@@ -21,10 +21,10 @@ export function recommendGapMove({ legal, sources }, side) {
   const roots = stock.moves ?? [];
   const best = roots[0];
   if (stock.kind === "loading" || similar.kind === "loading") return { kind: "loading" };
-  if (best && roots.length === legal.size) {
+  if (best && roots.length === legal.size && Number.isFinite(similar.nearbyDistance)) {
     const byDistance = new Map(similar.moves?.map(move => [move.first_move, move.distance]));
     const closest = roots.filter(root => legal.has(root.first_move) &&
-      (byDistance.get(root.first_move) ?? Infinity) <= 8 && withinMargin(best.score, root.score, side))
+      (byDistance.get(root.first_move) ?? Infinity) <= similar.nearbyDistance && withinMargin(best.score, root.score, side))
       .sort((a, b) => byDistance.get(a.first_move) - byDistance.get(b.first_move))[0];
     if (closest) return { kind: "similar", move: closest.first_move };
   }

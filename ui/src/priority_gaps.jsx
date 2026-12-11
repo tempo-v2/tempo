@@ -4,10 +4,10 @@ import { Gaps } from "./gaps.jsx";
 import { claimCommand, journalChanged, settleCommand, storageFor, stored } from "./gap_journal.js";
 import { play, position } from "./board.jsx";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
+import { analysisSources } from "./opening_analysis.jsx";
 import { WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis } from "./opening_workspace.jsx";
 import { recommendGapMove } from "./gap_recommendation.js";
 
-const sources = { stockfish: true, similar: true, maia: true, lichess: true, masters: true };
 const endpoint = "coverage/priority";
 const pct = value => value == null ? "Unavailable" : (value * 100).toLocaleString(undefined, { maximumFractionDigits: 1 }) + "%";
 const reasons = {
@@ -331,8 +331,10 @@ function PriorityGaps({ dataset, onSettings }) {
         if (row.withheld) return <li key={index}>Hidden during Study</li>;
         if (!owners.length) return null;
         const line = position(owners[0].lead_in).history().join(" ") || "Starting position";
+        const rankingName = row.owners.length > 1 && names.get(row.ranking_repertoire);
         return <li key={row.position}><button type="button" onClick={() => open(view, index)}>{line}</button>
-          <div>{owners.map(item => names.get(item.repertoire) ?? item.repertoire).join(", ")} ·
+          <div>{owners.map(item => names.get(item.repertoire) ?? item.repertoire).join(", ")}
+            {rankingName ? " · Ranked using " + rankingName : ""} ·
             Maia {pct(row.maia)} · Games {row.encounters ?? "Unavailable"}{row.reached_anchor != null ? " of " + row.reached_anchor : ""}
             {row.provisional ? " · Provisional" : ""}</div>
         </li>;
@@ -368,12 +370,12 @@ function AddressedBoard({ dataset, active, owner, onSettings, onConfirm, onWithh
 
 function PriorityAnalysis({ route, color, dataset, book, owned, busy, onSettings, onConfirm, onWithheld }) {
   const [ply, seek] = useState(route.moves.length);
-  const [enabled, setEnabled] = useState(sources);
+  const [enabled, setEnabled] = useState(analysisSources);
   const [chosen, choose] = useState(null);
   const history = useMemo(() => position(route).history({ verbose: true }), [route]);
   const game = useMemo(() => position(route, ply), [route, ply]);
   const analysis = useWorkspaceAnalysis({ game, route: { fen: route.fen, moves: route.moves.slice(0, ply) },
-    book: { id: book, color }, dataset, enabled, allRepertoires: true });
+    book: { id: book, color }, dataset, enabled, allRepertoires: true, allRatedMoves: true });
   const withheld = analysis.data.sources.similar.value.kind === "withheld";
   useEffect(() => { if (withheld) onWithheld(); }, [withheld]);
   const atGap = ply === route.moves.length;

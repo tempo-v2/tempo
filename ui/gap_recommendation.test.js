@@ -7,7 +7,7 @@ const row = (uci, white, black) => ({ uci, white, black, draws: 0 });
 const input = (engine, similarity, masters = [], rated = [], complete = true) => ({
   legal: new Map(engine.map(move => [move.first_move, {}])),
   sources: Object.fromEntries(Object.entries({
-    stockfish: { moves: engine }, similar: { moves: similarity },
+    stockfish: { moves: engine }, similar: { moves: similarity, nearbyDistance: 8 },
     masters: { moves: masters }, lichess: { moves: rated, complete },
   }).map(([name, value]) => [name, { value: { kind: "ready", ...value } }])),
 });
@@ -18,6 +18,9 @@ test("the closest reply must satisfy the inclusive engine margin for either colo
   const black = [root("e7e5", -50), root("a2a3", -19), root("b2b3", -20)];
   assert.deepEqual(recommendGapMove(input(white, matches), "white"), { kind: "similar", move: "b2b3" });
   assert.deepEqual(recommendGapMove(input(black, matches), "black"), { kind: "similar", move: "b2b3" });
+  const stricter = input(white, matches);
+  stricter.sources.similar.value.nearbyDistance = 7;
+  assert.deepEqual(recommendGapMove(stricter, "white"), { kind: "none" });
 });
 
 test("Masters frequency precedes Stockfish, which needs a verified top-three win rate", () => {

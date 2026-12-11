@@ -10,12 +10,12 @@ export function moveLabel(move) {
   return move.before.split(" ").at(-1) + (move.color === "w" ? ". " : "… ") + move.san;
 }
 
-export function useWorkspaceAnalysis({ game, route, book, dataset, enabled, allRepertoires }) {
+export function useWorkspaceAnalysis({ game, route, book, dataset, enabled, allRepertoires, allRatedMoves }) {
   const [staleSources, setStaleSources] = useState({});
   const [arrowMeasure, setArrowMeasure] = useState("stockfish");
   const data = useOpeningAnalysis({ game, route, book, dataset, staleSources,
     onScopedDatasetChanged: (source, scope) => setStaleSources(prior => ({ ...prior, [source]: scope })),
-    enabled, allRepertoires });
+    enabled, allRepertoires, allRatedMoves });
   const measure = enabled[arrowMeasure] ? arrowMeasure : "off";
   const side = game.turn() === "w" ? "white" : "black";
   const arrows = moveArrows(measure, data.sources[measure]?.value, data.legal, side);
