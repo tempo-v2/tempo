@@ -429,6 +429,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let manualGame;
   let browseHandoff;
   const sicilianEntry = ["e2e4", "c7c5", "g1f3", "b8c6"];
+  const nearbySicilian = { card: "c".repeat(64), version: "opening:1:similar" };
   let holdConflictRead = false;
   let releaseConflictRead;
   let conflictSignal;
@@ -478,6 +479,11 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       case "/api/openings/edit/preview":
         return Response.json({ kind: "ready", basis: "a".repeat(64), affected: [] });
       case "/api/openings/edit": {
+        if (browseHandoff && url.searchParams.get("card") === nearbySicilian.card) {
+          return Response.json({ kind: "editable", dataset, id: "similar-sicilian", repertoire_id: "saved", color: "white",
+            name: "Similar Sicilian edit", ply: 4, start_at: 0, revision: 1,
+            route: { fen: gameRoute.fen, moves: [...sicilianEntry, "b1c3"] } });
+        }
         const command = JSON.parse(request.body);
         replacementRequests.push(command);
         if (replacementCase === "lost") throw new TypeError("Reply lost");
@@ -561,9 +567,17 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       }
       case "/api/openings/explorer": return Response.json({ kind: "needs_token" });
       case "/api/openings/maia": return Response.json({ kind: "unavailable" });
-      case "/api/openings/similar-moves":
-        similar.push(JSON.parse(request.body));
+      case "/api/openings/similar-moves": {
+        const input = JSON.parse(request.body);
+        similar.push(input);
+        if (browseHandoff && input.nearby) {
+          return Response.json({ status: "ranked", moves: [],
+            current: { card: "d".repeat(64), version: "opening:1:current" }, coverage: { first_move: "b1c3" },
+            nearby: [{ target: nearbySicilian, first_move: "b1c3", san: "Nc3", distance: 2,
+              example: { fen: input.fen, position_id: "similar-sicilian" } }] });
+        }
         return Response.json({ status: "dataset_changed" });
+      }
       case "/api/openings/patterns":
         if (request.method === "POST") return Response.json({ status: "preparing" });
         if (url.searchParams.has("pattern")) return Response.json({ dataset: "A", games_state: "ready", study_state: "ready",
@@ -737,6 +751,26 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     if (button("Replace Nc3 with c3")) await click("Replace Nc3 with c3");
     assert.equal(session.get(parkedB), originalDraft, "a saved lead-in never becomes a parked Library draft");
     assert.equal(document.querySelector("h1").textContent, "Browse openings");
+
+    await click("Back to game");
+    await waitForHandoff(() => button("Edit repertoire at this position"), "entered route lookup after replay");
+    await click("Edit repertoire at this position");
+    await click("Similar positions");
+    await waitForHandoff(() => button("Nc3 · Distance 2"), "the mounted nearby-position result");
+    await click("Nc3 · Distance 2");
+    await click("Edit similar reply");
+    await waitForHandoff(() => button("Back to comparison") && document.querySelector("textarea"), "the addressed edit is open");
+    holdContext = true;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(Boolean(button("Back to comparison")), false, "an unverified profile conceals the comparison editor");
+    await act(async () => confirmContext());
+    holdContext = false;
+    await waitForHandoff(() => document.querySelector('[aria-label="Move analysis"]'),
+      "same-profile Browse comparison unlocks after the editor scope is withdrawn");
+    assert.equal(document.querySelector('[aria-label="Interactive chessboard"]').closest("[inert]"), null);
     browseHandoff = false;
     await act(async () => root.unmount());
     dataset = "A";
