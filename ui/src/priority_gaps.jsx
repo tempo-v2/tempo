@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readViewWithRetry, visibleRead } from "./api.js";
 import { Gaps } from "./gaps.jsx";
-import { claimCommand, journalChanged, settleCommand, storageFor, stored } from "./gap_journal.js";
+import { acknowledgementKey, claimCommand, journalChanged, settleCommand, storageFor, stored } from "./gap_journal.js";
 import { play, position } from "./board.jsx";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { analysisSources } from "./opening_analysis.jsx";
@@ -10,6 +10,7 @@ import { recommendGapMove } from "./gap_recommendation.js";
 import { exclusionEndpoint, OutsideMove, OutsideMoves } from "./coverage_exclusions.jsx";
 
 const endpoint = "coverage/priority";
+const pageSize = 30;
 const pct = value => value == null ? "Unavailable" : (value * 100).toLocaleString(undefined, { maximumFractionDigits: 1 }) + "%";
 const reasons = {
   similar: "Closest saved position within 30 centipawns of Stockfish’s best.",
@@ -52,6 +53,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
   const [active, setActive] = useState(null);
   const [owner, setOwner] = useState("");
   const [closed, setClosed] = useState(null);
+  const [continuation, setContinuation] = useState(null);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -63,6 +65,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
   const [outsideRefresh, setOutsideRefresh] = useState(0);
   const storage = storageFor(dataset) + ".priority";
   const [pending, setPending] = useState(() => stored(storage + ".save"));
+  const observedSave = useRef(pending);
   const markStorage = storage + ".marks";
   const [pendingMark, setPendingMark] = useState(() => stored(markStorage + ".save"));
   const latest = useRef(null);
@@ -73,12 +76,21 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
   const authorization = useRef(0);
   useEffect(() => {
     const sync = () => {
-      setPending(stored(storage + ".save"));
+      const previous = observedSave.current;
+      const current = stored(storage + ".save");
+      observedSave.current = current;
+      setPending(current);
       setPendingMark(stored(markStorage + ".save"));
+      if (!current && previous?.dataset === dataset) {
+        const address = draftAddress(previous);
+        const receipt = stored(acknowledgementKey(storage, "save"));
+        if (receipt?.command === previous.command && receipt.report === address.report) closeGap(address);
+      }
     };
     mounted.current = true;
     window.addEventListener("storage", sync);
     window.addEventListener(journalChanged, sync);
+    sync();
     return () => {
       mounted.current = false;
       preview.current?.abort();
@@ -86,7 +98,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       window.removeEventListener("storage", sync);
       window.removeEventListener(journalChanged, sync);
     };
-  }, [storage, markStorage]);
+  }, [dataset, storage, markStorage]);
 
   function returnToList() {
     preview.current?.abort();
@@ -166,8 +178,9 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
     }, 1800, { refreshOnReturn: true });
   }, [dataset, refresh, outside]);
 
-  function visibleRow(snapshot, row, settled = closed) {
-    return !row.withheld && !(settled?.generation === snapshot.generation && settled.positions.has(row.position));
+  function visibleRow(snapshot, index, settled = closed) {
+    const row = snapshot.gaps[index - (snapshot.offset ?? 0)];
+    return row && !row.withheld && !(settled?.generation === snapshot.generation && settled.ordinals.has(index));
   }
 
   function openOwners(snapshot, row) {
@@ -176,9 +189,10 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
   }
 
   function open(snapshot, index, settled = closed) {
-    if (document.hidden || latest.current?.disclosure_basis !== snapshot.disclosure_basis) return;
-    const row = snapshot.gaps[index];
-    if (!visibleRow(snapshot, row, settled)) return;
+    const current = latest.current;
+    if (document.hidden || !current || current.generation !== snapshot.generation ||
+        current.disclosure_basis !== snapshot.disclosure_basis || !visibleRow(snapshot, index, settled)) return;
+    const row = snapshot.gaps[index - (snapshot.offset ?? 0)];
     const options = openOwners(snapshot, row);
     preview.current?.abort();
     setError("");
@@ -188,41 +202,47 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
   }
   useEffect(() => {
     if (!active || !view?.gaps || view.generation === active.snapshot.generation ||
-        pending || pendingMark || busy || document.hidden) return;
-    const visible = row => visibleRow(view, row);
-    const same = view.gaps.findIndex(row => visible(row) && row.color === active.row.color && row.position === active.row.position);
+        continuation || pending || pendingMark || busy || document.hidden) return;
+    const visible = (_row, index) => visibleRow(view, index);
+    const same = view.gaps.findIndex((row, index) => visibleRow(view, index) &&
+      row.color === active.row.color && row.position === active.row.position);
     const index = same < 0 ? view.gaps.findIndex(visible) : same;
     if (index < 0) returnToList();
     else open(view, index);
-  }, [view, active, pending, pendingMark, busy]);
+  }, [view, active, continuation, pending, pendingMark, busy]);
 
   function next(current, direction = 1, settled = closed) {
-    if (document.hidden || append.current) return;
-    for (let index = current.index + direction; index >= 0 && index < current.snapshot.gaps.length; index += direction) {
-      if (visibleRow(current.snapshot, current.snapshot.gaps[index], settled)) {
-        open(current.snapshot, index, settled);
+    const snapshot = current.snapshot;
+    const currentView = latest.current;
+    if (document.hidden || append.current || !currentView || currentView.generation !== snapshot.generation ||
+        currentView.disclosure_basis !== snapshot.disclosure_basis) return;
+    const start = snapshot.offset ?? 0;
+    const end = start + snapshot.gaps.length;
+    let index = current.index + direction;
+    for (; index >= start && index < end; index += direction) {
+      if (visibleRow(snapshot, index, settled)) {
+        open(snapshot, index, settled);
         return;
       }
     }
-    if (direction > 0 && current.snapshot.gaps.length < current.snapshot.total &&
-        latest.current?.generation === current.snapshot.generation) {
-      const first = current.snapshot.gaps.length;
-      const currentView = latest.current;
-      if (currentView.gaps.length > first) {
-        return next({ ...current, snapshot: currentView }, direction, settled);
-      }
+    if (index >= 0 && index < snapshot.total) {
+      if (index < currentView.gaps.length) return next({ snapshot: currentView, index: index - direction }, direction, settled);
+      // A recovered save can start beyond the loaded prefix. Seek its next
+      // rank directly, while allowing Previous to fetch the preceding page.
+      const offset = direction > 0 ? index : Math.max(0, index + 1 - pageSize);
       const revision = authorization.current;
-      void more(currentView).then(page => {
+      void more(snapshot, offset).then(page => {
         if (revision !== authorization.current || document.hidden) return;
-        if (page) next({ ...current, snapshot: page, index: first - 1 }, direction, settled);
-        else returnToList();
+        if (page && index < (page.offset ?? 0) + page.gaps.length) {
+          next({ snapshot: page, index: index - direction }, direction, settled);
+        } else returnToList();
       });
       return;
     }
     returnToList();
   }
 
-  async function more(snapshot = view) {
+  async function more(snapshot = view, offset = snapshot?.gaps?.length) {
     if (!snapshot?.gaps || append.current || document.hidden) return null;
     const request = new AbortController();
     append.current = request;
@@ -230,7 +250,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
     initialPage.current?.abort();
     setAppending(true);
     try {
-      const query = new URLSearchParams({ dataset, generation: snapshot.generation, offset: snapshot.gaps.length });
+      const query = new URLSearchParams({ dataset, generation: snapshot.generation, offset });
       const page = await readViewWithRetry(endpoint + "?" + query, request.signal);
       const current = latest.current;
       if (request.signal.aborted || current?.generation !== snapshot.generation) return;
@@ -239,6 +259,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
         invalidate();
         return;
       }
+      if (offset !== current.gaps.length) return { ...page, offset };
       const next = { ...current, gaps: [...current.gaps, ...page.gaps] };
       adopt(next);
       return next;
@@ -254,17 +275,26 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
     return command.draft.address ?? command.draft;
   }
 
-  function closeGap(current, revision) {
-    const generation = current.snapshot.generation;
-    const positions = new Set(closed?.generation === generation ? closed.positions : []);
-    positions.add(current.row.position);
-    const settled = { generation, positions };
-    setClosed(settled);
-    if (revision === authorization.current && !document.hidden &&
-        latest.current?.disclosure_basis === current.snapshot.disclosure_basis) next(current, 1, settled);
+  function closeGap({ report: generation, gap: index }) {
+    setClosed(previous => {
+      const ordinals = new Set(previous?.generation === generation ? previous.ordinals : []);
+      ordinals.add(index);
+      return { generation, ordinals };
+    });
+    setContinuation({ generation, index });
+    setRefresh(value => value + 1);
   }
 
-  async function save(command, current, revision) {
+  useEffect(() => {
+    if (!continuation || outside || document.hidden || append.current ||
+        !view?.gaps || view !== latest.current) return;
+    setContinuation(null);
+    if (view.generation !== continuation.generation ||
+        active && (active.snapshot.generation !== continuation.generation || active.index !== continuation.index)) return;
+    next({ snapshot: view, index: continuation.index });
+  }, [continuation, outside, view, appending, active]);
+
+  async function save(command) {
     if (!await claimCommand(storage, "save", command)) return;
     let receipt;
     const address = draftAddress(command);
@@ -289,20 +319,17 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
     if (receipt?.command !== command.command || !verified) {
       throw new Error("Save acknowledgement was incomplete. Retry the same save.");
     }
-    const accepted = await settleCommand(storage, "save", command, { report: address.report });
-    if (!accepted || !mounted.current) return;
-    if (current) closeGap(current, revision);
-    setRefresh(value => value + 1);
+    await settleCommand(storage, "save", command, { report: address.report });
   }
 
-  async function saveAction(getCommand, current) {
+  async function saveAction(getCommand) {
     if (busy || document.hidden) return;
     const revision = authorization.current;
     setBusy(true);
     setError("");
     try {
       const command = await getCommand();
-      if (command && mounted.current && revision === authorization.current) await save(command, current, revision);
+      if (command && mounted.current && revision === authorization.current) await save(command);
     } catch (error) {
       if (mounted.current && !document.hidden && revision === authorization.current && error.name !== "AbortError") {
         if (error.code === "opening_answer_withheld") invalidate();
@@ -315,7 +342,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
 
   function confirm(route, move) {
     const current = active;
-    if (!current || !owner || pending || pendingMark) return;
+    if (!current || !owner || pending || pendingMark || !visibleRow(current.snapshot, current.index)) return;
     void saveAction(async () => {
       const board = position(route);
       play(board, move);
@@ -338,7 +365,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       } finally {
         if (preview.current === request) preview.current = null;
       }
-    }, current);
+    });
   }
 
   async function deliverMark(command, current) {
@@ -388,7 +415,6 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
   const currentTargets = active ? openOwners(active.snapshot, active.row) : [];
   const selectedTarget = currentTargets.find(item => item.id === owner);
   const markTargets = active?.snapshot.summary?.find(side => side.color === active.row.color)?.targets ?? [];
-  const retryAddress = pending && draftAddress(pending);
   return <>
     <h2>Priority gaps</h2>
     {error && <p role="alert">{error}</p>}
@@ -397,8 +423,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       active && active.snapshot.generation === pendingMark.generation && active.index === pendingMark.ordinal ? active : null)}>
       Retry coverage change
     </button>}
-    {pending && <button type="button" disabled={busy} onClick={() => saveAction(() => pending,
-      active?.snapshot.generation === retryAddress.report && active.index === retryAddress.gap ? active : null)}>
+    {pending && <button type="button" disabled={busy} onClick={() => saveAction(() => pending)}>
       Retry same save
     </button>}
     {outside ? <OutsideMoves key={view?.disclosure_basis ?? ""} dataset={dataset}
@@ -452,7 +477,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       {view?.status === "ready" && !view.total && <p>No gaps in the available evidence.</p>}
       <ol>{view?.gaps?.map((row, index) => {
         if (row.withheld) return <li key={index}>Hidden during Study</li>;
-        if (!visibleRow(view, row)) return null;
+        if (!visibleRow(view, index)) return null;
         const line = position(row.route).history().join(" ") || "Starting position";
         return <li key={row.color + row.position}><button type="button" onClick={() => open(view, index)}>{line}</button>
           <div>{row.color === "white" ? "White" : "Black"} · Maia {pct(row.maia)} ·

@@ -220,6 +220,158 @@ test("an exact save receipt advances across a page while the routine first-page 
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
 });
 
+test("a remounted Priority save settles before its report arrives and advances from that receipt", async t => {
+  const held = deferred();
+  const sent = [];
+  const paged = [];
+  let remounted = false;
+  let release = false;
+  const screen = await mountPriorityGaps(t, {
+    list: (fixture, url) => {
+      const offset = url.searchParams.get("offset");
+      if (offset !== null) {
+        paged.push([url.searchParams.get("generation"), Number(offset)]);
+        return Response.json({ ...fixture, gaps: fixture.gaps.slice(Number(offset)) });
+      }
+      if (remounted && !release) return held.response;
+      return Response.json({ ...fixture, gaps: fixture.gaps.slice(0, 1) });
+    },
+    preview: () => Response.json(previewResult),
+    save: request => {
+      sent.push(request.body);
+      return sent.length === 1 ? new Response(null, { status: 503 }) : Response.json(saveReceipt);
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.leave();
+  remounted = true;
+  await screen.reopen();
+  assert.equal(screen.button(/^e4 c5$/), undefined);
+  await screen.click(/^Retry same save$/);
+  assert.deepEqual(sent, [sent[0], sent[0]]);
+  assert.equal(screen.journal.has(priorityStorage + ".save"), false);
+  assert.equal(JSON.parse(screen.journal.get(priorityStorage + ".saved")).command, saveReceipt.command);
+  assert.deepEqual(screen.inspected, [0]);
+
+  release = true;
+  await act(async () => held.resolve({ ...screen.fixture, gaps: screen.fixture.gaps.slice(0, 1) }));
+  await screen.until(() => screen.document.body.textContent.includes("Gap 2 of 2"), "the next gap after receipt recovery");
+  assert.deepEqual(paged, [["current", 1]]);
+  assert.deepEqual(screen.inspected, [0, 1]);
+  await screen.click(/^Back to list$/);
+  assert.equal(screen.button(/^e4 c5$/), undefined);
+  assert.ok(screen.button(/^d4 d5$/));
+});
+
+test("a replacement Priority mount advances when its observed pending save settles", async t => {
+  const delivery = deferred();
+  const sent = [];
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    preview: () => Response.json(previewResult),
+    save: request => {
+      sent.push(request.body);
+      return delivery.response;
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.leave();
+  await screen.reopen();
+  await screen.waitFor(/^Retry same save$/);
+  await act(async () => delivery.resolve(saveReceipt));
+  await screen.until(() => screen.document.body.textContent.includes("Gap 2 of 2"), "the next gap after the original delivery");
+  assert.equal(sent.length, 1);
+  assert.equal(screen.button(/^Retry same save$/), undefined);
+  assert.deepEqual(screen.inspected, [0, 1]);
+
+  await screen.leave();
+  await screen.reopen();
+  await screen.waitFor(/^e4 c5$/);
+  assert.equal(screen.document.querySelector(".lichess-analysis-link"), null);
+  assert.deepEqual(screen.inspected, [0, 1], "a historic acknowledgement must not reopen a board");
+});
+
+test("a passive Priority acknowledgement preserves the gap already chosen in this tab", async t => {
+  const delivery = deferred();
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    preview: () => Response.json(previewResult),
+    save: () => delivery.response,
+  });
+  await screen.click(/^d4 d5$/);
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.leave();
+  await screen.reopen();
+  await screen.click(/^e4 c5$/);
+  await act(async () => delivery.resolve(saveReceipt));
+  assert.equal(screen.button(/^Retry same save$/), undefined);
+  assert.match(screen.document.body.textContent, /Gap 1 of 2/);
+  assert.deepEqual(screen.inspected, [1, 0]);
+  await screen.click(/^Back to list$/);
+  assert.ok(screen.button(/^e4 c5$/));
+  assert.equal(screen.button(/^d4 d5$/), undefined);
+});
+
+test("a recovered Priority receipt seeks its next rank and keeps earlier ranks reachable", async t => {
+  const paged = [];
+  const route = { fen: new Chess().fen(), moves: ["e2e4", "e7e5"] };
+  const gap = index => index >= 34 ? { position: `position-${index}`, color: "white", route,
+    destinations: [1], maia: 0.1, encounters: 2 } : { withheld: true };
+  const screen = await mountPriorityGaps(t, {
+    list: (fixture, url) => {
+      const offset = url.searchParams.get("offset");
+      if (offset == null) return Response.json({ ...fixture, total: 38, gaps: fixture.gaps.slice(0, 1) });
+      paged.push([url.searchParams.get("generation"), Number(offset)]);
+      const rows = Array.from({ length: 38 }, (_, index) => gap(index));
+      return Response.json({ ...fixture, total: rows.length, gaps: rows.slice(Number(offset), Number(offset) + 30) });
+    },
+    inspect: index => Response.json({ ...gap(index), status: "ready", disclosure_basis: "private-basis" }),
+    save: () => Response.json(saveReceipt),
+  });
+  screen.journal.set(priorityStorage + ".save", JSON.stringify({
+    dataset: "profile", command: saveReceipt.command, draft: { report: "current", gap: 35 },
+  }));
+  await screen.leave();
+  await screen.reopen();
+  await screen.click(/^Retry same save$/);
+  await screen.until(() => screen.document.body.textContent.includes("Gap 37 of 38"), "the rank after the recovered save");
+  assert.deepEqual(paged, [["current", 36]]);
+  assert.deepEqual(screen.inspected, [36]);
+  await screen.click(/^Previous gap$/);
+  await screen.until(() => screen.document.body.textContent.includes("Gap 35 of 38"), "the rank before the accepted gap");
+  assert.deepEqual(paged, [["current", 36], ["current", 6]]);
+  assert.deepEqual(screen.inspected, [36, 34]);
+  await screen.click(/^Back to list$/);
+  assert.ok(screen.button(/^e4 c5$/));
+});
+
+for (const changed of ["generation", "disclosure"]) {
+  test(`a recovered Priority receipt respects a changed ${changed}`, async t => {
+    const screen = await mountPriorityGaps(t, {
+      list: fixture => Response.json(changed === "generation" ? { ...fixture, generation: "replacement" }
+        : { ...fixture, disclosure_basis: "protected", gaps: [fixture.gaps[0], { withheld: true }] }),
+      save: () => Response.json(saveReceipt),
+    });
+    screen.journal.set(priorityStorage + ".save", JSON.stringify({
+      dataset: "profile", command: saveReceipt.command, draft: { report: "current", gap: 0 },
+    }));
+    await screen.leave();
+    await screen.reopen();
+    await screen.click(/^Retry same save$/);
+    assert.equal(screen.button(/^Retry same save$/), undefined);
+    assert.deepEqual(screen.inspected, []);
+    if (changed === "generation") assert.ok(screen.button(/^e4 c5$/));
+    else {
+      assert.equal(screen.button(/^e4 c5$/), undefined);
+      assert.match(screen.document.body.textContent, /Hidden during Study/);
+    }
+  });
+}
+
 for (const code of ["stale_gap", "opening_reply_conflict"]) {
   test(`save rejection ${code} leaves the gap and its destinations open`, async t => {
     const previews = [];
