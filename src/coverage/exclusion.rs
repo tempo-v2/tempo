@@ -34,6 +34,20 @@ pub(super) fn covers_edge(
     )?)
 }
 
+pub(super) fn edge_targets(
+    db: &Connection,
+    color: &str,
+    position: &str,
+    movement: &str,
+) -> Result<Vec<String>> {
+    let mut query = db.prepare_cached(
+        "SELECT target FROM coverage_exclusion WHERE (color,position,movement)=(?1,?2,?3) AND excluded=1",
+    )?;
+    Ok(query
+        .query_map((color, position, movement), |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Mark {
     pub color: String,

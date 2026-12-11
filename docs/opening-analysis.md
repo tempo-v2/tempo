@@ -59,7 +59,13 @@ existing variant authoring path routes a shared gap to its owning base and a
 local gap to its linked variant. It verifies the current authored witness.
 Previews and fresh writes authorize the recorded paths and the affected move.
 An accepted save advances to the next ranked position from its exact receipt.
-Older addressed receipts remain recoverable after the projection is rebuilt.
+If the report's authoring basis changes, the command rechecks up to ten addressed
+learner decisions against the current authored replies and coverage marks. A
+linked overlay is consulted only for addressed positions it may contribute to.
+This uses at most 128 live targets, 25,000 variant plies and 8,192 resolved
+variant replies, under the existing authoring read budget. It requires no
+model, Games evidence or newly published ranking.
+Older exact receipts remain recoverable after the projection is rebuilt. Fresh saves require a combined report address.
 
 The default reply uses the closest saved position across active same-color repertoires if Stockfish rates the move within 30 centipawns of its best. Similarity owns the distance threshold. The current repertoire contributes other positions, and another repertoire can also contribute a reply at the exact position. If no similar reply qualifies, the board suggests the most played Masters move, or Stockfish's best if a complete rated Lichess result puts it in the top three by win percentage. A player can choose any legal reply directly.
 

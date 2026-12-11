@@ -864,22 +864,6 @@ pub(crate) fn visit_game_pattern_routes(
     visit_bounded_routes(db, repertoire, color, stopped, true, |_, route, start| visit(route, start))
 }
 
-pub(crate) fn has_coverage_anchor(
-    db: &Connection, repertoire: &str, color: &str, line: &str, route: &Route, anchor: usize,
-) -> Result<bool> {
-    let saved: Option<(String, usize)> = db.query_row(
-        "SELECT o.canonical_route,o.start_at FROM opening_catalog_head h
-         CROSS JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
-         CROSS JOIN openings o ON o.id=m.line
-         WHERE (h.repertoire,h.color,m.line)=(?1,?2,?3) AND octet_length(o.canonical_route)<=16384",
-        (repertoire, color, line), |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
-    let Some((saved, start)) = saved else { return Ok(false) };
-    let saved: Route = serde_json::from_str(&saved)?;
-    Ok(start == anchor && saved.fen == route.fen &&
-        saved.moves.get(..start) == route.moves.get(..anchor))
-}
-
 fn visit_bounded_routes(
     db: &Connection,
     repertoire: &str,

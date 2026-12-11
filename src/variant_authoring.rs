@@ -274,7 +274,7 @@ fn prepare_edit(
             let proof = crate::coverage::priority::authoring_proof(db, report, *gap, &disclosure.withheld)?;
             let incomplete = proof.is_none();
             disclosure.addressed.extend(proof.into_iter().flatten());
-            let (scan, _, _) = crate::coverage::priority::selected(db, report, *gap, variant)?;
+            let (scan, _, _) = crate::coverage::priority::selected(db, report, *gap, variant, stopped)?;
             ensure!(scan.variant.as_ref() == Some(variant), catalog::Stale);
             let lead = scan.route;
             disclosure.route(&lead, stopped)?;

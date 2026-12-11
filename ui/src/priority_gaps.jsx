@@ -487,11 +487,11 @@ function AddressedBoard({ dataset, active, owner, target, targets, onSettings, o
   if (result?.error) return <p role="alert">{result.error}</p>;
   if (result?.status !== "ready") return <p role="status">Opening the gap…</p>;
   return <PriorityAnalysis route={result.route} color={result.color} dataset={dataset}
-    book={book} owner={owner} targets={targets} busy={busy} authorable={result.authorable !== false} onSettings={onSettings} onConfirm={onConfirm}
+    book={book} owner={owner} targets={targets} busy={busy} onSettings={onSettings} onConfirm={onConfirm}
     onMark={active.row.combined ? onMark : null} onWithheld={onWithheld} />;
 }
 
-function PriorityAnalysis({ route, color, dataset, book, owner, targets, busy, authorable, onSettings, onConfirm, onMark, onWithheld }) {
+function PriorityAnalysis({ route, color, dataset, book, owner, targets, busy, onSettings, onConfirm, onMark, onWithheld }) {
   const [ply, seek] = useState(route.moves.length);
   const [enabled, setEnabled] = useState(analysisSources);
   const [choice, choose] = useState(null);
@@ -517,8 +517,7 @@ function PriorityAnalysis({ route, color, dataset, book, owner, targets, busy, a
     </WorkspaceBoard>
     <div>
       <p role="status">{atGap ? chosen ? "Reply selected." : reasons[recommendation.kind] : "Return to the gap to choose a reply."}</p>
-      {!authorable && <p role="status">Refreshing priorities after repertoire changes…</p>}
-      <button type="button" disabled={!owner || !selected || busy || !authorable} onClick={() => onConfirm(route, selected)}>
+      <button type="button" disabled={!owner || !selected || busy} onClick={() => onConfirm(route, selected)}>
         {selected ? "Confirm " + (analysis.data.legal.get(selected)?.san ?? selected) + " and next" : "Confirm and next"}
       </button>
       {onMark && <OutsideMove key={JSON.stringify([ply, forMark, owner])}

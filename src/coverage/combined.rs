@@ -215,6 +215,157 @@ pub(super) fn capture(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<Vec
     Ok(sides)
 }
 
+struct DecisionProbe {
+    position: String,
+    played: Option<String>,
+    marked: BTreeSet<String>,
+    covered: bool,
+}
+
+impl DecisionProbe {
+    fn observe(
+        &mut self,
+        db: &Connection,
+        color: &str,
+        target: &str,
+        reply: Option<&str>,
+        held: bool,
+    ) -> Result<()> {
+        if self.marked.contains(target) {
+            return Ok(());
+        }
+        if let Some(played) = &self.played {
+            self.covered |= reply == Some(played);
+        } else {
+            ensure!(!held, catalog::Stale);
+            if let Some(reply) = reply {
+                ensure!(
+                    exclusion::covers_edge(db, color, &self.position, target, reply)?,
+                    catalog::Stale
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A ranking generation can outlive an independent edit. Revalidate the
+/// addressed route against current content when its authoring basis changes.
+/// Ranking evidence is unnecessary for this operation.
+pub(super) fn revalidate(
+    db: &Connection,
+    color: &str,
+    route: &chess::Route,
+    position: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Result<()> {
+    let mut marked = BTreeSet::new();
+    let mut probes = Vec::new();
+    chess::visit_route(route, |_, board, movement| {
+        ensure!(!stopped(), optional_read::Unavailable);
+        let position = chess::position_id(board);
+        let played = chess::uci(movement);
+        marked.extend(exclusion::edge_targets(db, color, &position, &played)?);
+        ensure!(!marked.contains(""), catalog::Stale);
+        if chess::color_name(board.turn()) == color {
+            probes.push(DecisionProbe {
+                position,
+                played: Some(played),
+                marked: marked.clone(),
+                covered: false,
+            });
+        }
+        Ok(())
+    })?;
+    probes.push(DecisionProbe {
+        position: position.into(),
+        played: None,
+        marked,
+        covered: false,
+    });
+
+    let mut after = String::new();
+    let mut scopes = 0;
+    let mut roster = Vec::new();
+    while let Some(base) = catalog::next_repertoire(db, color, &after)? {
+        let variants = opening_variants::list(db, &base, color)?;
+        scopes += 1 + variants.len();
+        ensure!(
+            scopes <= MAX_TARGETS && !stopped(),
+            optional_read::Unavailable
+        );
+        let mut inherited = BTreeSet::new();
+        for probe in probes.iter_mut().filter(|probe| !probe.covered) {
+            ensure!(!stopped(), optional_read::Unavailable);
+            let Some(reply) = catalog::current_opening_reply(db, &base, &probe.position)? else {
+                continue;
+            };
+            let reply_move = if reply.quarantined {
+                None
+            } else {
+                let [movement]: [String; 1] = serde_json::from_str(&reply.answers)?;
+                Some(movement)
+            };
+            inherited.insert(probe.position.clone());
+            probe.observe(db, color, &base, reply_move.as_deref(), reply.quarantined)?;
+        }
+        after.clone_from(&base);
+        if !variants.is_empty() {
+            roster.push((base, variants, inherited));
+        }
+    }
+
+    let budget = opening_variants::BranchCaptureBudget::coverage_edit();
+    for (base, variants, inherited) in roster {
+        for variant in variants {
+            let positions = probes
+                .iter()
+                .filter(|probe| !probe.covered && !probe.marked.contains(&variant.id))
+                .map(|probe| probe.position.clone())
+                .collect::<BTreeSet<_>>();
+            if positions.is_empty() {
+                continue;
+            }
+            let inherited = !inherited.is_disjoint(&positions);
+            let Some(facts) = opening_variants::coverage_at(
+                db,
+                &base,
+                color,
+                &variant.id,
+                &positions,
+                inherited,
+                &budget,
+                stopped,
+            )?
+            else {
+                continue;
+            };
+            for probe in probes
+                .iter_mut()
+                .filter(|probe| positions.contains(&probe.position))
+            {
+                probe.observe(
+                    db,
+                    color,
+                    &variant.id,
+                    facts
+                        .replies
+                        .get(&probe.position)
+                        .map(|reply| reply.movement.as_str()),
+                    facts.quarantined.contains(&probe.position),
+                )?;
+            }
+        }
+    }
+    ensure!(
+        probes
+            .iter()
+            .all(|probe| probe.played.is_none() || probe.covered),
+        catalog::Stale
+    );
+    Ok(())
+}
+
 impl Side {
     fn destinations(&self, route: &chess::Route) -> Result<(Vec<usize>, Option<String>)> {
         let mut active: Contributors = (0..self.target_count).collect();
@@ -608,16 +759,9 @@ pub(super) fn projection(
                 }
             });
             let (destinations, destination) = side.destinations(&route)?;
-            let mut row = RankedGap::combined(
-                position,
-                side.color.clone(),
-                Vec::new(),
-                maia,
-                count,
-                games,
-                proof,
-            )
-            .with_route(route, destinations, destination);
+            let mut row =
+                RankedGap::combined(position, side.color.clone(), maia, count, games, proof)
+                    .with_route(route, destinations, destination);
             row.provisional |= forecast.is_some_and(|forecast| forecast.totals.unresolved > 1e-8);
             ranked.push(row);
         }

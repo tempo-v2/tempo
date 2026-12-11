@@ -277,6 +277,43 @@ pub fn resolve(
     resolve_lines(db, base, color, &local_lines, &anchors, stopped, None)
 }
 
+pub(crate) struct AddressedCoverage {
+    pub(crate) replies: BTreeMap<String, Reply>,
+    pub(crate) quarantined: BTreeSet<String>,
+}
+
+/// Probe only the relevant positions. Resolve an overlay when one of its
+/// authored lines can speak to the addressed decisions, or when inherited
+/// coverage may survive a mark applied to its base alone.
+pub(crate) fn coverage_at(
+    db: &Connection, base: &str, color: &str, variant: &str, positions: &BTreeSet<String>,
+    inherited: bool, budget: &BranchCaptureBudget, stopped: &dyn Fn() -> bool,
+) -> Result<Option<AddressedCoverage>> {
+    budget.scopes(1)?;
+    let lines = lines(db, variant)?;
+    if !inherited {
+        let mut found = false;
+        for line in &lines {
+            budget.plies(line.route.moves.len())?;
+            walk(&line.route, |board, movement, ply| {
+                ensure!(!stopped(), crate::optional_read::Unavailable);
+                if ply >= line.start_at && !movement.is_empty() && chess::color_name(board.turn()) == color
+                    && positions.contains(&chess::position_id(board)) {
+                    found = true;
+                }
+                Ok(!found)
+            })?;
+            if found { break; }
+        }
+        if !found { return Ok(None); }
+    }
+    let anchors = explicit_replies(color, &lines)?;
+    let mut book = resolve_lines(db, base, color, &lines, &anchors, stopped, Some(budget))?;
+    book.replies.retain(|position, _| positions.contains(position));
+    book.quarantined.retain(|position| positions.contains(position));
+    Ok(Some(AddressedCoverage { replies: book.replies, quarantined: book.quarantined }))
+}
+
 pub(crate) struct BranchCaptureBudget {
     scopes: Cell<usize>,
     plies: Cell<usize>,
@@ -289,6 +326,14 @@ impl BranchCaptureBudget {
             scopes: Cell::new(128),
             plies: Cell::new(250_000),
             replies: Cell::new(100_000),
+        }
+    }
+
+    pub(crate) fn coverage_edit() -> Self {
+        Self {
+            scopes: Cell::new(128),
+            plies: Cell::new(25_000),
+            replies: Cell::new(8_192),
         }
     }
 

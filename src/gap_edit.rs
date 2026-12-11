@@ -139,7 +139,7 @@ fn build_with_disclosure(
                 None => disclosure.incomplete_priority_proof = true,
             }
         }
-        coverage::priority::selected(c, &draft.report, draft.gap, repertoire)?
+        coverage::priority::selected(c, &draft.report, draft.gap, repertoire, stopped)?
     } else {
         coverage::selected(c, &draft.report, draft.gap)?
     };

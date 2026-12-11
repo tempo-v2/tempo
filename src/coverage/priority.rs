@@ -62,35 +62,6 @@ fn basis(db: &Connection) -> Result<Basis> {
     })
 }
 
-fn follows_published_replies(
-    db: &Connection,
-    repertoire: &str,
-    color: &str,
-    route: &Route,
-    start: usize,
-    stopped: &dyn Fn() -> bool,
-) -> Result<bool> {
-    let mut board = chess::board_at(route, start)?;
-    for played in &route.moves[start..] {
-        ensure!(!stopped(), optional_read::Unavailable);
-        let movement = chess::parse_move(&board, played)?;
-        if chess::color_name(board.turn()) == color {
-            let position = chess::position_id(&board);
-            let Some(published) = catalog::current_opening_reply(db, repertoire, &position)?
-                .filter(|reply| !reply.quarantined)
-            else {
-                return Ok(false);
-            };
-            let [expected]: [String; 1] = serde_json::from_str(&published.answers)?;
-            if expected != chess::uci(movement) {
-                return Ok(false);
-            }
-        }
-        board.play_unchecked(movement);
-    }
-    Ok(true)
-}
-
 async fn reclaim(writer: &writer::Writer, deadline: Instant) -> Result<()> {
     loop {
         let more = writer.optional_until(deadline.min(Instant::now() + Duration::from_secs(2)), |db| {
@@ -143,8 +114,6 @@ pub(super) struct RankedGap {
     pub reached_anchor: Option<u64>,
     pub distinct_games: Option<u64>,
     pub provisional: bool,
-    pub ranking_repertoire: String,
-    pub owners: Vec<Owner>,
     #[serde(default)]
     combined: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,7 +132,6 @@ impl RankedGap {
     pub(super) fn combined(
         position: String,
         color: String,
-        owners: Vec<Owner>,
         maia: Option<f64>,
         encounters: Option<u64>,
         games: Option<u64>,
@@ -172,7 +140,6 @@ impl RankedGap {
         Self {
             position,
             color,
-            owners,
             maia,
             encounters,
             reached_anchor: games,
@@ -183,7 +150,6 @@ impl RankedGap {
             destinations: None,
             authority: None,
             distinct_games: encounters,
-            ranking_repertoire: String::new(),
             score: score(maia, encounters, games).unwrap_or_default(),
             provisional: maia.is_none() || games.is_none(),
         }
@@ -204,30 +170,7 @@ impl RankedGap {
     fn public(&self) -> Value {
         json!({"position":self.position,"color":self.color,"score":self.score,"maia":self.maia,
             "encounters":self.encounters,"reached_anchor":self.reached_anchor,"distinct_games":self.distinct_games,
-            "provisional":self.provisional,"combined":self.combined,"ranking_repertoire":self.ranking_repertoire,"owners":self.owners,"route":self.route,"destination":self.destination,"destinations":self.destinations})
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-pub(super) struct Owner {
-    repertoire: String,
-    reply_revision: i64,
-    anchor_plies: usize,
-    #[serde(default)]
-    anchor_line: String,
-    lead_in: Route,
-}
-
-#[cfg(test)]
-impl Owner {
-    pub(super) fn combined(repertoire: &str, lead_in: Route) -> Self {
-        Self {
-            repertoire: repertoire.into(),
-            lead_in,
-            reply_revision: 0,
-            anchor_plies: 0,
-            anchor_line: String::new(),
-        }
+            "provisional":self.provisional,"combined":true,"route":self.route,"destination":self.destination,"destinations":self.destinations})
     }
 }
 
@@ -404,8 +347,14 @@ pub(crate) fn selected(
     generation: &str,
     ordinal: usize,
     repertoire: &str,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<(super::Scan, i64, super::Gap)> {
-    selected_owner(db, published_gap(db, generation, ordinal)?, repertoire)
+    selected_owner(
+        db,
+        published_gap(db, generation, ordinal)?,
+        repertoire,
+        stopped,
+    )
 }
 
 /// Validate every contributing path for a durable edit, including a
@@ -424,11 +373,7 @@ pub(crate) fn authoring_proof(
     let mut proof = row.proof;
     if let Some(proof) = &mut proof {
         proof.insert(row.position);
-        for route in row
-            .route
-            .iter()
-            .chain(row.owners.iter().map(|owner| &owner.lead_in))
-        {
+        if let Some(route) = &row.route {
             chess::visit_route(route, |_, board, _| {
                 proof.insert(chess::position_id(board));
                 Ok(())
@@ -495,15 +440,11 @@ fn selected_owner(
     db: &Connection,
     row: RankedGap,
     repertoire: &str,
+    stopped: &dyn Fn() -> bool,
 ) -> Result<(super::Scan, i64, super::Gap)> {
-    let owner = row
-        .owners
-        .into_iter()
-        .find(|owner| owner.repertoire == repertoire);
-    let route = row
-        .route
-        .or_else(|| owner.as_ref().map(|owner| owner.lead_in.clone()))
-        .ok_or(catalog::Stale)?;
+    let route = row.route.ok_or(catalog::Stale)?;
+    let captured = row.authority.ok_or(catalog::Stale)?;
+    ensure!(row.combined, catalog::Stale);
     let board = chess::board_at(&route, route.moves.len())?;
     ensure!(
         chess::color_name(board.turn()) == row.color
@@ -511,84 +452,37 @@ fn selected_owner(
             && chess::position_id(&board) == row.position,
         catalog::Stale
     );
-    if row.combined {
-        row.authority.ok_or(catalog::Stale)?.recheck(db)?;
-        let base = crate::opening_variants::coverage_base(db, repertoire, &row.color)?;
-        let variant = base.as_ref().map(|_| repertoire.to_owned());
-        let base = base.unwrap_or_else(|| repertoire.to_owned());
-        catalog::existing_repertoire(db, &base, &row.color)?;
-        chess::visit_route(&route, |_, board, movement| {
-            check_reply(
-                db,
-                &row.color,
-                &chess::position_id(board),
-                repertoire,
-                &chess::uci(movement),
-            )
-        })?;
-        let revision = super::revision(db, &base)?;
-        if variant.is_none() {
-            ensure!(
-                catalog::current_opening_reply(db, &base, &row.position)?.is_none(),
-                catalog::Stale
-            );
-        }
-        return Ok((
-            super::Scan {
-                repertoire: base,
-                color: row.color,
-                variant,
-                dataset: None,
-                route,
-                through: HORIZON,
-            },
-            revision,
-            super::Gap {
-                fen: chess::fen(&board),
-                variant_owned: false,
-                moves: vec![],
-                alternate_routes: vec![],
-                probability: row.maia.unwrap_or_default(),
-            },
-        ));
+    if captured != AuthoringBasis::capture(db)? {
+        super::combined::revalidate(db, &row.color, &route, &row.position, stopped)?;
     }
-    let owner = owner.ok_or(catalog::Stale)?;
-    let revision = super::revision(db, repertoire)?;
-    ensure!(
-        catalog::has_coverage_anchor(
+    let base = crate::opening_variants::coverage_base(db, repertoire, &row.color)?;
+    let variant = base.as_ref().map(|_| repertoire.to_owned());
+    let base = base.unwrap_or_else(|| repertoire.to_owned());
+    catalog::existing_repertoire(db, &base, &row.color)?;
+    let revision = super::revision(db, &base)?;
+    chess::visit_route(&route, |_, board, movement| {
+        ensure!(!stopped(), optional_read::Unavailable);
+        check_reply(
             db,
-            repertoire,
             &row.color,
-            &owner.anchor_line,
-            &owner.lead_in,
-            owner.anchor_plies,
-        )?,
-        catalog::Stale
-    );
-    if revision != owner.reply_revision {
+            &chess::position_id(board),
+            repertoire,
+            &chess::uci(movement),
+        )
+    })?;
+    if variant.is_none() {
         ensure!(
-            follows_published_replies(
-                db,
-                repertoire,
-                &row.color,
-                &owner.lead_in,
-                owner.anchor_plies,
-                &|| false,
-            )?,
+            catalog::current_opening_reply(db, &base, &row.position)?.is_none(),
             catalog::Stale
         );
     }
-    ensure!(
-        catalog::current_opening_reply(db, repertoire, &row.position)?.is_none(),
-        catalog::Stale
-    );
     Ok((
         super::Scan {
-            repertoire: repertoire.into(),
+            repertoire: base,
             color: row.color,
-            variant: None,
+            variant,
             dataset: None,
-            route: owner.lead_in,
+            route,
             through: HORIZON,
         },
         revision,
@@ -718,15 +612,8 @@ fn row_withheld(
     {
         return Ok(true);
     }
-    if let Some(route) = &gap.route {
-        return chess::route_crosses_positions(route, protected, check);
-    }
-    for owner in &gap.owners {
-        if chess::route_crosses_positions(&owner.lead_in, protected, check)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let route = gap.route.as_ref().ok_or(catalog::Stale)?;
+    chess::route_crosses_positions(route, protected, check)
 }
 
 pub(crate) async fn inspect(
@@ -743,18 +630,8 @@ pub(crate) async fn inspect(
         if row_withheld(&gap, &protected, &check)? {
             return Ok(json!({"status":"withheld"}));
         }
-        let authorable = match &gap.authority {
-            Some(captured) => captured == &AuthoringBasis::capture(&tx)?,
-            None => !gap.combined || gap.route.is_none(),
-        };
-        let position = gap.position.clone();
-        let (route, color) = if let Some(route) = gap.route {
-            (route, gap.color)
-        } else {
-            let (scan, _, _) = selected_owner(&tx, gap, &address.repertoire)?;
-            (scan.route, scan.color)
-        };
-        Ok(json!({"status":"ready","route":route,"color":color,"position":position,"authorable":authorable,
+        let route = gap.route.ok_or(catalog::Stale)?;
+        Ok(json!({"status":"ready","route":route,"color":gap.color,"position":gap.position,
             "disclosure_basis":crate::opening_disclosure::basis(&protected),
             "dataset":address.dataset,"generation":address.generation,"ordinal":address.ordinal,"repertoire":address.repertoire}))
     }).await.map(crate::json_view::json_view).map_err(ApiError)
@@ -798,13 +675,11 @@ pub(crate) async fn list(
         let mut rows = query.query((&generation, page.offset))?;
         let mut gaps = Vec::new();
         while let Some(row) = rows.next()? {
-            let mut gap: RankedGap = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+            let gap: RankedGap = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
             if row_withheld(&gap, &protected, &check)? {
                 gaps.push(json!({"withheld":true}));
                 continue;
             }
-            let mut displayed = BTreeSet::new();
-            gap.owners.retain(|owner| displayed.insert(owner.repertoire.clone()));
             gaps.push(gap.public());
         }
         let report: Value = serde_json::from_str(&summary)?;
@@ -882,7 +757,6 @@ mod tests {
         let mut row = RankedGap::combined(
             position,
             "white".into(),
-            Vec::new(),
             Some(0.12),
             None,
             None,
@@ -895,7 +769,33 @@ mod tests {
             "INSERT INTO priority_gap_row VALUES('snapshot',0,?1)",
             [serde_json::to_string(&row)?],
         )?;
-        assert!(selected(&db, "snapshot", 0, &second).is_ok());
+        assert!(selected(&db, "snapshot", 0, &second, &|| false).is_ok());
+        let unrelated = catalog::OpeningInput {
+            name: "Other color".into(),
+            color: "black".into(),
+            start_at: 1,
+            route: chess::parse_gap_pgn("1. c4 e5")?.main,
+        };
+        catalog::save_opening(&db, &unrelated, None)?;
+        // This old ranking row is usable after an unrelated edit, even with
+        // neither report preparation nor archive/model evidence available.
+        db.authorizer(Some(
+            |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                rusqlite::hooks::AuthAction::Read { table_name, .. }
+                    if matches!(
+                        table_name,
+                        "games" | "coverage_report" | "priority_gap_head"
+                    ) =>
+                {
+                    rusqlite::hooks::Authorization::Deny
+                }
+                _ => rusqlite::hooks::Authorization::Allow,
+            },
+        ));
+        assert!(selected(&db, "snapshot", 0, &second, &|| false).is_ok());
+        db.authorizer(
+            None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+        );
         let continuation = catalog::OpeningInput {
             name: "Against the Sicilian".into(),
             color: "white".into(),
@@ -904,18 +804,18 @@ mod tests {
         };
         catalog::save_opening(&db, &continuation, Some(&first))?;
         assert!(
-            matches!(selected(&db, "snapshot", 0, &second), Err(error) if error.is::<catalog::Stale>())
+            matches!(selected(&db, "snapshot", 0, &second, &|| false), Err(error) if error.is::<catalog::Stale>())
         );
         Ok(())
     }
 
     #[tokio::test]
-    async fn retained_priority_horizon_rejects_fresh_use_and_replays_an_accepted_save() -> Result<()>
-    {
+    async fn retired_priority_generation_rejects_fresh_use_and_replays_an_accepted_save()
+    -> Result<()> {
         let folder = tempfile::tempdir()?;
         let path = folder.path().join("retained-horizon.sqlite");
         let db = Database::init(&path)?;
-        let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 10";
+        let fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
         let root = Route {
             fen: fen.into(),
             moves: vec!["e2e4".into()],
@@ -933,22 +833,8 @@ mod tests {
         let mut lead_in = root;
         lead_in.moves.push("c7c5".into());
         let position = chess::position_id(&chess::board_at(&lead_in, 2)?);
-        let mut row = RankedGap::combined(
-            position,
-            "white".into(),
-            vec![Owner {
-                repertoire: repertoire.clone(),
-                reply_revision: super::super::revision(&db, &repertoire)?,
-                anchor_plies: 0,
-                anchor_line: repertoire.clone(),
-                lead_in,
-            }],
-            None,
-            Some(1),
-            Some(1),
-            Some(BTreeSet::new()),
-        );
-        row.combined = false;
+        let row = json!({"position":position,"color":"white","score":1.0,"maia":null,"encounters":1,
+            "reached_anchor":1,"distinct_games":1,"provisional":true,"proof":[]});
         db.execute("INSERT INTO priority_gap_stage(generation,next_ordinal,published) VALUES('retained',1,1)", [])?;
         db.execute(
             "INSERT INTO priority_gap_row VALUES('retained',0,?1)",
@@ -956,7 +842,7 @@ mod tests {
         )?;
         let dataset = db::dataset(&db)?;
         let draft = json!({"report":"retained","gap":0,"priority_repertoire":repertoire,
-            "pgn":format!("[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n10. e4 c5 11. Nf3 *")});
+            "pgn":format!("[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. e4 c5 2. Nf3 *")});
         let command = chess::id(&[
             "gap-save-v1",
             &serde_json::to_string(&serde_json::from_value::<crate::gap_edit::Draft>(
@@ -1037,9 +923,9 @@ mod tests {
                 None,
             )
         };
-        let first = save_opening("Knight opening", "1. Nf3 d5 2. d4")?;
+        save_opening("Knight opening", "1. Nf3 d5 2. d4")?;
         let second = save_opening("Queen's pawn", "1. d4 Nf6 2. Nf3")?;
-        let unrelated = save_opening("Sicilian", "1. e4 c5 2. Nc3")?;
+        save_opening("Sicilian", "1. e4 c5 2. Nc3")?;
         let route_a = chess::parse_gap_pgn("1. Nf3 d5 2. d4 Nf6")?.main;
         let route_b = chess::parse_gap_pgn("1. d4 Nf6 2. Nf3 d5")?.main;
         let route_c = chess::parse_gap_pgn("1. d4 d5 2. Nf3 Nf6")?.main;
@@ -1049,10 +935,6 @@ mod tests {
             RankedGap::combined(
                 position,
                 "white".into(),
-                vec![
-                    Owner::combined(&first, route_a.clone()),
-                    Owner::combined(&second, route_b.clone()),
-                ],
                 Some(0.9),
                 Some(3),
                 Some(4),
@@ -1065,7 +947,6 @@ mod tests {
             RankedGap::combined(
                 position_after("1. e4 c5")?,
                 "white".into(),
-                vec![Owner::combined(&unrelated, other.clone())],
                 Some(0.2),
                 Some(1),
                 Some(4),
@@ -1103,7 +984,7 @@ mod tests {
             repertoire: second.clone(),
         };
         let open = body(list(path.clone(), page(0), unprotected).await).await?;
-        assert_eq!(open["gaps"][0]["owners"].as_array().unwrap().len(), 2);
+        assert_eq!(open["gaps"][0]["destinations"], json!([0, 1]));
         assert_eq!(open["gaps"][0]["distinct_games"], 3);
         let inspected = body(inspect(path.clone(), address(), unprotected).await).await?;
         assert_eq!(inspected["position"], rows[0].position);
@@ -1121,77 +1002,6 @@ mod tests {
                 json!({"status":"withheld"})
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn an_old_gap_cannot_use_a_surviving_line_with_a_later_authored_start() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let db = Database::init(&root.path().join("anchor.sqlite"))?;
-        let original = catalog::save_opening(
-            &db,
-            &catalog::OpeningInput {
-                name: "From the start".into(),
-                color: "white".into(),
-                start_at: 0,
-                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3")?.main,
-            },
-            None,
-        )?;
-        let later = catalog::save_opening(
-            &db,
-            &catalog::OpeningInput {
-                name: "After e5".into(),
-                color: "white".into(),
-                start_at: 2,
-                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bb5")?.main,
-            },
-            Some(&original),
-        )?;
-        let route = chess::parse_gap_pgn("1. e4 c5")?.main;
-        let position = chess::position_id(&chess::board_at(&route, 2)?);
-        let mut row = RankedGap::combined(
-            position,
-            "white".into(),
-            vec![Owner {
-                repertoire: original.clone(),
-                reply_revision: super::super::revision(&db, &original)?,
-                anchor_plies: 0,
-                anchor_line: original.clone(),
-                lead_in: route,
-            }],
-            Some(0.12),
-            None,
-            None,
-            Some(BTreeSet::new()),
-        );
-        row.combined = false;
-        db.execute(
-            "INSERT INTO priority_gap_row VALUES('snapshot',0,?1)",
-            [serde_json::to_string(&row)?],
-        )?;
-        db.execute(
-            "INSERT INTO priority_gap_stage(generation,next_ordinal) VALUES('snapshot',1)",
-            [],
-        )?;
-        assert!(
-            matches!(selected(&db, "snapshot", 0, &original), Err(error) if error.is::<catalog::Stale>())
-        );
-        db.execute(
-            "UPDATE priority_gap_stage SET published=1 WHERE generation='snapshot'",
-            [],
-        )?;
-        assert!(selected(&db, "snapshot", 0, &original).is_ok());
-        db.execute("UPDATE openings SET archived=1 WHERE id=?1", [&original])?;
-        assert!(catalog::has_coverage_anchor(
-            &db,
-            &original,
-            "white",
-            &later,
-            &chess::parse_gap_pgn("1. e4 e5")?.main,
-            2
-        )?);
-        assert!(selected(&db, "snapshot", 0, &original).is_err());
         Ok(())
     }
 }
