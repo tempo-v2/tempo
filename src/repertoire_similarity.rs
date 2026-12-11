@@ -1,5 +1,6 @@
 //! Read-only similarity evidence for one repertoire's authored replies.
 use crate::{catalog, chess, db};
+use anyhow::ensure;
 use pgn_reader::shakmaty::{ByColor, ByRole, Chess, Position, san::SanPlus};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -510,6 +511,8 @@ pub struct BrowseRequest {
     other_positions: bool,
     #[serde(default)]
     nearby: bool,
+    #[serde(default)]
+    all_repertoires: bool,
 }
 
 #[derive(Serialize)]
@@ -541,6 +544,8 @@ pub(crate) enum BrowseReply {
         current: Option<crate::catalog::OpeningReplyTarget>,
         #[serde(skip_serializing_if = "Option::is_none")]
         nearby: Option<Vec<NearbyExample>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        nearby_distance: Option<u32>,
     },
 }
 
@@ -568,6 +573,8 @@ impl BrowseRequest {
             return Ok(BrowseReply::Unavailable { status: BrowseStatus::Withheld });
         }
         let snapshot = snapshot(db, &self.repertoire_id, &self.color)?;
+        ensure!(!self.all_repertoires || (self.other_positions && !self.nearby), Error::InvalidRequest);
+        let mut remaining = MAX_REPLIES - snapshot.replies.len();
         let coverage = match catalog::current_opening_reply(db, &self.repertoire_id, &id)? {
             None => Coverage::Gap,
             Some(reply) if reply.quarantined => Coverage::Conflict,
@@ -589,6 +596,34 @@ impl BrowseRequest {
             position, snapshot, self.other_positions || self.nearby,
             (self.nearby && on_repertoire_turn).then_some(&mut examples), withheld, stopped,
         )?;
+        if self.all_repertoires && let Outcome::Ranked { moves } = &mut analysis.outcome {
+            let mut best: BTreeMap<String, Candidate> = moves.drain(..)
+                .map(|move_| (move_.first_move.clone(), move_)).collect();
+            let mut after = String::new();
+            let mut visited = 0;
+            while let Some(repertoire) = catalog::next_repertoire(db, &self.color, &after)? {
+                ensure!(!stopped(), Error::Unavailable);
+                visited += 1;
+                ensure!(visited <= 128, Error::WorkLimit);
+                if repertoire != self.repertoire_id {
+                    let source = snapshot_with_limit(db, &repertoire, &self.color, remaining)?;
+                    remaining -= source.replies.len();
+                    let target = PositionIr::parse(&self.fen)?;
+                    if let Outcome::Ranked { moves } = analyze_all(target, source, false, None, withheld, stopped)?.outcome {
+                        for move_ in moves {
+                            if best.get(&move_.first_move).is_none_or(|existing| {
+                                (move_.distance, &move_.example.position_id) < (existing.distance, &existing.example.position_id)
+                            }) {
+                                best.insert(move_.first_move.clone(), move_);
+                            }
+                        }
+                    }
+                }
+                after = repertoire;
+            }
+            *moves = best.into_values().collect();
+            moves.sort_by(|a, b| (a.distance, &a.first_move).cmp(&(b.distance, &b.first_move)));
+        }
         if !self.nearby && !self.other_positions
             && let Outcome::Ranked { moves } = &mut analysis.outcome
         {
@@ -610,7 +645,10 @@ impl BrowseRequest {
         } else {
             None
         };
-        Ok(BrowseReply::Evidence { analysis, coverage, current, nearby })
+        Ok(BrowseReply::Evidence {
+            analysis, coverage, current, nearby,
+            nearby_distance: self.all_repertoires.then_some(MAX_DISTANCE),
+        })
     }
 }
 
@@ -705,6 +743,34 @@ mod tests {
         assert_eq!(moves[1]["distance"], 12);
         let (_, result) = query(START, &[(AFTER_E5, "g1f3"), (AFTER_C5, "g1f3")]);
         assert_eq!(result["moves"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn all_repertoires_can_match_an_exact_position_owned_by_another_book() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = crate::Database::init(&root.path().join("similar.sqlite"))?;
+        let save = |name: &str, pgn: &str, start_at| {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: name.into(), color: "white".into(), start_at,
+                route: chess::parse_gap_pgn(pgn)?.main,
+            }, None)
+        };
+        let current = save("Current", "1. e4 e5 2. Nf3", 2)?;
+        save("Another book", "1. e4 c5 2. c3", 2)?;
+        let analyze = |all_repertoires| -> anyhow::Result<serde_json::Value> {
+            let request = BrowseRequest {
+                dataset: db::dataset(&db)?, fen: AFTER_C5.into(), repertoire_id: current.clone(),
+                color: "white".into(), other_positions: true, nearby: false, all_repertoires,
+            };
+            Ok(serde_json::to_value(request.read(&db, &[], &|| false)?)?)
+        };
+        let scoped = analyze(false)?;
+        assert!(scoped["moves"].as_array().unwrap().iter().all(|m| m["first_move"] != "c2c3"));
+        let cross = analyze(true)?;
+        assert_eq!(cross["moves"][0]["first_move"], "c2c3");
+        assert_eq!(cross["moves"][0]["distance"], 0);
+        assert_eq!(cross["nearby_distance"], MAX_DISTANCE);
+        Ok(())
     }
 
     #[test]

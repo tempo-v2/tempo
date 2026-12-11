@@ -1737,6 +1737,7 @@ for (const { variant, destination } of [
     try {
       await view.render();
       await view.click("Gaps");
+      await view.click("Scan a repertoire");
       await view.click(variant ? "Retry same variant save" : "Retry same save");
       assert.deepEqual(attempts.map(body => JSON.parse(body)), [variant
         ? { draft: variantCommand.draft, command: variantCommand.command, dataset: "B" } : baseCommand]);
@@ -1748,6 +1749,7 @@ for (const { variant, destination } of [
         activeDataset = "A";
       }
       await view.click("Gaps");
+      await view.click("Scan a repertoire");
       assert.deepEqual(reads, [["B", report],
         [activeDataset, destination === "another report" ? "another-report" : report]]);
       assert.ok(view.document.querySelector('a[href*="lichess.org"]'), "the replacement Gaps view has authorized its page");

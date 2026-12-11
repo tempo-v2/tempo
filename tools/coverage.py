@@ -54,10 +54,17 @@ def forecast(data, predict, limit=3000):
         if board.turn == learner:
             card = cards.get(position)
             if card is None:
-                gap = gaps.setdefault((position, variant_owned), dict(fen=board.fen(), moves=line, probability=0.))
-                if variant_owned:
-                    gap["variant_owned"] = True
-                gap["probability"] += mass
+                identity = (position, variant_owned)
+                gap = gaps.get(identity)
+                if gap is None:
+                    gap = dict(fen=board.fen(), moves=line, probability=mass)
+                    if variant_owned:
+                        gap["variant_owned"] = True
+                    gaps[identity] = gap
+                else:
+                    # Each search node has a unique move suffix from the root.
+                    gap.setdefault("alternate_routes", []).append(line)
+                    gap["probability"] += mass
                 continue
             if card["quarantined"] or len(card["answers"]) != 1:
                 conflict += mass

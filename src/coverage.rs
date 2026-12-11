@@ -29,7 +29,24 @@ pub struct Gap {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) variant_owned: bool,
     moves: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    alternate_routes: Vec<Vec<String>>,
     probability: f64,
+}
+
+#[derive(Serialize)]
+struct GapView<'a> {
+    fen: &'a str,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    variant_owned: bool,
+    moves: &'a [String],
+    probability: f64,
+}
+
+impl Gap {
+    fn routes(&self) -> impl Iterator<Item = &Vec<String>> + Clone {
+        std::iter::once(&self.moves).chain(&self.alternate_routes)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,6 +62,7 @@ pub struct Forecast {
 }
 
 const CURRENT_MODEL: &str = "maia3-5m-1500-history-v1";
+const FORECAST_INPUT_VERSION: &str = "published-replies-and-witnesses-v2";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum ForecastModel {
@@ -97,9 +115,14 @@ struct StudyInput {
 
 impl Projection {
     fn prepare(forecast: &Forecast) -> Result<Self> {
+        let mut routes = forecast.gaps.iter().flat_map(Gap::routes);
         ensure!(
-            forecast.gaps.len() <= MAX_NODES && forecast.paths.len() <= MAX_NODES,
+            routes.clone().count() <= MAX_NODES && forecast.paths.len() <= MAX_NODES,
             "Coverage forecast exceeds its node budget"
+        );
+        ensure!(
+            routes.all(|moves| moves.len() <= 2 * MAX_PATH),
+            "Coverage gap route exceeds its move budget"
         );
         let mut ids = HashMap::new();
         let mut cards = Vec::new();
@@ -189,6 +212,7 @@ pub fn backfill_views(db: &Connection) -> Result<()> {
 pub(crate) type WithheldPositions = fn(&Connection) -> Result<Vec<String>>;
 
 pub mod review;
+pub(crate) mod priority;
 mod scan;
 pub use catalog::authored_reply_revision as revision;
 pub use scan::{ScanFailure, start};
@@ -214,11 +238,31 @@ fn scan_metadata(db: &Connection, id: &str) -> Result<(Scan, i64)> {
 
 fn base_report_id(dataset: &str, revision: i64, scan: &Scan) -> Result<String> {
     Ok(chess::id(&[
+        FORECAST_INPUT_VERSION,
         CURRENT_MODEL,
         dataset,
         &revision.to_string(),
         &serde_json::to_string(scan)?,
     ]))
+}
+
+fn predecessor_report_id(dataset: &str, revision: i64, scan: &Scan) -> Result<String> {
+    Ok(chess::id(&[
+        CURRENT_MODEL,
+        dataset,
+        &revision.to_string(),
+        &serde_json::to_string(scan)?,
+    ]))
+}
+
+fn variant_report_id(base: &str, basis: &crate::opening_variants::Basis) -> Result<String> {
+    Ok(chess::id(&["variant-coverage-v2", base, &serde_json::to_string(basis)?]))
+}
+
+fn base_report_proves_dataset(dataset: &str, id: &str, scan: &Scan, rev: i64) -> Result<bool> {
+    Ok(scan.variant.is_none()
+        && (base_report_id(dataset, rev, scan)? == id
+            || predecessor_report_id(dataset, rev, scan)? == id))
 }
 
 pub(crate) fn check_command_dataset(
@@ -234,7 +278,7 @@ pub(crate) fn check_command_dataset(
         // report identity attests its origin, including after a database copy.
         let (scan, revision) = scan_metadata(db, report).map_err(|_| crate::db::DatasetMismatch)?;
         ensure!(
-            scan.variant.is_none() && base_report_id(&dataset, revision, &scan)? == report,
+            base_report_proves_dataset(&dataset, report, &scan, revision)?,
             crate::db::DatasetMismatch
         );
     }
@@ -242,20 +286,55 @@ pub(crate) fn check_command_dataset(
 }
 
 pub(crate) fn fresh(db: &Connection, id: &str, scan: &Scan, rev: i64) -> Result<bool> {
+    let dataset = crate::db::dataset(db)?;
+    let predecessor = predecessor_report_id(&dataset, rev, scan)?;
     let Some(variant) = &scan.variant else {
-        return Ok(revision(db, &scan.repertoire)? == rev);
+        return Ok(id != predecessor && revision(db, &scan.repertoire)? == rev);
     };
+    let recorded = recorded_variant_basis(db, id, variant, rev)?;
+    if id == variant_report_id(&predecessor, &recorded)? {
+        return Ok(false);
+    }
+    let current = crate::opening_variants::basis(db, &scan.repertoire, &scan.color, variant);
+    match current {
+        Ok(current) => {
+            Ok(current == recorded)
+        }
+        Err(error) if error.is::<crate::catalog::MissingRepertoire>() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn recorded_variant_basis(
+    db: &Connection,
+    id: &str,
+    variant: &str,
+    rev: i64,
+) -> Result<crate::opening_variants::Basis> {
     let expected: (i64, i64) = db.query_row(
         "SELECT base_lines,variant_revision FROM coverage_variant_report WHERE report=?1 AND variant=?2",
         (id, variant), |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let current = crate::opening_variants::basis(db, &scan.repertoire, &scan.color, variant);
-    match current {
-        Ok(current) => {
-            Ok((current.replies, current.lines, current.variant) == (rev, expected.0, expected.1))
+    Ok(crate::opening_variants::Basis {
+        replies: rev,
+        lines: expected.0,
+        variant: expected.1,
+    })
+}
+
+fn report_proves_gap_routes(
+    db: &Connection,
+    dataset: &str,
+    id: &str,
+    scan: &Scan,
+    rev: i64,
+) -> Result<bool> {
+    let base = base_report_id(dataset, rev, scan)?;
+    match &scan.variant {
+        Some(variant) => {
+            Ok(id == variant_report_id(&base, &recorded_variant_basis(db, id, variant, rev)?)?)
         }
-        Err(error) if error.is::<crate::catalog::MissingRepertoire>() => Ok(false),
-        Err(error) => Err(error),
+        None => Ok(id == base),
     }
 }
 
@@ -310,18 +389,19 @@ fn page_view(
     }
     let dataset = crate::db::dataset(db)?;
     let disclosure_basis = crate::opening_disclosure::basis(withheld);
-    let verified = scan.variant.is_none() && base_report_id(&dataset, rev, &scan)? == id;
+    let verified = base_report_proves_dataset(&dataset, id, &scan, rev)?;
     let check = || {
         ensure!(!stopped(), optional_read::Unavailable);
         Ok(())
     };
     if !withheld.is_empty() {
-        let mut protected = chess::route_crosses_positions(&scan.route, withheld, &check)?;
-        for gap in &gaps {
+        let mut protected = !report_proves_gap_routes(db, &dataset, id, &scan, rev)?
+            || chess::route_crosses_positions(&scan.route, withheld, &check)?;
+        for suffix in gaps.iter().flat_map(Gap::routes) {
             if protected {
                 break;
             }
-            protected = chess::route_crosses_positions(&recorded_lead_in(&scan, gap), withheld, &check)?;
+            protected = chess::route_crosses_positions(&lead_in(&scan, suffix), withheld, &check)?;
         }
         if protected {
             // Retained pre-dataset commands use the report's origin proof, not its moves.
@@ -345,7 +425,15 @@ fn page_view(
     header["disclosure_basis"] = json!(disclosure_basis);
     header["id"] = json!(id);
     header["scan"] = serde_json::to_value(scan)?;
-    header["gaps"] = serde_json::to_value(gaps)?;
+    let views: Vec<_> = gaps.iter()
+        .map(|gap| GapView {
+            fen: &gap.fen,
+            variant_owned: gap.variant_owned,
+            moves: &gap.moves,
+            probability: gap.probability,
+        })
+        .collect();
+    header["gaps"] = serde_json::to_value(views)?;
     Ok(header)
 }
 
@@ -460,8 +548,12 @@ pub fn selected(c: &Connection, id: &str, index: usize) -> Result<(Scan, i64, Ga
 }
 
 pub fn recorded_lead_in(scan: &Scan, gap: &Gap) -> chess::Route {
+    lead_in(scan, &gap.moves)
+}
+
+fn lead_in(scan: &Scan, suffix: &[String]) -> chess::Route {
     let mut route = scan.route.clone();
-    route.moves.extend(gap.moves.iter().cloned());
+    route.moves.extend(suffix.iter().cloned());
     route
 }
 
@@ -476,6 +568,7 @@ static APPLY: Semaphore = Semaphore::const_new(1);
 pub(crate) async fn drain() {
     let _rank_apply = APPLY.acquire().await;
     scan::drain().await;
+    priority::drain().await;
 }
 
 fn apply_receipt(db: &Connection, report: &str, command: &str) -> Result<Option<Value>> {
@@ -554,7 +647,7 @@ pub async fn apply(
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             ensure!(serde_json::from_str::<ForecastModel>(&model)?.is_current(), SupersededModel);
-            ensure!(self::revision(&tx, &scan.repertoire)? == revision, crate::catalog::Stale);
+            ensure!(fresh(&tx, &id, &scan, revision)?, crate::catalog::Stale);
             let reach: HashMap<String, f64> = serde_json::from_str(&reach)?;
             let cards = reach.len();
             let order = crate::opening_rank::StagedOrder::prepare_until(&tx, &id, &reach, &stopped)?;
@@ -651,7 +744,7 @@ mod tests {
             through: 10,
         };
         let revision = 3;
-        let id = base_report_id(&dataset, revision, &scan)?;
+        let id = predecessor_report_id(&dataset, revision, &scan)?;
         let snapshot = serde_json::to_string(&scan)?;
         for db in [&original, &replacement] {
             db.execute(
@@ -696,6 +789,7 @@ mod tests {
                     variant_owned: false,
                     fen: index.to_string(),
                     moves: vec![],
+                    alternate_routes: vec![],
                     probability: 0.01,
                 })
                 .collect(),
@@ -766,19 +860,23 @@ mod tests {
             name: "Other line".into(), color: "white".into(), start_at: 0,
             route: route("1. e4 c5 2. Nf3 d6 3. d4")?,
         }, Some(&book))?;
-        let seed = |lead: chess::Route, moves: Vec<String>, through: u32| -> Result<String> {
+        catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Flexible Sicilian".into(), color: "white".into(), start_at: 0,
+            route: route("1. e4 c5 2. Nf3 e6 3. Nc3")?,
+        }, Some(&book))?;
+        let seed = |lead: chess::Route, moves: Vec<String>, alternatives: Vec<Vec<String>>, through: u32, legacy: bool| -> Result<String> {
             let scan = Scan {
                 repertoire: book.clone(), color: "white".into(), variant: None,
                 dataset: None, route: lead, through,
             };
             let rev = revision(&db, &book)?;
-            let id = base_report_id(&dataset, rev, &scan)?;
+            let id = if legacy { predecessor_report_id(&dataset, rev, &scan)? } else { base_report_id(&dataset, rev, &scan)? };
             let mut end = scan.route.clone();
             end.moves.extend(moves.iter().cloned());
-            let gap = Gap {
-                fen: chess::fen(&chess::board_at(&end, end.moves.len())?),
-                moves, variant_owned: false, probability: 1.0,
-            };
+            let gap = serde_json::from_value(json!({
+                "fen": chess::fen(&chess::board_at(&end, end.moves.len())?),
+                "moves":moves,"alternate_routes":alternatives,"probability":1.0,
+            }))?;
             let forecast = Forecast {
                 model: ForecastModel::Maia3, gaps: vec![gap], reach: HashMap::new(),
                 paths: vec![], ended: 0.0, conflict: 0.0, unresolved: 0.0,
@@ -788,9 +886,20 @@ mod tests {
             Projection::prepare(&forecast)?.insert(&db, &id)?;
             Ok(id)
         };
-        let review = seed(protected.clone(), vec![], 4)?;
-        let crosses = seed(protected, vec!["b1c3".into(), "g8f6".into()], 5)?;
-        let unrelated = seed(route("1. e4 c5 2. Nf3 d6")?, vec![], 4)?;
+        let review = seed(protected.clone(), vec![], vec![], 4, false)?;
+        let crosses = seed(protected, vec!["b1c3".into(), "g8f6".into()], vec![], 5, false)?;
+        let unrelated = seed(route("1. e4 c5 2. Nf3 d6")?, vec![], vec![], 4, false)?;
+        let anchor = route("1. e4 c5")?;
+        let representative = route("1. e4 c5 2. Nf3 e6 3. Nc3 Nc6")?;
+        let alternative = route("1. e4 c5 2. Nf3 Nc6 3. Nc3 e6")?;
+        assert_eq!(
+            chess::position_id(&chess::board_at(&representative, representative.moves.len())?),
+            chess::position_id(&chess::board_at(&alternative, alternative.moves.len())?),
+        );
+        let suffix = representative.moves[anchor.moves.len()..].to_vec();
+        let transposed = seed(anchor.clone(), suffix.clone(), vec![alternative.moves[anchor.moves.len()..].to_vec()], 6, false)?;
+        let legacy = seed(anchor, suffix, vec![], 6, true)?;
+        let known_single = seed(route("1. e4 c5 2. Nf3 e6")?, representative.moves[4..].to_vec(), vec![], 6, false)?;
         let draft = json!({"report":review,"gap":0,"pgn":"1. e4 c5 2. Nf3 Nc6 3. c3"});
         let receipt_key = chess::id(&["gap-save-v1", &serde_json::to_string(
             &serde_json::from_value::<crate::gap_edit::Draft>(draft.clone())?,
@@ -819,10 +928,18 @@ mod tests {
             let review_page = format!("{review}/gaps");
             let crossing_page = format!("{crosses}/gaps");
             let unrelated_page = format!("{unrelated}/gaps");
+            let transposed_page = format!("{transposed}/gaps");
+            let legacy_page = format!("{legacy}/gaps");
+            let single_page = format!("{known_single}/gaps");
             let correction = json!({"draft":draft,"position":protected_id});
             let (status, opening) = request(&crossing_page, None).await?;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(opening["gaps"][0]["moves"], json!(["b1c3", "g8f6"]));
+            let visible = request(&transposed_page, None).await?.1;
+            assert_eq!(visible["gaps"][0]["moves"], json!(["g1f3", "e7e6", "b1c3", "b8c6"]));
+            assert_eq!(visible["gaps"][0]["probability"], 1.0);
+            assert!(visible["gaps"][0].get("alternate_routes").is_none());
+            assert!(request(&legacy_page, None).await?.1["gaps"].is_array());
             assert_eq!(request("gaps/review", Some(inspect(&review))).await?.1["san"], "Nc3");
             assert_eq!(request("preview", Some(draft.clone())).await?.1["conflicts"][0]["saved"]["movement"], "b1c3");
             assert!(request("correct", Some(correction.clone())).await?.1["pgn"].as_str().unwrap().contains("Nc3"));
@@ -843,6 +960,13 @@ mod tests {
                 "id":crosses,"dataset":dataset,"verified_dataset":dataset,"withheld":true,
                 "disclosure_basis":protected_basis,
             })));
+            for (page, id) in [(&transposed_page, &transposed), (&legacy_page, &legacy)] {
+                assert_eq!(request(page, None).await?, (StatusCode::OK, json!({
+                    "id":id,"dataset":dataset,"verified_dataset":dataset,"withheld":true,
+                    "disclosure_basis":protected_basis,
+                })));
+            }
+            assert_eq!(request(&single_page, None).await?.1["gaps"][0]["probability"], 1.0);
             assert_ne!(opening["disclosure_basis"], protected_basis);
             assert_eq!(request(&review_page, None).await?.1["gaps"][0]["moves"], json!([]),
                 "stopping at the position never names its reply");

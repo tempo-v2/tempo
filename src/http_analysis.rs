@@ -31,6 +31,32 @@ pub(super) async fn apply_coverage(
     app.call(id, input).await
 }
 
+pub(super) async fn priority_gaps(
+    State(app): State<application::PriorityGaps>,
+    axum::extract::Query(page): axum::extract::Query<crate::coverage::priority::Page>,
+) -> ViewResult {
+    app.call(page).await
+}
+
+#[derive(serde::Deserialize)]
+pub(super) struct PriorityRefresh {
+    dataset: String,
+}
+
+pub(super) async fn inspect_priority_gap(
+    State(app): State<application::InspectPriorityGap>,
+    axum::extract::Query(address): axum::extract::Query<crate::coverage::priority::Address>,
+) -> ViewResult {
+    app.call(address).await
+}
+
+pub(super) async fn refresh_priority_gaps(
+    State(app): State<application::RefreshPriorityGaps>,
+    Json(input): Json<PriorityRefresh>,
+) -> ApiResult {
+    app.call(input.dataset).await
+}
+
 pub(super) async fn start_coverage(
     State(app): State<application::StartCoverage>,
     Json(scan): Json<crate::coverage::Scan>,

@@ -156,6 +156,13 @@ pub fn color_name(color: Color) -> &'static str {
     }
 }
 
+/// A position can still reach the learner's decision on the last full move.
+pub(crate) fn within_learner_horizon(board: &Chess, learner: Color, horizon: u32) -> bool {
+    let fullmove = board.fullmoves().get();
+    fullmove < horizon
+        || fullmove == horizon && (board.turn() == Color::White || learner == Color::Black)
+}
+
 /// Walk the legal source move order using the board before each ply.
 pub fn visit_route(
     route: &Route,
