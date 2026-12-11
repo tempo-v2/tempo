@@ -11,14 +11,14 @@ use sha2::{Digest, Sha256};
 
 const MAX_RECEIPT_BYTES: usize = 64 * 1024;
 
-// These fingerprints identify the originals approved for the five historical
-// repairs. The archived receipts supply the before and after content.
-const CONFIRMED_ORIGINALS: [&str; 5] = [
-    "6f74bc8ebbb4aed9aa70dd995d6048748c24eae9e374c25e1f5f600cb7829faa",
-    "94564dfd516f949aabdc39c11458e0ec017dd037267be26837413b049bc99018",
-    "aa30ba07fb30c1ca393cf398bdeb917e7852f9060a0ff7ebd5b0d7fba2f8b5ac",
-    "da00328a0b28f7779c8abfc166aa88ff7a5e322ad09bcb548e204f0ec7a0ef94",
-    "f4d072637b5eeb8974dc7c46bf11e687c292c6e7aca89f089a8ff4a5ee2371d7",
+// These fingerprints bind the five historical approvals to their addressed
+// source and destination routes and incident identities.
+const CONFIRMED_REPAIRS: [&str; 5] = [
+    "37341975ed89a77b51ec65fc2747d0d5cdedcaa1a0e65c68df24c86fbb43b4c8",
+    "1d3307c464c0b7fa00c222e8a97e64534ffda46b7135998e80b4ef988d95fcdc",
+    "06c24123cc109f8cf6a59728c3dd043dd17ddff215e0bb90b94a289581dcb350",
+    "d1d0d5aff185b4ee61d391cad4eed1fe36a0ba7093d2f8dc0c4538a43b87c26f",
+    "02eab20647f1f71d15e175dcfabf1b02b81457fc961eb0da6dc007e9a6266118",
 ];
 
 #[derive(Debug)]
@@ -43,16 +43,12 @@ struct AcceptedRepair {
 struct Entry {
     old_card: String,
     corrected_card: String,
-    #[serde(rename = "incident_attempt")]
-    _attempt: i64,
-    #[serde(rename = "incident_play")]
-    _play: i64,
+    incident_attempt: i64,
+    incident_play: i64,
     old: CardBasis,
     corrected: CardPublication,
-    #[serde(rename = "corrected_solver")]
-    _solver: String,
-    #[serde(rename = "corrected_answers")]
-    _answers: Vec<String>,
+    corrected_solver: String,
+    corrected_answers: Vec<String>,
     #[serde(rename = "destination")]
     _destination: Option<CardBasis>,
     #[serde(rename = "active")]
@@ -146,10 +142,20 @@ pub(super) fn verifies(db: &Connection, original: &str, corrected: &str) -> Resu
         entry.old_card == original && entry.corrected_card == corrected && mapped_card == corrected,
         Invalid
     );
-    let mut fingerprint = Sha256::new();
-    fingerprint.update(original.as_bytes());
-    fingerprint.update(serde_json::to_vec(&entry.old.content.route)?);
-    if !CONFIRMED_ORIGINALS.contains(&format!("{:x}", fingerprint.finalize()).as_str()) {
+    let facts = (
+        original,
+        &entry.old.content.route,
+        corrected,
+        &entry.corrected.route,
+        entry.incident_attempt,
+        entry.incident_play,
+    );
+    let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&facts)?));
+    if !CONFIRMED_REPAIRS.contains(&fingerprint.as_str())
+        || destination_after.publication.as_ref() != Some(&entry.corrected)
+        || destination_after.content.color != entry.corrected_solver
+        || destination_after.content.answers != entry.corrected_answers
+    {
         return Ok(false);
     }
     // Content damage on either side makes this mapping unverified without

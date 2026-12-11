@@ -393,13 +393,17 @@ mod tests {
         assert_eq!(report["counts"]["retired_confirmed_original"], 1);
         assert_eq!(report["counts"]["verified_retained_repair"], 1);
         assert_eq!(read.total_changes(), 0);
-        for (field, value) in [
-            ("corrected_card", json!("different-card")),
-            ("incident_play", json!("invalid")),
-            ("queue", json!(false)),
+        for (path, value) in [
+            ("/entry/corrected_card", json!("different-card")),
+            ("/entry/incident_play", json!("invalid")),
+            ("/entry/incident_play", json!(47)),
+            ("/entry/queue", json!(false)),
+            ("/entry/corrected_solver", json!("white")),
+            ("/entry/corrected_answers", json!(["f6f1"])),
+            ("/destination_after/publication", Value::Null),
         ] {
             let mut damaged = receipt.clone();
-            damaged["entry"][field] = value;
+            *damaged.pointer_mut(path).unwrap() = value;
             store(&damaged)?;
             let report = evaluate(load(&mut read, "")?, None).await;
             assert_eq!(report["counts"]["structural_invalid"], 2);
