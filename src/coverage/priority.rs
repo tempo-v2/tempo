@@ -55,6 +55,35 @@ struct Scope {
     name: String,
 }
 
+fn follows_published_replies(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    route: &Route,
+    start: usize,
+    stopped: &dyn Fn() -> bool,
+) -> Result<bool> {
+    let mut board = chess::board_at(route, start)?;
+    for played in &route.moves[start..] {
+        ensure!(!stopped(), optional_read::Unavailable);
+        let movement = chess::parse_move(&board, played)?;
+        if chess::color_name(board.turn()) == color {
+            let position = chess::position_id(&board);
+            let Some(published) = catalog::current_opening_reply(db, repertoire, &position)?
+                .filter(|reply| !reply.quarantined)
+            else {
+                return Ok(false);
+            };
+            let [expected]: [String; 1] = serde_json::from_str(&published.answers)?;
+            if expected != chess::uci(movement) {
+                return Ok(false);
+            }
+        }
+        board.play_unchecked(movement);
+    }
+    Ok(true)
+}
+
 fn scopes(db: &Connection, dataset: &str, stopped: &dyn Fn() -> bool) -> Result<Vec<Scope>> {
     let mut result = Vec::new();
     for learner in [Color::White, Color::Black] {
@@ -85,9 +114,21 @@ fn scopes(db: &Connection, dataset: &str, stopped: &dyn Fn() -> bool) -> Result<
             });
             let mut roots: Vec<(String, Route)> = Vec::new();
             for (line, route) in anchors {
-                if roots
+                ensure!(!stopped(), optional_read::Unavailable);
+                // Any witness from a shorter prefix also covers the suffix of the longest one.
+                if let Some((_, root)) = roots
                     .iter()
-                    .any(|(_, root)| root.fen == route.fen && route.moves.starts_with(&root.moves))
+                    .rev()
+                    .find(|(_, root)| root.fen == route.fen && route.moves.starts_with(&root.moves))
+                    && (root.moves.len() == route.moves.len()
+                        || follows_published_replies(
+                            db,
+                            &id,
+                            color,
+                            &route,
+                            root.moves.len(),
+                            stopped,
+                        )?)
                 {
                     continue;
                 }
@@ -596,17 +637,17 @@ fn selected_owner(
         catalog::Stale
     );
     if revision != owner.reply_revision {
-        chess::visit_route(&owner.lead_in, |index, board, movement| {
-            if index >= owner.anchor_plies && chess::color_name(board.turn()) == row.color {
-                let position = chess::position_id(board);
-                let expected = catalog::current_opening_reply(db, repertoire, &position)?
-                    .filter(|reply| !reply.quarantined)
-                    .ok_or(catalog::Stale)?;
-                let [reply]: [String; 1] = serde_json::from_str(&expected.answers)?;
-                ensure!(reply == chess::uci(movement), catalog::Stale);
-            }
-            Ok(())
-        })?;
+        ensure!(
+            follows_published_replies(
+                db,
+                repertoire,
+                &row.color,
+                &owner.lead_in,
+                owner.anchor_plies,
+                &|| false,
+            )?,
+            catalog::Stale
+        );
     }
     let fen = chess::fen(&chess::board_at(&owner.lead_in, owner.lead_in.moves.len())?);
     ensure!(
@@ -1018,6 +1059,103 @@ mod tests {
         c.execute("UPDATE games SET white='New label', source_url='https://example.invalid' WHERE ordinal=1", [])?;
         assert_eq!(games::coverage_archive_revision(&c)?, revision);
         assert_eq!(run()?[0].position, weaker_id);
+        Ok(())
+    }
+
+    #[test]
+    fn authored_starts_through_learner_deviations_keep_independent_archive_scopes() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("authored-scopes.sqlite");
+        let mut db = Database::init(&path)?;
+        let author = |name: &str, pgn, start_at, repertoire| -> Result<String> {
+            catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: name.into(),
+                    color: "white".into(),
+                    start_at,
+                    route: chess::parse_gap_pgn(pgn)?.main,
+                },
+                repertoire,
+            )
+        };
+        let base = author("From the start", "1. e4", 0, None)?;
+        let reachable = author("King's pawn", "1. e4 e5 2. Nf3", 2, Some(&base))?;
+        let independent = author("Queen's gambit", "1. d4 d5 2. c4", 2, Some(&base))?;
+        let today = chrono::Local::now().date_naive();
+        archive(
+            &db,
+            "King's pawn opponent",
+            "1. e4 e5 2. Nf3 Nc6 3. Bb5",
+            today,
+        )?;
+        archive(
+            &db,
+            "Queen's gambit opponent",
+            "1. d4 d5 2. c4 e6 3. Nc3",
+            today,
+        )?;
+
+        let tx = db.transaction()?;
+        let captured = basis(&tx)?;
+        let scopes = scopes(&tx, &captured.dataset, &|| false)?;
+        tx.commit()?;
+        assert!(scopes.iter().all(|scope| scope.anchor_line != reachable));
+        assert_eq!(
+            scopes
+                .iter()
+                .map(|scope| scope.anchor_line.as_str())
+                .collect::<Vec<_>>(),
+            [base, independent]
+        );
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let mut archive_pages = MAX_ARCHIVE_PAGES;
+        let mut gaps = Vec::new();
+        for scope in scopes {
+            let counts = game_counts(
+                &path,
+                &scope.scan,
+                &captured,
+                Instant::now() + Duration::from_secs(5),
+                &shutdown,
+                &mut archive_pages,
+            )?;
+            gaps.extend(scope_gaps(
+                &scope.scan,
+                &scope.anchor_line,
+                &scope.anchor_line,
+                scope.revision,
+                None,
+                Some(counts),
+            )?);
+        }
+        let ranked = rank(gaps)?;
+        let expected = |pgn| -> Result<String> {
+            let route = chess::parse_gap_pgn(pgn)?.main;
+            Ok(chess::position_id(&chess::board_at(
+                &route,
+                route.moves.len(),
+            )?))
+        };
+        assert_eq!(ranked.len(), 2);
+        let queen = expected("1. d4 d5 2. c4 e6")?;
+        let king = expected("1. e4 e5 2. Nf3 Nc6")?;
+        assert_eq!(
+            (
+                &ranked[0].position,
+                ranked[0].encounters,
+                ranked[0].reached_anchor
+            ),
+            (&queen, Some(1), Some(1))
+        );
+        assert_eq!(
+            (
+                &ranked[1].position,
+                ranked[1].encounters,
+                ranked[1].reached_anchor
+            ),
+            (&king, Some(1), Some(2))
+        );
         Ok(())
     }
 
