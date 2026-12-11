@@ -200,6 +200,45 @@ test("an exact save receipt advances across a page while the routine first-page 
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
 });
 
+for (const code of ["stale_gap", "opening_reply_conflict"]) {
+  test(`save rejection ${code} leaves the gap and its destinations open`, async t => {
+    const previews = [];
+    const saves = [];
+    const rejection = "The selected repertoire changed. Choose a destination and try again.";
+    const screen = await mountPriorityGaps(t, {
+      list: fixture => Response.json(fixture),
+      preview: draft => {
+        previews.push(draft);
+        return Response.json({ ...previewResult, command: previews.length === 1 ? "rejected-command" : saveReceipt.command });
+      },
+      save: request => {
+        saves.push(JSON.parse(request.body));
+        return saves.length === 1 ? Response.json({ code, error: rejection }, { status: 409 }) : Response.json(saveReceipt);
+      },
+    });
+
+    await screen.click(/^e4 c5$/);
+    await screen.chooseOwner("b");
+    await screen.click(/^Confirm Nf3 and next$/);
+    assert.equal(screen.document.querySelector('[role="alert"]').textContent, rejection);
+    assert.match(screen.document.body.textContent, /Gap 1 of 2/);
+    assert.deepEqual(screen.inspected, [[0, "a"], [0, "b"]]);
+    assert.equal(screen.journal.has(priorityStorage + ".save"), false);
+    assert.equal(screen.journal.has(priorityStorage + ".saved"), false);
+    const destinations = screen.document.querySelector("select");
+    assert.deepEqual([...destinations.querySelectorAll("option")].map(option => option.value), ["a", "b"]);
+    assert.equal(destinations.value, "b");
+
+    await screen.chooseOwner("a");
+    await screen.click(/^Confirm Nf3 and next$/);
+    assert.deepEqual(saves.map(save => [save.command, save.draft.priority_repertoire]), [
+      ["rejected-command", "b"], [saveReceipt.command, "a"],
+    ]);
+    assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+    assert.equal(JSON.parse(screen.journal.get(priorityStorage + ".saved")).command, saveReceipt.command);
+  });
+}
+
 test("hiding clears the disclosed routes and cancels optional deliveries while a journaled save settles", async t => {
   const append = deferred();
   const preview = deferred();

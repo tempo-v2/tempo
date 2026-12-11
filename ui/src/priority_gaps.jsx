@@ -236,7 +236,6 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial }) {
       }
       if (["stale_gap", "opening_reply_conflict"].includes(error.code)) {
         await settleCommand(storage, "save", command);
-        if (mounted.current && revision === authorization.current && current) next(current);
       }
       throw error;
     }
