@@ -1016,8 +1016,19 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     <span>{showGameDraft && draft.moves.length ? `Line through ${game.moveNumber() - Number(game.turn() === "w")}${game.turn() === "w" ? "..." : "."}${game.history().at(-1)}` :
       `${draft.moves.length - draft.start_at} continuation plies`}</span>
   </div>;
+  const reviewReply = browserDataset && drafting && !holdDraft &&
+    (replacementPreview || fromGame?.possibleReplacement && saveDestination && !replacementSaved);
   return <section aria-label="Openings"><h1>{browserDataset ? "Save analysis line" : "Openings"}</h1>
     {browserDataset && <button type="button" disabled={busy || holdDraft} onClick={onBackToBoard}>Back to analysis</button>}
+    {reviewReply && <section aria-label="Replace saved reply">
+      <h2>Replace the saved reply</h2>
+      <p>Review which variations will change, then confirm the replacement.</p>
+      {replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
+      <button className="primary" type="button" disabled={lineEditBlocked || busy || checkingReplacement || dataset !== browserDataset}
+        onClick={replacementPreview ? () => previewReplacement() : checkReplacement}>
+        Review reply replacement
+      </button>
+    </section>}
     {onContinueReply && !opening && !drafting && canUseLibrary && confirmedReply?.dataset === dataset && <button className="primary" type="button"
       onClick={() => onContinueReply(confirmedReply)}>Continue from the saved reply</button>}
     {draftProfileChanged && <p role="alert">This draft belongs to another Tempo profile.</p>}
@@ -1054,14 +1065,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       <div className="openings-details" ref={details} tabIndex={desktop && hasBoard ? 0 : undefined}
         role="region" aria-label="Opening details">
         {desktop && opening && <h2 tabIndex={-1} ref={replayHeading}>{opening.name}</h2>}
-        {browserDataset && drafting && !holdDraft && (replacementPreview || fromGame?.possibleReplacement && saveDestination && !replacementSaved) &&
-          <div className="controls">
-            {replyConflict && <span>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></span>}
-            <button className="primary" type="button" disabled={lineEditBlocked || busy || checkingReplacement || dataset !== browserDataset}
-              onClick={replacementPreview ? () => previewReplacement() : checkReplacement}>
-              Review reply replacement
-            </button>
-          </div>}
         {replacementEntry && <p role="status">Reply replacement confirmation is pending.{" "}
           {checkingEdit ? "Checking the original save…" : <button type="button"
             disabled={busy || dataset !== browserDataset} onClick={retryBrowserReplacement}>Resume reply replacement</button>}
@@ -1104,12 +1107,12 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             <label>Practice color<select disabled={Boolean(saveDestination) || holdDraft || busy} value={color} onChange={(e) => setColor(e.target.value)}>
               <option value="white">White</option><option value="black">Black</option>
             </select></label>
-            {saveDestination && <p>Add this line to <strong>{saveDestination.example_line}</strong>. Existing replies stay as they are.</p>}
+            {saveDestination && !reviewReply && <p>Add this line to <strong>{saveDestination.example_line}</strong>. Existing replies stay as they are.</p>}
             {draft.moves.length <= draft.start_at && <p>{showGameDraft
               ? "Play your reply on the board or ask Stockfish for suggestions."
               : "Play a move on the board or use moves from a PGN to start the line."}</p>}
             {replacementSaved && <p role="status">Reply replaced. Continue on the board or use Stockfish to find the next move.</p>}
-            {!saveSuperseded && <button className="primary" disabled={busy || !destination || !canUseDraftProfile || (Boolean(saveDestination) && !canUseLibrary) ||
+            {!saveSuperseded && <button className={reviewReply ? undefined : "primary"} disabled={busy || !destination || !canUseDraftProfile || (Boolean(saveDestination) && !canUseLibrary) ||
               draft.moves.length <= draft.start_at || Boolean(browserDataset && replacementEntry)}>
               {saveRequest && !busy ? "Retry save" : replacementSaved ? "Save continuation" : saveDestination ? "Add line" : "Save opening"}
             </button>}

@@ -142,6 +142,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           await waitForBook(2);
           assert.deepEqual(bookReads[1], { dataset, moves, book: { id: savedBook.id, color: savedBook.color } });
           assert.match(document.body.textContent, /1 saved continuation · Nc3/);
+          await act(async () => click("Replace Nc3 and its variations"));
+          assert.match(document.body.textContent, /Choose the new reply from Move analysis/);
           await act(async () => click("Check coverage from here"));
           const [start] = coverageStarts;
           assert.deepEqual(start, { dataset, book: { id: savedBook.id, color: savedBook.color },

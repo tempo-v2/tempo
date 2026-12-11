@@ -21,7 +21,9 @@ A related edit can change the original draft's published revision. Keep the draf
 ## Repertoire decisions from the board
 
 Browse can enter analysis at an exact matching repertoire position. The saved
-continuations shown there are indexed route facts. The editor still resolves
+continuations shown there are indexed route facts. The Replace action at the
+matched position prompts for a new legal move on the board or in the move table.
+The editor still resolves
 the canonical reply and asks for confirmation after the affected-line preview.
 The conflict lookup receives withheld positions from application composition
 in the same profile snapshot. It returns the same withheld result for any

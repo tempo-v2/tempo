@@ -111,7 +111,7 @@ function stagedLead(report, gap, index, draft) {
     return null;
   }
 }
-const percent = n => (100*n).toLocaleString(undefined,{maximumFractionDigits:2}) + "%";
+const percent = n => (100*(n || 0)).toLocaleString(undefined,{maximumFractionDigits:2}) + "%";
 const range = (value, unknown) => percent(value) + (unknown > 0.000001 ? " – " + percent(Math.min(1,value+unknown)) : "");
 
 const noReplacements = Object.freeze({});
@@ -188,8 +188,9 @@ export function Gaps({ start }) {
   const onVariantSaved = useRef(null);
   const variantSave = useVariantSave(accepted => onVariantSaved.current?.(accepted));
   if (!variantSave.dataset) return <section><h2>Repertoire gaps</h2>
-    {variantSave.contextError && <><p role="alert">{variantSave.contextError}</p>
-      <button type="button" onClick={variantSave.retryContext}>Retry Coverage context</button></>}
+    {variantSave.contextError ? <><p role="alert">{variantSave.contextError}</p>
+      <button type="button" onClick={variantSave.retryContext}>Retry Coverage context</button></>
+      : <p role="status">Loading Coverage for the current profile…</p>}
   </section>;
   return <DatasetGaps key={variantSave.dataset} variantSave={variantSave} onVariantSaved={onVariantSaved} start={start?.dataset === variantSave.dataset ? start : null} />;
 }

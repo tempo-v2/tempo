@@ -137,6 +137,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const [comparingEdit, setComparingEdit] = useState(false);
   const [notation, setNotation] = useState("");
   const [notationError, setNotationError] = useState("");
+  const [replacementPrompt, setReplacementPrompt] = useState(null);
+  const notationInput = useRef(null);
   if (dataset && activeDataset !== dataset) {
     setActiveDataset(dataset);
     // The accepted reply provides a starting route. Browse still confirms current coverage.
@@ -280,6 +282,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const replacementLabel = replacementMove && (savedNext.length === 1
     ? `Replace ${savedMoves} with ${replacementMove}` : `Review replacement with ${replacementMove}`);
   const matchingBooks = groups.filter(group => group.matched === shown.length);
+  const canReviewReply = selected && game.turn() === selected.color[0] && next.length > 0;
+  const choosingReply = replacementPrompt?.route === route && replacementPrompt?.book === selected;
   const noNewMove = !dataset || !shown.length || (selected && (!current || current.error ||
     matched === shown.length || continuationStart >= shown.length));
   const matchingGroups = groups.filter(item => item.matched === entered.length);
@@ -295,7 +299,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
         <form onSubmit={enterNotation} className="controls">
-          <label>Move notation <input value={notation} placeholder="e4 or Nf3" maxLength={12}
+          <label>Move notation <input ref={notationInput} value={notation} placeholder="e4 or Nf3" maxLength={12}
             aria-invalid={Boolean(notationError)} autoCapitalize="off" spellCheck={false}
             onChange={event => { setNotation(event.target.value); setNotationError(""); }} /></label>
           <button type="submit" disabled={!notation.trim() || ply >= MAX_PLIES}>Play move</button>
@@ -374,13 +378,18 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {canTryGameMove && <button type="button" onClick={() => enter(gameMove.uci)}>
               Try your game move · {gameMove.san}
             </button>}
-            <button className="primary" type="button" disabled={noNewMove || Boolean(resumableDraft)}
-              onClick={() => draft(shown)}>{replacementLabel || "Add to repertoire"}</button>
+            {canReviewReply && !choosingReply && !resumableDraft && <button className="primary" type="button" onClick={() => {
+              setReplacementPrompt({ route, book: selected });
+              notationInput.current?.focus();
+            }}>{next.length === 1 ? `Replace ${savedMoves} and its variations` : "Replace a saved reply"}</button>}
+            {(!selected || departed) && <button className="primary" type="button" disabled={noNewMove || Boolean(resumableDraft)}
+              onClick={() => draft(shown)}>{replacementLabel || "Add to repertoire"}</button>}
           </div>
+          {choosingReply && canReviewReply && <p role="status">Choose the new reply from Move analysis, or play it on the board. You can review the affected variations before saving.</p>}
           {chosen && !current.error && <div aria-label="Coverage at this position">
             {matched === shown.length
               ? <p>{next.length === 1 ? "1 saved continuation" : `${next.length} saved continuations`}{savedMoves && ` · ${savedMoves}`}.
-                {" "}{game.turn() === selected.color[0] ? "Play a move to keep or replace your reply." : "Play an opponent reply to build the next branch."}</p>
+                {" "}{game.turn() !== selected.color[0] && "Play an opponent reply to build the next branch."}</p>
               : <p>This route has no saved continuation here.{replacementMove && " Preview the affected variations before confirming a replacement."}</p>}
           </div>}
           <div className="controls">
