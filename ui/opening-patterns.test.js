@@ -89,13 +89,18 @@ test("Opening Patterns reads visible evidence and drafts at a terminal opponent 
     await act(async () => { root.render(createElement(OpeningPatterns, {onDraft: value => { draft = value; }})); });
     assert.match(document.querySelector("main").textContent, /Games · 7 games evaluated/);
     assert.match(document.querySelector("main").textContent, /Study · 2 graded plays evaluated/);
+    const results = document.querySelector('table[aria-label="Opening pattern results"]');
+    assert.deepEqual([...results.querySelectorAll("thead th")].map(cell => cell.textContent), ["Pattern", "Games", "Study", "Last seen"]);
     assert.equal(exampleReads, 0);
     assert.equal(admissions, 1);
     basis = "tomorrow";
     await act(async () => { t.mock.timers.tick(2500); });
     assert.equal(admissions, 2, "a ready scope still gives the worker a bounded reclamation turn at rollover");
-    await act(async () => { document.querySelector("button.pattern-row").click(); });
+    await act(async () => { results.querySelector('th[scope="row"] button').click(); });
     assert.equal(exampleReads, 1);
+    const detail = results.querySelector('table[aria-label="Pattern move counts"]')?.closest("td");
+    assert.equal(detail.getAttribute("colSpan") ?? detail.getAttribute("colspan"), "4");
+    assert.ok(detail.querySelector('table[aria-label="Examples"]'));
     offered = [...document.querySelectorAll("button")].find(button => button.textContent.trim() === "Add line");
     assert.ok(offered);
     await act(async () => { offered.click(); });
@@ -122,9 +127,15 @@ test("Opening Patterns reads visible evidence and drafts at a terminal opponent 
     assert.deepEqual(draft, { ...replay.route, dataset: replay.dataset,
       start_at: 4, color: "white", destination: book, source: "game", uncoveredReply: "Nf6" });
     await act(async () => {
-      [...document.querySelectorAll(".pattern-row")].find(button => button.textContent.includes("Nf3")).click();
+      [...results.querySelectorAll('th[scope="row"] > button[aria-expanded]')].find(button => button.textContent.includes("Nf3")).click();
     });
-    assert.deepEqual([...document.querySelectorAll(".pattern-moves tbody td")].map(cell => cell.textContent), ["—", "1"]);
+    assert.deepEqual([...document.querySelectorAll('table[aria-label="Pattern move counts"] tbody td')].map(cell => cell.textContent), ["—", "1"]);
+    const missed = [...results.querySelectorAll('th[scope="row"] > button[aria-expanded]')]
+      .find(button => button.textContent.includes("Nf3"));
+    const readsBeforeCollapse = exampleReads;
+    await act(async () => { missed.click(); });
+    assert.equal(results.querySelector('table[aria-label="Pattern move counts"]'), null);
+    assert.equal(exampleReads, readsBeforeCollapse);
   } finally {
     await cleanup();
   }

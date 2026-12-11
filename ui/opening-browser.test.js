@@ -675,7 +675,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   }
   async function openPatternEvidence() {
     await click("Opening Patterns");
-    await act(async () => document.querySelector(".pattern-row").click());
+    await act(async () => document.querySelector('table[aria-label="Opening pattern results"] button[aria-expanded]').click());
   }
   function openComparison() {
     return act(async () => {
@@ -929,8 +929,10 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.deepEqual(engineRequests.at(-1), { fen: address.fen(), scored: true });
     engineUnavailable = false;
     await click("Analyze 3.a3 with Stockfish");
-    assert.match(document.body.textContent, /Nxe5 · \+1\.18 · Best move/);
-    assert.match(document.body.textContent, /a3 · -0\.24 · Played/);
+    const scoredMoves = [...document.querySelectorAll('table[aria-label="Stockfish move results"] tbody tr')]
+      .map(row => [...row.querySelectorAll("th, td")].map(cell => cell.textContent));
+    assert.deepEqual(scoredMoves[0], ["Nxe5", "+1.18", "Best move"]);
+    assert.deepEqual(scoredMoves.at(-1), ["a3", "-0.24", "Played"]);
 
     const path = new Chess(address.fen());
     const expectedPositions = suggestedLine.map(move => {

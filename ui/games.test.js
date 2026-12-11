@@ -48,6 +48,10 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     const archiveRequests = [];
     let game = { id: "first-game", white: "Learner", black: "Opponent", played_on: "2026.11.01",
       learner_color: "white", dataset: "profile", route: { fen: "", moves: ["e2e4"] } };
+    const loadedGames = Array.from({ length: 20 }, (_, index) => {
+      const number = String(index + 1).padStart(2, "0");
+      return { ...game, id: "loaded-" + number, white: "Fixture " + number };
+    });
     let basis = "archive-version";
     const job = {
       id: 1, provider: "archive", operation: "scan", status: "running",
@@ -56,7 +60,9 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     const jobReplies = [[job], [{ ...job, status: "done", added: 3 }], { invalid: true }, [null]];
     let jobsReads = 0;
     let jobDeliveries = 0;
+    let networkDeliveries = 0;
     t.mock.method(globalThis, "fetch", async path => {
+      networkDeliveries += 1;
       const request = new URL(path, "http://tempo.test");
       switch (request.pathname) {
         case "/api/games/jobs":
@@ -69,7 +75,7 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
           const headers = { "x-tempo-archive-basis": basis };
           return request.searchParams.get("known_basis") === basis
             ? new Response(null, { status: 204, headers })
-            : Response.json([game], { headers });
+            : Response.json([game, ...loadedGames], { headers });
         }
         case "/api/games/archive/accepted-game":
           return Response.json({ ...game, learner_color: "white", dataset: "profile",
@@ -90,6 +96,20 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     assert.equal(archivedGame(), "Learner vs Opponent");
     assert.match(scanStatus(), /Scanning archive/);
     assert.deepEqual(archiveRequests, [""]);
+
+    const archiveTable = document.querySelector('table[aria-label="Game archive"]');
+    const archivePages = document.querySelector('nav[aria-label="Game archive pages"]');
+    const sortGame = archiveTable.querySelector("thead button");
+    const nextPage = [...archivePages.querySelectorAll("button")].find(button => button.textContent === "Next");
+    const deliveriesBeforeTableActions = networkDeliveries;
+    await act(async () => sortGame.click());
+    assert.equal(archivedGame(), "Fixture 01 vs Opponent");
+    await act(async () => nextPage.click());
+    assert.equal(archivedGame(), "Learner vs Opponent");
+    await act(async () => sortGame.click());
+    assert.equal(archivedGame(), "Learner vs Opponent");
+    assert.deepEqual(archiveRequests, [""], "table sorting and paging use only loaded rows");
+    assert.equal(networkDeliveries, deliveriesBeforeTableActions);
 
     await advance(2000);
     assert.equal(scanStatus(), "Archive scan complete · 3 games scanned");

@@ -10,7 +10,7 @@ const columns = {
   </> },
 };
 
-export function ReplacementImpact({ impact }) {
+export function ReplacementImpact({ impact, columnOrder = ["line", "before", "after"], sortable = true }) {
   return <TempoDataTable label="Affected saved lines" rows={impact} rowKey={line => line.id}
-    columnOrder={["line", "before", "after"]} columns={columns} sortable maxRows={20} />;
+    columnOrder={columnOrder} columns={columns} sortable={sortable} maxRows={20} />;
 }

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { TempoDataTable } from "./tempo_data_table.jsx";
 import { api, visibleRead } from "./api.js";
 import { explorerLink, mastersResults } from "./opening_explorer.js";
 
@@ -206,33 +207,31 @@ export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSet
       <SourceStatus key={source} source={source} state={state} onSettings={onSettings} />)}</ul>
     {legal.has(recommendation) && <p><strong>Suggested move · {legal.get(recommendation).san}</strong>{" "}
       Closest saved match among Stockfish’s top five moves within 0.30 of its best score or preserving its best mate.</p>}
-    {rows.length > 0 && <div className="line-review-table"><table>
-      <thead><tr><th scope="col">Play move</th>
-        {enabled.stockfish && <th scope="col">Stockfish · White</th>}
-        {enabled.similar && <th scope="col">Repertoire distance</th>}
-        {enabled.maia && <th scope="col">Maia 1500 · Move chance</th>}
-        {enabled.lichess && <th scope="col">Lichess rated</th>}
-        {enabled.masters && <th scope="col">Masters</th>}
-      </tr></thead>
-      <tbody>{rows.map(uci => <tr key={uci}>
-        <th scope="row"><button type="button" onClick={() => onMove(uci)}>{legal.get(uci).san}</button>
-          {next.includes(uci) && <small> In book</small>}</th>
-        {enabled.stockfish && <td>{score(evaluations.get(uci)?.score)}
-          {game && evaluations.has(uci) && evaluations.size > 1 && <div>
-            <button type="button" aria-expanded={openedLine?.fen === game.fen() && openedLine.move === uci}
-              onClick={() => openLine(openedLine?.fen === game.fen() && openedLine.move === uci ? null : { fen: game.fen(), move: uci })}>
-              Engine line
-            </button>
-            {openedLine?.fen === game.fen() && openedLine.move === uci && <EngineVariation
-              game={game} move={uci} other={[...evaluations.keys()].find(move => move !== uci)} />}
-          </div>}
-        </td>}
-        {enabled.similar && <td>{distances.get(uci) ?? "—"}</td>}
-        {enabled.maia && <td>{probabilities[uci] === undefined ? "—" : (100 * probabilities[uci]).toFixed(1) + "%"}</td>}
-        {enabled.lichess && <td>{rates(rated.get(uci), color)}</td>}
-        {enabled.masters && <td>{rates(master.get(uci), color)}</td>}
-      </tr>)}</tbody>
-    </table></div>}
+    {rows.length > 0 && <TempoDataTable label="Move analysis" rows={rows} rowKey={uci => uci}
+      maxRows={rows.length}
+      columnOrder={["move", ...["stockfish", "similar", "maia", "lichess", "masters"].filter(source => enabled[source])]}
+      columns={{
+        move: { label: "Play move", rowHeader: true, render: uci => <>
+          <button type="button" onClick={() => onMove(uci)}>{legal.get(uci).san}</button>
+          {next.includes(uci) && <small> In book</small>}
+        </> },
+        stockfish: { label: "Stockfish · White", render: uci => {
+          const expanded = openedLine?.fen === game?.fen() && openedLine?.move === uci;
+          return <>{score(evaluations.get(uci)?.score)}
+            {game && evaluations.has(uci) && evaluations.size > 1 && <div>
+              <button type="button" aria-expanded={expanded}
+                onClick={() => openLine(expanded ? null : { fen: game.fen(), move: uci })}>Engine line</button>
+              {expanded && <EngineVariation game={game} move={uci}
+                other={[...evaluations.keys()].find(move => move !== uci)} />}
+            </div>}
+          </>;
+        } },
+        similar: { label: "Repertoire distance", render: uci => distances.get(uci) ?? "—" },
+        maia: { label: "Maia 1500 · Move chance", render: uci =>
+          probabilities[uci] === undefined ? "—" : (100 * probabilities[uci]).toFixed(1) + "%" },
+        lichess: { label: "Lichess rated", render: uci => rates(rated.get(uci), color) },
+        masters: { label: "Masters", render: uci => rates(master.get(uci), color) },
+      }} />}
     {(enabled.lichess || enabled.masters) && <p>Game counts and win / draw / loss for {color === "white" ? "White" : "Black"}.</p>}
     {(enabled.lichess || enabled.masters) && game && <a href={explorerLink(game.fen(), color)}
       target="_blank" rel="noreferrer">Open game examples in Lichess Explorer</a>}
