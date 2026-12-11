@@ -14,7 +14,7 @@ function deferred() {
   return { response, resolve: value => resolve(Response.json(value)) };
 }
 
-async function mountPriorityGaps(t, { list, inspect, preview, save, analysis = {} }) {
+async function mountPriorityGaps(t, { start, list, refreshPriorities, inspect, preview, save, exclusions, analysis = {} }) {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: dir, entryPoints: ["src/priority_gaps.jsx"], bundle: true, platform: "node",
@@ -40,16 +40,19 @@ async function mountPriorityGaps(t, { list, inspect, preview, save, analysis = {
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
   const root = createRoot(document.querySelector("main"));
   const denial = { current: null };
-  const render = () => root.render(createElement(module.exports.OpeningGaps, { onDurableDenial: denial }));
+  const render = () => root.render(createElement(module.exports.OpeningGaps, { start, onDurableDenial: denial }));
   const fen = new Chess().fen();
-  const gap = (position, moves, books) => ({
-    position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4, ranking_repertoire: books[0],
-    owners: books.map(repertoire => ({ repertoire, lead_in: { fen, moves } })),
+  const gap = (position, moves, destinations) => ({
+    position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4,
+    destinations, route: { fen, moves },
   });
   const fixture = {
     status: "ready", dataset: "profile", generation: "current", disclosure_basis: "private-basis", input_version: 1, total: 2,
-    gaps: [gap("sicilian", ["e2e4", "c7c5"], ["a", "b"]), gap("queen", ["d2d4", "d7d5"], ["b"])],
-    summary: [{ repertoire: "a", name: "Italian" }, { repertoire: "b", name: "My White book" }],
+    gaps: [gap("sicilian", ["e2e4", "c7c5"], [0, 1]), gap("queen", ["d2d4", "d7d5"], [1])],
+    summary: [{ color: "white", targets: [
+      { id: "a", name: "Italian", base: "a", variant: false },
+      { id: "b", name: "My White book", base: "b", variant: false },
+    ] }],
   };
   const inspected = [];
   t.mock.method(globalThis, "fetch", async (path, request) => {
@@ -58,14 +61,15 @@ async function mountPriorityGaps(t, { list, inspect, preview, save, analysis = {
     const reply = value => Response.json(value);
     switch (url.pathname) {
       case "/api/context": return reply({ dataset: "profile" });
-      case "/api/coverage/priority": return body ? reply({ status: "preparing" }) : list(fixture, url, request.signal);
+      case "/api/coverage/priority":
+        if (!body) return list(fixture, url, request.signal);
+        return refreshPriorities?.(body, request.signal) ?? reply({ status: "preparing" });
       case "/api/coverage/priority/gap": {
         const index = Number(url.searchParams.get("ordinal"));
-        const repertoire = url.searchParams.get("repertoire");
-        inspected.push([index, repertoire]);
+        inspected.push(index);
         const row = fixture.gaps[index];
-        return inspect?.(index, repertoire) ?? reply({ status: "ready", position: row.position, repertoire,
-          route: row.owners.find(owner => owner.repertoire === repertoire).lead_in,
+        return inspect?.(index) ?? reply({ status: "ready", position: row.position,
+          route: row.route,
           color: row.color, disclosure_basis: fixture.disclosure_basis });
       }
       case "/api/openings/engine-moves": return reply(analysis.engine?.(body) ?? { status: "unavailable" });
@@ -73,6 +77,7 @@ async function mountPriorityGaps(t, { list, inspect, preview, save, analysis = {
       case "/api/openings/maia": return reply({ kind: "ready", probabilities: {} });
       case "/api/openings/explorer": return reply(analysis.rated?.(body) ?? { kind: "needs_token" });
       case "/masters": return reply({ moves: [{ uci: "g1f3", white: 50, draws: 20, black: 30 }] });
+      case "/api/coverage/exclusions": return exclusions?.(url, body) ?? reply({ dataset: "profile", revision: 0, marks: [] });
       case "/api/coverage/preview": return preview(body, request.signal);
       case "/api/coverage/save": return save(request);
       default: throw new Error("Unexpected request " + url);
@@ -139,7 +144,7 @@ test("the board uses the similarity owner's distance limit and requests complete
       },
     },
   });
-  assert.match(screen.document.body.textContent, /Ranked using Italian/);
+  assert.match(screen.document.body.textContent, /White · Maia 10%/);
   await screen.click(/^e4 c5$/);
   await screen.waitFor(/^Confirm Nf3 and next$/);
   await screen.until(() => ratedRequest, "complete rated request");
@@ -150,32 +155,17 @@ test("the board uses the similarity owner's distance limit and requests complete
   assert.match(screen.document.body.textContent, /Most played move in Masters games/);
 });
 
-test("a stale addressed destination leaves another repertoire available on the same gap", async t => {
-  const stale = "The selected gap is no longer open in this repertoire.";
-  const screen = await mountPriorityGaps(t, {
-    list: fixture => Response.json(fixture),
-    inspect: (index, repertoire) => {
-      if (index === 0 && repertoire === "b") return Response.json({ code: "stale_gap", error: stale }, { status: 409 });
-    },
-  });
-
+test("choosing a different save destination preserves the authorized board", async t => {
+  const screen = await mountPriorityGaps(t, { list: fixture => Response.json(fixture) });
   await screen.click(/^e4 c5$/);
   await screen.waitFor(/^Confirm Nf3 and next$/);
   await screen.chooseOwner("b");
   assert.match(screen.document.body.textContent, /Gap 1 of 2/);
-  assert.equal(screen.document.querySelector('[role="alert"]').textContent, stale);
-  assert.deepEqual(screen.inspected, [[0, "a"], [0, "b"]]);
-  assert.equal(screen.document.querySelector("select").disabled, false);
-  assert.equal(screen.button(/^Back to list$/).disabled, false);
-  assert.equal(screen.button(/^Skip$/).disabled, false);
-  assert.equal(screen.button(/^Confirm Nf3 and next$/), undefined);
-
-  await screen.chooseOwner("a");
   assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, false);
-  assert.equal(screen.document.querySelector('[role="alert"]'), null);
-  assert.deepEqual(screen.inspected, [[0, "a"], [0, "b"], [0, "a"]]);
+  assert.deepEqual(screen.inspected, [0]);
   await screen.click(/^Skip$/);
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+  assert.deepEqual(screen.inspected, [0, 1]);
   await screen.click(/^Back to list$/);
   assert.ok(screen.button(/^e4 c5$/));
 });
@@ -224,11 +214,163 @@ test("an exact save receipt advances across a page while the routine first-page 
   assert.equal(saves.length, 2);
   assert.equal(saves[0], saves[1]);
   assert.deepEqual(appended, [["1", "current", true]]);
-  assert.deepEqual(screen.inspected.at(-1), [1, "b"]);
+  assert.deepEqual(screen.inspected.at(-1), 1);
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
   await act(async () => poll.resolve({ ...screen.fixture, disclosure_basis: "obsolete" }));
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
 });
+
+test("a remounted Priority save settles before its report arrives and advances from that receipt", async t => {
+  const held = deferred();
+  const sent = [];
+  const paged = [];
+  let remounted = false;
+  let release = false;
+  const screen = await mountPriorityGaps(t, {
+    list: (fixture, url) => {
+      const offset = url.searchParams.get("offset");
+      if (offset !== null) {
+        paged.push([url.searchParams.get("generation"), Number(offset)]);
+        return Response.json({ ...fixture, gaps: fixture.gaps.slice(Number(offset)) });
+      }
+      if (remounted && !release) return held.response;
+      return Response.json({ ...fixture, gaps: fixture.gaps.slice(0, 1) });
+    },
+    preview: () => Response.json(previewResult),
+    save: request => {
+      sent.push(request.body);
+      return sent.length === 1 ? new Response(null, { status: 503 }) : Response.json(saveReceipt);
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.leave();
+  remounted = true;
+  await screen.reopen();
+  assert.equal(screen.button(/^e4 c5$/), undefined);
+  await screen.click(/^Retry same save$/);
+  assert.deepEqual(sent, [sent[0], sent[0]]);
+  assert.equal(screen.journal.has(priorityStorage + ".save"), false);
+  assert.equal(JSON.parse(screen.journal.get(priorityStorage + ".saved")).command, saveReceipt.command);
+  assert.deepEqual(screen.inspected, [0]);
+
+  release = true;
+  await act(async () => held.resolve({ ...screen.fixture, gaps: screen.fixture.gaps.slice(0, 1) }));
+  await screen.until(() => screen.document.body.textContent.includes("Gap 2 of 2"), "the next gap after receipt recovery");
+  assert.deepEqual(paged, [["current", 1]]);
+  assert.deepEqual(screen.inspected, [0, 1]);
+  await screen.click(/^Back to list$/);
+  assert.equal(screen.button(/^e4 c5$/), undefined);
+  assert.ok(screen.button(/^d4 d5$/));
+});
+
+test("a replacement Priority mount advances when its observed pending save settles", async t => {
+  const delivery = deferred();
+  const sent = [];
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    preview: () => Response.json(previewResult),
+    save: request => {
+      sent.push(request.body);
+      return delivery.response;
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.leave();
+  await screen.reopen();
+  await screen.waitFor(/^Retry same save$/);
+  await act(async () => delivery.resolve(saveReceipt));
+  await screen.until(() => screen.document.body.textContent.includes("Gap 2 of 2"), "the next gap after the original delivery");
+  assert.equal(sent.length, 1);
+  assert.equal(screen.button(/^Retry same save$/), undefined);
+  assert.deepEqual(screen.inspected, [0, 1]);
+
+  await screen.leave();
+  await screen.reopen();
+  await screen.waitFor(/^e4 c5$/);
+  assert.equal(screen.document.querySelector(".lichess-analysis-link"), null);
+  assert.deepEqual(screen.inspected, [0, 1], "a historic acknowledgement must not reopen a board");
+});
+
+test("a passive Priority acknowledgement preserves the gap already chosen in this tab", async t => {
+  const delivery = deferred();
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    preview: () => Response.json(previewResult),
+    save: () => delivery.response,
+  });
+  await screen.click(/^d4 d5$/);
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.leave();
+  await screen.reopen();
+  await screen.click(/^e4 c5$/);
+  await act(async () => delivery.resolve(saveReceipt));
+  assert.equal(screen.button(/^Retry same save$/), undefined);
+  assert.match(screen.document.body.textContent, /Gap 1 of 2/);
+  assert.deepEqual(screen.inspected, [1, 0]);
+  await screen.click(/^Back to list$/);
+  assert.ok(screen.button(/^e4 c5$/));
+  assert.equal(screen.button(/^d4 d5$/), undefined);
+});
+
+test("a recovered Priority receipt seeks its next rank and keeps earlier ranks reachable", async t => {
+  const paged = [];
+  const route = { fen: new Chess().fen(), moves: ["e2e4", "e7e5"] };
+  const gap = index => index >= 34 ? { position: `position-${index}`, color: "white", route,
+    destinations: [1], maia: 0.1, encounters: 2 } : { withheld: true };
+  const screen = await mountPriorityGaps(t, {
+    list: (fixture, url) => {
+      const offset = url.searchParams.get("offset");
+      if (offset == null) return Response.json({ ...fixture, total: 38, gaps: fixture.gaps.slice(0, 1) });
+      paged.push([url.searchParams.get("generation"), Number(offset)]);
+      const rows = Array.from({ length: 38 }, (_, index) => gap(index));
+      return Response.json({ ...fixture, total: rows.length, gaps: rows.slice(Number(offset), Number(offset) + 30) });
+    },
+    inspect: index => Response.json({ ...gap(index), status: "ready", disclosure_basis: "private-basis" }),
+    save: () => Response.json(saveReceipt),
+  });
+  screen.journal.set(priorityStorage + ".save", JSON.stringify({
+    dataset: "profile", command: saveReceipt.command, draft: { report: "current", gap: 35 },
+  }));
+  await screen.leave();
+  await screen.reopen();
+  await screen.click(/^Retry same save$/);
+  await screen.until(() => screen.document.body.textContent.includes("Gap 37 of 38"), "the rank after the recovered save");
+  assert.deepEqual(paged, [["current", 36]]);
+  assert.deepEqual(screen.inspected, [36]);
+  await screen.click(/^Previous gap$/);
+  await screen.until(() => screen.document.body.textContent.includes("Gap 35 of 38"), "the rank before the accepted gap");
+  assert.deepEqual(paged, [["current", 36], ["current", 6]]);
+  assert.deepEqual(screen.inspected, [36, 34]);
+  await screen.click(/^Back to list$/);
+  assert.ok(screen.button(/^e4 c5$/));
+});
+
+for (const changed of ["generation", "disclosure"]) {
+  test(`a recovered Priority receipt respects a changed ${changed}`, async t => {
+    const screen = await mountPriorityGaps(t, {
+      list: fixture => Response.json(changed === "generation" ? { ...fixture, generation: "replacement" }
+        : { ...fixture, disclosure_basis: "protected", gaps: [fixture.gaps[0], { withheld: true }] }),
+      save: () => Response.json(saveReceipt),
+    });
+    screen.journal.set(priorityStorage + ".save", JSON.stringify({
+      dataset: "profile", command: saveReceipt.command, draft: { report: "current", gap: 0 },
+    }));
+    await screen.leave();
+    await screen.reopen();
+    await screen.click(/^Retry same save$/);
+    assert.equal(screen.button(/^Retry same save$/), undefined);
+    assert.deepEqual(screen.inspected, []);
+    if (changed === "generation") assert.ok(screen.button(/^e4 c5$/));
+    else {
+      assert.equal(screen.button(/^e4 c5$/), undefined);
+      assert.match(screen.document.body.textContent, /Hidden during Study/);
+    }
+  });
+}
 
 for (const code of ["stale_gap", "opening_reply_conflict"]) {
   test(`save rejection ${code} leaves the gap and its destinations open`, async t => {
@@ -252,7 +394,7 @@ for (const code of ["stale_gap", "opening_reply_conflict"]) {
     await screen.click(/^Confirm Nf3 and next$/);
     assert.equal(screen.document.querySelector('[role="alert"]').textContent, rejection);
     assert.match(screen.document.body.textContent, /Gap 1 of 2/);
-    assert.deepEqual(screen.inspected, [[0, "a"], [0, "b"]]);
+    assert.deepEqual(screen.inspected, [0]);
     assert.equal(screen.journal.has(priorityStorage + ".save"), false);
     assert.equal(screen.journal.has(priorityStorage + ".saved"), false);
     const destinations = screen.document.querySelector("select");
@@ -393,7 +535,7 @@ test("a newly prepared generation can show a previously saved position and owner
   let generation = "current";
   const screen = await mountPriorityGaps(t, {
     list: fixture => Response.json({ ...fixture, generation, total: 1,
-      gaps: [{ ...fixture.gaps[0], owners: fixture.gaps[0].owners.slice(1) }] }),
+      gaps: [{ ...fixture.gaps[0], destinations: [1] }] }),
     preview: () => Response.json(previewResult),
     save: () => Response.json(saveReceipt),
   });
@@ -407,4 +549,252 @@ test("a newly prepared generation can show a previously saved position and owner
   await screen.click(/^e4 c5$/);
   assert.match(screen.document.body.textContent, /Gap 1 of 1/);
   assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, false);
+});
+
+
+test("combined coverage shows both sides and an outside move survives a lost receipt and can be restored", async t => {
+  const deliveries = [];
+  const fen = new Chess().fen();
+  const side = (color, targets) => ({ color, targets, maia: { covered: 0.1, open: 0.6, outside: 0.2, ended: 0, unresolved: 0.1 },
+    games: { total: 10, covered: 1, open: 6, outside: 2, ended: 1, deviated: 0, unresolved: 0 } });
+  let storedMark;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json({ ...fixture, exclusion_revision: 0, summary: [
+      side("white", [{ id: "a", name: "Italian", base: "a", variant: false }]),
+      side("black", [{ id: "slav", name: "Slav", base: "slav", variant: false }]),
+    ], gaps: fixture.gaps.map(row => ({ ...row, destinations: [0] })) }),
+    inspect: index => Response.json({
+      status: "ready", position: index === 0 ? "sicilian" : "queen",
+      route: { fen, moves: index === 0 ? ["e2e4", "c7c5"] : ["d2d4", "d7d5"] },
+      color: "white", disclosure_basis: "private-basis",
+    }),
+    exclusions: (_url, body) => {
+      if (!body) return Response.json({ dataset: "profile", revision: 1, marks: storedMark ? [storedMark] : [], more: false });
+      deliveries.push(body);
+      if (deliveries.length === 1) return Response.json({ error: "Response lost" }, { status: 503 });
+      const { color, movement, target, route } = body;
+      storedMark = body.excluded ? { color, movement, target, route } : null;
+      return Response.json({ command: body.command, dataset: body.dataset, revision: deliveries.length - 1,
+        excluded: body.excluded, movement, target });
+    },
+  });
+  const coverage = screen.document.querySelector('[aria-label="Combined repertoire coverage"]');
+  assert.match(coverage.textContent, /White.*Covered 10%.*Outside repertoire 20%.*Black/s);
+  await screen.click(/^e4 c5$/);
+  await screen.waitFor(/^Confirm Nf3 and next$/);
+  await screen.click(/^Outside repertoire$/);
+  await screen.click(/^Mark outside selected repertoire$/);
+  await screen.waitFor(/^Retry coverage change$/);
+  await screen.click(/^Retry coverage change$/);
+  assert.deepEqual(deliveries[0], deliveries[1]);
+  assert.equal(deliveries[1].target, "a");
+  assert.equal(deliveries[1].movement, "g1f3");
+  assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+  await screen.click(/^Back to list$/);
+  await screen.click(/^Outside repertoire moves$/);
+  await screen.click(/^Restore to coverage$/);
+  assert.equal(deliveries.at(-1).excluded, false);
+  assert.deepEqual(deliveries.at(-1).route, deliveries[1].route);
+  await screen.until(() => screen.document.body.textContent.includes("No moves marked"), "the restored moves list");
+});
+
+for (const priorityUpdated of [true, false]) {
+  test(priorityUpdated ? "Outside moves follows a newer priority revision after a local receipt"
+    : "Outside moves refreshes on a stale restore while the priority revision is behind", async t => {
+    let priorityRevision = 0;
+    let revision = 0;
+    let marked;
+    let withheld = false;
+    const priorityReads = [];
+    const reads = [];
+    const writes = [];
+    const screen = await mountPriorityGaps(t, {
+      list: fixture => {
+        priorityReads.push(priorityRevision);
+        return Response.json({ ...fixture, exclusion_revision: priorityRevision });
+      },
+      exclusions: (url, body) => {
+        if (!body) {
+          reads.push({ dataset: url.searchParams.get("dataset"), offset: url.searchParams.get("offset") });
+          return Response.json({ dataset: "profile", revision, marks: [
+            ...(marked ? [marked] : []), ...(withheld ? [null] : []),
+          ], more: false });
+        }
+        writes.push(body);
+        if (body.revision !== revision) {
+          return Response.json({ code: "stale_gap", error: "Coverage changed." }, { status: 409 });
+        }
+        const { color, movement, target, route } = body;
+        marked = body.excluded ? { color, movement, target, route } : null;
+        return Response.json({ command: body.command, dataset: body.dataset, revision: ++revision,
+          excluded: body.excluded, movement, target });
+      },
+    });
+    await screen.click(/^e4 c5$/);
+    await screen.chooseOwner("a");
+    await screen.waitFor(/^Confirm Nf3 and next$/);
+    await screen.click(/^Outside repertoire$/);
+    await screen.click(/^Mark outside selected repertoire$/);
+    await screen.click(/^Back to list$/);
+    await screen.click(/^Outside repertoire moves$/);
+    await screen.waitFor(/^Restore to coverage$/);
+    assert.deepEqual(writes.map(body => body.revision), [0]);
+    assert.equal(reads.length, 1);
+
+    // A different tab creates another mark whose route is protected by Study.
+    withheld = true;
+    revision++;
+    if (priorityUpdated) priorityRevision = revision;
+    else await screen.click(/^Restore to coverage$/);
+
+    await screen.until(() => {
+      const section = screen.document.querySelector('[aria-label="Outside repertoire moves"]');
+      return section?.textContent.includes("Hidden during Study");
+    }, "the updated marked moves page");
+    const address = { dataset: "profile", offset: "0" };
+    assert.deepEqual(reads, [address, address]);
+    assert.equal(priorityReads.includes(2), priorityUpdated);
+    assert.deepEqual(writes.map(body => body.revision), priorityUpdated ? [0] : [0, 1]);
+    assert.equal(screen.button(/^Retry coverage change$/), undefined);
+    assert.equal(screen.journal.has(priorityStorage + ".marks.save"), false);
+
+    await screen.click(/^Restore to coverage$/);
+    assert.equal(writes.at(-1).revision, 2);
+    assert.equal(writes.at(-1).excluded, false);
+    if (!priorityUpdated) assert.notEqual(writes.at(-1).command, writes.at(-2).command);
+    await screen.until(() => reads.length === 3 && !screen.button(/^Restore to coverage$/), "removal of the restored move");
+  });
+}
+
+for (const fromBrowse of [true, false]) {
+  test(fromBrowse ? "Outside moves opened from Browse can mark without starting a stale forecast"
+    : "Outside moves can restore without starting a forecast until Priority returns", async t => {
+    const move = { color: "white", target: "a", route: { fen: new Chess().fen(), moves: [] }, movement: "e2e4" };
+    const admissions = [];
+    const writes = [];
+    let marked = !fromBrowse;
+    let revision = 0;
+    let reports = 0;
+    const screen = await mountPriorityGaps(t, {
+      start: fromBrowse ? { dataset: "profile", outside: { ...move, san: "e4", name: "Italian" } } : undefined,
+      list: fixture => {
+        reports++;
+        return Response.json({ ...fixture, stale: fromBrowse, exclusion_revision: revision });
+      },
+      refreshPriorities: body => {
+        admissions.push(body);
+        return Response.json({ status: "preparing" });
+      },
+      exclusions: (_url, body) => {
+        if (!body) return Response.json({ dataset: "profile", revision, marks: marked ? [move] : [], more: false });
+        writes.push(body);
+        assert.equal(body.revision, revision);
+        marked = body.excluded;
+        return Response.json({ command: body.command, dataset: body.dataset, revision: ++revision,
+          excluded: body.excluded, movement: body.movement, target: body.target });
+      },
+    });
+    if (fromBrowse) {
+      await screen.waitFor(/^Mark outside selected repertoire$/);
+      assert.deepEqual(admissions, [], "direct entry must only read the stale Priority report");
+      await screen.click(/^Mark outside selected repertoire$/);
+      await screen.waitFor(/^Restore to coverage$/);
+      assert.match(screen.document.body.textContent, /e4 · white · Italian/);
+      assert.deepEqual(writes.map(body => [body.movement, body.excluded]), [["e2e4", true]]);
+      assert.deepEqual(admissions, [], "marking must not admit a forecast");
+    } else {
+      await screen.click(/^Outside repertoire moves$/);
+      await screen.click(/^Restore to coverage$/);
+      await screen.until(() => screen.document.body.textContent.includes("No moves marked"), "the restored moves page");
+      assert.deepEqual(writes.map(body => [body.movement, body.excluded]), [["e2e4", false]]);
+      assert.deepEqual(admissions, [], "restoring must not admit a forecast");
+    }
+    assert.ok(reports >= 2, "Priority revisions and repertoire labels remain available");
+    await screen.click(/^Back to priority gaps$/);
+    await screen.until(() => admissions.length > 0, "forecast admission on return to Priority gaps");
+    assert.deepEqual(admissions, [{ dataset: "profile" }]);
+  });
+}
+
+for (const delivery of ["access denial", "dataset mismatch"]) {
+  test(`Outside moves keeps a lost receipt journal through ${delivery}`, async t => {
+    const move = { color: "white", target: "a", route: { fen: new Chess().fen(), moves: [] }, movement: "e2e4" };
+    const markJournal = priorityStorage + ".marks.save";
+    const writes = [];
+    let receipt;
+    const screen = await mountPriorityGaps(t, {
+      start: { dataset: "profile", outside: { ...move, san: "e4", name: "Italian" } },
+      list: fixture => Response.json(fixture),
+      exclusions: (_url, body) => {
+        if (!body) return Response.json({ dataset: "profile", revision: receipt?.revision ?? 0,
+          marks: receipt ? [move] : [], more: false });
+        writes.push(body);
+        if (writes.length === 1) {
+          receipt = { command: body.command, dataset: body.dataset, revision: 1,
+            excluded: body.excluded, movement: body.movement, target: body.target };
+          return new Response(null, { status: 503 });
+        }
+        if (writes.length === 2) {
+          return delivery === "access denial" ? new Response(null, { status: 403 })
+            : Response.json({ code: "stale_dataset", error: "The Tempo dataset changed." }, { status: 409 });
+        }
+        return Response.json(receipt);
+      },
+    });
+    await screen.click(/^Mark outside selected repertoire$/);
+    await screen.waitFor(/^Retry coverage change$/);
+    assert.deepEqual(JSON.parse(screen.journal.get(markJournal)), writes[0]);
+    await screen.click(/^Retry coverage change$/);
+    assert.deepEqual(writes, [writes[0], writes[0]]);
+    assert.equal(screen.journal.get(markJournal), JSON.stringify(writes[0]), "rejection must retain the exact journal");
+    assert.equal((await screen.waitFor(/^Restore to coverage$/)).disabled, true);
+
+    await screen.click(/^Retry coverage change$/);
+    assert.deepEqual(writes, [writes[0], writes[0], writes[0]]);
+    assert.equal(screen.journal.has(markJournal), false);
+    assert.equal((await screen.waitFor(/^Restore to coverage$/)).disabled, false);
+  });
+}
+
+test("Outside moves can restore at capacity and then mark with the released space", async t => {
+  const route = { fen: new Chess().fen(), moves: [] };
+  const move = { color: "white", target: "a", route, movement: "e2e4" };
+  const markJournal = priorityStorage + ".marks.save";
+  const message = "Restore an existing mark before adding another.";
+  const writes = [];
+  let marked = { ...move, movement: "d2d4" };
+  let revision = 5;
+  const screen = await mountPriorityGaps(t, {
+    start: { dataset: "profile", outside: { ...move, name: "Italian", san: "e4" } },
+    list: fixture => Response.json({ ...fixture, exclusion_revision: revision }),
+    exclusions: (_url, body) => {
+      if (!body) return Response.json({ dataset: "profile", revision, marks: marked ? [marked] : [], more: false });
+      writes.push(body);
+      assert.equal(body.revision, revision);
+      if (body.excluded && marked) {
+        return Response.json({ code: "coverage_exclusion_rejected", error: message }, { status: 422 });
+      }
+      marked = body.excluded ? move : null;
+      return Response.json({ command: body.command, dataset: body.dataset, revision: ++revision,
+        excluded: body.excluded, movement: body.movement, target: body.target });
+    },
+  });
+  await screen.click(/^Mark outside selected repertoire$/);
+  await screen.until(() => screen.document.querySelector('[role="alert"]')?.textContent === message, "the capacity denial");
+  assert.equal(screen.journal.has(markJournal), false, "a definitive capacity denial releases the pending write");
+  assert.equal(screen.button(/^Retry coverage change$/), undefined);
+  assert.equal((await screen.waitFor(/^Restore to coverage$/)).disabled, false);
+
+  await screen.click(/^Restore to coverage$/);
+  await screen.until(() => screen.document.body.textContent.includes("No moves marked"), "the restored moves page");
+  await screen.leave();
+  await screen.reopen();
+  await screen.click(/^Mark outside selected repertoire$/);
+  await screen.waitFor(/^Restore to coverage$/);
+  assert.match(screen.document.body.textContent, /e4 · white · Italian/);
+  assert.deepEqual(writes.map(body => [body.revision, body.movement, body.excluded]), [
+    [5, "e2e4", true], [5, "d2d4", false], [6, "e2e4", true],
+  ]);
+  assert.equal(new Set(writes.map(body => body.command)).size, 3);
+  assert.equal(screen.journal.has(markJournal), false);
 });

@@ -418,43 +418,6 @@ pub fn next_repertoire(db: &Connection, color: &str, after: &str) -> Result<Opti
 
 /// Bounded published replies for an offline Coverage traversal. At each
 /// position the active publication takes precedence over retained holds.
-pub(crate) fn coverage_replies(
-    db: &Connection,
-    repertoire: &str,
-    color: &str,
-    stopped: &dyn Fn() -> bool,
-) -> Result<std::collections::BTreeMap<String, Option<String>>> {
-    const LIMIT: usize = 16_384;
-    let mut statement = db.prepare(
-        "SELECT r.position,r.quarantined,
-                CASE WHEN octet_length(c.answers)<=32 THEN c.answers END
-         FROM opening_catalog_head h
-         CROSS JOIN opening_catalog_reply r
-           ON (r.repertoire,r.color,r.generation)=(h.repertoire,h.color,h.generation)
-         LEFT JOIN cards c ON c.id=r.card AND r.quarantined=0
-         WHERE (h.repertoire,h.color)=(?1,?2) LIMIT ?3",
-    )?;
-    let mut rows = statement.query((repertoire, color, LIMIT + 1))?;
-    let mut replies = std::collections::BTreeMap::new();
-    for checked in 0..=LIMIT {
-        let Some(row) = rows.next()? else { break };
-        ensure!(
-            checked < LIMIT && !stopped(),
-            crate::optional_read::Unavailable
-        );
-        let position = row.get(0)?;
-        let quarantined = row.get(1)?;
-        let answer: Option<String> = row.get(2)?;
-        let movement = answer
-            .as_deref()
-            .map(serde_json::from_str::<[String; 1]>)
-            .transpose()?
-            .map(|[movement]| movement);
-        record_coverage_reply(&mut replies, position, quarantined, movement);
-    }
-    Ok(replies)
-}
-
 fn record_coverage_reply<T>(
     replies: &mut std::collections::BTreeMap<String, T>,
     position: String,
@@ -471,9 +434,9 @@ fn record_coverage_reply<T>(
 #[derive(Serialize)]
 pub(crate) struct CoverageForecastReply {
     id: String,
-    fen: String,
-    answers: Vec<String>,
-    quarantined: bool,
+    pub(crate) fen: String,
+    pub(crate) answers: Vec<String>,
+    pub(crate) quarantined: bool,
 }
 
 /// One effective reply per canonical position in the addressed publication.
@@ -899,33 +862,6 @@ pub(crate) fn visit_game_pattern_routes(
     mut visit: impl FnMut(Route, usize) -> Result<()>,
 ) -> Result<bool> {
     visit_bounded_routes(db, repertoire, color, stopped, true, |_, route, start| visit(route, start))
-}
-
-pub(crate) fn visit_coverage_anchors(
-    db: &Connection, repertoire: &str, color: &str, stopped: &dyn Fn() -> bool,
-    mut visit: impl FnMut(String, Route) -> Result<()>,
-) -> Result<bool> {
-    visit_bounded_routes(db, repertoire, color, stopped, true, |line, mut route, start| {
-        ensure!(start < route.moves.len(), RouteUnavailable);
-        route.moves.truncate(start);
-        visit(line.into(), route)
-    })
-}
-
-pub(crate) fn has_coverage_anchor(
-    db: &Connection, repertoire: &str, color: &str, line: &str, route: &Route, anchor: usize,
-) -> Result<bool> {
-    let saved: Option<(String, usize)> = db.query_row(
-        "SELECT o.canonical_route,o.start_at FROM opening_catalog_head h
-         CROSS JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
-         CROSS JOIN openings o ON o.id=m.line
-         WHERE (h.repertoire,h.color,m.line)=(?1,?2,?3) AND octet_length(o.canonical_route)<=16384",
-        (repertoire, color, line), |row| Ok((row.get(0)?, row.get(1)?)),
-    ).optional()?;
-    let Some((saved, start)) = saved else { return Ok(false) };
-    let saved: Route = serde_json::from_str(&saved)?;
-    Ok(start == anchor && saved.fen == route.fen &&
-        saved.moves.get(..start) == route.moves.get(..anchor))
 }
 
 fn visit_bounded_routes(

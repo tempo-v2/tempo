@@ -503,6 +503,13 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           <div className="controls">
             {onCoverage && dataset && selected && !replyWithheld && enteredRoute && <button type="button"
               onClick={() => onCoverage({ dataset, book: address(selected), route: enteredRoute })}>Check coverage from here</button>}
+            {onCoverage && dataset && selected && !replyWithheld && enteredRoute &&
+                ply > 0 && ply <= (selected.color === "white" ? 19 : 20) && history[ply - 1] && <button type="button"
+              onClick={() => onCoverage({ dataset, outside: {
+                color: selected.color, target: selected.id, name: selectedName,
+                route: { fen: route.fen, moves: route.moves.slice(0, ply - 1) },
+                movement: history[ply - 1].lan, san: history[ply - 1].san,
+              } })}>Mark {history[ply - 1].san} outside repertoire</button>}
             <LichessAnalysis route={route} color={orientation} opening />
           </div>
           {selected && noNewMove && !resumableDraft && analysis.lastGameMove &&

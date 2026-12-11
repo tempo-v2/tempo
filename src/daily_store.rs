@@ -193,6 +193,11 @@ pub(crate) fn day_at(now: i64) -> Result<String> {
         .to_string())
 }
 
+/// Read-only Queue publication fact for optional application orchestration.
+pub(crate) fn order_published_for_day(db: &Connection, day: &str) -> Result<bool> {
+    Ok(order::published_order(db, day)?.is_some_and(|order| !order.empty || order.complete))
+}
+
 // Today and the preceding 89 calendar days in the Study time zone.
 const GAME_PUZZLE_DAYS: u64 = 90;
 

@@ -1314,20 +1314,85 @@ pub(crate) fn coverage_archive_revision(db: &Connection) -> Result<i64> {
 }
 
 pub(crate) struct CoverageGameAddress {
-    pub(crate) ordinal: i64,
     pub(crate) id: String,
     pub(crate) color: String,
+    source_day: String,
+    ordinal: i64,
 }
 
-pub(crate) fn coverage_archive_page(
-    db: &Connection, after: i64, through: i64,
-) -> Result<Vec<CoverageGameAddress>> {
-    let mut statement = db.prepare_cached(
-        "SELECT ordinal,id,learner_color FROM games WHERE ordinal>?1 AND ordinal<=?2 ORDER BY ordinal LIMIT 16",
+pub(crate) struct CoverageWindow {
+    ceiling: String,
+    after: String,
+    ordinal: i64,
+    latest: i64,
+}
+
+impl CoverageWindow {
+    pub(crate) fn recent(day: chrono::NaiveDate, latest: i64) -> Self {
+        // UTC-tagged games can belong to the adjacent local calendar day.
+        let floor = (day - chrono::Days::new(30)).to_string();
+        Self { after: floor, ceiling: (day + chrono::Days::new(1)).to_string(), ordinal: 0, latest }
+    }
+
+    pub(crate) fn advance(&mut self, game: &CoverageGameAddress) {
+        self.after.clone_from(&game.source_day);
+        self.ordinal = game.ordinal;
+    }
+}
+
+const COVERAGE_SOURCE_DAY: &str = "CASE WHEN json_valid(occurrence) THEN
+    coalesce(json_extract(occurrence,'$[0]'),json_extract(occurrence,'$[2]'),
+             replace(substr(played_on,1,64),'.','-')) END";
+
+pub(crate) fn coverage_archive_page(db: &Connection, window: &CoverageWindow) -> Result<Vec<CoverageGameAddress>> {
+    const PAGE: usize = 16;
+    let read = |row: &rusqlite::Row<'_>| Ok(CoverageGameAddress {
+        ordinal: row.get(0)?, id: row.get(1)?, color: row.get(2)?, source_day: row.get(3)?,
+    });
+    // SQLite seeks the ordinal suffix only when the indexed source day is
+    // constrained by equality. A row-value inequality restarts a date scan.
+    let mut same_day = db.prepare_cached(&format!(
+        "SELECT ordinal,id,learner_color,{COVERAGE_SOURCE_DAY}
+         FROM games INDEXED BY games_coverage_day
+         WHERE {COVERAGE_SOURCE_DAY}=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT ?4",
+    ))?;
+    let mut page = same_day.query_map((&window.after, window.ordinal, window.latest, PAGE), read)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if page.len() < PAGE {
+        let mut later = db.prepare_cached(&format!(
+            "SELECT ordinal,id,learner_color,{COVERAGE_SOURCE_DAY}
+             FROM games INDEXED BY games_coverage_day
+             WHERE {COVERAGE_SOURCE_DAY}>?1 AND {COVERAGE_SOURCE_DAY}<=?2 AND ordinal<=?3
+             ORDER BY {COVERAGE_SOURCE_DAY},ordinal LIMIT ?4",
+        ))?;
+        page.extend(later.query_map((&window.after, &window.ceiling, window.latest, PAGE - page.len()), read)?
+            .collect::<rusqlite::Result<Vec<_>>>()?);
+    }
+    Ok(page)
+}
+
+#[cfg(test)]
+#[test]
+fn coverage_archive_deep_pages_seek_same_day_ordinals() -> Result<()> {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        r#"CREATE TABLE games (ordinal INTEGER PRIMARY KEY, id TEXT, learner_color TEXT, occurrence TEXT, played_on TEXT);
+         WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<20000)
+         INSERT INTO games SELECT i,'game-'||i,'black','[null,null,"2026-12-10"]',NULL FROM seq;"#,
     )?;
-    Ok(statement.query_map((after, through), |row| Ok(CoverageGameAddress {
-        ordinal: row.get(0)?, id: row.get(1)?, color: row.get(2)?,
-    }))?.collect::<rusqlite::Result<_>>()?)
+    db.execute_batch(include_str!("coverage_archive_index.sql"))?;
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counted = steps.clone();
+    db.progress_handler(10, Some(move || { counted.fetch_add(10, Ordering::Relaxed); false }));
+    let mut window = CoverageWindow::recent("2026-12-10".parse()?, 20_000);
+    window.after = "2026-12-10".into();
+    window.ordinal = 19_000;
+    let page = coverage_archive_page(&db, &window)?;
+    assert_eq!(page.len(), 16);
+    assert_eq!(page[0].ordinal, 19_001);
+    assert!(steps.load(Ordering::Relaxed) < 1000, "Deep archive page scanned the day's prefix");
+    Ok(())
 }
 
 pub(crate) struct PatternGame {

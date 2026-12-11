@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 case "${1:-develop}" in
   develop)
     time cargo test --locked --bin tempo repertoire_similarity::tests
-    time cargo test --locked --bin tempo coverage::priority::tests -- --test-threads=1
+    time cargo test --locked --bin tempo coverage:: -- --test-threads=1
     time cargo test --locked -p tempo-stockfish-analysis --bin tempo-tactic-worker --test contract
     time npm --prefix ui test
     ;;
@@ -109,6 +109,14 @@ case "${1:-develop}" in
     check_boundary opening_variants::tests::queens_gambit_variant_inherits_the_london_englund_reply
     check_boundary variant_authoring::tests::http_variant_saves_are_fenced_and_replay_without_publishing_cards
     check_boundary variant_authoring::tests::variant_removal_protects_the_saved_lead_in_at_preview_and_write_claim
+    check_boundary coverage::combined::tests::published_union_skips_the_slav_e4_gap_and_counts_each_recent_game_once
+    check_boundary coverage::combined::tests::scoped_mark_cuts_one_contributor_and_global_mark_cuts_the_branch
+    check_boundary coverage::combined::tests::archive_and_model_share_the_live_proof_budget
+    check_boundary coverage::exclusion::tests::schema_87_and_coverage_receipts_preserve_opening_and_study_ownership
+    check_boundary coverage::exclusion::tests::terminal_mark_rejections_release_capacity_without_losing_receipts
+    check_boundary coverage::priority::tests::a_combined_address_loses_authority_when_another_repertoire_fills_the_gap
+    check_boundary games::coverage_archive_deep_pages_seek_same_day_ordinals
+    check_boundary application::nightly_coverage_waits_for_prepared_empty_order_and_recovers_an_unfinished_day
     time uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py
     time uv run --project tools/python --locked --no-dev python -B tools/test_opening_miss.py
     check_boundary chess::certified_puzzle_endings_do_not_inherit_legacy_mating_alternatives
@@ -270,18 +278,10 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::retained_generation_zero_answer_is_bounded_and_rebuilds_before_next
     check_boundary daily_store::tests::single_daily_statement_is_interrupted_within_its_lane_quantum
     check_boundary coverage::tests::predecessor_report_proves_only_its_original_dataset
-    check_boundary coverage::priority::tests::actual_archive_encounters_change_order_and_share_exact_position_identity
-    check_boundary coverage::priority::tests::archive_counts_follow_the_active_reply_alongside_a_retained_hold
-    check_boundary coverage::priority::tests::archive_counts_reject_truncated_duplicate_held_rows
-    check_boundary coverage::priority::tests::an_old_gap_cannot_use_a_surviving_line_with_a_later_authored_start
-    check_boundary coverage::priority::tests::archives_ending_at_the_authored_anchor_add_exposure_without_a_gap
-    check_boundary coverage::priority::tests::authored_starts_through_learner_deviations_keep_independent_archive_scopes
-    check_boundary coverage::priority::tests::archive_scopes_include_the_tenth_learner_decision_for_either_color
-    check_boundary coverage::priority::tests::archive_horizon_uses_the_authored_clock_at_the_matching_position
-    check_boundary coverage::priority::tests::retained_priority_horizon_rejects_fresh_use_and_replays_an_accepted_save
-    check_boundary coverage::priority::tests::preparation_keeps_the_last_head_when_an_active_scope_loses_both_sources
+    check_boundary coverage::priority::tests::retired_priority_generation_rejects_fresh_use_and_replays_an_accepted_save
+    check_boundary coverage::priority::tests::priority_save_settles_changed_destinations_and_recovers_exact_receipts
     check_boundary coverage::priority::tests::ranked_list_and_inspection_withhold_evidence_from_any_contributing_route
-    check_boundary coverage::priority::tests::transposed_archive_and_model_witnesses_withhold_the_combined_gap
+    check_boundary coverage::combined::tests::distinct_game_routes_join_at_transpositions_and_require_all_contributing_proof
     check_boundary repertoire_similarity::tests::all_repertoires_can_match_an_exact_position_owned_by_another_book
     check_boundary coverage::tests::old_report_preserves_commands_but_cannot_set_a_new_order
     check_boundary coverage::tests::apply_receipt_migration_preserves_count_and_rejects_inconsistent_sources

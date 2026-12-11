@@ -4,7 +4,7 @@ use crate::opening_replacement::receipt;
 use crate::{
     ApiError, ApiResult, Database, catalog, chess, coverage, gap_pgn, opening_replacement, writer,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::Json;
 #[cfg(test)]
 use axum::extract::State;
@@ -17,11 +17,12 @@ use std::collections::{BTreeMap, HashSet};
 struct Disclosure {
     withheld: Vec<String>,
     exposed: HashSet<String>,
+    incomplete_priority_proof: bool,
 }
 
 impl Disclosure {
     fn new(withheld: Vec<String>) -> Self {
-        Self { withheld, exposed: HashSet::new() }
+        Self { withheld, exposed: HashSet::new(), incomplete_priority_proof: false }
     }
 
     fn position(&mut self, position: String) -> Result<()> {
@@ -56,7 +57,8 @@ impl Disclosure {
 
     fn recheck(&self, current: &[String]) -> Result<()> {
         ensure!(
-            !current.iter().any(|position| self.exposed.contains(position)),
+            (current.is_empty() || !self.incomplete_priority_proof)
+                && !current.iter().any(|position| self.exposed.contains(position)),
             crate::study_disclosure::OpeningAnswerWithheld,
         );
         Ok(())
@@ -85,6 +87,7 @@ struct Edit {
     repertoire: String,
     revision: i64,
     priority_line_revision: Option<i64>,
+    priority_basis: Option<coverage::priority::AuthoringBasis>,
     command: String,
     plans: Vec<catalog::OpeningPlan>,
     batched: bool,
@@ -130,7 +133,13 @@ fn build_with_disclosure(
     );
     let command = chess::id(&["gap-save-v1", &serde_json::to_string(&draft)?]);
     let (scan, revision, gap) = if let Some(repertoire) = &draft.priority_repertoire {
-        coverage::priority::selected(c, &draft.report, draft.gap, repertoire)?
+        if let Some(disclosure) = disclosure.as_deref_mut() {
+            match coverage::priority::authoring_proof(c, &draft.report, draft.gap, &disclosure.withheld)? {
+                Some(proof) => disclosure.exposed.extend(proof),
+                None => disclosure.incomplete_priority_proof = true,
+            }
+        }
+        coverage::priority::selected(c, &draft.report, draft.gap, repertoire, stopped)?
     } else {
         coverage::selected(c, &draft.report, draft.gap)?
     };
@@ -217,6 +226,8 @@ fn build_with_disclosure(
     );
     if draft.priority_repertoire.is_some() {
         ensure!(plans.len() == 1 && plans[0].cards.len() == 1, "Confirm one reply for this gap.");
+        let card = &plans[0].cards[0];
+        coverage::priority::check_reply(c, &scan.color, &card.position, &scan.repertoire, &first_reply(&card.answers)?)?;
     }
     let mut responses = BTreeMap::<String, Vec<&catalog::OpeningCard>>::new();
     for card in plans.iter().flat_map(|plan| &plan.cards) {
@@ -311,6 +322,7 @@ fn build_with_disclosure(
         repertoire: scan.repertoire,
         revision,
         priority_line_revision,
+        priority_basis: draft.priority_repertoire.as_ref().map(|_| coverage::priority::AuthoringBasis::capture(c)).transpose()?,
         command,
         plans,
         batched,
@@ -964,6 +976,12 @@ fn commit(
         ensure!(opening_replacement::revision(&tx, &edit.repertoire)? == expected, Stale);
     }
 
+    if let Some(basis) = &edit.priority_basis {
+        basis.recheck(&tx)?;
+        // The choice row can disappear without a reply publication.
+        let plan = edit.plans.first().context("Missing prepared priority reply")?;
+        coverage::priority::check_destination(&tx, &edit.repertoire, &plan.color)?;
+    }
     ensure!(!edit.has_conflicts, Conflicts);
     let before = tx.total_changes();
     let mut lines = vec![];
@@ -1940,6 +1958,7 @@ mod tests {
             preview: Value::Null,
             anchor: String::new(),
             priority_line_revision: None,
+                priority_basis: None,
             recorded_moves: None,
             conflicts: BTreeMap::new(),
         };
@@ -2023,6 +2042,7 @@ mod tests {
                 preview: Value::Null,
                 anchor: String::new(),
                 priority_line_revision: None,
+                priority_basis: None,
                 recorded_moves: None,
                 conflicts: BTreeMap::new(),
             };
@@ -2105,6 +2125,7 @@ mod tests {
                 preview: Value::Null,
                 anchor: String::new(),
                 priority_line_revision: None,
+                priority_basis: None,
                 recorded_moves: None,
                 conflicts: BTreeMap::new(),
             })
