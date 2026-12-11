@@ -25,7 +25,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const departedMoves = ["e2e4", "e7e5", "g1f3"];
   const departedSan = ["1. e4", "1… e5", "2. Nf3"];
 
-  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis } of [
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis, tapeFailure, profileSwitch } of [
     { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
     { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
@@ -41,6 +41,12 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], appendBasis: true },
     { label: "a changed disclosure basis releases a saved tape before it can show a later reply", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], tapeBasis: true },
+    { label: "an unavailable current book lookup retires the saved tape and preserves local analysis", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], tapeFailure: "transport" },
+    { label: "a malformed current book page retires the saved tape", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], tapeFailure: "malformed" },
+    { label: "the mounted repertoire menu drops names from a replaced profile", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], profileSwitch: true },
     { label: "a matching White repertoire opens the exact edit position", dataset: "A", moves: caroMoves.slice(0, 4),
       san: caroSan.slice(0, 4), selected: false, next: ["b1c3"], matched: 4, enterAtMatch: true },
     { label: "an uncovered repertoire does not offer a played continuation", dataset: "A", moves: caroMoves, san: caroSan,
@@ -82,7 +88,9 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       let confirmProfile;
       const bookReads = [];
       let studyActive = Boolean(repliesWithheld);
-      const savedLines = savedTape || tapeBasis || appendBasis ? [{
+      let bookFailure = null;
+      const switchedBook = { id: "new-repertoire", color: "white", example_line: "New profile opening" };
+      const savedLines = savedTape || tapeBasis || appendBasis || tapeFailure ? [{
         id: "disclosed-line", name: "Disclosed saved example", moves: [...departedMoves, "b8c6"],
       }] : [];
       t.mock.method(globalThis, "fetch", (path, request) => {
@@ -91,6 +99,12 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         if (path === "/api/openings/browse") {
           const input = JSON.parse(request.body);
           bookReads.push(input);
+          if (bookFailure === "transport") {
+            return Response.json({ error: "Book lookup unavailable." }, { status: 502 });
+          }
+          if (bookFailure === "malformed") {
+            return Response.json({ kind: "page", disclosure_basis: "before-study", books: {} });
+          }
           const lineAfter = input.line_after;
           let lines = studyActive ? [] : savedLines;
           if (appendBasis && lineAfter) {
@@ -99,7 +113,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           return Promise.resolve(Response.json({
             kind: "page", disclosure_basis: studyActive ? "after-study" : "before-study",
             replies_withheld: studyActive && !appendBasis && !tapeBasis,
-            books: next ? [{ repertoire: savedBook, matched, next, lines,
+            books: next ? [{ repertoire: input.dataset === "B" ? switchedBook : savedBook, matched, next, lines,
               more_lines: appendBasis && !studyActive ? { path: "public-cursor", id: "public", revision: 1 } : null }] : [],
           }));
         }
@@ -220,6 +234,35 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           await waitForBook(2);
           assert.equal(button("2… Nc6"), undefined);
           assert.deepEqual(played(), san);
+        } else if (tapeFailure) {
+          await act(async () => click("Disclosed saved example"));
+          assert.ok(button("2… Nc6"));
+          bookFailure = tapeFailure;
+          await act(async () => click("2. Nf3"));
+          await waitForBook(2);
+          assert.equal(Boolean(button("2… Nc6")), false, "an unverified book lookup retires the saved tape");
+          assert.deepEqual(played(), san, "entered moves survive a failed book lookup");
+          await waitForBook(3);
+          assert.match(document.querySelector('[role="alert"]').textContent,
+            tapeFailure === "malformed" ? /saved lines could not be verified/ : /Book lookup unavailable/);
+          await act(async () => click("Analyze position"));
+          await act(async () => click("1. e4"));
+          await waitForBook(4);
+          assert.ok(button("Back to game"), "a failed book lookup preserves user-entered analysis");
+        } else if (profileSwitch) {
+          const choices = () => document.querySelector('[aria-label="Repertoire"]').textContent;
+          assert.match(choices(), /Saved opening/);
+          hidden = true;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          hidden = false;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          await act(async () => confirmProfile(Response.json({ error: "Profile check unavailable." }, { status: 500 })));
+          assert.doesNotMatch(choices(), /Saved opening/, "unconfirmed context cannot display a cached repertoire name");
+          await act(async () => click("Retry profile"));
+          await act(async () => confirmProfile(Response.json({ dataset: "B" })));
+          await waitForBook(2);
+          assert.match(choices(), /New profile opening/);
+          assert.doesNotMatch(choices(), /Saved opening/, "the replacement profile has only its own repertoire names");
         } else if (enterAtMatch) {
           await act(async () => click("Edit Saved opening at this position"));
           await waitForBook(2);

@@ -106,7 +106,9 @@ function useBook(dataset, moves, selected, discardSavedTape) {
         }
         if (reply.kind !== "page") throw new Error(reply.kind === "missing_book"
           ? "This repertoire is unavailable." : "The active profile changed. Reopen Tempo to continue.");
-        if (typeof reply.disclosure_basis !== "string" || !reply.disclosure_basis) {
+        if (typeof reply.disclosure_basis !== "string" || !reply.disclosure_basis ||
+            !Array.isArray(reply.books) || reply.books.some(book =>
+              !book?.repertoire || !Array.isArray(book.next) || !Array.isArray(book.lines))) {
           throw new Error("The saved lines could not be verified. Retry book lookup.");
         }
         setResult(prior => {
@@ -227,20 +229,23 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const replyWithheld = Boolean(current?.replies_withheld);
   if (usesSavedTape(analysis)) {
     const currentBasis = current?.disclosure_basis;
-    if (replyWithheld || (currentBasis && analysis.disclosureBasis && currentBasis !== analysis.disclosureBasis)) {
+    if (current?.error || contextError || replyWithheld ||
+        (currentBasis && analysis.disclosureBasis && currentBasis !== analysis.disclosureBasis)) {
       setSession({ ...session, analysis: null });
     } else if (currentBasis && !analysis.disclosureBasis) {
       setSession({ ...session, analysis: { ...analysis, disclosureBasis: currentBasis } });
     }
   }
   const departed = !replyWithheld && typeof matched === "number" && matched < queryMoves.length;
-  const catalogChoices = useRef(new Map());
-  if (selected && !catalogChoices.current.has(repertoireKey(selected))) {
-    catalogChoices.current.set(repertoireKey(selected), selected);
+  const catalogCache = useRef({ dataset, choices: new Map() });
+  if (catalogCache.current.dataset !== dataset) catalogCache.current = { dataset, choices: new Map() };
+  const catalogChoices = catalogCache.current.choices;
+  if (dataset && activeDataset === dataset && selected && !catalogChoices.has(repertoireKey(selected))) {
+    catalogChoices.set(repertoireKey(selected), selected);
   }
-  for (const group of groups) catalogChoices.current.set(repertoireKey(group.repertoire), group.repertoire);
-  const selectedName = selected ? catalogChoices.current.get(repertoireKey(selected))?.example_line : null;
-  const choices = [...catalogChoices.current.values()];
+  for (const group of groups) catalogChoices.set(repertoireKey(group.repertoire), group.repertoire);
+  const selectedName = selected ? catalogChoices.get(repertoireKey(selected))?.example_line : null;
+  const choices = [...catalogChoices.values()];
   const orientation = selected?.color ?? "white";
   const departureMove = !analysis && departed ? history[matched] : null;
   const gameMove = analysis?.lastGameMove;
@@ -383,8 +388,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           onClick={() => onDraft(resumableDraft)}>Resume line draft</button>}
         {continuationError && <p role="status">The retained opening continuation could not be checked.</p>}
         {contextError && <p role="alert">{contextError}{" "}<button type="button" onClick={retryContext}>Retry profile</button></p>}
-        <label>Repertoire <select aria-label="Repertoire" value={selected ? repertoireKey(selected) : ""} onChange={event =>
-          select(catalogChoices.current.get(event.target.value) ?? null)}>
+        <label>Repertoire <select aria-label="Repertoire" value={dataset && selected ? repertoireKey(selected) : ""} onChange={event =>
+          select(catalogChoices.get(event.target.value) ?? null)}>
           <option value="">All repertoires</option>
           {choices.map(book => <option key={repertoireKey(book)} value={repertoireKey(book)}>
             {book.example_line ?? "Selected repertoire"} ({book.color})
