@@ -14,7 +14,7 @@ function deferred() {
   return { response, resolve: value => resolve(Response.json(value)) };
 }
 
-async function mountPriorityGaps(t, { list, inspect, preview, save, exclusions, analysis = {} }) {
+async function mountPriorityGaps(t, { start, list, refreshPriorities, inspect, preview, save, exclusions, analysis = {} }) {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: dir, entryPoints: ["src/priority_gaps.jsx"], bundle: true, platform: "node",
@@ -40,7 +40,7 @@ async function mountPriorityGaps(t, { list, inspect, preview, save, exclusions, 
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
   const root = createRoot(document.querySelector("main"));
   const denial = { current: null };
-  const render = () => root.render(createElement(module.exports.OpeningGaps, { onDurableDenial: denial }));
+  const render = () => root.render(createElement(module.exports.OpeningGaps, { start, onDurableDenial: denial }));
   const fen = new Chess().fen();
   const gap = (position, moves, destinations) => ({
     position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4,
@@ -61,7 +61,9 @@ async function mountPriorityGaps(t, { list, inspect, preview, save, exclusions, 
     const reply = value => Response.json(value);
     switch (url.pathname) {
       case "/api/context": return reply({ dataset: "profile" });
-      case "/api/coverage/priority": return body ? reply({ status: "preparing" }) : list(fixture, url, request.signal);
+      case "/api/coverage/priority":
+        if (!body) return list(fixture, url, request.signal);
+        return refreshPriorities?.(body, request.signal) ?? reply({ status: "preparing" });
       case "/api/coverage/priority/gap": {
         const index = Number(url.searchParams.get("ordinal"));
         inspected.push(index);
@@ -509,5 +511,95 @@ for (const priorityUpdated of [true, false]) {
     assert.equal(writes.at(-1).excluded, false);
     if (!priorityUpdated) assert.notEqual(writes.at(-1).command, writes.at(-2).command);
     await screen.until(() => reads.length === 3 && !screen.button(/^Restore to coverage$/), "removal of the restored move");
+  });
+}
+
+for (const fromBrowse of [true, false]) {
+  test(fromBrowse ? "Outside moves opened from Browse can mark without starting a stale forecast"
+    : "Outside moves can restore without starting a forecast until Priority returns", async t => {
+    const move = { color: "white", target: "a", route: { fen: new Chess().fen(), moves: [] }, movement: "e2e4" };
+    const admissions = [];
+    const writes = [];
+    let marked = !fromBrowse;
+    let revision = 0;
+    let reports = 0;
+    const screen = await mountPriorityGaps(t, {
+      start: fromBrowse ? { dataset: "profile", outside: { ...move, san: "e4", name: "Italian" } } : undefined,
+      list: fixture => {
+        reports++;
+        return Response.json({ ...fixture, stale: fromBrowse, exclusion_revision: revision });
+      },
+      refreshPriorities: body => {
+        admissions.push(body);
+        return Response.json({ status: "preparing" });
+      },
+      exclusions: (_url, body) => {
+        if (!body) return Response.json({ dataset: "profile", revision, marks: marked ? [move] : [], more: false });
+        writes.push(body);
+        assert.equal(body.revision, revision);
+        marked = body.excluded;
+        return Response.json({ command: body.command, dataset: body.dataset, revision: ++revision,
+          excluded: body.excluded, movement: body.movement, target: body.target });
+      },
+    });
+    if (fromBrowse) {
+      await screen.waitFor(/^Mark outside selected repertoire$/);
+      assert.deepEqual(admissions, [], "direct entry must only read the stale Priority report");
+      await screen.click(/^Mark outside selected repertoire$/);
+      await screen.waitFor(/^Restore to coverage$/);
+      assert.match(screen.document.body.textContent, /e4 · white · Italian/);
+      assert.deepEqual(writes.map(body => [body.movement, body.excluded]), [["e2e4", true]]);
+      assert.deepEqual(admissions, [], "marking must not admit a forecast");
+    } else {
+      await screen.click(/^Outside repertoire moves$/);
+      await screen.click(/^Restore to coverage$/);
+      await screen.until(() => screen.document.body.textContent.includes("No moves marked"), "the restored moves page");
+      assert.deepEqual(writes.map(body => [body.movement, body.excluded]), [["e2e4", false]]);
+      assert.deepEqual(admissions, [], "restoring must not admit a forecast");
+    }
+    assert.ok(reports >= 2, "Priority revisions and repertoire labels remain available");
+    await screen.click(/^Back to priority gaps$/);
+    await screen.until(() => admissions.length > 0, "forecast admission on return to Priority gaps");
+    assert.deepEqual(admissions, [{ dataset: "profile" }]);
+  });
+}
+
+for (const delivery of ["access denial", "dataset mismatch"]) {
+  test(`Outside moves keeps a lost receipt journal through ${delivery}`, async t => {
+    const move = { color: "white", target: "a", route: { fen: new Chess().fen(), moves: [] }, movement: "e2e4" };
+    const markJournal = priorityStorage + ".marks.save";
+    const writes = [];
+    let receipt;
+    const screen = await mountPriorityGaps(t, {
+      start: { dataset: "profile", outside: { ...move, san: "e4", name: "Italian" } },
+      list: fixture => Response.json(fixture),
+      exclusions: (_url, body) => {
+        if (!body) return Response.json({ dataset: "profile", revision: receipt?.revision ?? 0,
+          marks: receipt ? [move] : [], more: false });
+        writes.push(body);
+        if (writes.length === 1) {
+          receipt = { command: body.command, dataset: body.dataset, revision: 1,
+            excluded: body.excluded, movement: body.movement, target: body.target };
+          return new Response(null, { status: 503 });
+        }
+        if (writes.length === 2) {
+          return delivery === "access denial" ? new Response(null, { status: 403 })
+            : Response.json({ code: "stale_dataset", error: "The Tempo dataset changed." }, { status: 409 });
+        }
+        return Response.json(receipt);
+      },
+    });
+    await screen.click(/^Mark outside selected repertoire$/);
+    await screen.waitFor(/^Retry coverage change$/);
+    assert.deepEqual(JSON.parse(screen.journal.get(markJournal)), writes[0]);
+    await screen.click(/^Retry coverage change$/);
+    assert.deepEqual(writes, [writes[0], writes[0]]);
+    assert.equal(screen.journal.get(markJournal), JSON.stringify(writes[0]), "rejection must retain the exact journal");
+    assert.equal((await screen.waitFor(/^Restore to coverage$/)).disabled, true);
+
+    await screen.click(/^Retry coverage change$/);
+    assert.deepEqual(writes, [writes[0], writes[0], writes[0]]);
+    assert.equal(screen.journal.has(markJournal), false);
+    assert.equal((await screen.waitFor(/^Restore to coverage$/)).disabled, false);
   });
 }

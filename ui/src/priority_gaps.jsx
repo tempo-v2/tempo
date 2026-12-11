@@ -135,7 +135,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
     setView(next);
   }
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     let admitted = null;
     return visibleRead(async signal => {
       if (append.current) return;
@@ -149,7 +149,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
         if (pageSignal.aborted || revision !== authorization.current) return;
         adopt(page);
         const adopted = authorization.current;
-        if (admitted !== page.input_version && !page.refreshing &&
+        if (!outside && admitted !== page.input_version && !page.refreshing &&
             (refresh || page.stale || page.status === "unavailable")) {
           admitted = page.input_version;
           try {
@@ -164,7 +164,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
         if (initialPage.current === request) initialPage.current = null;
       }
     }, 1800, { refreshOnReturn: true });
-  }, [dataset, refresh]);
+  }, [dataset, refresh, outside]);
 
   function visibleRow(snapshot, row, settled = closed) {
     return !row.withheld && !(settled?.generation === snapshot.generation && settled.positions.has(row.position));
@@ -361,12 +361,13 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       if (current && permission === authorization.current && !document.hidden) next(current);
       setRefresh(value => value + 1);
     } catch (error) {
-      const rejected = ["stale_gap", "opening_answer_withheld", "stale_dataset"].includes(error.code)
-        || (error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429);
-      if (rejected) await settleCommand(markStorage, "save", command);
-      if (mounted.current && error.code === "stale_gap") setOutsideRefresh(value => value + 1);
+      // These conflicts come from the addressed transaction after receipt lookup.
+      const stale = error.status === 409 && error.code === "stale_gap";
+      const withheld = error.status === 409 && error.code === "opening_answer_withheld";
+      if (stale || withheld) await settleCommand(markStorage, "save", command);
+      if (mounted.current && !withheld) setOutsideRefresh(value => value + 1);
       if (mounted.current && !document.hidden && permission === authorization.current) {
-        if (error.code === "opening_answer_withheld") invalidate();
+        if (withheld) invalidate();
         setError(error.message);
       }
     } finally {
@@ -392,7 +393,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
     {error && <p role="alert">{error}</p>}
     {message && <p role="status">{message}</p>}
     {pendingMark && <button type="button" disabled={busy} onClick={() => deliverMark(pendingMark,
-      active?.snapshot.generation === pendingMark.generation && active.index === pendingMark.ordinal ? active : null)}>
+      active && active.snapshot.generation === pendingMark.generation && active.index === pendingMark.ordinal ? active : null)}>
       Retry coverage change
     </button>}
     {pending && <button type="button" disabled={busy} onClick={() => saveAction(() => pending,
