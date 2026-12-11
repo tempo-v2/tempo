@@ -25,7 +25,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const departedMoves = ["e2e4", "e7e5", "g1f3"];
   const departedSan = ["1. e4", "1… e5", "2. Nf3"];
 
-  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape } of [
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis } of [
     { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
     { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
@@ -37,6 +37,10 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       moves: departedMoves, san: departedSan, selected: true, next: [], repliesWithheld: true },
     { label: "a mounted saved example disappears when Study becomes active while hidden", dataset: "A",
       moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], savedTape: true },
+    { label: "a changed disclosure basis clears older Browse pages before a fresh lookup", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], appendBasis: true },
+    { label: "a changed disclosure basis releases a saved tape before it can show a later reply", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], tapeBasis: true },
     { label: "a matching White repertoire opens the exact edit position", dataset: "A", moves: caroMoves.slice(0, 4),
       san: caroSan.slice(0, 4), selected: false, next: ["b1c3"], matched: 4, enterAtMatch: true },
     { label: "an uncovered repertoire does not offer a played continuation", dataset: "A", moves: caroMoves, san: caroSan,
@@ -78,16 +82,26 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       let confirmProfile;
       const bookReads = [];
       let studyActive = Boolean(repliesWithheld);
-      const savedLines = savedTape ? [{
+      const savedLines = savedTape || tapeBasis || appendBasis ? [{
         id: "disclosed-line", name: "Disclosed saved example", moves: [...departedMoves, "b8c6"],
       }] : [];
       t.mock.method(globalThis, "fetch", (path, request) => {
         requests.push(path);
         if (path === "/api/context") return new Promise(resolve => { confirmProfile = resolve; });
         if (path === "/api/openings/browse") {
-          bookReads.push(JSON.parse(request.body));
-          return Promise.resolve(Response.json({ kind: "page", replies_withheld: studyActive,
-            books: next ? [{ repertoire: savedBook, matched, next, lines: studyActive ? [] : savedLines }] : [] }));
+          const input = JSON.parse(request.body);
+          bookReads.push(input);
+          const lineAfter = input.line_after;
+          let lines = studyActive ? [] : savedLines;
+          if (appendBasis && lineAfter) {
+            lines = [{ id: "public", name: "Still public example", moves: departedMoves }];
+          }
+          return Promise.resolve(Response.json({
+            kind: "page", disclosure_basis: studyActive ? "after-study" : "before-study",
+            replies_withheld: studyActive && !appendBasis && !tapeBasis,
+            books: next ? [{ repertoire: savedBook, matched, next, lines,
+              more_lines: appendBasis && !studyActive ? { path: "public-cursor", id: "public", revision: 1 } : null }] : [],
+          }));
         }
         if (String(path).startsWith("https://explorer.lichess.org/masters?")) return Response.json({ moves: [] });
         if (path === "/api/openings/explorer") return Response.json({ kind: "needs_token" });
@@ -181,6 +195,29 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           await act(async () => confirmProfile(Response.json({ dataset })));
           await waitForBook(2);
           assert.match(document.body.textContent, /Saved replies are hidden during your active Study exercise/);
+          assert.equal(button("2… Nc6"), undefined);
+          assert.deepEqual(played(), san);
+        } else if (appendBasis) {
+          assert.ok(button("Disclosed saved example"));
+          await act(async () => click("More saved lines"));
+          await waitForBook(2);
+          assert.ok(button("Disclosed saved example"));
+          assert.ok(button("Still public example"), "an equal basis can extend the existing projection");
+          studyActive = true;
+          await act(async () => click("More saved lines"));
+          await waitForBook(3);
+          assert.equal(bookReads[2].disclosure_basis, "before-study");
+          assert.equal(button("Disclosed saved example"), undefined);
+          assert.equal(button("Still public example"), undefined, "mismatch does not publish any part of that window");
+          await waitForBook(4);
+          assert.equal(bookReads[3].line_after, undefined, "a fresh lookup starts at the first page");
+          assert.deepEqual(played(), san);
+        } else if (tapeBasis) {
+          await act(async () => click("Disclosed saved example"));
+          assert.ok(button("2… Nc6"));
+          studyActive = true;
+          await act(async () => click("2. Nf3"));
+          await waitForBook(2);
           assert.equal(button("2… Nc6"), undefined);
           assert.deepEqual(played(), san);
         } else if (enterAtMatch) {
@@ -360,7 +397,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       case "/api/context": return holdContext
         ? new Promise(resolve => { confirmContext = () => resolve(Response.json({ dataset })); })
         : Response.json({ dataset });
-      case "/api/openings/browse": return Response.json({ kind: "page", books: manualGame
+      case "/api/openings/browse": return Response.json({ kind: "page", disclosure_basis: "constant", books: manualGame
         ? [{ repertoire: { id: "saved", color: "white", example_line: "A repertoire" }, matched: 8, next: ["f1d3"], lines: [] }]
         : [] });
       case "/api/openings/browse/anchor":

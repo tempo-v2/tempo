@@ -309,6 +309,7 @@ fn page_view(
         }
     }
     let dataset = crate::db::dataset(db)?;
+    let disclosure_basis = crate::opening_disclosure::basis(withheld);
     let verified = scan.variant.is_none() && base_report_id(&dataset, rev, &scan)? == id;
     let check = || {
         ensure!(!stopped(), optional_read::Unavailable);
@@ -324,7 +325,9 @@ fn page_view(
         }
         if protected {
             // Retained pre-dataset commands use the report's origin proof, not its moves.
-            let mut result = json!({"id": id, "dataset": dataset, "withheld": true});
+            let mut result = json!({
+                "id": id, "dataset": dataset, "withheld": true, "disclosure_basis": disclosure_basis,
+            });
             if verified {
                 result["verified_dataset"] = json!(dataset);
             }
@@ -339,6 +342,7 @@ fn page_view(
         header["verified_dataset"] = json!(dataset);
     }
     header["dataset"] = json!(dataset);
+    header["disclosure_basis"] = json!(disclosure_basis);
     header["id"] = json!(id);
     header["scan"] = serde_json::to_value(scan)?;
     header["gaps"] = serde_json::to_value(gaps)?;
@@ -834,8 +838,12 @@ mod tests {
             tx.commit()?;
 
             let hidden = request(&crossing_page, None).await?;
-            assert_eq!(hidden, (StatusCode::OK,
-                json!({"id":crosses,"dataset":dataset,"verified_dataset":dataset,"withheld":true})));
+            let protected_basis = hidden.1["disclosure_basis"].as_str().unwrap().to_owned();
+            assert_eq!(hidden, (StatusCode::OK, json!({
+                "id":crosses,"dataset":dataset,"verified_dataset":dataset,"withheld":true,
+                "disclosure_basis":protected_basis,
+            })));
+            assert_ne!(opening["disclosure_basis"], protected_basis);
             assert_eq!(request(&review_page, None).await?.1["gaps"][0]["moves"], json!([]),
                 "stopping at the position never names its reply");
             for report in [&review, &crosses] {
@@ -851,7 +859,10 @@ mod tests {
             assert_eq!(request("preview", Some(matching)).await?, blocked);
             assert_eq!(request("correct", Some(correction)).await?, blocked);
             assert_eq!(request("gaps/review", Some(inspect(&unrelated))).await?.1["san"], "d4");
-            assert!(request(&unrelated_page, None).await?.1["gaps"].is_array());
+            let unaffected_page = request(&unrelated_page, None).await?.1;
+            assert!(unaffected_page["gaps"].is_array());
+            assert_eq!(unaffected_page["disclosure_basis"], protected_basis,
+                "even an unaffected page cannot extend previously disclosed page sets");
             let unrelated_draft = json!({"report":unrelated,"gap":0,"pgn":"1. e4 c5 2. Nf3 d6 3. d4"});
             assert_eq!(request("preview", Some(unrelated_draft)).await?.1["responses"][0]["status"], "existing");
             assert_eq!(request("save", Some(json!({"draft":draft,"command":receipt_key,"dataset":dataset}))).await?,

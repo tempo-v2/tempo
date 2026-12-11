@@ -153,7 +153,7 @@ test("mounted Opening study settles the original start before starting a differe
             activeStudy = false;
             return Response.json(null);
           }
-          case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
+          case "/api/openings/browse": return Response.json({ kind: "page", disclosure_basis: "constant", books: [] });
           case "/api/openings/repertoires": return Response.json([repertoire]);
           case "/api/openings/repertoires/italian/white/lines":
             return Response.json((withdrawn ? ["second"] : ["first"]).map(id => ({

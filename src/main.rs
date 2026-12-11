@@ -38,6 +38,7 @@ mod maia_model;
 mod maintenance_pacing;
 mod opening_book;
 mod opening_browser;
+mod opening_disclosure;
 mod opening_catalog;
 mod opening_edit;
 mod opening_engine;
@@ -3928,6 +3929,15 @@ mod preview_tests {
             let before_page = browse(&prefix, &paged).await?;
             let stale_cursor = &before_page["books"][0]["more_lines"];
             assert!(stale_cursor["path"].as_str().is_some_and(|path| path.contains("b1c3")));
+            let before_mixed = browse(&prefix[..3], &paged).await?;
+            let mixed = post("browse", &json!({
+                "dataset":dataset,"moves":&prefix[..3],"book":paged,
+                "line_after":before_mixed["books"][0]["more_lines"],
+                "disclosure_basis":before_mixed["disclosure_basis"],
+            })).await?;
+            let still_public_cursor = &mixed["books"][0]["more_lines"];
+            assert!(still_public_cursor["path"].as_str().is_some_and(|path| path.contains("d7d6")));
+            assert_eq!(mixed["disclosure_basis"], before_mixed["disclosure_basis"]);
             let conflict = post("browse/conflict", &check).await?;
             assert_eq!(conflict["saved"], "b1c3");
             assert_eq!(conflict["proposed"], "c2c3");
@@ -3976,17 +3986,29 @@ mod preview_tests {
                     &json!({"dataset":dataset,"moves":guess,"book":selected})).await?, hidden_check);
             }
             assert_eq!(post("browse",
-                &json!({"dataset":dataset,"moves":prefix,"book":paged,"line_after":stale_cursor})).await?,
+                &json!({"dataset":dataset,"moves":prefix,"book":paged,"line_after":stale_cursor,
+                    "disclosure_basis":before_page["disclosure_basis"]})).await?,
                 json!({"kind":"changed"}));
             let public_page = browse(&prefix[..3], &paged).await?;
             assert_eq!(public_page["replies_withheld"], false);
+            assert_ne!(public_page["disclosure_basis"], mixed["disclosure_basis"]);
+            assert_eq!(post("browse", &json!({
+                "dataset":dataset,"moves":&prefix[..3],"book":paged,"line_after":still_public_cursor,
+                "disclosure_basis":mixed["disclosure_basis"],
+            })).await?, json!({"kind":"changed"}), "a public cursor cannot extend older protected pages");
+            assert_eq!(post("browse", &json!({
+                "dataset":dataset,"moves":&prefix[..3],"after":paged,
+                "disclosure_basis":mixed["disclosure_basis"],
+            })).await?, json!({"kind":"changed"}), "all-repertoires paging also requires the current basis");
             assert!(public_page["books"][0]["next"].as_array().unwrap().contains(&json!("d7d6")));
             let public_lines = public_page["books"][0]["lines"].as_array().unwrap();
             assert_eq!(public_lines.len(), 20);
             let cursor = &public_page["books"][0]["more_lines"];
             assert!(cursor["path"].as_str().is_some_and(|path| path.contains("d7d6")));
             let second = post("browse",
-                &json!({"dataset":dataset,"moves":&prefix[..3],"book":paged,"line_after":cursor})).await?;
+                &json!({"dataset":dataset,"moves":&prefix[..3],"book":paged,"line_after":cursor,
+                    "disclosure_basis":public_page["disclosure_basis"]})).await?;
+            assert_eq!(second["disclosure_basis"], public_page["disclosure_basis"]);
             let more = second["books"][0]["lines"].as_array().unwrap();
             assert!(!more.is_empty());
             for line in public_lines.iter().chain(more) {

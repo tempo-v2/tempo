@@ -84,3 +84,11 @@ receipt recovery. Gap reviews and authoring previews check the legal positions
 of disclosed moves and examples, then recheck outgoing results after optional
 work. A save can resolve its accepted receipt while the current position is
 protected. Browse and Gaps use the same PGN link export for disclosed routes.
+
+
+Browse and Coverage page sets carry an opaque disclosure basis from their
+read snapshot. The server changes it when the protected position set changes.
+Browse requests for further pages carry the previous basis and restart if it
+changed. Clients use equality only to retire previous pages and saved tapes
+before showing a newly disclosed view. Entered moves and accepted command
+recovery remain independent.

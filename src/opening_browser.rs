@@ -13,6 +13,7 @@ pub(crate) struct Input {
     book: Option<Address>,
     after: Option<Address>,
     line_after: Option<LineCursor>,
+    disclosure_basis: Option<String>,
 }
 
 impl Input {
@@ -66,7 +67,12 @@ pub(crate) struct Book {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum View {
-    Page { books: Vec<Book>, more_books: bool, replies_withheld: bool },
+    Page {
+        books: Vec<Book>,
+        more_books: bool,
+        replies_withheld: bool,
+        disclosure_basis: String,
+    },
     OtherDataset,
     MissingBook,
     Changed,
@@ -241,6 +247,12 @@ pub(crate) fn read(
             "Invalid line page"
         );
     }
+    let disclosure_basis = crate::opening_disclosure::basis(withheld);
+    if (input.after.is_some() || input.line_after.is_some())
+        && input.disclosure_basis.as_deref() != Some(disclosure_basis.as_str())
+    {
+        return Ok(View::Changed);
+    }
     let start = chess::position("")?;
     let mut route = chess::Route {
         fen: chess::fen(&start),
@@ -329,7 +341,7 @@ pub(crate) fn read(
             more_lines,
         });
     }
-    Ok(View::Page { books, more_books, replies_withheld })
+    Ok(View::Page { books, more_books, replies_withheld, disclosure_basis })
 }
 
 #[derive(Deserialize)]

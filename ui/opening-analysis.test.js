@@ -113,7 +113,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     }
     switch (path) {
       case "/api/context": return Response.json({ dataset: "A" });
-      case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
+      case "/api/openings/browse": return Response.json({ kind: "page", disclosure_basis: "constant", books: [] });
       case "/api/openings/engine-moves":
         engine.push(body.fen);
         return Response.json({ status: "evaluated", engine: "Stockfish", depth: 12, lines:

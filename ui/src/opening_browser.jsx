@@ -42,7 +42,7 @@ function usesSavedTape(analysis) {
   return Boolean(analysis?.sourceLine || analysis?.savedReply);
 }
 
-function useBook(dataset, moves, selected) {
+function useBook(dataset, moves, selected, discardSavedTape) {
   const key = JSON.stringify([dataset, moves, address(selected)]);
   const [result, setResult] = useState(null);
   const [reload, retry] = useState(0);
@@ -72,7 +72,16 @@ function useBook(dataset, moves, selected) {
     };
   }, [key, reload]);
 
+  function invalidatePages() {
+    setResult(null);
+    discardSavedTape();
+    retry(n => n + 1);
+  }
+
   async function load(page, signal) {
+    const append = Boolean(page.after || page.line_after);
+    const basis = current?.disclosure_basis;
+    if (append && !basis) { invalidatePages(); return; }
     while (pending.current) {
       const previous = pending.current;
       previous.controller?.abort();
@@ -85,15 +94,25 @@ function useBook(dataset, moves, selected) {
     request.done = (async () => {
       try {
         const delivery = AbortSignal.any([signal, controller.signal]);
-        const addressPage = { dataset, moves, book: address(selected), ...page };
+        const addressPage = {
+          dataset, moves, book: address(selected), ...page,
+          ...(append && { disclosure_basis: basis }),
+        };
         const reply = await retryView(() => disposableAttempt("openings/browse", addressPage, delivery), delivery);
         if (signal.aborted || controller.signal.aborted) return;
-        if (reply.kind === "changed") { retry(n => n + 1); return; }
+        if (reply.kind === "changed" || (append && reply.kind === "page" && reply.disclosure_basis !== basis)) {
+          invalidatePages();
+          return;
+        }
         if (reply.kind !== "page") throw new Error(reply.kind === "missing_book"
           ? "This repertoire is unavailable." : "The active profile changed. Reopen Tempo to continue.");
+        if (typeof reply.disclosure_basis !== "string" || !reply.disclosure_basis) {
+          throw new Error("The saved lines could not be verified. Retry book lookup.");
+        }
         setResult(prior => {
-          if (prior?.key === key && page.after) reply.books = [...prior.books, ...reply.books];
-          if (prior?.key === key && page.line_after && reply.books[0]) {
+          if (append && (prior?.key !== key || prior.disclosure_basis !== basis)) return prior;
+          if (page.after) reply.books = [...prior.books, ...reply.books];
+          if (page.line_after && reply.books[0]) {
             reply.books[0].lines = [...prior.books[0].lines, ...reply.books[0].lines];
           }
           return { key, ...reply };
@@ -199,12 +218,21 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const history = useMemo(() => position({ fen: rootFen, moves: moveHistory }).history({ verbose: true }), [moveHistory]);
   // Keep the first departure of the original entry visible while rewinding it.
   const queryMoves = analysis ? shown : entered;
-  const { current, retry, setExtra, busy } = useBook(dataset, queryMoves, selected);
+  const { current, retry, setExtra, busy } = useBook(dataset, queryMoves, selected, () => {
+    setSession(prior => usesSavedTape(prior.analysis) ? { ...prior, analysis: null } : prior);
+  });
   const groups = current?.books ?? [];
   const chosen = selected ? groups[0] : null;
   const matched = chosen?.matched;
   const replyWithheld = Boolean(current?.replies_withheld);
-  if (replyWithheld && usesSavedTape(analysis)) setSession({ ...session, analysis: null });
+  if (usesSavedTape(analysis)) {
+    const currentBasis = current?.disclosure_basis;
+    if (replyWithheld || (currentBasis && analysis.disclosureBasis && currentBasis !== analysis.disclosureBasis)) {
+      setSession({ ...session, analysis: null });
+    } else if (currentBasis && !analysis.disclosureBasis) {
+      setSession({ ...session, analysis: { ...analysis, disclosureBasis: currentBasis } });
+    }
+  }
   const departed = !replyWithheld && typeof matched === "number" && matched < queryMoves.length;
   const catalogChoices = useRef(new Map());
   if (selected && !catalogChoices.current.has(repertoireKey(selected))) {
@@ -291,6 +319,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     setSession(prior => ({ ...prior, selected: book, analysis: {
       moves, ply: line ? Math.min(ply, moves.length) : moves.length, lastGameMove,
       sourceLine: line ? { id: line.id, name: line.name } : null,
+      disclosureBasis: line ? current?.disclosure_basis : undefined,
     } }));
   }
 
