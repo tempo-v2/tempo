@@ -139,7 +139,7 @@ test("uncertain, incomplete and denied variant saves retain the command, and onl
     assert.equal(result.pending, null);
     assert.equal(observing.pending, null);
     assert.match(observing.notice, /Saved/);
-    assert.deepEqual(accepted.sort(([observer], [other]) => observer - other), [[false, true], [true, true]]);
+    assert.deepEqual(accepted.sort(([observer], [other]) => observer - other), [[false, expected], [true, expected]]);
     assert.ok(sent.every(item => JSON.stringify(item) === JSON.stringify({ draft: request.draft, command: request.command, dataset: expected.dataset })));
     assert.equal(sent.length, 6);
 
@@ -365,7 +365,7 @@ test("variant recovery waits for active dataset and preserves a different datase
     await act(async () => { await result.save(result.pending); });
     assert.equal(result.pending, null);
     assert.match(result.notice, /Saved/);
-    assert.deepEqual(observed, [true]);
+    assert.deepEqual(observed, [expected]);
     assert.deepEqual(sent, Array.from({ length: 5 }, () => ({ draft, command: expected.command, dataset: "A" })));
 
     await changeVisibility(true);

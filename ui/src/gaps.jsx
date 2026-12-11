@@ -191,8 +191,34 @@ function subscribeGapPage(requests, dataset, view, id, offset) {
 
 export function Gaps({ start }) {
   const onVariantSaved = useRef(null);
-  const [variantGapInput, setVariantGapInput] = useState(null);
-  const variantSave = useVariantSave(accepted => onVariantSaved.current?.(accepted));
+  const [variantGapInput, renderVariantGapInput] = useState(null);
+  const latestVariantGapInput = useRef(null);
+  const variantGapSave = useRef(null);
+  function setVariantGapInput(input) {
+    latestVariantGapInput.current = input;
+    renderVariantGapInput(input);
+  }
+  const variantSave = useVariantSave(receipt => {
+    const submitted = variantGapSave.current;
+    if (submitted?.command === receipt.command && submitted.input.dataset === receipt.dataset) {
+      variantGapSave.current = null;
+      if (submitted.input === latestVariantGapInput.current) setVariantGapInput(null);
+    }
+    onVariantSaved.current?.();
+  });
+  function saveVariantGap(payload) {
+    const input = latestVariantGapInput.current;
+    const { address, pgn } = payload.draft;
+    if (input?.dataset === payload.expected.dataset && input.report === address.report &&
+        input.index === address.gap && input.pgn === pgn) {
+      variantGapSave.current = { command: payload.command, input };
+    }
+    return variantSave.save(payload);
+  }
+  function readVariantGapInput(dataset) {
+    const input = latestVariantGapInput.current;
+    return input?.dataset === dataset ? input : null;
+  }
   if (!variantSave.dataset) return <section><h2>Repertoire gaps</h2>
     {variantSave.contextError ? <><p role="alert">{variantSave.contextError}</p>
       <button type="button" onClick={variantSave.retryContext}>Retry Coverage context</button></>
@@ -200,10 +226,13 @@ export function Gaps({ start }) {
   </section>;
   return <DatasetGaps key={variantSave.dataset} variantSave={variantSave} onVariantSaved={onVariantSaved}
     variantGapInput={variantGapInput?.dataset === variantSave.dataset ? variantGapInput : null}
-    setVariantGapInput={setVariantGapInput} start={start?.dataset === variantSave.dataset ? start : null} />;
+    setVariantGapInput={setVariantGapInput} readVariantGapInput={readVariantGapInput} saveVariantGap={saveVariantGap}
+    start={start?.dataset === variantSave.dataset ? start : null} />;
 }
 
-function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setVariantGapInput }) {
+function DatasetGaps({
+  variantSave, onVariantSaved, start, variantGapInput, setVariantGapInput, readVariantGapInput, saveVariantGap,
+}) {
   const dataset = variantSave.dataset;
   const storage = storageFor(dataset);
   const currentDraft = () => restore(storage, dataset);
@@ -254,12 +283,9 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
   const [showOverride, setShowOverride] = useState(false);
   const [variantEditRevision, setVariantEditRevision] = useState(0);
   useLayoutEffect(() => {
-    onVariantSaved.current = accepted => {
+    onVariantSaved.current = () => {
       setReload(value => value + 1);
-      if (accepted) {
-        setVariantEditRevision(value => value + 1);
-        setVariantGapInput(null);
-      }
+      setVariantEditRevision(value => value + 1);
     };
     return () => { onVariantSaved.current = null; };
   }, [onVariantSaved]);
@@ -484,9 +510,15 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
   }
   async function scan(request, previous, boardForm) {
     if (!mounted.current || document.hidden) return;
-    if (boardForm && currentDraft().pgn?.trim()) {
-      throw new Error("Save or clear the current gap draft before scanning from the board.");
+    const scanVariantInput = readVariantGapInput(dataset);
+    if ((boardForm && currentDraft().pgn?.trim()) || scanVariantInput?.pgn.trim()) {
+      throw new Error("Save or clear the current gap draft before scanning.");
     }
+    const verifyVariantDraft = () => {
+      if (readVariantGapInput(dataset) !== scanVariantInput) {
+        throw new Error("The gap draft changed during the scan. Save or clear it before scanning again.");
+      }
+    };
     scanOwner.current?.controller.abort();
     const controller = new AbortController();
     const { variant, ...baseRequest } = request;
@@ -501,8 +533,10 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
     try {
       const { id } = await disposableAttempt("coverage", { ...baseRequest, ...(confirmedVariant ? { variant } : {}), dataset },
         signal, AUTHORING_ATTEMPT_MS);
+      verifyVariantDraft();
       const next = requireReportPage(await readViewWithRetry("coverage/" + id + "/gaps", signal), id, dataset);
       signal.throwIfAborted();
+      verifyVariantDraft();
       if (scanOwner.current?.controller !== controller || localStorage.getItem(storage) !== scanDraft ||
           localStorage.getItem(acknowledgementKey(storage, "save")) !== acceptedSave ||
           localStorage.getItem(acknowledgementKey(storage, "apply")) !== acceptedApply ||
@@ -511,7 +545,7 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
       cancelGapPages();
       setAppendState(null);
       setSelectedGap(null);
-      setVariantGapInput(null);
+      if (scanVariantInput) setVariantGapInput(null);
       setReport(current => keepReportFreshness(next, current));
       setReportDataset(variantSave.dataset);
       clearPreview();
@@ -864,6 +898,8 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
     gapHeading.current.focus({ preventScroll: true });
     gapHeading.current.scrollIntoView({ block: "start" });
   }, [reviewStart, hasGap]);
+  const variantDraftDirty = Boolean(variantGapInput?.pgn.trim());
+  const boardDraftDirty = variantDraftDirty || Boolean(draft.pgn?.trim());
   const throughMove = <label>Through my move <input disabled={locked} type="number" min="1" max="100"
     value={draft.through ?? 10} onChange={event => update({ through: event.target.value })} /></label>;
   return <section><h2>Repertoire gaps</h2>
@@ -871,10 +907,10 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
       <legend>Coverage from the board</legend>
       <p>{notation(position(boardStart.route)) || "Starting position"} · {boardStart.book.color}</p>
       {throughMove}
-      <button type="button" disabled={locked || Boolean(draft.pgn?.trim())}
+      <button type="button" disabled={locked || boardDraftDirty}
         onClick={() => run(scanBoardPosition)}>Scan from board position</button>
       <button type="button" disabled={locked} onClick={() => setBoardStart(null)}>Choose another starting line</button>
-      {draft.pgn?.trim() && <p>Save or clear the current gap draft to scan from the board.</p>}
+      {boardDraftDirty && <p>Save or clear the current gap draft to scan from the board.</p>}
     </fieldset> : <fieldset><label>Repertoire <select disabled={locked} value={book ? repertoireKey(book) : ""} onChange={e=>{setShowOverride(false);update({book:e.target.value,variant:"",variantDataset:null});}}>
       {!book && <option value="" disabled>Select a repertoire</option>}
       {books.map(b=><option key={repertoireKey(b)} value={repertoireKey(b)}>{b.example_line} ({b.color})</option>)}</select></label>
@@ -896,7 +932,9 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
       </button>}
       <label>Starting line (PGN) <input disabled={locked} placeholder="1. e4 e5 2. Nf3 Nc6 3. Bc4" value={draft.line??""} onChange={e=>update({line:e.target.value})}/></label>
       {throughMove}
-      <button disabled={locked || !book || Boolean(variantPending)} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button></fieldset>}
+      <button disabled={locked || variantDraftDirty || !book || Boolean(variantPending)} onClick={()=>run(()=>scan(inputScan()))}>Scan repertoire</button>
+      {variantDraftDirty && <p>Save or clear the current gap draft before scanning.</p>}
+    </fieldset>}
     {showOverride && book && selectedId && <React.Fragment key={variantChoices.scope + ":" + selectedId + ":" + variantEditRevision}>
       <VariantReplacements address={{ base:book.id,color:book.color,variant:selectedId }}
         saveBlocked={variantSaveBlocked} dataset={variantSave.dataset} save={variantSave.save} />
@@ -928,7 +966,7 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
         {coverageChange?.report === report.id && ` (from ${percent(coverageChange.previous)} before save)`} {!report.scan.variant && <>· Personally studied {currentSummary?.unavailable ? <button onClick={() => setSummaryRetry(n => n + 1)}>Retry summary</button> : currentSummary ? range(currentSummary.studied,report.unresolved) : "Loading…"}</>}</p>
       <p>{report.total === 1 ? "1 gap to cover" : `${report.total} gaps to cover`} · Ended early {percent(report.ended)} · Unresolved {percent(report.unresolved)} (conflicting replies {percent(report.conflict)})</p>
       {report.model_superseded && !report.scan.variant && <p>Rescan with the current model before applying this order to due opening reviews.</p>}
-      {(report.model_superseded||report.stale||error||saved||previous!=null) && <button disabled={locked || !canRetryReport} onClick={()=>run(()=>scan(report.scan,report.model_superseded ? null : previous))}>Retry scan</button>}
+      {(report.model_superseded||report.stale||error||saved||previous!=null) && <button disabled={locked || variantDraftDirty || !canRetryReport} onClick={()=>run(()=>scan(report.scan,report.model_superseded ? null : previous))}>Retry scan</button>}
       {!report.scan.variant && <button disabled={blocked||report.model_superseded} onClick={()=>applyOrder({ report: report.id, command: crypto.randomUUID() })}>Apply to opening order for due reviews</button>}
       {report.gaps.length>0 && <button disabled={blockedSelection} onClick={()=>open(0)}>Work on next gap</button>}
       {gap && report.scan.variant && <section>
@@ -941,7 +979,7 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
             editedPgn={variantGapInput?.report === report.id && variantGapInput.index === gapIndex ? variantGapInput.pgn : undefined}
             onEditPgn={pgn => setVariantGapInput({ dataset, report: report.id, index: gapIndex, pgn })}
             baseName={reportBook?.example_line ?? "base repertoire"} variantName={report.variant_name ?? "variant"}
-            dataset={variantSave.dataset} save={variantSave.save} />
+            dataset={variantSave.dataset} save={saveVariantGap} />
           : <p role="status">Select this variant to edit the gap.</p>}
       </section>}
       {gap && !report.scan.variant && <section><h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3><p>{lead(report,gap).text}</p>

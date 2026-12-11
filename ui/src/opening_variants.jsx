@@ -107,7 +107,7 @@ export function useVariantSave(onSaved) {
       if (command && command !== observed.current) {
         observed.current = command;
         setFailure(null);
-        callback.current(true);
+        callback.current(next.saved);
       }
     }
     const syncStorage = event => {
@@ -430,7 +430,7 @@ export function VariantEditor({
   return <fieldset disabled={disabled || busy}>
     <legend>{override ? "Add a replacement move" : "Fill this gap"}</legend>
     <label>{override ? "PGN with the alternate move" : "Continue this PGN"} <textarea maxLength={16384} value={pgn}
-      onChange={event => change(() => setPgn(event.target.value))} /></label>
+      onInput={event => change(() => setPgn(event.target.value))} /></label>
     {override && <label>First move to replace <select value={ply} onChange={event => change(() => setPly(event.target.value))}>
       <option value="">Select your alternate move</option>
       {choices.map(choice => <option key={choice.ply} value={choice.ply}>{choice.label}</option>)}

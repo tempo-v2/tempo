@@ -51,6 +51,10 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   let reportUnavailable = false;
   let oldReportWithheld = false;
   let boardReportWithheld = false;
+  let heldScanReport;
+  let heldVariantSave;
+  const variantPreviewReads = [];
+  const variantSaveWrites = [];
   let boardPageUnavailable = false;
   let heldBoardPage;
   let heldSelectedPage;
@@ -93,7 +97,22 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       }
       return Response.json([{ id: "italian", color: "white", example_line: repertoireName }]);
     }
-    if (path === "/api/coverage/variants/italian/white") return Response.json({ dataset, variants: [] });
+    if (path === "/api/coverage/variants/italian/white") {
+      return Response.json({ dataset, variants: [{ id: "linked", name: "Linked repertoire" }] });
+    }
+    if (path === "/api/coverage/variants/preview") {
+      const body = JSON.parse(request.body);
+      variantPreviewReads.push(body);
+      return Response.json({ address: body.address, dataset, command: "linked-command-" + variantPreviewReads.length,
+        draft: "linked-draft", destination: "variant", variant_name: "Linked repertoire" });
+    }
+    if (path === "/api/coverage/variants/save") {
+      const body = JSON.parse(request.body);
+      variantSaveWrites.push(body);
+      if (heldVariantSave) return heldVariantSave;
+      return Response.json({ address: body.draft.address, dataset, command: body.command,
+        draft: "linked-draft", destination: "variant" });
+    }
     if (path === "/api/coverage/old-report/gaps") {
       if (heldProof) return heldProof;
       if (reportUnavailable) {
@@ -112,6 +131,12 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       return Response.json(boardReportWithheld ? { id: "b-report", dataset, withheld: true } : report("b-report"));
     }
     if (path === "/api/coverage/new-report/gaps") return Response.json(report("b-report"));
+    if (path === "/api/coverage/b-linked/gaps") {
+      const result = report("b-linked");
+      return Response.json({ ...result, total: 1, gaps: [gap], variant_name: "Linked repertoire",
+        scan: { ...result.scan, variant: "linked" } });
+    }
+    if (path === "/api/coverage/b-scanned/gaps") return heldScanReport;
     if (path === "/api/coverage/b-report/gaps?offset=30") {
       gapPageReads.push(dataset);
       coverageReads.push("selected");
@@ -123,7 +148,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     if (path.endsWith("/studied")) return Response.json({ id: path.split("/")[3], studied: 0 });
     if (path === "/api/coverage") {
       scans.push(JSON.parse(request.body));
-      return Response.json({ id: wrongScanReport ? "new-report" : "b-report" });
+      return Response.json({ id: heldScanReport ? "b-scanned" : wrongScanReport ? "new-report" : "b-report" });
     }
     if (path === "/api/coverage/preview") {
       previewReads.push(JSON.parse(request.body));
@@ -374,9 +399,9 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     await switchDataset("B");
     values.set(journal + ":B", JSON.stringify({ through: 8 }));
     const route = { fen: report("b-report").scan.route.fen, moves: ["e2e4", "c7c5", "g1f3", "b8c6", "c2c3"] };
-    const renderBoardStart = dataset => act(async () => {
+    const renderBoardStart = (dataset, view = dataset) => act(async () => {
       root.render(createElement(Notifications, null, createElement(Gaps, {
-        key: "board-start-" + dataset,
+        key: "board-start-" + view,
         start: { dataset, book: { id: "italian", color: "white" }, route },
       })));
     });
@@ -401,6 +426,77 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     assert.doesNotMatch(document.body.textContent, /31 gaps to cover/);
     assert.match(document.body.textContent, /Finish the active Study exercise before viewing these coverage gaps/);
     assert.equal(values.get(journal + ":B"), draftAfterScan, "concealing an old report keeps its command journal");
+
+    const linkedDraft = JSON.stringify({ book: "italian/white", through: 8, variant: "linked",
+      variantDataset: "B", report: "b-linked", index: 0 });
+    values.set(journal + ":B", linkedDraft);
+    await renderBoardStart("B", "linked");
+    assert.match(document.body.textContent, /Continue this PGN/);
+    const variantText = () => document.querySelector("textarea");
+    const enterVariant = pgn => {
+      variantText().value = pgn;
+      variantText().dispatchEvent(new window.Event("input", { bubbles: true }));
+    };
+    const startedScans = scans.length;
+    const firstVariantInput = "1. e4 e5 2. Nc3";
+    await act(async () => {
+      enterVariant(firstVariantInput);
+      button("Scan from board position").click();
+    });
+    assert.equal(scans.length, startedScans, "fresh linked-variant text blocks dispatch even before the button rerenders");
+    assert.equal(button("Scan from board position").disabled, true);
+    assert.equal(values.get(journal + ":B"), linkedDraft);
+
+    await act(async () => enterVariant(""));
+    let releaseScanReport;
+    heldScanReport = new Promise(resolve => { releaseScanReport = resolve; });
+    await click("Scan from board position");
+    assert.equal(scans.length, startedScans + 1);
+    const secondVariantInput = "1. e4 e5 2. Nf3";
+    await act(async () => enterVariant(secondVariantInput));
+    await act(async () => {
+      releaseScanReport(Response.json({ ...report("b-scanned"), model: "New board report" }));
+      heldScanReport = null;
+    });
+    assert.match(document.body.textContent, /The gap draft changed during the scan/);
+    assert.doesNotMatch(document.body.textContent, /New board report/);
+    assert.equal(values.get(journal + ":B"), linkedDraft);
+    await click("Preview");
+    assert.equal(variantPreviewReads.at(-1)?.pgn, secondVariantInput, "the exact newer text is still editable");
+
+    const otherReceipt = JSON.stringify({ dataset: "B", command: "other-variant",
+      address: { kind: "override", base: "italian", variant: "linked", color: "white", ply: 4 } });
+    const linkedAcceptedKey = "tempo-lean-variant-save-v1:B.accepted";
+    await act(async () => {
+      values.set(linkedAcceptedKey, otherReceipt);
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: linkedAcceptedKey });
+      window.dispatchEvent(event);
+    });
+    assert.equal(button("Scan from board position").disabled, true, "an unrelated receipt cannot clear the gap draft");
+    await click("Preview");
+    assert.equal(variantPreviewReads.at(-1)?.pgn, secondVariantInput);
+
+    let releaseVariantSave;
+    heldVariantSave = new Promise(resolve => { releaseVariantSave = resolve; });
+    await click("Save to Linked repertoire");
+    const submitted = variantSaveWrites.at(-1);
+    assert.equal(submitted.draft.pgn, secondVariantInput);
+    const thirdVariantInput = "1. e4 e5 2. d4";
+    await act(async () => enterVariant(thirdVariantInput));
+    await act(async () => {
+      releaseVariantSave(Response.json({ address: submitted.draft.address, dataset, command: submitted.command,
+        draft: "linked-draft", destination: "variant" }));
+      heldVariantSave = null;
+    });
+    assert.equal(JSON.parse(values.get(linkedAcceptedKey)).command, submitted.command);
+    assert.equal(button("Scan from board position").disabled, true, "the exact receipt for an older draft cannot clear newer text");
+    await click("Preview");
+    assert.equal(variantPreviewReads.at(-1)?.pgn, thirdVariantInput);
+    await click("Save to Linked repertoire");
+    assert.equal(variantSaveWrites.at(-1)?.draft.pgn, thirdVariantInput);
+    assert.equal(button("Scan from board position").disabled, false, "the exact receipt clears the unchanged saved draft");
+
 
   } finally {
     await act(async () => root.unmount());
