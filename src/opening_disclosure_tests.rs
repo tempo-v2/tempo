@@ -518,6 +518,7 @@ async fn queued_opening_replacement_withholds_fresh_and_retained_guesses() -> Re
 async fn routed_tactic_disclosure_reads_only_the_current_issued_position() -> Result<()> {
     use full_line::{Branch, Move, PublishedExercise};
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let directory = tempfile::tempdir()?;
     let database = directory.path().join("tactic-disclosure.sqlite3");
@@ -526,9 +527,11 @@ async fn routed_tactic_disclosure_reads_only_the_current_issued_position() -> Re
     let mut fixture = Database::open(&database)?;
     issue_blind_reply(&mut fixture)?;
     let denied = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let allow_catalog_publication = Arc::new(AtomicBool::new(false));
     db.flush_prepared_statement_cache();
     db.authorizer(Some({
         let denied = denied.clone();
+        let allow_catalog_publication = allow_catalog_publication.clone();
         move |event: AuthContext<'_>| match event.action {
             AuthAction::Read {
                 table_name,
@@ -541,8 +544,8 @@ async fn routed_tactic_disclosure_reads_only_the_current_issued_position() -> Re
                     | ("lichess_plays", "branch" | "final_move")
                     | ("lichess_versions", "moves" | "branches")
                     | ("lichess_moves", "action")
-                    | ("lichess_cards", _)
-            ) =>
+            ) || (table_name == "lichess_cards"
+                && !allow_catalog_publication.load(Ordering::Relaxed)) =>
             {
                 denied
                     .lock()
@@ -580,6 +583,14 @@ async fn routed_tactic_disclosure_reads_only_the_current_issued_position() -> Re
                     .await?;
                 Ok((response.status(), response.json().await?))
             };
+        let save_visible = async |number, fen: &str, movement: &str| {
+            // Disclosure must not need current publication. An accepted Catalog write
+            // may consult it independently after passing the disclosure check.
+            allow_catalog_publication.store(true, Ordering::Relaxed);
+            let result = save(number, "black", fen, &[movement]).await;
+            allow_catalog_publication.store(false, Ordering::Relaxed);
+            result
+        };
         let withheld = |(status, body): (StatusCode, Value)| {
             assert_eq!(
                 (status, body["code"].as_str()),
@@ -640,7 +651,7 @@ async fn routed_tactic_disclosure_reads_only_the_current_issued_position() -> Re
             chess::position_id(&chess::position(&first.view.fen)?)
         );
         withheld(save(3u8, "black", &first.view.fen, &["h4d4"]).await?);
-        let (status, saved) = save(4u8, "black", root, &["d8h4"]).await?;
+        let (status, saved) = save_visible(4u8, root, "d8h4").await?;
         assert_eq!(
             status,
             StatusCode::OK,
@@ -678,7 +689,7 @@ async fn routed_tactic_disclosure_reads_only_the_current_issued_position() -> Re
             review::FullLineSurface::Study,
         )?;
         assert!(finished.view.result.is_some());
-        let (status, saved) = save(6u8, "black", &first.view.fen, &["h4d4"]).await?;
+        let (status, saved) = save_visible(6u8, &first.view.fen, "h4d4").await?;
         assert_eq!(
             status,
             StatusCode::OK,
