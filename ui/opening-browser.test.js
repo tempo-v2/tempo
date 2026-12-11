@@ -49,7 +49,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const savedBook = { id: "old-repertoire", color: "white", example_line: "Saved opening" };
       const savedMoves = next ? moves : ["e2e4"];
       const values = new Map([[storageKey, JSON.stringify({ dataset: "A", game: savedMoves, gamePly: savedMoves.length,
-        selected: enterAtMatch ? null : savedBook, sources: { stockfish: false, similar: false, maia: false, lichess: false, masters: false } })]]);
+        selected: enterAtMatch ? null : savedBook })]]);
       const reads = [];
       const writes = [];
       const globals = {
@@ -76,6 +76,12 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         if (path === "/api/openings/browse") {
           bookReads.push(JSON.parse(request.body));
           return Promise.resolve(Response.json({ kind: "page", books: next ? [{ repertoire: savedBook, matched, next, lines: [] }] : [] }));
+        }
+        if (String(path).startsWith("https://explorer.lichess.org/masters?")) return Response.json({ moves: [] });
+        if (path === "/api/openings/explorer") return Response.json({ kind: "needs_token" });
+        if (path === "/api/openings/maia") return Response.json({ kind: "unavailable" });
+        if (path === "/api/openings/engine-moves" || path === "/api/openings/similar-moves") {
+          return Response.json({ status: "unavailable" });
         }
         assert.fail("Unexpected request " + path);
       });
@@ -153,7 +159,8 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           lichessRoute.loadPgn(decodeURIComponent(new URL(exportLink.href).pathname.split("/pgn/")[1]));
           assert.deepEqual(lichessRoute.history(), ["e4", "c6", "d4", "d5"]);
           assert.equal(new URL(exportLink.href).searchParams.get("color"), "white");
-          assert.deepEqual(requests, ["/api/context", "/api/openings/browse", "/api/openings/browse"]);
+          assert.deepEqual(requests.filter(path => path === "/api/context" || path === "/api/openings/browse"),
+            ["/api/context", "/api/openings/browse", "/api/openings/browse"]);
         } else if (addPlayedLine !== undefined) {
           const playedLineActions = [...document.querySelectorAll("button")]
             .filter(element => element.textContent.startsWith("Add played line"));
@@ -1301,8 +1308,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Library");
     manualGame = true;
     session.set("tempo-opening-browser", JSON.stringify({ dataset: "A", game: caroMoves, gamePly: caroMoves.length,
-      selected: { id: "saved", color: "white", example_line: "A repertoire" },
-      sources: { stockfish: false, similar: false, maia: false } }));
+      selected: { id: "saved", color: "white", example_line: "A repertoire" } }));
     await click("Browse");
     for (let tick = 0; tick < 50 && !button("Review your missed move"); tick += 1) {
       await act(() => new Promise(resolve => setTimeout(resolve, 10)));

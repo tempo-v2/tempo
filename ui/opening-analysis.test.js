@@ -79,14 +79,18 @@ test("mounted opening analysis retires only the scoped source that rejects the b
   const session = {
     dataset: "A", game: [], gamePly: 0, analysis: { moves: [], ply: 0 },
     selected: { id: "opening", color: "white", example_line: "Saved opening" },
-    sources: { stockfish: true, similar: true, maia: true, lichess: true, masters: true },
+    sources: { stockfish: false, similar: false, maia: false, lichess: false, masters: false },
   };
+  const savedBoards = [];
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     ResizeObserver: class { observe() {} disconnect() {} },
-    sessionStorage: { getItem: () => JSON.stringify(session), setItem() {} },
+    sessionStorage: {
+      getItem: () => JSON.stringify(session),
+      setItem: (_key, value) => savedBoards.push(JSON.parse(value)),
+    },
     localStorage: { getItem: () => null },
   };
   const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
@@ -170,6 +174,8 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} } })));
     const game = new Chess();
     await settleSources();
+    assert.ok(savedBoards.length, "the current route still persists");
+    assert.ok(savedBoards.every(saved => !Object.hasOwn(saved, "sources")), "legacy source fields are not retained");
     assertScoped(game);
     await frame();
     const stockfish = arrows();
@@ -247,6 +253,25 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     assert.equal(similar.length, 2, "only the Similar source stops after its mismatch");
     assert.equal(rated.length, 3);
     assert.equal(rated.at(-1).fen, game.fen());
+
+    const stockfishCheckbox = () => [...document.querySelectorAll('.opening-analysis input[type="checkbox"]')][0];
+    assert.equal(stockfishCheckbox()?.checked, true);
+    const writesBeforeToggle = savedBoards.length;
+    await act(async () => {
+      stockfishCheckbox().checked = false;
+      stockfishCheckbox().dispatchEvent(new window.Event("click", { bubbles: true }));
+    });
+    assert.doesNotMatch(document.querySelector(".opening-analysis table").textContent, /Stockfish/);
+    assert.equal(savedBoards.length, writesBeforeToggle, "current source controls never write board storage");
+    const requestsBeforeExit = [engine.length, similar.length, rated.length, maia.length, masters.length];
+    await click("Back to game");
+    assert.equal(stockfishCheckbox(), undefined);
+    assert.deepEqual([engine.length, similar.length, rated.length, maia.length, masters.length], requestsBeforeExit,
+      "leaving analysis does not issue source reads");
+    await click("Analyze position");
+    assert.equal(stockfishCheckbox()?.checked, true, "a new analysis uses the shared baseline");
+    assert.equal(engine.length, requestsBeforeExit[0] + 1);
+    assert.ok(savedBoards.every(saved => !Object.hasOwn(saved, "sources")));
 
     await act(async () => root.unmount());
     const { EditOpening } = await analysisModule("edit_opening");

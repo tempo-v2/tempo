@@ -9,7 +9,7 @@ const sourceLabels = {
   lichess: "Lichess rated",
   masters: "Masters",
 };
-export const analysisSources = { stockfish: true, similar: true, maia: true, lichess: false, masters: false };
+export const analysisSources = { stockfish: true, similar: true, maia: true, lichess: true, masters: true };
 const empty = { kind: "empty" };
 
 export function useAnalysisSource(key, enabled, load) {

@@ -12,8 +12,7 @@ import { decodeContinuation, readContinuation, resumeContinuation, subscribeCont
 const rootFen = new Chess().fen();
 const MAX_PLIES = 1024;
 const storageKey = "tempo-opening-browser";
-const browserSources = { ...analysisSources, lichess: true, masters: true };
-const fresh = { game: [], gamePly: 0, analysis: null, selected: null, flipped: false, sources: browserSources };
+const fresh = { game: [], gamePly: 0, analysis: null, selected: null, flipped: false };
 
 function restore(dataset) {
   try {
@@ -25,7 +24,8 @@ function restore(dataset) {
       saved.analysis.ply < 0 || saved.analysis.ply > saved.analysis.moves.length)) return fresh;
     position({ fen: rootFen, moves: saved.game });
     if (saved.analysis) position({ fen: rootFen, moves: saved.analysis.moves });
-    return { ...fresh, ...saved, sources: { ...browserSources, ...saved.sources } };
+    const { game, gamePly, analysis = null, selected = null, flipped = false } = saved;
+    return { game, gamePly, analysis, selected, flipped };
   } catch {
     return fresh;
   }
@@ -135,12 +135,14 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const [session, setSession] = useState(fresh);
   const [activeDataset, setActiveDataset] = useState(null);
   const [comparingEdit, setComparingEdit] = useState(false);
+  const [enabled, setEnabled] = useState(analysisSources);
   const [notation, setNotation] = useState("");
   const [notationError, setNotationError] = useState("");
   const [replacementPrompt, setReplacementPrompt] = useState(null);
   const notationInput = useRef(null);
   if (dataset && activeDataset !== dataset) {
     setActiveDataset(dataset);
+    if (activeDataset) setEnabled(analysisSources);
     // The accepted reply provides a starting route. Browse still confirms current coverage.
     if (start?.dataset === dataset && start.route.fen === rootFen && session === fresh && !notation) {
       const { moves } = start.route;
@@ -172,7 +174,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const shown = useMemo(() => moveHistory.slice(0, ply), [moveHistory, ply]);
   const route = useMemo(() => ({ fen: rootFen, moves: shown }), [shown]);
   const game = useMemo(() => position(route), [route]);
-  const activeSources = analysis && !comparingEdit ? session.sources : {};
+  const visibleAnalysis = Boolean(analysis) && !comparingEdit;
+  const activeSources = visibleAnalysis ? enabled : {};
   const workspace = useWorkspaceAnalysis({ game, route, book: selected, dataset, enabled: activeSources });
   const legalMoves = useMemo(() => [...workspace.data.legal.keys()], [workspace.data.legal]);
   const history = useMemo(() => position({ fen: rootFen, moves: moveHistory }).history({ verbose: true }), [moveHistory]);
@@ -245,6 +248,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   }
 
   function analyze(line = null, book = selected) {
+    setEnabled(analysisSources);
     let moves = shown;
     if (line) moves = line.moves;
     else if (departureMove && book === selected) {
@@ -294,7 +298,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     <div className="split">
       <div inert={comparingEdit || undefined}>
         <WorkspaceBoard game={game} orientation={orientation} identity={analysis ? "opening-analysis" : "opening-game"}
-          history={history} ply={ply} seek={seek} analysis={workspace} enabled={analysis ? session.sources : null}
+          history={history} ply={ply} seek={seek} analysis={workspace} enabled={visibleAnalysis ? enabled : null}
           flipped={flipped} onFlip={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
@@ -404,7 +408,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         </div>
         {analysis && <WorkspaceTools game={game} analysis={workspace} book={selected} dataset={dataset}
           next={next} onMove={enter} onSettings={onSettings}
-          enabled={session.sources} setEnabled={sources => setSession(prior => ({ ...prior, sources }))}
+          enabled={enabled} setEnabled={setEnabled}
           onEditing={setComparingEdit} onEdited={retry}
           renderEditor={renderEditor} />}
       </div>
