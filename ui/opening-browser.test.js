@@ -425,6 +425,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let replacementCase;
   let resolveReplacement;
   let manualGame;
+  let browseHandoff;
+  const sicilianEntry = ["e2e4", "c7c5", "g1f3", "b8c6"];
   let holdConflictRead = false;
   let releaseConflictRead;
   let conflictSignal;
@@ -443,9 +445,21 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       case "/api/context": return holdContext
         ? new Promise(resolve => { confirmContext = () => resolve(Response.json({ dataset })); })
         : Response.json({ dataset });
-      case "/api/openings/browse": return Response.json({ kind: "page", disclosure_basis: "constant", books: manualGame
-        ? [{ repertoire: { id: "saved", color: "white", example_line: "A repertoire" }, matched: 8, next: ["f1d3"], lines: [] }]
-        : [] });
+      case "/api/openings/browse": {
+        if (browseHandoff) {
+          const { moves } = JSON.parse(request.body);
+          const matched = moves[4] === "b1c3" ? 5 : Math.min(moves.length, 4);
+          return Response.json({ kind: "page", disclosure_basis: "constant", books: [{
+            repertoire: { id: "saved", color: "white", example_line: "Sicilian" }, matched,
+            next: matched === 4 ? ["b1c3"] : [],
+            lines: [{ id: "sicilian-example", name: "Saved Sicilian example", moves: [...sicilianEntry, "b1c3"] }],
+          }] });
+        }
+        return Response.json({ kind: "page", disclosure_basis: "constant", books: manualGame
+          ? [{ repertoire: { id: "saved", color: "white", example_line: "A repertoire" }, matched: 8, next: ["f1d3"], lines: [] }]
+          : [] });
+      }
+      case "/api/coverage/variants/saved/white": return Response.json({ dataset, variants: [] });
       case "/api/openings/browse/anchor":
         return holdAnchor ? new Promise(resolve => { resolveAnchor = resolve; }) : Response.json({ kind: "branch", start_at: 0 });
       case "/api/openings/browse/conflict": {
@@ -684,6 +698,44 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(session.get(legacyKey), JSON.stringify(aDraft));
     assert.equal(local.get(journalKey), JSON.stringify(pending));
 
+    // A local board route can seed Coverage. A saved tape cannot cross either handoff.
+    await act(async () => root.unmount());
+    browseHandoff = true;
+    session.set("tempo-opening-browser", JSON.stringify({ dataset, game: sicilianEntry,
+      gamePly: sicilianEntry.length, selected: { id: "saved", color: "white", example_line: "Sicilian" } }));
+    await mount();
+    async function waitForHandoff(predicate, label) {
+      for (let tick = 0; tick < 60 && !predicate(); tick += 1) {
+        await act(() => new Promise(resolve => setTimeout(resolve, 10)));
+      }
+      assert.ok(predicate(), label);
+    }
+    await waitForHandoff(() => button("Edit repertoire at this position"), "entered route lookup");
+    await click("Edit repertoire at this position");
+    await click("Check coverage from here");
+    await waitForHandoff(() => button("Scan from board position"), "Coverage receives the entered route");
+    assert.match(document.body.textContent, /1\. e4 c5 2\. Nf3 Nc6 · white/);
+    await click("Browse");
+    await click("Back to game");
+    await waitForHandoff(() => button("Saved Sicilian example"), "saved example lookup");
+    await click("Saved Sicilian example");
+    await click("3. Nc3");
+    if (button("Check coverage from here")) await click("Check coverage from here");
+    assert.equal(Boolean(button("Scan from board position")), false, "a saved reply never opens the Coverage board");
+    assert.equal(Boolean(button("3. Nc3")), true, "the saved tape remains visible in the authorized Browse view");
+    await click("2… Nc6");
+    await click("Show all legal moves");
+    await click("c3");
+    assert.ok(button("3. c3"));
+    const parkedB = legacyKey + ":dataset:B";
+    const originalDraft = session.get(parkedB);
+    // The lookup for the departure must settle before judging the Library action.
+    await waitForHandoff(() => document.body.textContent.includes("This route has no saved continuation here."),
+      "the detached reply has a settled book lookup");
+    if (button("Replace Nc3 with c3")) await click("Replace Nc3 with c3");
+    assert.equal(session.get(parkedB), originalDraft, "a saved lead-in never becomes a parked Library draft");
+    assert.equal(document.querySelector("h1").textContent, "Browse openings");
+    browseHandoff = false;
     await act(async () => root.unmount());
     dataset = "A";
     await mount();

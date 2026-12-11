@@ -212,6 +212,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const ply = analysis?.ply ?? gamePly;
   const shown = useMemo(() => moveHistory.slice(0, ply), [moveHistory, ply]);
   const route = useMemo(() => ({ fen: rootFen, moves: shown }), [shown]);
+  // Saved playback can stay on this board but cannot seed an independently retained route.
+  const enteredRoute = usesSavedTape(analysis) ? null : route;
   const game = useMemo(() => position(route), [route]);
   const visibleAnalysis = Boolean(analysis) && !comparingEdit;
   const activeSources = visibleAnalysis ? enabled : {};
@@ -334,7 +336,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   }
 
   function draft(moves) {
-    if (!dataset || replyWithheld || resumableDraft || matched === moves.length || continuationStart >= moves.length) return;
+    if (!enteredRoute || !dataset || replyWithheld || resumableDraft || matched === moves.length ||
+        continuationStart >= moves.length) return;
     onDraft({ fen: rootFen, moves, start_at: continuationStart, color: selected?.color, possibleReplacement,
       destination: selected, dataset, source: "browser", continuationId: crypto.randomUUID() });
   }
@@ -352,7 +355,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const replacementLabel = replacementMove && (savedNext.length === 1
     ? `Replace ${savedMoves} with ${replacementMove}` : `Review replacement with ${replacementMove}`);
   const matchingBooks = replyWithheld ? [] : groups.filter(group => group.matched === shown.length);
-  const canReviewReply = selected && game.turn() === selected.color[0] && next.length > 0;
+  const canReviewReply = enteredRoute && selected && game.turn() === selected.color[0] && next.length > 0;
   const choosingReply = replacementPrompt?.route === route && replacementPrompt?.book === selected;
   const noNewMove = replyWithheld || !dataset || !shown.length || (selected && (!current || current.error ||
     matched === shown.length || continuationStart >= shown.length));
@@ -453,7 +456,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               setReplacementPrompt({ route, book: selected });
               notationInput.current?.focus();
             }}>{next.length === 1 ? `Replace ${savedMoves} and its variations` : "Replace a saved reply"}</button>}
-            {(!selected || departed || !noNewMove) && <button className="primary" type="button" disabled={noNewMove || Boolean(resumableDraft)}
+            {enteredRoute && (!selected || departed || !noNewMove) && <button className="primary" type="button" disabled={noNewMove || Boolean(resumableDraft)}
               onClick={() => draft(shown)}>{replacementLabel || "Add to repertoire"}</button>}
           </div>
           {choosingReply && canReviewReply && <p role="status">Choose the new reply from Move analysis, or play it on the board. You can review the affected variations before saving.</p>}
@@ -464,8 +467,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               : <p>This route has no saved continuation here.{replacementMove && " Preview the affected variations before confirming a replacement."}</p>}
           </div>}
           <div className="controls">
-            {onCoverage && dataset && selected && !replyWithheld && <button type="button"
-              onClick={() => onCoverage({ dataset, book: address(selected), route })}>Check coverage from here</button>}
+            {onCoverage && dataset && selected && !replyWithheld && enteredRoute && <button type="button"
+              onClick={() => onCoverage({ dataset, book: address(selected), route: enteredRoute })}>Check coverage from here</button>}
             <LichessAnalysis route={route} color={orientation} opening />
           </div>
           {selected && noNewMove && !resumableDraft && analysis.lastGameMove &&
