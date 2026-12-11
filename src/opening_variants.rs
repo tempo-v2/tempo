@@ -431,7 +431,7 @@ fn resolve_lines(
 }
 
 #[derive(Serialize)]
-struct Replacement {
+pub(crate) struct Replacement {
     position: String,
     route: chess::Route,
     ply: usize,
@@ -439,9 +439,31 @@ struct Replacement {
     alternate: String,
 }
 
-fn replacements(db: &Connection, variant: &str) -> Result<Vec<Replacement>> {
+pub(crate) fn replacement_page(
+    db: &Connection,
+    variant: &str,
+    withheld: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<(Vec<Replacement>, bool)> {
     let mut replacements = BTreeMap::new();
-    for line in lines(db, variant)?.into_iter().filter(|line| line.replaces) {
+    let mut hidden = false;
+    for mut line in lines(db, variant)?.into_iter().filter(|line| line.replaces) {
+        let check = || {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
+            Ok(())
+        };
+        check()?;
+        ensure!(
+            line.start_at < PLY_LIMIT && line.start_at < line.route.moves.len(),
+            "Variant replacement is incomplete."
+        );
+        // The saved-override surface displays the addressed reply. Its later
+        // continuation belongs to authored content, outside this projection.
+        line.route.moves.truncate(line.start_at + 1);
+        if chess::route_crosses_positions(&line.route, withheld, &check)? {
+            hidden = true;
+            continue;
+        }
         let board = chess::board_at(&line.route, line.start_at)?;
         let position = chess::position_id(&board);
         let alternate = chess::parse_move(&board, &line.route.moves[line.start_at])?;
@@ -455,7 +477,7 @@ fn replacements(db: &Connection, variant: &str) -> Result<Vec<Replacement>> {
             route: line.route,
         });
     }
-    Ok(replacements.into_values().collect())
+    Ok((replacements.into_values().collect(), hidden))
 }
 
 /// Emit only effective, explicitly published overrides through their exact route prefixes.
@@ -519,28 +541,14 @@ pub(crate) fn visit_study_overrides(
     Ok(())
 }
 
-pub async fn list_replacements(database: std::path::PathBuf, variant: String) -> crate::ViewResult {
-    crate::optional_read::read(
-        crate::optional_read::Reader::VariantReplacements,
-        database,
-        move |db| {
-            let tx = db.transaction()?;
-            let dataset = crate::db::dataset(&tx)?;
-            Ok(serde_json::json!({"dataset":dataset,"replacements":replacements(&tx,&variant)?}))
-        },
-    )
-    .await
-    .map(crate::json_view::json_view)
-    .map_err(ApiError)
-}
-
 pub fn removal(
     db: &Connection,
     variant: &str,
     target: &str,
     alternate: &str,
 ) -> Result<Vec<String>> {
-    let moves = replacements(db, variant)?
+    let moves = replacement_page(db, variant, &[], &|| false)?
+        .0
         .into_iter()
         .map(|replacement| (replacement.position, replacement.alternate))
         .collect::<BTreeMap<_, _>>();

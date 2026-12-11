@@ -1927,7 +1927,7 @@ impl StudyPuzzleMove {
     }
 }
 
-owned_operation!(ListVariantReplacements { database: PathBuf }, crate::opening_variants::list_replacements, (variant: String) -> ViewResult);
+owned_operation!(ListVariantReplacements { database: PathBuf }, crate::variant_authoring::list_replacements, (variant: String) -> ViewResult);
 owned_operation!(ListOpeningVariants { database: PathBuf }, crate::opening_variants::load, (base: String, color: String) -> ViewResult);
 owned_operation!(CreateOpeningVariant { writer: writer::Writer }, crate::opening_variants::create, (input: crate::opening_variants::Create) -> ApiResult);
 owned_operation!(PreviewVariantEdit { database: PathBuf }, crate::variant_authoring::preview, (input: crate::variant_authoring::Draft) -> ApiResult);

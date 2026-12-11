@@ -329,6 +329,7 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
       if (!document.hidden) return;
       cancelPreview();
       clearComparison();
+      setPreview(null);
     };
     document.addEventListener("visibilitychange", hide);
     return () => {
@@ -402,7 +403,10 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
       }
       setComparison(result);
     } catch (error) {
-      if (!controller.signal.aborted) setComparison({ error: error.message });
+      if (!controller.signal.aborted) {
+        if (error.code === "opening_answer_withheld") setPreview(null);
+        setComparison({ error: error.message });
+      }
     } finally {
       if (comparisonRequest.current === controller) comparisonRequest.current = null;
     }
@@ -428,12 +432,17 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
       {choices.map(choice => <option key={choice.ply} value={choice.ply}>{choice.label}</option>)}
     </select></label>}
     <button type="button" disabled={!valid} onClick={readPreview}>Preview</button>
-    {preview?.moves && <p>{baseName} plays {preview.moves[0]}. {selectedName} plays {preview.moves[1]}.</p>}
+    {preview?.moves && !comparisonBlocked && <p>{baseName} plays {preview.moves[0]}. {selectedName} plays {preview.moves[1]}.</p>}
     {preview?.shared_reentry === true && <p>Tempo saves this line up to where it rejoins the base repertoire, then uses the shared continuation.</p>}
     {preview?.comparison && <button type="button" disabled={comparisonBlocked || comparison?.pending} onClick={compare}>Compare with Stockfish</button>}
     {comparison?.pending && <p role="status">Comparing with Stockfish…</p>}
     {comparison?.error && <p role="status">{comparison.error}</p>}
-    {preview && <button type="button" disabled={saveBlocked || dataset !== preview.expected.dataset} onClick={() => { clearComparison(); save({ draft, command: preview.command, expected: preview.expected }); }}>
+    {preview && <button type="button" disabled={saveBlocked || dataset !== preview.expected.dataset} onClick={() => {
+      const intent = { draft, command: preview.command, expected: preview.expected };
+      clearComparison();
+      setPreview(null);
+      save(intent);
+    }}>
       Save to {destination}{preview.destination === "base" ? " · shared by its variants" : ""}
     </button>}
     {engine && (engine.status === "evaluated"
@@ -490,7 +499,7 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
               || !/^[a-h][1-8][a-h][1-8][nbrq]?$/.test(row.alternate ?? ""))) {
           throw new Error("Saved replacement moves no longer match this dataset.");
         }
-        if (!signal.aborted) setListing({ scope, rows: result.replacements });
+        if (!signal.aborted) setListing({ scope, rows: result.replacements, withheld: result.withheld === true });
       } catch (error) {
         if (!signal.aborted) setListError(error.message);
       }
@@ -520,7 +529,7 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
       }
     } catch (error) {
       if (controller.signal.aborted) return;
-      if (error.code === "stale_gap" || error.code === "variant_dataset_changed") {
+      if (["stale_gap", "variant_dataset_changed", "opening_answer_withheld"].includes(error.code)) {
         setListing(null);
         setListError(error.message);
       } else {
@@ -546,6 +555,7 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
 
   return <fieldset disabled={disabled || busy}>
     <legend>Saved replacement moves</legend>
+    {listing?.scope === scope && listing.withheld && <p role="status">Some replacement moves are hidden during your active Study exercise.</p>}
     {rows.length > 0 && <ul>{rows.map(row => <li key={row.position}>
       {notation(row.route, row.ply) || row.movement} <button type="button"
         onClick={() => previewRemoval(row)}>Review removal</button>

@@ -12,6 +12,18 @@ Opening comparison begins with the current repertoire. The comparison selector p
 
 Stockfish comparison consumes exactly two versioned published card addresses in one dataset. Application composition obtains the positions still withheld in active Study and filters nearby evidence before ranking. It reads guard facts and both published reply versions before pair analysis and rechecks them before returning. Comparison uses the existing pair slot, nine-second whole-operation deadline and worker budget. Catalog and the Stockfish adapter receive authorized facts without reading Study state. The editor and the saved-line disclosure each call the guarded authoring lookup using the returned address. Similar positions remain separate from each other's saved content.
 
+## Linked variant editing
+
+Variant previews obtain the current Study disclosure facts in the same
+snapshot as their addressed Catalog and Coverage facts. They withhold a
+protected base or variant reply before comparing a proposed move. The saved
+replacement list discloses the route through each permitted alternate only.
+An engine comparison rechecks the profile, variant basis and addressed
+positions before returning notation or evaluation under one operation
+deadline. Fresh saves recheck the prepared protected-position addresses in
+the short writer transaction. An exact accepted or discarded command
+recovers its receipt before this recheck.
+
 ## Edit and return
 
 A staged replacement carries the existing dataset, line ID and revision, ply, legal UCI and immutable request. Preview runs the same read-only bounded planner used for replacement and verifies the current disclosure rule before delivering the affected routes. It shares the optional removal-preview slot, with a two-second deadline, eight-million-step SQL cap, 2 KiB request limit and existing 2 MiB output cap. A blind exercise can be closed only by the existing identity-bound authorization command. Save binds the preview to the exact request, published generation and reply revision, then publishes through the existing staged replacement writer and recovers through the exact journaled command and receipt.

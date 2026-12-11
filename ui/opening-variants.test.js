@@ -190,6 +190,7 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
       if (compared === 1) return Response.json({ ...comparisonReply, command: "different-preview" });
       if (compared === 2) return Response.json({ ...comparisonReply, dataset: "different-dataset" });
       if (compared === 3) return Response.json({ code: "stale_gap", error: "Run Preview again." }, { status: 409 });
+      if (compared === 7) return Response.json({ code: "opening_answer_withheld", error: "Reply hidden during Study." }, { status: 409 });
       if (compared === 4) {
         return { ok: true, json: () => new Promise(resolve => pendingComparisons.push({ resolve, signal: request.signal })) };
       }
@@ -198,6 +199,7 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
     return Response.json({
       command: "confirmed", address: draft.address, dataset: "dataset-1", draft: "draft-digest",
       destination: "variant", variant_name: "Ruy Lopez", comparison: true, shared_reentry: true,
+      moves: ["Bc4", "Bb5"],
     });
   });
   const button = label => [...document.querySelectorAll("button")]
@@ -264,6 +266,12 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
       { path: "/api/coverage/variants/preview", body: draft },
       ...Array.from({ length: 6 }, () => ({ path: "/api/coverage/variants/compare", body: authorizedComparison })),
     ]);
+    await act(async () => button("Preview").click());
+    assert.match(document.body.textContent, /Italian plays Bc4/);
+    await act(async () => button("Compare with Stockfish").click());
+    assert.match(document.body.textContent, /Reply hidden during Study/);
+    assert.doesNotMatch(document.body.textContent, /Italian plays Bc4|Ruy Lopez plays Bb5/);
+    assert.equal(button("Save to Ruy Lopez"), undefined);
   } finally {
     await act(async () => root.unmount());
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
@@ -388,7 +396,9 @@ test("saved replacement listing offers explicit retry after temporary unavailabi
     assert.equal(path, "/api/coverage/variants/ruy");
     assert.equal(request.method, undefined);
     if (++reads === 1) return Response.json({ error: "Temporarily unavailable" }, { status: 503 });
-    return Response.json({ dataset: "A", replacements: [{ position: "pos", movement: "Bb5", alternate: "f1b5", route: { moves: [] }, ply: 0 }] });
+    return Response.json({ dataset: "A", withheld: true, replacements: [
+      { position: "pos", movement: "Bb5", alternate: "f1b5", route: { moves: [] }, ply: 0 },
+    ] });
   });
   try {
     await act(async () => {
@@ -403,6 +413,7 @@ test("saved replacement listing offers explicit retry after temporary unavailabi
     await act(async () => retry.click());
     assert.equal(reads, 2);
     assert.match(document.body.textContent, /Bb5/);
+    assert.match(document.body.textContent, /Some replacement moves are hidden during your active Study exercise/);
     assert.doesNotMatch(document.body.textContent, /Retry saved replacement moves/);
   } finally {
     await act(async () => root.unmount());
