@@ -239,7 +239,7 @@ pub(crate) fn hold_shutdown_reaper(fixture: ProcessFixture) {
 
 async fn evaluate(
     mut command: Command,
-    input: Vec<u8>,
+    input: &[u8],
     life: &Lifetime,
     #[cfg(test)] fixture: Option<ProcessFixture>,
 ) -> Result<Vec<u8>> {
@@ -259,7 +259,7 @@ async fn evaluate(
     let stdout = child.stdout.take().unwrap();
     let exchange = async {
         let write = async move {
-            stdin.write_all(&input).await?;
+            stdin.write_all(input).await?;
             Ok::<_, anyhow::Error>(())
         };
         let read = async move {
@@ -304,6 +304,36 @@ async fn evaluate(
     result
 }
 
+fn model_command() -> Result<Command> {
+    let root = PathBuf::from(std::env::var_os("HOME").context("Missing home directory")?)
+        .join("Library/Application Support/Tempo Lean/Maia3");
+    let mut command = Command::new(root.join("venv/bin/python"));
+    command
+        .arg("-c")
+        .arg(include_str!("../../tools/coverage.py"))
+        .arg(&root)
+        .arg(crate::maia_model::CONTRACT)
+        .arg(crate::maia_model::WORKER);
+    Ok(command)
+}
+
+/// The combined projection supplies its own immutable input to the same
+/// bounded, isolated model evaluator used by the single-book scan.
+pub(super) async fn model(
+    input: &[u8],
+    shutdown: watch::Receiver<bool>,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    ensure!(input.len() <= BYTES, ScanFailure::TooLarge);
+    let _permit = SLOT.try_acquire().map_err(|_| ScanFailure::Busy)?;
+    let (_owner, caller) = watch::channel(());
+    evaluate(model_command()?, input, &Lifetime {
+        deadline: deadline.min(Instant::now() + BUDGET),
+        caller,
+        shutdown,
+    }, #[cfg(test)] None).await
+}
+
 fn run(
     database: &Path,
     writer: &crate::writer::Writer,
@@ -325,15 +355,7 @@ fn run(
         input,
     } = snapshot?;
     let Some(input) = input else { return Ok(id) };
-    let root = PathBuf::from(std::env::var_os("HOME").context("Missing home directory")?)
-        .join("Library/Application Support/Tempo Lean/Maia3");
-    let mut command = Command::new(root.join("venv/bin/python"));
-    command
-        .arg("-c")
-        .arg(include_str!("../../tools/coverage.py"))
-        .arg(&root)
-        .arg(crate::maia_model::CONTRACT)
-        .arg(crate::maia_model::WORKER);
+    let command = model_command()?;
     let runtime = tokio::runtime::Handle::current();
     // The service reactor can stop after the client disconnects during shutdown.
     // Keep a process driver alive until this physical worker reaps its child.
@@ -358,7 +380,7 @@ fn run(
         command
     };
     let bytes = child_runtime.block_on(evaluate(
-        command, input, &life,
+        command, &input, &life,
         #[cfg(test)]
         fixture,
     ))?;
@@ -979,7 +1001,7 @@ mod tests {
             caller,
             shutdown,
         };
-        let error = evaluate(command, vec![0; 1024 * 1024], &life, None)
+        let error = evaluate(command, &vec![0; 1024 * 1024], &life, None)
             .await
             .unwrap_err();
         assert!(matches!(error.downcast_ref(), Some(ScanFailure::Timeout)));

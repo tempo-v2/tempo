@@ -1970,6 +1970,49 @@ owned_operation!(PriorityGaps { database: PathBuf }, priority_gaps, (page: crate
 owned_operation!(InspectPriorityGap { database: PathBuf }, inspect_priority_gap, (address: crate::coverage::priority::Address) -> ViewResult);
 owned_operation!(RefreshPriorityGaps { database: PathBuf, writer: writer::Writer }, crate::coverage::priority::refresh, (dataset: String) -> ApiResult);
 
+pub(super) async fn nightly_priority_gaps(
+    path: PathBuf, writer: writer::Writer, mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    while !*stop.borrow() {
+        let probe_path = path.clone();
+        let ready = tokio::task::spawn_blocking(move || -> Result<_> {
+            let db = crate::Database::read_with_busy_timeout(&probe_path, std::time::Duration::ZERO)?;
+            let tx = db.unchecked_transaction()?;
+            let day = crate::daily_store::day_at(chrono::Utc::now().timestamp())?;
+            if !crate::coverage::priority::nightly_due(&tx, &day)?
+                || !crate::daily_store::order_published_for_day(&tx, &day)? {
+                return Ok(None);
+            }
+            Ok(Some((crate::db::dataset(&tx)?, day)))
+        }).await;
+        if let Ok(Ok(Some((dataset, day)))) = ready {
+            if let Err(error) = crate::coverage::priority::run_nightly(path.clone(), writer.clone(), dataset, day).await {
+                if !*stop.borrow() {
+                    eprintln!("Nightly Priority Gaps unavailable: {error:#}");
+                }
+            }
+        }
+        tokio::select! {
+            _ = stop.changed() => {}
+            _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
+        }
+    }
+}
+
+operation_state!(CoverageExclusions { database: PathBuf });
+impl CoverageExclusions {
+    pub(super) async fn call(self, query: crate::coverage::exclusion::Query) -> ViewResult {
+        crate::coverage::exclusion::list(self.database, query, crate::study_disclosure::withheld_opening_positions).await
+    }
+}
+
+operation_state!(ChangeCoverageExclusion { writer: writer::Writer });
+impl ChangeCoverageExclusion {
+    pub(super) async fn call(self, input: crate::coverage::exclusion::Command) -> ApiResult {
+        crate::coverage::exclusion::apply(self.writer, input, crate::study_disclosure::withheld_opening_positions).await
+    }
+}
+
 async fn priority_gaps(database: PathBuf, page: crate::coverage::priority::Page) -> ViewResult {
     crate::coverage::priority::list(database, page, crate::study_disclosure::withheld_opening_positions).await
 }

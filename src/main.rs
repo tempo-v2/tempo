@@ -1855,6 +1855,9 @@ async fn serve_on(
             None
         }
     };
+    let nightly_gaps = tokio::spawn(application::nightly_priority_gaps(
+        db.clone(), writer.clone(), shutdown.subscribe(),
+    ));
     let forecast = match daily_forecast::start(db.clone(), writer.clone(), shutdown.subscribe()) {
         Ok(thread) => Some(thread),
         Err(error) => {
@@ -2018,6 +2021,9 @@ async fn serve_on(
         }
         failed
     }).await?;
+    if let Err(error) = nightly_gaps.await {
+        eprintln!("Nightly Priority Gaps worker exited: {error}");
+    }
     match close_writer_after_http_work(&runtime, writer, writer_thread).await {
         Ok(()) if writer_exited => failed.push("tempo-writer exited while serving".into()),
         Ok(()) => {}
@@ -2303,6 +2309,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/coverage/{id}/gaps", get(http_analysis::coverage_gaps))
         .route("/api/coverage/priority", get(http_analysis::priority_gaps).post(http_analysis::refresh_priority_gaps))
         .route("/api/coverage/priority/gap", get(http_analysis::inspect_priority_gap))
+        .route("/api/coverage/exclusions", get(http_analysis::coverage_exclusions).post(http_analysis::change_coverage_exclusion))
         .route(
             "/api/coverage/{id}/studied",
             get(http_analysis::coverage_studied),

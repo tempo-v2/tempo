@@ -21,7 +21,9 @@ const STUDY_ROUTE_DEFER_SCHEMA: i32 = 84;
 const GAME_OPENING_PRIORITY_SCHEMA: i32 = 85;
 const RESPONSIVE_STUDY_SCHEMA: i32 = 86;
 const PRIORITY_GAP_SCHEMA: i32 = 87;
-pub(crate) const SCHEMA: i32 = PRIORITY_GAP_SCHEMA;
+pub(crate) const SCHEMA: i32 = 88;
+const COMBINED_COVERAGE: &str = include_str!("combined_coverage.sql");
+const COVERAGE_ARCHIVE_INDEX: &str = include_str!("coverage_archive_index.sql");
 const PRIORITY_GAP_PROJECTION: &str = include_str!("priority_gap_projection.sql");
 const RESPONSIVE_STUDY_ORDER: &str = include_str!("responsive_study_order.sql");
 const GAME_OPENING_PRIORITY: &str = include_str!("game_opening_priority.sql");
@@ -528,6 +530,10 @@ impl Database {
         if version >= PRIORITY_GAP_SCHEMA {
             db.execute_batch(PRIORITY_GAP_PROJECTION)?;
         }
+        if version >= SCHEMA {
+            db.execute_batch(COMBINED_COVERAGE)?;
+            db.execute_batch(COVERAGE_ARCHIVE_INDEX)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -545,11 +551,13 @@ impl Database {
             version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if version == RESPONSIVE_STUDY_SCHEMA {
+        if matches!(version, RESPONSIVE_STUDY_SCHEMA | PRIORITY_GAP_SCHEMA) {
             // This serving schema already has converted Games and validated Study order.
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
-            tx.pragma_update(None, "user_version", PRIORITY_GAP_SCHEMA)?;
+            tx.execute_batch(COMBINED_COVERAGE)?;
+            tx.execute_batch(COVERAGE_ARCHIVE_INDEX)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
         }
@@ -583,6 +591,8 @@ impl Database {
                 install_game_opening_priority(&tx)?;
                 upgrade_responsive_study_order(&tx)?;
                 tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
+            tx.execute_batch(COMBINED_COVERAGE)?;
+            tx.execute_batch(COVERAGE_ARCHIVE_INDEX)?;
                 if matches!(version, GAME_PAYLOAD_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
                     tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
                 }
@@ -847,6 +857,8 @@ impl Database {
             install_game_opening_priority(&tx)?;
             upgrade_responsive_study_order(&tx)?;
             tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
+            tx.execute_batch(COMBINED_COVERAGE)?;
+            tx.execute_batch(COVERAGE_ARCHIVE_INDEX)?;
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
@@ -973,6 +985,8 @@ impl Database {
         install_game_opening_priority(&tx)?;
         upgrade_responsive_study_order(&tx)?;
         tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
+            tx.execute_batch(COMBINED_COVERAGE)?;
+            tx.execute_batch(COVERAGE_ARCHIVE_INDEX)?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
@@ -1432,7 +1446,7 @@ mod tests {
         let db = Connection::open(&path)?;
         assert_eq!(
             (Database::version(&db)?, order_basis(&db)?),
-            (87, retained_basis)
+            (SCHEMA, retained_basis)
         );
         drop(db);
         Database::migrate_games(&path)?;

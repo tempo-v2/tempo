@@ -58,6 +58,15 @@ pub fn basis(db: &Connection, base: &str, color: &str, id: &str) -> Result<Basis
     })
 }
 
+pub(crate) fn coverage_revision(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("SELECT revision FROM coverage_variant_revision WHERE singleton=1", [], |row| row.get(0))?)
+}
+
+pub(crate) fn coverage_base(db: &Connection, variant: &str, color: &str) -> Result<Option<String>> {
+    Ok(db.query_row("SELECT base FROM opening_variant WHERE id=?1 AND color=?2",
+        (variant, color), |row| row.get(0)).optional()?)
+}
+
 pub fn name(db: &Connection, variant: &str) -> Result<String> {
     Ok(db.query_row(
         "SELECT name FROM opening_variant WHERE id=?1",

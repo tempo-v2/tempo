@@ -124,11 +124,14 @@ pub fn id(parts: &[&str]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-pub fn position_id(board: &Chess) -> String {
-    let canonical = fen(board);
-    let (position, _) = canonical.rsplit_once(' ').expect("fullmove number");
+pub(crate) fn position_key(fen: &str) -> &str {
+    let (position, _) = fen.rsplit_once(' ').expect("fullmove number");
     let (position, _) = position.rsplit_once(' ').expect("halfmove clock");
-    id(&["standard-position-v1", position])
+    position
+}
+
+pub fn position_id(board: &Chess) -> String {
+    id(&["standard-position-v1", position_key(&fen(board))])
 }
 
 pub fn uci(m: Move) -> String {

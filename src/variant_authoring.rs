@@ -28,6 +28,11 @@ pub enum Address {
         report: String,
         gap: usize,
     },
+    Priority {
+        report: String,
+        gap: usize,
+        variant: String,
+    },
     Remove {
         base: String,
         color: String,
@@ -94,6 +99,7 @@ struct Edit {
     variant_name: String,
     shared_reentry: bool,
     addressed_positions: BTreeSet<String>,
+    priority: Option<(crate::coverage::priority::AuthoringBasis, bool)>,
 }
 
 enum Mutation {
@@ -205,6 +211,7 @@ fn prepare_edit(
             variant_name: opening_variants::name(db, variant)?,
             shared_reentry: false,
             addressed_positions: disclosure.addressed,
+            priority: None,
         });
     }
     ensure!(
@@ -222,6 +229,7 @@ fn prepare_edit(
         "Enter a legal continuation after the selected position."
     );
     disclosure.route(&route, stopped)?;
+    let mut priority = None;
     let (base, color, variant, start_at, replaces, base_lead) = match &draft.address {
         Address::Override {
             base,
@@ -261,6 +269,34 @@ fn prepare_edit(
                 false,
                 Some((lead, gap.variant_owned)),
             )
+        }
+        Address::Priority { report, gap, variant } => {
+            let proof = crate::coverage::priority::authoring_proof(db, report, *gap, &disclosure.withheld)?;
+            let incomplete = proof.is_none();
+            disclosure.addressed.extend(proof.into_iter().flatten());
+            let (scan, _, _) = crate::coverage::priority::selected(db, report, *gap, variant)?;
+            ensure!(scan.variant.as_ref() == Some(variant), catalog::Stale);
+            let lead = scan.route;
+            disclosure.route(&lead, stopped)?;
+            let start_at = lead.moves.len();
+            ensure!(route.moves.len() == start_at + 1
+                && chess::fen(&chess::position(&route.fen)?) == chess::fen(&chess::position(&lead.fen)?)
+                && route.moves.get(..start_at) == Some(lead.moves.as_slice()),
+                "Confirm one reply after the recorded lead-in.");
+            let board = chess::board_at(&lead, start_at)?;
+            let position = chess::position_id(&board);
+            let reply = chess::uci(chess::parse_move(&board, &route.moves[start_at])?);
+            disclosure.position(position.clone())?;
+            crate::coverage::priority::check_reply(db, &scan.color, &position, variant, &reply)?;
+            let book = resolve(db, &scan.repertoire, &scan.color, variant, stopped)?;
+            ensure!(!book.replies.contains_key(&position) && !book.quarantined.contains(&position), catalog::Stale);
+            let variant_owned = match book.scope(&lead, &scan.color)? {
+                Scope::Shared(_) => false,
+                Scope::Variant(_) => true,
+                Scope::Unowned => return Err(UnownedScope.into()),
+            };
+            priority = Some((crate::coverage::priority::AuthoringBasis::capture(db)?, incomplete));
+            (scan.repertoire, scan.color, variant.clone(), start_at, false, Some((lead, variant_owned)))
         }
         Address::Remove { .. } => unreachable!("validated as a removal"),
     };
@@ -353,6 +389,7 @@ fn prepare_edit(
         variant_name,
         shared_reentry,
         addressed_positions: disclosure.addressed,
+        priority,
     })
 }
 
@@ -610,6 +647,10 @@ fn commit_save(
     ensure!(crate::db::dataset(&tx)? == edit.dataset, DatasetChanged);
     if let Some(prior) = settled_save(&tx, &edit.dataset, &edit.command, draft_id)? {
         return Ok(prior);
+    }
+    if let Some((basis, incomplete_proof)) = &edit.priority {
+        basis.recheck(&tx)?;
+        ensure!(!incomplete_proof || withheld_opening_positions(&tx)?.is_empty(), OpeningAnswerWithheld);
     }
     check_disclosure(&tx, &edit.addressed_positions)?;
     ensure!(

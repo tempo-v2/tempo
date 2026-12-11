@@ -2,11 +2,43 @@
 import json
 import unittest
 import chess
-from coverage import forecast
+from coverage import combined_forecast, forecast
 from maia_model import key, recent_positions
 
 
 class CoverageTest(unittest.TestCase):
+    def test_combined_coverage_weights_each_distinct_reply_and_keeps_outside_mass(self):
+        start = chess.Board()
+        root = dict(authored={"e2e4": [0, 2], "d2d4": [1]}, held=[], excluded={})
+        data = dict(color="white", through=1, target_count=3, rules={key(start): root})
+
+        def predict(board):
+            return {move.uci(): {"e2e4": .3, "d2d4": .2, "g1f3": .5}.get(move.uci(), 0.) for move in board.legal_moves}
+
+        root["excluded"]["e2e4"] = dict(all=False, targets=[0])
+        self.assertEqual(combined_forecast(data, predict)["totals"]["covered"], 1.)
+        root["excluded"]["e2e4"] = dict(all=True, targets=[])
+        totals = combined_forecast(data, predict)["totals"]
+        self.assertAlmostEqual(totals["outside"], .6)
+        self.assertAlmostEqual(totals["covered"], .4)
+        self.assertAlmostEqual(sum(totals.values()), 1.)
+
+    def test_opponent_edge_mark_changes_only_contributing_scope(self):
+        start = chess.Board()
+        after_e4 = start.copy()
+        after_e4.push_san("e4")
+        root = dict(authored={}, held=[], excluded={"e2e4": dict(all=False, targets=[0])})
+        rules = {key(start): root, key(after_e4): dict(authored={"c7c5": [0, 1]}, held=[], excluded={})}
+        data = dict(color="black", through=1, target_count=2, rules=rules)
+        predict = lambda board: {move.uci(): float(move.uci() == "e2e4") for move in board.legal_moves}
+        self.assertEqual(combined_forecast(data, predict)["totals"]["covered"], 1.)
+        rules[key(after_e4)]["authored"]["c7c5"] = [0]
+        report = combined_forecast(data, predict)
+        self.assertEqual(report["totals"]["open"], 1.)
+        self.assertEqual(report["gaps"], [{"moves": ("e2e4",), "probability": 1.}])
+        root["excluded"]["e2e4"]["targets"].append(1)
+        self.assertEqual(combined_forecast(data, predict)["totals"]["outside"], 1.)
+
     def test_transposed_first_gap_and_studied_paths(self):
         start = chess.Board()
         cards = []

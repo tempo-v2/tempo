@@ -2,17 +2,64 @@
 
 ## Priority gaps
 
-Coverage prepares a ranked report for active base repertoires of both colors. The report uses the first uncovered learner decision through move 10 from each distinct authored starting scope. Games supplies canonical archived mainlines and dates for the last 30 local days. Each eligible archived game counts once in a scope. Learner deviations stop traversing the book and do not count as gaps. Qualified Games and Maia observations join by the learner's canonical reply position and the authored scope. The score uses an empirical blend with a 20-game Maia prior. Identical positions are shown once, with independent repertoire destinations and the highest eligible scope score. A missing source makes its scope provisional.
+Openings → Gaps shows combined White and Black coverage from the standard
+starting position through the learner's tenth move. A saved reply from any
+active same-color repertoire covers its canonical position. Linked variants
+supply their effective published replies, including inherited replies and
+explicit overrides. Lead-in moves before the authored start supply history.
+Identical replies count once. Distinct saved learner replies split forecast
+weight in proportion to Maia's probabilities among those replies. Transposed
+paths retain their own Maia history, then contribute to the same ranked gap.
 
-Archive traversal reads Catalog's current published generation for one repertoire and color against the captured input basis. Catalog reads at most 16,384 reply memberships plus one lookahead and returns active answers of up to 32 bytes. An active reply takes precedence over any retained holds at its position. A hold without an active reply stops traversal at that position. An oversized membership set makes the Games evidence for the scope unavailable. This read makes no writes.
+Games supplies one canonical replay per recent archive entry. Coverage sees the
+first uncovered learner decision, an intentionally outside edge, reaching move
+ten, an early end, a held reply, or a departure from all available saved learner
+moves. Games covers the latest 30 local Study days. A gap's ranking blends its
+share of those games with its overall opening probability using the existing
+20-game Maia prior. A missing source leaves its evidence unavailable and marks
+affected rows provisional.
 
-Games seeks the canonical scope anchor from ply zero through ply 20 of the archive. From the match, the authored clock determines the remaining plies through the learner's tenth decision, regardless of the archived clock. The Priority generation binds that archive policy, and fresh use of a retained row checks the authored target horizon. Accepted Save receipts still resolve by exact command identity.
+The board's **Outside repertoire** action records the learner color, canonical
+position, exact legal move and either one base repertoire or linked variant, or
+all repertoires for that side. A scoped mark removes that contributor from the
+branch. Other repertoires still supply their published replies. A global mark
+stops the branch and contributes to the outside total. If no unmarked coverage
+remains at a learner decision, Coverage reports the missing reply or the
+intentionally outside outcome. **Restore to coverage** removes the exact mark.
+The marked-moves list pages those decisions independently of the forecast.
+Marks leave authored openings, Study scheduling, and Learning untouched.
 
-Base Maia scans read the same effective publication from Catalog, with at most 100,000 reply memberships plus one lookahead, FENs up to 128 bytes and active answers up to 32 bytes. The worker receives one reply per canonical position and retains the active card identity for reach. Prepared forecasts and Priority generations bind the forecast input version. Addressed older commands retain their original dataset proof and durable receipts. Priority pages read current repertoire names by owner and color within their report snapshot.
+The application observes Queue's published-day fact, including a complete empty
+order, and attempts one optional nightly preparation per local Study day. It
+catches up on startup while the current day's order is available. Queue
+publication requires no Coverage work. Nightly and explicit refresh share one
+admission slot, a 600-second deadline, and the existing isolated Maia worker.
+A deferred or failed source leaves Study, health, Games acceptance, and fresh
+authoring independent. The optional worker reclaims and stages at most 96 rows
+per write and switches the head only when its exact snapshot basis and staging
+cursor match. It retains the last usable report when preparation fails.
 
-A visible refresh request admits one optional preparation task, with a 600-second whole-operation deadline and the existing one-slot Maia process owner. Scope preparation retains at most 128 authored scopes. Games reads pages of up to 16 archive addresses, with at most 8,192 pages across the preparation and 32,768 eligible games per scope. The projection limits 32,768 staged rows and 32 MiB of encoded rows. Each writer turn advances at most 96 rows and the addressed stage cursor. The head switches only after the exact input basis and recorded stage completeness match. If a scope has neither Games nor Maia evidence, the previous head remains available. Pages return at most 30 rows, and a changed disclosure basis retires displayed routes before they can be combined with other deliveries. Evidence for a shared row is available only when every contributing route can be disclosed, including transpositions within one scope. Archive proof tracks up to 262,144 traversed positions per scope. The projection retains up to 128 distinct proof positions per row and 131,072 across preparation. If proof is incomplete, the row is withheld while any Study positions are protected.
+The report binds dataset, local Study day, base and variant publication,
+exclusion revision, accepted archive revision, and forecast policy. The archive
+reader seeks an indexed source-date window with the adjacent days needed for
+local time conversion and pages 16 addresses at a time. Preparation limits the
+snapshot to 128 targets per side, 100,000 reply facts across both sides, 4,096
+active marks, at most 8,192 archive pages, and 32,768 standard games per side.
+The Maia worker evaluates up to 3,000 paths per side with its existing physical
+slot and process deadline. The projection stages up to 32,768 gap rows and
+32 MiB of encoded evidence. List pages return up to 30 rows. Every contributing
+path must be available to disclose a shared gap. The projection retains at most
+128 distinct proof positions per row and 131,072 across preparation. A row with
+incomplete proof is unavailable during protected Study.
 
-Priority targets carry a published generation, row and explicit repertoire owner. Fresh previews validate the current scope and author exactly one missing reply. The ordinary Coverage Save owner, exact receipt journal and addressed write checks apply to both modes. An accepted save moves the mounted view forward from its receipt. Rescans and independent analysis deliveries stay optional.
+A gap carries the prepared generation and exact canonical position. The user
+chooses a same-color destination. The existing Coverage editor starts a base
+line at the exact decision when the report spans several repertoires. The
+existing variant authoring path routes a shared gap to its owning base and a
+local gap to its linked variant. It verifies the current authored witness.
+Previews and fresh writes authorize the recorded paths and the affected move.
+An accepted save advances to the next ranked position from its exact receipt.
+Older addressed receipts remain recoverable after the projection is rebuilt.
 
 The default reply uses the closest saved position across active same-color repertoires if Stockfish rates the move within 30 centipawns of its best. Similarity owns the distance threshold. The current repertoire contributes other positions, and another repertoire can also contribute a reply at the exact position. If no similar reply qualifies, the board suggests the most played Masters move, or Stockfish's best if a complete rated Lichess result puts it in the top three by win percentage. A player can choose any legal reply directly.
 

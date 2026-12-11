@@ -1314,20 +1314,48 @@ pub(crate) fn coverage_archive_revision(db: &Connection) -> Result<i64> {
 }
 
 pub(crate) struct CoverageGameAddress {
-    pub(crate) ordinal: i64,
     pub(crate) id: String,
     pub(crate) color: String,
+    source_day: String,
+    ordinal: i64,
 }
 
-pub(crate) fn coverage_archive_page(
-    db: &Connection, after: i64, through: i64,
-) -> Result<Vec<CoverageGameAddress>> {
-    let mut statement = db.prepare_cached(
-        "SELECT ordinal,id,learner_color FROM games WHERE ordinal>?1 AND ordinal<=?2 ORDER BY ordinal LIMIT 16",
-    )?;
-    Ok(statement.query_map((after, through), |row| Ok(CoverageGameAddress {
-        ordinal: row.get(0)?, id: row.get(1)?, color: row.get(2)?,
-    }))?.collect::<rusqlite::Result<_>>()?)
+pub(crate) struct CoverageWindow {
+    floor: String,
+    ceiling: String,
+    after: String,
+    ordinal: i64,
+    latest: i64,
+}
+
+impl CoverageWindow {
+    pub(crate) fn recent(day: chrono::NaiveDate, latest: i64) -> Self {
+        // UTC-tagged games can belong to the adjacent local calendar day.
+        let floor = (day - chrono::Days::new(30)).to_string();
+        Self { after: floor.clone(), floor, ceiling: (day + chrono::Days::new(1)).to_string(), ordinal: 0, latest }
+    }
+
+    pub(crate) fn advance(&mut self, game: &CoverageGameAddress) {
+        self.after.clone_from(&game.source_day);
+        self.ordinal = game.ordinal;
+    }
+}
+
+const COVERAGE_SOURCE_DAY: &str = "CASE WHEN json_valid(occurrence) THEN
+    coalesce(json_extract(occurrence,'$[0]'),json_extract(occurrence,'$[2]'),
+             replace(substr(played_on,1,64),'.','-')) END";
+
+pub(crate) fn coverage_archive_page(db: &Connection, window: &CoverageWindow) -> Result<Vec<CoverageGameAddress>> {
+    let mut statement = db.prepare_cached(&format!(
+        "SELECT ordinal,id,learner_color,{COVERAGE_SOURCE_DAY}
+         FROM games INDEXED BY games_coverage_day
+         WHERE ({COVERAGE_SOURCE_DAY},ordinal)>(?1,?2)
+            AND {COVERAGE_SOURCE_DAY}>=?3 AND {COVERAGE_SOURCE_DAY}<=?4 AND ordinal<=?5
+         ORDER BY {COVERAGE_SOURCE_DAY},ordinal LIMIT 16",
+    ))?;
+    Ok(statement.query_map((&window.after, window.ordinal, &window.floor, &window.ceiling, window.latest),
+        |row| Ok(CoverageGameAddress { ordinal: row.get(0)?, id: row.get(1)?, color: row.get(2)?, source_day: row.get(3)? }),
+    )?.collect::<rusqlite::Result<_>>()?)
 }
 
 pub(crate) struct PatternGame {

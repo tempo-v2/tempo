@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 case "${1:-develop}" in
   develop)
     time cargo test --locked --bin tempo repertoire_similarity::tests
-    time cargo test --locked --bin tempo coverage::priority::tests -- --test-threads=1
+    time cargo test --locked --bin tempo coverage:: -- --test-threads=1
     time cargo test --locked -p tempo-stockfish-analysis --bin tempo-tactic-worker --test contract
     time npm --prefix ui test
     ;;
@@ -109,6 +109,9 @@ case "${1:-develop}" in
     check_boundary opening_variants::tests::queens_gambit_variant_inherits_the_london_englund_reply
     check_boundary variant_authoring::tests::http_variant_saves_are_fenced_and_replay_without_publishing_cards
     check_boundary variant_authoring::tests::variant_removal_protects_the_saved_lead_in_at_preview_and_write_claim
+    check_boundary coverage::combined::tests::published_union_skips_the_slav_e4_gap_and_counts_each_recent_game_once
+    check_boundary coverage::combined::tests::scoped_mark_cuts_one_contributor_and_global_mark_cuts_the_branch
+    check_boundary coverage::exclusion::tests::schema_87_and_coverage_receipts_preserve_opening_and_study_ownership
     time uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py
     time uv run --project tools/python --locked --no-dev python -B tools/test_opening_miss.py
     check_boundary chess::certified_puzzle_endings_do_not_inherit_legacy_mating_alternatives

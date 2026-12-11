@@ -14,7 +14,7 @@ function deferred() {
   return { response, resolve: value => resolve(Response.json(value)) };
 }
 
-async function mountPriorityGaps(t, { list, inspect, preview, save, analysis = {} }) {
+async function mountPriorityGaps(t, { list, inspect, preview, save, exclusions, analysis = {} }) {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: dir, entryPoints: ["src/priority_gaps.jsx"], bundle: true, platform: "node",
@@ -73,6 +73,7 @@ async function mountPriorityGaps(t, { list, inspect, preview, save, analysis = {
       case "/api/openings/maia": return reply({ kind: "ready", probabilities: {} });
       case "/api/openings/explorer": return reply(analysis.rated?.(body) ?? { kind: "needs_token" });
       case "/masters": return reply({ moves: [{ uci: "g1f3", white: 50, draws: 20, black: 30 }] });
+      case "/api/coverage/exclusions": return exclusions?.(url, body) ?? reply({ dataset: "profile", revision: 0, marks: [] });
       case "/api/coverage/preview": return preview(body, request.signal);
       case "/api/coverage/save": return save(request);
       default: throw new Error("Unexpected request " + url);
@@ -407,4 +408,51 @@ test("a newly prepared generation can show a previously saved position and owner
   await screen.click(/^e4 c5$/);
   assert.match(screen.document.body.textContent, /Gap 1 of 1/);
   assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, false);
+});
+
+
+test("combined coverage shows both sides and an outside move survives a lost receipt and can be restored", async t => {
+  const deliveries = [];
+  const fen = new Chess().fen();
+  const side = (color, targets) => ({ color, targets, maia: { covered: 0.1, open: 0.6, outside: 0.2, ended: 0, unresolved: 0.1 },
+    games: { total: 10, covered: 1, open: 6, outside: 2, ended: 1, deviated: 0, unresolved: 0 } });
+  let storedMark;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json({ ...fixture, exclusion_revision: 0, summary: [
+      side("white", [{ id: "a", name: "Italian", base: "a", variant: false }]),
+      side("black", [{ id: "slav", name: "Slav", base: "slav", variant: false }]),
+    ], gaps: fixture.gaps.map(row => ({ ...row, combined: true, route: row.owners[0].lead_in, owners: [] })) }),
+    inspect: (index, repertoire) => Response.json({
+      status: "ready", position: index === 0 ? "sicilian" : "queen", repertoire,
+      route: { fen, moves: index === 0 ? ["e2e4", "c7c5"] : ["d2d4", "d7d5"] },
+      color: "white", disclosure_basis: "private-basis",
+    }),
+    exclusions: (_url, body) => {
+      if (!body) return Response.json({ dataset: "profile", revision: 1, marks: storedMark ? [storedMark] : [], more: false });
+      deliveries.push(body);
+      if (deliveries.length === 1) return Response.json({ error: "Response lost" }, { status: 503 });
+      const { color, movement, target, route } = body;
+      storedMark = body.excluded ? { color, movement, target, route } : null;
+      return Response.json({ command: body.command, dataset: body.dataset, revision: deliveries.length - 1,
+        excluded: body.excluded, movement, target });
+    },
+  });
+  const coverage = screen.document.querySelector('[aria-label="Combined repertoire coverage"]');
+  assert.match(coverage.textContent, /White.*Covered 10%.*Outside repertoire 20%.*Black/s);
+  await screen.click(/^e4 c5$/);
+  await screen.waitFor(/^Confirm Nf3 and next$/);
+  await screen.click(/^Outside repertoire$/);
+  await screen.click(/^Mark outside selected repertoire$/);
+  await screen.waitFor(/^Retry coverage change$/);
+  await screen.click(/^Retry coverage change$/);
+  assert.deepEqual(deliveries[0], deliveries[1]);
+  assert.equal(deliveries[1].target, "a");
+  assert.equal(deliveries[1].movement, "g1f3");
+  assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+  await screen.click(/^Back to list$/);
+  await screen.click(/^Outside repertoire moves$/);
+  await screen.click(/^Restore to coverage$/);
+  assert.equal(deliveries.at(-1).excluded, false);
+  assert.deepEqual(deliveries.at(-1).route, deliveries[1].route);
+  await screen.until(() => screen.document.body.textContent.includes("No moves marked"), "the restored moves list");
 });

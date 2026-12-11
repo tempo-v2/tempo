@@ -213,6 +213,8 @@ pub(crate) type WithheldPositions = fn(&Connection) -> Result<Vec<String>>;
 
 pub mod review;
 pub(crate) mod priority;
+pub(crate) mod exclusion;
+mod combined;
 mod scan;
 pub use catalog::authored_reply_revision as revision;
 pub use scan::{ScanFailure, start};

@@ -20,6 +20,15 @@ else:
     import maia_model as model
 
 
+def distribution(board, predict):
+    choices = predict(board)
+    if (set(choices) != {m.uci() for m in board.legal_moves}
+            or not all(math.isfinite(v) and v >= 0 for v in choices.values())
+            or not math.isclose(sum(choices.values()), 1.)):
+        raise ValueError("Incomplete legal move distribution")
+    return choices
+
+
 def forecast(data, predict, limit=3000):
     start = chess.Board(data["route"]["fen"])
     for move in data["route"]["moves"]:
@@ -78,11 +87,7 @@ def forecast(data, predict, limit=3000):
                 continue
             choices = {card["answers"][0]: 1.}
         else:
-            choices = predict(board)
-            if (set(choices) != {m.uci() for m in board.legal_moves}
-                    or not all(math.isfinite(v) and v >= 0 for v in choices.values())
-                    or not math.isclose(sum(choices.values()), 1.)):
-                raise ValueError("Incomplete legal move distribution")
+            choices = distribution(board, predict)
         for move, probability in choices.items():
             if probability > 0:
                 heapq.heappush(pending, (-mass * probability, next(sequence), (*line, move), path, variant_owned))
@@ -91,11 +96,82 @@ def forecast(data, predict, limit=3000):
                 unresolved=conflict + sum(-entry[0] for entry in pending))
 
 
+def combined_forecast(data, predict, limit=3000):
+    """Each encountered path contributes mass to one terminal outcome.
+
+    The opening snapshot already contains the union and scoped mark decisions.
+    Keep full paths since Maia uses history even when positions transpose.
+    """
+    learner = data["color"] == "white"
+    horizon = data["through"]
+    rules = {}
+    for position, rule in data["rules"].items():
+        authored = {move: frozenset(owners) for move, owners in rule["authored"].items()}
+        excluded = {move: (mark["all"], frozenset(mark["targets"])) for move, mark in rule["excluded"].items()}
+        rules[position] = (authored, frozenset(rule["held"]), excluded)
+    sequence = itertools.count()
+    active = frozenset(range(data["target_count"]))
+    empty = frozenset()
+    pending = [(-1., next(sequence), (), active)]
+    totals = dict(covered=0., open=0., outside=0., ended=0., unresolved=0.)
+    gaps = []
+    for _ in range(limit):
+        if not pending:
+            break
+        negative, _, line, active = heapq.heappop(pending)
+        board = chess.Board()
+        for move in line:
+            board.push_uci(move)
+        mass = -negative
+        authored, held, excluded = rules.get(model.key(board), ({}, empty, {}))
+        if board.is_game_over():
+            totals["ended"] += mass
+            continue
+        if board.turn == learner:
+            replies = []
+            for move, owners in authored.items():
+                all_marked, marked = excluded.get(move, (False, empty))
+                if active & owners and (all_marked or active <= marked or active & (owners - marked)):
+                    replies.append(move)
+            if not replies:
+                outside = any(all_marked or active and active <= marked for all_marked, marked in excluded.values())
+                outcome = "outside" if outside else "unresolved" if held & active else "open"
+                totals[outcome] += mass
+                if outcome == "open":
+                    gaps.append(dict(moves=line, probability=mass))
+                continue
+            if len(replies) == 1:
+                choices = {replies[0]: 1.}
+            else:
+                chances = distribution(board, predict)
+                total = sum(chances[reply] for reply in replies)
+                choices = {reply: chances[reply] / total if total else 1. / len(replies) for reply in replies}
+        else:
+            choices = distribution(board, predict)
+        for move, probability in choices.items():
+            if probability <= 0:
+                continue
+            weight = mass * probability
+            all_marked, marked = excluded.get(move, (False, empty))
+            if all_marked or active and active <= marked:
+                totals["outside"] += weight
+            elif board.turn == learner and board.fullmove_number == horizon:
+                totals["covered"] += weight
+            else:
+                heapq.heappush(pending, (-weight, next(sequence), (*line, move), active - marked))
+    totals["unresolved"] += sum(-entry[0] for entry in pending)
+    return dict(totals=totals, gaps=gaps)
+
+
 if __name__ == "__main__":
     signal.alarm(300)
     root = pathlib.Path(sys.argv[1])
     request = json.load(sys.stdin)
     with model.model_slot(root), contextlib.redirect_stdout(sys.stderr):
-        report = forecast(request, model.maia(root, json.loads(sys.argv[2]) if len(sys.argv) > 2 else None))
+        predict = model.maia(root, json.loads(sys.argv[2]) if len(sys.argv) > 2 else None)
+        if "combined" in request:
+            report = {"sides": {color["color"]: combined_forecast(color, predict) for color in request["combined"]}}
+        else:
+            report = forecast(request, predict)
     report["model"] = MODEL
     print(json.dumps(report, allow_nan=False))

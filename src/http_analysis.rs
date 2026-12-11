@@ -57,6 +57,20 @@ pub(super) async fn refresh_priority_gaps(
     app.call(input.dataset).await
 }
 
+pub(super) async fn coverage_exclusions(
+    State(app): State<application::CoverageExclusions>,
+    axum::extract::Query(query): axum::extract::Query<crate::coverage::exclusion::Query>,
+) -> ViewResult {
+    app.call(query).await
+}
+
+pub(super) async fn change_coverage_exclusion(
+    State(app): State<application::ChangeCoverageExclusion>,
+    Json(input): Json<crate::coverage::exclusion::Command>,
+) -> ApiResult {
+    app.call(input).await
+}
+
 pub(super) async fn start_coverage(
     State(app): State<application::StartCoverage>,
     Json(scan): Json<crate::coverage::Scan>,
