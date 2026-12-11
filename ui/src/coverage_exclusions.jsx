@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useLayoutEffect, useState } from "react";
 import { readViewWithRetry, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 
@@ -23,11 +23,11 @@ export function OutsideMove({ targets, owner, san, disabled, onMark, initiallyOp
   </fieldset> : <button type="button" disabled={disabled || !san} onClick={() => setOpen(true)}>Outside repertoire</button>;
 }
 
-export function OutsideMoves({ dataset, revision, targets, busy, start, onMark, onRestore, onClose }) {
+export function OutsideMoves({ dataset, revision, refresh, targets, busy, start, onMark, onRestore, onClose }) {
   const [offset, setOffset] = useState(0);
   const [view, setView] = useState(null);
   const names = new Map(targets.map(target => [target.id, target.name]));
-  useEffect(() => visibleRead(async signal => {
+  useLayoutEffect(() => visibleRead(async signal => {
     setView(null);
     const query = new URLSearchParams({ dataset, offset });
     try {
@@ -36,7 +36,7 @@ export function OutsideMoves({ dataset, revision, targets, busy, start, onMark, 
     } catch (error) {
       if (!signal.aborted) setView({ error: error.message });
     }
-  }, undefined, { refreshOnReturn: true }), [dataset, offset, revision]);
+  }, undefined, { refreshOnReturn: true }), [dataset, offset, revision, refresh]);
   return <section aria-label="Outside repertoire moves">
     <button type="button" onClick={onClose}>Back to priority gaps</button>
     <h3>Outside repertoire</h3>

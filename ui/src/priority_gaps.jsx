@@ -59,7 +59,8 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
   const [outside, setOutside] = useState(Boolean(outsideStart));
   const [markStart, setMarkStart] = useState(outsideStart);
   const [message, setMessage] = useState("");
-  const [markedRevision, setMarkedRevision] = useState(null);
+  const [markedRevision, setMarkedRevision] = useState(0);
+  const [outsideRefresh, setOutsideRefresh] = useState(0);
   const storage = storageFor(dataset) + ".priority";
   const [pending, setPending] = useState(() => stored(storage + ".save"));
   const markStorage = storage + ".marks";
@@ -349,11 +350,12 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       if (!await claimCommand(markStorage, "save", command)) return;
       const receipt = await commandAttempt(exclusionEndpoint, command, AUTHORING_ATTEMPT_MS);
       if (receipt?.command !== command.command || receipt.dataset !== dataset ||
-          receipt.excluded !== command.excluded || receipt.movement !== command.movement || receipt.target !== command.target) {
+          receipt.excluded !== command.excluded || receipt.movement !== command.movement || receipt.target !== command.target ||
+          !Number.isSafeInteger(receipt.revision) || receipt.revision < command.revision) {
         throw new Error("Retry the same coverage change.");
       }
       if (!await settleCommand(markStorage, "save", command, { revision: receipt.revision }) || !mounted.current) return;
-      setMarkedRevision(receipt.revision);
+      setMarkedRevision(value => Math.max(value, receipt.revision));
       if (!current) setMarkStart(null);
       setMessage(command.excluded ? "Move marked outside repertoire." : "Move restored to coverage.");
       if (current && permission === authorization.current && !document.hidden) next(current);
@@ -362,6 +364,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       const rejected = ["stale_gap", "opening_answer_withheld", "stale_dataset"].includes(error.code)
         || (error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429);
       if (rejected) await settleCommand(markStorage, "save", command);
+      if (mounted.current && error.code === "stale_gap") setOutsideRefresh(value => value + 1);
       if (mounted.current && !document.hidden && permission === authorization.current) {
         if (error.code === "opening_answer_withheld") invalidate();
         setError(error.message);
@@ -373,7 +376,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
 
   function mark(route, movement, target) {
     if (!active || pending || pendingMark) return;
-    const revision = Math.max(latest.current?.exclusion_revision ?? 0, markedRevision ?? 0);
+    const revision = Math.max(latest.current?.exclusion_revision ?? 0, markedRevision);
     void deliverMark({ dataset, command: crypto.randomUUID(), revision, excluded: true,
       color: active.row.color, movement, target, route,
       generation: active.snapshot.generation, ordinal: active.index }, active);
@@ -396,7 +399,8 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       active?.snapshot.generation === retryAddress.report && active.index === retryAddress.gap ? active : null)}>
       Retry same save
     </button>}
-    {outside ? <OutsideMoves key={view?.disclosure_basis ?? ""} dataset={dataset} revision={markedRevision ?? view?.exclusion_revision}
+    {outside ? <OutsideMoves key={view?.disclosure_basis ?? ""} dataset={dataset}
+      revision={Math.max(markedRevision, view?.exclusion_revision ?? 0)} refresh={outsideRefresh}
       targets={markStart ? targets.filter(target => view?.summary?.find(side =>
         side.color === markStart.color)?.targets?.some(item => item.id === target.id)) : targets}
       busy={busy || Boolean(pendingMark)} start={markStart} onClose={() => { setOutside(false); setMarkStart(null); }}

@@ -443,3 +443,71 @@ test("combined coverage shows both sides and an outside move survives a lost rec
   assert.deepEqual(deliveries.at(-1).route, deliveries[1].route);
   await screen.until(() => screen.document.body.textContent.includes("No moves marked"), "the restored moves list");
 });
+
+for (const priorityUpdated of [true, false]) {
+  test(priorityUpdated ? "Outside moves follows a newer priority revision after a local receipt"
+    : "Outside moves refreshes on a stale restore while the priority revision is behind", async t => {
+    let priorityRevision = 0;
+    let revision = 0;
+    let marked;
+    let withheld = false;
+    const priorityReads = [];
+    const reads = [];
+    const writes = [];
+    const screen = await mountPriorityGaps(t, {
+      list: fixture => {
+        priorityReads.push(priorityRevision);
+        return Response.json({ ...fixture, exclusion_revision: priorityRevision });
+      },
+      exclusions: (url, body) => {
+        if (!body) {
+          reads.push({ dataset: url.searchParams.get("dataset"), offset: url.searchParams.get("offset") });
+          return Response.json({ dataset: "profile", revision, marks: [
+            ...(marked ? [marked] : []), ...(withheld ? [null] : []),
+          ], more: false });
+        }
+        writes.push(body);
+        if (body.revision !== revision) {
+          return Response.json({ code: "stale_gap", error: "Coverage changed." }, { status: 409 });
+        }
+        const { color, movement, target, route } = body;
+        marked = body.excluded ? { color, movement, target, route } : null;
+        return Response.json({ command: body.command, dataset: body.dataset, revision: ++revision,
+          excluded: body.excluded, movement, target });
+      },
+    });
+    await screen.click(/^e4 c5$/);
+    await screen.chooseOwner("a");
+    await screen.waitFor(/^Confirm Nf3 and next$/);
+    await screen.click(/^Outside repertoire$/);
+    await screen.click(/^Mark outside selected repertoire$/);
+    await screen.click(/^Back to list$/);
+    await screen.click(/^Outside repertoire moves$/);
+    await screen.waitFor(/^Restore to coverage$/);
+    assert.deepEqual(writes.map(body => body.revision), [0]);
+    assert.equal(reads.length, 1);
+
+    // A different tab creates another mark whose route is protected by Study.
+    withheld = true;
+    revision++;
+    if (priorityUpdated) priorityRevision = revision;
+    else await screen.click(/^Restore to coverage$/);
+
+    await screen.until(() => {
+      const section = screen.document.querySelector('[aria-label="Outside repertoire moves"]');
+      return section?.textContent.includes("Hidden during Study");
+    }, "the updated marked moves page");
+    const address = { dataset: "profile", offset: "0" };
+    assert.deepEqual(reads, [address, address]);
+    assert.equal(priorityReads.includes(2), priorityUpdated);
+    assert.deepEqual(writes.map(body => body.revision), priorityUpdated ? [0] : [0, 1]);
+    assert.equal(screen.button(/^Retry coverage change$/), undefined);
+    assert.equal(screen.journal.has(priorityStorage + ".marks.save"), false);
+
+    await screen.click(/^Restore to coverage$/);
+    assert.equal(writes.at(-1).revision, 2);
+    assert.equal(writes.at(-1).excluded, false);
+    if (!priorityUpdated) assert.notEqual(writes.at(-1).command, writes.at(-2).command);
+    await screen.until(() => reads.length === 3 && !screen.button(/^Restore to coverage$/), "removal of the restored move");
+  });
+}
