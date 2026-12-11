@@ -168,9 +168,9 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
   function openOwners(snapshot, row, settled = closed) {
     const saved = settled?.generation === snapshot.generation ? settled.rows[row.position] : undefined;
     if (row.combined && saved?.includes("*")) return [];
-    if (row.combined) return snapshot.summary.find(side => side.color === row.color)?.targets?.map(target => ({
-      ...target, repertoire: target.id, lead_in: row.route,
-    })) ?? [];
+    if (row.combined) return snapshot.summary.find(side => side.color === row.color)?.targets
+      ?.filter((_, index) => !row.destinations || row.destinations.includes(index))
+      .map(target => ({ ...target, repertoire: target.id })) ?? [];
     return row.owners?.filter(entry => !saved?.includes(entry.repertoire)) ?? [];
   }
 
@@ -185,6 +185,16 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
     setOwner(options.find(option => option.repertoire === row.destination)?.repertoire
       ?? (options.length === 1 ? options[0].repertoire : ""));
   }
+  useEffect(() => {
+    if (!active?.row.combined || !view?.gaps || view.generation === active.snapshot.generation ||
+        pending || pendingMark || busy || document.hidden) return;
+    const visible = row => row.combined && !row.withheld;
+    const same = view.gaps.findIndex(row => visible(row) && row.color === active.row.color && row.position === active.row.position);
+    const index = same < 0 ? view.gaps.findIndex(visible) : same;
+    if (index < 0) returnToList();
+    else open(view, index);
+  }, [view, active, pending, pendingMark, busy]);
+
   function next(current, direction = 1, settled = closed) {
     if (document.hidden || append.current) return;
     for (let index = current.index + direction; index >= 0 && index < current.snapshot.gaps.length; index += direction) {
@@ -348,13 +358,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       setMarkedRevision(receipt.revision);
       if (!current) setMarkStart(null);
       setMessage(command.excluded ? "Move marked outside repertoire." : "Move restored to coverage.");
-      if (current && permission === authorization.current && !document.hidden) {
-        if (!command.target && command.route.moves.length === current.row.route?.moves.length) {
-          closeGap(current, "*", permission);
-        } else {
-          next(current);
-        }
-      }
+      if (current && permission === authorization.current && !document.hidden) next(current);
       setRefresh(value => value + 1);
     } catch (error) {
       const rejected = ["stale_gap", "opening_answer_withheld", "stale_dataset"].includes(error.code)
@@ -382,6 +386,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
     ...targets.map(target => [target.id, target.name])]);
   const currentTargets = active ? openOwners(active.snapshot, active.row) : [];
   const selectedTarget = currentTargets.find(item => item.repertoire === owner);
+  const markTargets = active?.snapshot.summary?.find(side => side.color === active.row.color)?.targets ?? [];
   const retryAddress = pending && draftAddress(pending);
   return <>
     <h2>Priority gaps</h2>
@@ -414,9 +419,9 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
         {currentTargets.map(item => <option key={item.repertoire} value={item.repertoire}>
           {names.get(item.repertoire) ?? item.repertoire}</option>)}
       </select></label>}
-      {active.row.combined && !currentTargets.length && <p>Create a repertoire for {active.row.color} to save a reply.</p>}
+      {active.row.combined && !currentTargets.length && <p>{markTargets.length ? "No repertoire can receive this route. Restore an outside move or choose another gap." : "Create a repertoire for " + active.row.color + " to save a reply."}</p>}
       <AddressedBoard key={JSON.stringify([active.snapshot.generation, active.index, owner])}
-        dataset={dataset} active={active} owner={owner} target={selectedTarget} targets={currentTargets}
+        dataset={dataset} active={active} owner={owner} target={selectedTarget} targets={markTargets}
         onSettings={onSettings} onConfirm={confirm} onMark={mark}
         onWithheld={invalidate} busy={busy || appending || Boolean(pending || pendingMark)} />
     </> : <>
@@ -482,11 +487,11 @@ function AddressedBoard({ dataset, active, owner, target, targets, onSettings, o
   if (result?.error) return <p role="alert">{result.error}</p>;
   if (result?.status !== "ready") return <p role="status">Opening the gap…</p>;
   return <PriorityAnalysis route={result.route} color={result.color} dataset={dataset}
-    book={book} owner={owner} targets={targets} busy={busy} onSettings={onSettings} onConfirm={onConfirm}
+    book={book} owner={owner} targets={targets} busy={busy} authorable={result.authorable !== false} onSettings={onSettings} onConfirm={onConfirm}
     onMark={active.row.combined ? onMark : null} onWithheld={onWithheld} />;
 }
 
-function PriorityAnalysis({ route, color, dataset, book, owner, targets, busy, onSettings, onConfirm, onMark, onWithheld }) {
+function PriorityAnalysis({ route, color, dataset, book, owner, targets, busy, authorable, onSettings, onConfirm, onMark, onWithheld }) {
   const [ply, seek] = useState(route.moves.length);
   const [enabled, setEnabled] = useState(analysisSources);
   const [choice, choose] = useState(null);
@@ -512,7 +517,8 @@ function PriorityAnalysis({ route, color, dataset, book, owner, targets, busy, o
     </WorkspaceBoard>
     <div>
       <p role="status">{atGap ? chosen ? "Reply selected." : reasons[recommendation.kind] : "Return to the gap to choose a reply."}</p>
-      <button type="button" disabled={!owner || !selected || busy} onClick={() => onConfirm(route, selected)}>
+      {!authorable && <p role="status">Refreshing priorities after repertoire changes…</p>}
+      <button type="button" disabled={!owner || !selected || busy || !authorable} onClick={() => onConfirm(route, selected)}>
         {selected ? "Confirm " + (analysis.data.legal.get(selected)?.san ?? selected) + " and next" : "Confirm and next"}
       </button>
       {onMark && <OutsideMove key={JSON.stringify([ply, forMark, owner])}

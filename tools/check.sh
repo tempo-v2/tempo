@@ -112,6 +112,9 @@ case "${1:-develop}" in
     check_boundary coverage::combined::tests::published_union_skips_the_slav_e4_gap_and_counts_each_recent_game_once
     check_boundary coverage::combined::tests::scoped_mark_cuts_one_contributor_and_global_mark_cuts_the_branch
     check_boundary coverage::exclusion::tests::schema_87_and_coverage_receipts_preserve_opening_and_study_ownership
+    check_boundary coverage::priority::tests::a_combined_address_loses_authority_when_another_repertoire_fills_the_gap
+    check_boundary games::coverage_archive_deep_pages_seek_same_day_ordinals
+    check_boundary application::nightly_coverage_waits_for_prepared_empty_order_and_recovers_an_unfinished_day
     time uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py
     time uv run --project tools/python --locked --no-dev python -B tools/test_opening_miss.py
     check_boundary chess::certified_puzzle_endings_do_not_inherit_legacy_mating_alternatives

@@ -267,7 +267,7 @@ fn prepare_edit(
                 variant,
                 start_at,
                 false,
-                Some((lead, gap.variant_owned)),
+                Some((lead, Some(gap.variant_owned))),
             )
         }
         Address::Priority { report, gap, variant } => {
@@ -288,15 +288,8 @@ fn prepare_edit(
             let reply = chess::uci(chess::parse_move(&board, &route.moves[start_at])?);
             disclosure.position(position.clone())?;
             crate::coverage::priority::check_reply(db, &scan.color, &position, variant, &reply)?;
-            let book = resolve(db, &scan.repertoire, &scan.color, variant, stopped)?;
-            ensure!(!book.replies.contains_key(&position) && !book.quarantined.contains(&position), catalog::Stale);
-            let variant_owned = match book.scope(&lead, &scan.color)? {
-                Scope::Shared(_) => false,
-                Scope::Variant(_) => true,
-                Scope::Unowned => return Err(UnownedScope.into()),
-            };
             priority = Some((crate::coverage::priority::AuthoringBasis::capture(db)?, incomplete));
-            (scan.repertoire, scan.color, variant.clone(), start_at, false, Some((lead, variant_owned)))
+            (scan.repertoire, scan.color, variant.clone(), start_at, false, Some((lead, None)))
         }
         Address::Remove { .. } => unreachable!("validated as a removal"),
     };
@@ -326,11 +319,16 @@ fn prepare_edit(
     let mut start_at = start_at;
     let mut base_plan = None;
     let destination;
-    if let Some((lead, variant_owned)) = base_lead {
+    if let Some((lead, expected_owner)) = base_lead {
         let book = resolve(db, &base, &color, &variant, stopped)?;
-        let mut witness = match (book.scope(&lead, &color)?, variant_owned) {
-            (Scope::Shared(witness), false) | (Scope::Variant(witness), true) => witness,
-            (Scope::Unowned, _) => return Err(UnownedScope.into()),
+        if expected_owner.is_none() {
+            let target = chess::position_id(&chess::board_at(&lead, lead.moves.len())?);
+            ensure!(!book.replies.contains_key(&target) && !book.quarantined.contains(&target), catalog::Stale);
+        }
+        let (mut witness, variant_owned) = match book.scope(&lead, &color)? {
+            Scope::Shared(witness) if expected_owner != Some(true) => (witness, false),
+            Scope::Variant(witness) if expected_owner != Some(false) => (witness, true),
+            Scope::Unowned => return Err(UnownedScope.into()),
             _ => return Err(catalog::Stale.into()),
         };
         let continuation = &route.moves[start_at..];

@@ -58,6 +58,8 @@ pub(super) struct Side {
     #[serde(skip)]
     targets: Vec<Target>,
     through: u32,
+    #[serde(skip)]
+    variant_witnesses: BTreeMap<String, Contributors>,
     target_count: usize,
     rules: BTreeMap<String, Rule>,
 }
@@ -105,6 +107,7 @@ pub(super) fn capture(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<Vec
         let mut targets = Vec::new();
         let mut labels = Vec::new();
         let mut facts = BTreeMap::<String, Rule>::new();
+        let mut variant_witnesses = BTreeMap::<String, Contributors>::new();
         let mut after = String::new();
         while let Some(base) = catalog::next_repertoire(db, color, &after)? {
             let check = || {
@@ -139,6 +142,14 @@ pub(super) fn capture(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<Vec
                     optional_read::Unavailable
                 );
                 let book = opening_variants::resolve(db, &base, color, &variant.id, stopped)?;
+                for fen in book.shared_fens().chain(book.local_fens()) {
+                    ensure!(budget > 0 && !stopped(), optional_read::Unavailable);
+                    budget -= 1;
+                    variant_witnesses
+                        .entry(chess::position_key(fen).into())
+                        .or_default()
+                        .insert(targets.len());
+                }
                 for reply in book.replies.values() {
                     record(
                         &mut facts,
@@ -196,6 +207,7 @@ pub(super) fn capture(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<Vec
             color: color.into(),
             targets: labels,
             through: priority::HORIZON,
+            variant_witnesses,
             target_count: targets.len(),
             rules: facts,
         });
@@ -204,12 +216,22 @@ pub(super) fn capture(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<Vec
 }
 
 impl Side {
-    fn destination(&self, route: &chess::Route) -> Result<Option<String>> {
+    fn destinations(&self, route: &chess::Route) -> Result<(Vec<usize>, Option<String>)> {
         let mut active: Contributors = (0..self.target_count).collect();
+        let mut reached = Contributors::new();
+        let mut mismatched = Contributors::new();
         let mut last = Contributors::new();
         chess::visit_route(route, |_, board, movement| {
             let fen = chess::fen(board);
-            let rule = self.rules.get(chess::position_key(&fen));
+            let key = chess::position_key(&fen);
+            let rule = self.rules.get(key);
+            reached.extend(
+                self.variant_witnesses
+                    .get(key)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            );
             let movement = chess::uci(movement);
             let marked = rule.and_then(|rule| rule.excluded.get(&movement));
             if let Some(marked) = marked {
@@ -220,17 +242,45 @@ impl Side {
                     .and_then(|rule| rule.authored.get(&movement))
                     .map(|owners| owners.intersection(&active).copied().collect())
                     .unwrap_or_default();
+                if let Some(rule) = rule {
+                    for (reply, contributors) in &rule.authored {
+                        if reply != &movement {
+                            mismatched.extend(contributors);
+                        }
+                    }
+                }
             }
             Ok(())
         })?;
+        let fen = chess::fen(&chess::board_at(route, route.moves.len())?);
+        reached.extend(
+            self.variant_witnesses
+                .get(chess::position_key(&fen))
+                .into_iter()
+                .flatten()
+                .copied(),
+        );
+        active.retain(|owner| {
+            !self.targets[*owner].variant || reached.contains(owner) && !mismatched.contains(owner)
+        });
+        if let Some(rule) = self.rules.get(chess::position_key(&fen)) {
+            active.retain(|owner| {
+                !rule.held.contains(owner)
+                    && !rule
+                        .authored
+                        .values()
+                        .any(|contributors| contributors.contains(owner))
+            });
+        }
         last.retain(|owner| active.contains(owner));
-        Ok(if last.len() == 1 {
+        let default = if last.len() == 1 {
             self.targets
                 .get(*last.first().unwrap())
                 .map(|target| target.id.clone())
         } else {
             None
-        })
+        };
+        Ok((active.into_iter().collect(), default))
     }
 }
 
@@ -273,7 +323,19 @@ impl ModelReport {
                 && report.sides.contains_key("black"),
             "Unexpected combined coverage model report"
         );
-        Ok(report.sides)
+        let mut sides = BTreeMap::new();
+        for (color, forecast) in report.sides {
+            if forecast.valid_for(&color) {
+                sides.insert(color, forecast);
+            } else {
+                eprintln!("Priority Gaps Maia rejected an invalid {color} report");
+            }
+        }
+        ensure!(
+            !sides.is_empty(),
+            "Maia returned no valid coverage evidence"
+        );
+        Ok(sides)
     }
 }
 
@@ -281,6 +343,41 @@ impl ModelReport {
 pub(super) struct Forecast {
     totals: Totals<f64>,
     gaps: Vec<Predicted>,
+}
+
+impl Forecast {
+    fn valid_for(&self, color: &str) -> bool {
+        let totals = &self.totals;
+        let mass = [
+            totals.covered,
+            totals.open,
+            totals.outside,
+            totals.ended,
+            totals.unresolved,
+        ];
+        let valid_probability = |p: f64| p.is_finite() && (0.0..=1.0 + 1e-8).contains(&p);
+        if self.gaps.len() > 3000
+            || !mass.into_iter().all(valid_probability)
+            || (mass.into_iter().sum::<f64>() - 1.0).abs() > 1e-8
+            || (self.gaps.iter().map(|gap| gap.probability).sum::<f64>() - totals.open).abs() > 1e-8
+        {
+            return false;
+        }
+        self.gaps.iter().all(|gap| {
+            if gap.moves.len() >= 20 || !valid_probability(gap.probability) {
+                return false;
+            }
+            let mut board = Chess::default();
+            for movement in &gap.moves {
+                let Ok(movement) = chess::parse_move(&board, movement) else {
+                    return false;
+                };
+                board.play_unchecked(movement);
+            }
+            chess::color_name(board.turn()) == color
+                && chess::within_learner_horizon(&board, board.turn(), priority::HORIZON)
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -510,7 +607,7 @@ pub(super) fn projection(
                     false
                 }
             });
-            let destination = side.destination(&route)?;
+            let (destinations, destination) = side.destinations(&route)?;
             let mut row = RankedGap::combined(
                 position,
                 side.color.clone(),
@@ -520,7 +617,7 @@ pub(super) fn projection(
                 games,
                 proof,
             )
-            .with_route(route, destination);
+            .with_route(route, destinations, destination);
             row.provisional |= forecast.is_some_and(|forecast| forecast.totals.unresolved > 1e-8);
             ranked.push(row);
         }
@@ -670,6 +767,17 @@ mod tests {
         );
         db.execute("DELETE FROM coverage_exclusion", [])?;
         set(&main)?;
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('slav-variant',?1,'black','Linked')", [&other])?;
+        let route = chess::parse_gap_pgn("1. e4")?.main;
+        let side = black(&db)?;
+        let (destinations, _) = side.destinations(&route)?;
+        assert_eq!(
+            destinations
+                .into_iter()
+                .map(|index| side.targets[index].id.as_str())
+                .collect::<Vec<_>>(),
+            [other.as_str(), "slav-variant"]
+        );
         let mut totals = Archive::default();
         totals.observe(&black(&db)?, &played)?;
         assert_eq!(

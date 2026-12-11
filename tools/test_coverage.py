@@ -39,6 +39,16 @@ class CoverageTest(unittest.TestCase):
         root["excluded"]["e2e4"]["targets"].append(1)
         self.assertEqual(combined_forecast(data, predict)["totals"]["outside"], 1.)
 
+    def test_missing_learner_mark_accounts_for_only_the_exact_edge(self):
+        start = chess.Board()
+        rule = dict(authored={}, held=[], excluded={"a2a3": dict(all=True, targets=[])})
+        data = dict(color="white", through=2, target_count=1, rules={key(start): rule})
+        predict = lambda board: {move.uci(): {"a2a3": .15, "e2e4": .85}.get(move.uci(), 0.) for move in board.legal_moves}
+        report = combined_forecast(data, predict)
+        self.assertAlmostEqual(report["totals"]["outside"], .15)
+        self.assertAlmostEqual(report["totals"]["open"], .85)
+        self.assertEqual(report["gaps"], [{"moves": (), "probability": .85}])
+
     def test_transposed_first_gap_and_studied_paths(self):
         start = chess.Board()
         cards = []

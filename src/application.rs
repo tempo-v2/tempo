@@ -1970,6 +1970,37 @@ owned_operation!(PriorityGaps { database: PathBuf }, priority_gaps, (page: crate
 owned_operation!(InspectPriorityGap { database: PathBuf }, inspect_priority_gap, (address: crate::coverage::priority::Address) -> ViewResult);
 owned_operation!(RefreshPriorityGaps { database: PathBuf, writer: writer::Writer }, crate::coverage::priority::refresh, (dataset: String) -> ApiResult);
 
+fn nightly_gap_request(db: &rusqlite::Connection, day: String) -> Result<Option<(String, String)>> {
+    let tx = db.unchecked_transaction()?;
+    if !crate::coverage::priority::nightly_due(&tx, &day)?
+        || !crate::daily_store::order_published_for_day(&tx, &day)? {
+        return Ok(None);
+    }
+    Ok(Some((crate::db::dataset(&tx)?, day)))
+}
+
+#[cfg(test)]
+#[test]
+fn nightly_coverage_waits_for_prepared_empty_order_and_recovers_an_unfinished_day() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = crate::Database::init(&dir.path().join("nightly-queue.sqlite"))?;
+    let now = chrono::Utc::now().timestamp();
+    let day = crate::daily_store::day_at(now)?;
+    assert!(nightly_gap_request(&db, day.clone())?.is_none());
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    assert!(crate::queue_store::seed_batch_until(&mut db, &shutdown)?);
+    crate::daily_store::prepare_required_test_day(&mut db, now)?;
+    assert_eq!(nightly_gap_request(&db, day.clone())?,
+        Some((crate::db::dataset(&db)?, day.clone())));
+    db.execute("INSERT INTO coverage_nightly VALUES(1,?1,'preparing')", [&day])?;
+    assert!(nightly_gap_request(&db, day.clone())?.is_some());
+    db.execute("UPDATE coverage_nightly SET status='ready'", [])?;
+    assert!(nightly_gap_request(&db, day.clone())?.is_none());
+    db.execute("UPDATE coverage_nightly SET status='unavailable'", [])?;
+    assert!(nightly_gap_request(&db, day)?.is_none());
+    Ok(())
+}
+
 pub(super) async fn nightly_priority_gaps(
     path: PathBuf, writer: writer::Writer, mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
@@ -1977,13 +2008,8 @@ pub(super) async fn nightly_priority_gaps(
         let probe_path = path.clone();
         let ready = tokio::task::spawn_blocking(move || -> Result<_> {
             let db = crate::Database::read_with_busy_timeout(&probe_path, std::time::Duration::ZERO)?;
-            let tx = db.unchecked_transaction()?;
             let day = crate::daily_store::day_at(chrono::Utc::now().timestamp())?;
-            if !crate::coverage::priority::nightly_due(&tx, &day)?
-                || !crate::daily_store::order_published_for_day(&tx, &day)? {
-                return Ok(None);
-            }
-            Ok(Some((crate::db::dataset(&tx)?, day)))
+            nightly_gap_request(&db, day)
         }).await;
         if let Ok(Ok(Some((dataset, day)))) = ready {
             if let Err(error) = crate::coverage::priority::run_nightly(path.clone(), writer.clone(), dataset, day).await {

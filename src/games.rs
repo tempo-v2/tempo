@@ -1321,7 +1321,6 @@ pub(crate) struct CoverageGameAddress {
 }
 
 pub(crate) struct CoverageWindow {
-    floor: String,
     ceiling: String,
     after: String,
     ordinal: i64,
@@ -1332,7 +1331,7 @@ impl CoverageWindow {
     pub(crate) fn recent(day: chrono::NaiveDate, latest: i64) -> Self {
         // UTC-tagged games can belong to the adjacent local calendar day.
         let floor = (day - chrono::Days::new(30)).to_string();
-        Self { after: floor.clone(), floor, ceiling: (day + chrono::Days::new(1)).to_string(), ordinal: 0, latest }
+        Self { after: floor, ceiling: (day + chrono::Days::new(1)).to_string(), ordinal: 0, latest }
     }
 
     pub(crate) fn advance(&mut self, game: &CoverageGameAddress) {
@@ -1346,16 +1345,54 @@ const COVERAGE_SOURCE_DAY: &str = "CASE WHEN json_valid(occurrence) THEN
              replace(substr(played_on,1,64),'.','-')) END";
 
 pub(crate) fn coverage_archive_page(db: &Connection, window: &CoverageWindow) -> Result<Vec<CoverageGameAddress>> {
-    let mut statement = db.prepare_cached(&format!(
+    const PAGE: usize = 16;
+    let read = |row: &rusqlite::Row<'_>| Ok(CoverageGameAddress {
+        ordinal: row.get(0)?, id: row.get(1)?, color: row.get(2)?, source_day: row.get(3)?,
+    });
+    // SQLite seeks the ordinal suffix only when the indexed source day is
+    // constrained by equality. A row-value inequality restarts a date scan.
+    let mut same_day = db.prepare_cached(&format!(
         "SELECT ordinal,id,learner_color,{COVERAGE_SOURCE_DAY}
          FROM games INDEXED BY games_coverage_day
-         WHERE ({COVERAGE_SOURCE_DAY},ordinal)>(?1,?2)
-            AND {COVERAGE_SOURCE_DAY}>=?3 AND {COVERAGE_SOURCE_DAY}<=?4 AND ordinal<=?5
-         ORDER BY {COVERAGE_SOURCE_DAY},ordinal LIMIT 16",
+         WHERE {COVERAGE_SOURCE_DAY}=?1 AND ordinal>?2 AND ordinal<=?3 ORDER BY ordinal LIMIT ?4",
     ))?;
-    Ok(statement.query_map((&window.after, window.ordinal, &window.floor, &window.ceiling, window.latest),
-        |row| Ok(CoverageGameAddress { ordinal: row.get(0)?, id: row.get(1)?, color: row.get(2)?, source_day: row.get(3)? }),
-    )?.collect::<rusqlite::Result<_>>()?)
+    let mut page = same_day.query_map((&window.after, window.ordinal, window.latest, PAGE), read)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if page.len() < PAGE {
+        let mut later = db.prepare_cached(&format!(
+            "SELECT ordinal,id,learner_color,{COVERAGE_SOURCE_DAY}
+             FROM games INDEXED BY games_coverage_day
+             WHERE {COVERAGE_SOURCE_DAY}>?1 AND {COVERAGE_SOURCE_DAY}<=?2 AND ordinal<=?3
+             ORDER BY {COVERAGE_SOURCE_DAY},ordinal LIMIT ?4",
+        ))?;
+        page.extend(later.query_map((&window.after, &window.ceiling, window.latest, PAGE - page.len()), read)?
+            .collect::<rusqlite::Result<Vec<_>>>()?);
+    }
+    Ok(page)
+}
+
+#[cfg(test)]
+#[test]
+fn coverage_archive_deep_pages_seek_same_day_ordinals() -> Result<()> {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(
+        r#"CREATE TABLE games (ordinal INTEGER PRIMARY KEY, id TEXT, learner_color TEXT, occurrence TEXT, played_on TEXT);
+         WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<20000)
+         INSERT INTO games SELECT i,'game-'||i,'black','[null,null,"2026-12-10"]',NULL FROM seq;"#,
+    )?;
+    db.execute_batch(include_str!("coverage_archive_index.sql"))?;
+    let steps = Arc::new(AtomicUsize::new(0));
+    let counted = steps.clone();
+    db.progress_handler(10, Some(move || { counted.fetch_add(10, Ordering::Relaxed); false }));
+    let mut window = CoverageWindow::recent("2026-12-10".parse()?, 20_000);
+    window.after = "2026-12-10".into();
+    window.ordinal = 19_000;
+    let page = coverage_archive_page(&db, &window)?;
+    assert_eq!(page.len(), 16);
+    assert_eq!(page[0].ordinal, 19_001);
+    assert!(steps.load(Ordering::Relaxed) < 1000, "Deep archive page scanned the day's prefix");
+    Ok(())
 }
 
 pub(crate) struct PatternGame {

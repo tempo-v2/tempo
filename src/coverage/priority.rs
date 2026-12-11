@@ -38,6 +38,16 @@ struct Basis {
     forecast_input: &'static str,
 }
 
+impl Basis {
+    fn authoring(&self) -> AuthoringBasis {
+        AuthoringBasis {
+            replies: self.openings,
+            variants: self.variants,
+            exclusions: self.exclusions,
+        }
+    }
+}
+
 fn basis(db: &Connection) -> Result<Basis> {
     Ok(Basis {
         dataset: db::dataset(db)?,
@@ -141,6 +151,10 @@ pub(super) struct RankedGap {
     route: Option<Route>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destinations: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    authority: Option<AuthoringBasis>,
     #[serde(default)]
     proof: Option<BTreeSet<String>>,
 }
@@ -166,6 +180,8 @@ impl RankedGap {
             combined: true,
             route: None,
             destination: None,
+            destinations: None,
+            authority: None,
             distinct_games: encounters,
             ranking_repertoire: String::new(),
             score: score(maia, encounters, games).unwrap_or_default(),
@@ -173,16 +189,22 @@ impl RankedGap {
         }
     }
 
-    pub(super) fn with_route(mut self, route: Route, destination: Option<String>) -> Self {
+    pub(super) fn with_route(
+        mut self,
+        route: Route,
+        destinations: Vec<usize>,
+        destination: Option<String>,
+    ) -> Self {
         self.route = Some(route);
         self.destination = destination;
+        self.destinations = Some(destinations);
         self
     }
 
     fn public(&self) -> Value {
         json!({"position":self.position,"color":self.color,"score":self.score,"maia":self.maia,
             "encounters":self.encounters,"reached_anchor":self.reached_anchor,"distinct_games":self.distinct_games,
-            "provisional":self.provisional,"combined":self.combined,"ranking_repertoire":self.ranking_repertoire,"owners":self.owners,"route":self.route,"destination":self.destination})
+            "provisional":self.provisional,"combined":self.combined,"ranking_repertoire":self.ranking_repertoire,"owners":self.owners,"route":self.route,"destination":self.destination,"destinations":self.destinations})
     }
 }
 
@@ -297,12 +319,15 @@ async fn prepare(
     };
     let (sides, archive) = archive.await?;
     let project_stop = shutdown.clone();
-    let (rows, summary) = tokio::task::spawn_blocking(move || {
+    let (mut rows, summary) = tokio::task::spawn_blocking(move || {
         super::combined::projection(sides, model, archive, &|| {
             Instant::now() >= deadline || *project_stop.borrow()
         })
     })
     .await??;
+    for row in &mut rows {
+        row.authority = Some(captured.authoring());
+    }
     ensure!(!stopped(), optional_read::Unavailable);
     reclaim(&writer, deadline).await?;
     let generation = format!("{:032x}", rand::random::<u128>());
@@ -413,7 +438,7 @@ pub(crate) fn authoring_proof(
     Ok(proof)
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AuthoringBasis {
     replies: i64,
     variants: i64,
@@ -430,12 +455,7 @@ impl AuthoringBasis {
 
     pub(crate) fn recheck(&self, db: &Connection) -> Result<()> {
         let current = Self::capture(db)?;
-        ensure!(
-            self.replies == current.replies
-                && self.variants == current.variants
-                && self.exclusions == current.exclusions,
-            catalog::Stale
-        );
+        ensure!(self == &current, catalog::Stale);
         Ok(())
     }
 }
@@ -492,6 +512,7 @@ fn selected_owner(
         catalog::Stale
     );
     if row.combined {
+        row.authority.ok_or(catalog::Stale)?.recheck(db)?;
         let base = crate::opening_variants::coverage_base(db, repertoire, &row.color)?;
         let variant = base.as_ref().map(|_| repertoire.to_owned());
         let base = base.unwrap_or_else(|| repertoire.to_owned());
@@ -722,6 +743,10 @@ pub(crate) async fn inspect(
         if row_withheld(&gap, &protected, &check)? {
             return Ok(json!({"status":"withheld"}));
         }
+        let authorable = match &gap.authority {
+            Some(captured) => captured == &AuthoringBasis::capture(&tx)?,
+            None => !gap.combined || gap.route.is_none(),
+        };
         let position = gap.position.clone();
         let (route, color) = if let Some(route) = gap.route {
             (route, gap.color)
@@ -729,7 +754,7 @@ pub(crate) async fn inspect(
             let (scan, _, _) = selected_owner(&tx, gap, &address.repertoire)?;
             (scan.route, scan.color)
         };
-        Ok(json!({"status":"ready","route":route,"color":color,"position":position,
+        Ok(json!({"status":"ready","route":route,"color":color,"position":position,"authorable":authorable,
             "disclosure_basis":crate::opening_disclosure::basis(&protected),
             "dataset":address.dataset,"generation":address.generation,"ordinal":address.ordinal,"repertoire":address.repertoire}))
     }).await.map(crate::json_view::json_view).map_err(ApiError)
@@ -833,6 +858,56 @@ pub(super) fn compare_rows(a: &RankedGap, b: &RankedGap) -> std::cmp::Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_combined_address_loses_authority_when_another_repertoire_fills_the_gap() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::init(&dir.path().join("obsolete-gap.sqlite3"))?;
+        let save = |label: &str, pgn: &str, destination: Option<&str>| -> Result<String> {
+            catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: label.into(),
+                    color: "white".into(),
+                    route: chess::parse_gap_pgn(pgn)?.main,
+                    start_at: 0,
+                },
+                destination,
+            )
+        };
+        let first = save("Italian", "1. e4 e5 2. Nf3", None)?;
+        let second = save("Queen pawn", "1. d4 d5 2. c4", None)?;
+        let lead_in = chess::parse_gap_pgn("1. e4 c5")?.main;
+        let position = chess::position_id(&chess::board_at(&lead_in, 2)?);
+        let mut row = RankedGap::combined(
+            position,
+            "white".into(),
+            Vec::new(),
+            Some(0.12),
+            None,
+            None,
+            Some(BTreeSet::new()),
+        )
+        .with_route(lead_in, Vec::new(), None);
+        row.authority = Some(AuthoringBasis::capture(&db)?);
+        db.execute("INSERT INTO priority_gap_stage(generation,next_ordinal,published) VALUES('snapshot',1,1)", [])?;
+        db.execute(
+            "INSERT INTO priority_gap_row VALUES('snapshot',0,?1)",
+            [serde_json::to_string(&row)?],
+        )?;
+        assert!(selected(&db, "snapshot", 0, &second).is_ok());
+        let continuation = catalog::OpeningInput {
+            name: "Against the Sicilian".into(),
+            color: "white".into(),
+            start_at: 2,
+            route: chess::parse_gap_pgn("1. e4 c5 2. Nf3")?.main,
+        };
+        catalog::save_opening(&db, &continuation, Some(&first))?;
+        assert!(
+            matches!(selected(&db, "snapshot", 0, &second), Err(error) if error.is::<catalog::Stale>())
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn retained_priority_horizon_rejects_fresh_use_and_replays_an_accepted_save() -> Result<()>
@@ -970,31 +1045,37 @@ mod tests {
         let route_c = chess::parse_gap_pgn("1. d4 d5 2. Nf3 Nf6")?.main;
         let position = position_after("1. Nf3 d5 2. d4 Nf6")?;
         let other = chess::parse_gap_pgn("1. e4 c5")?.main;
-        let rows = [
+        let mut rows = [
             RankedGap::combined(
                 position,
                 "white".into(),
                 vec![
-                    Owner::combined(&first, route_a),
-                    Owner::combined(&second, route_b),
+                    Owner::combined(&first, route_a.clone()),
+                    Owner::combined(&second, route_b.clone()),
                 ],
                 Some(0.9),
                 Some(3),
                 Some(4),
-                Some(BTreeSet::from([chess::position_id(&chess::board_at(
-                    &route_c, 2,
-                )?)])),
-            ),
+                Some(BTreeSet::from([
+                    chess::position_id(&chess::board_at(&route_a, 2)?),
+                    chess::position_id(&chess::board_at(&route_c, 2)?),
+                ])),
+            )
+            .with_route(route_b, vec![0, 1], None),
             RankedGap::combined(
                 position_after("1. e4 c5")?,
                 "white".into(),
-                vec![Owner::combined(&unrelated, other)],
+                vec![Owner::combined(&unrelated, other.clone())],
                 Some(0.2),
                 Some(1),
                 Some(4),
                 Some(BTreeSet::new()),
-            ),
+            )
+            .with_route(other, vec![2], None),
         ];
+        for row in &mut rows {
+            row.authority = Some(AuthoringBasis::capture(&db)?);
+        }
         db.execute("INSERT INTO priority_gap_stage(generation,next_ordinal,published) VALUES('snapshot',?1,1)", [rows.len()])?;
         db.execute(
             "INSERT INTO priority_gap_head VALUES(1,'snapshot',?1,?2,?3)",

@@ -29,6 +29,33 @@ def distribution(board, predict):
     return choices
 
 
+class PathFrontier:
+    """Visit the most probable remaining path with its exact board history."""
+
+    def __init__(self, start, state, limit):
+        self.start = start
+        self.limit = limit
+        self.sequence = itertools.count()
+        self.pending = []
+        self.push(1., (), state)
+
+    def push(self, mass, line, state):
+        heapq.heappush(self.pending, (-mass, next(self.sequence), line, state))
+
+    def __iter__(self):
+        for _ in range(self.limit):
+            if not self.pending:
+                break
+            negative, _, line, state = heapq.heappop(self.pending)
+            board = self.start.copy()
+            for move in line:
+                board.push_uci(move)
+            yield -negative, line, board, state
+
+    def unresolved(self):
+        return sum(-entry[0] for entry in self.pending)
+
+
 def forecast(data, predict, limit=3000):
     start = chess.Board(data["route"]["fen"])
     for move in data["route"]["moves"]:
@@ -40,23 +67,15 @@ def forecast(data, predict, limit=3000):
     cards = {model.key(chess.Board(card["fen"])): card for card in data["cards"]}
     shared = {model.key(chess.Board(fen)) for fen in data.get("shared", [])}
     local = {model.key(chess.Board(fen)) for fen in data.get("local", [])}
-    sequence = itertools.count()
-    pending = [(-1., next(sequence), (), (), data.get("variant_owned", False))]
+    frontier = PathFrontier(start, ((), data.get("variant_owned", False)), limit)
     gaps, reach, completed = {}, {}, {}
     ended = conflict = 0.
-    for _ in range(limit):
-        if not pending:
-            break
-        negative, _, line, path, variant_owned = heapq.heappop(pending)
-        board = start.copy()
-        for move in line:
-            board.push_uci(move)
+    for mass, line, board, (path, variant_owned) in frontier:
         position = model.key(board)
         if position in shared:
             variant_owned = False
         elif position in local:
             variant_owned = True
-        mass = -negative
         if board.is_game_over():
             ended += mass
             continue
@@ -90,10 +109,10 @@ def forecast(data, predict, limit=3000):
             choices = distribution(board, predict)
         for move, probability in choices.items():
             if probability > 0:
-                heapq.heappush(pending, (-mass * probability, next(sequence), (*line, move), path, variant_owned))
+                frontier.push(mass * probability, (*line, move), (path, variant_owned))
     return dict(gaps=sorted(gaps.values(), key=lambda gap: -gap["probability"]),
                 reach=reach, paths=list(completed.items()), ended=ended, conflict=conflict,
-                unresolved=conflict + sum(-entry[0] for entry in pending))
+                unresolved=conflict + frontier.unresolved())
 
 
 def combined_forecast(data, predict, limit=3000):
@@ -109,20 +128,11 @@ def combined_forecast(data, predict, limit=3000):
         authored = {move: frozenset(owners) for move, owners in rule["authored"].items()}
         excluded = {move: (mark["all"], frozenset(mark["targets"])) for move, mark in rule["excluded"].items()}
         rules[position] = (authored, frozenset(rule["held"]), excluded)
-    sequence = itertools.count()
-    active = frozenset(range(data["target_count"]))
     empty = frozenset()
-    pending = [(-1., next(sequence), (), active)]
+    frontier = PathFrontier(chess.Board(), frozenset(range(data["target_count"])), limit)
     totals = dict(covered=0., open=0., outside=0., ended=0., unresolved=0.)
     gaps = []
-    for _ in range(limit):
-        if not pending:
-            break
-        negative, _, line, active = heapq.heappop(pending)
-        board = chess.Board()
-        for move in line:
-            board.push_uci(move)
-        mass = -negative
+    for mass, line, board, active in frontier:
         authored, held, excluded = rules.get(model.key(board), ({}, empty, {}))
         if board.is_game_over():
             totals["ended"] += mass
@@ -134,11 +144,18 @@ def combined_forecast(data, predict, limit=3000):
                 if active & owners and (all_marked or active <= marked or active & (owners - marked)):
                     replies.append(move)
             if not replies:
-                outside = any(all_marked or active and active <= marked for all_marked, marked in excluded.values())
-                outcome = "outside" if outside else "unresolved" if held & active else "open"
-                totals[outcome] += mass
-                if outcome == "open":
-                    gaps.append(dict(moves=line, probability=mass))
+                cut = [move for move, (all_marked, marked) in excluded.items()
+                       if all_marked or active and active <= marked]
+                outside_mass = 0.
+                if cut:
+                    chances = distribution(board, predict)
+                    outside_mass = mass * min(1., sum(chances[move] for move in cut))
+                    totals["outside"] += outside_mass
+                residual = mass - outside_mass
+                outcome = "unresolved" if held & active else "open"
+                totals[outcome] += residual
+                if outcome == "open" and residual > 0:
+                    gaps.append(dict(moves=line, probability=residual))
                 continue
             if len(replies) == 1:
                 choices = {replies[0]: 1.}
@@ -158,8 +175,8 @@ def combined_forecast(data, predict, limit=3000):
             elif board.turn == learner and board.fullmove_number == horizon:
                 totals["covered"] += weight
             else:
-                heapq.heappush(pending, (-weight, next(sequence), (*line, move), active - marked))
-    totals["unresolved"] += sum(-entry[0] for entry in pending)
+                frontier.push(weight, (*line, move), active - marked)
+    totals["unresolved"] += frontier.unresolved()
     return dict(totals=totals, gaps=gaps)
 
 
