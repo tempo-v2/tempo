@@ -485,6 +485,10 @@ mod tests {
         Projection::prepare(&forecast)?.insert(db, id)
     }
 
+    fn variant_preview(value: serde_json::Value, dataset: &str) -> Result<crate::variant_authoring::Preview> {
+        Ok(crate::variant_authoring::Preview { draft: serde_json::from_value(value)?, dataset: dataset.into() })
+    }
+
     #[tokio::test]
     async fn variant_scan_and_gap_save_require_an_authored_route_witness() -> Result<()> {
         let folder = tempfile::tempdir()?;
@@ -569,7 +573,7 @@ mod tests {
         seed_local_gap(&db, "unrelated", &unrelated, &[])?;
         let rejected = crate::variant_authoring::preview(
             path.clone(),
-            serde_json::from_value(draft("unrelated", &flank, "1... e5 2. Nc3"))?,
+            variant_preview(draft("unrelated", &flank, "1... e5 2. Nc3"), &dataset)?,
         )
         .await;
         assert!(
@@ -601,7 +605,7 @@ mod tests {
         let draft = draft("local", &ruy, "3... a6 4. Ba4");
         let writer = crate::writer::Writer::start(db, None)?;
         let Json(preview) =
-            crate::variant_authoring::preview(path.clone(), serde_json::from_value(draft.clone())?)
+            crate::variant_authoring::preview(path.clone(), variant_preview(draft.clone(), &dataset)?)
                 .await
                 .map_err(|error| error.0)?;
         assert_eq!(preview["destination"], "variant");
@@ -621,7 +625,7 @@ mod tests {
         // A save from the exact local FEN recovered an authored lead-in so
         // removing the explicit replacement also finds its continuation.
         assert_eq!(
-            crate::opening_variants::removal(&db, "variant", &replacement, "f1b5")?.len(),
+            crate::opening_variants::removal(&db, "variant", &replacement, "f1b5", &|| false, |_| Ok(()))?.len(),
             2
         );
         shared_transposition_can_save_to_local_endpoint().await
@@ -653,11 +657,12 @@ mod tests {
                 replaces: true,
             },
         )?;
+        let dataset = db::dataset(&db)?;
         let scan = Scan {
             repertoire: base,
             color: "white".into(),
             variant: Some("variant".into()),
-            dataset: Some(db::dataset(&db)?),
+            dataset: Some(dataset.clone()),
             through: 3,
             route: route("1. Nf3 d5 2. g3")?,
         };
@@ -695,7 +700,7 @@ mod tests {
             "pgn":"1. Nf3 d5 2. g3 c5 3. Bg2"
         });
         let Json(preview) =
-            crate::variant_authoring::preview(path.clone(), serde_json::from_value(draft.clone())?)
+            crate::variant_authoring::preview(path.clone(), variant_preview(draft.clone(), &dataset)?)
                 .await
                 .map_err(|error| error.0)?;
         assert_eq!(preview["destination"], "variant");
@@ -753,7 +758,7 @@ mod tests {
             "pgn":pgn
         });
         let Json(preview) =
-            crate::variant_authoring::preview(path.clone(), serde_json::from_value(draft.clone())?)
+            crate::variant_authoring::preview(path.clone(), variant_preview(draft.clone(), &dataset)?)
                 .await
                 .map_err(|error| error.0)?;
         assert_eq!(preview["shared_reentry"], true);

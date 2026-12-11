@@ -12,6 +12,19 @@ use std::{
 const LINE_LIMIT: usize = 100;
 pub(crate) const PLY_LIMIT: usize = 200;
 
+#[derive(Deserialize)]
+pub struct ListQuery {
+    dataset: String,
+}
+
+impl ListQuery {
+    pub(crate) fn check_dataset(&self, db: &Connection) -> Result<String> {
+        let dataset = crate::db::dataset(db)?;
+        ensure!(dataset == self.dataset, DatasetChanged);
+        Ok(dataset)
+    }
+}
+
 #[derive(Serialize)]
 pub struct Variant {
     pub id: String,
@@ -430,8 +443,14 @@ fn resolve_lines(
     })
 }
 
+fn limit_to_reply(route: &mut chess::Route, ply: usize) -> Result<()> {
+    ensure!(ply < PLY_LIMIT && ply < route.moves.len(), "Variant replacement is incomplete.");
+    route.moves.truncate(ply + 1);
+    Ok(())
+}
+
 #[derive(Serialize)]
-struct Replacement {
+pub(crate) struct Replacement {
     position: String,
     route: chess::Route,
     ply: usize,
@@ -439,9 +458,26 @@ struct Replacement {
     alternate: String,
 }
 
-fn replacements(db: &Connection, variant: &str) -> Result<Vec<Replacement>> {
+pub(crate) fn replacement_page(
+    db: &Connection,
+    variant: &str,
+    withheld: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<(Vec<Replacement>, bool)> {
     let mut replacements = BTreeMap::new();
-    for line in lines(db, variant)?.into_iter().filter(|line| line.replaces) {
+    let mut hidden = false;
+    for mut line in lines(db, variant)?.into_iter().filter(|line| line.replaces) {
+        let check = || {
+            ensure!(!stopped(), crate::optional_read::Unavailable);
+            Ok(())
+        };
+        check()?;
+        // Display the addressed reply through its saved route prefix.
+        limit_to_reply(&mut line.route, line.start_at)?;
+        if chess::route_crosses_positions(&line.route, withheld, &check)? {
+            hidden = true;
+            continue;
+        }
         let board = chess::board_at(&line.route, line.start_at)?;
         let position = chess::position_id(&board);
         let alternate = chess::parse_move(&board, &line.route.moves[line.start_at])?;
@@ -455,7 +491,7 @@ fn replacements(db: &Connection, variant: &str) -> Result<Vec<Replacement>> {
             route: line.route,
         });
     }
-    Ok(replacements.into_values().collect())
+    Ok((replacements.into_values().collect(), hidden))
 }
 
 /// Emit only effective, explicitly published overrides through their exact route prefixes.
@@ -519,49 +555,48 @@ pub(crate) fn visit_study_overrides(
     Ok(())
 }
 
-pub async fn list_replacements(database: std::path::PathBuf, variant: String) -> crate::ViewResult {
-    crate::optional_read::read(
-        crate::optional_read::Reader::VariantReplacements,
-        database,
-        move |db| {
-            let tx = db.transaction()?;
-            let dataset = crate::db::dataset(&tx)?;
-            Ok(serde_json::json!({"dataset":dataset,"replacements":replacements(&tx,&variant)?}))
-        },
-    )
-    .await
-    .map(crate::json_view::json_view)
-    .map_err(ApiError)
-}
-
 pub fn removal(
     db: &Connection,
     variant: &str,
     target: &str,
     alternate: &str,
+    stopped: &dyn Fn() -> bool,
+    mut authorize: impl FnMut(&chess::Route) -> Result<()>,
 ) -> Result<Vec<String>> {
-    let moves = replacements(db, variant)?
-        .into_iter()
-        .map(|replacement| (replacement.position, replacement.alternate))
-        .collect::<BTreeMap<_, _>>();
-    ensure!(
-        moves.get(target).map(String::as_str) == Some(alternate),
-        catalog::Stale
-    );
+    let check = || {
+        ensure!(!stopped(), crate::optional_read::Unavailable);
+        Ok(())
+    };
+    let mut moves = BTreeMap::new();
+    for mut line in lines(db, variant)?.into_iter().filter(|line| line.replaces) {
+        check()?;
+        limit_to_reply(&mut line.route, line.start_at)?;
+        let board = chess::board_at(&line.route, line.start_at)?;
+        let position = chess::position_id(&board);
+        if position == target {
+            authorize(&line.route)?;
+        }
+        let movement = chess::parse_move(&board, &line.route.moves[line.start_at])?;
+        moves.entry(position).or_insert_with(|| chess::uci(movement));
+    }
+
     let mut query = db.prepare(
         "SELECT id,route,start_at FROM opening_variant_line WHERE variant=?1 AND archived=0 LIMIT ?2"
     )?;
     let mut rows = query.query((variant, LINE_LIMIT + 1))?;
     let mut removed = Vec::new();
     for count in 0..=LINE_LIMIT {
+        check()?;
         let Some(row) = rows.next()? else {
             break;
         };
         ensure!(count < LINE_LIMIT, "Variant exceeds its line limit.");
-        let route: chess::Route = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+        let mut route: chess::Route = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
         let start_at: usize = row.get(2)?;
+        limit_to_reply(&mut route, start_at)?;
         let mut owner = None;
         walk(&route, |board, movement, ply| {
+            check()?;
             if ply > start_at {
                 return Ok(false);
             }
@@ -572,9 +607,11 @@ pub fn removal(
             Ok(true)
         })?;
         if owner.as_deref() == Some(target) {
+            authorize(&route)?;
             removed.push(row.get(0)?);
         }
     }
+    ensure!(moves.get(target).map(String::as_str) == Some(alternate), catalog::Stale);
     Ok(removed)
 }
 
@@ -753,13 +790,18 @@ pub async fn create(writer: crate::writer::Writer, input: Create) -> crate::ApiR
     }).await.map(axum::Json).map_err(crate::ApiError)
 }
 
-pub async fn load(database: std::path::PathBuf, base: String, color: String) -> crate::ViewResult {
+pub async fn load(
+    database: std::path::PathBuf,
+    base: String,
+    color: String,
+    query: ListQuery,
+) -> crate::ViewResult {
     crate::optional_read::read(
         crate::optional_read::Reader::VariantList,
         database,
         move |db| {
             let tx = db.transaction()?;
-            let dataset = crate::db::dataset(&tx)?;
+            let dataset = query.check_dataset(&tx)?;
             Ok(serde_json::json!({"dataset":dataset,"variants":list(&tx,&base,&color)?}))
         },
     )
@@ -911,7 +953,7 @@ mod tests {
         };
         let (independent, _) = prepare_line(&db, &base, "white", "v", independent, &|| false)?;
         insert_line(&db, "v", &independent)?;
-        let removed = removal(&db, "v", &canonical("1. Nf3 c5")?, "g2g3")?;
+        let removed = removal(&db, "v", &canonical("1. Nf3 c5")?, "g2g3", &|| false, |_| Ok(()))?;
         assert_eq!(removed.len(), 1);
         archive_lines(&db, "v", &removed)?;
         let book = resolve(&db, &base, "white", "v", &|| false)?;

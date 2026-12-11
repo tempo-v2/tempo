@@ -213,27 +213,51 @@ pub(crate) fn card_controls(db: &Connection) -> Result<Option<crate::study::Issu
     }))
 }
 
-pub(crate) fn blind_position(
-    db: &Connection,
-) -> Result<Option<(crate::study::ActivityAddress, String)>> {
-    let Some(issued) = card_controls(db)?.filter(|issued| !issued.shown) else {
+pub(crate) fn blind_position(db: &Connection) -> Result<Option<(ActivityAddress, String)>> {
+    use crate::full_line_store::{ReviewDisclosure, blind_review_position};
+
+    let Some(attempt) = state(db)? else {
         return Ok(None);
     };
-    let crate::study::ActivityAddress::Tactic { play, attempt, .. } = issued.address else {
-        return Ok(None);
-    };
-    let position = if let Some(play) = play {
-        let issued = crate::full_line_store::load(db, play)?;
-        chess::board_at(&issued.route, issued.ply)?
-    } else {
-        let fen: String = db.query_row(
-            "SELECT c.fen FROM attempts a JOIN cards c ON c.id=a.card_id WHERE a.id=?1",
+    let answered = db
+        .query_row(
+            "SELECT result IS NOT NULL FROM attempts WHERE id=?1",
             [attempt],
-            |row| row.get(0),
-        )?;
-        chess::position(&fen)?
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+        .ok_or(Conflict::Attempt)?;
+    if answered {
+        return Ok(None);
+    }
+
+    let (play, step, fen) = match blind_review_position(db, attempt)? {
+        ReviewDisclosure::Finished => return Ok(None),
+        ReviewDisclosure::Blind { play, step, fen } => (Some(play), Some(step), fen),
+        ReviewDisclosure::Ordinary => {
+            let fen = db
+                .query_row(
+                    "SELECT CASE WHEN octet_length(c.fen)<=512 THEN c.fen END
+                     FROM attempts a JOIN cards c ON c.id=a.card_id WHERE a.id=?1 AND c.kind='tactic'",
+                    [attempt],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+                .ok_or(Conflict::Attempt)?;
+            (None, None, fen)
+        }
     };
-    Ok(Some((issued.address, chess::position_id(&position))))
+    let position = chess::position_id(&chess::position(&fen)?);
+    Ok(Some((
+        ActivityAddress::Tactic {
+            attempt,
+            play,
+            step,
+            answered: false,
+        },
+        position,
+    )))
 }
 
 pub(crate) fn close_card_controls(db: &Connection, attempt: i64) -> Result<()> {

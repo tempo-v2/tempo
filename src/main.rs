@@ -38,6 +38,7 @@ mod maia_model;
 mod maintenance_pacing;
 mod opening_book;
 mod opening_browser;
+mod opening_disclosure;
 mod opening_catalog;
 mod opening_edit;
 mod opening_engine;
@@ -71,6 +72,7 @@ mod review;
 mod scanner;
 mod study;
 mod study_card_actions;
+mod study_disclosure;
 mod study_store;
 mod tactic_audit;
 mod tactic_capture;
@@ -292,19 +294,19 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
-        if let Some(error) = self.0.downcast_ref::<opening_edit::Rejected>() {
+        if let Some(error) = self.0.downcast_ref::<opening_replacement::EditRejected>() {
             let (status, code) = match error {
-                opening_edit::Rejected::OtherDataset => {
+                opening_replacement::EditRejected::OtherDataset => {
                     (StatusCode::CONFLICT, "other_opening_dataset")
                 }
-                opening_edit::Rejected::Invalid(_) => {
+                opening_replacement::EditRejected::Invalid(_) => {
                     (StatusCode::BAD_REQUEST, "invalid_opening_edit")
                 }
-                opening_edit::Rejected::Stale => (StatusCode::CONFLICT, "stale_opening_edit"),
-                opening_edit::Rejected::Superseded => {
+                opening_replacement::EditRejected::Stale => (StatusCode::CONFLICT, "stale_opening_edit"),
+                opening_replacement::EditRejected::Superseded => {
                     (StatusCode::CONFLICT, "superseded_opening_edit")
                 }
-                opening_edit::Rejected::OverBudget => {
+                opening_replacement::EditRejected::OverBudget => {
                     (StatusCode::PAYLOAD_TOO_LARGE, "opening_edit_over_budget")
                 }
             };
@@ -493,6 +495,13 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self.0.is::<study_disclosure::OpeningAnswerWithheld>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"opening_answer_withheld","error":self.0.to_string()})),
+            )
+                .into_response();
+        }
         if let Some(conflict) = self.0.downcast_ref::<catalog::OpeningConflict>() {
             let mut reply = json!({"code":"opening_reply_conflict","error":conflict.to_string()});
             if let Some(replies) = &conflict.replies {
@@ -677,6 +686,7 @@ struct RepertoireLinesPage {
     dataset: String,
     #[serde(default)]
     after: String,
+    disclosure_basis: Option<String>,
 }
 
 async fn repertoires(
@@ -717,7 +727,8 @@ async fn repertoire_lines(
     UrlPath((id, color)): UrlPath<(String, String)>,
     Query(page): Query<RepertoireLinesPage>,
 ) -> ViewResult {
-    api.lines(id, color, page.dataset, page.after).await
+    api.lines(id, color, page.dataset, page.after, page.disclosure_basis)
+        .await
 }
 
 async fn rename_repertoire(
@@ -2611,7 +2622,7 @@ async fn main() -> Result<()> {
                         request.source_opening.as_deref(),
                         request.dataset.as_deref(),
                         identity.as_ref(),
-                        false,
+                        None,
                     )?
                     .id
                 }
@@ -2636,6 +2647,9 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 #[path = "book_miss/worker_tests.rs"]
 mod book_recovery_tests;
+
+#[cfg(test)]
+mod opening_disclosure_tests;
 
 #[cfg(test)]
 mod preview_tests {
@@ -3842,6 +3856,201 @@ mod preview_tests {
                 "id":first["id"],"revision":first["revision"],"requeued":0,
             })));
             assert_eq!(saved.query_row("SELECT count(*) FROM gap_save_receipt", [], |row| row.get::<_, usize>(0))?, 3);
+            Ok(())
+        }.await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn reply_replacement_preview_reports_both_branches_and_withholds_blind_routes() -> Result<()> {
+        let _preview = TACTIC_PREVIEW_TEST.lock().await;
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("opening-reply-preview.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let prefix = ["e2e4", "c7c5", "g1f3", "b8c6"];
+        let proposed = [&prefix[..], &["c2c3"]].concat();
+        let old_line = [&prefix[..], &["b1c3", "g8f6", "f1b5"]].concat();
+        let other_line = [&prefix[..], &["b1c3", "e7e6", "d2d4"]].concat();
+        let save = |name: &str, moves: &[&str], book: Option<&str>| {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: name.into(), color: "white".into(), start_at: 0,
+                route: chess::Route { fen: "".into(), moves: moves.iter().map(ToString::to_string).collect() },
+            }, book)
+        };
+        let book = save("Nc3 and Nf6", &old_line, None)?;
+        save("Nc3 and e6", &other_line, Some(&book))?;
+        let d6 = ["e2e4", "c7c5", "g1f3", "d7d6", "d2d4"];
+        save("d6 survives", &d6, Some(&book))?;
+        let paging_root = [&prefix[..], &["b1c3", "d7d6", "f1b5"]].concat();
+        let paging_book = save("Paging book", &paging_root, None)?;
+        assert_ne!(paging_book, book);
+        let earlier_conflict = save("Another root", &["d2d4", "d7d5", "c2c4"], None)?;
+        let black_book = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Black against the Sicilian".into(),
+            color: "black".into(),
+            start_at: 0,
+            route: chess::Route { fen: "".into(), moves: old_line.iter().map(ToString::to_string).collect() },
+        }, None)?;
+        // More than one page's worth of public and protected continuations.
+        for common in [&old_line[..5], &d6[..]] {
+            let route = chess::Route { fen: "".into(), moves: common.iter().map(ToString::to_string).collect() };
+            let board = chess::board_at(&route, route.moves.len())?;
+            let replies = chess::legal(&board);
+            assert!(replies.len() > 20);
+            for reply in replies {
+                let mut route = route.clone();
+                route.moves.push(reply);
+                let board = chess::board_at(&route, route.moves.len())?;
+                let next = if route.moves[5] == "d7d6" && common == &old_line[..5] {
+                    "f1b5".into()
+                } else {
+                    let Some(next) = chess::legal(&board).into_iter().next() else { continue };
+                    next
+                };
+                route.moves.push(next);
+                if route.moves.iter().map(String::as_str).eq(paging_root.iter().copied()) {
+                    continue;
+                }
+                let moves: Vec<_> = route.moves.iter().map(String::as_str).collect();
+                save("Paged continuation", &moves, Some(&paging_book))?;
+            }
+        }
+        let root = Arc::new(Runtime::new(database.clone(), writer::Writer::start(db, None)?, None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(axum::serve(listener, router(directory.path(), port, root)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+            let post = async |path: &str, body: &Value| -> Result<Value> {
+                Ok(client.post(format!("http://127.0.0.1:{port}/api/openings/{path}"))
+                    .json(body).send().await?.error_for_status()?.json().await?)
+            };
+            let check = json!({"dataset":dataset,"moves":proposed,"start_at":4,
+                "book":{"id":book,"color":"white"}});
+            let selected = json!({"id":book,"color":"white"});
+            let paged = json!({"id":paging_book,"color":"white"});
+            let browse = async |moves: &[&str], selected: &Value| {
+                post("browse", &json!({"dataset":dataset,"moves":moves,"book":selected})).await
+            };
+            assert_eq!(browse(&prefix, &selected).await?["books"][0]["next"], json!(["b1c3"]));
+            assert_eq!(post("browse/anchor", &json!({"dataset":dataset,"moves":&old_line[..5],"book":selected})).await?["kind"], "covered");
+            let before_page = browse(&prefix, &paged).await?;
+            let stale_cursor = &before_page["books"][0]["more_lines"];
+            assert!(stale_cursor["path"].as_str().is_some_and(|path| path.contains("b1c3")));
+            let before_mixed = browse(&prefix[..3], &paged).await?;
+            let mixed = post("browse", &json!({
+                "dataset":dataset,"moves":&prefix[..3],"book":paged,
+                "line_after":before_mixed["books"][0]["more_lines"],
+                "disclosure_basis":before_mixed["disclosure_basis"],
+            })).await?;
+            let still_public_cursor = &mixed["books"][0]["more_lines"];
+            assert!(still_public_cursor["path"].as_str().is_some_and(|path| path.contains("d7d6")));
+            assert_eq!(mixed["disclosure_basis"], before_mixed["disclosure_basis"]);
+            let conflict = post("browse/conflict", &check).await?;
+            assert_eq!(conflict["saved"], "b1c3");
+            assert_eq!(conflict["proposed"], "c2c3");
+            let witness = &conflict["witness"];
+            assert_eq!(witness["route"]["moves"], json!(&old_line[..5]));
+            let edit = json!({"dataset":dataset,"line_id":witness["line_id"],"revision":witness["revision"],
+                "ply":witness["ply"],"movement":"c2c3","request":"80101c99-a004-48b3-8063-60d14daf1a01"});
+            let ready = post("edit/preview", &edit).await?;
+            assert_eq!(ready["kind"], "ready");
+            let affected = ready["affected"].as_array().unwrap();
+            assert_eq!(affected.len(), 2);
+            for (name, route) in [("Nc3 and Nf6", &old_line), ("Nc3 and e6", &other_line)] {
+                let line = affected.iter().find(|line| line["name"] == name).unwrap();
+                assert_eq!(line["route"]["moves"], json!(route));
+                assert_eq!(line["keep"], 4);
+            }
+            let mut fixture = Database::open(&database)?;
+            let tx = fixture.transaction()?;
+            let route = chess::Route {
+                fen: "".into(), moves: prefix.iter().map(ToString::to_string).collect(),
+            };
+            let blind_route = chess::Route {
+                fen: chess::fen(&chess::board_at(&route, prefix.len())?),
+                moves: vec!["b1c3".into()],
+            };
+            let puzzle = catalog::apply_authored_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+                name: "Blind fixture", route: &blind_route, answers: &blind_route.moves, source: None,
+            })?, None)?;
+            tactic_capture::bind_solution(&tx, &puzzle)?;
+            study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+            tx.commit()?;
+            let hidden_check = json!({"kind":"withheld"});
+            for selection in [&selected, &Value::Null] {
+                let at_reply = browse(&prefix, selection).await?;
+                assert_eq!(at_reply["replies_withheld"], true);
+                assert_eq!(browse(&old_line[..5], selection).await?, at_reply);
+                assert_eq!(browse(&proposed, selection).await?, at_reply);
+                for row in at_reply["books"].as_array().unwrap() {
+                    assert_eq!(row["next"], json!([]));
+                    assert_eq!(row["lines"], json!([]));
+                    assert!(row["more_lines"].is_null());
+                }
+            }
+            for guess in [&old_line[..5], &proposed[..]] {
+                assert_eq!(post("browse/anchor",
+                    &json!({"dataset":dataset,"moves":guess,"book":selected})).await?, hidden_check);
+            }
+            assert_eq!(post("browse",
+                &json!({"dataset":dataset,"moves":prefix,"book":paged,"line_after":stale_cursor,
+                    "disclosure_basis":before_page["disclosure_basis"]})).await?,
+                json!({"kind":"changed"}));
+            let public_page = browse(&prefix[..3], &paged).await?;
+            assert_eq!(public_page["replies_withheld"], false);
+            assert_ne!(public_page["disclosure_basis"], mixed["disclosure_basis"]);
+            assert_eq!(post("browse", &json!({
+                "dataset":dataset,"moves":&prefix[..3],"book":paged,"line_after":still_public_cursor,
+                "disclosure_basis":mixed["disclosure_basis"],
+            })).await?, json!({"kind":"changed"}), "a public cursor cannot extend older protected pages");
+            assert_eq!(post("browse", &json!({
+                "dataset":dataset,"moves":&prefix[..3],"after":paged,
+                "disclosure_basis":mixed["disclosure_basis"],
+            })).await?, json!({"kind":"changed"}), "all-repertoires paging also requires the current basis");
+            assert!(public_page["books"][0]["next"].as_array().unwrap().contains(&json!("d7d6")));
+            let public_lines = public_page["books"][0]["lines"].as_array().unwrap();
+            assert_eq!(public_lines.len(), 20);
+            let cursor = &public_page["books"][0]["more_lines"];
+            assert!(cursor["path"].as_str().is_some_and(|path| path.contains("d7d6")));
+            let second = post("browse",
+                &json!({"dataset":dataset,"moves":&prefix[..3],"book":paged,"line_after":cursor,
+                    "disclosure_basis":public_page["disclosure_basis"]})).await?;
+            assert_eq!(second["disclosure_basis"], public_page["disclosure_basis"]);
+            let more = second["books"][0]["lines"].as_array().unwrap();
+            assert!(!more.is_empty());
+            for line in public_lines.iter().chain(more) {
+                assert_eq!(line["moves"][3], "d7d6");
+                assert!(line["moves"].as_array().unwrap().iter().all(|movement| movement != "b1c3"));
+            }
+            assert_eq!(post("browse/conflict", &check).await?, hidden_check);
+            let mut matching = check;
+            matching["moves"] = json!(&old_line[..5]);
+            assert_eq!(post("browse/conflict", &matching).await?, hidden_check);
+            for proposal in [&old_line[..5], &proposed[..]] {
+                for (id, color, start_at) in [
+                    (&book, "white", proposal.len()),
+                    (&black_book, "black", 0),
+                    (&earlier_conflict, "white", 0),
+                ] {
+                    assert_eq!(post("browse/conflict", &json!({
+                        "dataset":dataset,"moves":proposal,"start_at":start_at,
+                        "book":{"id":id,"color":color},
+                    })).await?, hidden_check, "protected routes have the same response before comparison");
+                }
+            }
+            assert_eq!(post("browse/conflict", &json!({
+                "dataset":dataset,"moves":d6,"start_at":0,"book":selected,
+            })).await?, json!({"kind":"clear"}));
+            let protected = post("edit/preview", &edit).await?;
+            assert_eq!(protected, json!({"kind":"blind"}),
+                "a withheld preview cannot provide a verifier for the saved answer");
+            let mut matching_edit = edit;
+            matching_edit["movement"] = json!("b1c3");
+            assert_eq!(post("edit/preview", &matching_edit).await?, protected);
+            assert_eq!(db::dataset(&fixture)?, dataset);
             Ok(())
         }.await;
         server.abort();
@@ -6143,6 +6352,7 @@ mod preview_tests {
         }))?;
         let delivery = tokio::spawn(gap_edit::preview(
             database.clone(), app.test_content_slots(), shutdown.clone(), request,
+            study_disclosure::withheld_opening_positions,
         ));
         tokio::time::timeout(Duration::from_secs(2), preparing).await??;
         shutdown.send_replace(true);

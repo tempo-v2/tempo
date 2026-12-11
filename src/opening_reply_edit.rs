@@ -1,13 +1,15 @@
 //! Prepare one explicit replacement of a repertoire's canonical learner reply.
 //! The planner reads a coherent authored snapshot; publication owns all writes.
-use crate::{catalog, chess, db, opening_catalog, opening_edit::Rejected, opening_replacement};
+use crate::{
+    catalog, chess, db, opening_catalog,
+    opening_replacement::{self, EditRejected as Rejected},
+};
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const MAX_LINES: usize = 2_000;
 const MAX_ROUTE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PLIES: usize = 100_000;
 const MAX_CONTEXT_WORK: usize = 8_000_000;
@@ -37,6 +39,7 @@ pub struct ReplyEditPlan {
     pub old_version: String,
     pub destination: Option<ReplacementReply>,
     pub impact: Vec<RemovedContinuation>,
+    pub(crate) affected_positions: BTreeSet<String>,
     pub live_lines: Vec<String>,
     pub(crate) rewritten: Vec<(String, catalog::OpeningPlan)>,
     pub live_cards: Vec<String>,
@@ -86,7 +89,8 @@ pub(crate) fn preview_removal(
     input: RemoveQuery,
     stopped: &dyn Fn() -> bool,
 ) -> Result<RemovalPreview> {
-    let plan = prepare_removal(db, &input.dataset, &input.card, &|| {
+    let selected = removal_selection(db, &input.dataset, &input.card)?;
+    let plan = prepare_change(db, selected.repertoire, selected.color, selected.reply, None, &|| {
         ensure!(!stopped(), crate::optional_read::Unavailable);
         Ok(())
     })?;
@@ -146,25 +150,36 @@ impl RemoveReply {
         ])
     }
 
-    pub(crate) fn prepare(
+    pub(crate) fn selection(&self, db: &Connection) -> Result<RemovalSelection> {
+        self.validate()?;
+        removal_selection(db, &self.dataset, &self.card)
+    }
+
+    pub(crate) fn prepare_selected(
         &self,
         db: &Connection,
+        selected: RemovalSelection,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<ReplyEditPlan> {
-        self.validate()?;
-        let tx = db.unchecked_transaction()?;
-        let plan = prepare_removal(&tx, &self.dataset, &self.card, check)?;
+        let plan = prepare_change(db, selected.repertoire, selected.color, selected.reply, None, check)?;
         ensure!(removal_basis(&plan) == self.preview, Rejected::Stale);
         Ok(plan)
     }
 }
 
-fn prepare_removal(
-    db: &Connection,
-    dataset: &str,
-    card: &str,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<ReplyEditPlan> {
+pub(crate) struct RemovalSelection {
+    repertoire: String,
+    color: String,
+    reply: Reply,
+}
+
+impl RemovalSelection {
+    pub(crate) fn position(&self) -> &str {
+        &self.reply.position
+    }
+}
+
+fn removal_selection(db: &Connection, dataset: &str, card: &str) -> Result<RemovalSelection> {
     ensure!(
         dataset.len() <= 64 && is_token(card),
         Rejected::Invalid("Invalid opening card.".into())
@@ -178,7 +193,7 @@ fn prepare_removal(
     let movement = answers.into_iter().next().ok_or(Rejected::Stale)?;
     let old = Reply { position, movement };
     ensure!(old.card(&repertoire) == card, Rejected::Stale);
-    prepare_change(db, repertoire, color, old, None, check)
+    Ok(RemovalSelection { repertoire, color, reply: old })
 }
 
 struct SavedLine {
@@ -208,6 +223,13 @@ impl Reply {
 }
 
 type Support = BTreeMap<String, (usize, usize)>;
+
+pub(crate) struct ReplySelection {
+    repertoire: String,
+    color: String,
+    pub route: chess::Route,
+    start_at: usize,
+}
 
 impl ReplaceReply {
     pub fn command_id(&self) -> String {
@@ -247,21 +269,27 @@ impl ReplaceReply {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn prepare(
         &self,
         db: &Connection,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<ReplyEditPlan> {
-        self.validate()?;
         let tx = db.unchecked_transaction()?;
-        ensure!(db::dataset(&tx)? == self.dataset, Rejected::OtherDataset);
+        let selection = self.selection(&tx)?;
+        self.prepare_selected(&tx, selection, check)
+    }
+
+    pub(crate) fn selection(&self, tx: &Connection) -> Result<ReplySelection> {
+        self.validate()?;
+        ensure!(db::dataset(tx)? == self.dataset, Rejected::OtherDataset);
         let (repertoire, color, route, route_bytes, start_at) = tx
             .query_row(
                 "SELECT repertoire_id,color,
                         CASE WHEN octet_length(route)<=?2 THEN route END,
                         octet_length(route),start_at
                  FROM authored_openings WHERE id=?1",
-                (&self.line_id, MAX_ROUTE_BYTES),
+                (&self.line_id, catalog::MAX_PUBLISHED_ROUTE_BYTES),
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
@@ -275,56 +303,69 @@ impl ReplaceReply {
             .optional()?
             .ok_or(Rejected::Stale)?;
         let route_bytes = route_bytes.ok_or(catalog::RouteUnavailable)?;
-        ensure!(route_bytes <= MAX_ROUTE_BYTES, Rejected::OverBudget);
-        let revision = opening_replacement::revision(&tx, &repertoire)?;
+        ensure!(route_bytes <= catalog::MAX_PUBLISHED_ROUTE_BYTES, Rejected::OverBudget);
+        let revision = opening_replacement::revision(tx, &repertoire)?;
         ensure!(revision == self.revision, Rejected::Stale);
-        let selected: chess::Route = serde_json::from_str(&route.ok_or(catalog::RouteUnavailable)?)?;
-        let (old, new) = self.replies(&selected, start_at, &color)?;
-        let plan = prepare_change(
-            &tx,
-            repertoire,
-            color,
-            old,
-            Some((&self.line_id, new)),
-            check,
-        )?;
+        Ok(ReplySelection {
+            repertoire, color, start_at,
+            route: serde_json::from_str(&route.ok_or(catalog::RouteUnavailable)?)?,
+        })
+    }
+
+    pub(crate) fn prepare_selected(
+        &self,
+        tx: &Connection,
+        selection: ReplySelection,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<ReplyEditPlan> {
+        let (board, existing) = self.selected_reply(&selection)?;
+        let movement = chess::parse_move(&board, &self.movement)
+            .map(chess::uci)
+            .map_err(|_| Rejected::Invalid("Play a legal reply at this position.".into()))?;
+        ensure!(
+            movement == self.movement && movement != existing.movement,
+            Rejected::Invalid("Choose a different legal reply at this position.".into())
+        );
+        let proposed = Reply { position: existing.position.clone(), movement };
+        let plan = prepare_change(tx, selection.repertoire, selection.color, existing,
+            Some((&self.line_id, proposed)), check)?;
         if let Some(preview) = &self.preview {
             ensure!(self.preview_basis(&plan) == *preview, Rejected::Stale);
         }
         Ok(plan)
     }
 
-    fn replies(
+    fn selected_reply(
         &self,
-        route: &chess::Route,
-        start_at: usize,
-        color: &str,
-    ) -> Result<(Reply, Reply)> {
-        let Some(original) = route.moves.get(self.ply).filter(|_| self.ply >= start_at) else {
+        selection: &ReplySelection,
+    ) -> Result<(pgn_reader::shakmaty::Chess, Reply)> {
+        let Some(original) = selection.route.moves.get(self.ply).filter(|_| self.ply >= selection.start_at) else {
             return Err(Rejected::Invalid("Choose a saved learner move to replace.".into()).into());
         };
-        let board = chess::board_at(route, self.ply)?;
+        let board = chess::board_at(&selection.route, self.ply)?;
         ensure!(
-            chess::color_name(board.turn()) == color,
+            chess::color_name(board.turn()) == selection.color,
             Rejected::Invalid("Choose a saved learner move to replace.".into())
         );
-        let movement = chess::parse_move(&board, &self.movement)
-            .map(chess::uci)
-            .map_err(|_| Rejected::Invalid("Play a legal reply at this position.".into()))?;
-        let original = chess::uci(chess::parse_move(&board, original)?);
-        ensure!(
-            movement == self.movement && movement != original,
-            Rejected::Invalid("Choose a different legal reply at this position.".into())
-        );
-        let position = chess::position_id(&board);
-        Ok((
-            Reply {
-                position: position.clone(),
-                movement: original,
-            },
-            Reply { position, movement },
-        ))
+        let existing = Reply {
+            position: chess::position_id(&board),
+            movement: chess::uci(chess::parse_move(&board, original)?),
+        };
+        Ok((board, existing))
     }
+}
+
+fn current_reply_version(tx: &Connection, repertoire: &str, reply: &Reply) -> Result<(String, String)> {
+    let card = reply.card(repertoire);
+    let current = catalog::current_opening_reply(tx, repertoire, &reply.position)?;
+    ensure!(current.is_some_and(|active| !active.quarantined && active.id == card), Rejected::Stale);
+    let (epoch, answer): (i64, String) = tx.query_row(
+        "SELECT r.epoch,c.answer_version FROM current_opening_catalog_reply r
+         JOIN cards c ON c.id=r.card WHERE r.card=?1",
+        [&card],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((card, crate::card_revision::opening_version(epoch, &answer)))
 }
 
 fn prepare_change(
@@ -338,23 +379,12 @@ fn prepare_change(
     let revision = opening_replacement::revision(tx, &repertoire)?;
     let reply_revision = opening_catalog::reply_revision(tx, &repertoire)?;
     let head = opening_catalog::head(tx, &repertoire, &color)?;
-    let old_card = old.card(&repertoire);
-    let current = catalog::current_opening_reply(tx, &repertoire, &old.position)?;
-    ensure!(
-        current.is_some_and(|reply| !reply.quarantined && reply.id == old_card),
-        Rejected::Stale
-    );
-    let (epoch, answer): (i64, String) = tx.query_row(
-        "SELECT r.epoch,c.answer_version FROM current_opening_catalog_reply r
-         JOIN cards c ON c.id=r.card WHERE r.card=?1",
-        [&old_card],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let old_version = crate::card_revision::opening_version(epoch, &answer);
+    let (old_card, old_version) = current_reply_version(tx, &repertoire, &old)?;
     let new_card = replacement
         .as_ref()
         .map(|(_, reply)| reply.card(&repertoire));
     let mut impact = Vec::new();
+    let mut affected_positions = BTreeSet::new();
     let mut live_lines = Vec::new();
     let mut rewritten = BTreeMap::new();
     let mut removed_support = BTreeSet::new();
@@ -363,35 +393,38 @@ fn prepare_change(
     let mut selected_line = None;
     for mut line in saved_lines(tx, &repertoire, &color, check)? {
         let mut replies = Vec::new();
+        let mut route_positions = Vec::new();
         let mut cut = None;
         chess::visit_route(&line.route, |ply, board, movement| {
             check()?;
+            let position = chess::position_id(board);
             if chess::color_name(board.turn()) == color {
-                let position = chess::position_id(board);
                 let movement = chess::uci(movement);
                 if cut.is_none() && old.occurs(&position, &movement) {
                     cut = Some(ply);
                 }
                 if ply >= line.start_at {
-                    replies.push((Reply { position, movement }.card(&repertoire), ply));
+                    replies.push((Reply { position: position.clone(), movement }.card(&repertoire), ply));
                 }
             }
+            route_positions.push(position);
             Ok(())
         })?;
         if let Some(ply) = cut {
+            affected_positions.extend(route_positions);
             removed_support.extend(replies.iter().map(|(card, _)| card.clone()));
             replies.retain(|(_, reply_ply)| *reply_ply < ply);
             let selected = replacement.as_ref().is_some_and(|(id, _)| *id == line.id);
-            if replacement.is_none() {
-                impact.push(RemovedContinuation {
-                    name: line.name.clone(),
-                    route: line.route.clone(),
-                    keep: (!replies.is_empty()).then_some(ply),
-                });
-                if replies.is_empty() {
-                    continue;
-                }
-            } else if ply < line.start_at && !selected {
+            let archived = match replacement {
+                None => replies.is_empty(),
+                Some(_) => ply < line.start_at && !selected,
+            };
+            impact.push(RemovedContinuation {
+                name: line.name.clone(),
+                route: line.route.clone(),
+                keep: (!archived).then_some(ply),
+            });
+            if archived {
                 continue;
             }
             line.start_at = line.start_at.min(ply);
@@ -518,6 +551,7 @@ fn prepare_change(
         old_version,
         destination: selected_line,
         impact,
+        affected_positions,
         live_lines,
         rewritten: rewritten.into_iter().collect(),
         live_cards,
@@ -536,7 +570,7 @@ fn saved_lines(
         "SELECT id,name,octet_length(route),start_at FROM authored_openings
          WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT ?3",
     )?;
-    let mut rows = statement.query((repertoire, color, MAX_LINES + 1))?;
+    let mut rows = statement.query((repertoire, color, catalog::MAX_PUBLISHED_ROUTE_SCAN + 1))?;
     let mut payload = db.prepare_cached(
         "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
          FROM authored_openings WHERE id=?1",
@@ -547,7 +581,7 @@ fn saved_lines(
     let mut context_work = 0;
     while let Some(row) = rows.next()? {
         check()?;
-        ensure!(lines.len() < MAX_LINES, Rejected::OverBudget);
+        ensure!(lines.len() < catalog::MAX_PUBLISHED_ROUTE_SCAN, Rejected::OverBudget);
         let id: String = row.get(0)?;
         let size = row.get::<_, Option<usize>>(2)?.ok_or(catalog::RouteUnavailable)?;
         ensure!(size <= remaining_bytes, Rejected::OverBudget);

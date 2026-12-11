@@ -25,7 +25,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   const departedMoves = ["e2e4", "e7e5", "g1f3"];
   const departedSan = ["1. e4", "1… e5", "2. Nf3"];
 
-  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine } of [
+  for (const { label, edit, dataset, moves, san, selected, failedCheck, next, matched = 2, addPlayedLine, enterAtMatch, repliesWithheld, savedTape, tapeBasis, appendBasis, tapeFailure, profileSwitch } of [
     { label: "played move wins over matching storage", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], selected: false },
     { label: "starting over counts as an edit", edit: "reset", dataset: "A", moves: [], san: [], selected: false },
     { label: "idle board resumes matching storage", dataset: "A", moves: ["e2e4"], san: ["1. e4"], selected: true },
@@ -33,6 +33,22 @@ test("mounted Openings plays while profile confirmation is pending and restores 
     { label: "profile failure and retry preserve local moves", edit: "play", dataset: "A", moves: ["a2a3"], san: ["1. a3"], failedCheck: true },
     { label: "a learner move after the saved line ends is a neutral departure", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: [] },
     { label: "a differing saved learner reply remains a missed move", dataset: "A", moves: departedMoves, san: departedSan, selected: true, next: ["f1c4"] },
+    { label: "protected book results preserve board input and hide claimed departures and authoring", dataset: "A",
+      moves: departedMoves, san: departedSan, selected: true, next: [], repliesWithheld: true },
+    { label: "a mounted saved example disappears when Study becomes active while hidden", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], savedTape: true },
+    { label: "a changed disclosure basis clears older Browse pages before a fresh lookup", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], appendBasis: true },
+    { label: "a changed disclosure basis releases a saved tape before it can show a later reply", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], tapeBasis: true },
+    { label: "an unavailable current book lookup retires the saved tape and preserves local analysis", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], tapeFailure: "transport" },
+    { label: "a malformed current book page retires the saved tape", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], tapeFailure: "malformed" },
+    { label: "the mounted repertoire menu drops names from a replaced profile", dataset: "A",
+      moves: departedMoves.slice(0, 2), san: departedSan.slice(0, 2), selected: true, next: [], profileSwitch: true },
+    { label: "a matching White repertoire opens the exact edit position", dataset: "A", moves: caroMoves.slice(0, 4),
+      san: caroSan.slice(0, 4), selected: false, next: ["b1c3"], matched: 4, enterAtMatch: true },
     { label: "an uncovered repertoire does not offer a played continuation", dataset: "A", moves: caroMoves, san: caroSan,
       selected: true, next: [], matched: null, addPlayedLine: false },
     { label: "an opponent's departure without a played learner reply cannot be added", dataset: "A",
@@ -43,11 +59,14 @@ test("mounted Openings plays while profile confirmation is pending and restores 
     await t.test(label, async t => {
       const { window, document } = parseHTML("<html><body><main></main></body></html>");
       window.matchMedia = () => ({ matches: true });
+      let hidden = false;
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
       const storageKey = "tempo-opening-browser";
       const savedBook = { id: "old-repertoire", color: "white", example_line: "Saved opening" };
       const savedMoves = next ? moves : ["e2e4"];
       const values = new Map([[storageKey, JSON.stringify({ dataset: "A", game: savedMoves, gamePly: savedMoves.length,
-        selected: savedBook, sources: { stockfish: false, similar: false, maia: false } })]]);
+        analysis: repliesWithheld ? { moves: ["e2e4", "e7e5", "f1c4"], ply: 3, sourceLine: { id: "cached-saved-line" } } : null,
+        selected: enterAtMatch ? null : savedBook })]]);
       const reads = [];
       const writes = [];
       const globals = {
@@ -68,12 +87,41 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const requests = [];
       let confirmProfile;
       const bookReads = [];
+      let studyActive = Boolean(repliesWithheld);
+      let bookFailure = null;
+      const switchedBook = { id: "new-repertoire", color: "white", example_line: "New profile opening" };
+      const savedLines = savedTape || tapeBasis || appendBasis || tapeFailure ? [{
+        id: "disclosed-line", name: "Disclosed saved example", moves: [...departedMoves, "b8c6"],
+      }] : [];
       t.mock.method(globalThis, "fetch", (path, request) => {
         requests.push(path);
         if (path === "/api/context") return new Promise(resolve => { confirmProfile = resolve; });
         if (path === "/api/openings/browse") {
-          bookReads.push(JSON.parse(request.body));
-          return Promise.resolve(Response.json({ kind: "page", books: next ? [{ repertoire: savedBook, matched, next, lines: [] }] : [] }));
+          const input = JSON.parse(request.body);
+          bookReads.push(input);
+          if (bookFailure === "transport") {
+            return Response.json({ error: "Book lookup unavailable." }, { status: 502 });
+          }
+          if (bookFailure === "malformed") {
+            return Response.json({ kind: "page", disclosure_basis: "before-study", books: {} });
+          }
+          const lineAfter = input.line_after;
+          let lines = studyActive ? [] : savedLines;
+          if (appendBasis && lineAfter) {
+            lines = [{ id: "public", name: "Still public example", moves: departedMoves }];
+          }
+          return Promise.resolve(Response.json({
+            kind: "page", disclosure_basis: studyActive ? "after-study" : "before-study",
+            replies_withheld: studyActive && !appendBasis && !tapeBasis,
+            books: next ? [{ repertoire: input.dataset === "B" ? switchedBook : savedBook, matched, next, lines,
+              more_lines: appendBasis && !studyActive ? { path: "public-cursor", id: "public", revision: 1 } : null }] : [],
+          }));
+        }
+        if (String(path).startsWith("https://explorer.lichess.org/masters?")) return Response.json({ moves: [] });
+        if (path === "/api/openings/explorer") return Response.json({ kind: "needs_token" });
+        if (path === "/api/openings/maia") return Response.json({ kind: "unavailable" });
+        if (path === "/api/openings/engine-moves" || path === "/api/openings/similar-moves") {
+          return Response.json({ status: "unavailable" });
         }
         assert.fail("Unexpected request " + path);
       });
@@ -89,8 +137,9 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         assert.equal(bookReads.length, count);
       }
       const drafts = [];
+      const coverageStarts = [];
       try {
-        await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} }, onDraft: draft => drafts.push(draft) })));
+        await act(async () => root.render(createElement(OpeningBrowser, { sounds: { cancel() {}, play() {} }, onDraft: draft => drafts.push(draft), onCoverage: start => coverageStarts.push(start) })));
         assert.equal(board()?.getAttribute("aria-disabled"), "false", "board can play before profile confirmation");
         assert.deepEqual(played(), []);
         assert.equal(document.querySelector('[aria-label="Repertoire"]').options.length, 1);
@@ -134,7 +183,107 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         assert.deepEqual(requests, failedCheck
           ? ["/api/context", "/api/context", "/api/openings/browse"]
           : ["/api/context", "/api/openings/browse"]);
-        if (addPlayedLine !== undefined) {
+        if (repliesWithheld) {
+          assert.equal(persisted.analysis, null, "a previously viewed server example needs a fresh disclosed read");
+          assert.deepEqual(played(), departedSan, "the user's own board remains available");
+          assert.match(document.body.textContent, /Saved replies are hidden during your active Study exercise/);
+          assert.doesNotMatch(document.body.textContent, /Book ends here|First move out of book/);
+          assert.equal(button("Add played line through 2. Nf3"), undefined);
+          await act(async () => click("Analyze position"));
+          assert.equal(button("Add to repertoire"), undefined);
+          assert.equal(button("Check coverage from here"), undefined);
+          assert.equal(board().getAttribute("aria-disabled"), "false", "local exploration stays available");
+          assert.deepEqual(drafts, []);
+        } else if (savedTape) {
+          await act(async () => click("Disclosed saved example"));
+          assert.ok(button("2… Nc6"), "the fresh example displays the saved continuation");
+          assert.equal(JSON.parse(values.get(storageKey)).analysis, null, "saved examples do not become session board moves");
+          hidden = true;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          assert.equal(button("2… Nc6"), undefined, "the mounted tape is concealed on hide");
+          assert.deepEqual(played(), san, "locally entered moves remain on the board");
+          studyActive = true;
+          hidden = false;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          assert.equal(button("Disclosed saved example"), undefined, "old results are not shown while refreshing");
+          await act(async () => confirmProfile(Response.json({ dataset })));
+          await waitForBook(2);
+          assert.match(document.body.textContent, /Saved replies are hidden during your active Study exercise/);
+          assert.equal(button("2… Nc6"), undefined);
+          assert.deepEqual(played(), san);
+        } else if (appendBasis) {
+          assert.ok(button("Disclosed saved example"));
+          await act(async () => click("More saved lines"));
+          await waitForBook(2);
+          assert.ok(button("Disclosed saved example"));
+          assert.ok(button("Still public example"), "an equal basis can extend the existing projection");
+          studyActive = true;
+          await act(async () => click("More saved lines"));
+          await waitForBook(3);
+          assert.equal(bookReads[2].disclosure_basis, "before-study");
+          assert.equal(button("Disclosed saved example"), undefined);
+          assert.equal(button("Still public example"), undefined, "mismatch does not publish any part of that window");
+          await waitForBook(4);
+          assert.equal(bookReads[3].line_after, undefined, "a fresh lookup starts at the first page");
+          assert.deepEqual(played(), san);
+        } else if (tapeBasis) {
+          await act(async () => click("Disclosed saved example"));
+          assert.ok(button("2… Nc6"));
+          studyActive = true;
+          await act(async () => click("2. Nf3"));
+          await waitForBook(2);
+          assert.equal(button("2… Nc6"), undefined);
+          assert.deepEqual(played(), san);
+        } else if (tapeFailure) {
+          await act(async () => click("Disclosed saved example"));
+          assert.ok(button("2… Nc6"));
+          bookFailure = tapeFailure;
+          await act(async () => click("2. Nf3"));
+          await waitForBook(2);
+          assert.equal(Boolean(button("2… Nc6")), false, "an unverified book lookup retires the saved tape");
+          assert.deepEqual(played(), san, "entered moves survive a failed book lookup");
+          await waitForBook(3);
+          assert.match(document.querySelector('[role="alert"]').textContent,
+            tapeFailure === "malformed" ? /saved lines could not be verified/ : /Book lookup unavailable/);
+          await act(async () => click("Analyze position"));
+          await act(async () => click("1. e4"));
+          await waitForBook(4);
+          assert.ok(button("Back to game"), "a failed book lookup preserves user-entered analysis");
+        } else if (profileSwitch) {
+          const choices = () => document.querySelector('[aria-label="Repertoire"]').textContent;
+          assert.match(choices(), /Saved opening/);
+          hidden = true;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          hidden = false;
+          await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+          assert.doesNotMatch(choices(), /Saved opening/, "pending profile verification cannot display the old repertoire name");
+          assert.deepEqual(played(), san, "profile verification preserves the locally entered board");
+          await act(async () => confirmProfile(Response.json({ error: "Profile check unavailable." }, { status: 500 })));
+          assert.doesNotMatch(choices(), /Saved opening/, "unconfirmed context cannot display a cached repertoire name");
+          await act(async () => click("Retry profile"));
+          await act(async () => confirmProfile(Response.json({ dataset: "B" })));
+          await waitForBook(2);
+          assert.match(choices(), /New profile opening/);
+          assert.doesNotMatch(choices(), /Saved opening/, "the replacement profile has only its own repertoire names");
+        } else if (enterAtMatch) {
+          await act(async () => click("Edit Saved opening at this position"));
+          await waitForBook(2);
+          assert.deepEqual(bookReads[1], { dataset, moves, book: { id: savedBook.id, color: savedBook.color } });
+          assert.match(document.body.textContent, /1 saved continuation · Nc3/);
+          await act(async () => click("Replace Nc3 and its variations"));
+          assert.match(document.body.textContent, /Choose the new reply from Move analysis/);
+          await act(async () => click("Check coverage from here"));
+          const [start] = coverageStarts;
+          assert.deepEqual(start, { dataset, book: { id: savedBook.id, color: savedBook.color },
+            route: { fen: new Chess().fen(), moves } });
+          const exportLink = [...document.querySelectorAll("a")].find(link => link.textContent === "Analyze on Lichess");
+          const lichessRoute = new Chess();
+          lichessRoute.loadPgn(decodeURIComponent(new URL(exportLink.href).pathname.split("/pgn/")[1]));
+          assert.deepEqual(lichessRoute.history(), ["e4", "c6", "d4", "d5"]);
+          assert.equal(new URL(exportLink.href).searchParams.get("color"), "white");
+          assert.deepEqual(requests.filter(path => path === "/api/context" || path === "/api/openings/browse"),
+            ["/api/context", "/api/openings/browse", "/api/openings/browse"]);
+        } else if (addPlayedLine !== undefined) {
           const playedLineActions = [...document.querySelectorAll("button")]
             .filter(element => element.textContent.startsWith("Add played line"));
           assert.equal(playedLineActions.length, Number(addPlayedLine));
@@ -144,6 +293,11 @@ test("mounted Openings plays while profile confirmation is pending and restores 
             assert.deepEqual(drafts[0].moves, caroMoves);
             assert.equal(drafts[0].start_at, 10, "the anchor includes the opponent's departure");
             assert.equal(drafts[0].possibleReplacement, false);
+          } else if (matched === null) {
+            await act(async () => click("Analyze position"));
+            await act(async () => click("Add to repertoire"));
+            assert.deepEqual(drafts[0].moves, moves, "analysis can still add a standard-start line to this repertoire");
+            assert.equal(drafts[0].start_at, 0);
           }
         } else if (next) {
           const hasSavedReply = next.length > 0;
@@ -155,7 +309,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           await act(async () => click("Try your game move · Nf3"));
           await waitForBook(3);
           assert.deepEqual(bookReads[2].moves, moves);
-          await act(async () => click(hasSavedReply ? "Save line and review reply replacement" : "Add to repertoire"));
+          await act(async () => click(hasSavedReply ? "Replace Bc4 with Nf3" : "Add to repertoire"));
           assert.equal(drafts.length, 1);
           assert.deepEqual(drafts[0].moves, moves);
           assert.equal(drafts[0].start_at, 2);
@@ -264,9 +418,23 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   const renameReads = [];
   let switchAfterRename = false;
   let foreignSavedLinePage = false;
+  let withheldSavedLinePage = false;
+  let savedLineBasis = "first disclosure";
+  let changedSavedLinePage = false;
+  let unavailableSavedLinePage = false;
+  let libraryHidden = false;
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => libraryHidden });
   let replacementCase;
   let resolveReplacement;
   let manualGame;
+  let browseHandoff;
+  const sicilianEntry = ["e2e4", "c7c5", "g1f3", "b8c6"];
+  const nearbySicilian = { card: "c".repeat(64), version: "opening:1:similar" };
+  const acceptedSicilian = [...sicilianEntry, "c2c3"];
+  let acceptedStartMode = false;
+  const savedStartReads = [];
+  const savedStartSources = [];
+
   let holdConflictRead = false;
   let releaseConflictRead;
   let conflictSignal;
@@ -280,13 +448,36 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   const staleFeedback = () => Response.json({ code: "stale_dataset", error: "Dataset changed." }, { status: 409 });
   t.mock.method(globalThis, "fetch", async (path, request) => {
     const url = new URL(path, "http://tempo.test");
+    if (acceptedStartMode && (url.hostname === "explorer.lichess.org" ||
+        /\/openings\/(engine-moves|similar-moves|maia|explorer)$/.test(url.pathname))) {
+      savedStartSources.push(url.pathname);
+    }
+    if (url.hostname === "explorer.lichess.org") return Response.json({ moves: [] });
     switch (url.pathname) {
       case "/api/context": return holdContext
-        ? new Promise(resolve => { confirmContext = () => resolve(Response.json({ dataset })); })
+        ? new Promise(resolve => { confirmContext = (response = Response.json({ dataset })) => resolve(response); })
         : Response.json({ dataset });
-      case "/api/openings/browse": return Response.json({ kind: "page", books: manualGame
-        ? [{ repertoire: { id: "saved", color: "white", example_line: "A repertoire" }, matched: 8, next: ["f1d3"], lines: [] }]
-        : [] });
+      case "/api/openings/browse": {
+        if (acceptedStartMode) {
+          const input = JSON.parse(request.body);
+          if (input.moves.join() === acceptedSicilian.join()) {
+            return new Promise(resolve => savedStartReads.push({ input, resolve }));
+          }
+        }
+        if (browseHandoff) {
+          const { moves } = JSON.parse(request.body);
+          const matched = moves[4] === "b1c3" ? 5 : Math.min(moves.length, 4);
+          return Response.json({ kind: "page", disclosure_basis: "constant", books: [{
+            repertoire: { id: "saved", color: "white", example_line: "Sicilian" }, matched,
+            next: matched === 4 ? ["b1c3"] : [],
+            lines: [{ id: "sicilian-example", name: "Saved Sicilian example", moves: [...sicilianEntry, "b1c3"] }],
+          }] });
+        }
+        return Response.json({ kind: "page", disclosure_basis: "constant", books: manualGame
+          ? [{ repertoire: { id: "saved", color: "white", example_line: "A repertoire" }, matched: 8, next: ["f1d3"], lines: [] }]
+          : [] });
+      }
+      case "/api/coverage/variants/saved/white": return Response.json({ dataset, variants: [] });
       case "/api/openings/browse/anchor":
         return holdAnchor ? new Promise(resolve => { resolveAnchor = resolve; }) : Response.json({ kind: "branch", start_at: 0 });
       case "/api/openings/browse/conflict": {
@@ -303,6 +494,11 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       case "/api/openings/edit/preview":
         return Response.json({ kind: "ready", basis: "a".repeat(64), affected: [] });
       case "/api/openings/edit": {
+        if (browseHandoff && url.searchParams.get("card") === nearbySicilian.card) {
+          return Response.json({ kind: "editable", dataset, id: "similar-sicilian", repertoire_id: "saved", color: "white",
+            name: "Similar Sicilian edit", ply: 4, start_at: 0, revision: 1,
+            route: { fen: gameRoute.fen, moves: [...sicilianEntry, "b1c3"] } });
+        }
         const command = JSON.parse(request.body);
         replacementRequests.push(command);
         if (replacementCase === "lost") throw new TypeError("Reply lost");
@@ -342,11 +538,24 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       case "/api/openings/repertoires/saved/white/lines": {
         const expected = url.searchParams.get("dataset");
         const after = url.searchParams.get("after");
-        savedLineReads.push({ expected, after });
+        const basis = url.searchParams.get("disclosure_basis");
+        savedLineReads.push({ expected, after, basis });
         if (expected !== dataset) return staleFeedback();
-        if (foreignSavedLinePage) return Response.json([{ dataset: "B", id: "foreign", name: "Foreign saved line" }]);
-        return Response.json(Array.from({ length: 100 }, (_, index) => ({ dataset, id: `line-${index}`,
-          name: `${dataset} saved line ${index}`, repertoire_id: "saved", color: "white", start_at: 0, route: gameRoute })));
+        if (foreignSavedLinePage) return Response.json({ kind: "page", disclosure_basis: savedLineBasis,
+          rows: [{ dataset: "B", id: "foreign", name: "Foreign saved line" }] });
+        if (changedSavedLinePage) return Response.json({ kind: "changed" });
+        if (unavailableSavedLinePage) return Response.json({ code: "bad_gateway",
+          error: "Saved lines are temporarily unavailable." }, { status: 502 });
+        if (withheldSavedLinePage) return Response.json({ code: "opening_answer_withheld",
+          error: "Finish the active Study exercise before viewing or saving these opening moves." }, { status: 409 });
+        const start = after ? Number(after.slice("line-".length)) + 1 : 0;
+        const rows = Array.from({ length: 100 }, (_, offset) => {
+          const number = start + offset;
+          return { dataset, id: `line-${number}`, name: `${dataset} saved line ${number}`,
+            repertoire_id: "saved", color: "white", start_at: 0, revision: 3,
+            route: acceptedStartMode ? { fen: gameRoute.fen, moves: [...sicilianEntry, "b1c3"] } : gameRoute };
+        });
+        return Response.json({ kind: "page", disclosure_basis: savedLineBasis, rows });
       }
       case "/api/openings/repertoires/saved/white": {
         if (request.method === "POST") {
@@ -372,10 +581,19 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         return Response.json({ status: "evaluated", depth: 8, lines: [first, ...roots.filter(move => move !== first)]
           .map((first_move, index) => ({ first_move, score: { kind: "centipawns", white: index ? -24 : 118 } })) });
       }
+      case "/api/openings/explorer": return Response.json({ kind: "needs_token" });
       case "/api/openings/maia": return Response.json({ kind: "unavailable" });
-      case "/api/openings/similar-moves":
-        similar.push(JSON.parse(request.body));
+      case "/api/openings/similar-moves": {
+        const input = JSON.parse(request.body);
+        similar.push(input);
+        if (browseHandoff && input.nearby) {
+          return Response.json({ status: "ranked", moves: [],
+            current: { card: "d".repeat(64), version: "opening:1:current" }, coverage: { first_move: "b1c3" },
+            nearby: [{ target: nearbySicilian, first_move: "b1c3", san: "Nc3", distance: 2,
+              example: { fen: input.fen, position_id: "similar-sicilian" } }] });
+        }
         return Response.json({ status: "dataset_changed" });
+      }
       case "/api/openings/patterns":
         if (request.method === "POST") return Response.json({ status: "preparing" });
         if (url.searchParams.has("pattern")) return Response.json({ dataset: "A", games_state: "ready", study_state: "ready",
@@ -512,6 +730,64 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(session.get(legacyKey), JSON.stringify(aDraft));
     assert.equal(local.get(journalKey), JSON.stringify(pending));
 
+    // A local board route can seed Coverage. A saved tape cannot cross either handoff.
+    await act(async () => root.unmount());
+    browseHandoff = true;
+    session.set("tempo-opening-browser", JSON.stringify({ dataset, game: sicilianEntry,
+      gamePly: sicilianEntry.length, selected: { id: "saved", color: "white", example_line: "Sicilian" } }));
+    await mount();
+    async function waitForHandoff(predicate, label) {
+      for (let tick = 0; tick < 60 && !predicate(); tick += 1) {
+        await act(() => new Promise(resolve => setTimeout(resolve, 10)));
+      }
+      assert.ok(predicate(), label);
+    }
+    await waitForHandoff(() => button("Edit repertoire at this position"), "entered route lookup");
+    await click("Edit repertoire at this position");
+    await click("Check coverage from here");
+    await waitForHandoff(() => button("Scan from board position"), "Coverage receives the entered route");
+    assert.match(document.body.textContent, /1\. e4 c5 2\. Nf3 Nc6 · white/);
+    await click("Browse");
+    await click("Back to game");
+    await waitForHandoff(() => button("Saved Sicilian example"), "saved example lookup");
+    await click("Saved Sicilian example");
+    await click("3. Nc3");
+    if (button("Check coverage from here")) await click("Check coverage from here");
+    assert.equal(Boolean(button("Scan from board position")), false, "a saved reply never opens the Coverage board");
+    assert.equal(Boolean(button("3. Nc3")), true, "the saved tape remains visible in the authorized Browse view");
+    await click("2… Nc6");
+    await click("Show all legal moves");
+    await click("c3");
+    assert.ok(button("3. c3"));
+    const parkedB = legacyKey + ":dataset:B";
+    const originalDraft = session.get(parkedB);
+    // The lookup for the departure must settle before judging the Library action.
+    await waitForHandoff(() => document.body.textContent.includes("This route has no saved continuation here."),
+      "the detached reply has a settled book lookup");
+    if (button("Replace Nc3 with c3")) await click("Replace Nc3 with c3");
+    assert.equal(session.get(parkedB), originalDraft, "a saved lead-in never becomes a parked Library draft");
+    assert.equal(document.querySelector("h1").textContent, "Browse openings");
+
+    await click("Back to game");
+    await waitForHandoff(() => button("Edit repertoire at this position"), "entered route lookup after replay");
+    await click("Edit repertoire at this position");
+    await click("Similar positions");
+    await waitForHandoff(() => button("Nc3 · Distance 2"), "the mounted nearby-position result");
+    await click("Nc3 · Distance 2");
+    await click("Edit similar reply");
+    await waitForHandoff(() => button("Back to comparison") && document.querySelector("textarea"), "the addressed edit is open");
+    holdContext = true;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(Boolean(button("Back to comparison")), false, "an unverified profile conceals the comparison editor");
+    await act(async () => confirmContext());
+    holdContext = false;
+    await waitForHandoff(() => document.querySelector('[aria-label="Move analysis"]'),
+      "same-profile Browse comparison unlocks after the editor scope is withdrawn");
+    assert.equal(document.querySelector('[aria-label="Interactive chessboard"]').closest("[inert]"), null);
+    browseHandoff = false;
     await act(async () => root.unmount());
     dataset = "A";
     await mount();
@@ -559,7 +835,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await act(async () => root.unmount());
     await mount();
     await click("Resume line draft");
-    assert.match(document.body.textContent, /Reply replaced\. Your continuation is ready to save\./);
+    assert.match(document.body.textContent, /Reply replaced\. Continue on the board/);
     assert.equal(Boolean(button("Resume reply replacement")), false);
     await submit("Save continuation");
     assert.equal(deliveries.at(-1).name, "Edited suffix");
@@ -573,10 +849,9 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Add line");
     await playA3();
     assert.match(document.body.textContent, /belongs to another Tempo profile/);
-    assert.match(document.body.textContent, /A repertoire/);
-    assert.doesNotMatch(document.body.textContent, /B repertoire/);
+    assert.doesNotMatch(document.body.textContent, /[AB] repertoire/);
     assert.equal(repertoireReads.length, readsBeforeSwitch, "foreign Library cannot query destination choices");
-    assert.equal(button("Find similar moves").disabled, true);
+    assert.equal(Boolean(button("Find similar moves")), false);
     assert.equal(Boolean(button("Build a line with Stockfish")), false);
     assert.equal(engineRequests.length, engineBeforeSwitch, "a foreign draft cannot query its position");
     assert.equal(button("Add line").disabled, true);
@@ -818,14 +1093,125 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await openLibrary();
     assert.deepEqual(repertoireReads.at(-1), { expected: "A", active: "A" });
     await click("Browse moves");
-    assert.deepEqual(savedLineReads, [{ expected: "A", after: null }]);
+    assert.deepEqual(savedLineReads, [{ expected: "A", after: null, basis: "" }]);
     assert.match(document.body.textContent, /A saved line 0/);
+    await click("Add a line");
+    await playA3();
+    assert.match(document.body.textContent, /1 continuation plies/);
+    const exactRenameKey = "tempo-repertoire-rename:A";
+    const exactRename = JSON.stringify({ id: "saved", color: "white", command: {
+      dataset: "A", request: "f".repeat(32), revision: 1, name: "Pending private book name",
+    } });
+    await act(async () => {
+      local.set(exactRenameKey, exactRename);
+      window.dispatchEvent(new window.Event("tempo-repertoire-rename"));
+    });
+    assert.match(document.body.textContent, /Pending private book name/);
+    holdContext = true;
+    const readsBeforeRecheck = savedLineReads.length;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.doesNotMatch(document.body.textContent, /A repertoire|A saved line 0|Pending private book name/,
+      "pending profile verification cannot present the old Library catalog");
+    assert.equal(savedLineReads.length, readsBeforeRecheck, "unverified context cannot refresh a stale catalog address");
+    assert.match(document.body.textContent, /1 continuation plies/, "the locally entered draft move remains");
+    await act(async () => confirmContext(Response.json({ error: "Library profile unavailable." }, { status: 502 })));
+    assert.match(document.body.textContent, /Library profile unavailable/);
+    assert.doesNotMatch(document.body.textContent, /A repertoire|A saved line 0|Pending private book name/);
+    assert.match(document.body.textContent, /1 continuation plies/, "the locally entered draft move remains");
+    assert.equal(local.get(exactRenameKey), exactRename, "failed verification preserves the exact command journal");
+    await click("Retry profile check");
+    await act(async () => confirmContext());
+    holdContext = false;
+    assert.match(document.body.textContent, /A saved line 0/, "same-profile verification refreshes the authorized lines");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null, basis: "" });
+    assert.match(document.body.textContent, /Pending private book name/);
+    assert.match(document.body.textContent, /1 continuation plies/, "the locally entered draft move remains");
+    assert.equal(local.get(exactRenameKey), exactRename);
+    await act(async () => {
+      local.delete(exactRenameKey);
+      window.dispatchEvent(new window.Event("tempo-repertoire-rename"));
+    });
+    await click("Discard line draft");
+    await click("A saved line 0");
+    assert.ok(button("Analyze position"), "a disclosed replay is selected");
+    await click("Load more");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99", basis: "first disclosure" });
+    assert.match(document.body.textContent, /Page 1 of 10/, "the stable basis keeps both loaded pages");
+    savedLineBasis = "next disclosure";
+    await click("Load more");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-199", basis: "first disclosure" });
+    assert.doesNotMatch(document.body.textContent, /A saved line 0/, "a safe later page cannot retain a protected first page");
+    assert.equal(Boolean(button("Analyze position")), false, "stale appended pages also retire their selected replay");
+    assert.match(document.body.textContent, /Saved lines changed/);
+    await click("Retry list");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null, basis: "" });
+    assert.match(document.body.textContent, /A saved line 0/);
+    await click("A saved line 0");
+    changedSavedLinePage = true;
+    await click("Load more");
+    assert.doesNotMatch(document.body.textContent, /A saved line 0/, "the server can invalidate a stale page set without rows");
+    assert.equal(Boolean(button("Analyze position")), false);
+    changedSavedLinePage = false;
+    await click("Retry list");
+    await click("A saved line 0");
+    unavailableSavedLinePage = true;
+    await click("Load more");
+    assert.match(document.body.textContent, /Saved lines are temporarily unavailable/);
+    assert.doesNotMatch(document.body.textContent, /A saved line 0/, "a failed authorization read also retires old pages");
+    assert.equal(Boolean(button("Analyze position")), false);
+    unavailableSavedLinePage = false;
+    await click("Retry list");
+    await click("A saved line 0");
+    withheldSavedLinePage = true;
+    await click("Load more");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99", basis: savedLineBasis });
+    assert.match(document.body.textContent, /Finish the active Study exercise/);
+    assert.doesNotMatch(document.body.textContent, /A saved line 0/);
+    assert.equal(Boolean(button("Load more")), false);
+    assert.equal(button("Analyze position"), undefined, "a guarded list denial closes its selected replay");
+    assert.equal(button("Edit line"), undefined);
+    withheldSavedLinePage = false;
+    await click("Retry list");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null, basis: "" });
+    assert.match(document.body.textContent, /A saved line 0/);
+    await click("A saved line 0");
+    await click("Analyze position");
+    assert.ok(button("Back to saved line"), "the authorized saved line is mounted in analysis");
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(button("Back to saved line"), undefined, "the selected saved analysis is concealed on hide");
+    withheldSavedLinePage = true;
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null, basis: "" });
+    assert.match(document.body.textContent, /Finish the active Study exercise/);
+    assert.equal(button("Back to saved line"), undefined);
+    withheldSavedLinePage = false;
+    await click("Retry list");
     dataset = "B";
     await click("Load more");
-    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99" });
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99", basis: savedLineBasis });
     assert.match(document.body.textContent, /Tempo profile changed/);
     assert.doesNotMatch(document.body.textContent, /[AB] saved line 0/);
     assert.equal(Boolean(button("Retry list")), false);
+
+    dataset = "A";
+    await openLibrary();
+    await click("Browse moves");
+    assert.match(document.body.textContent, /A repertoire/);
+    holdContext = true;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    dataset = "B";
+    await act(async () => confirmContext());
+    holdContext = false;
+    assert.match(document.body.textContent, /Tempo profile changed/);
+    assert.doesNotMatch(document.body.textContent, /[AB] repertoire|[AB] saved line 0/);
 
     dataset = "A";
     foreignSavedLinePage = true;
@@ -871,7 +1257,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       await openReplacementDraft();
       await click("Review reply replacement");
       assert.equal(document.querySelector("h1").textContent, "Edit line");
-      await click("Preview saved line changes");
+      await click("Preview reply replacement");
       await click("Confirm reply replacement");
     }
     for (const outcome of ["direct", "polled", "detached", "lost"]) {
@@ -1134,6 +1520,14 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(conflictSignal.aborted, true, "shelf navigation cancels the disposable preview");
 
     await openReplacementDraft();
+    saveOpeningReply = () => Response.json({ code: "opening_answer_withheld",
+      error: "Finish the active Study exercise before viewing or saving these opening moves." }, { status: 409 });
+    await submit("Add line");
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null, "withheld fresh Save is a definite non-acceptance");
+    assert.match(document.body.textContent, /Finish the active Study exercise/);
+    assert.equal(button("Add line").disabled, false, "the draft remains available");
+
+    await openReplacementDraft();
     holdConflictRead = true;
     saveOpeningReply = () => Response.json({ code: "opening_reply_conflict", error: "Reply conflict.",
       replies: { saved: "d4", proposed: "e4" } }, { status: 409 });
@@ -1274,8 +1668,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Library");
     manualGame = true;
     session.set("tempo-opening-browser", JSON.stringify({ dataset: "A", game: caroMoves, gamePly: caroMoves.length,
-      selected: { id: "saved", color: "white", example_line: "A repertoire" },
-      sources: { stockfish: false, similar: false, maia: false } }));
+      selected: { id: "saved", color: "white", example_line: "A repertoire" } }));
     await click("Browse");
     for (let tick = 0; tick < 50 && !button("Review your missed move"); tick += 1) {
       await act(() => new Promise(resolve => setTimeout(resolve, 10)));
@@ -1288,7 +1681,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       await act(() => new Promise(resolve => setTimeout(resolve, 10)));
     }
     const beforePlayedLine = replacementRequests.length;
-    await click("Add played line through 6. Nc3");
+    await click("Replace Bd3 with c4");
     const parkedLine = session.get(parkedA);
     assert.ok(parkedLine, "Add played line opens a draft even from the rewound cursor");
     const playedLine = JSON.parse(parkedLine);
@@ -1299,8 +1692,73 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(playedLine.possibleReplacement, true);
     await click("Review reply replacement");
     assert.equal(document.querySelector("h1").textContent, "Edit line");
-    assert.equal(button("Preview saved line changes").disabled, false);
+    assert.equal(button("Preview reply replacement").disabled, false);
     assert.equal(replacementRequests.length, beforePlayedLine, "opening the replacement preview doesn't confirm it");
+
+    // Direct Library acceptance hands Browse a saved route that needs fresh disclosure.
+    manualGame = false;
+    acceptedStartMode = true;
+    replacementCase = "accepted";
+    await openLibrary();
+    await click("Browse moves");
+    await click("Edit line");
+    await click("2… Nc6");
+    await click("Show all legal moves");
+    await click("c3");
+    await click("Use c3 in this edit");
+    await click("Preview reply replacement");
+    await click("Save changes");
+    assert.ok(button("Continue from the saved reply"));
+    session.set("tempo-opening-browser", JSON.stringify({ dataset: "A", game: ["a2a3"], gamePly: 1 }));
+    savedStartSources.length = 0;
+    await click("Continue from the saved reply");
+    await waitForHandoff(() => savedStartReads.length === 1, "the full saved route is addressed for disclosure");
+    assert.deepEqual(savedStartReads[0].input, { dataset: "A", moves: acceptedSicilian, book: { id: "saved", color: "white" } });
+    const assertUnopened = () => {
+      assert.equal(Boolean(button("3. c3")), false, "the accepted reply needs current disclosure before playback");
+      assert.ok(button("1. a3"), "the entered board remains available");
+      assert.equal(document.querySelector('a[href*="lichess.org/analysis"]'), null, "no saved route can be exported");
+      assert.deepEqual(savedStartSources, [], "pending saved content cannot start optional analysis");
+    };
+    assertUnopened();
+    assert.match(document.body.textContent, /Checking the saved reply/);
+    const startPage = (reply = {}) => Response.json({
+      kind: "page", disclosure_basis: "saved-reply-scope", replies_withheld: false,
+      books: [{ repertoire: { id: "saved", color: "white", example_line: "Sicilian" },
+        matched: acceptedSicilian.length, next: [], lines: [] }], ...reply,
+    });
+    await act(async () => savedStartReads[0].resolve(startPage({ replies_withheld: true })));
+    assert.match(document.body.textContent, /hidden during your active Study exercise/);
+    assertUnopened();
+    await click("Retry saved reply");
+    await waitForHandoff(() => savedStartReads.length === 2, "retry the saved reply");
+    await act(async () => savedStartReads[1].resolve(Response.json({ error: "Book unavailable" }, { status: 502 })));
+    assert.match(document.body.textContent, /The saved reply could not be verified/);
+    assertUnopened();
+    await click("Retry saved reply");
+    await waitForHandoff(() => savedStartReads.length === 3, "retry after an unavailable read");
+    await act(async () => savedStartReads[2].resolve(startPage({ books: [
+      { repertoire: { id: "other", color: "white", example_line: "Other repertoire" },
+        matched: acceptedSicilian.length, next: [], lines: [] },
+    ] })));
+    assertUnopened();
+    assert.doesNotMatch(document.body.textContent, /Other repertoire/);
+    await click("Retry saved reply");
+    await waitForHandoff(() => savedStartReads.length === 4, "retry after a mismatched addressed book");
+    await act(async () => savedStartReads[3].resolve(startPage({ books: [
+      { repertoire: { id: "saved", color: "white", example_line: "Sicilian" },
+        matched: sicilianEntry.length, next: [], lines: [] },
+    ] })));
+    assertUnopened();
+    await click("Retry saved reply");
+    await waitForHandoff(() => savedStartReads.length === 5, "retry after a partial route match");
+    await act(async () => savedStartReads[4].resolve(startPage()));
+    assert.ok(button("3. c3"), "a fully authorized accepted reply opens seamlessly");
+    assert.ok(document.querySelector('a[href*="lichess.org/analysis"]'));
+    await waitForHandoff(() => savedStartSources.length >= 5, "authorized analysis sources start");
+    assert.equal(savedStartReads.length, 5, "the authorized projection serves the opened route without a duplicate lookup");
+    await click("Back to game");
+    assert.ok(button("1. a3"));
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());

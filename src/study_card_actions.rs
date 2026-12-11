@@ -3,7 +3,8 @@ use crate::{
     card_revision::{opening_version, tactic_version},
     catalog, chess, db, full_line_store, learning, opening_line, queue_store,
     study::{self, ActivityAddress, Conflict, IssuedCard},
-    study_marks, study_store, tactic_capture, tactic_import,
+    study_disclosure::{blind_positions, withheld_opening_positions}, study_marks, study_store,
+    tactic_capture, tactic_import,
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate};
@@ -201,18 +202,6 @@ fn disclosure_required(
     Ok(Rejected::Blind(activity, Some(token)))
 }
 
-fn blind_positions(db: &Connection, now: i64) -> Result<Option<(ActivityAddress, Vec<String>)>> {
-    if opening_line::has_current(db)? {
-        return opening_line::blind_positions(db, now);
-    }
-    Ok(study_store::blind_position(db)?.map(|(activity, position)| (activity, vec![position])))
-}
-
-pub(crate) fn withheld_opening_positions(db: &Connection) -> Result<Vec<String>> {
-    Ok(blind_positions(db, chrono::Utc::now().timestamp())?
-        .map_or_else(Vec::new, |(_, positions)| positions))
-}
-
 fn check_tactic_edit_disclosure(
     db: &Connection,
     target: &CardKey,
@@ -240,15 +229,11 @@ fn check_disclosure<'a>(
         return Ok(());
     };
     for route in routes {
-        let mut board = chess::position(&route.fen)?;
-        for movement in &route.moves {
+        if chess::route_crosses_positions(route, &positions, &|| {
             ensure!(!stopped(), crate::optional_read::Unavailable);
-            if positions.contains(&chess::position_id(&board)) {
-                return Err(disclosure_required(db, target, activity, surface)?.into());
-            }
-            let movement = chess::parse_move(&board, movement)?;
-            use pgn_reader::shakmaty::Position;
-            board.play_unchecked(movement);
+            Ok(())
+        })? {
+            return Err(disclosure_required(db, target, activity, surface)?.into());
         }
     }
     Ok(())
@@ -362,7 +347,7 @@ pub(crate) fn preview_opening_removal(
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum OpeningReplacementPreview {
     Ready { basis: String, affected: Vec<crate::opening_reply_edit::RemovedContinuation> },
-    Blind { target: CardKey, activity: ActivityAddress, authorization: String },
+    Blind,
 }
 
 pub(crate) fn preview_opening_replacement(
@@ -370,24 +355,21 @@ pub(crate) fn preview_opening_replacement(
     input: crate::opening_reply_edit::ReplaceReply,
     stopped: &dyn Fn() -> bool,
 ) -> Result<OpeningReplacementPreview> {
-    let plan = input.prepare(db, &|| {
+    let tx = db.transaction()?;
+    let selection = input.selection(&tx)?;
+    let hidden = withheld_opening_positions(&tx)?;
+    let check = || {
         ensure!(!stopped(), crate::optional_read::Unavailable);
         Ok(())
-    })?;
-    let tx = db.transaction()?;
-    ensure!(crate::opening_replacement::revision(&tx, &plan.repertoire)? == plan.revision,
-        crate::opening_edit::Rejected::Stale);
-    let basis = input.preview_basis(&plan);
-    let target = CardKey { card: plan.old_card, version: plan.old_version };
-    match check_disclosure(&tx, &target, "authoring", plan.impact.iter().map(|impact| &impact.route), stopped) {
-        Ok(()) => Ok(OpeningReplacementPreview::Ready { basis, affected: plan.impact }),
-        Err(failure) => match failure.downcast::<Rejected>() {
-            Ok(Rejected::Blind(activity, Some(authorization))) =>
-                Ok(OpeningReplacementPreview::Blind { target, activity, authorization }),
-            Ok(rejected) => Err(rejected.into()),
-            Err(other) => Err(other),
-        },
+    };
+    if !hidden.is_empty() && chess::route_crosses_positions(&selection.route, &hidden, &check)? {
+        return Ok(OpeningReplacementPreview::Blind);
     }
+    let plan = input.prepare_selected(&tx, selection, &check)?;
+    if hidden.iter().any(|position| plan.affected_positions.contains(position)) {
+        return Ok(OpeningReplacementPreview::Blind);
+    }
+    Ok(OpeningReplacementPreview::Ready { basis: input.preview_basis(&plan), affected: plan.impact })
 }
 
 fn validate_identity(db: &Connection, dataset: &str, request: &str) -> Result<()> {

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 // Canonical UCI for one saved route is bounded before crossing a read boundary.
 pub(crate) const MAX_PUBLISHED_ROUTE_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_PUBLISHED_ROUTE_SCAN: usize = 2_000;
 
 #[derive(Debug)]
 pub struct Stale;
@@ -82,6 +83,25 @@ pub fn repertoire_lines(
     after: &str,
 ) -> Result<Vec<Opening>> {
     opening_page(db, after, Some((id, color)))
+}
+
+pub(crate) fn repertoire_line_route(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    id: &str,
+) -> Result<Option<Route>> {
+    let stored: Option<Option<String>> = db
+        .query_row(
+            "SELECT CASE WHEN octet_length(route)<=?4 THEN route END
+             FROM authored_openings WHERE repertoire_id=?1 AND color=?2 AND id=?3",
+            (repertoire, color, id, MAX_PUBLISHED_ROUTE_BYTES),
+            |row| row.get(0),
+        )
+        .optional()?;
+    stored
+        .map(|route| Ok(serde_json::from_str(&route.ok_or(RouteUnavailable)?)?))
+        .transpose()
 }
 
 fn opening_page(
@@ -689,7 +709,6 @@ pub fn reply_contexts_until(
     mut wanted: std::collections::BTreeMap<String, String>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<ReplyContexts> {
-    const LINE_LIMIT: usize = 2000;
     let mut found = ReplyContexts {
         routes: std::collections::BTreeMap::new(),
         limited: false,
@@ -701,12 +720,12 @@ pub fn reply_contexts_until(
         "SELECT CASE WHEN octet_length(route)<=?4 THEN route END,start_at FROM active_opening_routes
          WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT ?3",
     )?;
-    let mut rows = query.query((repertoire, color, LINE_LIMIT + 1, MAX_PUBLISHED_ROUTE_BYTES))?;
+    let mut rows = query.query((repertoire, color, MAX_PUBLISHED_ROUTE_SCAN + 1, MAX_PUBLISHED_ROUTE_BYTES))?;
     let mut moves_left = 100_000usize;
     let mut checked = 0;
     while let Some(row) = rows.next()? {
         check()?;
-        if checked == LINE_LIMIT {
+        if checked == MAX_PUBLISHED_ROUTE_SCAN {
             found.limited = true;
             break;
         }
@@ -792,7 +811,6 @@ fn visit_bounded_routes(
     with_authored_start: bool,
     mut visit: impl FnMut(Route, usize) -> Result<()>,
 ) -> Result<bool> {
-    const LINE_LIMIT: usize = 2_000;
     let start_at = if with_authored_start {
         "o.start_at"
     } else {
@@ -806,17 +824,17 @@ fn visit_bounded_routes(
          CROSS JOIN openings o ON o.id=m.line
          WHERE (h.repertoire,h.color)=(?1,?2) ORDER BY m.line LIMIT ?3",
     ))?;
-    let mut rows = query.query((repertoire, color, LINE_LIMIT + 1))?;
+    let mut rows = query.query((repertoire, color, MAX_PUBLISHED_ROUTE_SCAN + 1))?;
     let mut moves_left = 100_000usize;
     let mut bytes_left = 4 * 1024 * 1024usize;
-    for line in 0..=LINE_LIMIT {
+    for line in 0..=MAX_PUBLISHED_ROUTE_SCAN {
         let Some(row) = rows.next()? else {
             return Ok(true);
         };
         let Ok(route) = row.get_ref(0)?.as_str() else {
             return Ok(false);
         };
-        if stopped() || line == LINE_LIMIT || route.len() > bytes_left {
+        if stopped() || line == MAX_PUBLISHED_ROUTE_SCAN || route.len() > bytes_left {
             return Ok(false);
         }
         bytes_left -= route.len();
@@ -1044,15 +1062,21 @@ fn visit_opening_replies(
     route: &Route,
     start_at: usize,
     color: &str,
+    mut trace: Option<&mut Vec<String>>,
     mut visit: impl FnMut(&Chess, &Route, &str, String, String) -> Result<()>,
 ) -> Result<Route> {
     canonical_opening_route(route, start_at, |board, ply, prefix, movement| {
-        if ply >= start_at && chess::color_name(board.turn()) == color {
+        let practices_move = ply >= start_at && chess::color_name(board.turn()) == color;
+        let position = (practices_move || trace.is_some()).then(|| chess::position_id(board));
+        if let (Some(trace), Some(position)) = (trace.as_deref_mut(), position.as_ref()) {
+            trace.push(position.clone());
+        }
+        if practices_move {
             visit(
                 board,
                 prefix,
                 movement,
-                chess::position_id(board),
+                position.expect("practice move position"),
                 chess::id(&["answer-v1", movement]),
             )?;
         }
@@ -1068,6 +1092,23 @@ pub(crate) fn prepare_opening_until(
     input: &OpeningInput,
     stopped: &dyn Fn() -> bool,
 ) -> Result<OpeningPlan> {
+    prepare_opening_with_trace(input, stopped, None)
+}
+
+pub(crate) fn prepare_opening_save_until(
+    input: &OpeningInput,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(OpeningPlan, Vec<String>)> {
+    let mut positions = Vec::new();
+    let plan = prepare_opening_with_trace(input, stopped, Some(&mut positions))?;
+    Ok((plan, positions))
+}
+
+fn prepare_opening_with_trace(
+    input: &OpeningInput,
+    stopped: &dyn Fn() -> bool,
+    trace: Option<&mut Vec<String>>,
+) -> Result<OpeningPlan> {
     let name = name(&input.name)?.to_owned();
     ensure!(
         matches!(input.color.as_str(), "white" | "black"),
@@ -1078,6 +1119,7 @@ pub(crate) fn prepare_opening_until(
         &input.route,
         input.start_at,
         &input.color,
+        trace,
         |board, prefix, movement, position, version| {
             ensure!(!stopped(), "Opening preparation expired");
             cards.push(OpeningCard {
@@ -1189,7 +1231,7 @@ pub fn migrate_opening_membership(db: &Connection) -> Result<()> {
         let repertoire = row.get_ref(1)?.as_str()?;
         let color = row.get_ref(2)?.as_str()?;
         let route = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
-        visit_opening_replies(&route, row.get(4)?, color, |_, _, _, position, version| {
+        visit_opening_replies(&route, row.get(4)?, color, None, |_, _, _, position, version| {
             insert.execute((opening_card_id(repertoire, &position, &version), line))?;
             Ok(())
         })

@@ -17,7 +17,7 @@ function stored(key) {
   try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
 }
 
-function sameAddress(expected, actual) {
+export function sameAddress(expected, actual) {
   return expected && actual && typeof actual === "object"
     && Object.keys(expected).length === Object.keys(actual).length
     && Object.entries(expected).every(([key, value]) => actual[key] === value);
@@ -31,7 +31,7 @@ function addressedOutcome(reply, draft) {
   return { command, dataset, address, draft: draftId, destination };
 }
 
-function matchesOutcome(reply, payload) {
+export function matchesVariantReceipt(reply, payload) {
   if (!payload?.draft?.address) return false;
   const outcome = addressedOutcome(reply, payload.draft);
   const expected = payload.expected;
@@ -52,7 +52,7 @@ function journalFor(dataset) {
   const accepted = stored(acceptedKey);
   const saved = accepted?.dataset === dataset ? accepted : null;
   const candidate = stored(key);
-  const pending = candidate?.expected?.dataset === dataset && !matchesOutcome(saved, candidate) ? candidate : null;
+  const pending = candidate?.expected?.dataset === dataset && !matchesVariantReceipt(saved, candidate) ? candidate : null;
   return { dataset, key, acceptedKey, saved, pending };
 }
 
@@ -107,7 +107,7 @@ export function useVariantSave(onSaved) {
       if (command && command !== observed.current) {
         observed.current = command;
         setFailure(null);
-        callback.current(true);
+        callback.current(next.saved);
       }
     }
     const syncStorage = event => {
@@ -143,7 +143,7 @@ export function useVariantSave(onSaved) {
       command = await variantJournalLock(key, () => {
         if (dataset !== active.current) return null;
         const { pending, saved } = journalFor(dataset);
-        if (matchesOutcome(saved, payload)) return null;
+        if (matchesVariantReceipt(saved, payload)) return null;
         if (pending && JSON.stringify(pending) !== JSON.stringify(payload)) throw new Error("Retry the pending save first.");
         if (pending) return pending;
         if (discard) return null;
@@ -156,7 +156,7 @@ export function useVariantSave(onSaved) {
       const request = { draft, command: id, dataset };
       const reply = await commandAttempt("coverage/variants/save", discard ? { discard: request } : request, AUTHORING_ATTEMPT_MS);
       const discarded = matchesDiscard(reply, command);
-      if (!discarded && !matchesOutcome(reply, command)) throw new Error("Retry this save to confirm the result.");
+      if (!discarded && !matchesVariantReceipt(reply, command)) throw new Error("Retry this save to confirm the result.");
       try {
         const settled = await variantJournalLock(key, () => {
           if (JSON.stringify(journalFor(dataset).pending) !== JSON.stringify(command)) return false;
@@ -177,7 +177,7 @@ export function useVariantSave(onSaved) {
       // Another tab's identical attempt may still commit after this response.
       // Only an addressed receipt can settle shared durable intent.
       const { saved, pending } = journalFor(dataset);
-      if (dataset === active.current && !matchesOutcome(saved, payload)
+      if (dataset === active.current && !matchesVariantReceipt(saved, payload)
           && (!command || JSON.stringify(pending) === JSON.stringify(command))) {
         setFailure({ dataset, message: error.message });
       }
@@ -190,7 +190,7 @@ export function useVariantSave(onSaved) {
   const dataset = journal?.dataset;
   const pending = journal?.pending ?? null;
   const notice = failure?.dataset === dataset ? failure?.message : (!pending && journal?.saved ? savedNotice : null);
-  return { dataset, pending, saving: savingDatasets.has(dataset), notice, save,
+  return { dataset, pending, receipt: journal?.saved, saving: savingDatasets.has(dataset), notice, save,
     discard: payload => save(payload, true), contextError, retryContext };
 }
 
@@ -206,10 +206,11 @@ export function useVariantChoices(book, dataset) {
     return visibleRead(async signal => {
       const revision = epoch.current;
       try {
-        const path = "coverage/variants/" + encodeURIComponent(book.id) + "/" + book.color;
+        const query = new URLSearchParams({ dataset });
+        const path = "coverage/variants/" + encodeURIComponent(book.id) + "/" + book.color + "?" + query;
         const reply = await readViewWithRetry(path, signal);
         if (reply?.dataset !== dataset) {
-          throw Object.assign(new Error("Coverage variants no longer match this dataset."), { code: "stale_dataset" });
+          throw Object.assign(new Error("Coverage variants no longer match this dataset."), { code: "variant_dataset_changed" });
         }
         if (!Array.isArray(reply.variants)
             || reply.variants.some(row => typeof row?.id !== "string" || !row.id || typeof row.name !== "string")) {
@@ -221,7 +222,7 @@ export function useVariantChoices(book, dataset) {
       } catch (error) {
         if (!signal.aborted && revision === epoch.current) {
           setListing(prior => {
-            const keep = prior?.scope === scope && error.code !== "stale_dataset";
+            const keep = prior?.scope === scope && error.code !== "variant_dataset_changed";
             return { scope, rows: keep ? prior.rows : [], confirmed: keep && prior.confirmed, error: error.message };
           });
         }
@@ -314,11 +315,20 @@ function evaluation(score) {
   return (score.white > 0 ? "+" : "") + (score.white / 100).toFixed(2);
 }
 
-export function VariantEditor({ override, gap, initial = "", disabled, dataset, save, saveBlocked, baseName, variantName }) {
-  const [pgn, setPgn] = useState(initial);
-  const [ply, setPly] = useState("");
-  const [preview, setPreview] = useState(null);
-  const [comparison, setComparison] = useState(null);
+export function VariantEditor({
+  override, gap, initial = "", editedPgn, onEditPgn, editedPly, onEditPly, disabled, dataset, save, saveBlocked,
+  baseName, variantName,
+}) {
+  const [localPgn, setLocalPgn] = useState(initial);
+  const pgn = editedPgn ?? localPgn;
+  const setPgn = onEditPgn ?? setLocalPgn;
+  const [localPly, setLocalPly] = useState("");
+  const ply = editedPly ?? localPly;
+  const setPly = onEditPly ?? setLocalPly;
+  const [loadedPreview, setPreview] = useState(null);
+  const [loadedComparison, setComparison] = useState(null);
+  const preview = loadedPreview?.expected.dataset === dataset ? loadedPreview : null;
+  const comparison = loadedComparison?.dataset === dataset ? loadedComparison : null;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const previewRequest = useRef(null);
@@ -329,6 +339,7 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
       if (!document.hidden) return;
       cancelPreview();
       clearComparison();
+      setPreview(null);
     };
     document.addEventListener("visibilitychange", hide);
     return () => {
@@ -341,7 +352,7 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
   const choices = override ? plyOptions(pgn, override.color) : [];
   const address = override ? { kind: "override", ...override, ply: Number(ply) } : { kind: "gap", ...gap };
   const draft = { address, pgn };
-  const valid = pgn.trim() && (!override || choices.some(choice => String(choice.ply) === ply));
+  const valid = dataset && pgn.trim() && (!override || choices.some(choice => String(choice.ply) === ply));
 
   function clearComparison() {
     comparisonRequest.current?.abort();
@@ -355,17 +366,17 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
     setBusy(false);
   }
 
-  const previewDataset = preview?.expected.dataset;
-  const comparisonBlocked = Boolean(dataset && dataset !== previewDataset);
   useLayoutEffect(() => {
-    if (lastDataset.current !== dataset && (lastDataset.current || comparisonBlocked)) {
-      cancelPreview();
-      clearComparison();
-    }
+    if (lastDataset.current === dataset) return;
     lastDataset.current = dataset;
-  }, [dataset, comparisonBlocked]);
+    cancelPreview();
+    clearComparison();
+    setPreview(null);
+    setError("");
+  }, [dataset]);
 
   async function readPreview() {
+    if (!valid) return;
     clearComparison();
     previewRequest.current?.abort();
     const controller = new AbortController();
@@ -374,10 +385,11 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
     setPreview(null);
     setError("");
     try {
-      const preview = await disposableAttempt("coverage/variants/preview", draft, controller.signal, 3000);
-      const expected = addressedOutcome(preview, draft);
+      const result = await disposableAttempt("coverage/variants/preview", { ...draft, dataset }, controller.signal, 3000);
+      const expected = addressedOutcome(result, draft);
       if (!expected) throw new Error("Preview was incomplete. Try again.");
-      if (previewRequest.current === controller) setPreview({ ...preview, expected });
+      if (expected.dataset !== dataset) throw new Error("Preview belongs to another Tempo profile.");
+      if (previewRequest.current === controller) setPreview({ ...result, expected });
     } catch (error) {
       if (!controller.signal.aborted) setError(error.message);
     } finally {
@@ -389,11 +401,11 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
   }
 
   async function compare() {
-    if (!preview?.comparison || comparisonBlocked || comparisonRequest.current) return;
+    if (!preview?.comparison || comparisonRequest.current) return;
     const { command, dataset } = preview.expected;
     const controller = new AbortController();
     comparisonRequest.current = controller;
-    setComparison({ pending: true });
+    setComparison({ pending: true, dataset });
     try {
       const result = await disposableAttempt("coverage/variants/compare", { draft, command, dataset }, controller.signal, 7000);
       if (comparisonRequest.current !== controller) return;
@@ -402,7 +414,10 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
       }
       setComparison(result);
     } catch (error) {
-      if (!controller.signal.aborted) setComparison({ error: error.message });
+      if (!controller.signal.aborted) {
+        if (error.code === "opening_answer_withheld") setPreview(null);
+        setComparison({ error: error.message, dataset });
+      }
     } finally {
       if (comparisonRequest.current === controller) comparisonRequest.current = null;
     }
@@ -422,7 +437,7 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
   return <fieldset disabled={disabled || busy}>
     <legend>{override ? "Add a replacement move" : "Fill this gap"}</legend>
     <label>{override ? "PGN with the alternate move" : "Continue this PGN"} <textarea maxLength={16384} value={pgn}
-      onChange={event => change(() => setPgn(event.target.value))} /></label>
+      onInput={event => change(() => setPgn(event.target.value))} /></label>
     {override && <label>First move to replace <select value={ply} onChange={event => change(() => setPly(event.target.value))}>
       <option value="">Select your alternate move</option>
       {choices.map(choice => <option key={choice.ply} value={choice.ply}>{choice.label}</option>)}
@@ -430,10 +445,15 @@ export function VariantEditor({ override, gap, initial = "", disabled, dataset, 
     <button type="button" disabled={!valid} onClick={readPreview}>Preview</button>
     {preview?.moves && <p>{baseName} plays {preview.moves[0]}. {selectedName} plays {preview.moves[1]}.</p>}
     {preview?.shared_reentry === true && <p>Tempo saves this line up to where it rejoins the base repertoire, then uses the shared continuation.</p>}
-    {preview?.comparison && <button type="button" disabled={comparisonBlocked || comparison?.pending} onClick={compare}>Compare with Stockfish</button>}
+    {preview?.comparison && <button type="button" disabled={comparison?.pending} onClick={compare}>Compare with Stockfish</button>}
     {comparison?.pending && <p role="status">Comparing with Stockfish…</p>}
     {comparison?.error && <p role="status">{comparison.error}</p>}
-    {preview && <button type="button" disabled={saveBlocked || dataset !== preview.expected.dataset} onClick={() => { clearComparison(); save({ draft, command: preview.command, expected: preview.expected }); }}>
+    {preview && <button type="button" disabled={saveBlocked || dataset !== preview.expected.dataset} onClick={() => {
+      const intent = { draft, command: preview.command, expected: preview.expected };
+      clearComparison();
+      setPreview(null);
+      save(intent);
+    }}>
       Save to {destination}{preview.destination === "base" ? " · shared by its variants" : ""}
     </button>}
     {engine && (engine.status === "evaluated"
@@ -484,13 +504,14 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
     return visibleRead(async signal => {
       clearView();
       try {
-        const result = await readView("coverage/variants/" + encodeURIComponent(address.variant), signal);
+        const query = new URLSearchParams({ dataset });
+        const result = await readView("coverage/variants/" + encodeURIComponent(address.variant) + "?" + query, signal);
         if (result?.dataset !== dataset || !Array.isArray(result.replacements)
             || result.replacements.some(row => typeof row?.position !== "string" || !row.position || typeof row.movement !== "string"
               || !/^[a-h][1-8][a-h][1-8][nbrq]?$/.test(row.alternate ?? ""))) {
           throw new Error("Saved replacement moves no longer match this dataset.");
         }
-        if (!signal.aborted) setListing({ scope, rows: result.replacements });
+        if (!signal.aborted) setListing({ scope, rows: result.replacements, withheld: result.withheld === true });
       } catch (error) {
         if (!signal.aborted) setListError(error.message);
       }
@@ -510,7 +531,7 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
         address: { kind: "remove", ...address, dataset, position: row.position, alternate: row.alternate },
         pgn: "",
       };
-      const result = await disposableAttempt("coverage/variants/preview", draft, controller.signal, 3000);
+      const result = await disposableAttempt("coverage/variants/preview", { ...draft, dataset }, controller.signal, 3000);
       const expected = addressedOutcome(result, draft);
       if (!expected || expected.dataset !== dataset || !Number.isSafeInteger(result.removes) || result.removes < 0) {
         throw new Error("Removal preview no longer matches this replacement. Try again.");
@@ -520,7 +541,7 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
       }
     } catch (error) {
       if (controller.signal.aborted) return;
-      if (error.code === "stale_gap" || error.code === "variant_dataset_changed") {
+      if (["stale_gap", "variant_dataset_changed", "opening_answer_withheld"].includes(error.code)) {
         setListing(null);
         setListError(error.message);
       } else {
@@ -546,6 +567,7 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
 
   return <fieldset disabled={disabled || busy}>
     <legend>Saved replacement moves</legend>
+    {listing?.scope === scope && listing.withheld && <p role="status">Some replacement moves are hidden during your active Study exercise.</p>}
     {rows.length > 0 && <ul>{rows.map(row => <li key={row.position}>
       {notation(row.route, row.ply) || row.movement} <button type="button"
         onClick={() => previewRemoval(row)}>Review removal</button>

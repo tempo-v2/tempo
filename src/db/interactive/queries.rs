@@ -1,6 +1,6 @@
 use super::Query;
 use crate::{
-    book_miss, catalog, db, full_line, full_line_store, game_feedback, games, job_store, jobs,
+    book_miss, catalog, db, full_line_store, game_feedback, games, job_store, jobs,
     lichess_catalog, opening_edit, opening_miss, opening_playback,
     optional_read::{self, Reader},
     queue, queue_store,
@@ -20,17 +20,93 @@ macro_rules! query {
     };
 }
 
-query!(
-    repertoire_lines,
-    (String, String, String, String),
-    Vec<catalog::Opening>,
-    Openings,
-    |db, (id, color, dataset, after)| {
-        let snapshot = db.transaction()?;
-        db::check_dataset(&snapshot, &dataset)?;
-        catalog::repertoire_lines(&snapshot, &id, &color, &after)
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum RepertoireLinesView {
+    Legacy(Vec<catalog::Opening>),
+    Scoped(RepertoireLinePages),
+}
+
+#[derive(serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RepertoireLinePages {
+    Page {
+        rows: Vec<catalog::Opening>,
+        disclosure_basis: String,
+    },
+    Changed,
+}
+
+pub(crate) struct RepertoireLines(PathBuf);
+
+pub(crate) fn repertoire_lines(database: PathBuf) -> RepertoireLines {
+    RepertoireLines(database)
+}
+
+impl RepertoireLines {
+    pub(crate) async fn execute(
+        &self,
+        (id, color, dataset, after, presented_basis): (String, String, String, String, Option<String>),
+    ) -> anyhow::Result<Vec<u8>> {
+        optional_read::project_before(
+            Reader::Openings,
+            self.0.clone(),
+            Reader::Openings.deadline(),
+            optional_read::VM_BUDGET,
+            move |db, stopped| {
+                let snapshot = db.transaction()?;
+                db::check_dataset(&snapshot, &dataset)?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&snapshot)?;
+                let disclosure_basis = crate::opening_disclosure::basis(&withheld);
+                if !after.is_empty() {
+                    match presented_basis.as_deref() {
+                        Some(basis) if basis != disclosure_basis => {
+                            return Ok(RepertoireLinesView::Scoped(RepertoireLinePages::Changed));
+                        }
+                        None if !withheld.is_empty() => {
+                            return Err(crate::study_disclosure::OpeningAnswerWithheld.into());
+                        }
+                        _ => {}
+                    }
+                }
+                let check = || {
+                    anyhow::ensure!(!stopped(), optional_read::Unavailable);
+                    Ok(())
+                };
+                let check_route = |route: &crate::chess::Route| {
+                    crate::chess::route_crosses_positions(route, &withheld, &check)
+                };
+                if !withheld.is_empty() && !after.is_empty() {
+                    // A guessed or withheld ID must not select a range past hidden rows.
+                    anyhow::ensure!(
+                        match catalog::repertoire_line_route(&snapshot, &id, &color, &after)? {
+                            Some(route) => !check_route(&route)?,
+                            None => false,
+                        },
+                        crate::study_disclosure::OpeningAnswerWithheld
+                    );
+                }
+                let page = catalog::repertoire_lines(&snapshot, &id, &color, &after)?;
+                for line in &page {
+                    anyhow::ensure!(
+                        !check_route(&line.route)?,
+                        crate::study_disclosure::OpeningAnswerWithheld
+                    );
+                }
+                Ok(match presented_basis {
+                    Some(_) => RepertoireLinesView::Scoped(RepertoireLinePages::Page {
+                        rows: page,
+                        disclosure_basis,
+                    }),
+                    None => RepertoireLinesView::Legacy(page),
+                })
+            },
+            optional_read::encode,
+        )
+        .await
     }
-);
+}
+
 query!(
     opening_for_edit,
     opening_edit::Locate,
@@ -170,7 +246,7 @@ query!(
 query!(
     pack_resume,
     i64,
-    full_line::View,
+    crate::study::FullLineView,
     LichessPlays,
     |db, play| full_line_store::resume_tactics(db, play)
 );

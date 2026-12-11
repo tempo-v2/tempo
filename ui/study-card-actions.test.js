@@ -200,6 +200,17 @@ test("opening edit receipts settle only their originating command variant", asyn
       }
     });
 
+    await t.test("withheld direct edit clears its unaccepted journal command", async sub => {
+      sub.mock.method(globalThis, "fetch", async (path, options) => {
+        assert.equal(path, "/api/openings/edit");
+        assert.deepEqual(JSON.parse(options.body), directEdit.command);
+        return Response.json({ code: "opening_answer_withheld", error: "Finish the active Study exercise." },
+          { status: 409 });
+      });
+      await assert.rejects(deliverLineEdit(directEdit), { code: "opening_answer_withheld" });
+      assert.equal(storage.has(key), false);
+    });
+
     await t.test("staged replacement requires a changed line and the next publication revision", async sub => {
       const direct = [{ ...replaced, revision: replace.command.revision }, { ...replaced, id: replace.command.line_id }, replaced];
       sub.mock.method(globalThis, "fetch", async (path, options) => {

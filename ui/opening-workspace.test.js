@@ -18,6 +18,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   const journal = new Map();
   const saved = [];
   const calls = [];
+  let withholdPreview = true;
   const globals = {
     window, document, IS_REACT_ACT_ENVIRONMENT: true, HTMLElement: window.HTMLElement, Event: window.Event,
     ResizeObserver: class { observe() {} disconnect() {} },
@@ -54,10 +55,16 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   });
   const left = line("left", "Castled", firstMoves);
   const right = line("right", "King moved", secondMoves);
+  const heldOpenings = new Map();
+  function holdOpening(card) {
+    let reply;
+    heldOpenings.set(card, new Promise(resolve => { reply = resolve; }));
+    return reply;
+  }
   t.mock.method(globalThis, "fetch", async (path, request) => {
     const address = new URL(path, "https://tempo.test");
     const input = request?.body && JSON.parse(request.body);
-    calls.push({ path: address.pathname, input });
+    calls.push({ path: address.pathname, input, query: Object.fromEntries(address.searchParams) });
     switch (address.pathname) {
       case "/api/openings/edit":
         if (input) {
@@ -65,7 +72,12 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
           if (saved.length === 1) throw new Error("Reply lost");
           return Response.json({ id: "edited-right", revision: 4, requeued: 0, repertoire: { id: book, color: "black" } });
         }
-        return Response.json(address.searchParams.get("card") === current.card ? left : right);
+        {
+          const card = address.searchParams.get("card");
+          const held = heldOpenings.get(card);
+          heldOpenings.delete(card);
+          return held ?? Response.json(card === current.card ? left : right);
+        }
       case "/api/openings/engine-moves":
         return Response.json({ status: "evaluated", depth: 8, lines: [
           { first_move: "b4c3", score: { kind: "centipawns", white: 20 } },
@@ -86,6 +98,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
         return Response.json({ status: "busy" });
       case "/api/openings/edit/preview":
         assert.equal(input.line_id, right.id);
+        if (withholdPreview) return Response.json({ kind: "blind" });
         return Response.json({ kind: "ready", basis: "a".repeat(64), affected: [{ name: right.name, route: right.route, keep: 15 }] });
       default:
         throw new Error("Unexpected call " + path);
@@ -93,6 +106,16 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   });
   const button = (label, region = document) => [...region.querySelectorAll("button")].find(node => node.textContent.trim() === label);
   const settle = () => act(() => new Promise(resolve => setTimeout(resolve, 140)));
+  const setHidden = value => act(async () => {
+    document.hidden = value;
+    document.dispatchEvent(new window.Event("visibilitychange"));
+  });
+  const notation = (region = document) => {
+    const input = region.querySelector("textarea");
+    return input.value || input.defaultValue;
+  };
+  const lookups = card => calls.filter(call => call.path === "/api/openings/edit" && call.query.card === card)
+    .map(call => call.query);
   const click = label => act(async () => {
     const control = [...document.querySelectorAll("button")].find(node => node.textContent.trim() === label && !node.disabled);
     assert.ok(control && !control.disabled, label);
@@ -122,11 +145,40 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
 
     await click("d5");
     assert.equal(saved.length, 0);
-    assert.equal(button("Preview saved line changes"), undefined, "an exploratory move has not staged a save");
+    assert.equal(button("Preview reply replacement"), undefined, "an exploratory move has not staged a save");
     await click("Use d5 in this edit");
     const originalDraft = document.querySelector("textarea").value;
     assert.match(originalDraft, /O-O d5$/);
-    await act(async () => key(history, "ArrowLeft"));
+    const initialLookups = lookups(current.card).length;
+    const protectedReply = holdOpening(current.card);
+    const callsBeforeHide = calls.length;
+    await setHidden(true);
+    assert.equal(document.querySelector("textarea"), null, "hide removes the Study saved route from the DOM");
+    await setHidden(false);
+    assert.equal(document.querySelector("textarea"), null, "wait for a current authorization read");
+    assert.equal(lookups(current.card).length, initialLookups + 1);
+    assert.deepEqual(calls.slice(callsBeforeHide).map(call => call.path), ["/api/openings/edit"],
+      "no optional sources run before the saved route is authorized");
+    assert.deepEqual(lookups(current.card).at(-1), { dataset, ...current });
+    await act(async () => protectedReply(Response.json(
+      { code: "card_answer_hidden", error: "The exercise is hiding this reply." }, { status: 409 },
+    )));
+    assert.match(document.body.textContent, /exercise is hiding this reply/);
+    assert.equal(document.querySelector("textarea"), null, "a protected reply does not reuse the old route");
+    assert.equal(document.querySelector('[aria-label="Line moves"]'), null);
+    assert.doesNotMatch(document.body.textContent, /Castled/);
+
+    const failedReply = holdOpening(current.card);
+    await click("Retry");
+    await act(async () => failedReply(Response.json(
+      { error: "This opening read failed." }, { status: 500 },
+    )));
+    assert.match(document.body.textContent, /opening read failed/);
+    assert.equal(document.querySelector("textarea"), null, "a failed reauthorization cannot disclose the old route");
+    await click("Retry");
+    assert.equal(notation(), originalDraft, "the authorized Study draft survives");
+    await settle();
+    await act(async () => key(document.querySelector('[aria-label="Line moves"]'), "ArrowLeft"));
     await click("Similar positions");
     await settle();
     await click("d5 · Distance 6");
@@ -138,19 +190,37 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await settle();
     await click("Bxc3");
     await click("Use Bxc3 in this edit");
-    await click("Preview saved line changes");
+    await click("Preview reply replacement");
+    assert.match(document.body.textContent, /Finish the current Study exercise, then retry the preview/);
+    assert.equal(document.querySelector('[aria-label="Replacement preview"]'), null);
+    assert.equal(saved.length, 0);
+    withholdPreview = false;
+    await click("Preview reply replacement");
     assert.equal(saved.length, 0, "preview is read-only");
     assert.match(document.querySelector('[aria-label="Replacement preview"]').textContent, /King moved/);
     await click("Save and return to comparison");
     assert.match(document.body.textContent, /Reply lost/);
+    const nested = () => document.querySelector('section[aria-label="Similar positions"]');
+    const comparisonDraft = notation(nested());
+    const pendingEntry = journal.get("tempo-line-edit:" + dataset);
+    assert.ok(pendingEntry);
+    const heldComparison = holdOpening(similar.card);
+    await setHidden(true);
+    assert.equal(document.querySelector("textarea"), null, "hide removes both editors' saved routes");
+    await setHidden(false);
+    assert.deepEqual(lookups(similar.card).at(-1), { dataset, ...similar });
+    assert.equal(nested().querySelector("textarea"), null, "the nested editor also waits for authorization");
+    assert.equal(journal.get("tempo-line-edit:" + dataset), pendingEntry, "hide leaves the durable edit journal alone");
+    await act(async () => heldComparison(Response.json(right)));
+    assert.equal(notation(nested()), comparisonDraft);
     await click("Retry save");
     assert.equal(saved.length, 2);
     assert.deepEqual(saved[0], saved[1]);
     assert.equal(saved[0].line_id, right.id);
     assert.equal(saved[0].preview, "a".repeat(64));
-    assert.equal(document.querySelector("textarea").value, originalDraft);
+    assert.equal(notation(), originalDraft);
     assert.match(document.body.textContent, /This saved line changed/);
-    assert.equal(button("Preview saved line changes").disabled, true);
+    assert.equal(button("Preview reply replacement").disabled, true);
     assert.ok(calls.every(call => !call.path.startsWith("/api/study/")), "analysis and authoring use no Study commands");
   } finally {
     await act(async () => root.unmount());

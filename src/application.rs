@@ -355,7 +355,7 @@ impl Repertoire {
     }
 }
 
-store_capability!(RepertoireLines, Query<(String, String, String, String), Vec<catalog::Opening>>, queries::repertoire_lines, database);
+store_capability!(RepertoireLines, queries::RepertoireLines, queries::repertoire_lines, database);
 
 impl RepertoireLines {
     pub(super) async fn lines(
@@ -364,9 +364,10 @@ impl RepertoireLines {
         color: String,
         dataset: String,
         after: String,
+        disclosure_basis: Option<String>,
     ) -> ViewResult {
         self.0
-            .execute((id, color, dataset, after))
+            .execute((id, color, dataset, after, disclosure_basis))
             .await
             .map(json_view)
             .map_err(ApiError)
@@ -530,13 +531,13 @@ impl SaveOpeningOperation {
         } else {
             true
         };
-        let plan = prepare_before(
+        let (plan, positions) = prepare_before(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
             deadline,
             Some(self.shutdown.clone()),
             move |stopped| {
-                catalog::prepare_opening_until(&input.opening, &*stopped).map_err(|error| {
+                catalog::prepare_opening_save_until(&input.opening, &*stopped).map_err(|error| {
                     if receipt_checked {
                         db::interactive::opening_authoring::InvalidSave(error.to_string()).into()
                     } else {
@@ -548,6 +549,7 @@ impl SaveOpeningOperation {
         .await?;
         let request = commands::OpeningSave {
             plan,
+            positions,
             destination: input.destination,
             source: input.source_opening,
             dataset: input.dataset,
@@ -1029,7 +1031,7 @@ impl PackPending {
     }
 }
 
-store_capability!(PackResume, Query<i64, full_line::View>, queries::pack_resume, database);
+store_capability!(PackResume, Query<i64, crate::study::FullLineView>, queries::pack_resume, database);
 
 impl PackResume {
     pub(super) async fn pack_resume(&self, play: i64) -> ViewResult {
@@ -1037,7 +1039,7 @@ impl PackResume {
     }
 }
 
-store_capability!(PackStart, Command<lichess_play::Start, full_line::View>, commands::pack_start, writer);
+store_capability!(PackStart, Command<lichess_play::Start, crate::study::FullLineView>, commands::pack_start, writer);
 
 impl PackStart {
     pub(super) async fn pack_start(&self, input: lichess_play::Start) -> ApiResult {
@@ -1318,7 +1320,14 @@ impl OpeningBrowser {
         crate::optional_read::read_until(
             crate::optional_read::Reader::OpeningBrowser,
             self.0.clone(),
-            move |db, stopped| crate::opening_browser::read(db, input, stopped),
+            move |db, stopped| {
+                let tx = db.transaction()?;
+                if !input.matches_dataset(&tx)? {
+                    return Ok(crate::opening_browser::View::OtherDataset);
+                }
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+                crate::opening_browser::read(&tx, input, &withheld, stopped)
+            },
         )
         .await
         .map(json_view)
@@ -1329,7 +1338,14 @@ impl OpeningBrowser {
         crate::optional_read::read_until(
             crate::optional_read::Reader::OpeningBrowserAnchor,
             self.0.clone(),
-            move |db, stopped| crate::opening_browser::anchor(db, input, stopped),
+            move |db, stopped| {
+                let tx = db.transaction()?;
+                if !input.matches_dataset(&tx)? {
+                    return Ok(crate::opening_browser::Anchor::OtherDataset);
+                }
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+                crate::opening_browser::anchor(&tx, input, &withheld, stopped)
+            },
         )
         .await
         .map(json_view)
@@ -1343,7 +1359,14 @@ impl OpeningBrowser {
         crate::optional_read::read_until(
             crate::optional_read::Reader::OpeningBrowserConflict,
             self.0.clone(),
-            move |db, stopped| crate::opening_browser::conflict(db, input, stopped),
+            move |db, stopped| {
+                let tx = db.transaction()?;
+                if !input.matches_dataset(&tx)? {
+                    return Ok(crate::opening_browser::ConflictView::OtherDataset);
+                }
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+                crate::opening_browser::conflict(&tx, input, &withheld, stopped)
+            },
         )
         .await
         .map(json_view)
@@ -1905,13 +1928,19 @@ impl StudyPuzzleMove {
     }
 }
 
-owned_operation!(ListVariantReplacements { database: PathBuf }, crate::opening_variants::list_replacements, (variant: String) -> ViewResult);
-owned_operation!(ListOpeningVariants { database: PathBuf }, crate::opening_variants::load, (base: String, color: String) -> ViewResult);
+owned_operation!(ListVariantReplacements { database: PathBuf }, crate::variant_authoring::list_replacements, (variant: String, query: crate::opening_variants::ListQuery) -> ViewResult);
+owned_operation!(ListOpeningVariants { database: PathBuf }, crate::opening_variants::load, (base: String, color: String, query: crate::opening_variants::ListQuery) -> ViewResult);
 owned_operation!(CreateOpeningVariant { writer: writer::Writer }, crate::opening_variants::create, (input: crate::opening_variants::Create) -> ApiResult);
-owned_operation!(PreviewVariantEdit { database: PathBuf }, crate::variant_authoring::preview, (input: crate::variant_authoring::Draft) -> ApiResult);
+owned_operation!(PreviewVariantEdit { database: PathBuf }, crate::variant_authoring::preview, (input: crate::variant_authoring::Preview) -> ApiResult);
 owned_operation!(CompareVariantEdit { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::variant_authoring::compare, (input: crate::variant_authoring::Compare) -> ApiResult);
 owned_operation!(SaveVariantEdit { database: PathBuf, writer: writer::Writer }, crate::variant_authoring::save, (input: crate::variant_authoring::SaveDelivery) -> ApiResult);
-owned_operation!(CoverageGaps { database: PathBuf }, crate::coverage::gaps, (id: String, page: crate::coverage::Page) -> ViewResult);
+operation_state!(CoverageGaps { database: PathBuf });
+
+impl CoverageGaps {
+    pub(super) async fn call(self, id: String, page: crate::coverage::Page) -> ViewResult {
+        crate::coverage::gaps(self.database, id, page, crate::study_disclosure::withheld_opening_positions).await
+    }
+}
 owned_operation!(CoverageStudied { database: PathBuf }, crate::coverage::studied, (id: String) -> ViewResult);
 owned_operation!(ApplyCoverage { database: PathBuf, writer: writer::Writer }, crate::coverage::apply, (id: String, input: crate::coverage::Apply) -> ApiResult);
 pub(super) struct StartCoverage {
@@ -1936,11 +1965,45 @@ impl StartCoverage {
     }
 }
 
-owned_operation!(ReviewGap { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::coverage::review::review, (address: crate::coverage::review::Address) -> Result<Json<crate::coverage::review::Reply>, ApiError>);
-owned_operation!(PreviewGapEdit { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> }, crate::gap_edit::preview, (input: crate::gap_edit::Preview) -> ApiResult);
-owned_operation!(ReplaceGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::gap_edit::replace, (input: crate::gap_edit::Replace) -> ApiResult);
-owned_operation!(CorrectGap { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> }, crate::gap_edit::correct, (input: crate::gap_edit::Correct) -> ApiResult);
-owned_operation!(SaveGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> }, crate::gap_edit::save, (input: crate::gap_edit::Save) -> ApiResult);
+operation_state!(ReviewGap { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> });
+
+impl ReviewGap {
+    pub(super) async fn call(self, address: crate::coverage::review::Address) -> Result<Json<crate::coverage::review::Reply>, ApiError> {
+        crate::coverage::review::review(self.database, self.opening_engine, address, crate::study_disclosure::withheld_opening_positions).await
+    }
+}
+operation_state!(PreviewGapEdit { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> });
+
+impl PreviewGapEdit {
+    pub(super) async fn call(self, input: crate::gap_edit::Preview) -> ApiResult {
+        crate::gap_edit::preview(self.database, self.content_preparation, self.shutdown, input,
+            crate::study_disclosure::withheld_opening_positions).await
+    }
+}
+operation_state!(ReplaceGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> });
+
+impl ReplaceGap {
+    pub(super) async fn call(self, input: crate::gap_edit::Replace) -> ApiResult {
+        crate::gap_edit::replace(self.database, self.writer, self.content_preparation, input,
+            crate::study_disclosure::withheld_opening_positions).await
+    }
+}
+operation_state!(CorrectGap { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> });
+
+impl CorrectGap {
+    pub(super) async fn call(self, input: crate::gap_edit::Correct) -> ApiResult {
+        crate::gap_edit::correct(self.database, self.content_preparation, self.shutdown, input,
+            crate::study_disclosure::withheld_opening_positions).await
+    }
+}
+operation_state!(SaveGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> });
+
+impl SaveGap {
+    pub(super) async fn call(self, input: crate::gap_edit::Save) -> ApiResult {
+        crate::gap_edit::save(self.database, self.writer, self.content_preparation, input,
+            crate::study_disclosure::withheld_opening_positions).await
+    }
+}
 owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> crate::ViewResult);
 owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest) -> ViewResult);
 pub(super) struct BrowseSimilarMoves(PathBuf);
@@ -1970,7 +2033,7 @@ pub(crate) async fn read_similar_openings(
             if !request.matches_dataset(&tx)? {
                 return Ok(BrowseReply::Unavailable { status: BrowseStatus::DatasetChanged });
             }
-            let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
+            let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
             request.read(&tx, &withheld, stopped)
         },
     ).await.map(json_view).map_err(ApiError)
@@ -1996,7 +2059,7 @@ impl OpeningPositionReply {
                 if db::dataset(&tx)? != request.dataset {
                     return Ok(PositionReply::DatasetChanged);
                 }
-                let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 request.read(&tx, &withheld)
             },
         ).await.map(json_view).map_err(ApiError)
@@ -2013,7 +2076,7 @@ pub(crate) async fn compare_published_replies(
     input: crate::repertoire_consistency::CompareTargets,
 ) -> ViewResult {
     crate::repertoire_consistency::compare_addressed(database, engine, move |db| {
-        input.resolve(db, &crate::study_card_actions::withheld_opening_positions(db)?)
+        input.resolve(db, &crate::study_disclosure::withheld_opening_positions(db)?)
     }).await
 }
 

@@ -5,7 +5,7 @@ use catalog::{
     ONLINE_WRITE_LIMIT, OPENING_LINE_WRITES, OPENING_REPLY_WRITES, OpeningCard, OpeningDestination,
     OpeningPlan, OverBudget, ReplyPublication, SavedOpening,
 };
-use opening_replacement::RETIRE_WRITES;
+use opening_replacement::{EditRejected as Rejected, RETIRE_WRITES};
 use rusqlite::{Connection, TransactionBehavior::Immediate};
 
 fn reply_writes(
@@ -121,7 +121,6 @@ impl SaveIdentity {
         destination: Option<&OpeningDestination>,
         source: Option<&str>,
     ) -> Result<Self> {
-        use crate::opening_edit::Rejected;
         ensure!(
             !dataset.is_empty()
                 && dataset.len() <= 64
@@ -144,7 +143,6 @@ impl SaveIdentity {
     }
 
     pub(crate) fn replay(&self, db: &Connection) -> Result<Option<SavedOpening>> {
-        use crate::opening_edit::Rejected;
         ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
         let Some(result) = opening_replacement::receipt(db, &self.key)? else {
             return Ok(None);
@@ -167,19 +165,23 @@ pub(crate) fn apply_in_destination(
     source: Option<&str>,
     dataset: Option<&str>,
     identity: Option<&SaveIdentity>,
-    online: bool,
+    online_positions: Option<&[String]>,
 ) -> Result<SavedOpening> {
     let tx = db.transaction_with_behavior(Immediate)?;
     if let Some(dataset) = dataset {
         ensure!(
             db::dataset(&tx)? == dataset,
-            crate::opening_edit::Rejected::OtherDataset
+            Rejected::OtherDataset
         );
     }
     if let Some(identity) = identity
         && let Some(receipt) = identity.replay(&tx)?
     {
         return Ok(receipt);
+    }
+    if let Some(positions) = online_positions {
+        let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+        crate::study_disclosure::check_opening_positions(positions, &withheld)?;
     }
     let repertoire = match (destination, source) {
         (Some(OpeningDestination::Existing { repertoire_id }), None) => {
@@ -196,7 +198,7 @@ pub(crate) fn apply_in_destination(
         (None, Some(source)) => Some(catalog::branch_repertoire(&tx, source, &plan.color)?),
         (Some(_), Some(_)) => anyhow::bail!("Choose one opening destination."),
     };
-    let budget = online.then_some(ONLINE_WRITE_LIMIT - usize::from(identity.is_some()));
+    let budget = online_positions.map(|_| ONLINE_WRITE_LIMIT - usize::from(identity.is_some()));
     let result = apply_line(&tx, plan, repertoire.as_deref(), budget)?;
     if let Some(identity) = identity {
         let reply = serde_json::json!({ "fingerprint": identity.fingerprint, "result": result });
@@ -582,7 +584,7 @@ mod tests {
                 None,
                 Some(&dataset),
                 Some(&identity),
-                true
+                Some(&[])
             )
             .is_err()
         );
@@ -597,7 +599,7 @@ mod tests {
             None,
             Some(&dataset),
             Some(&identity),
-            true,
+            Some(&[]),
         )?;
         opening_catalog::archive_line(&db, &accepted.id)?;
         let before = db.total_changes();
@@ -608,7 +610,7 @@ mod tests {
             None,
             Some(&dataset),
             Some(&identity),
-            true,
+            Some(&[]),
         )?;
         assert_eq!(accepted.id, replayed.id);
         assert_eq!(db.total_changes(), before);
@@ -618,7 +620,7 @@ mod tests {
         // The predecessor path has no receipt. Exercise it on the same
         // archived line to witness the restore the browser retry must avoid.
         let legacy =
-            apply_in_destination(&mut db, &plan, Some(&destination), None, None, None, true)?;
+            apply_in_destination(&mut db, &plan, Some(&destination), None, None, None, Some(&[]))?;
         assert_eq!(legacy.id, accepted.id);
         let lines: i64 =
             db.query_row("SELECT count(*) FROM authored_openings", [], |r| r.get(0))?;
@@ -737,6 +739,7 @@ mod tests {
                 dataset: None,
                 identity: None,
                 plan,
+                positions: Vec::new(),
                 destination: Some(OpeningDestination::Existing {
                     repertoire_id: repertoire.clone(),
                 }),

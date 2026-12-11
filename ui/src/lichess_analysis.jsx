@@ -3,18 +3,23 @@ import { position } from "./board.jsx";
 
 const analysis = "https://lichess.org/analysis";
 
-export function LichessAnalysis({ route, color }) {
+export function lichessPgnUrl(pgn, color) {
+  // Lichess treats plus signs in the path as spaces.
+  return `${analysis}/pgn/${encodeURIComponent(pgn.replaceAll("+", ""))}?color=${color}`;
+}
+
+export function LichessAnalysis({ route, color, opening = false }) {
   const pgn = position(route).pgn();
-  // Lichess treats plus signs in the path as spaces and clips PGN at 5,000 characters.
-  const inline = encodeURIComponent(pgn.replaceAll("+", ""));
-  if (inline.length <= 5000) {
-    return <a className="lichess-analysis-link" href={`${analysis}/pgn/${inline}?color=${color}`}
+  const url = lichessPgnUrl(pgn, color);
+  // Lichess clips long inline PGNs.
+  if (url.length - `${analysis}/pgn/?color=${color}`.length <= 5000) {
+    return <a className="lichess-analysis-link" href={url}
       target="_blank" rel="noopener noreferrer">Analyze on Lichess</a>;
   }
   return <>
     <a className="lichess-analysis-link" href={`${analysis}/standard/${encodeURIComponent(route.fen)}?color=${color}`}
       target="_blank" rel="noopener noreferrer">Analyze starting position on Lichess</a>
     <a className="lichess-analysis-link" href={`data:application/x-chess-pgn,${encodeURIComponent(pgn)}`}
-      download="tempo-puzzle.pgn">Download full puzzle PGN</a>
+      download={opening ? "tempo-opening.pgn" : "tempo-puzzle.pgn"}>Download full {opening ? "opening" : "puzzle"} PGN</a>
   </>;
 }

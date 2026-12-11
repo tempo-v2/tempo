@@ -185,6 +185,9 @@ pub fn backfill_views(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+// Application supplies the withheld position facts from the same read snapshot.
+pub(crate) type WithheldPositions = fn(&Connection) -> Result<Vec<String>>;
+
 pub mod review;
 mod scan;
 pub use catalog::authored_reply_revision as revision;
@@ -270,7 +273,13 @@ fn gap_chunk(db: &Connection, id: &str, page: usize) -> Result<Vec<Gap>> {
         .unwrap_or_default())
 }
 
-fn page_view(db: &Connection, id: &str, offset: usize) -> Result<Value> {
+fn page_view(
+    db: &Connection,
+    id: &str,
+    offset: usize,
+    withheld: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Value> {
     let (scan, rev) = scan_metadata(db, id)?;
     let (encoded, model): (String, String) = db.query_row(
         "SELECT header,model_id FROM coverage_view WHERE report_id=?1",
@@ -299,15 +308,41 @@ fn page_view(db: &Connection, id: &str, offset: usize) -> Result<Value> {
             );
         }
     }
+    let dataset = crate::db::dataset(db)?;
+    let disclosure_basis = crate::opening_disclosure::basis(withheld);
+    let verified = scan.variant.is_none() && base_report_id(&dataset, rev, &scan)? == id;
+    let check = || {
+        ensure!(!stopped(), optional_read::Unavailable);
+        Ok(())
+    };
+    if !withheld.is_empty() {
+        let mut protected = chess::route_crosses_positions(&scan.route, withheld, &check)?;
+        for gap in &gaps {
+            if protected {
+                break;
+            }
+            protected = chess::route_crosses_positions(&recorded_lead_in(&scan, gap), withheld, &check)?;
+        }
+        if protected {
+            // Retained pre-dataset commands use the report's origin proof, not its moves.
+            let mut result = json!({
+                "id": id, "dataset": dataset, "withheld": true, "disclosure_basis": disclosure_basis,
+            });
+            if verified {
+                result["verified_dataset"] = json!(dataset);
+            }
+            return Ok(result);
+        }
+    }
     header["stale"] = json!(!fresh(db, id, &scan, rev)?);
     if let Some(variant) = &scan.variant {
         header["variant_name"] = json!(crate::opening_variants::name(db, variant)?);
     }
-    let dataset = crate::db::dataset(db)?;
-    if scan.variant.is_none() && base_report_id(&dataset, rev, &scan)? == id {
+    if verified {
         header["verified_dataset"] = json!(dataset);
     }
     header["dataset"] = json!(dataset);
+    header["disclosure_basis"] = json!(disclosure_basis);
     header["id"] = json!(id);
     header["scan"] = serde_json::to_value(scan)?;
     header["gaps"] = serde_json::to_value(gaps)?;
@@ -381,11 +416,18 @@ fn allow_gap_page_reads(db: &Connection) {
     }));
 }
 
-pub async fn gaps(database: std::path::PathBuf, id: String, page: Page) -> ViewResult {
-    crate::optional_read::read(optional_read::Reader::CoverageGaps, database, move |c| {
-        allow_gap_page_reads(c);
+pub async fn gaps(
+    database: std::path::PathBuf,
+    id: String,
+    page: Page,
+    withheld: WithheldPositions,
+) -> ViewResult {
+    crate::optional_read::read_until(optional_read::Reader::CoverageGaps, database, move |c, stopped| {
         let tx = c.transaction()?;
-        page_view(&tx, &id, page.offset)
+        let positions = withheld(&tx)?;
+        // Only the independently composed disclosure capability may read Study facts.
+        allow_gap_page_reads(&tx);
+        page_view(&tx, &id, page.offset, &positions, stopped)
     })
     .await
     .map(crate::json_view::json_view)
@@ -677,7 +719,7 @@ mod tests {
         let gap_reader = Database::read(&database)?;
         allow_gap_page_reads(&gap_reader);
         for (offset, length) in [(0, 30), (29, 30), (60, 5), (65, 0)] {
-            let page = page_view(&gap_reader, "fixture", offset)?;
+            let page = page_view(&gap_reader, "fixture", offset, &[], &|| false)?;
             let gaps = page["gaps"].as_array().unwrap();
             assert_eq!(gaps.len(), length);
             for (index, gap) in gaps.iter().enumerate() {
@@ -701,6 +743,134 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn routed_coverage_withholds_retained_answers_and_preserves_unrelated_reports() -> Result<()> {
+        use axum::http::StatusCode;
+        use std::sync::Arc;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("coverage-disclosure.sqlite");
+        let db = Database::init(&path)?;
+        let dataset = crate::db::dataset(&db)?;
+        let route = |pgn| -> Result<chess::Route> { Ok(chess::parse_gap_pgn(pgn)?.main) };
+        let protected = route("1. e4 c5 2. Nf3 Nc6")?;
+        let position = chess::fen(&chess::board_at(&protected, protected.moves.len())?);
+        let protected_id = chess::position_id(&chess::position(&position)?);
+        let book = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Sicilian".into(), color: "white".into(), start_at: 0,
+            route: route("1. e4 c5 2. Nf3 Nc6 3. Nc3 Nf6 4. Bb5")?,
+        }, None)?;
+        catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Other line".into(), color: "white".into(), start_at: 0,
+            route: route("1. e4 c5 2. Nf3 d6 3. d4")?,
+        }, Some(&book))?;
+        let seed = |lead: chess::Route, moves: Vec<String>, through: u32| -> Result<String> {
+            let scan = Scan {
+                repertoire: book.clone(), color: "white".into(), variant: None,
+                dataset: None, route: lead, through,
+            };
+            let rev = revision(&db, &book)?;
+            let id = base_report_id(&dataset, rev, &scan)?;
+            let mut end = scan.route.clone();
+            end.moves.extend(moves.iter().cloned());
+            let gap = Gap {
+                fen: chess::fen(&chess::board_at(&end, end.moves.len())?),
+                moves, variant_owned: false, probability: 1.0,
+            };
+            let forecast = Forecast {
+                model: ForecastModel::Maia3, gaps: vec![gap], reach: HashMap::new(),
+                paths: vec![], ended: 0.0, conflict: 0.0, unresolved: 0.0,
+            };
+            db.execute("INSERT INTO coverage_report VALUES(?1,?2,?3,?4,?5)",
+                (&id, &book, rev, serde_json::to_string(&scan)?, serde_json::to_string(&forecast)?))?;
+            Projection::prepare(&forecast)?.insert(&db, &id)?;
+            Ok(id)
+        };
+        let review = seed(protected.clone(), vec![], 4)?;
+        let crosses = seed(protected, vec!["b1c3".into(), "g8f6".into()], 5)?;
+        let unrelated = seed(route("1. e4 c5 2. Nf3 d6")?, vec![], 4)?;
+        let draft = json!({"report":review,"gap":0,"pgn":"1. e4 c5 2. Nf3 Nc6 3. c3"});
+        let receipt_key = chess::id(&["gap-save-v1", &serde_json::to_string(
+            &serde_json::from_value::<crate::gap_edit::Draft>(draft.clone())?,
+        )?]);
+        let receipt = json!({"command":receipt_key,"lines":["already accepted"]});
+        crate::opening_replacement::record_receipt(&db, &receipt_key, &receipt)?;
+
+        let app = Arc::new(crate::application::Runtime::new(
+            path.clone(), crate::writer::Writer::start(db, None)?, None,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(axum::serve(listener, crate::router(directory.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(4)).build()?;
+            let request = async |tail: &str, payload: Option<Value>| -> Result<(StatusCode, Value)> {
+                let url = format!("http://127.0.0.1:{port}/api/coverage/{tail}");
+                let req = match payload {
+                    Some(body) => client.post(url).json(&body),
+                    None => client.get(url),
+                };
+                let result = req.send().await?;
+                Ok((result.status(), result.json().await?))
+            };
+            let inspect = |report: &str| json!({"report":report,"gap":0});
+            let review_page = format!("{review}/gaps");
+            let crossing_page = format!("{crosses}/gaps");
+            let unrelated_page = format!("{unrelated}/gaps");
+            let correction = json!({"draft":draft,"position":protected_id});
+            let (status, opening) = request(&crossing_page, None).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(opening["gaps"][0]["moves"], json!(["b1c3", "g8f6"]));
+            assert_eq!(request("gaps/review", Some(inspect(&review))).await?.1["san"], "Nc3");
+            assert_eq!(request("preview", Some(draft.clone())).await?.1["conflicts"][0]["saved"]["movement"], "b1c3");
+            assert!(request("correct", Some(correction.clone())).await?.1["pgn"].as_str().unwrap().contains("Nc3"));
+
+            let mut fixture = Database::open(&path)?;
+            let tx = fixture.transaction()?;
+            let tactic = chess::Route { fen: position, moves: vec!["b1c3".into()] };
+            let puzzle = catalog::apply_authored_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+                name: "Blind fixture", route: &tactic, answers: &tactic.moves, source: None,
+            })?, None)?;
+            crate::tactic_capture::bind_solution(&tx, &puzzle)?;
+            crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+            tx.commit()?;
+
+            let hidden = request(&crossing_page, None).await?;
+            let protected_basis = hidden.1["disclosure_basis"].as_str().unwrap().to_owned();
+            assert_eq!(hidden, (StatusCode::OK, json!({
+                "id":crosses,"dataset":dataset,"verified_dataset":dataset,"withheld":true,
+                "disclosure_basis":protected_basis,
+            })));
+            assert_ne!(opening["disclosure_basis"], protected_basis);
+            assert_eq!(request(&review_page, None).await?.1["gaps"][0]["moves"], json!([]),
+                "stopping at the position never names its reply");
+            for report in [&review, &crosses] {
+                let (status, evidence) = request("gaps/review", Some(inspect(report))).await?;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(evidence, json!({"report":report,"gap":0,"status":"withheld"}));
+            }
+            let mut matching = draft.clone();
+            matching["pgn"] = json!("1. e4 c5 2. Nf3 Nc6 3. Nc3");
+            let blocked = request("preview", Some(draft.clone())).await?;
+            assert!(!blocked.0.is_success());
+            assert_eq!(blocked.1["error"], crate::study_disclosure::OpeningAnswerWithheld.to_string());
+            assert_eq!(request("preview", Some(matching)).await?, blocked);
+            assert_eq!(request("correct", Some(correction)).await?, blocked);
+            assert_eq!(request("gaps/review", Some(inspect(&unrelated))).await?.1["san"], "d4");
+            let unaffected_page = request(&unrelated_page, None).await?.1;
+            assert!(unaffected_page["gaps"].is_array());
+            assert_eq!(unaffected_page["disclosure_basis"], protected_basis,
+                "even an unaffected page cannot extend previously disclosed page sets");
+            let unrelated_draft = json!({"report":unrelated,"gap":0,"pgn":"1. e4 c5 2. Nf3 d6 3. d4"});
+            assert_eq!(request("preview", Some(unrelated_draft)).await?.1["responses"][0]["status"], "existing");
+            assert_eq!(request("save", Some(json!({"draft":draft,"command":receipt_key,"dataset":dataset}))).await?,
+                (StatusCode::OK, receipt));
+            Ok(())
+        }.await;
+        server.abort();
+        result
     }
 
     #[tokio::test]

@@ -6,13 +6,14 @@ use crate::{
         self, Basis, DatasetChanged, Line, PLY_LIMIT, Scope, UnownedScope, basis, insert_line,
         prepare_line, resolve,
     },
-    optional_read::Reader,
+    optional_read::{self, Reader, Unavailable},
+    study_disclosure::{OpeningAnswerWithheld, withheld_opening_positions},
 };
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -53,6 +54,13 @@ pub struct Draft {
 }
 
 #[derive(Deserialize)]
+pub struct Preview {
+    #[serde(flatten)]
+    pub(crate) draft: Draft,
+    pub(crate) dataset: String,
+}
+
+#[derive(Deserialize)]
 pub struct Compare {
     draft: Draft,
     command: String,
@@ -85,6 +93,7 @@ struct Edit {
     comparison: Option<(String, [String; 2])>,
     variant_name: String,
     shared_reentry: bool,
+    addressed_positions: BTreeSet<String>,
 }
 
 enum Mutation {
@@ -109,12 +118,66 @@ fn command(dataset: &str, draft: &Draft, basis: &Basis) -> Result<String> {
     ]))
 }
 
+struct Disclosure {
+    withheld: Vec<String>,
+    addressed: BTreeSet<String>,
+}
+
+impl Disclosure {
+    fn current(db: &Connection) -> Result<Self> {
+        Ok(Self {
+            withheld: withheld_opening_positions(db)?,
+            addressed: BTreeSet::new(),
+        })
+    }
+
+    fn position(&mut self, position: String) -> Result<()> {
+        ensure!(!self.withheld.contains(&position), OpeningAnswerWithheld);
+        self.addressed.insert(position);
+        Ok(())
+    }
+
+    fn route(&mut self, route: &chess::Route, stopped: &dyn Fn() -> bool) -> Result<()> {
+        chess::visit_route(route, |_, board, _| {
+            ensure!(!stopped(), Unavailable);
+            self.position(chess::position_id(board))
+        })
+    }
+}
+
+fn check_disclosure(db: &Connection, addressed: &BTreeSet<String>) -> Result<()> {
+    let withheld = withheld_opening_positions(db)?;
+    ensure!(
+        !withheld.iter().any(|position| addressed.contains(position)),
+        OpeningAnswerWithheld
+    );
+    Ok(())
+}
+
+pub async fn list_replacements(
+    database: std::path::PathBuf,
+    variant: String,
+    query: opening_variants::ListQuery,
+) -> crate::ViewResult {
+    optional_read::read_until(Reader::VariantReplacements, database, move |db, stopped| {
+        let tx = db.transaction()?;
+        let dataset = query.check_dataset(&tx)?;
+        let withheld = withheld_opening_positions(&tx)?;
+        let (rows, hidden) = opening_variants::replacement_page(&tx, &variant, &withheld, stopped)?;
+        Ok(serde_json::json!({"dataset":dataset,"replacements":rows,"withheld":hidden}))
+    })
+    .await
+    .map(crate::json_view::json_view)
+    .map_err(ApiError)
+}
+
 fn prepare_edit(
     db: &Connection,
     draft: &Draft,
     dataset: String,
     stopped: &dyn Fn() -> bool,
 ) -> Result<Edit> {
+    let mut disclosure = Disclosure::current(db)?;
     if let Address::Remove {
         base,
         color,
@@ -124,8 +187,11 @@ fn prepare_edit(
         ..
     } = &draft.address
     {
+        disclosure.position(position.clone())?;
         let basis = basis(db, base, color, variant)?;
-        let selected = opening_variants::removal(db, variant, position, alternate)?;
+        let selected = opening_variants::removal(db, variant, position, alternate, stopped, |route| {
+            disclosure.route(route, stopped)
+        })?;
         return Ok(Edit {
             command: command(&dataset, draft, &basis)?,
             dataset,
@@ -138,6 +204,7 @@ fn prepare_edit(
             comparison: None,
             variant_name: opening_variants::name(db, variant)?,
             shared_reentry: false,
+            addressed_positions: disclosure.addressed,
         });
     }
     ensure!(
@@ -150,6 +217,11 @@ fn prepare_edit(
         "Save one continuation at a time."
     );
     let mut route = game.main;
+    ensure!(
+        route.moves.len() <= PLY_LIMIT,
+        "Enter a legal continuation after the selected position."
+    );
+    disclosure.route(&route, stopped)?;
     let (base, color, variant, start_at, replaces, base_lead) = match &draft.address {
         Address::Override {
             base,
@@ -172,7 +244,9 @@ fn prepare_edit(
             );
             let variant = scan.variant.clone().context("Choose a variant report.")?;
             let lead = crate::coverage::recorded_lead_in(&scan, &gap);
+            disclosure.route(&lead, stopped)?;
             let start_at = lead.moves.len();
+            disclosure.position(chess::position_id(&chess::board_at(&lead, start_at)?))?;
             ensure!(
                 chess::fen(&chess::position(&route.fen)?)
                     == chess::fen(&chess::position(&lead.fen)?)
@@ -192,7 +266,7 @@ fn prepare_edit(
     };
     let basis = basis(db, &base, &color, &variant)?;
     ensure!(
-        start_at < route.moves.len() && route.moves.len() <= PLY_LIMIT,
+        start_at < route.moves.len(),
         "Enter a legal continuation after the selected position."
     );
     let board = chess::board_at(&route, start_at)?;
@@ -226,6 +300,7 @@ fn prepare_edit(
         let continuation = &route.moves[start_at..];
         start_at = witness.moves.len();
         witness.moves.extend_from_slice(continuation);
+        disclosure.route(&witness, stopped)?;
         route = witness;
         if !variant_owned {
             let plan = catalog::prepare_opening(&catalog::OpeningInput {
@@ -277,23 +352,26 @@ fn prepare_edit(
         comparison,
         variant_name,
         shared_reentry,
+        addressed_positions: disclosure.addressed,
     })
 }
 
-async fn prepare_preview(database: std::path::PathBuf, draft: Draft) -> Result<Edit> {
+async fn prepare_preview(database: std::path::PathBuf, draft: Draft, expected_dataset: String) -> Result<Edit> {
     crate::optional_read::read_value(Reader::VariantPreview, database, move |db, stopped| {
         let tx = db.transaction()?;
         let dataset = crate::db::dataset(&tx)?;
+        ensure!(dataset == expected_dataset, DatasetChanged);
         draft.address.check_dataset(&dataset)?;
         prepare_edit(&tx, &draft, dataset, stopped)
     })
     .await
 }
 
-pub async fn preview(database: std::path::PathBuf, draft: Draft) -> crate::ApiResult {
+pub async fn preview(database: std::path::PathBuf, input: Preview) -> crate::ApiResult {
+    let Preview { draft, dataset } = input;
     let draft_id = draft_identity(&draft).map_err(ApiError)?;
     let address = draft.address.clone();
-    let edit = prepare_preview(database, draft).await.map_err(ApiError)?;
+    let edit = prepare_preview(database, draft, dataset).await.map_err(ApiError)?;
     let moves = edit
         .comparison
         .as_ref()
@@ -327,29 +405,29 @@ pub async fn compare(
     opening_engine: Option<crate::opening_engine::Endpoint>,
     input: Compare,
 ) -> crate::ApiResult {
-    let edit =
-        crate::optional_read::read_value(Reader::VariantCompare, database, move |db, stopped| {
-            let tx = db.transaction()?;
-            let dataset = crate::db::dataset(&tx)?;
-            ensure!(dataset == input.dataset, DatasetChanged);
-            let Address::Override {
-                base,
-                color,
-                variant,
-                ..
-            } = &input.draft.address
-            else {
-                anyhow::bail!("Select an override to compare.");
-            };
-            let current = basis(&tx, base, color, variant)?;
-            ensure!(
-                command(&dataset, &input.draft, &current)? == input.command,
-                catalog::Stale
-            );
-            prepare_edit(&tx, &input.draft, dataset, stopped)
-        })
-        .await
-        .map_err(ApiError)?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(5500);
+    let edit = read_comparison(database.clone(), deadline, move |db, stopped| {
+        let tx = db.transaction()?;
+        let dataset = crate::db::dataset(&tx)?;
+        ensure!(dataset == input.dataset, DatasetChanged);
+        let Address::Override {
+            base,
+            color,
+            variant,
+            ..
+        } = &input.draft.address
+        else {
+            anyhow::bail!("Select an override to compare.");
+        };
+        let current = basis(&tx, base, color, variant)?;
+        ensure!(
+            command(&dataset, &input.draft, &current)? == input.command,
+            catalog::Stale
+        );
+        prepare_edit(&tx, &input.draft, dataset, stopped)
+    })
+    .await
+    .map_err(ApiError)?;
     let (fen, moves) = edit
         .comparison
         .context("Select an override to compare.")
@@ -370,12 +448,41 @@ pub async fn compare(
         opening_engine.as_ref(),
         fen,
         moves,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+        deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(5)),
     )
     .await;
+    let Edit {
+        dataset, base, color, variant, basis: observed, command, addressed_positions, ..
+    } = edit;
+    let returned_dataset = dataset.clone();
+    read_comparison(database, deadline, move |db, _| {
+        let tx = db.transaction()?;
+        ensure!(crate::db::dataset(&tx)? == dataset, DatasetChanged);
+        check_disclosure(&tx, &addressed_positions)?;
+        ensure!(basis(&tx, &base, &color, &variant)? == observed, catalog::Stale);
+        Ok(())
+    })
+    .await
+    .map_err(ApiError)?;
     Ok(axum::Json(serde_json::json!({
-        "evaluation":result,"notation":notation,"command":edit.command,"dataset":edit.dataset
+        "evaluation":result,"notation":notation,"command":command,"dataset":returned_dataset
     })))
+}
+
+async fn read_comparison<T: Send + 'static>(
+    database: std::path::PathBuf,
+    deadline: tokio::time::Instant,
+    work: impl FnOnce(&mut Connection, &dyn Fn() -> bool) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    optional_read::project_before(
+        Reader::VariantCompare,
+        database,
+        deadline.into_std().min(std::time::Instant::now() + optional_read::DEADLINE),
+        optional_read::VM_BUDGET,
+        work,
+        |value, _, _| Ok(value),
+    )
+    .await
 }
 
 enum PreparedSave {
@@ -504,6 +611,7 @@ fn commit_save(
     if let Some(prior) = settled_save(&tx, &edit.dataset, &edit.command, draft_id)? {
         return Ok(prior);
     }
+    check_disclosure(&tx, &edit.addressed_positions)?;
     ensure!(
         basis(&tx, &edit.base, &edit.color, &edit.variant)? == edit.basis,
         catalog::Stale
@@ -549,12 +657,20 @@ mod tests {
         os::unix::fs::{MetadataExt, PermissionsExt},
         sync::{
             Arc,
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
 
+    #[derive(Default)]
+    struct ComparisonGate {
+        hold: AtomicBool,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
     async fn comparison_engine(
         database: &std::path::Path,
+        gate: Option<Arc<ComparisonGate>>,
     ) -> Result<(u32, Arc<AtomicUsize>, tokio::task::JoinHandle<()>)> {
         use crate::tactic_worker_protocol as wire;
         use tokio::io::{AsyncBufReadExt, BufReader};
@@ -583,6 +699,12 @@ mod tests {
                     wire::EngineMode::CompareReplies { .. }
                 ));
                 count.fetch_add(1, Ordering::SeqCst);
+                if let Some(gate) = &gate {
+                    if gate.hold.swap(false, Ordering::SeqCst) {
+                        gate.started.notify_one();
+                        gate.release.notified().await;
+                    }
+                }
                 let _ = wire::send(&mut stream, &wire::ReplyComparison::Busy).await;
             }
         });
@@ -624,6 +746,149 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn variant_removal_protects_the_saved_lead_in_at_preview_and_write_claim() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("variant-removal.sqlite");
+        let db = Database::init(&database)?;
+        let dataset = crate::db::dataset(&db)?;
+        let route = |pgn| -> Result<chess::Route> { Ok(chess::parse_gap_pgn(pgn)?.main) };
+        let base = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Queen's Gambit".into(), color: "white".into(), start_at: 0,
+            route: route("1. d4 d5 2. c4 e6 3. Nc3")?,
+        }, None)?;
+        catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "King's Indian".into(), color: "white".into(), start_at: 0,
+            route: route("1. d4 Nf6 2. c4 g6 3. Nc3")?,
+        }, Some(&base))?;
+        let variant = "removal-fixture";
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES(?1,?2,'white','Fixture')",
+            (variant, &base))?;
+        let hidden = route("1. d4 d5 2. c4 e6 3. Nf3")?;
+        let public = route("1. d4 Nf6 2. c4 g6 3. Nf3")?;
+        for candidate in [&hidden, &public] {
+            let (line, _) = prepare_line(&db, &base, "white", variant, Line {
+                start_at: 4, route: candidate.clone(), replaces: true,
+            }, &|| false)?;
+            insert_line(&db, variant, &line)?;
+        }
+        let preferred = |candidate: &chess::Route| -> Result<Value> {
+            let target = chess::position_id(&chess::board_at(candidate, 4)?);
+            Ok(json!({"address":{"kind":"remove","base":base,"color":"white","variant":variant,
+                "position":target,"dataset":dataset,"alternate":candidate.moves[4]},"pgn":""}))
+        };
+        let hidden_draft = preferred(&hidden)?;
+        let public_draft = preferred(&public)?;
+        let mut wrong_draft = hidden_draft.clone();
+        wrong_draft["address"]["alternate"] = json!("b1c3");
+        let prior = basis(&db, &base, "white", variant)?;
+        let writer = crate::writer::Writer::start(db, None)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(axum::serve(listener, router(root.path(), port, app)).into_future());
+        let result = async {
+            let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build()?;
+            let post = async |action: &str, input: &Value| -> Result<(StatusCode, Value)> {
+                let mut body = input.clone();
+                if action == "preview" && body.get("dataset").is_none() {
+                    body["dataset"] = json!(dataset);
+                }
+                let response = http.post(format!("http://127.0.0.1:{port}/api/coverage/variants/{action}"))
+                    .json(&body).send().await?;
+                Ok((response.status(), response.json().await?))
+            };
+            let old_profile = Database::init(&root.path().join("previous-profile.sqlite"))?;
+            let old_dataset = crate::db::dataset(&old_profile)?;
+            assert_eq!(catalog::save_opening(&old_profile, &catalog::OpeningInput {
+                name: "Queen's Gambit".into(), color: "white".into(), start_at: 0,
+                route: route("1. d4 d5 2. c4 e6 3. Nc3")?,
+            }, None)?, base);
+            old_profile.execute("INSERT INTO opening_variant(id,base,color,name) VALUES(?1,?2,'white','Earlier profile')",
+                (variant, &base))?;
+            let list_url = format!("http://127.0.0.1:{port}/api/coverage/variants/{variant}");
+            let missing = http.get(&list_url).send().await?;
+            assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+            let crossed = http.get(&list_url).query(&[("dataset", &old_dataset)]).send().await?;
+            assert_eq!(crossed.status(), StatusCode::CONFLICT, "a request from the old profile cannot read the active profile's replacement routes");
+            let crossed = crossed.json::<Value>().await?;
+            assert_eq!(crossed["code"], "variant_dataset_changed");
+            assert!(crossed.get("replacements").is_none());
+            let catalog_url = format!("http://127.0.0.1:{port}/api/coverage/variants/{base}/white");
+            assert_eq!(http.get(&catalog_url).send().await?.status(), StatusCode::BAD_REQUEST);
+            let crossed_catalog = http.get(&catalog_url).query(&[("dataset", &old_dataset)]).send().await?;
+            assert_eq!(crossed_catalog.status(), StatusCode::CONFLICT, "a request from the old profile cannot read the active profile's variant names");
+            let crossed_catalog = crossed_catalog.json::<Value>().await?;
+            assert_eq!(crossed_catalog["code"], "variant_dataset_changed");
+            assert!(crossed_catalog.get("variants").is_none());
+            let visible_catalog = http.get(&catalog_url).query(&[("dataset", &dataset)]).send().await?
+                .error_for_status()?.json::<Value>().await?;
+            assert_eq!(visible_catalog["dataset"], dataset);
+            assert_eq!(visible_catalog["variants"][0]["name"], "Fixture");
+            let visible = http.get(&list_url).query(&[("dataset", &dataset)]).send().await?
+                .error_for_status()?.json::<Value>().await?;
+            assert_eq!(visible["dataset"], dataset);
+            assert_eq!(visible["replacements"].as_array().unwrap().len(), 2);
+            assert!(visible["replacements"].as_array().unwrap().iter().any(|row| row["alternate"] == "g1f3"));
+
+            let mut foreign = json!({"address":{"kind":"override","base":base,"color":"white","variant":variant,"ply":4},
+                "pgn":"1. d4 d5 2. c4 e6 3. Nf3"});
+            let missing = http.post(format!("http://127.0.0.1:{port}/api/coverage/variants/preview"))
+                .json(&foreign).send().await?;
+            assert_eq!(missing.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            foreign["dataset"] = json!("different-dataset");
+            let (status, rejection) = post("preview", &foreign).await?;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(rejection["code"], "variant_dataset_changed");
+            assert!(rejection.get("variant_name").is_none());
+            let (status, preview) = post("preview", &hidden_draft).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(preview["removes"], 1);
+            let save = json!({"draft":hidden_draft,"command":preview["command"],"dataset":dataset});
+            let staged = serde_json::from_value::<Save>(save.clone())?;
+            let draft_id = draft_identity(&staged.draft)?;
+            let PreparedSave::Pending(edit) = prepare_save(&mut Database::read(&database)?, &staged, &draft_id, &|| false)? else {
+                anyhow::bail!("Expected an unsettled removal");
+            };
+            let protected_fen = chess::fen(&chess::board_at(&hidden, 2)?);
+            writer.foreground(move |db| {
+                let tx = db.transaction()?;
+                let route = chess::Route { fen: protected_fen, moves: vec!["c2c4".into()] };
+                let puzzle = catalog::apply_authored_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+                    name: "Protected removal lead-in", route: &route, answers: &route.moves, source: None,
+                })?, None)?;
+                crate::tactic_capture::bind_solution(&tx, &puzzle)?;
+                crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+                tx.commit()?;
+                Ok(())
+            }).await?;
+            let address = staged.draft.address;
+            let blocked = writer.foreground(move |db| commit_save(db, edit, &draft_id, address)).await;
+            assert!(matches!(blocked, Err(error) if error.is::<OpeningAnswerWithheld>()),
+                "a prepared removal must check the saved lead-in at write claim");
+
+            let denied = post("preview", &hidden_draft).await?;
+            assert_eq!(denied.0, StatusCode::CONFLICT);
+            assert_eq!(denied.1["code"], "opening_answer_withheld");
+            assert_eq!(post("preview", &wrong_draft).await?, denied, "wrong alternate must disclose the same outcome");
+            assert_eq!(post("save", &save).await?, denied);
+            let db = Database::read(&database)?;
+            assert_eq!(basis(&db, &base, "white", variant)?, prior);
+            assert!(crate::opening_replacement::receipt(&db, save["command"].as_str().unwrap())?.is_none());
+
+            let (status, preview) = post("preview", &public_draft).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(preview["removes"], 1);
+            let public_save = json!({"draft":public_draft,"command":preview["command"],"dataset":dataset});
+            let accepted = post("save", &public_save).await?;
+            assert_eq!(accepted.0, StatusCode::OK);
+            assert_eq!(post("save", &public_save).await?, accepted);
+            Ok(())
+        }.await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
     async fn http_variant_saves_are_fenced_and_replay_without_publishing_cards() -> Result<()> {
         let root = tempfile::Builder::new().prefix("tv").tempdir_in("/tmp")?;
         let database = root.path().join("variant-http.sqlite");
@@ -644,7 +909,8 @@ mod tests {
         };
         let original_cards = count(&db)?;
         let writer = crate::writer::Writer::start(db, None)?;
-        let (owner, engine_calls, engine) = comparison_engine(&database).await?;
+        let gate = Arc::new(ComparisonGate::default());
+        let (owner, engine_calls, engine) = comparison_engine(&database, Some(gate.clone())).await?;
         let app =
             Arc::new(Runtime::new(database.clone(), writer.clone(), None).with_test_engine(owner));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -655,14 +921,15 @@ mod tests {
             let http = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(5))
                 .build()?;
-            let post = |suffix: &str, input: Value| {
+            let dataset = crate::db::dataset(&Database::read(&database)?)?;
+            let post = |suffix: &str, mut input: Value| {
+                if suffix == "/preview" { input["dataset"] = json!(dataset); }
                 http.post(format!(
                     "http://127.0.0.1:{port}/api/coverage/variants{suffix}"
                 ))
                 .json(&input)
                 .send()
             };
-            let dataset = crate::db::dataset(&Database::read(&database)?)?;
             use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
             writer.foreground(|db| {
                 db.flush_prepared_statement_cache();
@@ -696,7 +963,7 @@ mod tests {
             );
             let browse = |address: String| {
                 http.get(format!("http://127.0.0.1:{port}/api/coverage/variants/{address}"))
-                    .send()
+                    .query(&[("dataset", &dataset)]).send()
             };
             let (preview, variants, replacements) = tokio::try_join!(
                 post("/preview", draft.clone()),
@@ -786,7 +1053,7 @@ mod tests {
             let accepted_id = accepted["command"].as_str().unwrap();
             crate::opening_replacement::record_receipt(&other_db, accepted_id, &accepted)?;
             let other_writer = crate::writer::Writer::start(other_db, None)?;
-            let (other_owner, other_engine_calls, other_engine) = comparison_engine(&other_path).await?;
+            let (other_owner, other_engine_calls, other_engine) = comparison_engine(&other_path, None).await?;
             let other_app = Arc::new(Runtime::new(other_path.clone(), other_writer.clone(), None)
                 .with_test_engine(other_owner));
             let other_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -807,7 +1074,7 @@ mod tests {
             let wrong_compare = http.post(format!("http://127.0.0.1:{other_port}/api/coverage/variants/compare"))
                 .json(&command).send().await;
             let other_variants = http.get(format!("http://127.0.0.1:{other_port}/api/coverage/variants/{base}/white"))
-                .send().await;
+                .query(&[("dataset", &other_dataset)]).send().await;
             other_server.abort();
             other_engine.abort();
             let other_variants = other_variants?.error_for_status()?.json::<Value>().await?;
@@ -974,8 +1241,7 @@ mod tests {
                 &chess::position_id(&chess::board_at(&chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6")?.main, 4)?),
             )?.unwrap();
             assert_eq!(italian.movement, "f1c4");
-            let replacements = http.get(format!("http://127.0.0.1:{port}/api/coverage/variants/{id}"))
-                .send().await?.error_for_status()?.json::<Value>().await?;
+            let replacements = browse(id.to_owned()).await?.error_for_status()?.json::<Value>().await?;
             let row = &replacements["replacements"][0];
             assert_eq!(row["movement"], "Bb5");
             assert_eq!(row["alternate"], "f1b5");
@@ -1085,7 +1351,7 @@ mod tests {
             assert_eq!(fresh["command"], current["command"]);
             assert_eq!(engine_calls.load(Ordering::SeqCst), 2);
 
-            let mut replacement = compare_draft;
+            let mut replacement = compare_draft.clone();
             replacement["pgn"] = json!("1. e4 e5 2. Nf3 Nc6 3. d4");
             let next = post("/preview", replacement.clone()).await?.error_for_status()?.json::<Value>().await?;
             post("/save", json!({"draft":replacement,"command":next["command"],"dataset":next["dataset"]}))
@@ -1101,6 +1367,101 @@ mod tests {
             assert_eq!(basis(&db, &base, "white", id)?, new_basis);
             let replacement = browse(id.into()).await?.error_for_status()?.json::<Value>().await?;
             assert_eq!(replacement["replacements"][0]["alternate"], "d2d4");
+
+            let mut public = compare_draft.clone();
+            public["pgn"] = json!("1. e4 e5 2. Nf3 d6 3. c3 c5 4. d4");
+            let public_preview = post("/preview", public.clone()).await?.error_for_status()?.json::<Value>().await?;
+            post("/save", json!({"draft":public,"command":public_preview["command"],"dataset":dataset}))
+                .await?.error_for_status()?;
+            let mut alternate = compare_draft;
+            alternate["pgn"] = json!("1. e4 e5 2. Nf3 Nc6 3. d4");
+            let addressed = serde_json::from_value::<Draft>(alternate.clone())?;
+            let observed = basis(&db, &base, "white", id)?;
+            let envelope = json!({"draft":alternate,"command":super::command(&dataset,&addressed,&observed)?,
+                "dataset":dataset});
+            let staged = serde_json::from_value::<Save>(envelope.clone())?;
+            let draft_id = draft_identity(&staged.draft)?;
+            let PreparedSave::Pending(staged_edit) = prepare_save(
+                &mut Database::read(&database)?, &staged, &draft_id, &|| false,
+            )? else {
+                anyhow::bail!("Expected a fresh variant save preparation");
+            };
+            let position = chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6")?.main;
+            let board = chess::board_at(&position, position.moves.len())?;
+            let protected_route = chess::Route { fen: chess::fen(&board), moves: vec!["f1e2".into()] };
+            for (report, lead) in [
+                ("protected-variant", "1. e4 e5 2. Nf3 Nc6 3. d4 a6"),
+                ("protected-decision", "1. e4 e5 2. Nf3 Nc6"),
+            ] {
+                db.execute("DELETE FROM coverage_gap_page", [])?;
+                db.execute("DELETE FROM coverage_view", [])?;
+                seed_gap(&db, report, &base, id, lead, true)?;
+            }
+            let occupied = async {
+                tokio::time::timeout(std::time::Duration::from_secs(2), gate.started.notified()).await?;
+                let result = writer.foreground(move |db| {
+                    let tx = db.transaction()?;
+                    let puzzle = catalog::apply_authored_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+                        name: "Variant disclosure fixture", route: &protected_route,
+                        answers: &protected_route.moves, source: None,
+                    })?, None)?;
+                    crate::tactic_capture::bind_solution(&tx, &puzzle)?;
+                    crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+                    tx.commit()?;
+                    Ok(())
+                }).await;
+                gate.release.notify_one();
+                result
+            };
+            gate.hold.store(true, Ordering::SeqCst);
+            let (late, activated) = tokio::join!(post("/compare", envelope.clone()), occupied);
+            activated?;
+            let late = late?;
+            assert_eq!(late.status(), StatusCode::CONFLICT);
+            let withheld = late.json::<Value>().await?;
+            assert_eq!(withheld["code"], "opening_answer_withheld");
+            assert_eq!(engine_calls.load(Ordering::SeqCst), 3);
+
+            let protected = browse(id.into()).await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(protected["withheld"], true);
+            let remaining = protected["replacements"].as_array().unwrap();
+            assert_eq!(remaining.len(), 1);
+            assert_eq!(remaining[0]["alternate"], "c2c3", "an unrelated override stays available");
+            assert_eq!(remaining[0]["route"]["moves"], json!(["e2e4", "e7e5", "g1f3", "d7d6", "c2c3"]));
+            let still_public = post("/preview", public).await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(still_public["moves"], json!(["d4", "c3"]));
+            let mut matching = alternate.clone();
+            matching["pgn"] = json!("1. e4 e5 2. Nf3 Nc6 3. Be2");
+            for draft in [
+                matching,
+                alternate,
+                json!({"address":{"kind":"gap","report":"protected-variant","gap":0},
+                    "pgn":"1. e4 e5 2. Nf3 Nc6 3. d4 a6 4. Nc3"}),
+                json!({"address":{"kind":"gap","report":"protected-decision","gap":0},
+                    "pgn":"1. e4 e5 2. Nf3 d6 3. c3"}),
+            ] {
+                let preview = post("/preview", draft.clone()).await?;
+                assert_eq!(preview.status(), StatusCode::CONFLICT);
+                assert_eq!(preview.json::<Value>().await?, withheld);
+                if draft["address"]["kind"] == "override" {
+                    let current = serde_json::from_value::<Draft>(draft.clone())?;
+                    let command = super::command(&dataset, &current, &observed)?;
+                    for operation in ["/compare", "/save"] {
+                        let reply = post(operation, json!({"draft":draft,"command":command,"dataset":dataset})).await?;
+                        assert_eq!(reply.status(), StatusCode::CONFLICT);
+                        assert_eq!(reply.json::<Value>().await?, withheld);
+                    }
+                }
+            }
+            assert_eq!(engine_calls.load(Ordering::SeqCst), 3, "an active blind exercise starts no follow-up engine work");
+            let staged_address = staged.draft.address;
+            let blocked = writer.foreground(move |db| commit_save(db, staged_edit, &draft_id, staged_address))
+                .await.unwrap_err();
+            assert!(blocked.is::<OpeningAnswerWithheld>());
+            assert_eq!(basis(&db, &base, "white", id)?, observed, "no withheld candidate wrote content");
+            let accepted_replay = json!({"draft":{"address":accepted["address"],"pgn":"1. e4 e5 2. Nf3 Nc6 3. Bb5"},
+                "command":accepted["command"],"dataset":dataset});
+            assert_eq!(post("/save", accepted_replay).await?.error_for_status()?.json::<Value>().await?, accepted);
             Ok(())
         }
         .await;

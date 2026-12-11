@@ -14,6 +14,55 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
+struct Disclosure {
+    withheld: Vec<String>,
+    exposed: HashSet<String>,
+}
+
+impl Disclosure {
+    fn new(withheld: Vec<String>) -> Self {
+        Self { withheld, exposed: HashSet::new() }
+    }
+
+    fn position(&mut self, position: String) -> Result<()> {
+        ensure!(
+            !self.withheld.contains(&position),
+            crate::study_disclosure::OpeningAnswerWithheld,
+        );
+        self.exposed.insert(position);
+        Ok(())
+    }
+
+    fn route(&mut self, route: &chess::Route, stopped: &dyn Fn() -> bool) -> Result<()> {
+        chess::visit_route(route, |_, board, _| {
+            ensure!(!stopped(), writer::Unavailable);
+            self.position(chess::position_id(board))
+        })
+    }
+
+    fn replacement(
+        &mut self,
+        replacement: &opening_replacement::Replacement,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        for line in &replacement.impact {
+            self.route(&line.before_route, stopped)?;
+            if let Some(route) = &line.after_route {
+                self.route(route, stopped)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn recheck(&self, current: &[String]) -> Result<()> {
+        ensure!(
+            !current.iter().any(|position| self.exposed.contains(position)),
+            crate::study_disclosure::OpeningAnswerWithheld,
+        );
+        Ok(())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Draft {
     report: String,
@@ -62,6 +111,15 @@ fn build(c: &Connection, draft: Draft) -> Result<Edit> {
 }
 
 fn build_until(c: &Connection, draft: Draft, stopped: &dyn Fn() -> bool) -> Result<Edit> {
+    build_with_disclosure(c, draft, stopped, None)
+}
+
+fn build_with_disclosure(
+    c: &Connection,
+    draft: Draft,
+    stopped: &dyn Fn() -> bool,
+    mut disclosure: Option<&mut Disclosure>,
+) -> Result<Edit> {
     ensure!(!stopped(), writer::Unavailable);
     ensure!(
         draft.pgn.len() <= 128 * 1024,
@@ -74,9 +132,13 @@ fn build_until(c: &Connection, draft: Draft, stopped: &dyn Fn() -> bool) -> Resu
         "Use the destination shown by the variant editor."
     );
     let target = chess::position_id(&chess::position(&gap.fen)?);
-    let prefix = draft
-        .anchor
-        .map(|DraftAnchor::RecordedLeadIn| coverage::recorded_lead_in(&scan, &gap));
+    let lead = (draft.anchor.is_some() || disclosure.is_some())
+        .then(|| coverage::recorded_lead_in(&scan, &gap));
+    if let Some(scope) = disclosure.as_deref_mut() {
+        scope.position(target.clone())?;
+        scope.route(lead.as_ref().expect("requested lead"), stopped)?;
+    }
+    let prefix = draft.anchor.and(lead);
     if let Some(prefix) = &prefix {
         let board = chess::board_at(prefix, prefix.moves.len())?;
         ensure!(
@@ -122,6 +184,9 @@ fn build_until(c: &Connection, draft: Draft, stopped: &dyn Fn() -> bool) -> Resu
         let Some(start_at) = anchor else { continue };
         if !included.insert((route.fen.clone(), route.moves.clone())) {
             continue;
+        }
+        if let Some(scope) = disclosure.as_deref_mut() {
+            scope.route(&route, stopped)?;
         }
         let plan = catalog::prepare_opening_until(
             &catalog::OpeningInput {
@@ -206,6 +271,9 @@ fn build_until(c: &Connection, draft: Draft, stopped: &dyn Fn() -> bool) -> Resu
                 }
                 (_, current) => current,
             };
+            if let (Some(scope), Some(route)) = (disclosure.as_deref_mut(), saved_route.as_ref()) {
+                scope.route(route, stopped)?;
+            }
             let recorded = missing_current && saved_route.is_some();
             let mut conflict = describe_conflict(&position, &cards, saved.as_ref(), saved_route)?;
             conflict.saved_route_limited =
@@ -429,75 +497,54 @@ pub async fn preview(
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     shutdown: tokio::sync::watch::Sender<bool>,
     input: Preview,
+    withheld: coverage::WithheldPositions,
 ) -> ApiResult {
     let deadline = preparation_deadline();
-    if input.replacements.is_empty() {
-        let edit = prepare_gap(
-            database.clone(),
-            &content_preparation,
-            deadline,
-            Some(shutdown.subscribe()),
-            move |snapshot, stopped| build_until(snapshot, input.draft, stopped),
-        )
-        .await?;
-        check_fresh(
-            database,
-            &content_preparation,
-            deadline,
-            edit.repertoire,
-            edit.revision,
-            None,
-            shutdown.subscribe(),
-        )
-        .await?;
-        return Ok(Json(edit.preview));
-    }
-    let (repertoire, revision, line_revision, view) = prepare_gap(
+    let (release, view) = prepare_gap(
         database.clone(),
         &content_preparation,
         deadline,
         Some(shutdown.subscribe()),
         move |tx, stopped| {
-            let mut edit = build_until(tx, input.draft.clone(), stopped)?;
-            let line_revision = opening_replacement::revision(tx, &edit.repertoire)?;
-            let staged = stage(&mut edit, &input.replacements);
-            edit.preview["conflicts"] = json!(edit.conflicts.values().collect::<Vec<_>>());
-            edit.preview["staged"] = json!(staged);
-            if !edit.has_conflicts && staged.iter().all(|choice| choice.valid) {
-                let replacement = plan_replacement(tx, &input, &edit, stopped)?;
-                let identity = replacement_id(
-                    &input.draft,
-                    &input.replacements,
-                    edit.revision,
-                    line_revision,
-                )?;
-                let over_budget = !opening_authoring::replacement_fits(
-                    tx,
-                    &replacement,
-                    catalog::ONLINE_WRITE_LIMIT,
-                )?;
-                edit.preview["replacement"] = json!({
-                    "command":identity,
-                    "revision":edit.revision,
-                    "line_revision":line_revision,
-                    "impact":replacement.impact,
-                    "over_budget":over_budget,
-                });
-            }
-            Ok((edit.repertoire, edit.revision, line_revision, edit.preview))
+            let mut disclosure = Disclosure::new(withheld(tx)?);
+            let mut edit = build_with_disclosure(tx, input.draft.clone(), stopped, Some(&mut disclosure))?;
+            let line_revision = if input.replacements.is_empty() {
+                None
+            } else {
+                let line_revision = opening_replacement::revision(tx, &edit.repertoire)?;
+                let staged = stage(&mut edit, &input.replacements);
+                edit.preview["conflicts"] = json!(edit.conflicts.values().collect::<Vec<_>>());
+                edit.preview["staged"] = json!(staged);
+                if !edit.has_conflicts && staged.iter().all(|choice| choice.valid) {
+                    let replacement = plan_replacement(tx, &input, &edit, stopped)?;
+                    disclosure.replacement(&replacement, stopped)?;
+                    let identity = replacement_id(
+                        &input.draft,
+                        &input.replacements,
+                        edit.revision,
+                        line_revision,
+                    )?;
+                    let over_budget = !opening_authoring::replacement_fits(
+                        tx,
+                        &replacement,
+                        catalog::ONLINE_WRITE_LIMIT,
+                    )?;
+                    edit.preview["replacement"] = json!({
+                        "command":identity,
+                        "revision":edit.revision,
+                        "line_revision":line_revision,
+                        "impact":replacement.impact,
+                        "over_budget":over_budget,
+                    });
+                }
+                Some(line_revision)
+            };
+            Ok((Release { repertoire: edit.repertoire, revision: edit.revision,
+                line_revision, disclosure }, edit.preview))
         },
     )
     .await?;
-    check_fresh(
-        database,
-        &content_preparation,
-        deadline,
-        repertoire,
-        revision,
-        Some(line_revision),
-        shutdown.subscribe(),
-    )
-    .await?;
+    check_fresh(database, &content_preparation, deadline, release, withheld, shutdown.subscribe()).await?;
     Ok(Json(view))
 }
 
@@ -585,6 +632,7 @@ pub async fn replace(
     writer: crate::writer::Writer,
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     input: Replace,
+    withheld: coverage::WithheldPositions,
 ) -> ApiResult {
     let identity = replacement_id(
         &input.draft,
@@ -613,7 +661,8 @@ pub async fn replace(
                 draft: input.draft,
                 replacements: input.replacements,
             };
-            let mut edit = build_until(tx, preview.draft.clone(), stopped)?;
+            let mut disclosure = Disclosure::new(withheld(tx)?);
+            let mut edit = build_with_disclosure(tx, preview.draft.clone(), stopped, Some(&mut disclosure))?;
             ensure!(
                 edit.revision == input.revision
                     && opening_replacement::revision(tx, &edit.repertoire)? == input.line_revision,
@@ -625,14 +674,17 @@ pub async fn replace(
                 Conflicts
             );
             let replacement = plan_replacement(tx, &preview, &edit, stopped)?;
+            disclosure.replacement(&replacement, stopped)?;
             edit.command = identity;
-            Ok(Ok((edit, replacement)))
+            Ok(Ok((edit, replacement, disclosure)))
         },
     )
     .await?;
     match prepared {
-        Ok((edit, replacement)) => writer
-            .foreground_until(deadline, move |c| commit_replacement(c, edit, replacement))
+        Ok((edit, replacement, disclosure)) => writer
+            .foreground_until(deadline, move |c| {
+                commit_replacement(c, edit, replacement, |tx| disclosure.recheck(&withheld(tx)?))
+            })
             .await
             .map(Json)
             .map_err(ApiError),
@@ -644,12 +696,14 @@ fn commit_replacement(
     c: &mut Connection,
     edit: Edit,
     replacement: opening_replacement::Replacement,
+    authorize: impl FnOnce(&Connection) -> Result<()>,
 ) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::db::check_dataset(&tx, &edit.dataset)?;
     if let Some(prior) = receipt(&tx, &edit.command)? {
         return Ok(prior);
     }
+    authorize(&tx)?;
     ensure!(
         coverage::revision(&tx, &edit.repertoire)? == edit.revision,
         Stale
@@ -671,23 +725,30 @@ fn commit_replacement(
     Ok(reply)
 }
 
+struct Release {
+    repertoire: String,
+    revision: i64,
+    line_revision: Option<i64>,
+    disclosure: Disclosure,
+}
+
 async fn check_fresh(
     database: std::path::PathBuf,
     slots: &std::sync::Arc<tokio::sync::Semaphore>,
     deadline: std::time::Instant,
-    repertoire: String,
-    revision: i64,
-    line_revision: Option<i64>,
+    release: Release,
+    withheld: coverage::WithheldPositions,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), ApiError> {
     prepare_gap(database, slots, deadline, Some(shutdown), move |snapshot, _| {
+        release.disclosure.recheck(&withheld(snapshot)?)?;
         ensure!(
-            coverage::revision(snapshot, &repertoire)? == revision,
+            coverage::revision(snapshot, &release.repertoire)? == release.revision,
             Stale
         );
-        if let Some(line_revision) = line_revision {
+        if let Some(line_revision) = release.line_revision {
             ensure!(
-                opening_replacement::revision(snapshot, &repertoire)? == line_revision,
+                opening_replacement::revision(snapshot, &release.repertoire)? == line_revision,
                 Stale
             );
         }
@@ -708,16 +769,18 @@ pub async fn correct(
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     shutdown: tokio::sync::watch::Sender<bool>,
     input: Correct,
+    withheld: coverage::WithheldPositions,
 ) -> ApiResult {
     use anyhow::Context;
     let deadline = preparation_deadline();
-    let (repertoire, revision, result) = prepare_gap(
+    let (release, result) = prepare_gap(
         database.clone(),
         &content_preparation,
         deadline,
         Some(shutdown.subscribe()),
         move |tx, stopped| -> Result<_> {
-            let edit = build_until(tx, input.draft.clone(), stopped)?;
+            let mut disclosure = Disclosure::new(withheld(tx)?);
+            let edit = build_with_disclosure(tx, input.draft.clone(), stopped, Some(&mut disclosure))?;
             let conflict = edit
                 .conflicts
                 .get(&input.position)
@@ -750,9 +813,11 @@ pub async fn correct(
                     &input.position,
                     &reply.movement,
                     stopped,
+                    &mut |position| disclosure.position(position),
                 )?
             };
-            Ok((edit.repertoire, edit.revision, json!(correction)))
+            Ok((Release { repertoire: edit.repertoire, revision: edit.revision,
+                line_revision: None, disclosure }, json!(correction)))
         },
     )
     .await?;
@@ -760,9 +825,8 @@ pub async fn correct(
         database,
         &content_preparation,
         deadline,
-        repertoire,
-        revision,
-        None,
+        release,
+        withheld,
         shutdown.subscribe(),
     )
     .await?;
@@ -787,6 +851,7 @@ pub async fn save(
     writer: crate::writer::Writer,
     content_preparation: std::sync::Arc<tokio::sync::Semaphore>,
     input: Save,
+    withheld: coverage::WithheldPositions,
 ) -> ApiResult {
     let deadline = preparation_deadline();
     let identity = chess::id(&[
@@ -810,17 +875,27 @@ pub async fn save(
             if let Some(prior) = receipt(snapshot, &identity)? {
                 return Ok(Err(prior));
             }
-            build_until(snapshot, input.draft, stopped).map(Ok)
+            if has_checkpoint(snapshot, &identity)? {
+                // An admitted batch must remain recoverable even while Study is blind.
+                let edit = build_until(snapshot, input.draft, stopped)?;
+                return Ok(Ok((edit, None)));
+            }
+            let mut disclosure = Disclosure::new(withheld(snapshot)?);
+            let edit = build_with_disclosure(snapshot, input.draft, stopped, Some(&mut disclosure))?;
+            Ok(Ok((edit, Some(disclosure))))
         },
     )
     .await?;
-    let edit = match prepared {
-        Ok(edit) => edit,
+    let (edit, disclosure) = match prepared {
+        Ok(prepared) => prepared,
         Err(prior) => return Ok(Json(prior)),
+    };
+    let authorize = move |tx: &Connection| {
+        disclosure.as_ref().ok_or(writer::Unavailable)?.recheck(&withheld(tx)?)
     };
     if !edit.batched {
         return writer
-            .foreground_until(deadline, move |c| commit(c, edit, true))
+            .foreground_until(deadline, move |c| commit(c, edit, true, authorize))
             .await
             .map(Json)
             .map_err(ApiError);
@@ -830,7 +905,7 @@ pub async fn save(
         .map_err(|_| ApiError(writer::Unavailable.into()))?;
     let reply = crate::dispatch_before(deadline, move || {
         let _permit = permit;
-        apply_batches(&writer, &database, edit, deadline)
+        apply_batches(&writer, &database, edit, deadline, authorize)
     })
     .await?;
     Ok(Json(reply))
@@ -850,15 +925,21 @@ pub fn import(c: &mut Connection, input: Save) -> Result<Value> {
         "Resume this continuation from Tempo's Gaps tab."
     );
     let edit = build(c, input.draft)?;
-    commit(c, edit, false)
+    commit(c, edit, false, |_| Ok(()))
 }
 
-fn commit(c: &mut Connection, edit: Edit, online: bool) -> Result<Value> {
+fn commit(
+    c: &mut Connection,
+    edit: Edit,
+    online: bool,
+    authorize: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::db::check_dataset(&tx, &edit.dataset)?;
     if let Some(prior) = receipt(&tx, &edit.command)? {
         return Ok(prior);
     }
+    authorize(&tx)?;
     ensure!(
         coverage::revision(&tx, &edit.repertoire)? == edit.revision,
         Stale
@@ -991,6 +1072,7 @@ fn apply_batches(
     path: &std::path::Path,
     edit: Edit,
     deadline: std::time::Instant,
+    authorize: impl Fn(&Connection) -> Result<()> + Send + Sync + 'static,
 ) -> Result<Value> {
     let shutdown = writer.stopping();
     let stopped = move || std::time::Instant::now() >= deadline || *shutdown.borrow();
@@ -1004,12 +1086,14 @@ fn apply_batches(
         std::sync::Arc::new(result?)
     };
     let edit = std::sync::Arc::new(edit);
+    let authorize = std::sync::Arc::new(authorize);
     loop {
         let edit = edit.clone();
         let prefix = prefix.clone();
-        if let Some(reply) =
-            writer.background_until(deadline, move |c| batch_turn(c, &edit, &prefix))?
-        {
+        let authorize = authorize.clone();
+        if let Some(reply) = writer.background_until(deadline, move |c| {
+            batch_turn(c, &edit, &prefix, |tx| authorize(tx))
+        })? {
             return Ok(reply);
         }
     }
@@ -1019,6 +1103,7 @@ fn batch_turn(
     c: &mut Connection,
     edit: &Edit,
     predecessor_prefix: &[String],
+    authorize: impl FnOnce(&Connection) -> Result<()>,
 ) -> Result<Option<Value>> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::db::check_dataset(&tx, &edit.dataset)?;
@@ -1026,6 +1111,9 @@ fn batch_turn(
         return Ok(Some(prior));
     }
     let saved = checkpoint(&tx, edit, predecessor_prefix)?;
+    if saved.is_none() {
+        authorize(&tx)?;
+    }
     let mut batch = saved.unwrap_or(Batch {
         revision: edit.revision,
         line: 0,
@@ -1106,6 +1194,111 @@ pub async fn progress(database: std::path::PathBuf, command: String) -> crate::V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn issue_blind_tactic(c: &mut Connection, route: &chess::Route) -> Result<()> {
+        let tx = c.transaction()?;
+        let puzzle = catalog::apply_authored_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+            name: "Blind coverage fixture", route, answers: &route.moves, source: None,
+        })?, None)?;
+        crate::tactic_capture::bind_solution(&tx, &puzzle)?;
+        crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    async fn protect_at_writer_claim<T: Send + 'static>(
+        writer: &writer::Writer,
+        protected: chess::Route,
+        background: bool,
+        request: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> Result<T> {
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let prior = writer.submit(false, move |c| {
+            let _ = entered.send(());
+            blocked.recv_timeout(std::time::Duration::from_secs(4))?;
+            issue_blind_tactic(c, &protected)
+        })?;
+        waiting.await?;
+        let running = tokio::spawn(request);
+        let queued = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while if background { writer.queued_background() } else { writer.queued_foreground() } == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await;
+        release.send(())?;
+        prior.wait().await?;
+        queued?;
+        Ok(running.await?)
+    }
+
+    #[tokio::test]
+    async fn gap_save_rechecks_at_first_write_and_keeps_checkpoint_and_receipt_authority() -> Result<()> {
+        for batched in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("writer-claim.sqlite");
+            let db = Database::init(&path)?;
+            let dataset = crate::db::dataset(&db)?;
+            let pgn = if batched {
+                "1. Nf3 d5 2. Ng5 Nd7 3. a3 f5 4. Ra2 Ngf6 5. h4 e6 6. Rh3 e5 7. a4 h5 8. Ne4 Ke7 9. g3 Ng4 10. Nd6 f4 11. d4 a5 12. Ra1 e4 13. b4 Rh7 14. Ne8 b6 15. Ba3 g5 *"
+            } else {
+                "1. Nf3 d5 2. Ng5 *"
+            };
+            let route = chess::parse_gap_pgn(pgn)?.main;
+            let repertoire = catalog::save_opening(&db, &catalog::OpeningInput {
+                name: "Retained opening".into(), color: "white".into(), start_at: 0,
+                route: route.clone(),
+            }, None)?;
+            db.execute("UPDATE openings SET archived=1 WHERE id=?1", [&repertoire])?;
+            db.execute("UPDATE cards SET opening_retired=1 WHERE repertoire_id=?1", [&repertoire])?;
+
+            let fen = chess::fen(&chess::position("")?);
+            let scan = json!({"repertoire":repertoire,"color":"white","route":{"fen":fen,"moves":[]},"through":1});
+            let forecast = json!({"model":"maia3-5m-1500-history-v1","gaps":[{"fen":fen,"moves":[],"probability":1.0}],"reach":{},"paths":[],"ended":0.0,"conflict":0.0,"unresolved":0.0});
+            let before = coverage::revision(&db, &repertoire)?;
+            db.execute("INSERT INTO coverage_report VALUES('scan',?1,?2,?3,?4)",
+                (&repertoire, before, scan.to_string(), forecast.to_string()))?;
+            coverage::backfill_views(&db)?;
+            let draft = Draft { report: "scan".into(), gap: 0, pgn: pgn.into(), anchor: None };
+            let initial = build(&db, draft.clone())?;
+            assert_eq!(initial.batched, batched);
+            let command = initial.command.clone();
+            let writer = writer::Writer::start(db, None)?;
+            let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+            let deliver = || save(path.clone(), writer.clone(), slots.clone(), Save {
+                draft: draft.clone(), dataset: Some(dataset.clone()), command: command.clone(),
+            }, crate::study_disclosure::withheld_opening_positions);
+            let protected = chess::Route {
+                fen: chess::fen(&chess::board_at(&route, 2)?),
+                moves: vec![route.moves[2].clone()],
+            };
+            let refusal = protect_at_writer_claim(&writer, protected.clone(), batched, deliver()).await?;
+            assert!(matches!(refusal, Err(error) if error.0.is::<crate::study_disclosure::OpeningAnswerWithheld>()),
+                "the queued save must not publish its first effect during blind Study; batched={batched}");
+            let db = Database::read(&path)?;
+            assert_eq!(coverage::revision(&db, &repertoire)?, before);
+            assert!(receipt(&db, &command)?.is_none());
+            assert!(!has_checkpoint(&db, &command)?);
+            drop(db);
+
+            writer.foreground(|c| crate::study_store::issue(c, None)).await?;
+            let accepted = if batched {
+                assert!(writer.foreground(move |c| batch_turn(c, &initial, &[], |_| Ok(()))).await?.is_none());
+                writer.foreground(move |c| issue_blind_tactic(c, &protected)).await?;
+                deliver().await.map_err(|error| error.0)?.0
+            } else {
+                let receipt = deliver().await.map_err(|error| error.0)?.0;
+                writer.foreground(move |c| issue_blind_tactic(c, &protected)).await?;
+                receipt
+            };
+            assert_eq!(deliver().await.map_err(|error| error.0)?.0, accepted);
+            let db = Database::read(&path)?;
+            assert_eq!(receipt(&db, &command)?, Some(accepted));
+            assert!(!has_checkpoint(&db, &command)?);
+            writer.close();
+        }
+        Ok(())
+    }
 
     #[test]
     fn repeated_pasted_reply_keeps_the_transposed_route_visible() -> Result<()> {
@@ -1414,15 +1607,15 @@ mod tests {
         )?;
         assert_ne!(other, repertoire);
         assert!(
-            commit_replacement(&mut c, edition, replacement)
+            commit_replacement(&mut c, edition, replacement, |_| Ok(()))
                 .unwrap_err()
                 .is::<Stale>()
         );
         assert_eq!(coverage::revision(&c, &repertoire)?, before);
 
+        let writer = writer::Writer::start(c, None)?;
         let app = std::sync::Arc::new(crate::Runtime::new(
-            database.clone(),
-            writer::Writer::start(c, None)?,
+            database.clone(), writer.clone(),
             Some(crate::uploads::Staging::start(&database)?),
         ));
         let request = |value: Value| serde_json::from_value::<Replace>(value).unwrap();
@@ -1444,6 +1637,29 @@ mod tests {
         .0;
         assert_eq!(view["replacement"]["impact"].as_array().unwrap().len(), 3);
         let confirmed = json!({"draft":draft,"dataset":dataset,"replacements":choices,"command":view["replacement"]["command"],"revision":view["replacement"]["revision"],"line_revision":view["replacement"]["line_revision"]});
+        let sibling_route = main("1. e4 e5 2. Nf3 Nc6 3. Nc3 Nf6 4. Bb5 h6")?;
+        let protected = chess::Route {
+            fen: chess::fen(&chess::board_at(&sibling_route, 8)?),
+            moves: vec!["a2a3".into()],
+        };
+        let race = protect_at_writer_claim(&writer, protected, false, crate::http_analysis::replace_gap(
+            State(axum::extract::FromRef::from_ref(&app)),
+            Json(request(confirmed.clone())),
+        )).await?;
+        assert!(matches!(race, Err(error) if error.0.is::<crate::study_disclosure::OpeningAnswerWithheld>()),
+            "the writer must recheck a newly protected sibling route before replacement");
+        let refused = crate::http_analysis::replace_gap(
+            State(axum::extract::FromRef::from_ref(&app)),
+            Json(request(confirmed.clone())),
+        ).await;
+        assert!(matches!(refused, Err(error) if error.0.is::<crate::study_disclosure::OpeningAnswerWithheld>()),
+            "preparation must withhold an impacted branch beyond the selected conflict route");
+        let snapshot = Database::read(&database)?;
+        assert_eq!(coverage::revision(&snapshot, &repertoire)?, before);
+        assert!(opening_replacement::receipt(&snapshot, confirmed["command"].as_str().unwrap())?.is_none());
+        drop(snapshot);
+        writer.foreground(|c| crate::study_store::issue(c, None)).await?;
+
         let first = crate::http_analysis::replace_gap(
             State(axum::extract::FromRef::from_ref(&app)),
             Json(request(confirmed.clone())),
@@ -1615,7 +1831,7 @@ mod tests {
             "Restoration must enter the bounded batch path"
         );
         let before = db.total_changes();
-        assert!(batch_turn(&mut db, &edit, &[])?.is_none());
+        assert!(batch_turn(&mut db, &edit, &[], |_| Ok(()))?.is_none());
         assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
         let initial = checkpoint(&db, &edit, &[])?.unwrap();
         assert!((1..15).contains(&initial.card));
@@ -1629,7 +1845,7 @@ mod tests {
                 .build()?;
             let _entered = runtime.enter();
             let writer = writer::Writer::start(db, None)?;
-            let expired = apply_batches(&writer, &path, resumed, std::time::Instant::now());
+            let expired = apply_batches(&writer, &path, resumed, std::time::Instant::now(), |_| Ok(()));
             assert!(expired.unwrap_err().is::<writer::Unavailable>());
             let db = Database::read(&path)?;
             let retained = build(&db, draft.clone())?;
@@ -1641,7 +1857,7 @@ mod tests {
         let receipt = loop {
             let before = db.total_changes();
             let prior = checkpoint(&db, &resumed, &[])?.unwrap().card;
-            let outcome = batch_turn(&mut db, &resumed, &[])?;
+            let outcome = batch_turn(&mut db, &resumed, &[], |_| Ok(()))?;
             assert!(db.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64);
             if let Some(receipt) = outcome {
                 break receipt;
@@ -1649,7 +1865,7 @@ mod tests {
             assert!(checkpoint(&db, &resumed, &[])?.unwrap().card > prior);
         };
         let before = db.total_changes();
-        assert_eq!(batch_turn(&mut db, &resumed, &[])?, Some(receipt));
+        assert_eq!(batch_turn(&mut db, &resumed, &[], |_| Ok(()))?, Some(receipt));
         assert_eq!(db.total_changes(), before);
         Ok(())
     }
@@ -1709,7 +1925,7 @@ mod tests {
         let mut checkpoints = Vec::new();
         let receipt = loop {
             let before = db.total_changes();
-            let outcome = batch_turn(&mut db, &edit, &[])?;
+            let outcome = batch_turn(&mut db, &edit, &[], |_| Ok(()))?;
             turns.push(db.total_changes() - before);
             if let Some(receipt) = outcome {
                 break receipt;
@@ -1724,7 +1940,7 @@ mod tests {
                 .all(|writes| writes <= catalog::ONLINE_WRITE_LIMIT as u64)
         );
         let before = db.total_changes();
-        assert_eq!(batch_turn(&mut db, &edit, &[])?, Some(receipt));
+        assert_eq!(batch_turn(&mut db, &edit, &[], |_| Ok(()))?, Some(receipt));
         assert_eq!(db.total_changes(), before);
         Ok(())
     }
@@ -1804,7 +2020,7 @@ mod tests {
                     Some(&edit.repertoire),
                 )?;
                 let before = db.total_changes();
-                let failure = batch_turn(&mut db, &edit, &[]).unwrap_err();
+                let failure = batch_turn(&mut db, &edit, &[], |_| Ok(())).unwrap_err();
                 let interrupted = failure.downcast_ref::<Interrupted>().unwrap();
                 assert_eq!(
                     (interrupted.0, interrupted.1),
@@ -1812,11 +2028,11 @@ mod tests {
                 );
                 assert_eq!(db.total_changes(), before);
             } else {
-                assert!(batch_turn(&mut db, &edit, &[])?.is_none());
+                assert!(batch_turn(&mut db, &edit, &[], |_| Ok(()))?.is_none());
                 assert_eq!(coverage::revision(&db, &edit.repertoire)?, confirmed);
                 let indexed = checkpoint(&db, &edit, &[])?.unwrap();
                 assert_eq!((indexed.line, indexed.card, indexed.indexed), (0, 24, 24));
-                let accepted = batch_turn(&mut db, &edit, &[])?.unwrap();
+                let accepted = batch_turn(&mut db, &edit, &[], |_| Ok(()))?.unwrap();
                 let line = accepted["lines"][0].as_str().unwrap();
                 for card in &edit.plans[0].cards {
                     assert!(db.query_row(
@@ -1825,7 +2041,7 @@ mod tests {
                         |row| row.get::<_, bool>(0)
                     )?);
                 }
-                assert_eq!(batch_turn(&mut db, &edit, &[])?, Some(accepted));
+                assert_eq!(batch_turn(&mut db, &edit, &[], |_| Ok(()))?, Some(accepted));
             }
         }
         Ok(())
@@ -1934,7 +2150,7 @@ mod tests {
             "CREATE TRIGGER reject_gap_receipt BEFORE INSERT ON gap_save_receipt
             BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
         )?;
-        let error = apply_batches(&writer, path, make_edit()?, deadline()).unwrap_err();
+        let error = apply_batches(&writer, path, make_edit()?, deadline(), |_| Ok(())).unwrap_err();
         assert!(error.to_string().contains("interrupted"));
         assert_eq!(checkpoint(&c, &edit, &[predecessor_id.clone()])?.unwrap().line, 1);
         assert_eq!(coverage::revision(&c, &edit.repertoire)?, retained_revision);
@@ -1942,7 +2158,7 @@ mod tests {
         writer.close();
         thread.join().expect("predecessor fixture writer")?;
         let (writer, thread) = start_writer()?;
-        let accepted = apply_batches(&writer, path, make_edit()?, deadline())?;
+        let accepted = apply_batches(&writer, path, make_edit()?, deadline(), |_| Ok(()))?;
         assert_eq!(accepted["lines"][0], predecessor_id);
         let persisted_suffix: String =
             c.query_row("SELECT id FROM openings WHERE name='Second'", [], |r| {
@@ -1951,7 +2167,7 @@ mod tests {
         assert_eq!(accepted["lines"][1], persisted_suffix);
         assert_eq!(receipt(&c, &edit.command)?, Some(accepted.clone()));
         assert!(checkpoint(&c, &edit, &[])?.is_none());
-        assert_eq!(apply_batches(&writer, path, make_edit()?, deadline())?, accepted);
+        assert_eq!(apply_batches(&writer, path, make_edit()?, deadline(), |_| Ok(()))?, accepted);
         assert_eq!(coverage::revision(&c, &edit.repertoire)?, retained_revision + 1);
         writer.close();
         thread.join().expect("reopened fixture writer")?;

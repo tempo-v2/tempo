@@ -2,10 +2,8 @@
 use crate::{
     chess::{self, Route},
     db,
-    full_line::{
-        Branch, InitialCard, Move, MoveReply, Outcome, PublishedExercise, Step, Surface, View,
-    },
-    study::Conflict,
+    full_line::{Branch, InitialCard, Move, MoveReply, PublishedExercise, Step, Surface},
+    study::{Conflict, FullLineOutcome, FullLineView},
 };
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
@@ -18,7 +16,7 @@ pub struct Play {
     pub mode: String,
     pub review: Option<i64>,
     pub ply: usize,
-    pub result: Option<Outcome>,
+    pub result: Option<FullLineOutcome>,
     pub route: Route,
     final_move: Option<String>,
     pub branches: Vec<Branch>,
@@ -80,7 +78,7 @@ pub fn load(db: &Connection, id: i64) -> Result<Play> {
         branch: row.10,
     })
 }
-fn view(db: &Connection, id: i64) -> Result<View> {
+fn view(db: &Connection, id: i64) -> Result<FullLineView> {
     let Play {
         puzzle,
         mode,
@@ -97,7 +95,7 @@ fn view(db: &Connection, id: i64) -> Result<View> {
     let board = chess::board_at(&route, ply)?;
     let color = chess::color_name(chess::position(&route.fen)?.turn()).to_owned();
     let finished = result.is_some();
-    Ok(View {
+    Ok(FullLineView {
         dataset: db::dataset(db)?,
         play: id,
         puzzle,
@@ -133,10 +131,10 @@ pub fn pending(db: &Connection, after: i64) -> Result<Vec<Pending>> {
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
-pub fn resume(db: &Connection, id: i64) -> Result<View> {
+pub fn resume(db: &Connection, id: i64) -> Result<FullLineView> {
     view(db, id)
 }
-pub fn resume_tactics(db: &Connection, id: i64) -> Result<View> {
+pub fn resume_tactics(db: &Connection, id: i64) -> Result<FullLineView> {
     check_surface(db, id, Surface::Tactics)?;
     view(db, id)
 }
@@ -190,6 +188,69 @@ pub(crate) fn review_progress(db: &Connection, review: i64) -> Result<Option<Rev
             },
         )
         .optional()?)
+}
+
+pub(crate) enum ReviewDisclosure {
+    Ordinary,
+    Finished,
+    Blind { play: i64, step: i64, fen: String },
+}
+
+/// The issued board at the current unfinished Study step. This read does not
+/// hydrate the exercise or interpret its answers.
+pub(crate) fn blind_review_position(db: &Connection, review: i64) -> Result<ReviewDisclosure> {
+    let progress = db
+        .query_row(
+            "SELECT id,ply,result IS NOT NULL,mode FROM lichess_plays WHERE review=?1",
+            [review],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, bool>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((play, step, finished, mode)) = progress else {
+        return Ok(ReviewDisclosure::Ordinary);
+    };
+    ensure!(mode == "study", Conflict::Attempt);
+    if finished {
+        return Ok(ReviewDisclosure::Finished);
+    }
+    ensure!(
+        (0..chess::MAX_PLIES as i64).contains(&step) && step % 2 == 0,
+        Conflict::Attempt
+    );
+    let fen = if step == 0 {
+        db.query_row(
+            "SELECT CASE WHEN octet_length(v.fen)<=512 THEN v.fen END
+             FROM lichess_plays p JOIN lichess_versions v USING(puzzle,version) WHERE p.id=?1",
+            [play],
+            |row| row.get::<_, Option<String>>(0),
+        )
+    } else {
+        // Every unfinished accepted move advances two plies, and commit_move
+        // stores the resulting board under that move's original step.
+        db.query_row(
+            "SELECT CASE WHEN octet_length(reply)<=16384 THEN
+               CASE WHEN json_valid(reply) THEN
+                 CASE WHEN json_extract(reply,'$.play')=?1 AND json_extract(reply,'$.step')=?2
+                    AND json_extract(reply,'$.result') IS NULL AND json_type(reply,'$.fen')='text'
+                    AND octet_length(json_extract(reply,'$.fen'))<=512
+                   THEN json_extract(reply,'$.fen') END
+               END
+             END FROM lichess_moves WHERE play=?1 AND step=?2-2",
+            (play, step),
+            |row| row.get::<_, Option<String>>(0),
+        )
+    }
+    .optional()?
+    .flatten()
+    .ok_or(Conflict::Attempt)?;
+    Ok(ReviewDisclosure::Blind { play, step, fen })
 }
 
 pub(crate) fn published_version(db: &Connection, card: &str) -> Result<Option<String>> {
@@ -289,7 +350,7 @@ pub fn replay_start(
     puzzle_key: &str,
     practice_requested: bool,
     catalog_revision: &str,
-) -> Result<Option<View>> {
+) -> Result<Option<FullLineView>> {
     let prior: Option<(String, bool, i64, Option<String>)> = db
         .query_row(
             "SELECT puzzle,practice,play,revision FROM lichess_starts WHERE request=?1",
@@ -316,7 +377,7 @@ pub fn start_published(
     version: &str,
     practice: bool,
     revision: &str,
-) -> Result<View> {
+) -> Result<FullLineView> {
     let existing = if practice {
         None
     } else {
@@ -566,7 +627,7 @@ pub(crate) fn settled_tactic_root(
     let Some((version, fen, Some(best), result, action)) = row else {
         return Ok(None);
     };
-    let tried = match (serde_json::from_str::<Outcome>(&result)?.rating, action) {
+    let tried = match (serde_json::from_str::<FullLineOutcome>(&result)?.rating, action) {
         (crate::learning::Rating::Again, Some(action)) => match serde_json::from_str(&action)? {
             crate::study::AnswerAction::Play(tried) if tried != best => Some(tried),
             _ => None,
@@ -595,9 +656,9 @@ pub fn commit_move(
     input: &Move,
     action: &str,
     step: Step,
-    result: Option<Outcome>,
+    result: Option<FullLineOutcome>,
     reviewed: Option<i64>,
-) -> Result<View> {
+) -> Result<FullLineView> {
     let result = result
         .map(|value| serde_json::to_string(&value))
         .transpose()?;

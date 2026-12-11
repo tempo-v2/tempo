@@ -34,6 +34,7 @@ case "${1:-develop}" in
     check_boundary preview_tests::tactic_preparation_shutdown_reaches_the_parser_before_releasing_its_slot
     check_boundary gap_pgn::tests::correction_stops_inside_its_second_pgn_pass
     check_boundary gap_edit::tests::preview_and_replace_transposed_reply_preserves_history_and_replays
+    check_boundary gap_edit::tests::gap_save_rechecks_at_first_write_and_keeps_checkpoint_and_receipt_authority
     check_boundary tactic_import::tests::post_verification_provenance_stops_during_encoding_and_keeps_receipt_bytes
     check_boundary job_store::tests::manual_upload_cancels_during_whitespace_validation
     check_boundary preview_tests::disconnected_upload_holds_its_decode_slot_until_the_worker_exits
@@ -105,6 +106,7 @@ case "${1:-develop}" in
     check_boundary coverage::scan::tests::variant_scan_and_gap_save_require_an_authored_route_witness
     check_boundary opening_variants::tests::queens_gambit_variant_inherits_the_london_englund_reply
     check_boundary variant_authoring::tests::http_variant_saves_are_fenced_and_replay_without_publishing_cards
+    check_boundary variant_authoring::tests::variant_removal_protects_the_saved_lead_in_at_preview_and_write_claim
     time uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py
     time uv run --project tools/python --locked --no-dev python -B tools/test_opening_miss.py
     check_boundary chess::certified_puzzle_endings_do_not_inherit_legacy_mating_alternatives
@@ -178,6 +180,10 @@ case "${1:-develop}" in
     check_boundary opening_reply_job::tests::removal_publishes_one_shared_prefix_and_preserves_accepted_history
     check_boundary opening_reply_job::tests::schema_52_reclaims_only_unpublished_queue_rows_from_saved_reply_jobs
     check_boundary preview_tests::direct_opening_edit_tags_current_http_receipt_and_preserves_legacy_replay
+    check_boundary opening_disclosure_tests::library_page_and_additive_save_withhold_active_opening_reply
+    check_boundary opening_disclosure_tests::library_paging_rejects_an_old_basis_before_a_safe_later_cursor
+    check_boundary opening_disclosure_tests::direct_route_edit_withholds_guesses_and_replays_accepted_receipts
+    check_boundary opening_disclosure_tests::direct_route_edit_rechecks_disclosure_after_preparation
     check_boundary queue_store::tests::opening_daily_preparation_and_selection_cannot_read_study_state
     check_boundary queue_store::settings_tests::stale_settings_conflict_and_old_requests_cannot_revert_newer_values
     check_boundary queue_store::settings_tests::settings_revision_migrates_schema_77_without_changing_preferences
@@ -267,6 +273,14 @@ case "${1:-develop}" in
     check_boundary review::tests::pending_next_and_again_work_stays_bounded_as_catalog_grows
     check_boundary db::interactive::study::name_deadline_witness::issued_current_survives_a_slow_optional_catalog_name
     check_boundary preview_tests::routed_required_reads_survive_optional_dispatch_deadline
+    check_boundary preview_tests::reply_replacement_preview_reports_both_branches_and_withholds_blind_routes
+    check_boundary opening_disclosure_tests::queued_opening_replacement_withholds_fresh_and_retained_guesses
+    check_boundary opening_disclosure_tests::routed_tactic_disclosure_reads_only_the_current_issued_position
+    check_boundary opening_line::tests::authoring_disclosure_reads_only_addressed_opening_facts
+    check_boundary opening_reply_job::tests::replacement_publication_rechecks_newly_protected_affected_route
+    check_boundary opening_reply_job::tests::removal_publication_rechecks_newly_protected_affected_route
+    check_boundary opening_reply_job::tests::replaced_then_restored_reply_cannot_revive_the_open_study_prompt
+    check_boundary coverage::tests::routed_coverage_withholds_retained_answers_and_preserves_unrelated_reports
     check_boundary preview_tests::study_current_and_opening_label_have_independent_admission
     check_boundary opening_line::tests::addressed_repertoire_label_and_answer_are_independent_at_the_same_position
     check_boundary opening_line::tests::prepared_opening_and_receipt_do_not_depend_on_card_titles

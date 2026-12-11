@@ -1365,7 +1365,7 @@ mod tests {
             let revision = crate::catalog::game_review_revision(&writer, &repertoire, "white")?;
             drop(writer);
             crate::db::Database::migrate_games(&path)?;
-            let mut db = crate::db::Database::read(&path)?;
+            let db = crate::db::Database::read(&path)?;
             assert_eq!(
                 db.query_row(
                     "SELECT count(*) FROM opening_catalog_line
@@ -1423,10 +1423,11 @@ mod tests {
             )?);
             let dataset = crate::db::dataset(&db)?;
             let browse: Value = serde_json::to_value(crate::opening_browser::read(
-                &mut db,
+                &db,
                 serde_json::from_value(json!({
                     "dataset":dataset,"book":{"id":repertoire,"color":"white"},"moves":["e2e4"]
                 }))?,
+                &[],
                 &|| false,
             )?)?;
             let lines = browse["books"][0]["lines"].as_array().unwrap();

@@ -6,14 +6,117 @@ Arrow keys step through the move list and a read-only replay board. Shift with e
 
 ## Position evidence and comparison
 
-The active board provides its canonical FEN and exact root and move prefix. Stockfish, Maia, repertoire similarity, rated Explorer and Masters have independent visible reads. Results use the applicable FEN, root and prefix, dataset and repertoire. Changing position aborts obsolete delivery and coalesces seeks for 110 ms before fetching. Hidden sources stop polling or requesting. Each source uses its existing server admission and deadline. Engine variations request two distinct legal roots through the same Stockfish companion, with its single physical slot and five-second deadline.
+The active board provides its canonical FEN and exact root and move prefix. Stockfish, Maia, repertoire similarity, rated Explorer and Masters have independent visible reads. Results use the applicable FEN, root and prefix, dataset and repertoire. All five sources start enabled for each visible analysis operation. Source controls apply to that operation. Browse restores the route, cursor, repertoire and orientation independently of the source controls. Changing position aborts obsolete delivery and coalesces seeks for 110 ms before fetching. Hidden sources stop polling or requesting. Each source uses its existing server admission and deadline. Engine variations request two distinct legal roots through the same Stockfish companion, with its single physical slot and five-second deadline.
 
 Opening comparison begins with the current repertoire. The comparison selector pages same-color repertoires using the current dataset. The explicit nearby request reads only one selected repertoire's published position snapshot. It uses the existing two-million-step SQL limit, 250 ms deadline, zero admission wait, one physical reader and 16,384-reply cap. It returns up to ten distinct positions ranked by the existing distance threshold and resolves only those positions and the current reply to published card versions. The lookup and its published reply addresses share one read transaction. An alternate repertoire uses a separate addressed lookup for the original published reply. Empty results and unavailable evidence leave the draft available.
 
 Stockfish comparison consumes exactly two versioned published card addresses in one dataset. Application composition obtains the positions still withheld in active Study and filters nearby evidence before ranking. It reads guard facts and both published reply versions before pair analysis and rechecks them before returning. Comparison uses the existing pair slot, nine-second whole-operation deadline and worker budget. Catalog and the Stockfish adapter receive authorized facts without reading Study state. The editor and the saved-line disclosure each call the guarded authoring lookup using the returned address. Similar positions remain separate from each other's saved content.
 
+## Linked variant editing
+
+Variant previews obtain the current Study disclosure facts in the same
+snapshot as their addressed Catalog and Coverage facts. They withhold a
+protected base or variant reply before comparing a proposed move. Variant
+names, replacement lists and previews verify the requested dataset within the
+read snapshot before reading Catalog data. The saved replacement list discloses
+the route through each permitted alternate only.
+An engine comparison rechecks the profile, variant basis and addressed
+positions before returning notation or evaluation under one operation
+deadline. Fresh saves recheck the prepared protected-position addresses in
+the short writer transaction. An exact accepted or discarded command
+recovers its receipt before this recheck. Removing an override first
+authorizes its saved lead-in and the affected continuation prefixes. The
+writer rechecks those exact positions before archiving a fresh removal.
+
 ## Edit and return
 
-A staged replacement carries the existing dataset, line ID and revision, ply, legal UCI and immutable request. Preview runs the same read-only bounded planner used for replacement and verifies the current disclosure rule before delivering the affected routes. It shares the optional removal-preview slot, with a two-second deadline, eight-million-step SQL cap, 2 KiB request limit and existing 2 MiB output cap. A blind exercise can be closed only by the existing identity-bound authorization command. Save binds the preview to the exact request, published generation and reply revision, then publishes through the existing staged replacement writer and recovers through the exact journaled command and receipt.
+The read-only Study disclosure contract obtains the active opening or tactic
+positions from their issued state in the caller's snapshot. For opening lines
+it reads the current day, phase, role and protected positions from the bounded
+issued run. For tactics it checks whether the current attempt is answered and
+reads its position. A full-line position comes from the issued root or the
+exact accepted move receipt for the unfinished step. A required position that
+cannot be verified keeps the guarded operation unavailable. The card action
+service still owns activity-bound confirmation and its accepted effects.
+
+A staged replacement carries the existing dataset, line ID and revision, ply, legal UCI and immutable request. Preview runs the same read-only bounded planner used for replacement and verifies the current disclosure rule before delivering the affected routes. It shares the optional removal-preview slot, with a two-second deadline, eight-million-step SQL cap, 2 KiB request limit and existing 2 MiB output cap. A protected preview returns `{"kind":"blind"}` and can be retried after the current Study exercise. Save binds the preview to the exact request, published generation and reply revision, then publishes through the existing staged replacement writer and recovers through the exact journaled command and receipt.
+
+Exact admitted and accepted replacements and removals resolve their existing
+job or receipt first. Fresh admission checks one addressed canonical line for
+replacement or one published reply position for removal before queuing.
+Worker preparation obtains the same disclosure facts before comparing replies
+or recording the plan. The bounded plan records the legal positions of the
+affected routes off the writer in that read snapshot. Both
+generation reservation and publication recheck current Study disclosure
+against that footprint. A withheld pending command settles through its
+existing terminal status. The preview basis does not grant disclosure after
+an exercise starts.
 
 A related edit can change the original draft's published revision. Keep the draft visible and disable saving against the stale revision. A replacement entering the job queue requires a preview basis. Previously admitted predecessor commands still resume through their original identities. A predecessor request that never reached admission requires a new preview. If the original visit closes, unsaved exploration is disposable. Accepted or uncertain saves keep their journal and normal recovery.
+
+## Repertoire decisions from the board
+
+Browse can open analysis at an exact matching repertoire position. The Replace
+action prompts for a new legal move on the board or in the move table. The
+editor resolves the canonical reply and previews all affected routes before
+confirmation. After acceptance, the confirmed route can reopen Browse.
+
+Browse, its branch anchor and its conflict lookup use authoritative withheld
+positions supplied by application composition in the same read snapshot as
+the addressed catalog. Browse matches only the public prefix and omits saved
+replies, example routes and cursor data that would reveal a protected move.
+Paging examines at most one page plus one candidate and resumes at a public
+path boundary. Reusing a cursor checks its route against current disclosure
+facts. The branch anchor and conflict lookup return the same withheld result
+for any proposal through a protected position. An allowed editing witness ends
+at the addressed reply. Browse restores the user's own moves. It clears saved
+tapes and page results when the document hides and checks the current profile
+and disclosure again on return.
+
+The Library checks its addressed page and cursor in the same dataset snapshot
+as the active Study disclosure facts. Safe pages retain the 100-line limit
+and the existing cursor. Hiding the document or receiving a withheld page clears
+the affected replay and editing witnesses. A Branch Here draft resumes when
+its saved prefix is confirmed again. Exact save journals remain available for
+receipt recovery.
+
+Foreground Save preparation records the submitted route's legal position
+identities, including lead-in moves. The writer resolves an accepted exact
+receipt first. A fresh Save checks those identities against current Study
+facts within the write transaction before comparing catalog replies. A direct
+line edit checks the addressed saved route before comparing the proposal,
+then checks both old and proposed route positions in the writer before
+publishing a fresh edit. Offline import uses its separately locked entry point.
+
+Checking coverage transfers the profile, repertoire address and locally entered
+board route to Gaps. Browse keeps saved-example playback in its guarded view.
+Library draft handoffs use locally entered moves. A separate user action
+authorizes the scan. The existing through-move input, report freshness and
+cancellation rules apply. A current base or linked-variant gap draft stays
+intact if it has edits before dispatch or changes during delivery. The linked
+variant override editor retains its PGN and selected ply while reauthorizing
+its profile and saved evidence. A variant receipt clears only the unchanged
+draft that submitted that exact command.
+
+Coverage can withhold a report page while retaining its addressed identity for
+receipt recovery. Gaps clears disclosed pages and selected gap evidence when the
+document hides. On return it reauthorizes the first page and the exact selected
+page before displaying either gap details or export. Typed PGN in a base or
+variant draft stays private until the addressed gap is available again.
+
+Gap reviews and authoring previews check the legal positions of disclosed
+moves and examples, then recheck outgoing results after optional work.
+Coverage replacement checks all affected routes. For a fresh save, the writer
+checks the prepared positions against current disclosure before its first effect.
+An exact accepted receipt or admitted batch checkpoint resolves first.
+Browse and Gaps use the same PGN link export for disclosed routes.
+
+Browse, Coverage and Library page sets carry an opaque disclosure basis from
+their read snapshot. The server changes it when the protected position set
+changes. Browse and Library requests for further pages carry the previous basis.
+A changed basis withdraws the previous pages and saved replay. A Library page
+without a basis can start a fresh list, and unbound pagination is unavailable
+while a Study answer is protected. Scoped Library reads check the addressed
+profile before the basis, then check the cursor and at most 100 saved routes
+against the same Study disclosure snapshot. Entered moves and accepted command
+recovery remain independent.

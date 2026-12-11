@@ -171,6 +171,28 @@ pub fn visit_route(
     Ok(())
 }
 
+/// Test whether a route discloses a move from one of the supplied positions.
+pub(crate) fn route_crosses_positions(
+    route: &Route,
+    positions: &[String],
+    check: &dyn Fn() -> Result<()>,
+) -> Result<bool> {
+    if positions.is_empty() {
+        return Ok(false);
+    }
+    ensure!(route.moves.len() <= MAX_PLIES, "invalid route length");
+    let mut board = position(&route.fen)?;
+    for movement in &route.moves {
+        check()?;
+        if positions.contains(&position_id(&board)) {
+            return Ok(true);
+        }
+        let movement = parse_move(&board, movement)?;
+        board.play_unchecked(movement);
+    }
+    Ok(false)
+}
+
 pub fn board_at(route: &Route, ply: usize) -> Result<Chess> {
     ensure!(
         ply <= route.moves.len() && route.moves.len() <= MAX_PLIES,

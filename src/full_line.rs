@@ -2,7 +2,7 @@
 use crate::{
     chess::{self, Route},
     learning::Rating,
-    study::{AnswerAction, Conflict, RepeatDisposition},
+    study::{AnswerAction, Conflict, FullLineView},
 };
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
@@ -179,33 +179,10 @@ pub struct Move {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     pub played: Option<String>,
 }
-#[derive(Serialize, Deserialize)]
-pub struct Outcome {
-    pub rating: Rating,
-    pub repeat: RepeatDisposition,
-    pub due_day: Option<String>,
-}
-#[derive(Serialize, Deserialize)]
-pub struct View {
-    pub dataset: String,
-    pub play: i64,
-    pub puzzle: String,
-    pub step: i64,
-    pub mode: String,
-    pub fen: String,
-    pub color: String,
-    pub legal: Vec<String>,
-    pub last_move: Option<String>,
-    pub result: Option<Outcome>,
-    pub solution: Option<Route>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub payoff: Option<bool>,
-}
-
 #[derive(Serialize)]
 pub struct MoveReply {
     #[serde(flatten)]
-    pub view: View,
+    pub view: FullLineView,
     pub before_fen: String,
 }
 

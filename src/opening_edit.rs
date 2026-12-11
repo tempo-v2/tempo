@@ -1,38 +1,17 @@
 //! Replace one saved line. Authored routes and reply identities are immutable:
 //! archive the old route and publish its replacement in the same transaction.
 use crate::db::interactive::opening_authoring;
-use crate::{catalog, chess, db, opening_catalog, opening_replacement};
+use crate::{
+    catalog, chess, db, opening_catalog,
+    opening_replacement::{self, EditRejected as Rejected},
+    study_disclosure,
+};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-
-#[derive(Debug)]
-pub enum Rejected {
-    OtherDataset,
-    Invalid(String),
-    Stale,
-    Superseded,
-    OverBudget,
-}
-impl std::fmt::Display for Rejected {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str(match self {
-            Self::OtherDataset => {
-                "This save belongs to a different dataset. Retry it in the original dataset."
-            }
-            Self::Invalid(message) => message,
-            Self::Stale => {
-                "The saved repertoire changed. Reopen the line to edit its current moves."
-            }
-            Self::Superseded => "Reopen the saved line to use the current editor.",
-            Self::OverBudget => "This edit exceeds the online limit for changing a saved line.",
-        })
-    }
-}
-impl std::error::Error for Rejected {}
 
 #[derive(Deserialize)]
 pub struct Locate {
@@ -109,7 +88,7 @@ pub(crate) fn locate(tx: &Connection, input: Locate) -> Result<Located> {
                 &input.card,
                 &repertoire,
                 &color,
-                crate::opening_reply_edit::MAX_LINES,
+                catalog::MAX_PUBLISHED_ROUTE_SCAN,
             ),
             |row| row.get::<_, String>(0),
         )
@@ -178,6 +157,7 @@ pub struct Prepared {
     repertoire: String,
     revision: i64,
     next: catalog::OpeningPlan,
+    positions: Vec<String>,
     removed: BTreeSet<String>,
 }
 
@@ -271,15 +251,26 @@ impl Edit {
             route: serde_json::from_str(&route.ok_or(catalog::RouteUnavailable)?)?,
             start_at,
         };
+        let withheld = study_disclosure::withheld_opening_positions(db)?;
+        let check = || {
+            ensure!(!stopped(), crate::writer::Unavailable);
+            Ok(())
+        };
+        ensure!(
+            !chess::route_crosses_positions(&input.route, &withheld, &check)?,
+            study_disclosure::OpeningAnswerWithheld
+        );
         ensure!(
             self.moves.get(..input.start_at) == input.route.moves.get(..input.start_at),
             Rejected::Invalid("Keep the starting moves of this continuation.".into())
         );
         reject_reply_change(&input, &self.moves, stopped)?;
-        let old = catalog::prepare_opening_until(&input, stopped)?;
+        let (old, mut positions) = catalog::prepare_opening_save_until(&input, stopped)?;
         input.route.moves = self.moves;
-        let next = catalog::prepare_opening_until(&input, stopped)
+        let (next, next_positions) = catalog::prepare_opening_save_until(&input, stopped)
             .map_err(|problem| Rejected::Invalid(problem.to_string()))?;
+        study_disclosure::check_opening_positions(&next_positions, &withheld)?;
+        positions.extend(next_positions);
         let replies: BTreeMap<_, _> = next
             .cards
             .iter()
@@ -309,6 +300,7 @@ impl Edit {
             repertoire,
             revision: self.revision,
             next,
+            positions,
             removed,
         })
     }
@@ -354,6 +346,8 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     if let Some(receipt) = opening_replacement::receipt(&tx, &edit.command)? {
         return Ok(receipt);
     }
+    let withheld = study_disclosure::withheld_opening_positions(&tx)?;
+    study_disclosure::check_opening_positions(&edit.positions, &withheld)?;
     ensure!(
         opening_replacement::revision(&tx, &edit.repertoire)? == edit.revision
             && tx.query_row(

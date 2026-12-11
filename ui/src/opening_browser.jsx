@@ -3,27 +3,32 @@ import { Chess } from "chess.js";
 import { api, disposableAttempt, readViewWithRetry, retryView, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
+import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { analysisSources } from "./opening_analysis.jsx";
-import { WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis } from "./opening_workspace.jsx";
+import { moveLabel, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis } from "./opening_workspace.jsx";
 import { repertoireKey } from "./repertoire_pages.js";
 import { decodeContinuation, readContinuation, resumeContinuation, subscribeContinuation } from "./opening_continuation.js";
 
 const rootFen = new Chess().fen();
 const MAX_PLIES = 1024;
 const storageKey = "tempo-opening-browser";
-const fresh = { game: [], gamePly: 0, analysis: null, selected: null, flipped: false, sources: analysisSources };
+const fresh = { game: [], gamePly: 0, analysis: null, selected: null, flipped: false };
 
 function restore(dataset) {
   try {
     const saved = JSON.parse(sessionStorage.getItem(storageKey));
     if (!saved || saved.dataset !== dataset) return fresh;
+    // Saved example routes are disclosure-scoped server reads. Every visit
+    // must obtain them again rather than restoring the previously shown tape.
+    if (usesSavedTape(saved.analysis)) saved.analysis = null;
     if (saved.game.length > MAX_PLIES || saved.analysis?.moves.length > MAX_PLIES ||
       !Number.isInteger(saved.gamePly) || saved.gamePly < 0 || saved.gamePly > saved.game.length) return fresh;
     if (saved.analysis && (!Number.isInteger(saved.analysis.ply) ||
       saved.analysis.ply < 0 || saved.analysis.ply > saved.analysis.moves.length)) return fresh;
     position({ fen: rootFen, moves: saved.game });
     if (saved.analysis) position({ fen: rootFen, moves: saved.analysis.moves });
-    return { ...fresh, ...saved, sources: { ...analysisSources, ...saved.sources } };
+    const { game, gamePly, analysis = null, selected = null, flipped = false } = saved;
+    return { game, gamePly, analysis, selected, flipped };
   } catch {
     return fresh;
   }
@@ -33,22 +38,27 @@ function address(book) {
   return book ? { id: book.id, color: book.color } : null;
 }
 
-function label(move) {
-  const fullmove = move.before.split(" ").at(-1);
-  return fullmove + (move.color === "w" ? ". " : "… ") + move.san;
+function usesSavedTape(analysis) {
+  return Boolean(analysis?.sourceLine || analysis?.savedReply);
 }
 
-function useBook(dataset, moves, selected) {
+function useBook(dataset, moves, selected, handoff, discardSavedTape) {
   const key = JSON.stringify([dataset, moves, address(selected)]);
   const [result, setResult] = useState(null);
   const [reload, retry] = useState(0);
   const [extra, setExtra] = useState(null);
   const pending = useRef(null);
-  const current = result?.key === key ? result : null;
+  const current = result?.key === key && result.handoff === handoff ? result : null;
   useEffect(() => {
     if (!dataset) return;
     setExtra(null);
-    return visibleRead(async parent => {
+    const hide = () => {
+      if (!document.hidden) return;
+      pending.current?.controller.abort();
+      setResult(null);
+    };
+    document.addEventListener("visibilitychange", hide);
+    const cleanup = visibleRead(async parent => {
       // The move itself is local. Collapse rapid play and seek only the latest prefix.
       if (parent.aborted) return;
       const delayed = AbortSignal.any([parent, AbortSignal.timeout(70)]);
@@ -56,9 +66,22 @@ function useBook(dataset, moves, selected) {
       if (parent.aborted) return;
       await load({}, parent);
     }, undefined, { refreshOnReturn: true });
-  }, [key, reload]);
+    return () => {
+      document.removeEventListener("visibilitychange", hide);
+      cleanup();
+    };
+  }, [key, handoff, reload]);
+
+  function invalidatePages() {
+    setResult(null);
+    discardSavedTape();
+    retry(n => n + 1);
+  }
 
   async function load(page, signal) {
+    const append = Boolean(page.after || page.line_after);
+    const basis = current?.disclosure_basis;
+    if (append && !basis) { invalidatePages(); return; }
     while (pending.current) {
       const previous = pending.current;
       previous.controller?.abort();
@@ -71,22 +94,35 @@ function useBook(dataset, moves, selected) {
     request.done = (async () => {
       try {
         const delivery = AbortSignal.any([signal, controller.signal]);
-        const addressPage = { dataset, moves, book: address(selected), ...page };
+        const addressPage = {
+          dataset, moves, book: address(selected), ...page,
+          ...(append && { disclosure_basis: basis }),
+        };
         const reply = await retryView(() => disposableAttempt("openings/browse", addressPage, delivery), delivery);
         if (signal.aborted || controller.signal.aborted) return;
-        if (reply.kind === "changed") { retry(n => n + 1); return; }
+        if (reply.kind === "changed" || (append && reply.kind === "page" && reply.disclosure_basis !== basis)) {
+          invalidatePages();
+          return;
+        }
         if (reply.kind !== "page") throw new Error(reply.kind === "missing_book"
           ? "This repertoire is unavailable." : "The active profile changed. Reopen Tempo to continue.");
+        if (typeof reply.disclosure_basis !== "string" || !reply.disclosure_basis ||
+            !Array.isArray(reply.books) || reply.books.some(book =>
+              !book?.repertoire || !Array.isArray(book.next) || !Array.isArray(book.lines))) {
+          throw new Error("The saved lines could not be verified. Retry book lookup.");
+        }
         setResult(prior => {
-          if (prior?.key === key && page.after) reply.books = [...prior.books, ...reply.books];
-          if (prior?.key === key && page.line_after && reply.books[0]) {
+          if (append && (prior?.key !== key || prior.handoff !== handoff || prior.disclosure_basis !== basis)) return prior;
+          if (page.after) reply.books = [...prior.books, ...reply.books];
+          if (page.line_after && reply.books[0]) {
             reply.books[0].lines = [...prior.books[0].lines, ...reply.books[0].lines];
           }
-          return { key, ...reply };
+          return { ...reply, key, handoff };
         });
       } catch (error) {
         if (!signal.aborted && !controller.signal.aborted) {
-          setResult(prior => ({ ...(prior?.key === key ? prior : {}), key, error: error.message }));
+          const replies_withheld = error.code === "opening_answer_withheld";
+          setResult({ key, handoff, error: error.message, replies_withheld });
         }
       } finally {
         if (pending.current === request) pending.current = null;
@@ -112,14 +148,15 @@ function useBook(dataset, moves, selected) {
       controller.abort();
       document.removeEventListener("visibilitychange", hide);
     };
-  }, [extra, key]);
-  return { current, retry: () => retry(n => n + 1), setExtra, busy: Boolean(extra) };
+  }, [extra, key, handoff]);
+  return { current, retry: () => { setResult(null); retry(n => n + 1); }, setExtra, busy: Boolean(extra) };
 }
 
-export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, renderEditor }) {
+export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, start, onStarted, renderEditor }) {
   const [context, setContext] = useState(null);
   const [retry, setRetry] = useState(0);
   useEffect(() => visibleRead(async signal => {
+    setContext(null);
     try {
       const result = await readViewWithRetry("context", signal);
       if (!signal.aborted) setContext(typeof result?.dataset === "string" && result.dataset
@@ -127,28 +164,53 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
     } catch (error) {
       if (!signal.aborted) setContext({ error: error.message });
     }
-  }), [retry]);
+  }, undefined, { refreshOnReturn: true }), [retry]);
   return <OpeningBoard dataset={context?.dataset}
     contextError={context?.error} retryContext={() => setRetry(n => n + 1)}
     sounds={sounds} onDraft={onDraft} onSettings={onSettings} readParkedDraft={readParkedDraft}
-    onStudyOpening={onStudyOpening} renderEditor={renderEditor} />;
+    onStudyOpening={onStudyOpening} onCoverage={onCoverage} start={start} onStarted={onStarted} renderEditor={renderEditor} />;
 }
 
-function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, renderEditor }) {
+function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, start, onStarted, renderEditor }) {
   const [session, setSession] = useState(fresh);
   const [activeDataset, setActiveDataset] = useState(null);
   const [comparingEdit, setComparingEdit] = useState(false);
+  const [enabled, setEnabled] = useState(analysisSources);
   const [notation, setNotation] = useState("");
   const [notationError, setNotationError] = useState("");
+  const [replacementPrompt, setReplacementPrompt] = useState(null);
+  const [handoff, setHandoff] = useState(() => start ? { request: start, origin: fresh, state: "checking" } : null);
+  const notationInput = useRef(null);
+  if (start && handoff?.request !== start) {
+    const origin = usesSavedTape(session.analysis) ? { ...session, analysis: null } : session;
+    if (origin !== session) setSession(origin);
+    setHandoff({ request: start, origin, state: "checking" });
+  }
+  const checkingHandoff = handoff?.state === "checking" && handoff.request === start;
   if (dataset && activeDataset !== dataset) {
     setActiveDataset(dataset);
+    if (activeDataset) setEnabled(analysisSources);
     // Every local session edit replaces fresh, including a reset back to the starting position.
     if (activeDataset || (session === fresh && !notation)) {
-      setSession(restore(dataset));
+      const restored = restore(dataset);
+      setSession(restored);
       setNotation("");
       setNotationError("");
+      if (checkingHandoff && handoff.origin === session) setHandoff({ ...handoff, origin: restored });
     }
   }
+  const validStart = checkingHandoff && start.dataset === dataset && start.route?.fen === rootFen &&
+    Array.isArray(start.route.moves) && start.route.moves.length > 0 && start.route.moves.length <= MAX_PLIES &&
+    typeof start.book?.id === "string" && start.book.id && ["white", "black"].includes(start.book.color);
+  if (checkingHandoff && (handoff.origin !== session || notation)) {
+    setHandoff({ ...handoff, state: "cancelled" });
+  } else if (checkingHandoff && dataset && !validStart) {
+    setHandoff({ ...handoff, state: "unavailable" });
+  }
+  const pendingStart = validStart && dataset === activeDataset ? start : null;
+  useEffect(() => {
+    if (start && handoff?.request === start && handoff.state !== "checking") onStarted?.();
+  }, [start, handoff, onStarted]);
   const retained = useSyncExternalStore(subscribeContinuation, () => {
     try { return readContinuation(dataset); }
     catch { return false; }
@@ -164,22 +226,56 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const ply = analysis?.ply ?? gamePly;
   const shown = useMemo(() => moveHistory.slice(0, ply), [moveHistory, ply]);
   const route = useMemo(() => ({ fen: rootFen, moves: shown }), [shown]);
+  // Saved playback can stay on this board but cannot seed an independently retained route.
+  const enteredRoute = usesSavedTape(analysis) ? null : route;
   const game = useMemo(() => position(route), [route]);
-  const activeSources = analysis && !comparingEdit ? session.sources : {};
+  const visibleAnalysis = Boolean(analysis) && !comparingEdit;
+  const activeSources = visibleAnalysis ? enabled : {};
   const workspace = useWorkspaceAnalysis({ game, route, book: selected, dataset, enabled: activeSources });
   const legalMoves = useMemo(() => [...workspace.data.legal.keys()], [workspace.data.legal]);
   const history = useMemo(() => position({ fen: rootFen, moves: moveHistory }).history({ verbose: true }), [moveHistory]);
   // Keep the first departure of the original entry visible while rewinding it.
   const queryMoves = analysis ? shown : entered;
-  const { current, retry, setExtra, busy } = useBook(dataset, queryMoves, selected);
+  const { current: bookResult, retry, setExtra, busy } = useBook(dataset,
+    pendingStart?.route.moves ?? queryMoves, pendingStart?.book ?? selected, handoff?.request, () => {
+      setSession(prior => usesSavedTape(prior.analysis) ? { ...prior, analysis: null } : prior);
+    });
+  // Pending reply content never becomes board input or ordinary catalog evidence.
+  const current = pendingStart ? null : bookResult;
+  const authorizedBook = pendingStart && bookResult?.books?.length === 1 ? bookResult.books[0] : null;
+  if (authorizedBook && bookResult.replies_withheld === false &&
+      authorizedBook.repertoire.id === pendingStart.book.id &&
+      authorizedBook.repertoire.color === pendingStart.book.color &&
+      authorizedBook.matched === pendingStart.route.moves.length && !document.hidden) {
+    const { moves } = pendingStart.route;
+    setSession({ ...session, selected: authorizedBook.repertoire, flipped: false,
+      analysis: { moves, ply: moves.length, savedReply: true, disclosureBasis: bookResult.disclosure_basis } });
+    setEnabled(analysisSources);
+    setHandoff({ ...handoff, state: "opened" });
+  }
   const groups = current?.books ?? [];
   const chosen = selected ? groups[0] : null;
   const matched = chosen?.matched;
-  const departed = typeof matched === "number" && matched < queryMoves.length;
-  const catalogChoices = useRef(new Map());
-  for (const group of groups) catalogChoices.current.set(repertoireKey(group.repertoire), group.repertoire);
-  if (selected) catalogChoices.current.set(repertoireKey(selected), selected);
-  const choices = [...catalogChoices.current.values()];
+  const replyWithheld = Boolean(current?.replies_withheld);
+  if (usesSavedTape(analysis)) {
+    const currentBasis = current?.disclosure_basis;
+    if (!dataset || current?.error || replyWithheld ||
+        (currentBasis && analysis.disclosureBasis && currentBasis !== analysis.disclosureBasis)) {
+      setSession({ ...session, analysis: null });
+    } else if (currentBasis && !analysis.disclosureBasis) {
+      setSession({ ...session, analysis: { ...analysis, disclosureBasis: currentBasis } });
+    }
+  }
+  const departed = !replyWithheld && typeof matched === "number" && matched < queryMoves.length;
+  const catalogCache = useRef({ dataset, choices: new Map() });
+  if (catalogCache.current.dataset !== dataset) catalogCache.current = { dataset, choices: new Map() };
+  const catalogChoices = catalogCache.current.choices;
+  if (dataset && activeDataset === dataset && selected && !catalogChoices.has(repertoireKey(selected))) {
+    catalogChoices.set(repertoireKey(selected), selected);
+  }
+  for (const group of groups) catalogChoices.set(repertoireKey(group.repertoire), group.repertoire);
+  const selectedName = selected ? catalogChoices.get(repertoireKey(selected))?.example_line : null;
+  const choices = [...catalogChoices.values()];
   const orientation = selected?.color ?? "white";
   const departureMove = !analysis && departed ? history[matched] : null;
   const gameMove = analysis?.lastGameMove;
@@ -193,13 +289,25 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const canAddPlayedLine = dataset && departureMove && !current.error && !resumableDraft && continuationStart < entered.length;
   useLayoutEffect(() => sounds.cancel, [sounds, selected?.id, flipped, Boolean(analysis)]);
   useEffect(() => {
+    const hide = () => {
+      if (document.hidden) {
+        setSession(prior => usesSavedTape(prior.analysis) ? { ...prior, analysis: null } : prior);
+      }
+    };
+    document.addEventListener("visibilitychange", hide);
+    return () => document.removeEventListener("visibilitychange", hide);
+  }, []);
+  useEffect(() => {
     if (!dataset) return;
-    try { sessionStorage.setItem(storageKey, JSON.stringify({ ...session, dataset })); }
+    const retainedSession = usesSavedTape(session.analysis) ? { ...session, analysis: null } : session;
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ ...retainedSession, dataset })); }
     catch { /* The current session is still usable without browser storage. */ }
   }, [session, dataset]);
 
   function select(book) {
-    setSession(prior => ({ ...prior, selected: book, flipped: false }));
+    setSession(prior => ({ ...prior, selected: book, flipped: false,
+      analysis: usesSavedTape(prior.analysis) && (book?.id !== prior.selected?.id || book?.color !== prior.selected?.color)
+        ? null : prior.analysis }));
   }
 
   function seek(next) {
@@ -234,32 +342,50 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     }
   }
 
-  function analyze(line = null) {
+  function analyze(line = null, book = selected) {
+    setEnabled(analysisSources);
     let moves = shown;
     if (line) moves = line.moves;
-    else if (departureMove) {
+    else if (departureMove && book === selected) {
       moves = entered.slice(0, continuationStart);
     }
     const lastGameMove = !line && learnerDeparture
       ? { ply: matched, uci: entered[matched], san: departureMove.san } : null;
-    setSession(prior => ({ ...prior, analysis: {
+    setSession(prior => ({ ...prior, selected: book, analysis: {
       moves, ply: line ? Math.min(ply, moves.length) : moves.length, lastGameMove,
       sourceLine: line ? { id: line.id, name: line.name } : null,
+      disclosureBasis: line ? current?.disclosure_basis : undefined,
     } }));
   }
 
   function studyOpening(line) {
     onStudyOpening({ dataset, repertoire: selected.id, color: selected.color,
-      name: line?.name ?? selected.example_line, line: line?.id });
+      name: line?.name ?? selectedName, line: line?.id });
   }
 
   function draft(moves) {
-    if (!dataset || resumableDraft || matched === moves.length || continuationStart >= moves.length) return;
+    if (!enteredRoute || !dataset || replyWithheld || resumableDraft || matched === moves.length ||
+        continuationStart >= moves.length) return;
     onDraft({ fen: rootFen, moves, start_at: continuationStart, color: selected?.color, possibleReplacement,
       destination: selected, dataset, source: "browser", continuationId: crypto.randomUUID() });
   }
 
-  const noNewMove = !dataset || !shown.length || (selected && (!current || current.error ||
+  const next = !replyWithheld && matched === shown.length ? chosen.next : [];
+  const savedNext = replyWithheld ? undefined : chosen?.next;
+  const savedMoves = useMemo(() => {
+    if (!savedNext?.length) return "";
+    const board = matched === shown.length && shown.every((move, index) => move === queryMoves[index])
+      ? game : position({ fen: rootFen, moves: queryMoves.slice(0, matched) });
+    const legal = board.moves({ verbose: true });
+    return savedNext.map(uci => legal.find(move => move.lan === uci)?.san).filter(Boolean).join(", ");
+  }, [game, matched, queryMoves, savedNext, shown]);
+  const replacementMove = possibleReplacement ? history[matched].san : null;
+  const replacementLabel = replacementMove && (savedNext.length === 1
+    ? `Replace ${savedMoves} with ${replacementMove}` : `Review replacement with ${replacementMove}`);
+  const matchingBooks = replyWithheld ? [] : groups.filter(group => group.matched === shown.length);
+  const canReviewReply = enteredRoute && selected && game.turn() === selected.color[0] && next.length > 0;
+  const choosingReply = replacementPrompt?.route === route && replacementPrompt?.book === selected;
+  const noNewMove = replyWithheld || !dataset || !shown.length || (selected && (!current || current.error ||
     matched === shown.length || continuationStart >= shown.length));
   const matchingGroups = groups.filter(item => item.matched === entered.length);
   const priorGroups = groups.filter(item => item.matched !== null)
@@ -269,12 +395,12 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     <div className="split">
       <div inert={comparingEdit || undefined}>
         <WorkspaceBoard game={game} orientation={orientation} identity={analysis ? "opening-analysis" : "opening-game"}
-          history={history} ply={ply} seek={seek} analysis={workspace} enabled={analysis ? session.sources : null}
+          history={history} ply={ply} seek={seek} analysis={workspace} enabled={visibleAnalysis ? enabled : null}
           flipped={flipped} onFlip={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
         <form onSubmit={enterNotation} className="controls">
-          <label>Move notation <input value={notation} placeholder="e4 or Nf3" maxLength={12}
+          <label>Move notation <input ref={notationInput} value={notation} placeholder="e4 or Nf3" maxLength={12}
             aria-invalid={Boolean(notationError)} autoCapitalize="off" spellCheck={false}
             onChange={event => { setNotation(event.target.value); setNotationError(""); }} /></label>
           <button type="submit" disabled={!notation.trim() || ply >= MAX_PLIES}>Play move</button>
@@ -293,32 +419,38 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           onClick={() => onDraft(resumableDraft)}>Resume line draft</button>}
         {continuationError && <p role="status">The retained opening continuation could not be checked.</p>}
         {contextError && <p role="alert">{contextError}{" "}<button type="button" onClick={retryContext}>Retry profile</button></p>}
-        <label>Repertoire <select aria-label="Repertoire" value={selected ? repertoireKey(selected) : ""} onChange={event =>
-          select(catalogChoices.current.get(event.target.value) ?? null)}>
+        {handoff?.state === "unavailable" && <p role="status">The saved reply is unavailable in this profile.</p>}
+        {checkingHandoff && <p role="status">{bookResult?.replies_withheld
+          ? "The saved reply is hidden during your active Study exercise."
+          : bookResult ? "The saved reply could not be verified." : "Checking the saved reply…"}{" "}
+          {bookResult && <button type="button" onClick={retry}>Retry saved reply</button>}{" "}
+          <button type="button" onClick={() => setHandoff({ ...handoff, state: "cancelled" })}>Keep my board</button></p>}
+        <label>Repertoire <select aria-label="Repertoire" value={dataset && selected ? repertoireKey(selected) : ""} onChange={event =>
+          select(catalogChoices.get(event.target.value) ?? null)}>
           <option value="">All repertoires</option>
           {choices.map(book => <option key={repertoireKey(book)} value={repertoireKey(book)}>
-            {book.example_line} ({book.color})
+            {book.example_line ?? "Selected repertoire"} ({book.color})
           </option>)}
         </select></label>
         {onStudyOpening && dataset && selected && <button type="button" onClick={() => studyOpening(null)}>
           Study repertoire
         </button>}
         {current?.error && <p role="alert">{current.error}{" "}<button type="button" onClick={retry}>Retry book lookup</button></p>}
-        {!current && dataset && <p role="status">Checking saved lines…</p>}
+        {!current && dataset && !checkingHandoff && <p role="status">Checking saved lines…</p>}
+        {replyWithheld && <p role="status">Saved replies are hidden during your active Study exercise.</p>}
         {!analysis && <>
           {!entered.length && <p>Play both sides on the board. Your saved lines narrow as you enter the moves.</p>}
           {chosen && <>
             {departureMove && <p role="status"><strong>{chosen.next.length ? "First move out of book" : "Book ends here"}</strong>
-              {" · "}{label(departureMove)}{" · "}{departureMove.color === selected.color[0] ? "Your move" : "Opponent’s move"}</p>}
+              {" · "}{moveLabel(departureMove)}{" · "}{departureMove.color === selected.color[0] ? "Your move" : "Opponent’s move"}</p>}
             {matched === null && <p>No standard-start line in this repertoire.</p>}
-            {typeof matched === "number" && !departed && !chosen.next.length && <p>Book ends here.</p>}
-            {chosen.next.length > 0 && <p>Book moves{" · "}{chosen.next.map(move =>
-              play(position({ fen: rootFen, moves: entered.slice(0, matched) }), move).san).join(", ")}</p>}
+            {!replyWithheld && typeof matched === "number" && !departed && !chosen.next.length && <p>Book ends here.</p>}
+            {savedMoves && <p>Book moves · {savedMoves}</p>}
           </>}
           <div className="controls">
-            <button className="primary" type="button" onClick={() => analyze()}>{missedMove ? "Review your missed move" : departureMove ? "Analyze departure" : "Analyze position"}</button>
+            <button className="primary" type="button" onClick={() => analyze()}>{missedMove ? "Review your missed move" : departureMove ? "Analyze departure" : !replyWithheld && chosen && matched === shown.length ? "Edit repertoire at this position" : "Analyze position"}</button>
             {canAddPlayedLine && <button type="button" onClick={() => draft(entered)}>
-              Add played line through {label(history.at(-1))}
+              {replacementLabel || `Add played line through ${moveLabel(history.at(-1))}`}
             </button>}
           </div>
           {chosen ? <>
@@ -332,13 +464,16 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               onClick={() => setExtra({ line_after: chosen.more_lines })}>More saved lines</button>}
           </> : <>
             {matchingGroups.length > 0 && <h2>Matching repertoires</h2>}
-            {!matchingGroups.length && priorGroups.length > 0 && <h2>Check a repertoire for the departure</h2>}
-            {!matchingGroups.length && !priorGroups.length && current && !current.error &&
+            {!replyWithheld && !matchingGroups.length && priorGroups.length > 0 && <h2>Check a repertoire for the departure</h2>}
+            {!replyWithheld && !matchingGroups.length && !priorGroups.length && current && !current.error &&
               <p>{current.more_books ? "No matches on this page." : "No saved lines match these moves."}</p>}
             <ul>{(matchingGroups.length ? matchingGroups : priorGroups).map(group => <li key={repertoireKey(group.repertoire)}>
               <button type="button" onClick={() => select(group.repertoire)}>
                 {group.repertoire.example_line} ({group.repertoire.color})
-              </button>{group.lines[0] && <small> {group.lines[0].name}</small>}
+              </button>
+              {matchingBooks.includes(group) && <button type="button" onClick={() => analyze(null, group.repertoire)}>
+                Edit {group.repertoire.example_line} at this position
+              </button>}
             </li>)}</ul>
             {current?.more_books && <button type="button" disabled={busy}
               onClick={() => setExtra({ after: address(groups.at(-1).repertoire) })}>More repertoires</button>}
@@ -351,18 +486,33 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
             {canTryGameMove && <button type="button" onClick={() => enter(gameMove.uci)}>
               Try your game move · {gameMove.san}
             </button>}
-            <button className="primary" type="button" disabled={noNewMove || Boolean(resumableDraft)}
-              onClick={() => draft(shown)}>{possibleReplacement ? "Save line and review reply replacement" : "Add to repertoire"}</button>
+            {canReviewReply && !choosingReply && !resumableDraft && <button className="primary" type="button" onClick={() => {
+              setReplacementPrompt({ route, book: selected });
+              notationInput.current?.focus();
+            }}>{next.length === 1 ? `Replace ${savedMoves} and its variations` : "Replace a saved reply"}</button>}
+            {enteredRoute && (!selected || departed || !noNewMove) && <button className="primary" type="button" disabled={noNewMove || Boolean(resumableDraft)}
+              onClick={() => draft(shown)}>{replacementLabel || "Add to repertoire"}</button>}
           </div>
-          {selected && matched === shown.length && <p>These moves are already in {selected.example_line}.</p>}
+          {choosingReply && canReviewReply && <p role="status">Choose the new reply from Move analysis, or play it on the board. You can review the affected variations before saving.</p>}
+          {chosen && !replyWithheld && !current.error && <div aria-label="Coverage at this position">
+            {matched === shown.length
+              ? <p>{next.length === 1 ? "1 saved continuation" : `${next.length} saved continuations`}{savedMoves && ` · ${savedMoves}`}.
+                {" "}{game.turn() !== selected.color[0] && "Play an opponent reply to build the next branch."}</p>
+              : <p>This route has no saved continuation here.{replacementMove && " Preview the affected variations before confirming a replacement."}</p>}
+          </div>}
+          <div className="controls">
+            {onCoverage && dataset && selected && !replyWithheld && enteredRoute && <button type="button"
+              onClick={() => onCoverage({ dataset, book: address(selected), route: enteredRoute })}>Check coverage from here</button>}
+            <LichessAnalysis route={route} color={orientation} opening />
+          </div>
           {selected && noNewMove && !resumableDraft && analysis.lastGameMove &&
             <p>Play your reply here, or return to the game to check the full played line against this repertoire.</p>}
           {selected && departed && noNewMove && !analysis.lastGameMove && <p>Play your reply to add this continuation.</p>}
         </>}
         </div>
         {analysis && <WorkspaceTools game={game} analysis={workspace} book={selected} dataset={dataset}
-          next={matched === shown.length ? chosen.next : []} onMove={enter} onSettings={onSettings}
-          enabled={session.sources} setEnabled={sources => setSession(prior => ({ ...prior, sources }))}
+          next={next} onMove={enter} onSettings={onSettings}
+          enabled={enabled} setEnabled={setEnabled}
           onEditing={setComparingEdit} onEdited={retry}
           renderEditor={renderEditor} />}
       </div>

@@ -52,7 +52,7 @@ test("variant gap preview names the destination and preserves the exact draft fo
     });
     assert.deepEqual(requests, []);
     await act(async () => click("Preview"));
-    assert.deepEqual(requests, [{ path: "/api/coverage/variants/preview", body: intended }]);
+    assert.deepEqual(requests, [{ path: "/api/coverage/variants/preview", body: { ...intended, dataset: expected.dataset } }]);
     assert.doesNotMatch(document.body.textContent, /then uses the shared continuation/);
     await act(async () => click("Save to Italian · shared by its variants"));
     assert.deepEqual(submitted, { draft: intended, command: "confirmed", expected });
@@ -139,7 +139,7 @@ test("uncertain, incomplete and denied variant saves retain the command, and onl
     assert.equal(result.pending, null);
     assert.equal(observing.pending, null);
     assert.match(observing.notice, /Saved/);
-    assert.deepEqual(accepted.sort(([observer], [other]) => observer - other), [[false, true], [true, true]]);
+    assert.deepEqual(accepted.sort(([observer], [other]) => observer - other), [[false, expected], [true, expected]]);
     assert.ok(sent.every(item => JSON.stringify(item) === JSON.stringify({ draft: request.draft, command: request.command, dataset: expected.dataset })));
     assert.equal(sent.length, 6);
 
@@ -183,6 +183,7 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
     if (delay === 7000) expireComparison = callback;
     return armTimer(callback, delay, ...args);
   });
+  let previews = 0;
   t.mock.method(globalThis, "fetch", async (path, request) => {
     requests.push({ path, body: JSON.parse(request.body) });
     if (path.endsWith("/compare")) {
@@ -190,14 +191,20 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
       if (compared === 1) return Response.json({ ...comparisonReply, command: "different-preview" });
       if (compared === 2) return Response.json({ ...comparisonReply, dataset: "different-dataset" });
       if (compared === 3) return Response.json({ code: "stale_gap", error: "Run Preview again." }, { status: 409 });
+      if (compared === 7) return Response.json({ code: "opening_answer_withheld", error: "Reply hidden during Study." }, { status: 409 });
       if (compared === 4) {
         return { ok: true, json: () => new Promise(resolve => pendingComparisons.push({ resolve, signal: request.signal })) };
       }
       return new Promise(resolve => pendingComparisons.push({ resolve, signal: request.signal }));
     }
+    if (++previews === 1) return Response.json({
+      command: "foreign", address: draft.address, dataset: "other-dataset", draft: "draft-digest",
+      destination: "variant", variant_name: "Other profile override", comparison: true, moves: ["c4", "d4"],
+    });
     return Response.json({
       command: "confirmed", address: draft.address, dataset: "dataset-1", draft: "draft-digest",
       destination: "variant", variant_name: "Ruy Lopez", comparison: true, shared_reentry: true,
+      moves: ["Bc4", "Bb5"],
     });
   });
   const button = label => [...document.querySelectorAll("button")]
@@ -213,6 +220,15 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
       select.querySelector('option[value="4"]').selected = true;
       select.dispatchEvent(new window.Event("change", { bubbles: true }));
     });
+    assert.equal(button("Preview").disabled, true, "Preview waits for the active dataset");
+    await act(async () => button("Preview").click());
+    assert.deepEqual(requests, []);
+    await act(async () => render("dataset-1"));
+    await act(async () => button("Preview").click());
+    assert.deepEqual(requests.at(-1).body, { ...draft, dataset: "dataset-1" });
+    assert.match(document.body.textContent, /Preview belongs to another Tempo profile/);
+    assert.doesNotMatch(document.body.textContent, /Other profile override|Save to/);
+    assert.equal(Boolean(button("Compare with Stockfish")), false);
     await act(async () => button("Preview").click());
     assert.match(document.body.textContent, /then uses the shared continuation/);
     await act(async () => button("Compare with Stockfish").click());
@@ -220,8 +236,6 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
     assert.deepEqual(requests.at(-1).body, authorizedComparison);
     assert.match(document.body.textContent, /Comparison no longer matches this preview/);
     assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
-    assert.equal(button("Save to Ruy Lopez").hasAttribute("disabled"), true, "Save waits for the dataset");
-    await act(async () => render("dataset-1"));
     await act(async () => button("Compare with Stockfish").click());
     assert.match(document.body.textContent, /Comparison no longer matches this preview/);
     assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
@@ -239,12 +253,15 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
     assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
     await act(async () => button("Compare with Stockfish").click());
     await act(async () => render("other-dataset"));
-    assert.equal(button("Compare with Stockfish").hasAttribute("disabled"), true);
+    assert.equal(Boolean(button("Compare with Stockfish")), false);
+    assert.equal(Boolean(button("Save to Ruy Lopez")), false);
     assert.equal(pendingComparisons[1].signal.aborted, true);
     await act(async () => pendingComparisons[1].resolve(Response.json(comparisonReply)));
     assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
 
     await act(async () => render("dataset-1"));
+    assert.equal(Boolean(button("Save to Ruy Lopez")), false, "return needs a fresh scoped preview");
+    await act(async () => button("Preview").click());
     await act(async () => button("Compare with Stockfish").click());
     assert.equal(pendingComparisons[2].signal.aborted, false);
     const save = button("Save to Ruy Lopez");
@@ -260,10 +277,16 @@ test("Stockfish comparison is bound to its preview and leaves Save available", a
     assert.equal(pendingComparisons[2].signal.aborted, true);
     await act(async () => pendingComparisons[2].resolve(Response.json(comparisonReply)));
     assert.doesNotMatch(document.body.textContent, /Stockfish is unavailable/);
-    assert.deepEqual(requests, [
-      { path: "/api/coverage/variants/preview", body: draft },
-      ...Array.from({ length: 6 }, () => ({ path: "/api/coverage/variants/compare", body: authorizedComparison })),
-    ]);
+    assert.deepEqual(requests.filter(request => request.path.endsWith("/preview")).map(request => request.body),
+      Array.from({ length: 3 }, () => ({ ...draft, dataset: "dataset-1" })));
+    assert.deepEqual(requests.filter(request => request.path.endsWith("/compare")).map(request => request.body),
+      Array.from({ length: 6 }, () => authorizedComparison));
+    await act(async () => button("Preview").click());
+    assert.match(document.body.textContent, /Italian plays Bc4/);
+    await act(async () => button("Compare with Stockfish").click());
+    assert.match(document.body.textContent, /Reply hidden during Study/);
+    assert.doesNotMatch(document.body.textContent, /Italian plays Bc4|Ruy Lopez plays Bb5/);
+    assert.equal(button("Save to Ruy Lopez"), undefined);
   } finally {
     await act(async () => root.unmount());
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
@@ -357,7 +380,7 @@ test("variant recovery waits for active dataset and preserves a different datase
     await act(async () => { await result.save(result.pending); });
     assert.equal(result.pending, null);
     assert.match(result.notice, /Saved/);
-    assert.deepEqual(observed, [true]);
+    assert.deepEqual(observed, [expected]);
     assert.deepEqual(sent, Array.from({ length: 5 }, () => ({ draft, command: expected.command, dataset: "A" })));
 
     await changeVisibility(true);
@@ -385,10 +408,12 @@ test("saved replacement listing offers explicit retry after temporary unavailabi
   const root = createRoot(document.querySelector("main"));
   let reads = 0;
   t.mock.method(globalThis, "fetch", async (path, request) => {
-    assert.equal(path, "/api/coverage/variants/ruy");
+    assert.equal(path, "/api/coverage/variants/ruy?dataset=A");
     assert.equal(request.method, undefined);
     if (++reads === 1) return Response.json({ error: "Temporarily unavailable" }, { status: 503 });
-    return Response.json({ dataset: "A", replacements: [{ position: "pos", movement: "Bb5", alternate: "f1b5", route: { moves: [] }, ply: 0 }] });
+    return Response.json({ dataset: "A", withheld: true, replacements: [
+      { position: "pos", movement: "Bb5", alternate: "f1b5", route: { moves: [] }, ply: 0 },
+    ] });
   });
   try {
     await act(async () => {
@@ -403,6 +428,7 @@ test("saved replacement listing offers explicit retry after temporary unavailabi
     await act(async () => retry.click());
     assert.equal(reads, 2);
     assert.match(document.body.textContent, /Bb5/);
+    assert.match(document.body.textContent, /Some replacement moves are hidden during your active Study exercise/);
     assert.doesNotMatch(document.body.textContent, /Retry saved replacement moves/);
   } finally {
     await act(async () => root.unmount());
@@ -425,7 +451,10 @@ test("variant Create binds the active dataset and ignores late acceptance after 
   let release;
   const held = new Promise(resolve => { release = resolve; });
   t.mock.method(globalThis, "fetch", async (path, request) => {
-    if (request.method !== "POST") return Response.json({ dataset: activeDataset, variants: [] });
+    if (request.method !== "POST") {
+      assert.equal(path, "/api/coverage/variants/same-base/white?dataset=" + activeDataset);
+      return Response.json({ dataset: activeDataset, variants: [] });
+    }
     assert.equal(path, "/api/coverage/variants");
     sent.push(JSON.parse(request.body));
     if (sent.length === 1) return Response.json({ code: "variant_dataset_changed" }, { status: 409 });
@@ -518,7 +547,7 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
   const startingFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
   const gapFen = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2";
   const report = (id, repertoire, variant) => ({
-    id, dataset: "A", scan: { repertoire, color: "white", variant, through: 10, route: { fen: startingFen, moves: [] } },
+    id, dataset: "A", disclosure_basis: "fixture-basis", scan: { repertoire, color: "white", variant, through: 10, route: { fen: startingFen, moves: [] } },
     model: "Test", authored: 0, ended: 0, unresolved: 1, conflict: 0, stale: false,
     total: 1, gaps: [{ fen: gapFen, moves: ["e2e4", "e7e5"], probability: 1 }],
   });
@@ -532,10 +561,10 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
           { id: "italian", color: "white", example_line: "Italian", name_revision: 1 },
           { id: "french", color: "white", example_line: "French", name_revision: 1 },
         ]);
-      case "/api/coverage/variants/italian/white": return Response.json({ dataset: "A", variants: [{ id: "ruy", name: "Ruy" }] });
-      case "/api/coverage/variants/french/white":
+      case "/api/coverage/variants/italian/white?dataset=A": return Response.json({ dataset: "A", variants: [{ id: "ruy", name: "Ruy" }] });
+      case "/api/coverage/variants/french/white?dataset=A":
         return Response.json({ dataset: "A", variants: [{ id: "french-variant", name: "French variant" }] });
-      case "/api/coverage/variants/french-variant":
+      case "/api/coverage/variants/french-variant?dataset=A":
         return Response.json({ dataset: "A", replacements: [{ position: "pos", movement: "e4", alternate: "e2e4", route: { moves: [] }, ply: 0 }] });
       case "/api/coverage/variant-report/gaps": return Response.json(report("variant-report", "italian", "ruy"));
       case "/api/coverage/base-report/gaps": return Response.json(report("base-report", "french", null));
@@ -628,8 +657,8 @@ test("variant removal confirmation stays pinned to the displayed move across dat
   const saves = [];
   t.mock.method(globalThis, "fetch", async (path, request) => {
     if (request.method !== "POST") {
-      assert.equal(path, "/api/coverage/variants/same-id");
       reads++;
+      assert.equal(path, "/api/coverage/variants/same-id?dataset=" + (reads === 1 ? "A" : "B"));
       if (reads === 1) return Response.json({ dataset: "A", replacements: [a] });
       if (reads === 2) return held;
       return Response.json({ dataset: "B", replacements: [b] });
@@ -719,7 +748,7 @@ test("mounted Coverage uses a base scan until a variant selection is confirmed f
       case "/api/openings/repertoires?dataset=" + dataset: return Response.json([
         { id: "same-book", color: "white", example_line: "Italian", name_revision: 1 },
       ]);
-      case "/api/coverage/variants/same-book/white": {
+      case "/api/coverage/variants/same-book/white?dataset=" + dataset: {
         if (failActiveVariant && dataset === "A") {
           return Response.json({ error: "List unavailable" }, { status: 503 });
         }
@@ -738,7 +767,7 @@ test("mounted Coverage uses a base scan until a variant selection is confirmed f
         submitted.push(scan);
         const id = "report-" + submitted.length;
         const { dataset: inboundDataset, ...reportScan } = scan;
-        reports.set(id, { id, dataset, scan: reportScan, stale: Boolean(scan.variant),
+        reports.set(id, { id, dataset, disclosure_basis: "fixture-basis", scan: reportScan, stale: Boolean(scan.variant),
           variant_name: scan.variant ? "Variant report for " + dataset : null,
           model: "Test", authored: 0, ended: 0, unresolved: 0, conflict: 0, total: 0, gaps: [] });
         return Response.json({ id });

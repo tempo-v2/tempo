@@ -8,7 +8,7 @@ use crate::{
     chess, db,
     learning::{self, Rating},
     opening_session::{self as session, Action, Phase, Role},
-    study::{self, Activity, AnswerAction, Conflict, Review},
+    study::{self, Activity, AnswerAction, Conflict, OpeningFeedback, OpeningLineView, Review},
 };
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
@@ -40,37 +40,6 @@ impl std::fmt::Display for ContextUnavailable {
     }
 }
 impl std::error::Error for ContextUnavailable {}
-
-#[derive(Serialize)]
-pub struct Feedback {
-    pub before: String,
-    pub moves: Vec<String>,
-    pub correct: bool,
-    pub shown: Option<String>,
-    pub rating: Option<Rating>,
-}
-
-#[derive(Serialize)]
-pub struct View {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) repertoire_label: Option<String>,
-    pub run: i64,
-    pub revision: i64,
-    pub phase: Phase,
-    pub role: Option<Role>,
-    pub index: usize,
-    pub prompts: usize,
-    pub feedback: Option<Feedback>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub settled_feedback: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repertoire_nudge: Option<bool>,
-    pub assessment: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub guide: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub arrival: Option<chess::Route>,
-}
 
 pub struct Assessment {
     pub attempt: i64,
@@ -519,7 +488,7 @@ pub(crate) fn start_pass(
 
 fn load(db: &Connection, include_label: bool) -> Result<Option<Run>> {
     // Current and resumed Next use the stored label in the same addressed
-    // run row. Action and disclosure paths do not read the presentation field.
+    // run row. Actions do not read the presentation field.
     let sql = if include_label {
         "SELECT r.id,r.work,r.target,r.attempt,r.day,r.exercise,r.state,r.assessment,r.settled,r.issued_repertoire_label
          FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run WHERE c.singleton=1"
@@ -621,7 +590,7 @@ fn project(
     let guide = (state.phase == Phase::Correction
         || state.phase == Phase::Prompt && matches!(state.role, Some(Role::Teach | Role::Show)))
     .then(|| step.movement.clone());
-    let feedback = state.feedback.as_ref().map(|f| Feedback {
+    let feedback = state.feedback.as_ref().map(|f| OpeningFeedback {
         before: f.before.clone(),
         moves: f.moves.clone(),
         correct: f.correct,
@@ -645,7 +614,7 @@ fn project(
         },
         activity: Activity::OpeningLine {
             result: (),
-            opening: View {
+            opening: OpeningLineView {
                 repertoire_label: run.repertoire_label,
                 run: run.id,
                 revision: state.revision,
@@ -823,39 +792,80 @@ pub(crate) fn blind_positions(
     db: &Connection,
     now: i64,
 ) -> Result<Option<(crate::study::ActivityAddress, Vec<String>)>> {
-    let Some(run) = load(db, false)? else {
-        return Ok(None);
-    };
-    if run.day != learning::day_at(now)?
-        || matches!(
-            run.state.phase,
-            Phase::Changed | Phase::Closed | Phase::Complete
-        )
-    {
+    let mut current = db.prepare(
+        "SELECT r.id, json_extract(r.state,'$.revision'), json_extract(r.state,'$.index'),
+                json_quote(json_extract(r.state,'$.phase')), json_quote(json_extract(r.state,'$.role'))
+         FROM opening_session_current c JOIN opening_session_run r ON r.id=c.run
+         WHERE c.singleton=1 AND r.day=?1",
+    )?;
+    let mut current = current.query([learning::day_at(now)?])?;
+    let Some(row) = current.next()? else { return Ok(None) };
+    let phase: Phase = serde_json::from_str(row.get_ref(3)?.as_str()?).context(ContextUnavailable)?;
+    if matches!(phase, Phase::Changed | Phase::Closed | Phase::Complete) {
         return Ok(None);
     }
+    let id: i64 = row.get(0)?;
+    let revision: i64 = row.get(1).context(ContextUnavailable)?;
+    let index: usize = row.get(2).context(ContextUnavailable)?;
+    let role: Option<Role> =
+        serde_json::from_str(row.get_ref(4)?.as_str()?).context(ContextUnavailable)?;
+    let current_shown = matches!(phase, Phase::Correction | Phase::Accepted)
+        || phase == Phase::Prompt && role == Some(Role::Teach);
+    let prefix_recall = phase == Phase::Prompt && role == Some(Role::Recall);
+
+    // Keep the current-row cursor open so both statements share its snapshot.
+    // Only the target bit and the addressed position of a hidden reply are
+    // exported from the bounded issued exercise.
+    let mut issued = db.prepare(
+        "WITH issued(payload) AS MATERIALIZED (
+             SELECT CASE WHEN octet_length(exercise)<=?2 THEN exercise END
+             FROM opening_session_run WHERE id=?1
+         ), steps AS (
+             SELECT s.key AS ply, CASE WHEN s.type='object' THEN json_type(s.value,'$.target') END AS target,
+                    issued.payload
+             FROM issued CROSS JOIN json_each(issued.payload,'$.steps') s
+             WHERE json_type(issued.payload,'$.steps')='array'
+               AND json_type(issued.payload,'$.content')='array'
+               AND json_array_length(issued.payload,'$.steps') BETWEEN 1 AND ?6
+               AND json_array_length(issued.payload,'$.steps')=json_array_length(issued.payload,'$.content')
+               AND s.key>=?3
+         )
+         SELECT ply, target,
+                CASE WHEN (ply=?3 AND ?4) OR (target='true' AND (ply<>?3 OR NOT ?5))
+                     THEN json_extract(payload,'$.content[' || ply || '].position') END
+         FROM steps ORDER BY ply",
+    )?;
+    let mut issued = issued.query((id, MAX_EXERCISE_BYTES, index, prefix_recall,
+        current_shown, chess::MAX_PLIES / 2 + 1))?;
     let mut positions = Vec::new();
-    let current_shown = matches!(run.state.phase, Phase::Correction | Phase::Accepted)
-        || run.state.phase == Phase::Prompt && run.state.role == Some(Role::Teach);
-    for (index, step) in run.exercise.steps.iter().enumerate().skip(run.state.index) {
-        if step.target
-            && (index != run.state.index || !current_shown)
-            && let Some(target) = &run.exercise.content[index]
-        {
-            positions.push(target.position.clone());
+    let mut prefix = None;
+    let mut next = index;
+    while let Some(row) = issued.next()? {
+        let ply: usize = row.get(0)?;
+        ensure!(ply == next, ContextUnavailable);
+        next += 1;
+        let target = match row.get_ref(1)?.as_str() {
+            Ok("true") => true,
+            Ok("false") => false,
+            _ => return Err(ContextUnavailable.into()),
+        };
+        let hidden_target = target && (ply != index || !current_shown);
+        let hidden_prefix = ply == index && prefix_recall;
+        if hidden_target || hidden_prefix {
+            let position: String = row.get(2).context(ContextUnavailable)?;
+            ensure!(position.len() == 64, ContextUnavailable);
+            if hidden_prefix {
+                prefix = Some(position.clone());
+            }
+            if hidden_target {
+                positions.push(position);
+            }
         }
     }
-    if run.state.phase == Phase::Prompt
-        && run.state.role == Some(Role::Recall)
-        && let Some(Some(prefix)) = run.exercise.content.get(run.state.index)
-    {
-        positions.push(prefix.position.clone());
-    }
+    ensure!(next > index, ContextUnavailable);
+    positions.extend(prefix);
     Ok((!positions.is_empty()).then_some((
-        crate::study::ActivityAddress::Opening {
-            run: run.id,
-            revision: run.state.revision,
-        },
+        crate::study::ActivityAddress::Opening { run: id, revision },
         positions,
     )))
 }

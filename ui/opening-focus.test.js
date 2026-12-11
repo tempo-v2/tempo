@@ -153,13 +153,14 @@ test("mounted Opening study settles the original start before starting a differe
             activeStudy = false;
             return Response.json(null);
           }
-          case "/api/openings/browse": return Response.json({ kind: "page", books: [] });
+          case "/api/openings/browse": return Response.json({ kind: "page", disclosure_basis: "constant", books: [] });
           case "/api/openings/repertoires": return Response.json([repertoire]);
           case "/api/openings/repertoires/italian/white/lines":
-            return Response.json((withdrawn ? ["second"] : ["first"]).map(id => ({
-              dataset, id, repertoire_id: repertoire.id, color: repertoire.color, route, start_at: 0,
-              name: scenario.names[id === "first" ? 0 : 1],
-            })));
+            return Response.json({ kind: "page", disclosure_basis: "constant",
+              rows: (withdrawn ? ["second"] : ["first"]).map(id => ({
+                dataset, id, repertoire_id: repertoire.id, color: repertoire.color, route, start_at: 0,
+                name: scenario.names[id === "first" ? 0 : 1],
+              })) });
           case scopePath: {
             if (options.method !== "POST") {
               if (switchDuringBasis) {
