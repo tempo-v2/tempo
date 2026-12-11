@@ -497,6 +497,25 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     assert.equal(variantSaveWrites.at(-1)?.draft.pgn, thirdVariantInput);
     assert.equal(button("Scan from board position").disabled, false, "the exact receipt clears the unchanged saved draft");
 
+    const fourthVariantInput = "1. e4 e5 2. c3";
+    await act(async () => enterVariant(fourthVariantInput));
+    await click("Preview");
+    let releaseHiddenVariantSave;
+    heldVariantSave = new Promise(resolve => { releaseHiddenVariantSave = resolve; });
+    await click("Save to Linked repertoire");
+    const hiddenSave = variantSaveWrites.at(-1);
+    assert.equal(hiddenSave.draft.pgn, fourthVariantInput);
+    await visible(false);
+    await act(async () => {
+      releaseHiddenVariantSave(Response.json({ address: hiddenSave.draft.address, dataset, command: hiddenSave.command,
+        draft: "linked-draft", destination: "variant" }));
+      heldVariantSave = null;
+    });
+    assert.equal(JSON.parse(values.get(linkedAcceptedKey)).command, hiddenSave.command);
+    await visible(true);
+    assert.equal(button("Scan from board position").disabled, false,
+      "an exact receipt accepted while hidden clears only the unchanged saved text on return");
+
 
   } finally {
     await act(async () => root.unmount());

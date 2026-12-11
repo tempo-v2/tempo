@@ -190,7 +190,7 @@ export function useVariantSave(onSaved) {
   const dataset = journal?.dataset;
   const pending = journal?.pending ?? null;
   const notice = failure?.dataset === dataset ? failure?.message : (!pending && journal?.saved ? savedNotice : null);
-  return { dataset, pending, saving: savingDatasets.has(dataset), notice, save,
+  return { dataset, pending, receipt: journal?.saved, saving: savingDatasets.has(dataset), notice, save,
     discard: payload => save(payload, true), contextError, retryContext };
 }
 

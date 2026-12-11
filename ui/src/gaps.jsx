@@ -198,14 +198,14 @@ export function Gaps({ start }) {
     latestVariantGapInput.current = input;
     renderVariantGapInput(input);
   }
-  const variantSave = useVariantSave(receipt => {
+  const variantSave = useVariantSave(() => onVariantSaved.current?.());
+  useLayoutEffect(() => {
     const submitted = variantGapSave.current;
-    if (submitted?.command === receipt.command && submitted.input.dataset === receipt.dataset) {
-      variantGapSave.current = null;
-      if (submitted.input === latestVariantGapInput.current) setVariantGapInput(null);
-    }
-    onVariantSaved.current?.();
-  });
+    const receipt = variantSave.receipt;
+    if (!receipt || submitted?.command !== receipt.command || submitted.input.dataset !== receipt.dataset) return;
+    variantGapSave.current = null;
+    if (submitted.input === latestVariantGapInput.current) setVariantGapInput(null);
+  }, [variantSave.receipt]);
   function saveVariantGap(payload) {
     const input = latestVariantGapInput.current;
     const { address, pgn } = payload.draft;
