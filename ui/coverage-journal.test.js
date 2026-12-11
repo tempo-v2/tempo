@@ -1112,3 +1112,128 @@ test("mounted Coverage honors withheld scan after the addressed variant draft ch
     await view.unmount();
   }
 });
+
+for (const action of ["gap preview", "override compare", "gap save", "another variant's comparison"]) {
+  test("mounted Coverage checks report scope on withheld " + action, async t => {
+    const compares = action.includes("compar");
+    const related = action !== "another variant's comparison";
+    const reportVariant = related ? "linked" : "other-variant";
+    const draft = JSON.stringify({
+      book: "italian/white", report: "test-report", index: 0, variant: "linked", variantDataset: "B",
+    });
+    const values = new Map([[draftKey, draft]]);
+    const view = await coverageView(values);
+    const { document, window, click, button } = view;
+    const links = () => document.querySelectorAll('a[href*="lichess.org"]');
+    const override = () => [...document.querySelectorAll("fieldset")]
+      .find(form => form.querySelector("legend")?.textContent === "Add a replacement move");
+    const previewBodies = [];
+    const saveBodies = [];
+    let reads = 0;
+    let studyActive = false;
+    let comparisons = 0;
+    t.mock.method(globalThis, "fetch", async (path, request) => {
+      if (path === "/api/coverage/test-report/gaps") {
+        reads++;
+        if (studyActive) return Response.json({
+          id: "test-report", dataset: "B", withheld: true, disclosure_basis: "blind-study",
+        });
+        const result = page([gapPosition], 1);
+        return Response.json({ ...result, scan: { ...result.scan, variant: reportVariant }, variant_name: "Linked repertoire" });
+      }
+      if (path === "/api/coverage/variants/italian/white?dataset=B") {
+        return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+      }
+      if (path === "/api/coverage/variants/linked?dataset=B") {
+        return Response.json({ dataset: "B", replacements: [], withheld: false });
+      }
+      if (path === "/api/coverage/variants/preview") {
+        const body = JSON.parse(request.body);
+        previewBodies.push(body);
+        if (studyActive && action === "gap preview") return withheldPreview();
+        return Response.json({ address: body.address, dataset: body.dataset, command: "linked-preview",
+          draft: "linked-draft", destination: "variant", variant_name: "Linked repertoire",
+          comparison: body.address.kind === "override" });
+      }
+      if (path === "/api/coverage/variants/compare") {
+        comparisons++;
+        const body = JSON.parse(request.body);
+        assert.deepEqual(body.draft.address, { kind: "override", base: "italian", color: "white", variant: "linked", ply: 2 });
+        return withheldPreview();
+      }
+      if (path === "/api/coverage/variants/save") {
+        saveBodies.push(request.body);
+        if (saveBodies.length === 1) return withheldPreview();
+        const body = JSON.parse(request.body);
+        return Response.json({ address: body.draft.address, dataset: body.dataset, command: body.command,
+          draft: "linked-draft", destination: "variant" });
+      }
+      return coverageRead(path);
+    });
+    try {
+      await view.render();
+      assert.match(document.body.textContent, /1\. e4 e5/);
+      assert.equal(links().length, 1);
+      if (compares) await click("Edit variant");
+      const edited = "1. e4 e5 2. Nf3";
+      await act(async () => {
+        const textarea = (compares ? override() : document).querySelector("textarea");
+        textarea.value = edited;
+        textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+      });
+      if (compares) {
+        await act(async () => {
+          const select = override().querySelector("select");
+          select.querySelector('option[value="2"]').selected = true;
+          select.dispatchEvent(new window.Event("change", { bubbles: true }));
+        });
+        await act(async () => [...override().querySelectorAll("button")]
+          .find(control => control.textContent === "Preview").click());
+        await click("Compare with Stockfish");
+        assert.equal(comparisons, 1);
+      } else if (action === "gap save") {
+        await click("Preview");
+        await click("Save to Linked repertoire");
+      } else {
+        studyActive = true;
+        await click("Preview");
+      }
+      assert.match(document.body.textContent, /Finish the active Study exercise/);
+      assert.equal(reads, 1, "withholding never reads the report on its own");
+      assert.equal(values.get(draftKey), draft);
+      if (!related) {
+        assert.equal(links().length, 1);
+        assert.equal(button("Reload gaps"), undefined);
+        return;
+      }
+      assert.equal(links().length, 0, "the prior authorized report link is concealed");
+      assert.doesNotMatch(document.body.textContent, /Your white reply|1 gap to cover/);
+      assert.equal(button("Reload gaps")?.disabled, false);
+      if (action === "gap save") {
+        const pendingKey = "tempo-lean-variant-save-v1:B";
+        const pending = JSON.parse(values.get(pendingKey));
+        assert.deepEqual(JSON.parse(saveBodies[0]), {
+          draft: pending.draft, command: pending.command, dataset: pending.expected.dataset,
+        });
+        assert.equal(pending.draft.pgn, edited);
+        studyActive = true;
+        await click("Retry same variant save");
+        assert.deepEqual(saveBodies, [saveBodies[0], saveBodies[0]]);
+        assert.equal(values.has(pendingKey), false);
+        assert.equal(JSON.parse(values.get(pendingKey + ".accepted")).command, pending.command);
+        assert.equal(links().length, 0, "receipt recovery does not disclose the report");
+      } else {
+        studyActive = false;
+        await click("Reload gaps");
+        assert.equal(reads, 2);
+        assert.equal(links().length, 1);
+        if (!compares) {
+          await click("Preview");
+          assert.deepEqual(previewBodies.map(body => body.pgn), [edited, edited]);
+        }
+      }
+    } finally {
+      await view.unmount();
+    }
+  });
+}

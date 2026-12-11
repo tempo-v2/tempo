@@ -868,6 +868,17 @@ function DatasetGaps({
     // An addressed denial can cover the lead-in as well as the optional result.
     rejectReport(message);
   }
+  function withholdVariantReport(address, message) {
+    if (!report?.scan.variant) return;
+    const matches = address.kind === "gap" ? address.report === report.id
+      : address.kind === "override" && address.base === report.scan.repertoire &&
+        address.color === report.scan.color && address.variant === report.scan.variant;
+    if (matches) withholdReport(report.id, disclosureBasis, message);
+  }
+  async function submitVariant(payload, submit = variantSave.save) {
+    const result = await submit(payload);
+    if (result?.status === "withheld") withholdVariantReport(payload.draft.address, result.message);
+  }
   function isCurrent(candidate, choices) {
     const latest = currentDraft();
     const anchor = stagedFor(report, gapIndex, latest) ? "recorded_lead_in" : undefined;
@@ -1020,11 +1031,12 @@ function DatasetGaps({
         editedPgn={overrideInput?.pgn ?? ""} onEditPgn={pgn => editOverride(input => ({ ...input, pgn }))}
         editedPly={overrideInput?.address.ply?.toString() ?? ""}
         onEditPly={ply => editOverride(input => ({ ...input, address: { ...input.address, ply: ply === "" ? null : Number(ply) } }))}
-        variantName="variant" saveBlocked={variantSaveBlocked} dataset={variantSave.dataset} save={overrideDraft.submit} />
+        variantName="variant" saveBlocked={variantSaveBlocked} dataset={variantSave.dataset}
+        onWithheld={withholdVariantReport} save={payload => submitVariant(payload, overrideDraft.submit)} />
     </React.Fragment>}
     {variantSave.pending && <>
       <button type="button" disabled={variantSave.saving}
-        onClick={() => variantSave.save(variantSave.pending)}>Retry same variant save</button>
+        onClick={() => submitVariant(variantSave.pending)}>Retry same variant save</button>
       <button type="button" disabled={variantSave.saving}
         onClick={() => variantSave.discard(variantSave.pending)}>Discard pending variant save</button>
     </>}
@@ -1060,7 +1072,8 @@ function DatasetGaps({
             editedPgn={gapInput?.pgn}
             onEditPgn={pgn => gapDraft.update({ dataset, address: { kind: "gap", report: report.id, gap: gapIndex }, pgn })}
             baseName={reportBook?.example_line ?? "base repertoire"} variantName={report.variant_name ?? "variant"}
-            dataset={variantSave.dataset} save={gapDraft.submit} />
+            dataset={variantSave.dataset} onWithheld={withholdVariantReport}
+            save={payload => submitVariant(payload, gapDraft.submit)} />
           : <p role="status">Select this variant to edit the gap.</p>}
       </section>}
       {gap && !report.scan.variant && <section><h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3><p>{lead(report,gap).text}</p>

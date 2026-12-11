@@ -180,6 +180,9 @@ export function useVariantSave(onSaved) {
       if (dataset === active.current && !matchesVariantReceipt(saved, payload)
           && (!command || JSON.stringify(pending) === JSON.stringify(command))) {
         setFailure({ dataset, message: error.message });
+        if (command && !discard && error.code === "opening_answer_withheld") {
+          return { status: "withheld", message: error.message };
+        }
       }
     } finally {
       sending.current.delete(dataset);
@@ -317,7 +320,7 @@ function evaluation(score) {
 
 export function VariantEditor({
   override, gap, initial = "", editedPgn, onEditPgn, editedPly, onEditPly, disabled, dataset, save, saveBlocked,
-  baseName, variantName,
+  baseName, variantName, onWithheld,
 }) {
   const [localPgn, setLocalPgn] = useState(initial);
   const pgn = editedPgn ?? localPgn;
@@ -391,7 +394,10 @@ export function VariantEditor({
       if (expected.dataset !== dataset) throw new Error("Preview belongs to another Tempo profile.");
       if (previewRequest.current === controller) setPreview({ ...result, expected });
     } catch (error) {
-      if (!controller.signal.aborted) setError(error.message);
+      if (!controller.signal.aborted) {
+        if (error.code === "opening_answer_withheld") onWithheld?.(draft.address, error.message);
+        setError(error.message);
+      }
     } finally {
       if (previewRequest.current === controller) {
         previewRequest.current = null;
@@ -415,7 +421,10 @@ export function VariantEditor({
       setComparison(result);
     } catch (error) {
       if (!controller.signal.aborted) {
-        if (error.code === "opening_answer_withheld") setPreview(null);
+        if (error.code === "opening_answer_withheld") {
+          setPreview(null);
+          onWithheld?.(draft.address, error.message);
+        }
         setComparison({ error: error.message, dataset });
       }
     } finally {
