@@ -253,9 +253,8 @@ function useVariantDraft({ dataset, receipt, save }) {
   return { input: value?.dataset === dataset ? value : null, update, read, submit };
 }
 
-export function Gaps({ start }) {
+export function Gaps({ start, onDurableDenial }) {
   const onVariantSaved = useRef(null);
-  const onDurableDenial = useRef(null);
   const variantSave = useVariantSave(() => onVariantSaved.current?.());
   const gapDraft = useVariantDraft(variantSave);
   const overrideDraft = useVariantDraft(variantSave);
@@ -334,7 +333,7 @@ function DatasetGaps({
     const receive = (profile, address, message) => {
       if (profile !== dataset) return;
       if (address.kind === "report") withholdReport(address.report, message);
-      else withholdVariantReport(address, message);
+      else if (["gap", "override", "remove"].includes(address.kind)) withholdVariantReport(address, message);
     };
     onDurableDenial.current = receive;
     return () => {
@@ -724,7 +723,7 @@ function DatasetGaps({
       if (mounted.current && e.code === "stale_dataset") variantSave.retryContext();
       if (e.code === "opening_answer_withheld") {
         const latest = currentDraft();
-        if (latest.pending?.command === command.command) {
+        if (JSON.stringify(latest.pending) === JSON.stringify(command)) {
           onDurableDenial.current?.(dataset, { kind: "report", report: command.draft.report }, e.message);
         }
       }

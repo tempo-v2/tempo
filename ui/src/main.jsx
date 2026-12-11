@@ -87,6 +87,7 @@ function App({ privateAccess }) {
   const [marked, setMarked] = useState(null);
   const [openingEdited, setOpeningEdited] = useState(null);
   const [coverageStart, setCoverageStart] = useState(null);
+  const onCoverageSaveDenied = useRef(null);
   const [analysisStart, setAnalysisStart] = useState(null);
   const [openingTab,setOpeningTab] = useState("Browse");
   const [openingStudy, setOpeningStudy] = useState(null);
@@ -369,7 +370,7 @@ function App({ privateAccess }) {
         onCoverage={start => { setCoverageStart(start); setOpeningTab("Gaps"); }}
         renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds })} />}
       {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onReplay={openGame} onDraft={addOpening} />}
-      {page === "Openings" && openingTab==="Gaps" && <Gaps start={coverageStart} />}
+      {page === "Openings" && openingTab==="Gaps" && <Gaps start={coverageStart} onDurableDenial={onCoverageSaveDenied} />}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}
       {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft}
         onStudyOpening={chooseOpeningStudy} initialRepertoire={openingStudyBook}

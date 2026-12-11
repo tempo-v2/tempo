@@ -177,9 +177,9 @@ export function useVariantSave(onSaved) {
       // Another tab's identical attempt may still commit after this response.
       // Only an addressed receipt can settle shared durable intent.
       const { saved, pending } = journalFor(dataset);
-      if (dataset === active.current && !matchesVariantReceipt(saved, payload)
+      if (!matchesVariantReceipt(saved, payload)
           && (!command || JSON.stringify(pending) === JSON.stringify(command))) {
-        setFailure({ dataset, message: error.message });
+        if (dataset === active.current) setFailure({ dataset, message: error.message });
         if (command && !discard && error.code === "opening_answer_withheld") {
           return { status: "withheld", message: error.message };
         }

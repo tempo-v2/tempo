@@ -1,21 +1,23 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
+import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 
-async function coverageView(values) {
-  const directory = fileURLToPath(new URL(".", import.meta.url));
+async function coverageView(values, { app = false } = {}) {
+  const directory = fileURLToPath(new URL(app ? "./src/" : ".", import.meta.url));
+  const source = app ? await readFile(new URL("./src/main.jsx", import.meta.url), "utf8") : "";
+  const entry = app ? source.slice(0, source.indexOf('\nconst root = document.getElementById("root")')) +
+    "\nexport { App, Notifications };"
+    : 'export { Gaps } from "./src/gaps.jsx"; export { Notifications } from "./src/notifications.jsx";';
   const { outputFiles: [bundle] } = await build({
-    stdin: { contents: 'export { Gaps } from "./src/gaps.jsx"; export { Notifications } from "./src/notifications.jsx";', resolveDir: directory },
-    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], write: false,
+    stdin: { contents: entry, resolveDir: directory, loader: "jsx" },
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".css": "empty" }, write: false,
   });
-  const module = { exports: {} };
-  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
-  const { Gaps, Notifications } = module.exports;
   const previous = Object.getOwnPropertyDescriptors(globalThis);
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => ({ matches: true });
@@ -23,21 +25,31 @@ async function coverageView(values) {
   Object.defineProperty(document, "hidden", { get: () => hidden });
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
   const boardGlobals = {
+    ...(app ? { HTMLElement: window.HTMLElement, Event: window.Event } : {}),
     requestAnimationFrame: callback => setTimeout(callback, 0),
     cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ getPropertyValue: () => "" }),
     ResizeObserver: class { observe() {} disconnect() {} },
   };
   Object.assign(globalThis, boardGlobals);
-  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
-    getItem: key => values.get(key) ?? null,
-    setItem: (key, value) => values.set(key, value),
-    removeItem: key => values.delete(key),
-  } });
+  const storage = contents => ({
+    getItem: key => contents.get(key) ?? null,
+    setItem: (key, value) => contents.set(key, value),
+    removeItem: key => contents.delete(key),
+  });
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage(values) });
+  if (app) {
+    const session = new Map([["tempo-opening-browser-draft:last", "B"]]);
+    Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: storage(session) });
+  }
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
     locks: { request: async (_, options, callback) => (callback ?? options)({}) },
   } });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { App, Gaps, Notifications } = module.exports;
   const root = createRoot(document.querySelector("main"));
+  const onDurableDenial = { current: null };
   const button = title => [...document.querySelectorAll("button")].find(row => row.textContent.trim() === title);
   const click = title => act(async () => {
     assert.equal(button(title)?.disabled, false, title + ": " + document.body.textContent);
@@ -46,10 +58,11 @@ async function coverageView(values) {
   return {
     document, window, button, click,
     setHidden(value) { hidden = value; },
-    render: props => act(async () => root.render(createElement(Notifications, null, createElement(Gaps, props)))),
+    render: props => act(async () => root.render(createElement(Notifications, null,
+      app ? createElement(App, props) : createElement(Gaps, { ...props, onDurableDenial })))),
     async unmount() {
       await act(async () => root.unmount());
-      for (const key of ["document", "window", "localStorage", "navigator", "IS_REACT_ACT_ENVIRONMENT", ...Object.keys(boardGlobals)]) {
+      for (const key of ["document", "window", "localStorage", "navigator", "IS_REACT_ACT_ENVIRONMENT", ...(app ? ["sessionStorage"] : []), ...Object.keys(boardGlobals)]) {
         if (previous[key]) Object.defineProperty(globalThis, key, previous[key]);
         else delete globalThis[key];
       }
@@ -1666,6 +1679,88 @@ for (const { variant, schedule } of [
       if (schedule === "first page") await act(async () => first.resolve(Response.json(reportPage())));
       assert.equal(Boolean(view.document.querySelector('a[href*="lichess.org"]')), schedule === "switch profile");
       assert.equal(values.get(pendingKey), pending);
+    } finally {
+      await view.unmount();
+    }
+  });
+}
+
+for (const { variant, destination } of [
+  { variant: false, destination: "same report" },
+  { variant: true, destination: "same report" },
+  { variant: true, destination: "another report" },
+  { variant: false, destination: "another profile" },
+]) {
+  test(`mounted Openings routes a denied ${variant ? "variant" : "base"} Coverage Save across Browse to ${destination}`, async t => {
+    const report = "test-report";
+    const pgn = "1. e4 e5 2. Nf3";
+    const address = { kind: "gap", report, gap: 0 };
+    const baseCommand = { draft: { report, gap: 0, pgn }, command: "save-command", dataset: "B" };
+    const variantCommand = { draft: { address, pgn }, command: "save-command",
+      expected: { address, dataset: "B", command: "save-command", draft: "save-draft", destination: "variant" } };
+    const pendingKey = variant ? "tempo-lean-variant-save-v1:B" : draftKey + ".save";
+    const draft = { book: "italian/white", report, index: 0, pgn,
+      ...(variant ? { variant: "linked", variantDataset: "B" } : {}) };
+    const pending = JSON.stringify(variant ? variantCommand : baseCommand);
+    const values = new Map([[draftKey, JSON.stringify(draft)], [pendingKey, pending]]);
+    const view = await coverageView(values, { app: true });
+    const save = Promise.withResolvers();
+    const reads = [];
+    const attempts = [];
+    let activeDataset = "B";
+    t.mock.method(globalThis, "fetch", async (path, request) => {
+      if (path === "/api/context") return Response.json({ dataset: activeDataset });
+      if (path === "/api/openings/browse") return Response.json({ kind: "page", disclosure_basis: "browse", books: [] });
+      if (path === "/api/coverage/test-report/gaps" || path === "/api/coverage/another-report/gaps") {
+        const id = path.split("/").at(-2);
+        reads.push([activeDataset, id]);
+        const result = { ...page([gapPosition], 1), id, dataset: activeDataset };
+        return variant ? Response.json({ ...result, scan: { ...result.scan, variant: "linked" } }) : Response.json(result);
+      }
+      if (path === (variant ? "/api/coverage/variants/save" : "/api/coverage/save")) {
+        attempts.push(request.body);
+        if (attempts.length === 1) return save.promise;
+        return variant
+          ? Response.json({ ...variantCommand.expected })
+          : Response.json({ command: baseCommand.command, lines: ["accepted-line"] });
+      }
+      if (path === "/api/coverage/variants/italian/white?dataset=B") {
+        return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+      }
+      if (path === "/api/coverage/variants/italian/white?dataset=A") return Response.json({ dataset: "A", variants: [] });
+      if (path === "/api/openings/repertoires?dataset=A") {
+        return Response.json([{ id: "italian", color: "white", example_line: "Italian in A" }]);
+      }
+      if (path === "/api/coverage/another-report/studied") return Response.json({ id: "another-report", studied: 0 });
+      return coverageRead(path);
+    });
+    try {
+      await view.render();
+      await view.click("Gaps");
+      await view.click(variant ? "Retry same variant save" : "Retry same save");
+      assert.deepEqual(attempts.map(body => JSON.parse(body)), [variant
+        ? { draft: variantCommand.draft, command: variantCommand.command, dataset: "B" } : baseCommand]);
+      await view.click("Browse");
+      assert.equal(Boolean(view.document.querySelector('h2')?.textContent === "Repertoire gaps"), false);
+      if (destination === "another report") values.set(draftKey, JSON.stringify({ ...draft, report: "another-report" }));
+      if (destination === "another profile") {
+        values.set("tempo-lean-gap-draft-v1:A", JSON.stringify(draft));
+        activeDataset = "A";
+      }
+      await view.click("Gaps");
+      assert.deepEqual(reads, [["B", report],
+        [activeDataset, destination === "another report" ? "another-report" : report]]);
+      assert.ok(view.document.querySelector('a[href*="lichess.org"]'), "the replacement Gaps view has authorized its page");
+      await act(async () => save.resolve(withheldPreview()));
+      assert.equal(Boolean(view.document.querySelector('a[href*="lichess.org"]')), destination !== "same report");
+      assert.equal(values.get(pendingKey), pending);
+      if (destination === "same report") {
+        await view.click(variant ? "Retry same variant save" : "Retry same save");
+        assert.deepEqual(attempts, [attempts[0], attempts[0]]);
+        assert.equal(values.has(pendingKey), false);
+        const receiptKey = variant ? pendingKey + ".accepted" : draftKey + ".saved";
+        assert.equal(JSON.parse(values.get(receiptKey)).command, "save-command");
+      }
     } finally {
       await view.unmount();
     }
