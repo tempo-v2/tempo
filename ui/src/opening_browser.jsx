@@ -42,13 +42,13 @@ function usesSavedTape(analysis) {
   return Boolean(analysis?.sourceLine || analysis?.savedReply);
 }
 
-function useBook(dataset, moves, selected, discardSavedTape) {
+function useBook(dataset, moves, selected, handoff, discardSavedTape) {
   const key = JSON.stringify([dataset, moves, address(selected)]);
   const [result, setResult] = useState(null);
   const [reload, retry] = useState(0);
   const [extra, setExtra] = useState(null);
   const pending = useRef(null);
-  const current = result?.key === key ? result : null;
+  const current = result?.key === key && result.handoff === handoff ? result : null;
   useEffect(() => {
     if (!dataset) return;
     setExtra(null);
@@ -70,7 +70,7 @@ function useBook(dataset, moves, selected, discardSavedTape) {
       document.removeEventListener("visibilitychange", hide);
       cleanup();
     };
-  }, [key, reload]);
+  }, [key, handoff, reload]);
 
   function invalidatePages() {
     setResult(null);
@@ -112,17 +112,17 @@ function useBook(dataset, moves, selected, discardSavedTape) {
           throw new Error("The saved lines could not be verified. Retry book lookup.");
         }
         setResult(prior => {
-          if (append && (prior?.key !== key || prior.disclosure_basis !== basis)) return prior;
+          if (append && (prior?.key !== key || prior.handoff !== handoff || prior.disclosure_basis !== basis)) return prior;
           if (page.after) reply.books = [...prior.books, ...reply.books];
           if (page.line_after && reply.books[0]) {
             reply.books[0].lines = [...prior.books[0].lines, ...reply.books[0].lines];
           }
-          return { key, ...reply };
+          return { ...reply, key, handoff };
         });
       } catch (error) {
         if (!signal.aborted && !controller.signal.aborted) {
           const replies_withheld = error.code === "opening_answer_withheld";
-          setResult({ key, error: error.message, replies_withheld });
+          setResult({ key, handoff, error: error.message, replies_withheld });
         }
       } finally {
         if (pending.current === request) pending.current = null;
@@ -148,8 +148,8 @@ function useBook(dataset, moves, selected, discardSavedTape) {
       controller.abort();
       document.removeEventListener("visibilitychange", hide);
     };
-  }, [extra, key]);
-  return { current, retry: () => retry(n => n + 1), setExtra, busy: Boolean(extra) };
+  }, [extra, key, handoff]);
+  return { current, retry: () => { setResult(null); retry(n => n + 1); }, setExtra, busy: Boolean(extra) };
 }
 
 export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, start, onStarted, renderEditor }) {
@@ -179,25 +179,38 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const [notation, setNotation] = useState("");
   const [notationError, setNotationError] = useState("");
   const [replacementPrompt, setReplacementPrompt] = useState(null);
+  const [handoff, setHandoff] = useState(() => start ? { request: start, origin: fresh, state: "checking" } : null);
   const notationInput = useRef(null);
+  if (start && handoff?.request !== start) {
+    const origin = usesSavedTape(session.analysis) ? { ...session, analysis: null } : session;
+    if (origin !== session) setSession(origin);
+    setHandoff({ request: start, origin, state: "checking" });
+  }
+  const checkingHandoff = handoff?.state === "checking" && handoff.request === start;
   if (dataset && activeDataset !== dataset) {
     setActiveDataset(dataset);
     if (activeDataset) setEnabled(analysisSources);
-    // The accepted reply provides a starting route. Browse still confirms current coverage.
-    if (start?.dataset === dataset && start.route.fen === rootFen && session === fresh && !notation) {
-      const { moves } = start.route;
-      setSession({ ...restore(dataset), selected: start.book, flipped: false,
-        analysis: { moves, ply: moves.length, savedReply: true } });
     // Every local session edit replaces fresh, including a reset back to the starting position.
-    } else if (activeDataset || (session === fresh && !notation)) {
-      setSession(restore(dataset));
+    if (activeDataset || (session === fresh && !notation)) {
+      const restored = restore(dataset);
+      setSession(restored);
       setNotation("");
       setNotationError("");
+      if (checkingHandoff && handoff.origin === session) setHandoff({ ...handoff, origin: restored });
     }
   }
+  const validStart = checkingHandoff && start.dataset === dataset && start.route?.fen === rootFen &&
+    Array.isArray(start.route.moves) && start.route.moves.length > 0 && start.route.moves.length <= MAX_PLIES &&
+    typeof start.book?.id === "string" && start.book.id && ["white", "black"].includes(start.book.color);
+  if (checkingHandoff && (handoff.origin !== session || notation)) {
+    setHandoff({ ...handoff, state: "cancelled" });
+  } else if (checkingHandoff && dataset && !validStart) {
+    setHandoff({ ...handoff, state: "unavailable" });
+  }
+  const pendingStart = validStart && dataset === activeDataset ? start : null;
   useEffect(() => {
-    if (start && dataset && activeDataset === dataset) onStarted?.();
-  }, [start, dataset, activeDataset, onStarted]);
+    if (start && handoff?.request === start && handoff.state !== "checking") onStarted?.();
+  }, [start, handoff, onStarted]);
   const retained = useSyncExternalStore(subscribeContinuation, () => {
     try { return readContinuation(dataset); }
     catch { return false; }
@@ -223,9 +236,23 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const history = useMemo(() => position({ fen: rootFen, moves: moveHistory }).history({ verbose: true }), [moveHistory]);
   // Keep the first departure of the original entry visible while rewinding it.
   const queryMoves = analysis ? shown : entered;
-  const { current, retry, setExtra, busy } = useBook(dataset, queryMoves, selected, () => {
-    setSession(prior => usesSavedTape(prior.analysis) ? { ...prior, analysis: null } : prior);
-  });
+  const { current: bookResult, retry, setExtra, busy } = useBook(dataset,
+    pendingStart?.route.moves ?? queryMoves, pendingStart?.book ?? selected, handoff?.request, () => {
+      setSession(prior => usesSavedTape(prior.analysis) ? { ...prior, analysis: null } : prior);
+    });
+  // Pending reply content never becomes board input or ordinary catalog evidence.
+  const current = pendingStart ? null : bookResult;
+  const authorizedBook = pendingStart && bookResult?.books?.length === 1 ? bookResult.books[0] : null;
+  if (authorizedBook && bookResult.replies_withheld === false &&
+      authorizedBook.repertoire.id === pendingStart.book.id &&
+      authorizedBook.repertoire.color === pendingStart.book.color &&
+      authorizedBook.matched === pendingStart.route.moves.length && !document.hidden) {
+    const { moves } = pendingStart.route;
+    setSession({ ...session, selected: authorizedBook.repertoire, flipped: false,
+      analysis: { moves, ply: moves.length, savedReply: true, disclosureBasis: bookResult.disclosure_basis } });
+    setEnabled(analysisSources);
+    setHandoff({ ...handoff, state: "opened" });
+  }
   const groups = current?.books ?? [];
   const chosen = selected ? groups[0] : null;
   const matched = chosen?.matched;
@@ -392,6 +419,12 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           onClick={() => onDraft(resumableDraft)}>Resume line draft</button>}
         {continuationError && <p role="status">The retained opening continuation could not be checked.</p>}
         {contextError && <p role="alert">{contextError}{" "}<button type="button" onClick={retryContext}>Retry profile</button></p>}
+        {handoff?.state === "unavailable" && <p role="status">The saved reply is unavailable in this profile.</p>}
+        {checkingHandoff && <p role="status">{bookResult?.replies_withheld
+          ? "The saved reply is hidden during your active Study exercise."
+          : bookResult ? "The saved reply could not be verified." : "Checking the saved reply…"}{" "}
+          {bookResult && <button type="button" onClick={retry}>Retry saved reply</button>}{" "}
+          <button type="button" onClick={() => setHandoff({ ...handoff, state: "cancelled" })}>Keep my board</button></p>}
         <label>Repertoire <select aria-label="Repertoire" value={dataset && selected ? repertoireKey(selected) : ""} onChange={event =>
           select(catalogChoices.get(event.target.value) ?? null)}>
           <option value="">All repertoires</option>
@@ -403,7 +436,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           Study repertoire
         </button>}
         {current?.error && <p role="alert">{current.error}{" "}<button type="button" onClick={retry}>Retry book lookup</button></p>}
-        {!current && dataset && <p role="status">Checking saved lines…</p>}
+        {!current && dataset && !checkingHandoff && <p role="status">Checking saved lines…</p>}
         {replyWithheld && <p role="status">Saved replies are hidden during your active Study exercise.</p>}
         {!analysis && <>
           {!entered.length && <p>Play both sides on the board. Your saved lines narrow as you enter the moves.</p>}

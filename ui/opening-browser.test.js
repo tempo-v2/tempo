@@ -430,6 +430,11 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let browseHandoff;
   const sicilianEntry = ["e2e4", "c7c5", "g1f3", "b8c6"];
   const nearbySicilian = { card: "c".repeat(64), version: "opening:1:similar" };
+  const acceptedSicilian = [...sicilianEntry, "c2c3"];
+  let acceptedStartMode = false;
+  const savedStartReads = [];
+  const savedStartSources = [];
+
   let holdConflictRead = false;
   let releaseConflictRead;
   let conflictSignal;
@@ -443,12 +448,22 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   const staleFeedback = () => Response.json({ code: "stale_dataset", error: "Dataset changed." }, { status: 409 });
   t.mock.method(globalThis, "fetch", async (path, request) => {
     const url = new URL(path, "http://tempo.test");
+    if (acceptedStartMode && (url.hostname === "explorer.lichess.org" ||
+        /\/openings\/(engine-moves|similar-moves|maia|explorer)$/.test(url.pathname))) {
+      savedStartSources.push(url.pathname);
+    }
     if (url.hostname === "explorer.lichess.org") return Response.json({ moves: [] });
     switch (url.pathname) {
       case "/api/context": return holdContext
         ? new Promise(resolve => { confirmContext = (response = Response.json({ dataset })) => resolve(response); })
         : Response.json({ dataset });
       case "/api/openings/browse": {
+        if (acceptedStartMode) {
+          const input = JSON.parse(request.body);
+          if (input.moves.join() === acceptedSicilian.join()) {
+            return new Promise(resolve => savedStartReads.push({ input, resolve }));
+          }
+        }
         if (browseHandoff) {
           const { moves } = JSON.parse(request.body);
           const matched = moves[4] === "b1c3" ? 5 : Math.min(moves.length, 4);
@@ -537,7 +552,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         const rows = Array.from({ length: 100 }, (_, offset) => {
           const number = start + offset;
           return { dataset, id: `line-${number}`, name: `${dataset} saved line ${number}`,
-            repertoire_id: "saved", color: "white", start_at: 0, route: gameRoute };
+            repertoire_id: "saved", color: "white", start_at: 0, revision: 3,
+            route: acceptedStartMode ? { fen: gameRoute.fen, moves: [...sicilianEntry, "b1c3"] } : gameRoute };
         });
         return Response.json({ kind: "page", disclosure_basis: savedLineBasis, rows });
       }
@@ -1678,6 +1694,71 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(document.querySelector("h1").textContent, "Edit line");
     assert.equal(button("Preview reply replacement").disabled, false);
     assert.equal(replacementRequests.length, beforePlayedLine, "opening the replacement preview doesn't confirm it");
+
+    // Direct Library acceptance hands Browse a saved route that needs fresh disclosure.
+    manualGame = false;
+    acceptedStartMode = true;
+    replacementCase = "accepted";
+    await openLibrary();
+    await click("Browse moves");
+    await click("Edit line");
+    await click("2… Nc6");
+    await click("Show all legal moves");
+    await click("c3");
+    await click("Use c3 in this edit");
+    await click("Preview reply replacement");
+    await click("Save changes");
+    assert.ok(button("Continue from the saved reply"));
+    session.set("tempo-opening-browser", JSON.stringify({ dataset: "A", game: ["a2a3"], gamePly: 1 }));
+    savedStartSources.length = 0;
+    await click("Continue from the saved reply");
+    await waitForHandoff(() => savedStartReads.length === 1, "the full saved route is addressed for disclosure");
+    assert.deepEqual(savedStartReads[0].input, { dataset: "A", moves: acceptedSicilian, book: { id: "saved", color: "white" } });
+    const assertUnopened = () => {
+      assert.equal(Boolean(button("3. c3")), false, "the accepted reply needs current disclosure before playback");
+      assert.ok(button("1. a3"), "the entered board remains available");
+      assert.equal(document.querySelector('a[href*="lichess.org/analysis"]'), null, "no saved route can be exported");
+      assert.deepEqual(savedStartSources, [], "pending saved content cannot start optional analysis");
+    };
+    assertUnopened();
+    assert.match(document.body.textContent, /Checking the saved reply/);
+    const startPage = (reply = {}) => Response.json({
+      kind: "page", disclosure_basis: "saved-reply-scope", replies_withheld: false,
+      books: [{ repertoire: { id: "saved", color: "white", example_line: "Sicilian" },
+        matched: acceptedSicilian.length, next: [], lines: [] }], ...reply,
+    });
+    await act(async () => savedStartReads[0].resolve(startPage({ replies_withheld: true })));
+    assert.match(document.body.textContent, /hidden during your active Study exercise/);
+    assertUnopened();
+    await click("Retry saved reply");
+    await waitForHandoff(() => savedStartReads.length === 2, "retry the saved reply");
+    await act(async () => savedStartReads[1].resolve(Response.json({ error: "Book unavailable" }, { status: 502 })));
+    assert.match(document.body.textContent, /The saved reply could not be verified/);
+    assertUnopened();
+    await click("Retry saved reply");
+    await waitForHandoff(() => savedStartReads.length === 3, "retry after an unavailable read");
+    await act(async () => savedStartReads[2].resolve(startPage({ books: [
+      { repertoire: { id: "other", color: "white", example_line: "Other repertoire" },
+        matched: acceptedSicilian.length, next: [], lines: [] },
+    ] })));
+    assertUnopened();
+    assert.doesNotMatch(document.body.textContent, /Other repertoire/);
+    await click("Retry saved reply");
+    await waitForHandoff(() => savedStartReads.length === 4, "retry after a mismatched addressed book");
+    await act(async () => savedStartReads[3].resolve(startPage({ books: [
+      { repertoire: { id: "saved", color: "white", example_line: "Sicilian" },
+        matched: sicilianEntry.length, next: [], lines: [] },
+    ] })));
+    assertUnopened();
+    await click("Retry saved reply");
+    await waitForHandoff(() => savedStartReads.length === 5, "retry after a partial route match");
+    await act(async () => savedStartReads[4].resolve(startPage()));
+    assert.ok(button("3. c3"), "a fully authorized accepted reply opens seamlessly");
+    assert.ok(document.querySelector('a[href*="lichess.org/analysis"]'));
+    await waitForHandoff(() => savedStartSources.length >= 5, "authorized analysis sources start");
+    assert.equal(savedStartReads.length, 5, "the authorized projection serves the opened route without a duplicate lookup");
+    await click("Back to game");
+    assert.ok(button("1. a3"));
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());
