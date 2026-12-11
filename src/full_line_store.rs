@@ -190,6 +190,64 @@ pub(crate) fn review_progress(db: &Connection, review: i64) -> Result<Option<Rev
         .optional()?)
 }
 
+pub(crate) enum ReviewDisclosure {
+    Ordinary,
+    Finished,
+    Blind { play: i64, step: i64, fen: String },
+}
+
+/// The issued board at the current unfinished Study step. This read does not
+/// hydrate the exercise or interpret its answers.
+pub(crate) fn blind_review_position(db: &Connection, review: i64) -> Result<ReviewDisclosure> {
+    let progress = db
+        .query_row(
+            "SELECT id,ply,result IS NOT NULL,mode FROM lichess_plays WHERE review=?1",
+            [review],
+            |row| Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, String>(3)?,
+            )),
+        )
+        .optional()?;
+    let Some((play, step, finished, mode)) = progress else {
+        return Ok(ReviewDisclosure::Ordinary);
+    };
+    ensure!(mode == "study", Conflict::Attempt);
+    if finished {
+        return Ok(ReviewDisclosure::Finished);
+    }
+    ensure!((0..chess::MAX_PLIES as i64).contains(&step), Conflict::Attempt);
+    let fen = if step == 0 {
+        db.query_row(
+            "SELECT CASE WHEN octet_length(v.fen)<=512 THEN v.fen END
+             FROM lichess_plays p JOIN lichess_versions v USING(puzzle,version) WHERE p.id=?1",
+            [play],
+            |row| row.get::<_, Option<String>>(0),
+        )
+    } else {
+        // Every unfinished accepted move advances two plies, and commit_move
+        // stores the resulting board under that move's original step.
+        db.query_row(
+            "SELECT CASE WHEN octet_length(reply)<=16384 THEN
+               CASE WHEN json_valid(reply) THEN
+                 CASE WHEN json_extract(reply,'$.play')=?1 AND json_extract(reply,'$.step')=?2
+                    AND json_type(reply,'$.result')='null'
+                    AND octet_length(json_extract(reply,'$.fen'))<=512
+                   THEN json_extract(reply,'$.fen') END
+               END
+             END FROM lichess_moves WHERE play=?1 AND step=?2-2",
+            (play, step),
+            |row| row.get::<_, Option<String>>(0),
+        )
+    }
+    .optional()?
+    .flatten()
+    .ok_or(Conflict::Attempt)?;
+    Ok(ReviewDisclosure::Blind { play, step, fen })
+}
+
 pub(crate) fn published_version(db: &Connection, card: &str) -> Result<Option<String>> {
     Ok(db
         .query_row(
