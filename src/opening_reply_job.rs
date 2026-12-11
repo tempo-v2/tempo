@@ -493,7 +493,7 @@ fn execute(
             let before = tx.total_changes();
             for step in &steps {
                 check(deadline, &stop)?;
-                stage(&tx, command, plan, generation, *step)?;
+                stage(&tx, &command, &plan, generation, *step)?;
             }
             ensure!(tx.execute(
                 "UPDATE opening_reply_job SET cursor=?3 WHERE command=?1 AND state='pending' AND cursor=?2",
@@ -787,7 +787,7 @@ mod tests {
         let generation = opening_catalog::reserve(&tx, &plan.repertoire, &plan.color)?;
         let mut cursor = 0;
         for step in work.iter().take(STAGE_BATCH) {
-            stage(&tx, &command, &plan, generation, *step)?;
+            stage(&tx, command, plan, generation, *step)?;
             cursor += 1;
         }
         tx.execute("UPDATE opening_reply_job SET repertoire=?2,color=?3,generation=?4,base_generation=?5,reply_revision=?6,cursor=?7 WHERE command=?1",
