@@ -376,6 +376,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let withheldSavedLinePage = false;
   let savedLineBasis = "first disclosure";
   let changedSavedLinePage = false;
+  let unavailableSavedLinePage = false;
   let libraryHidden = false;
   Object.defineProperty(document, "hidden", { configurable: true, get: () => libraryHidden });
   let replacementCase;
@@ -463,6 +464,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         if (foreignSavedLinePage) return Response.json({ kind: "page", disclosure_basis: savedLineBasis,
           rows: [{ dataset: "B", id: "foreign", name: "Foreign saved line" }] });
         if (changedSavedLinePage) return Response.json({ kind: "changed" });
+        if (unavailableSavedLinePage) return Response.json({ code: "bad_gateway",
+          error: "Saved lines are temporarily unavailable." }, { status: 502 });
         if (withheldSavedLinePage) return Response.json({ code: "opening_answer_withheld",
           error: "Finish the active Study exercise before viewing or saving these opening moves." }, { status: 409 });
         const start = after ? Number(after.slice("line-".length)) + 1 : 0;
@@ -966,6 +969,14 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.doesNotMatch(document.body.textContent, /A saved line 0/, "the server can invalidate a stale page set without rows");
     assert.equal(Boolean(button("Analyze position")), false);
     changedSavedLinePage = false;
+    await click("Retry list");
+    await click("A saved line 0");
+    unavailableSavedLinePage = true;
+    await click("Load more");
+    assert.match(document.body.textContent, /Saved lines are temporarily unavailable/);
+    assert.doesNotMatch(document.body.textContent, /A saved line 0/, "a failed authorization read also retires old pages");
+    assert.equal(Boolean(button("Analyze position")), false);
+    unavailableSavedLinePage = false;
     await click("Retry list");
     await click("A saved line 0");
     withheldSavedLinePage = true;

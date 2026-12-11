@@ -98,10 +98,10 @@ function useList(endpoint, dataset) {
         if (error.code === "stale_dataset") {
           retired = true;
           update(() => ({ ...emptyList, error }));
-        } else if (error.code === "opening_answer_withheld") {
+        } else if (error.code === "opening_answer_withheld" || (dataset && !refresh)) {
           tail = undefined;
           basis = undefined;
-          update(() => ({ ...emptyList, error: { ...error, append: false } }));
+          update(() => ({ ...emptyList, disclosureChange: Symbol(), error: { ...error, append: false } }));
         } else if (!refresh) update(() => ({ error }));
       } finally {
         request = undefined;
