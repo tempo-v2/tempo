@@ -443,19 +443,75 @@ pub(crate) fn coverage_replies(
             crate::optional_read::Unavailable
         );
         let position = row.get(0)?;
-        if row.get::<_, bool>(1)? {
-            replies.entry(position).or_insert(None);
-            continue;
-        }
+        let quarantined = row.get(1)?;
         let answer: Option<String> = row.get(2)?;
         let movement = answer
             .as_deref()
             .map(serde_json::from_str::<[String; 1]>)
             .transpose()?
             .map(|[movement]| movement);
-        replies.insert(position, movement);
+        record_coverage_reply(&mut replies, position, quarantined, movement);
     }
     Ok(replies)
+}
+
+fn record_coverage_reply<T>(
+    replies: &mut std::collections::BTreeMap<String, T>,
+    position: String,
+    quarantined: bool,
+    reply: T,
+) {
+    if quarantined {
+        replies.entry(position).or_insert(reply);
+    } else {
+        replies.insert(position, reply);
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct CoverageForecastReply {
+    id: String,
+    fen: String,
+    answers: Vec<String>,
+    quarantined: bool,
+}
+
+/// One effective reply per canonical position in the addressed publication.
+pub(crate) fn coverage_forecast_replies(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<impl Iterator<Item = CoverageForecastReply> + use<>> {
+    const LIMIT: usize = 100_000;
+    let mut statement = db.prepare(
+        "SELECT r.position,r.quarantined,r.card,
+                CASE WHEN octet_length(c.fen)<=128 THEN c.fen END,
+                CASE WHEN r.quarantined=0 AND octet_length(c.answers)<=32 THEN c.answers END
+         FROM opening_catalog_head h
+         CROSS JOIN opening_catalog_reply r
+           ON (r.repertoire,r.color,r.generation)=(h.repertoire,h.color,h.generation)
+         CROSS JOIN cards c ON c.id=r.card
+         WHERE (h.repertoire,h.color)=(?1,?2) LIMIT ?3",
+    )?;
+    let mut rows = statement.query((repertoire, color, LIMIT + 1))?;
+    let mut replies = std::collections::BTreeMap::new();
+    for checked in 0..=LIMIT {
+        let Some(row) = rows.next()? else { break };
+        check()?;
+        ensure!(checked < LIMIT, crate::optional_read::Unavailable);
+        let quarantined = row.get(1)?;
+        let answers = row.get_ref(4)?.as_str_or_null()?
+            .map(serde_json::from_str).transpose()?.unwrap_or_default();
+        let reply = CoverageForecastReply {
+            id: row.get(2)?,
+            fen: row.get(3)?,
+            answers,
+            quarantined,
+        };
+        record_coverage_reply(&mut replies, row.get(0)?, quarantined, reply);
+    }
+    Ok(replies.into_values())
 }
 
 pub struct CurrentOpeningReply {

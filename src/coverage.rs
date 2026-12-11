@@ -45,6 +45,7 @@ pub struct Forecast {
 }
 
 const CURRENT_MODEL: &str = "maia3-5m-1500-history-v1";
+const FORECAST_INPUT_VERSION: &str = "published-replies-v2";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum ForecastModel {
@@ -215,11 +216,31 @@ fn scan_metadata(db: &Connection, id: &str) -> Result<(Scan, i64)> {
 
 fn base_report_id(dataset: &str, revision: i64, scan: &Scan) -> Result<String> {
     Ok(chess::id(&[
+        FORECAST_INPUT_VERSION,
         CURRENT_MODEL,
         dataset,
         &revision.to_string(),
         &serde_json::to_string(scan)?,
     ]))
+}
+
+fn predecessor_report_id(dataset: &str, revision: i64, scan: &Scan) -> Result<String> {
+    Ok(chess::id(&[
+        CURRENT_MODEL,
+        dataset,
+        &revision.to_string(),
+        &serde_json::to_string(scan)?,
+    ]))
+}
+
+fn variant_report_id(base: &str, basis: &crate::opening_variants::Basis) -> Result<String> {
+    Ok(chess::id(&["variant-coverage-v2", base, &serde_json::to_string(basis)?]))
+}
+
+fn base_report_proves_dataset(dataset: &str, id: &str, scan: &Scan, rev: i64) -> Result<bool> {
+    Ok(scan.variant.is_none()
+        && (base_report_id(dataset, rev, scan)? == id
+            || predecessor_report_id(dataset, rev, scan)? == id))
 }
 
 pub(crate) fn check_command_dataset(
@@ -235,7 +256,7 @@ pub(crate) fn check_command_dataset(
         // report identity attests its origin, including after a database copy.
         let (scan, revision) = scan_metadata(db, report).map_err(|_| crate::db::DatasetMismatch)?;
         ensure!(
-            scan.variant.is_none() && base_report_id(&dataset, revision, &scan)? == report,
+            base_report_proves_dataset(&dataset, report, &scan, revision)?,
             crate::db::DatasetMismatch
         );
     }
@@ -243,17 +264,25 @@ pub(crate) fn check_command_dataset(
 }
 
 pub(crate) fn fresh(db: &Connection, id: &str, scan: &Scan, rev: i64) -> Result<bool> {
+    let dataset = crate::db::dataset(db)?;
+    let predecessor = predecessor_report_id(&dataset, rev, scan)?;
     let Some(variant) = &scan.variant else {
-        return Ok(revision(db, &scan.repertoire)? == rev);
+        return Ok(id != predecessor && revision(db, &scan.repertoire)? == rev);
     };
     let expected: (i64, i64) = db.query_row(
         "SELECT base_lines,variant_revision FROM coverage_variant_report WHERE report=?1 AND variant=?2",
         (id, variant), |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    let recorded = crate::opening_variants::Basis {
+        replies: rev, lines: expected.0, variant: expected.1,
+    };
+    if id == variant_report_id(&predecessor, &recorded)? {
+        return Ok(false);
+    }
     let current = crate::opening_variants::basis(db, &scan.repertoire, &scan.color, variant);
     match current {
         Ok(current) => {
-            Ok((current.replies, current.lines, current.variant) == (rev, expected.0, expected.1))
+            Ok(current == recorded)
         }
         Err(error) if error.is::<crate::catalog::MissingRepertoire>() => Ok(false),
         Err(error) => Err(error),
@@ -311,7 +340,7 @@ fn page_view(
     }
     let dataset = crate::db::dataset(db)?;
     let disclosure_basis = crate::opening_disclosure::basis(withheld);
-    let verified = scan.variant.is_none() && base_report_id(&dataset, rev, &scan)? == id;
+    let verified = base_report_proves_dataset(&dataset, id, &scan, rev)?;
     let check = || {
         ensure!(!stopped(), optional_read::Unavailable);
         Ok(())
@@ -556,7 +585,7 @@ pub async fn apply(
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
             ensure!(serde_json::from_str::<ForecastModel>(&model)?.is_current(), SupersededModel);
-            ensure!(self::revision(&tx, &scan.repertoire)? == revision, crate::catalog::Stale);
+            ensure!(fresh(&tx, &id, &scan, revision)?, crate::catalog::Stale);
             let reach: HashMap<String, f64> = serde_json::from_str(&reach)?;
             let cards = reach.len();
             let order = crate::opening_rank::StagedOrder::prepare_until(&tx, &id, &reach, &stopped)?;
@@ -653,7 +682,7 @@ mod tests {
             through: 10,
         };
         let revision = 3;
-        let id = base_report_id(&dataset, revision, &scan)?;
+        let id = predecessor_report_id(&dataset, revision, &scan)?;
         let snapshot = serde_json::to_string(&scan)?;
         for db in [&original, &replacement] {
             db.execute(

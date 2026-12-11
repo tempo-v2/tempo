@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{ApiError, ApiResult, Database, ViewResult, catalog, db, games, optional_read, writer};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::{Color, Position};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
@@ -36,6 +36,7 @@ struct Basis {
     openings: i64,
     archive: i64,
     model: &'static str,
+    forecast_input: &'static str,
 }
 
 fn basis(db: &Connection) -> Result<Basis> {
@@ -45,6 +46,7 @@ fn basis(db: &Connection) -> Result<Basis> {
         openings: crate::opening_book::revision(db)?,
         archive: games::coverage_archive_revision(db)?,
         model: super::CURRENT_MODEL,
+        forecast_input: super::FORECAST_INPUT_VERSION,
     })
 }
 
@@ -52,7 +54,6 @@ struct Scope {
     scan: super::Scan,
     anchor_line: String,
     revision: i64,
-    name: String,
 }
 
 fn follows_published_replies(
@@ -139,12 +140,10 @@ fn scopes(db: &Connection, dataset: &str, stopped: &dyn Fn() -> bool) -> Result<
                 roots.push((line, route));
             }
             let revision = super::revision(db, &id)?;
-            let name = catalog::repertoire_label(db, &id, color)?.unwrap_or_default();
             for (anchor_line, route) in roots {
                 result.push(Scope {
                     revision,
                     anchor_line,
-                    name: name.clone(),
                     scan: super::Scan {
                         repertoire: id.clone(),
                         color: color.into(),
@@ -509,7 +508,7 @@ async fn prepare(path: PathBuf, writer: writer::Writer, expected_dataset: String
             })
         });
         summary.push(json!({
-            "repertoire":scope.scan.repertoire,"name":scope.name,"color":scope.scan.color,
+            "repertoire":scope.scan.repertoire,"color":scope.scan.color,
             "anchor":scope.scan.route,"maia":mass,
             "games":games.as_ref().map(|counts| counts.reached_anchor)
         }));
@@ -769,7 +768,12 @@ pub(crate) async fn list(
             "SELECT generation,basis,summary,row_count FROM priority_gap_head WHERE singleton=1",
             [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).optional()?;
-        let Some((generation, prepared_basis, summary, total)) = head else {
+        let usable = head.filter(|(_, prepared_basis, _, _)| {
+            serde_json::from_str::<Value>(prepared_basis).is_ok_and(|stored| {
+                stored["forecast_input"] == super::FORECAST_INPUT_VERSION
+            })
+        });
+        let Some((generation, prepared_basis, summary, total)) = usable else {
             return Ok(json!({"status":if running {"preparing"} else {"unavailable"},
                 "dataset":current.dataset,"input_version":input_version,"refreshing":running}));
         };
@@ -792,7 +796,11 @@ pub(crate) async fn list(
             gaps.push(serde_json::to_value(gap)?);
         }
         let mut summary: Vec<Value> = serde_json::from_str(&summary)?;
+        ensure!(summary.len() <= MAX_SCOPES, optional_read::Unavailable);
         for scope in &mut summary {
+            let repertoire = scope["repertoire"].as_str().context("Missing scope repertoire")?;
+            let color = scope["color"].as_str().context("Missing scope color")?;
+            scope["name"] = json!(catalog::repertoire_label(&tx, repertoire, color)?.unwrap_or_default());
             let route = serde_json::from_value(scope["anchor"].clone())?;
             if chess::route_crosses_positions(&route, &protected, &check)? {
                 scope["anchor"] = Value::Null;
@@ -915,7 +923,6 @@ pub(super) fn rank(scopes: Vec<ScopeGap>) -> Result<Vec<RankedGap>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anyhow::Context;
 
     fn archive(db: &Connection, opponent: &str, moves: &str, day: chrono::NaiveDate) -> Result<()> {
         archive_for(db, Color::White, opponent, moves, day)
@@ -1545,6 +1552,37 @@ mod tests {
         let original = published_gap(&db, &generation, 0)?;
         assert_eq!(original.encounters, Some(1));
         assert!(original.provisional);
+
+        let page = || list(path.clone(), Page {
+            dataset: dataset.clone(), offset: 0, generation: None,
+        }, |_| Ok(Vec::new()));
+        let response = page().await.map_err(|error| error.0)?;
+        let before: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await?)?;
+        assert_eq!(before["summary"][0]["name"], "Italian");
+        let tx = db.unchecked_transaction()?;
+        let rename = catalog::RenameRepertoire {
+            dataset: dataset.clone(), request: "a".repeat(32), revision: 0, name: "Italian main line".into(),
+        };
+        let (renamed, _) = catalog::rename_repertoire_in(&tx, (repertoire.clone(), "white".into(), rename))?;
+        assert!(matches!(renamed, catalog::RenameResult::Saved { .. }));
+        tx.commit()?;
+        let response = page().await.map_err(|error| error.0)?;
+        let after: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await?)?;
+        assert_eq!(after["summary"][0]["name"], "Italian main line");
+        for key in ["gaps", "generation", "input_version", "stale"] {
+            assert_eq!(after[key], before[key]);
+        }
+
+        let current_basis: String = db.query_row("SELECT basis FROM priority_gap_head WHERE singleton=1", [], |row| row.get(0))?;
+        let mut old_basis: Value = serde_json::from_str(&current_basis)?;
+        old_basis.as_object_mut().unwrap().remove("forecast_input");
+        db.execute("UPDATE priority_gap_head SET basis=?1 WHERE singleton=1", [old_basis.to_string()])?;
+        let response = page().await.map_err(|error| error.0)?;
+        let old: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 65536).await?)?;
+        assert_eq!(old["status"], "unavailable");
+        assert!(old.get("gaps").is_none());
+        assert_eq!(published_gap(&db, &generation, 0)?.position, original.position);
+        db.execute("UPDATE priority_gap_head SET basis=?1 WHERE singleton=1", [current_basis])?;
 
         db.execute("UPDATE games SET game_ir=X'0000000000000000'", [])?;
         let outcome = prepare(path.clone(), writer.clone(), dataset.clone()).await;

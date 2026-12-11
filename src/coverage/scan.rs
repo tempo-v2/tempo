@@ -122,7 +122,7 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
         .transpose()?;
     let mut id = super::base_report_id(&dataset, revision, scan)?;
     if let Some(basis) = &variant_basis {
-        id = chess::id(&["variant-coverage-v2", &id, &serde_json::to_string(basis)?]);
+        id = super::variant_report_id(&id, basis)?;
     }
     let cached: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM coverage_report WHERE id=?1)",
@@ -191,13 +191,10 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
         input.push(b'}');
     } else {
         input.extend_from_slice(br#","cards":["#);
-        let mut query=tx.prepare("SELECT id,fen,answers,quarantined FROM current_opening_cards WHERE repertoire_id=?1 AND color=?2")?;
-        let mut rows = query.query((&scan.repertoire, &scan.color))?;
-        while let Some(row) = rows.next()? {
+        let replies = catalog::coverage_forecast_replies(&tx, &scan.repertoire, &scan.color, &|| life.check())?;
+        for reply in replies {
             life.check()?;
-            let card = json!({"id":row.get::<_,String>(0)?,"fen":row.get::<_,String>(1)?,
-                "answers":serde_json::from_str::<Vec<String>>(row.get_ref(2)?.as_str()?)?,"quarantined":row.get::<_,bool>(3)?});
-            append_card(&mut input, card)?;
+            append_card(&mut input, reply)?;
         }
         if input.last() == Some(&b',') {
             input.pop();
@@ -212,7 +209,7 @@ fn snapshot(path: &Path, scan: &Scan, life: &Lifetime) -> Result<Snapshot> {
     })
 }
 
-fn append_card(input: &mut Vec<u8>, card: serde_json::Value) -> Result<()> {
+fn append_card(input: &mut Vec<u8>, card: impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(&card)?;
     ensure!(
         input.len() + bytes.len() + 2 <= BYTES,
@@ -465,6 +462,73 @@ pub(super) async fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forecast_uses_effective_replies_and_rejects_predecessor_cache() -> Result<()> {
+        use crate::opening_catalog;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("forecast-input.sqlite");
+        let db = Database::init(&path)?;
+        let plan = |pgn| {
+            catalog::prepare_opening(&catalog::OpeningInput {
+                name: "Queen's pawn".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::parse_gap_pgn(pgn)?.main,
+            })
+        };
+        let active_plan = plan("1. d4")?;
+        let repertoire = catalog::apply_opening(&db, &active_plan, None, true)?;
+        let retained = plan("1. c4")?;
+        let held = opening_catalog::stage_reply_payload(&db, &repertoire, "Held", "white", &retained.cards[0])?;
+        db.execute("UPDATE cards SET quarantined=1 WHERE id=?1", [&held])?;
+        let generation = opening_catalog::head(&db, &repertoire, "white")?;
+        opening_catalog::stage_reply(&db, &repertoire, "white", generation, &held, None)?;
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('linked',?1,'white','Linked')", [&repertoire])?;
+        let dataset = db::dataset(&db)?;
+        let active = catalog::current_opening_reply(&db, &repertoire, &active_plan.cards[0].position)?.unwrap();
+        let (_owner, caller) = watch::channel(());
+        let (_service, shutdown) = watch::channel(false);
+        let life = Lifetime { deadline: Instant::now() + Duration::from_secs(5), caller, shutdown };
+
+        for variant in [None, Some("linked".into())] {
+            let scan = Scan {
+                repertoire: repertoire.clone(), color: "white".into(),
+                variant, dataset: Some(dataset.clone()), through: 2,
+                route: chess::Route { fen: chess::fen(&chess::position("")?), moves: vec![] },
+            };
+            let rev = revision(&db, &repertoire)?;
+            let mut old_id = super::super::predecessor_report_id(&dataset, rev, &scan)?;
+            if let Some(variant) = &scan.variant {
+                let basis = crate::opening_variants::basis(&db, &repertoire, "white", variant)?;
+                old_id = super::super::variant_report_id(&old_id, &basis)?;
+                db.execute("INSERT INTO coverage_report VALUES(?1,?2,?3,?4,'{}')",
+                    (&old_id, &repertoire, rev, serde_json::to_string(&scan)?))?;
+                db.execute("INSERT INTO coverage_variant_report VALUES(?1,?2,?3,?4)",
+                    (&old_id, variant, basis.lines, basis.variant))?;
+            } else {
+                db.execute("INSERT INTO coverage_report VALUES(?1,?2,?3,?4,'{}')",
+                    (&old_id, &repertoire, rev, serde_json::to_string(&scan)?))?;
+                assert_eq!(super::super::check_command_dataset(&db, None, &old_id)?, dataset);
+            }
+            let captured = snapshot(&path, &scan, &life)?;
+            assert_ne!(captured.id, old_id);
+            let input: serde_json::Value = serde_json::from_slice(&captured.input.context("Reused obsolete forecast")?)?;
+            let cards = input["cards"].as_array().unwrap();
+            assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0]["answers"], json!(["d2d4"]));
+            assert_eq!(cards[0]["quarantined"], false);
+            if scan.variant.is_none() {
+                assert_eq!(cards[0]["id"], active.id);
+            }
+            assert!(!super::super::fresh(&db, &old_id, &scan, rev)?);
+            db.execute("INSERT INTO coverage_report VALUES(?1,?2,?3,?4,'{}')",
+                (&captured.id, &repertoire, rev, serde_json::to_string(&scan)?))?;
+            assert!(snapshot(&path, &scan, &life)?.input.is_none());
+        }
+        Ok(())
+    }
 
     fn seed_local_gap(db: &Connection, id: &str, scan: &Scan, moves: &[String]) -> Result<()> {
         let variant = scan.variant.as_deref().unwrap();
