@@ -648,6 +648,7 @@ fn commit_save(
     }
     if let Some((basis, incomplete_proof)) = &edit.priority {
         basis.recheck(&tx)?;
+        crate::coverage::priority::check_destination(&tx, &edit.base, &edit.color)?;
         ensure!(!incomplete_proof || withheld_opening_positions(&tx)?.is_empty(), OpeningAnswerWithheld);
     }
     check_disclosure(&tx, &edit.addressed_positions)?;

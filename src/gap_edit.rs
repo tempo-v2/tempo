@@ -4,7 +4,7 @@ use crate::opening_replacement::receipt;
 use crate::{
     ApiError, ApiResult, Database, catalog, chess, coverage, gap_pgn, opening_replacement, writer,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::Json;
 #[cfg(test)]
 use axum::extract::State;
@@ -976,7 +976,12 @@ fn commit(
         ensure!(opening_replacement::revision(&tx, &edit.repertoire)? == expected, Stale);
     }
 
-    if let Some(basis) = &edit.priority_basis { basis.recheck(&tx)?; }
+    if let Some(basis) = &edit.priority_basis {
+        basis.recheck(&tx)?;
+        // The choice row can disappear without a reply publication.
+        let plan = edit.plans.first().context("Missing prepared priority reply")?;
+        coverage::priority::check_destination(&tx, &edit.repertoire, &plan.color)?;
+    }
     ensure!(!edit.has_conflicts, Conflicts);
     let before = tx.total_changes();
     let mut lines = vec![];

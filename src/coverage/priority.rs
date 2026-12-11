@@ -389,11 +389,23 @@ pub(crate) fn check_reply(
     target: &str,
     movement: &str,
 ) -> Result<()> {
-    ensure!(
-        !super::exclusion::covers_edge(db, color, position, target, movement)?,
-        "Restore this move to coverage before saving it here."
-    );
+    if super::exclusion::covers_edge(db, color, position, target, movement)? {
+        return Err(anyhow::Error::new(catalog::Stale)
+            .context("Restore this move to coverage before saving it here."));
+    }
     Ok(())
+}
+
+pub(crate) fn check_destination(db: &Connection, base: &str, color: &str) -> Result<()> {
+    catalog::existing_repertoire(db, base, color).map_err(|error| {
+        if error.is::<catalog::MissingRepertoire>() {
+            error
+                .context(catalog::Stale)
+                .context("This destination is no longer available. Choose another repertoire.")
+        } else {
+            error
+        }
+    })
 }
 
 fn published_gap(db: &Connection, generation: &str, ordinal: usize) -> Result<RankedGap> {
@@ -429,6 +441,10 @@ fn selected_owner(
             && chess::position_id(&board) == row.position,
         catalog::Stale
     );
+    let base = crate::opening_variants::coverage_base(db, repertoire, &row.color)?;
+    let variant = base.as_ref().map(|_| repertoire.to_owned());
+    let base = base.unwrap_or_else(|| repertoire.to_owned());
+    check_destination(db, &base, &row.color)?;
     if captured != AuthoringBasis::capture(db)? {
         combined::revalidate(
             db,
@@ -439,10 +455,6 @@ fn selected_owner(
             stopped,
         )?;
     }
-    let base = crate::opening_variants::coverage_base(db, repertoire, &row.color)?;
-    let variant = base.as_ref().map(|_| repertoire.to_owned());
-    let base = base.unwrap_or_else(|| repertoire.to_owned());
-    catalog::existing_repertoire(db, &base, &row.color)?;
     let revision = super::revision(db, &base)?;
     chess::visit_route(&route, |_, board, movement| {
         ensure!(!stopped(), optional_read::Unavailable);
@@ -889,6 +901,179 @@ mod tests {
             fresh,
             [true, true],
             "retained inspect and preview must each be stale"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn priority_save_settles_changed_destinations_and_recovers_exact_receipts() -> Result<()>
+    {
+        fn stage_gap(db: &Connection, generation: &str, route: &Route) -> Result<()> {
+            let forecast = json!({
+                "model":super::super::CURRENT_MODEL,
+                "sides":{
+                    "white":{"totals":{"covered":0.,"open":1.,"outside":0.,"ended":0.,"unresolved":0.},
+                        "gaps":[{"moves":route.moves,"probability":1.}]},
+                    "black":{"totals":{"covered":0.,"open":0.,"outside":0.,"ended":1.,"unresolved":0.},"gaps":[]}
+                }
+            });
+            let model = combined::ModelReport::decode(&serde_json::to_vec(&forecast)?)?;
+            let (mut gaps, _) = combined::projection(
+                combined::capture(db, &|| false)?,
+                Some(model),
+                None,
+                &|| false,
+            )?;
+            assert_eq!(gaps.len(), 1);
+            let mut row = RankedGap::combined(gaps.remove(0));
+            row.authority = Some(AuthoringBasis::capture(db)?);
+            db.execute(
+                "INSERT INTO priority_gap_stage(generation,next_ordinal,published) VALUES(?1,1,1)",
+                [generation],
+            )?;
+            db.execute(
+                "INSERT INTO priority_gap_row VALUES(?1,0,?2)",
+                (generation, serde_json::to_string(&row)?),
+            )?;
+            Ok(())
+        }
+
+        let fixture = [
+            ("accepted", "e5", "Nc6"),
+            ("marked", "c5", "d6"),
+            ("deleted", "e6", "d5"),
+        ];
+        let mut failures = Vec::new();
+        for linked in [false, true] {
+            let folder = tempfile::tempdir()?;
+            let path = folder.path().join("priority-save.sqlite");
+            let db = Database::init(&path)?;
+            let mut base = None;
+            for (_, first, second) in fixture {
+                let input = catalog::OpeningInput {
+                    name: "White repertoire".into(),
+                    color: "white".into(),
+                    start_at: 0,
+                    route: chess::parse_gap_pgn(&format!("1. e4 {first} 2. Nf3 {second}"))?.main,
+                };
+                let line = catalog::save_opening(&db, &input, base.as_deref())?;
+                base.get_or_insert(line);
+            }
+            let base = base.unwrap();
+            let variant = "local-white";
+            let (target, preview_endpoint, save_endpoint, second_move) = if linked {
+                db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES(?1,?2,'white','Local White')", (variant, &base))?;
+                for (_, first, second) in fixture {
+                    crate::opening_variants::insert_line(
+                        &db,
+                        variant,
+                        &crate::opening_variants::Line {
+                            route: chess::parse_gap_pgn(&format!("1. e4 {first} 2. Nc3 {second}"))?
+                                .main,
+                            start_at: 2,
+                            replaces: true,
+                        },
+                    )?;
+                }
+                (variant, "variants/preview", "variants/save", "Nc3")
+            } else {
+                (base.as_str(), "preview", "save", "Nf3")
+            };
+            let dataset = db::dataset(&db)?;
+            let writer = writer::Writer::start(Database::open(&path)?, None)?;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            let app = std::sync::Arc::new(crate::Runtime::new(path, writer.clone(), None));
+            let server = tokio::spawn(
+                axum::serve(listener, crate::router(folder.path(), port, app)).into_future(),
+            );
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()?;
+            let post = |endpoint: &str, body: Value| {
+                client
+                    .post(format!("http://127.0.0.1:{port}/api/coverage/{endpoint}"))
+                    .json(&body)
+                    .send()
+            };
+            let run = async {
+                let mut accepted = None;
+                for (ordinal, (generation, first, second)) in fixture.into_iter().enumerate() {
+                    let lead = format!("1. e4 {first} 2. {second_move} {second}");
+                    let route = chess::parse_gap_pgn(&lead)?.main;
+                    stage_gap(&db, generation, &route)?;
+                    let pgn = format!("{lead} 3. g3");
+                    let draft = if linked {
+                        json!({"address":{"kind":"priority","report":generation,"gap":0,"variant":target},"pgn":pgn})
+                    } else {
+                        json!({"report":generation,"gap":0,"pgn":pgn,"priority_repertoire":target})
+                    };
+                    let mut preview_input = draft.clone();
+                    if linked {
+                        preview_input["dataset"] = json!(dataset);
+                    }
+                    let preview: Value = post(preview_endpoint, preview_input).await?.error_for_status()?.json().await?;
+                    if linked {
+                        assert_eq!(preview["destination"], "variant");
+                    } else {
+                        assert_eq!(preview["new_replies"], 1);
+                    }
+                    let save = json!({"dataset":dataset,"command":preview["command"],"draft":draft});
+                    if ordinal == 0 {
+                        let receipt: Value = post(save_endpoint, save.clone()).await?.error_for_status()?.json().await?;
+                        assert_eq!(receipt["command"], save["command"]);
+                        accepted = Some((save, receipt));
+                    }
+                    if ordinal <= 1 {
+                        post("exclusions", json!({
+                            "dataset":dataset,
+                            "command":format!("12345678-1234-4234-8234-{ordinal:012}"),
+                            "revision":ordinal,
+                            "excluded":true,
+                            "color":"white",
+                            "route":route,
+                            "movement":"g2g3",
+                            "target":target,
+                        })).await?.error_for_status()?;
+                    }
+                    if ordinal == 0 {
+                        continue;
+                    }
+                    if ordinal == 2 {
+                        let deleted = base.clone();
+                        writer.foreground(move |db| {
+                            ensure!(db.execute("DELETE FROM repertoire_choices WHERE repertoire_id=?1 AND color='white'", [deleted])? == 1);
+                            Ok(())
+                        }).await?;
+                    }
+                    let failed = post(save_endpoint, save.clone()).await?;
+                    let status = failed.status();
+                    let body: Value = failed.json().await?;
+                    let expected = if ordinal == 1 {
+                        "Restore this move to coverage before saving it here."
+                    } else {
+                        "This destination is no longer available. Choose another repertoire."
+                    };
+                    if status != reqwest::StatusCode::CONFLICT
+                        || body["code"] != "stale_gap"
+                        || body["error"] != expected
+                    {
+                        failures.push((linked, generation, status, body));
+                    }
+                    assert!(crate::opening_replacement::receipt(&db, save["command"].as_str().unwrap())?.is_none());
+                    let (original, receipt) = accepted.as_ref().unwrap();
+                    let replay: Value = post(save_endpoint, original.clone()).await?.error_for_status()?.json().await?;
+                    assert_eq!(&replay, receipt);
+                }
+                assert_eq!(db.query_row("SELECT count(*) FROM gap_save_receipt", [], |row| row.get::<_, usize>(0))?, 1);
+                Ok::<_, anyhow::Error>(())
+            }.await;
+            server.abort();
+            run?;
+        }
+        assert!(
+            failures.is_empty(),
+            "Unexpected save response: {failures:?}"
         );
         Ok(())
     }
