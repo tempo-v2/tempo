@@ -47,7 +47,7 @@ function boardStep(game, uci) {
 }
 
 function presentBoard(view, previous) {
-  if (!view?.fen) return { view, fen: null, steps: [], duration: null, previewed: false };
+  if (!view?.fen) return { view, fen: null, steps: [], glide: null, previewed: false };
   const fen = new Chess(view.fen).fen();
   const playback = boardSteps(view.playback, fen);
   const sameBoard = previous?.fen && previous.view.identity === view.identity;
@@ -57,7 +57,7 @@ function presentBoard(view, previous) {
     return {
       view, fen: arrival?.before ?? fen, steps: arrival?.steps ?? [],
       key: JSON.stringify([view.identity, view.revision]),
-      lastMove: arrival?.steps.length ? null : view.lastMove, duration: null, previewed: false,
+      lastMove: arrival?.steps.length ? null : view.lastMove, glide: null, previewed: false,
     };
   }
   let steps = [];
@@ -70,7 +70,7 @@ function presentBoard(view, previous) {
     // response lacks valid playback. A confirmed wrong move restores locally.
     if (!view.restore && view.instant) {
       return { view, fen, key: JSON.stringify([view.identity, view.revision]),
-        lastMove: view.lastMove, steps, duration: null, previewed: false };
+        lastMove: view.lastMove, steps, glide: null, previewed: false };
     }
     steps.push({ fen, lastMove: view.lastMove ?? null });
   }
@@ -87,9 +87,10 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
   const [visible, setVisible] = useState(() => !document.hidden);
   const pieceGlideMs = useContext(PieceGlideContext);
   const held = !visible || overlay;
-  const animating = cursor.duration !== null;
+  const { glide } = cursor;
+  const animating = glide !== null;
   const moving = animating || cursor.steps.length > 0;
-  const duration = cursor.duration ?? pieceGlideMs;
+  const glideDeadline = useRef(null);
   const notify = useEffectEvent(step => onStep?.(step));
 
   useEffect(() => {
@@ -99,28 +100,40 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
   }, []);
 
   useLayoutEffect(() => {
-    if (held || (!animating && (!canStage || !cursor.steps.length || blocked))) return;
-    let frame;
-    let timer;
-    if (animating) {
-      // Core applies the FEN in a child layout effect. Let it render before
-      // timing the move and wait for the final frame before unlocking.
-      frame = requestAnimationFrame(() => {
-        timer = setTimeout(() => {
-          frame = requestAnimationFrame(() => setCursor(current =>
-            current === cursor ? { ...current, duration: null } : current));
-        }, duration);
-      });
-    } else {
-      timer = setTimeout(() => {
-        if (document.hidden) return;
-        const [step, ...steps] = cursor.steps;
-        notify(step);
-        setCursor(current => current === cursor ? { ...current, ...step, steps, duration } : current);
-      }, pauseMs);
+    if (!glide) {
+      glideDeadline.current = null;
+      return;
     }
+    // Core applies the position in its child layout effect. A receipt can
+    // replace the cursor while keeping that same displayed move and glide.
+    if (glideDeadline.current?.glide !== glide) {
+      glideDeadline.current = { glide, at: performance.now() + glide.duration };
+    }
+    if (held) return;
+    let frame;
+    const settle = () => {
+      frame = requestAnimationFrame(() => {
+        if (!document.hidden) setCursor(current => current.glide === glide ? { ...current, glide: null } : current);
+      });
+    };
+    const remaining = glideDeadline.current.at - performance.now();
+    let timer;
+    if (remaining > 0) timer = setTimeout(settle, remaining);
+    else settle();
     return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
-  }, [animating, blocked, canStage, cursor, duration, held, pauseMs]);
+  }, [glide, held]);
+
+  useLayoutEffect(() => {
+    if (held || animating || !canStage || blocked || !cursor.steps.length) return;
+    const timer = setTimeout(() => {
+      if (document.hidden) return;
+      const [step, ...steps] = cursor.steps;
+      notify(step);
+      setCursor(current => current === cursor
+        ? { ...current, ...step, steps, glide: { duration: pieceGlideMs } } : current);
+    }, pauseMs);
+    return () => clearTimeout(timer);
+  }, [animating, blocked, canStage, cursor, held, pauseMs, pieceGlideMs]);
 
   // React rerenders before committing children. The reply's final FEN never
   // reaches Core ahead of the staged position.
@@ -132,7 +145,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
     if (held || blocked || moving || cursor.previewed || document.hidden || !cursor.fen) return false;
     const step = boardStep(new Chess(cursor.fen), uci);
     onStep?.(step);
-    setCursor({ ...cursor, ...step, duration, previewed: true });
+    setCursor({ ...cursor, ...step, glide: { duration: pieceGlideMs }, previewed: true });
     return true;
   }
 
@@ -140,7 +153,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
     held, moving, animating, queued: cursor.steps.length > 0, preview, previewed: cursor.previewed, fen: cursor.fen,
     boardProps: cursor.fen && {
       key: cursor.key, identity: cursor.view.identity, game: new Chess(cursor.fen),
-      lastMove: cursor.lastMove, animationDurationMs: duration,
+      lastMove: cursor.lastMove, animationDurationMs: glide?.duration ?? pieceGlideMs,
     },
   };
 }

@@ -1,5 +1,5 @@
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
-import React, { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { commandAttempt, readView, visibleRead } from "./api.js";
 import {
@@ -9,8 +9,8 @@ import {
 } from "./answer-journal.js";
 import { ChessBoard, play, useBoardPlayback } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
-import { ActionMenuButton } from "./floating_actions.jsx";
-import { ExerciseFeedback, moveShapes } from "./exercise_feedback.jsx";
+import { ActionMenuButton, ActionMenuSlot } from "./floating_actions.jsx";
+import { moveShapes } from "./exercise_feedback.jsx";
 import { openingPause } from "./opening_playback.js";
 import { moveCue } from "./sounds.js";
 
@@ -263,8 +263,6 @@ function departureShapes(guideShapes, movement) {
   return [played, ring, ...guideShapes.filter(shape => shape.dest || shape.orig !== played.dest)];
 }
 
-const gameDay = new Intl.DateTimeFormat(undefined, { dateStyle: "long", timeZone: "UTC" });
-
 function useGameDeparture(card, visible) {
   const { run, revision, feedback } = card.opening;
   const before = feedback?.before ?? card.fen;
@@ -281,9 +279,9 @@ function useGameDeparture(card, visible) {
         if (!cue || !isMove(cue.movement) || !/^\d{4}-\d{2}-\d{2}$/.test(cue.day)) return;
         const date = new Date(cue.day + "T00:00:00Z");
         if (date.toISOString().slice(0, 10) !== cue.day) return;
-        const { san } = play(new Chess(before), cue.movement);
+        play(new Chess(before), cue.movement);
         if (controller.signal.aborted) return;
-        setResult({ query, before, movement: cue.movement, san, day: gameDay.format(date) });
+        setResult({ query, before, movement: cue.movement });
         expiry = setTimeout(refresh, 5000);
       } catch {
         // A missing or expired observation has no effect on the exercise.
@@ -321,8 +319,7 @@ function useOpeningLabel(dataset, run, overlay, issuedValue) {
 }
 
 export function OpeningLineBoard({
-  card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, completionPauseMs, isHandoff, cardActions, children,
-  pauseContinuation,
+  card, heading, sounds, send, blocked, overlay, nextButton, playbackDelayMs, cardActions, actionsOpen,
 }) {
   const line = card.opening;
   const auto = useRef(null);
@@ -330,6 +327,7 @@ export function OpeningLineBoard({
   const feedback = line.feedback;
   const correction = line.phase === "correction";
   const changed = line.phase === "changed";
+  const complete = line.phase === "complete";
   const replay = ["replay", "show"].includes(line.role);
   const blind = line.phase === "prompt" && !replay && line.role !== "teach";
   const interactive = line.phase === "prompt" && !replay || correction;
@@ -340,7 +338,7 @@ export function OpeningLineBoard({
     playback: arrival ? { before: arrival.fen, moves: arrival.moves, reset: true }
       : feedback ? { before: feedback.before, moves: feedback.moves, reset: false } : null,
   }, {
-    pauseMs: playbackDelayMs ?? openingPause.min, overlay, blocked,
+    pauseMs: playbackDelayMs ?? openingPause.min, overlay, blocked, canStage: !actionsOpen,
     onStep: step => {
       if (step.move) sounds.play(moveCue(step.move, new Chess(step.fen),
         step.move.color === card.color[0] ? "move-self" : "move-opponent"));
@@ -353,32 +351,20 @@ export function OpeningLineBoard({
   useLayoutEffect(() => {
     if (held) sounds.cancel();
   }, [held, sounds]);
+  const automaticAction = complete ? "leave" : replay ? "replay" : line.phase === "accepted" ? "advance" : null;
   useEffect(() => {
-    if ((line.phase !== "accepted" && !replay) || blocked || held || moving || pauseContinuation ||
+    if (!automaticAction || blocked || held || moving || actionsOpen || document.hidden ||
         auto.current === line.revision) return;
     auto.current = line.revision;
-    send({ kind: replay ? "replay" : "advance" });
-  }, [line, replay, held, blocked, moving, send, pauseContinuation]);
-
-  const complete = line.phase === "complete";
-  const completionReady = complete && !blocked && !held && !moving && !pauseContinuation;
-  const leaveCompleted = useEffectEvent(revision => {
-    if (!completionReady || document.hidden || line.revision !== revision || auto.current === revision) return;
-    auto.current = revision;
-    send({ kind: "leave" });
-  });
-  useLayoutEffect(() => {
-    const { revision } = line;
-    if (!completionReady || auto.current === revision) return;
-    const timer = setTimeout(() => leaveCompleted(revision), completionPauseMs);
-    return () => clearTimeout(timer);
-  }, [completionReady, completionPauseMs, line.revision]);
+    send({ kind: automaticAction });
+  }, [automaticAction, line.revision, held, blocked, moving, send, actionsOpen]);
 
   const settledFeedback = line.settled_feedback === true && (line.phase === "accepted" || correction || complete);
   const answeredPrefix = line.phase === "accepted" && settledFeedback;
   const feedbackAvailable = !blocked && !held && !moving && !motion.previewed;
   const departure = useGameDeparture(card, feedbackAvailable &&
-    (correction || line.role === "teach" || answeredPrefix || complete));
+    (correction || line.role === "teach" || answeredPrefix || complete) &&
+    sameBoard(motion.fen, feedback?.before ?? card.fen));
 
   const acceptMove = movement => {
     if (locked || submittedCard.current === card || (correction && movement !== line.guide) ||
@@ -388,19 +374,17 @@ export function OpeningLineBoard({
   };
   const shown = line.guide ?? feedback?.shown;
   const directed = line.role === "teach" || correction;
-  const instruction = moving || replay ? "Playing the line" : line.role === "teach"
-    ? `Play ${play(new Chess(card.fen), shown).san}`
-    : line.phase === "prompt" ? "Your move" : null;
-  const drawDeparture = departure && !moving && sameBoard(motion.fen, feedback?.before ?? card.fen);
-  const guideShapes = shown && !moving && directed
+  const guideShapes = shown && !moving && !motion.previewed && directed
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
-  const shapes = drawDeparture ? departureShapes(guideShapes, departure.movement) : guideShapes;
+  const shapes = departure ? departureShapes(guideShapes, departure.movement) : guideShapes;
   const visibleResult = feedbackAvailable && settledFeedback;
-  const annotations = useMoveGlyphs("opening", card.dataset, line.run, line.revision, visibleResult);
   const { key, ...boardProps } = motion.boardProps;
   const displayedAnswer = visibleResult && feedback?.moves.length === 1
     ? play(new Chess(feedback.before), feedback.moves[0]) : null;
-  const badges = displayedAnswer?.after === motion.fen
+  const canShowBadge = displayedAnswer?.after === motion.fen;
+  const annotations = useMoveGlyphs("opening", card.dataset, line.run, line.revision,
+    visibleResult && (canShowBadge || actionsOpen));
+  const badges = canShowBadge
     ? boardGlyphs([displayedAnswer.from, displayedAnswer.to], boardProps.game, annotations?.move) : null;
   const board = <ChessBoard key={key} {...boardProps} legal={correction ? [line.guide] : card.legal} orientation={card.color}
     locked={locked} badges={badges}
@@ -410,55 +394,31 @@ export function OpeningLineBoard({
     disabled: blocked || held || animating || motion.queued,
     onClick: () => send({ kind: "leave" }),
   };
-  const leave = changed
-    ? <button ref={nextButton} aria-keyshortcuts="Space" {...leaveProps}>Next card</button>
-    : <ActionMenuButton group="exercise" {...leaveProps}>Leave line</ActionMenuButton>;
-  const context = <div className="opening-board-heading">
-    <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>
-    <span className="study-side">Play as {card.color === "black" ? "Black" : "White"}</span>
-  </div>;
-  return <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board}
-    boardNote={<details className="opening-game-help">
-      <summary>Looking for a game miss?</summary>
-      <p>Follow the Study prompts. At a matching position, Study can show the date and move from your game once the repertoire answer is visible.</p>
-    </details>}>
-    <div className="study-action">
-      {isHandoff && !changed && !correction && !complete && (line.revision === 0 || replay || moving) &&
-        <p className="study-action-state" role="status">Next opening move</p>}
-      {line.repertoire_nudge && !moving &&
-        <p className="study-action-state" role="status">{label ? `Try the move for ${label}.` : "Try the move for this repertoire."}</p>}
-      {!changed && !correction && instruction && <h3 className="opening-instruction" role={moving || replay ? "status" : undefined}>{instruction}</h3>}
-      {children}
-      {visibleResult && annotations?.played.length > 0 &&
-        <p className="feedback">Played in Study <MoveGlyphs glyphs={annotations.played} /></p>}
-      {!badges && visibleResult && annotations?.move.length > 0 &&
-        <p className="feedback">Repertoire move <MoveGlyphs glyphs={annotations.move} /></p>}
-      {!changed && cardActions?.(locked && (moving || held || blocked))}
-      {["accepted", "complete"].includes(line.phase) && feedback?.rating === "Good" &&
-        <ExerciseFeedback fen={feedback.before} answers={[feedback.moves[0]]} rating={feedback.rating} />}
-      {correction && <>
-        <strong className="study-action-state" role="status">
-          {feedback.rating === "Again" ? "Marked for review" : feedback.rating ?? (feedback.correct ? "Accepted reply" : "Try this move")}
-        </strong>
-        <h3>Your repertoire move is {play(new Chess(card.fen), shown).san}.</h3>
-        <div className="controls">
-          <button className="primary" disabled={locked} ref={nextButton} aria-keyshortcuts="Space"
-            onClick={() => acceptMove(shown)}>Play shown move</button>
-          {leave}
-        </div>
-      </>}
-      {departure && <p className="opening-game-move">
-        You played <strong>{departure.san}</strong> here in your {departure.day} game.
-      </p>}
-      {!complete && !correction && <>
-        {blind && <p>Reveal shows the saved move and marks this move for review.</p>}
-        {changed && <p role="status">Opening work changed. Continue to the next card.</p>}
-        <div className="controls">
-          {blind && <ActionMenuButton group="exercise" icon="reveal" disabled={locked}
-            onClick={() => send({ kind: "reveal" })}>Reveal answer</ActionMenuButton>}
-          {leave}
-        </div>
-      </>}
-    </div>
-  </ExerciseLayout>;
+  const context = <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>;
+  return <>
+    <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board} />
+    {!moving && (line.repertoire_nudge || correction || changed) && <ActionMenuSlot group="exercise">
+      <p>{line.repertoire_nudge ? `Try the move for ${label || "this repertoire"}.`
+        : changed ? "Opening work changed. Continue to the next card."
+        : <>Your repertoire move is {play(new Chess(card.fen), shown).san}.
+          {feedback.rating === "Again" && " Marked for review."}</>}</p>
+    </ActionMenuSlot>}
+    {blind && <ActionMenuButton group="exercise" icon="reveal" disabled={locked}
+      onClick={() => send({ kind: "reveal" })}>Reveal answer</ActionMenuButton>}
+    {actionsOpen && line.role === "teach" && !moving && <ActionMenuSlot group="exercise">
+      <p>Play {play(new Chess(card.fen), shown).san}</p>
+    </ActionMenuSlot>}
+    {correction && <ActionMenuButton group="exercise" className="primary" disabled={locked}
+      ref={nextButton} aria-keyshortcuts="Space" onClick={() => acceptMove(shown)}>Play shown move</ActionMenuButton>}
+    {!complete && <ActionMenuButton group="exercise" {...leaveProps}
+      ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}>
+      {changed ? "Next card" : "Leave line"}
+    </ActionMenuButton>}
+    {!changed && cardActions?.(moving || held || blocked)}
+    {actionsOpen && visibleResult && (annotations?.played.length > 0 || !badges && annotations?.move.length > 0) &&
+      <ActionMenuSlot group="card">
+        {annotations.played.length > 0 && <p className="feedback">Played in Study <MoveGlyphs glyphs={annotations.played} /></p>}
+        {!badges && annotations.move.length > 0 && <p className="feedback">Repertoire move <MoveGlyphs glyphs={annotations.move} /></p>}
+      </ActionMenuSlot>}
+  </>;
 }

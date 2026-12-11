@@ -103,6 +103,23 @@ button:not(:disabled):hover, .lichess-analysis-link:hover { border-color: var(--
   color: white;
   box-shadow: 0 .2rem .8rem rgb(0 0 0 / .28);
 }
+.floating-action-trigger[aria-describedby]::after {
+  content: "";
+  position: absolute;
+  inset: .2rem .2rem auto auto;
+  width: .55rem;
+  height: .55rem;
+  border-radius: 50%;
+  background: var(--warning);
+}
+.floating-action-attention {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 .floating-action-dialog {
   position: fixed;
   inset: auto auto calc(var(--floating-action-bottom) + var(--floating-action-size) + .5rem) var(--floating-action-left);
@@ -117,6 +134,16 @@ button:not(:disabled):hover, .lichess-analysis-link:hover { border-color: var(--
   background: var(--surface);
   color: var(--surface-ink);
   box-shadow: 0 .35rem 1.2rem rgb(0 0 0 / .3);
+}
+.floating-actions[data-side="right"] {
+  --floating-action-right: calc(.75rem + env(safe-area-inset-right));
+}
+.floating-actions[data-side="right"] :is(.floating-action-trigger, .floating-action-dialog) {
+  left: auto;
+  right: var(--floating-action-right);
+}
+.floating-actions[data-side="right"] .floating-action-dialog {
+  width: min(21rem, calc(100vw - var(--floating-action-right) - .75rem - env(safe-area-inset-left)));
 }
 .floating-action-dialog::backdrop { background: rgb(0 0 0 / .25); }
 .floating-action-panel { padding: .5rem; }
@@ -154,26 +181,10 @@ a { color: var(--accent); }
 .study-action { background: var(--surface); border: 1px solid var(--panel-border); border-radius: .65rem; padding: clamp(.8rem, 2.5vw, 1.5rem); }
 .study-action h3 { font-size: clamp(1.2rem, 3vw, 1.55rem); }
 .study-action h3, .study-action p { margin: 0 0 .55rem; }
-.study-action-state { color: var(--positive); font-size: .875rem; }
-.opening-game-move { border-inline-start: .2rem solid var(--warning); padding-inline-start: .65rem; }
-.opening-game-help { font-size: .875rem; }
-.opening-game-help summary { cursor: pointer; color: var(--accent); width: fit-content; }
-.opening-game-help p { margin: .4rem 0 0; }
-.study-side { font-size: .875rem; white-space: nowrap; padding: .14rem .45rem; border: 1px solid var(--panel-border); border-radius: .35rem; }
-.opening-board-heading {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: .65rem;
-  margin: .4rem 0 .55rem;
-}
-.opening-repertoire-heading { font-size: 1.14rem; margin: 0; overflow-wrap: anywhere; }
+.opening-repertoire-heading { font-size: 1.14rem; margin: .4rem 0 .55rem; overflow-wrap: anywhere; }
 @media (max-width: 460px) {
-  .opening-board-heading { grid-template-columns: minmax(0, 1fr); gap: .35rem; }
   .opening-repertoire-heading { font-size: 1rem; line-height: 1.2; }
-  .study-side { justify-self: start; }
 }
-.opening-instruction { min-block-size: 1.45em; }
 html:has(.study, .split) { scrollbar-gutter: stable; }
 .study-detail { display: contents; }
 .study-top { margin-block-end: .65rem; }
@@ -470,9 +481,7 @@ summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
   .study-title-row h1 { font-size: 1.4rem; }
   .study-queue-summary { font-size: .875rem; }
   .study-queue-summary button { padding: .25rem .45rem; }
-  .opening-board-heading { display: flex; flex-wrap: wrap; justify-content: space-between; margin: 0; }
-  .opening-repertoire-heading { max-width: 100%; font-size: .875rem; line-height: 1.2; }
-  .study-main:has(.study-context) .study-action { padding: .45rem .6rem; }
+  .opening-repertoire-heading { max-width: 100%; font-size: .875rem; line-height: 1.2; margin: 0; }
   .study-action h3 { font-size: 1.06rem; line-height: 1.25; }
   .study-action p { font-size: .875rem; }
   .study-action .controls { margin-block: .25rem; display: flex; flex-wrap: wrap; gap: .35rem; }
