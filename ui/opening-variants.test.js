@@ -529,7 +529,7 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
   const startingFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
   const gapFen = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2";
   const report = (id, repertoire, variant) => ({
-    id, dataset: "A", scan: { repertoire, color: "white", variant, through: 10, route: { fen: startingFen, moves: [] } },
+    id, dataset: "A", disclosure_basis: "fixture-basis", scan: { repertoire, color: "white", variant, through: 10, route: { fen: startingFen, moves: [] } },
     model: "Test", authored: 0, ended: 0, unresolved: 1, conflict: 0, stale: false,
     total: 1, gaps: [{ fen: gapFen, moves: ["e2e4", "e7e5"], probability: 1 }],
   });
@@ -749,7 +749,7 @@ test("mounted Coverage uses a base scan until a variant selection is confirmed f
         submitted.push(scan);
         const id = "report-" + submitted.length;
         const { dataset: inboundDataset, ...reportScan } = scan;
-        reports.set(id, { id, dataset, scan: reportScan, stale: Boolean(scan.variant),
+        reports.set(id, { id, dataset, disclosure_basis: "fixture-basis", scan: reportScan, stale: Boolean(scan.variant),
           variant_name: scan.variant ? "Variant report for " + dataset : null,
           model: "Test", authored: 0, ended: 0, unresolved: 0, conflict: 0, total: 0, gaps: [] });
         return Response.json({ id });

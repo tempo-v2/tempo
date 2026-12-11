@@ -51,6 +51,10 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   let reportUnavailable = false;
   let oldReportWithheld = false;
   let boardReportWithheld = false;
+  let boardPageUnavailable = false;
+  let heldBoardPage;
+  let heldSelectedPage;
+  let selectedBasis = "current-basis";
   let reportFailures = 0;
   let pickerUnavailable = true;
   let pickerFailures = 0;
@@ -60,10 +64,13 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   const gapPageReads = [];
   let saveReceipt = null;
   const saveDeliveries = [];
+  const previewReads = [];
   const gap = { fen: "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
     moves: ["e2e4", "e7e5"], probability: 0.5 };
+  const selectedPageGap = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2",
+    moves: ["e2e4", "c7c5"], probability: 0.5 };
   const report = id => ({
-    id, dataset, ...(dataset === "A" ? { verified_dataset: "A" } : {}),
+    id, dataset, disclosure_basis: "current-basis", ...(dataset === "A" ? { verified_dataset: "A" } : {}),
     scan: { repertoire: "italian", color: "white", through: 10, route: {
       fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", moves: [],
     } },
@@ -96,18 +103,26 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       });
       return Response.json(report("old-report"));
     }
-    if (path === "/api/coverage/b-report/gaps") return Response.json(boardReportWithheld
-      ? { id: "b-report", dataset, withheld: true } : report("b-report"));
+    if (path === "/api/coverage/b-report/gaps") {
+      if (heldBoardPage) return heldBoardPage;
+      if (boardPageUnavailable) return Response.json({ error: "Coverage page temporarily unavailable" }, { status: 503 });
+      return Response.json(boardReportWithheld ? { id: "b-report", dataset, withheld: true } : report("b-report"));
+    }
     if (path === "/api/coverage/new-report/gaps") return Response.json(report("b-report"));
     if (path === "/api/coverage/b-report/gaps?offset=30") {
       gapPageReads.push(dataset);
-      return Response.json({ ...report("b-report"), gaps: [gap],
+      if (heldSelectedPage) return heldSelectedPage;
+      return Response.json({ ...report("b-report"), disclosure_basis: selectedBasis, gaps: [selectedPageGap],
         ...(foreignPage ? { dataset: "copied-profile", stale: true } : {}) });
     }
     if (path.endsWith("/studied")) return Response.json({ id: path.split("/")[3], studied: 0 });
     if (path === "/api/coverage") {
       scans.push(JSON.parse(request.body));
       return Response.json({ id: wrongScanReport ? "new-report" : "b-report" });
+    }
+    if (path === "/api/coverage/preview") {
+      previewReads.push(JSON.parse(request.body));
+      return Response.json({ error: "Fixture preview unavailable" }, { status: 400 });
     }
     if (path === "/api/coverage/save") {
       mutations.push(JSON.parse(request.body));
@@ -121,6 +136,11 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       return Response.json({ id: pending.report, command: body.command, cards: 1 });
     }
     throw new Error("Unexpected request: " + path);
+  });
+  const lichess = () => [...document.querySelectorAll("a")].find(link => link.textContent.trim() === "Open line in Lichess");
+  const visible = visible => act(async () => {
+    hidden = !visible;
+    document.dispatchEvent(new window.Event("visibilitychange"));
   });
   const button = title => [...document.querySelectorAll("button")].find(row => row.textContent.trim() === title);
   const click = title => act(async () => {
@@ -151,6 +171,67 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     await click("Retry loading repertoires");
     assert.match(document.querySelector("select").textContent, /Updated Italian/);
     assert.equal(values.get(journal + ":B"), draft);
+    assert.ok(lichess(), "the previously authorized later gap has a Lichess link");
+
+    const draftWithPgn = JSON.stringify({ ...JSON.parse(draft), pgn: "1. e4 c5 2. c3" });
+    const publishDraft = data => act(async () => {
+      values.set(journal + ":B", data);
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: journal + ":B" });
+      window.dispatchEvent(event);
+    });
+    await publishDraft(draftWithPgn);
+    assert.equal(document.querySelector("textarea")?.value, "1. e4 c5 2. c3");
+
+    let releaseBoardPage;
+    heldBoardPage = new Promise(resolve => { releaseBoardPage = resolve; });
+    await visible(false);
+    await visible(true);
+    assert.doesNotMatch(document.body.textContent, /31 gaps to cover/, "the old report is concealed while its return read is held");
+    assert.equal(Boolean(lichess()), false, "the old gap cannot export while refreshing");
+    assert.equal(values.get(journal + ":B"), draftWithPgn);
+    await act(async () => {
+      heldBoardPage = null;
+      boardPageUnavailable = true;
+      releaseBoardPage(Response.json({ error: "Coverage page temporarily unavailable" }, { status: 503 }));
+    });
+    await act(async () => new Promise(resolve => setTimeout(resolve, 350)));
+    assert.match(document.body.textContent, /Coverage page temporarily unavailable/);
+    assert.equal(Boolean(lichess()), false, "a failed refresh cannot restore the protected gap");
+    assert.equal(values.get(journal + ":B"), draftWithPgn);
+
+    await visible(false);
+    boardPageUnavailable = false;
+    let releaseSelectedPage;
+    heldSelectedPage = new Promise(resolve => { releaseSelectedPage = resolve; });
+    const readCount = gapPageReads.length;
+    await visible(true);
+    assert.match(document.body.textContent, /31 gaps to cover/, "the fresh first page is allowed");
+    assert.equal(gapPageReads.length, readCount + 1, "the selected gap still requires its addressed later page");
+    assert.equal(Boolean(lichess()), false, "the first page cannot authorize a selected gap from a later page");
+    assert.equal(document.querySelector("textarea"), null);
+    await act(async () => {
+      heldSelectedPage = null;
+      releaseSelectedPage(Response.json({ id: "b-report", dataset, withheld: true }));
+    });
+    assert.match(document.body.textContent, /Finish the active Study exercise before viewing these coverage gaps/);
+    assert.equal(Boolean(lichess()), false);
+    assert.equal(values.get(journal + ":B"), draftWithPgn);
+    await click("Reload gaps");
+    assert.ok(lichess(), "a subsequent authorized page restores the selected gap");
+    await click("Preview");
+    assert.equal(previewReads.at(-1)?.pgn, "1. e4 c5 2. c3", "the resumed report uses the exact unsaved PGN");
+    assert.equal(values.get(journal + ":B"), draftWithPgn);
+    await publishDraft(draft);
+    selectedBasis = "advanced-basis";
+    await click("Show more gaps");
+    assert.match(document.body.textContent, /Coverage changed while loading gaps/);
+    assert.doesNotMatch(document.body.textContent, /31 gaps to cover/, "an append from a different basis clears the previous pages");
+    assert.equal(Boolean(lichess()), false, "a previously authorized later gap cannot export after the basis changes");
+    assert.equal(values.get(journal + ":B"), draft);
+    selectedBasis = "current-basis";
+    await click("Reload gaps");
+
     wrongScanReport = true;
     await click("Scan repertoire");
     assert.equal(values.get(journal + ":B"), draft, "a wrong report ID cannot overwrite the current draft");

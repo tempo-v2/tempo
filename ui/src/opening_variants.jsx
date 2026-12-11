@@ -314,8 +314,12 @@ function evaluation(score) {
   return (score.white > 0 ? "+" : "") + (score.white / 100).toFixed(2);
 }
 
-export function VariantEditor({ override, gap, initial = "", disabled, dataset, save, saveBlocked, baseName, variantName }) {
-  const [pgn, setPgn] = useState(initial);
+export function VariantEditor({
+  override, gap, initial = "", editedPgn, onEditPgn, disabled, dataset, save, saveBlocked, baseName, variantName,
+}) {
+  const [localPgn, setLocalPgn] = useState(initial);
+  const pgn = editedPgn ?? localPgn;
+  const setPgn = onEditPgn ?? setLocalPgn;
   const [ply, setPly] = useState("");
   const [preview, setPreview] = useState(null);
   const [comparison, setComparison] = useState(null);

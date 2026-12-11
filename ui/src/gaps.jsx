@@ -158,7 +158,8 @@ function requireReportPage(page, id, dataset) {
     throw Object.assign(new Error("Finish the active Study exercise before viewing these coverage gaps."),
       { code: "opening_answer_withheld" });
   }
-  if (page?.id !== id || page.dataset !== dataset || !Array.isArray(page.gaps)) {
+  if (page?.id !== id || page.dataset !== dataset || !Array.isArray(page.gaps) ||
+      typeof page.disclosure_basis !== "string" || !page.disclosure_basis) {
     throw new Error("The gap page does not match this Coverage report.");
   }
   return page;
@@ -223,9 +224,8 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
     };
     const visibilityChanged = () => {
       if (document.hidden) {
-        cancelGapPages();
         scanOwner.current?.controller.abort();
-        clearPreview();
+        concealReport();
       }
     };
     document.addEventListener("visibilitychange", visibilityChanged);
@@ -253,13 +253,17 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
   useLayoutEffect(() => {
     onVariantSaved.current = accepted => {
       setReload(value => value + 1);
-      if (accepted) setVariantEditRevision(value => value + 1);
+      if (accepted) {
+        setVariantEditRevision(value => value + 1);
+        setVariantGapInput(null);
+      }
     };
     return () => { onVariantSaved.current = null; };
   }, [onVariantSaved]);
   const [loadedReport,setReport] = useState(null);
   const [reportDataset, setReportDataset] = useState(null);
   const [selectedGap, setSelectedGap] = useState(null);
+  const [variantGapInput, setVariantGapInput] = useState(null);
   const [summary, setSummary] = useState(null);
   const [summaryRetry, setSummaryRetry] = useState(0);
   const [preview,setPreview] = useState(null);
@@ -329,8 +333,9 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
     && (!loadedReport.scan.variant || (variantSave.dataset && reportDataset === variantSave.dataset)) ? loadedReport : null;
   const pendingSave = draft.pending;
   const gapIndex = pendingSave?.draft.gap ?? draft.index;
-  const gap = report?.gaps[gapIndex] ??
-    (selectedGap?.report === requestedReport && selectedGap?.index === gapIndex ? selectedGap?.gap : null);
+  const disclosureBasis = report?.disclosure_basis;
+  const gap = report?.gaps[gapIndex] ?? (disclosureBasis && selectedGap?.basis === disclosureBasis &&
+    selectedGap.report === requestedReport && selectedGap.index === gapIndex ? selectedGap.gap : null);
   const headingKey = report && repertoireKey({ id: report.scan.repertoire, color: report.scan.color });
   const pagedSelection = picker.rows.find(book => repertoireKey(book) === draft.book);
   const pagedHeading = picker.rows.find(book => repertoireKey(book) === headingKey);
@@ -403,7 +408,7 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
         }
       } catch (error) {
         if (!signal.aborted && reportOf(currentDraft()) === requestedReport) {
-          concealWithheldReport(error);
+          if (error.code === "opening_answer_withheld") concealReport();
           setError(error.message);
         }
       }
@@ -421,13 +426,15 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
       try {
         const page = await request.result;
         if (signal.aborted || request.signal.aborted || generation !== reportGeneration.current) return;
-        setReport(current => current?.id === requestedReport ? keepReportFreshness(current, page) : current);
+        if (!allowPage(page, disclosureBasis)) return;
+        setReport(current => current?.id === requestedReport && current.disclosure_basis === disclosureBasis
+          ? keepReportFreshness(current, page) : current);
         const gap = page.gaps[gapIndex - offset];
         if (!gap) throw new Error("The saved gap was unavailable.");
-        setSelectedGap({ report: requestedReport, index: gapIndex, gap });
+        setSelectedGap({ report: requestedReport, index: gapIndex, basis: disclosureBasis, gap });
       } catch (error) {
         if (!signal.aborted && !request.signal.aborted && generation === reportGeneration.current) {
-          concealWithheldReport(error);
+          if (error.code === "opening_answer_withheld") concealReport();
           setError(error.message);
         }
       } finally {
@@ -435,7 +442,7 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
         if (!signal.aborted) release();
       }
     });
-  }, [dataset, reload, requestedReport, reportView, gapIndex, needsGapPage]);
+  }, [dataset, reload, requestedReport, reportView, gapIndex, needsGapPage, disclosureBasis]);
   const reportId = report?.id;
   useEffect(() => {
     if (!reportId || report.scan.variant) return;
@@ -498,6 +505,7 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
       cancelGapPages();
       setAppendState(null);
       setSelectedGap(null);
+      setVariantGapInput(null);
       setReport(current => keepReportFreshness(next, current));
       setReportDataset(variantSave.dataset);
       clearPreview();
@@ -531,6 +539,7 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
     if (latest.report !== report.id || latest.pending || latest.applyCommand ||
         latest.saveAcknowledgement?.report === report.id || latest.savedReport === report.id) return;
     if (latest.index !== index) {
+      setVariantGapInput(null);
       clearPreview();
       update({index,pgn:"",stagedReply:null,replacements:noReplacements});
     }
@@ -718,15 +727,22 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
   const replacements = draft.replacements ?? noReplacements;
   const hasReplacements = Object.keys(replacements).length > 0;
 
-  function concealWithheldReport(error) {
-    if (error.code !== "opening_answer_withheld") return;
+  function concealReport() {
     reportGeneration.current++;
     cancelGapPages();
+    setAppendState(null);
     setReport(null);
     setSelectedGap(null);
     setRequestedReview(null);
     setSummary(null);
     clearPreview();
+  }
+
+  function allowPage(page, basis) {
+    if (page.disclosure_basis === basis) return true;
+    concealReport();
+    setError("Coverage changed while loading gaps. Reload gaps to continue.");
+    return false;
   }
 
   function clearPreview() {
@@ -803,12 +819,18 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
     try {
       const page = await request.result;
       if (!mounted.current || request.signal.aborted || generation !== reportGeneration.current || viewIdentity(currentDraft()) !== view) return;
-      setReport(current => current?.id === id && current.gaps.length === offset
+      if (!allowPage(page, disclosureBasis)) return;
+      setReport(current => current?.id === id && current.gaps.length === offset && current.disclosure_basis === disclosureBasis
         ? { ...keepReportFreshness(current, page), gaps: [...current.gaps, ...page.gaps] }
         : current);
     } catch (failure) {
       if (mounted.current && !request.signal.aborted && generation === reportGeneration.current && viewIdentity(currentDraft()) === view) {
-        setAppendState({ view, offset, error: failure.message });
+        if (failure.code === "opening_answer_withheld") {
+          concealReport();
+          setError(failure.message);
+        } else {
+          setAppendState({ view, offset, error: failure.message });
+        }
       }
     } finally {
       request.release();
@@ -908,6 +930,8 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
         {selectedId === report.scan.variant && book?.id === report.scan.repertoire && book?.color === report.scan.color
           ? <VariantEditor key={report.id + ":" + gapIndex} gap={{report:report.id,gap:gapIndex}}
             initial={lead(report,gap).pgn.replace(/\*\s*$/, "").trimEnd()} disabled={report.stale} saveBlocked={variantSaveBlocked}
+            editedPgn={variantGapInput?.report === report.id && variantGapInput.index === gapIndex ? variantGapInput.pgn : undefined}
+            onEditPgn={pgn => setVariantGapInput({ report: report.id, index: gapIndex, pgn })}
             baseName={reportBook?.example_line ?? "base repertoire"} variantName={report.variant_name ?? "variant"}
             dataset={variantSave.dataset} save={variantSave.save} />
           : <p role="status">Select this variant to edit the gap.</p>}
