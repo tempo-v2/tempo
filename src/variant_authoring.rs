@@ -7,7 +7,7 @@ use crate::{
         prepare_line, resolve,
     },
     optional_read::{self, Reader, Unavailable},
-    study_card_actions::{OpeningAnswerWithheld, withheld_opening_positions},
+    study_disclosure::{OpeningAnswerWithheld, withheld_opening_positions},
 };
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;

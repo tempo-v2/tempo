@@ -1324,7 +1324,7 @@ impl OpeningBrowser {
                 if !input.matches_dataset(&tx)? {
                     return Ok(crate::opening_browser::View::OtherDataset);
                 }
-                let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 crate::opening_browser::read(&tx, input, &withheld, stopped)
             },
         )
@@ -1342,7 +1342,7 @@ impl OpeningBrowser {
                 if !input.matches_dataset(&tx)? {
                     return Ok(crate::opening_browser::Anchor::OtherDataset);
                 }
-                let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 crate::opening_browser::anchor(&tx, input, &withheld, stopped)
             },
         )
@@ -1363,7 +1363,7 @@ impl OpeningBrowser {
                 if !input.matches_dataset(&tx)? {
                     return Ok(crate::opening_browser::ConflictView::OtherDataset);
                 }
-                let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 crate::opening_browser::conflict(&tx, input, &withheld, stopped)
             },
         )
@@ -1937,7 +1937,7 @@ operation_state!(CoverageGaps { database: PathBuf });
 
 impl CoverageGaps {
     pub(super) async fn call(self, id: String, page: crate::coverage::Page) -> ViewResult {
-        crate::coverage::gaps(self.database, id, page, crate::study_card_actions::withheld_opening_positions).await
+        crate::coverage::gaps(self.database, id, page, crate::study_disclosure::withheld_opening_positions).await
     }
 }
 owned_operation!(CoverageStudied { database: PathBuf }, crate::coverage::studied, (id: String) -> ViewResult);
@@ -1968,7 +1968,7 @@ operation_state!(ReviewGap { database: PathBuf, opening_engine: Option<opening_e
 
 impl ReviewGap {
     pub(super) async fn call(self, address: crate::coverage::review::Address) -> Result<Json<crate::coverage::review::Reply>, ApiError> {
-        crate::coverage::review::review(self.database, self.opening_engine, address, crate::study_card_actions::withheld_opening_positions).await
+        crate::coverage::review::review(self.database, self.opening_engine, address, crate::study_disclosure::withheld_opening_positions).await
     }
 }
 operation_state!(PreviewGapEdit { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> });
@@ -1976,7 +1976,7 @@ operation_state!(PreviewGapEdit { database: PathBuf, content_preparation: Arc<Se
 impl PreviewGapEdit {
     pub(super) async fn call(self, input: crate::gap_edit::Preview) -> ApiResult {
         crate::gap_edit::preview(self.database, self.content_preparation, self.shutdown, input,
-            crate::study_card_actions::withheld_opening_positions).await
+            crate::study_disclosure::withheld_opening_positions).await
     }
 }
 operation_state!(ReplaceGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> });
@@ -1984,7 +1984,7 @@ operation_state!(ReplaceGap { database: PathBuf, writer: writer::Writer, content
 impl ReplaceGap {
     pub(super) async fn call(self, input: crate::gap_edit::Replace) -> ApiResult {
         crate::gap_edit::replace(self.database, self.writer, self.content_preparation, input,
-            crate::study_card_actions::withheld_opening_positions).await
+            crate::study_disclosure::withheld_opening_positions).await
     }
 }
 operation_state!(CorrectGap { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> });
@@ -1992,7 +1992,7 @@ operation_state!(CorrectGap { database: PathBuf, content_preparation: Arc<Semaph
 impl CorrectGap {
     pub(super) async fn call(self, input: crate::gap_edit::Correct) -> ApiResult {
         crate::gap_edit::correct(self.database, self.content_preparation, self.shutdown, input,
-            crate::study_card_actions::withheld_opening_positions).await
+            crate::study_disclosure::withheld_opening_positions).await
     }
 }
 operation_state!(SaveGap { database: PathBuf, writer: writer::Writer, content_preparation: Arc<Semaphore> });
@@ -2000,7 +2000,7 @@ operation_state!(SaveGap { database: PathBuf, writer: writer::Writer, content_pr
 impl SaveGap {
     pub(super) async fn call(self, input: crate::gap_edit::Save) -> ApiResult {
         crate::gap_edit::save(self.database, self.writer, self.content_preparation, input,
-            crate::study_card_actions::withheld_opening_positions).await
+            crate::study_disclosure::withheld_opening_positions).await
     }
 }
 owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> crate::ViewResult);
@@ -2032,7 +2032,7 @@ pub(crate) async fn read_similar_openings(
             if !request.matches_dataset(&tx)? {
                 return Ok(BrowseReply::Unavailable { status: BrowseStatus::DatasetChanged });
             }
-            let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
+            let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
             request.read(&tx, &withheld, stopped)
         },
     ).await.map(json_view).map_err(ApiError)
@@ -2058,7 +2058,7 @@ impl OpeningPositionReply {
                 if db::dataset(&tx)? != request.dataset {
                     return Ok(PositionReply::DatasetChanged);
                 }
-                let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
                 request.read(&tx, &withheld)
             },
         ).await.map(json_view).map_err(ApiError)
@@ -2075,7 +2075,7 @@ pub(crate) async fn compare_published_replies(
     input: crate::repertoire_consistency::CompareTargets,
 ) -> ViewResult {
     crate::repertoire_consistency::compare_addressed(database, engine, move |db| {
-        input.resolve(db, &crate::study_card_actions::withheld_opening_positions(db)?)
+        input.resolve(db, &crate::study_disclosure::withheld_opening_positions(db)?)
     }).await
 }
 

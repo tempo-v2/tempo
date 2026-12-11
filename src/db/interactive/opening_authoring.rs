@@ -182,8 +182,8 @@ pub(crate) fn apply_in_destination(
         return Ok(receipt);
     }
     if let Some(positions) = online_positions {
-        let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
-        crate::study_card_actions::check_opening_positions(positions, &withheld)?;
+        let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+        crate::study_disclosure::check_opening_positions(positions, &withheld)?;
     }
     let repertoire = match (destination, source) {
         (Some(OpeningDestination::Existing { repertoire_id }), None) => {

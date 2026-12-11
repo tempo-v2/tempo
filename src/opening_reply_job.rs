@@ -8,7 +8,7 @@ use crate::{
     opening_replacement,
     opening_reply_edit::{RemovalSelection, RemoveReply, ReplaceReply, ReplyEditPlan, ReplySelection},
     queue_store,
-    study_card_actions::{OpeningAnswerWithheld, withheld_opening_positions},
+    study_disclosure::{OpeningAnswerWithheld, withheld_opening_positions},
     study_marks,
     writer::Writer,
 };

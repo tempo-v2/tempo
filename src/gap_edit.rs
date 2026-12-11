@@ -27,7 +27,7 @@ impl Disclosure {
     fn position(&mut self, position: String) -> Result<()> {
         ensure!(
             !self.withheld.contains(&position),
-            crate::study_card_actions::OpeningAnswerWithheld,
+            crate::study_disclosure::OpeningAnswerWithheld,
         );
         self.exposed.insert(position);
         Ok(())
@@ -57,7 +57,7 @@ impl Disclosure {
     fn recheck(&self, current: &[String]) -> Result<()> {
         ensure!(
             !current.iter().any(|position| self.exposed.contains(position)),
-            crate::study_card_actions::OpeningAnswerWithheld,
+            crate::study_disclosure::OpeningAnswerWithheld,
         );
         Ok(())
     }
@@ -1267,13 +1267,13 @@ mod tests {
             let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
             let deliver = || save(path.clone(), writer.clone(), slots.clone(), Save {
                 draft: draft.clone(), dataset: Some(dataset.clone()), command: command.clone(),
-            }, crate::study_card_actions::withheld_opening_positions);
+            }, crate::study_disclosure::withheld_opening_positions);
             let protected = chess::Route {
                 fen: chess::fen(&chess::board_at(&route, 2)?),
                 moves: vec![route.moves[2].clone()],
             };
             let refusal = protect_at_writer_claim(&writer, protected.clone(), batched, deliver()).await?;
-            assert!(matches!(refusal, Err(error) if error.0.is::<crate::study_card_actions::OpeningAnswerWithheld>()),
+            assert!(matches!(refusal, Err(error) if error.0.is::<crate::study_disclosure::OpeningAnswerWithheld>()),
                 "the queued save must not publish its first effect during blind Study; batched={batched}");
             let db = Database::read(&path)?;
             assert_eq!(coverage::revision(&db, &repertoire)?, before);
@@ -1646,13 +1646,13 @@ mod tests {
             State(axum::extract::FromRef::from_ref(&app)),
             Json(request(confirmed.clone())),
         )).await?;
-        assert!(matches!(race, Err(error) if error.0.is::<crate::study_card_actions::OpeningAnswerWithheld>()),
+        assert!(matches!(race, Err(error) if error.0.is::<crate::study_disclosure::OpeningAnswerWithheld>()),
             "the writer must recheck a newly protected sibling route before replacement");
         let refused = crate::http_analysis::replace_gap(
             State(axum::extract::FromRef::from_ref(&app)),
             Json(request(confirmed.clone())),
         ).await;
-        assert!(matches!(refused, Err(error) if error.0.is::<crate::study_card_actions::OpeningAnswerWithheld>()),
+        assert!(matches!(refused, Err(error) if error.0.is::<crate::study_disclosure::OpeningAnswerWithheld>()),
             "preparation must withhold an impacted branch beyond the selected conflict route");
         let snapshot = Database::read(&database)?;
         assert_eq!(coverage::revision(&snapshot, &repertoire)?, before);

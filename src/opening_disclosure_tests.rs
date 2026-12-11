@@ -138,13 +138,13 @@ async fn library_page_and_additive_save_withhold_active_opening_reply() -> Resul
         assert_eq!(send(&during_lead_in).await?, held_page);
         assert_eq!(send(&replay).await?, accepted);
         assert_eq!(counts()?, before);
-        let retained = study_card_actions::withheld_opening_positions(&fixture)?;
+        let retained = study_disclosure::withheld_opening_positions(&fixture)?;
 
         let opposite_reply = ["e2e4", "c7c5", "g1f3", "d7d6", "d2d4"];
         let independent = send(&request(5, "Another continuation", &opposite_reply)).await?;
         assert_eq!(independent.0, StatusCode::OK, "{independent:?}");
         assert_eq!(counts()?, (before.0 + 1, before.1 + 1));
-        assert_eq!(study_card_actions::withheld_opening_positions(&fixture)?, retained);
+        assert_eq!(study_disclosure::withheld_opening_positions(&fixture)?, retained);
         Ok(())
     }.await;
     server.abort();
@@ -205,7 +205,7 @@ async fn direct_route_edit_withholds_guesses_and_replays_accepted_receipts() -> 
         let revision = accepted.1["revision"].as_i64().unwrap();
         let mut fixture = Database::open(&database)?;
         issue_blind_reply(&mut fixture)?;
-        let disclosure = study_card_actions::withheld_opening_positions(&fixture)?;
+        let disclosure = study_disclosure::withheld_opening_positions(&fixture)?;
         let receipts = || {
             fixture.query_row("SELECT count(*) FROM gap_save_receipt", [], |row| {
                 row.get::<_, i64>(0)
@@ -237,7 +237,7 @@ async fn direct_route_edit_withholds_guesses_and_replays_accepted_receipts() -> 
         assert_eq!(post(&other_request).await?.0, StatusCode::OK);
         assert_eq!(receipts()?, before + 1);
         assert_eq!(
-            study_card_actions::withheld_opening_positions(&fixture)?,
+            study_disclosure::withheld_opening_positions(&fixture)?,
             disclosure
         );
         Ok(())
@@ -274,7 +274,7 @@ fn direct_route_edit_rechecks_disclosure_after_preparation() -> Result<()> {
     let failure = opening_edit::apply(&mut db, prepared)
         .expect_err("a newly protected route must never commit");
     assert!(
-        failure.is::<study_card_actions::OpeningAnswerWithheld>(),
+        failure.is::<study_disclosure::OpeningAnswerWithheld>(),
         "{failure:#}"
     );
     assert_eq!(db.total_changes(), before);

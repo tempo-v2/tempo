@@ -39,7 +39,7 @@ impl RepertoireLines {
             move |db, stopped| {
                 let snapshot = db.transaction()?;
                 db::check_dataset(&snapshot, &dataset)?;
-                let withheld = crate::study_card_actions::withheld_opening_positions(&snapshot)?;
+                let withheld = crate::study_disclosure::withheld_opening_positions(&snapshot)?;
                 let check = || {
                     anyhow::ensure!(!stopped(), optional_read::Unavailable);
                     Ok(())
@@ -54,14 +54,14 @@ impl RepertoireLines {
                             Some(route) => !check_route(&route)?,
                             None => false,
                         },
-                        crate::study_card_actions::OpeningAnswerWithheld
+                        crate::study_disclosure::OpeningAnswerWithheld
                     );
                 }
                 let page = catalog::repertoire_lines(&snapshot, &id, &color, &after)?;
                 for line in &page {
                     anyhow::ensure!(
                         !check_route(&line.route)?,
-                        crate::study_card_actions::OpeningAnswerWithheld
+                        crate::study_disclosure::OpeningAnswerWithheld
                     );
                 }
                 Ok(page)

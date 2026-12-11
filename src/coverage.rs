@@ -855,7 +855,7 @@ mod tests {
             matching["pgn"] = json!("1. e4 c5 2. Nf3 Nc6 3. Nc3");
             let blocked = request("preview", Some(draft.clone())).await?;
             assert!(!blocked.0.is_success());
-            assert_eq!(blocked.1["error"], crate::study_card_actions::OpeningAnswerWithheld.to_string());
+            assert_eq!(blocked.1["error"], crate::study_disclosure::OpeningAnswerWithheld.to_string());
             assert_eq!(request("preview", Some(matching)).await?, blocked);
             assert_eq!(request("correct", Some(correction)).await?, blocked);
             assert_eq!(request("gaps/review", Some(inspect(&unrelated))).await?.1["san"], "d4");

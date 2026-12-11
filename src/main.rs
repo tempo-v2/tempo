@@ -72,6 +72,7 @@ mod review;
 mod scanner;
 mod study;
 mod study_card_actions;
+mod study_disclosure;
 mod study_store;
 mod tactic_audit;
 mod tactic_capture;
@@ -494,7 +495,7 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
-        if self.0.is::<study_card_actions::OpeningAnswerWithheld>() {
+        if self.0.is::<study_disclosure::OpeningAnswerWithheld>() {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({"code":"opening_answer_withheld","error":self.0.to_string()})),
@@ -6327,7 +6328,7 @@ mod preview_tests {
         }))?;
         let delivery = tokio::spawn(gap_edit::preview(
             database.clone(), app.test_content_slots(), shutdown.clone(), request,
-            study_card_actions::withheld_opening_positions,
+            study_disclosure::withheld_opening_positions,
         ));
         tokio::time::timeout(Duration::from_secs(2), preparing).await??;
         shutdown.send_replace(true);
