@@ -97,7 +97,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       }
       return Response.json([{ id: "italian", color: "white", example_line: repertoireName }]);
     }
-    if (path === "/api/coverage/variants/italian/white") {
+    if (path === "/api/coverage/variants/italian/white?dataset=" + dataset) {
       return Response.json({ dataset, variants: [{ id: "linked", name: "Linked repertoire" }] });
     }
     if (path === "/api/coverage/variants/preview") {

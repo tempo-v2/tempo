@@ -206,10 +206,11 @@ export function useVariantChoices(book, dataset) {
     return visibleRead(async signal => {
       const revision = epoch.current;
       try {
-        const path = "coverage/variants/" + encodeURIComponent(book.id) + "/" + book.color;
+        const query = new URLSearchParams({ dataset });
+        const path = "coverage/variants/" + encodeURIComponent(book.id) + "/" + book.color + "?" + query;
         const reply = await readViewWithRetry(path, signal);
         if (reply?.dataset !== dataset) {
-          throw Object.assign(new Error("Coverage variants no longer match this dataset."), { code: "stale_dataset" });
+          throw Object.assign(new Error("Coverage variants no longer match this dataset."), { code: "variant_dataset_changed" });
         }
         if (!Array.isArray(reply.variants)
             || reply.variants.some(row => typeof row?.id !== "string" || !row.id || typeof row.name !== "string")) {
@@ -221,7 +222,7 @@ export function useVariantChoices(book, dataset) {
       } catch (error) {
         if (!signal.aborted && revision === epoch.current) {
           setListing(prior => {
-            const keep = prior?.scope === scope && error.code !== "stale_dataset";
+            const keep = prior?.scope === scope && error.code !== "variant_dataset_changed";
             return { scope, rows: keep ? prior.rows : [], confirmed: keep && prior.confirmed, error: error.message };
           });
         }
@@ -500,7 +501,8 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
     return visibleRead(async signal => {
       clearView();
       try {
-        const result = await readView("coverage/variants/" + encodeURIComponent(address.variant), signal);
+        const query = new URLSearchParams({ dataset });
+        const result = await readView("coverage/variants/" + encodeURIComponent(address.variant) + "?" + query, signal);
         if (result?.dataset !== dataset || !Array.isArray(result.replacements)
             || result.replacements.some(row => typeof row?.position !== "string" || !row.position || typeof row.movement !== "string"
               || !/^[a-h][1-8][a-h][1-8][nbrq]?$/.test(row.alternate ?? ""))) {

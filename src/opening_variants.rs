@@ -12,6 +12,19 @@ use std::{
 const LINE_LIMIT: usize = 100;
 pub(crate) const PLY_LIMIT: usize = 200;
 
+#[derive(Deserialize)]
+pub struct ListQuery {
+    dataset: String,
+}
+
+impl ListQuery {
+    pub(crate) fn check_dataset(&self, db: &Connection) -> Result<String> {
+        let dataset = crate::db::dataset(db)?;
+        ensure!(dataset == self.dataset, DatasetChanged);
+        Ok(dataset)
+    }
+}
+
 #[derive(Serialize)]
 pub struct Variant {
     pub id: String,
@@ -777,13 +790,18 @@ pub async fn create(writer: crate::writer::Writer, input: Create) -> crate::ApiR
     }).await.map(axum::Json).map_err(crate::ApiError)
 }
 
-pub async fn load(database: std::path::PathBuf, base: String, color: String) -> crate::ViewResult {
+pub async fn load(
+    database: std::path::PathBuf,
+    base: String,
+    color: String,
+    query: ListQuery,
+) -> crate::ViewResult {
     crate::optional_read::read(
         crate::optional_read::Reader::VariantList,
         database,
         move |db| {
             let tx = db.transaction()?;
-            let dataset = crate::db::dataset(&tx)?;
+            let dataset = query.check_dataset(&tx)?;
             Ok(serde_json::json!({"dataset":dataset,"variants":list(&tx,&base,&color)?}))
         },
     )

@@ -176,15 +176,17 @@ pub(super) async fn save_variant(
 pub(super) async fn list_variants(
     State(app): State<application::ListOpeningVariants>,
     Path((base, color)): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<crate::opening_variants::ListQuery>,
 ) -> ViewResult {
-    app.call(base, color).await
+    app.call(base, color, query).await
 }
 
 pub(super) async fn list_variant_replacements(
     State(app): State<application::ListVariantReplacements>,
     Path(variant): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<crate::opening_variants::ListQuery>,
 ) -> ViewResult {
-    app.call(variant).await
+    app.call(variant, query).await
 }
 
 pub(super) async fn opening_book(

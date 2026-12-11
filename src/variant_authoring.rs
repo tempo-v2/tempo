@@ -154,10 +154,14 @@ fn check_disclosure(db: &Connection, addressed: &BTreeSet<String>) -> Result<()>
     Ok(())
 }
 
-pub async fn list_replacements(database: std::path::PathBuf, variant: String) -> crate::ViewResult {
+pub async fn list_replacements(
+    database: std::path::PathBuf,
+    variant: String,
+    query: opening_variants::ListQuery,
+) -> crate::ViewResult {
     optional_read::read_until(Reader::VariantReplacements, database, move |db, stopped| {
         let tx = db.transaction()?;
-        let dataset = crate::db::dataset(&tx)?;
+        let dataset = query.check_dataset(&tx)?;
         let withheld = withheld_opening_positions(&tx)?;
         let (rows, hidden) = opening_variants::replacement_page(&tx, &variant, &withheld, stopped)?;
         Ok(serde_json::json!({"dataset":dataset,"replacements":rows,"withheld":hidden}))
@@ -793,6 +797,39 @@ mod tests {
                     .json(&body).send().await?;
                 Ok((response.status(), response.json().await?))
             };
+            let old_profile = Database::init(&root.path().join("previous-profile.sqlite"))?;
+            let old_dataset = crate::db::dataset(&old_profile)?;
+            assert_eq!(catalog::save_opening(&old_profile, &catalog::OpeningInput {
+                name: "Queen's Gambit".into(), color: "white".into(), start_at: 0,
+                route: route("1. d4 d5 2. c4 e6 3. Nc3")?,
+            }, None)?, base);
+            old_profile.execute("INSERT INTO opening_variant(id,base,color,name) VALUES(?1,?2,'white','Earlier profile')",
+                (variant, &base))?;
+            let list_url = format!("http://127.0.0.1:{port}/api/coverage/variants/{variant}");
+            let missing = http.get(&list_url).send().await?;
+            assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+            let crossed = http.get(&list_url).query(&[("dataset", &old_dataset)]).send().await?;
+            assert_eq!(crossed.status(), StatusCode::CONFLICT, "a request from the old profile cannot read the active profile's replacement routes");
+            let crossed = crossed.json::<Value>().await?;
+            assert_eq!(crossed["code"], "variant_dataset_changed");
+            assert!(crossed.get("replacements").is_none());
+            let catalog_url = format!("http://127.0.0.1:{port}/api/coverage/variants/{base}/white");
+            assert_eq!(http.get(&catalog_url).send().await?.status(), StatusCode::BAD_REQUEST);
+            let crossed_catalog = http.get(&catalog_url).query(&[("dataset", &old_dataset)]).send().await?;
+            assert_eq!(crossed_catalog.status(), StatusCode::CONFLICT, "a request from the old profile cannot read the active profile's variant names");
+            let crossed_catalog = crossed_catalog.json::<Value>().await?;
+            assert_eq!(crossed_catalog["code"], "variant_dataset_changed");
+            assert!(crossed_catalog.get("variants").is_none());
+            let visible_catalog = http.get(&catalog_url).query(&[("dataset", &dataset)]).send().await?
+                .error_for_status()?.json::<Value>().await?;
+            assert_eq!(visible_catalog["dataset"], dataset);
+            assert_eq!(visible_catalog["variants"][0]["name"], "Fixture");
+            let visible = http.get(&list_url).query(&[("dataset", &dataset)]).send().await?
+                .error_for_status()?.json::<Value>().await?;
+            assert_eq!(visible["dataset"], dataset);
+            assert_eq!(visible["replacements"].as_array().unwrap().len(), 2);
+            assert!(visible["replacements"].as_array().unwrap().iter().any(|row| row["alternate"] == "g1f3"));
+
             let mut foreign = json!({"address":{"kind":"override","base":base,"color":"white","variant":variant,"ply":4},
                 "pgn":"1. d4 d5 2. c4 e6 3. Nf3"});
             let missing = http.post(format!("http://127.0.0.1:{port}/api/coverage/variants/preview"))
@@ -926,7 +963,7 @@ mod tests {
             );
             let browse = |address: String| {
                 http.get(format!("http://127.0.0.1:{port}/api/coverage/variants/{address}"))
-                    .send()
+                    .query(&[("dataset", &dataset)]).send()
             };
             let (preview, variants, replacements) = tokio::try_join!(
                 post("/preview", draft.clone()),
@@ -1037,7 +1074,7 @@ mod tests {
             let wrong_compare = http.post(format!("http://127.0.0.1:{other_port}/api/coverage/variants/compare"))
                 .json(&command).send().await;
             let other_variants = http.get(format!("http://127.0.0.1:{other_port}/api/coverage/variants/{base}/white"))
-                .send().await;
+                .query(&[("dataset", &other_dataset)]).send().await;
             other_server.abort();
             other_engine.abort();
             let other_variants = other_variants?.error_for_status()?.json::<Value>().await?;
@@ -1204,8 +1241,7 @@ mod tests {
                 &chess::position_id(&chess::board_at(&chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6")?.main, 4)?),
             )?.unwrap();
             assert_eq!(italian.movement, "f1c4");
-            let replacements = http.get(format!("http://127.0.0.1:{port}/api/coverage/variants/{id}"))
-                .send().await?.error_for_status()?.json::<Value>().await?;
+            let replacements = browse(id.to_owned()).await?.error_for_status()?.json::<Value>().await?;
             let row = &replacements["replacements"][0];
             assert_eq!(row["movement"], "Bb5");
             assert_eq!(row["alternate"], "f1b5");

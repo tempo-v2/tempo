@@ -408,7 +408,7 @@ test("saved replacement listing offers explicit retry after temporary unavailabi
   const root = createRoot(document.querySelector("main"));
   let reads = 0;
   t.mock.method(globalThis, "fetch", async (path, request) => {
-    assert.equal(path, "/api/coverage/variants/ruy");
+    assert.equal(path, "/api/coverage/variants/ruy?dataset=A");
     assert.equal(request.method, undefined);
     if (++reads === 1) return Response.json({ error: "Temporarily unavailable" }, { status: 503 });
     return Response.json({ dataset: "A", withheld: true, replacements: [
@@ -451,7 +451,10 @@ test("variant Create binds the active dataset and ignores late acceptance after 
   let release;
   const held = new Promise(resolve => { release = resolve; });
   t.mock.method(globalThis, "fetch", async (path, request) => {
-    if (request.method !== "POST") return Response.json({ dataset: activeDataset, variants: [] });
+    if (request.method !== "POST") {
+      assert.equal(path, "/api/coverage/variants/same-base/white?dataset=" + activeDataset);
+      return Response.json({ dataset: activeDataset, variants: [] });
+    }
     assert.equal(path, "/api/coverage/variants");
     sent.push(JSON.parse(request.body));
     if (sent.length === 1) return Response.json({ code: "variant_dataset_changed" }, { status: 409 });
@@ -558,10 +561,10 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
           { id: "italian", color: "white", example_line: "Italian", name_revision: 1 },
           { id: "french", color: "white", example_line: "French", name_revision: 1 },
         ]);
-      case "/api/coverage/variants/italian/white": return Response.json({ dataset: "A", variants: [{ id: "ruy", name: "Ruy" }] });
-      case "/api/coverage/variants/french/white":
+      case "/api/coverage/variants/italian/white?dataset=A": return Response.json({ dataset: "A", variants: [{ id: "ruy", name: "Ruy" }] });
+      case "/api/coverage/variants/french/white?dataset=A":
         return Response.json({ dataset: "A", variants: [{ id: "french-variant", name: "French variant" }] });
-      case "/api/coverage/variants/french-variant":
+      case "/api/coverage/variants/french-variant?dataset=A":
         return Response.json({ dataset: "A", replacements: [{ position: "pos", movement: "e4", alternate: "e2e4", route: { moves: [] }, ply: 0 }] });
       case "/api/coverage/variant-report/gaps": return Response.json(report("variant-report", "italian", "ruy"));
       case "/api/coverage/base-report/gaps": return Response.json(report("base-report", "french", null));
@@ -654,8 +657,8 @@ test("variant removal confirmation stays pinned to the displayed move across dat
   const saves = [];
   t.mock.method(globalThis, "fetch", async (path, request) => {
     if (request.method !== "POST") {
-      assert.equal(path, "/api/coverage/variants/same-id");
       reads++;
+      assert.equal(path, "/api/coverage/variants/same-id?dataset=" + (reads === 1 ? "A" : "B"));
       if (reads === 1) return Response.json({ dataset: "A", replacements: [a] });
       if (reads === 2) return held;
       return Response.json({ dataset: "B", replacements: [b] });
@@ -745,7 +748,7 @@ test("mounted Coverage uses a base scan until a variant selection is confirmed f
       case "/api/openings/repertoires?dataset=" + dataset: return Response.json([
         { id: "same-book", color: "white", example_line: "Italian", name_revision: 1 },
       ]);
-      case "/api/coverage/variants/same-book/white": {
+      case "/api/coverage/variants/same-book/white?dataset=" + dataset: {
         if (failActiveVariant && dataset === "A") {
           return Response.json({ error: "List unavailable" }, { status: 503 });
         }

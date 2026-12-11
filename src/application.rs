@@ -1928,8 +1928,8 @@ impl StudyPuzzleMove {
     }
 }
 
-owned_operation!(ListVariantReplacements { database: PathBuf }, crate::variant_authoring::list_replacements, (variant: String) -> ViewResult);
-owned_operation!(ListOpeningVariants { database: PathBuf }, crate::opening_variants::load, (base: String, color: String) -> ViewResult);
+owned_operation!(ListVariantReplacements { database: PathBuf }, crate::variant_authoring::list_replacements, (variant: String, query: crate::opening_variants::ListQuery) -> ViewResult);
+owned_operation!(ListOpeningVariants { database: PathBuf }, crate::opening_variants::load, (base: String, color: String, query: crate::opening_variants::ListQuery) -> ViewResult);
 owned_operation!(CreateOpeningVariant { writer: writer::Writer }, crate::opening_variants::create, (input: crate::opening_variants::Create) -> ApiResult);
 owned_operation!(PreviewVariantEdit { database: PathBuf }, crate::variant_authoring::preview, (input: crate::variant_authoring::Preview) -> ApiResult);
 owned_operation!(CompareVariantEdit { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> }, crate::variant_authoring::compare, (input: crate::variant_authoring::Compare) -> ApiResult);
