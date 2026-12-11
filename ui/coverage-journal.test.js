@@ -100,6 +100,9 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     if (path === "/api/coverage/variants/italian/white?dataset=" + dataset) {
       return Response.json({ dataset, variants: [{ id: "linked", name: "Linked repertoire" }] });
     }
+    if (path === "/api/coverage/variants/linked?dataset=" + dataset) {
+      return Response.json({ dataset, replacements: [] });
+    }
     if (path === "/api/coverage/variants/preview") {
       const body = JSON.parse(request.body);
       variantPreviewReads.push(body);
@@ -529,8 +532,87 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     await click("Preview");
     assert.equal(variantPreviewReads.at(-1)?.pgn, retainedVariantInput, "the other report cannot clear the original draft");
 
+    await act(async () => root.render(createElement(Notifications, null, createElement(Gaps, { key: "override-draft" }))));
+    await click("Edit variant");
+    const overrideForm = () => [...document.querySelectorAll("fieldset")]
+      .find(node => node.querySelector("legend")?.textContent === "Add a replacement move");
+    const overrideText = () => overrideForm().querySelector("textarea");
+    const overrideValue = () => overrideText().value || overrideText().defaultValue;
+    const overridePly = () => overrideForm().querySelector("select");
+    async function typeOverride(pgn, ply) {
+      await act(async () => {
+        overrideText().value = pgn;
+        overrideText().dispatchEvent(new window.Event("input", { bubbles: true }));
+      });
+      await act(async () => {
+        overridePly().querySelector(`option[value="${ply}"]`).selected = true;
+        overridePly().dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+    }
+    async function clickOverride(label) {
+      await act(async () => {
+        const control = [...overrideForm().querySelectorAll("button")].find(node => node.textContent === label);
+        assert.ok(control && !control.disabled, label);
+        control.click();
+      });
+    }
+    const draftOverride = "1. e4 e5 2. c3";
+    await typeOverride(draftOverride, "2");
+    await clickOverride("Preview");
+    assert.deepEqual(variantPreviewReads.at(-1), { dataset: "B", pgn: draftOverride,
+      address: { kind: "override", base: "italian", color: "white", variant: "linked", ply: 2 } });
 
+    await act(async () => {
+      const prior = JSON.parse(values.get(linkedAcceptedKey));
+      values.set(linkedAcceptedKey, JSON.stringify({ ...prior, command: "peer-independent-save",
+        address: { kind: "gap", report: "unrelated", gap: 7 } }));
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: linkedAcceptedKey });
+      window.dispatchEvent(event);
+    });
+    assert.equal(overrideValue(), draftOverride, "a peer receipt retires only the override preview");
+    assert.equal(overridePly().value, "2");
+    assert.doesNotMatch(overrideForm().textContent, /Save to Linked repertoire/);
+    await visible(false);
+    assert.equal(overrideForm(), undefined, "hidden context conceals the editor");
+    await visible(true);
+    await click("Edit variant");
+    assert.equal(overrideValue(), draftOverride, "the addressed draft survives hide and reauthorization");
+    assert.equal(overridePly().value, "2");
+    assert.equal(button("Scan repertoire").disabled, false, "override inputs do not block a Coverage scan");
 
+    await clickOverride("Preview");
+    heldVariantSave = new Promise(resolve => { releaseVariantSave = resolve; });
+    await clickOverride("Save to Linked repertoire");
+    const savedOverride = variantSaveWrites.at(-1);
+    const newerOverride = "1. d4 d5 2. c4";
+    await typeOverride(newerOverride, "0");
+    await act(async () => {
+      releaseVariantSave(Response.json({ address: savedOverride.draft.address, dataset, command: savedOverride.command,
+        draft: "linked-draft", destination: "variant" }));
+      heldVariantSave = null;
+    });
+    assert.equal(overrideValue(), newerOverride, "a matching receipt cannot clear newer Override PGN");
+    assert.equal(overridePly().value, "0", "a matching receipt cannot clear a newer authored ply");
+
+    await clickOverride("Preview");
+    let releaseHiddenOverride;
+    heldVariantSave = new Promise(resolve => { releaseHiddenOverride = resolve; });
+    await clickOverride("Save to Linked repertoire");
+    const hiddenOverride = variantSaveWrites.at(-1);
+    assert.equal(hiddenOverride.draft.pgn, newerOverride);
+    assert.equal(hiddenOverride.draft.address.ply, 0);
+    await visible(false);
+    await act(async () => {
+      releaseHiddenOverride(Response.json({ address: hiddenOverride.draft.address, dataset, command: hiddenOverride.command,
+        draft: "linked-draft", destination: "variant" }));
+      heldVariantSave = null;
+    });
+    assert.equal(JSON.parse(values.get(linkedAcceptedKey)).command, hiddenOverride.command);
+    await visible(true);
+    await click("Edit variant");
+    assert.equal(overrideValue(), "", "an exact receipt clears the unchanged Override PGN accepted while hidden");
+    assert.equal(overridePly().value, "");
   } finally {
     await act(async () => root.unmount());
     for (const key of ["document", "window", "localStorage", "navigator", "IS_REACT_ACT_ENVIRONMENT", ...Object.keys(boardGlobals)]) {

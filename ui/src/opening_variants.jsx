@@ -17,7 +17,7 @@ function stored(key) {
   try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
 }
 
-function sameAddress(expected, actual) {
+export function sameAddress(expected, actual) {
   return expected && actual && typeof actual === "object"
     && Object.keys(expected).length === Object.keys(actual).length
     && Object.entries(expected).every(([key, value]) => actual[key] === value);
@@ -31,7 +31,7 @@ function addressedOutcome(reply, draft) {
   return { command, dataset, address, draft: draftId, destination };
 }
 
-function matchesOutcome(reply, payload) {
+export function matchesVariantReceipt(reply, payload) {
   if (!payload?.draft?.address) return false;
   const outcome = addressedOutcome(reply, payload.draft);
   const expected = payload.expected;
@@ -52,7 +52,7 @@ function journalFor(dataset) {
   const accepted = stored(acceptedKey);
   const saved = accepted?.dataset === dataset ? accepted : null;
   const candidate = stored(key);
-  const pending = candidate?.expected?.dataset === dataset && !matchesOutcome(saved, candidate) ? candidate : null;
+  const pending = candidate?.expected?.dataset === dataset && !matchesVariantReceipt(saved, candidate) ? candidate : null;
   return { dataset, key, acceptedKey, saved, pending };
 }
 
@@ -143,7 +143,7 @@ export function useVariantSave(onSaved) {
       command = await variantJournalLock(key, () => {
         if (dataset !== active.current) return null;
         const { pending, saved } = journalFor(dataset);
-        if (matchesOutcome(saved, payload)) return null;
+        if (matchesVariantReceipt(saved, payload)) return null;
         if (pending && JSON.stringify(pending) !== JSON.stringify(payload)) throw new Error("Retry the pending save first.");
         if (pending) return pending;
         if (discard) return null;
@@ -156,7 +156,7 @@ export function useVariantSave(onSaved) {
       const request = { draft, command: id, dataset };
       const reply = await commandAttempt("coverage/variants/save", discard ? { discard: request } : request, AUTHORING_ATTEMPT_MS);
       const discarded = matchesDiscard(reply, command);
-      if (!discarded && !matchesOutcome(reply, command)) throw new Error("Retry this save to confirm the result.");
+      if (!discarded && !matchesVariantReceipt(reply, command)) throw new Error("Retry this save to confirm the result.");
       try {
         const settled = await variantJournalLock(key, () => {
           if (JSON.stringify(journalFor(dataset).pending) !== JSON.stringify(command)) return false;
@@ -177,7 +177,7 @@ export function useVariantSave(onSaved) {
       // Another tab's identical attempt may still commit after this response.
       // Only an addressed receipt can settle shared durable intent.
       const { saved, pending } = journalFor(dataset);
-      if (dataset === active.current && !matchesOutcome(saved, payload)
+      if (dataset === active.current && !matchesVariantReceipt(saved, payload)
           && (!command || JSON.stringify(pending) === JSON.stringify(command))) {
         setFailure({ dataset, message: error.message });
       }
@@ -316,12 +316,15 @@ function evaluation(score) {
 }
 
 export function VariantEditor({
-  override, gap, initial = "", editedPgn, onEditPgn, disabled, dataset, save, saveBlocked, baseName, variantName,
+  override, gap, initial = "", editedPgn, onEditPgn, editedPly, onEditPly, disabled, dataset, save, saveBlocked,
+  baseName, variantName,
 }) {
   const [localPgn, setLocalPgn] = useState(initial);
   const pgn = editedPgn ?? localPgn;
   const setPgn = onEditPgn ?? setLocalPgn;
-  const [ply, setPly] = useState("");
+  const [localPly, setLocalPly] = useState("");
+  const ply = editedPly ?? localPly;
+  const setPly = onEditPly ?? setLocalPly;
   const [loadedPreview, setPreview] = useState(null);
   const [loadedComparison, setComparison] = useState(null);
   const preview = loadedPreview?.expected.dataset === dataset ? loadedPreview : null;
