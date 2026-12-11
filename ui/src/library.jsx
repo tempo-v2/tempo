@@ -22,7 +22,7 @@ import {
 
 const repertoireLinesPath = (book, dataset) => repertoirePath(book) + "/lines?" + new URLSearchParams({ dataset });
 
-const emptyList = { rows: [], error: null, busy: false, more: false, disclosureChanged: false };
+const emptyList = { rows: [], error: null, busy: false, more: false, disclosureChange: null };
 
 function useList(endpoint, dataset) {
   const [list, setList] = useState(() => ({ ...emptyList, session: { endpoint, dataset } }));
@@ -76,18 +76,18 @@ function useList(endpoint, dataset) {
             (appendPage && reply.disclosure_basis !== basis))) {
           tail = undefined;
           basis = undefined;
-          update(() => ({ ...emptyList, disclosureChanged: true,
+          update(() => ({ ...emptyList, disclosureChange: Symbol(),
             error: { message: "Saved lines changed. Reload the list to continue.", append: false } }));
           return;
         }
         if (dataset && Array.isArray(page) && page.some(line => line?.dataset !== dataset)) {
           throw Object.assign(new Error("This repertoire belongs to another Tempo profile."), { code: "stale_dataset" });
         }
-        const disclosureChanged = Boolean(dataset && basis && reply.disclosure_basis !== basis);
+        const disclosureChange = dataset && basis && reply.disclosure_basis !== basis ? Symbol() : null;
         if (dataset) basis = reply.disclosure_basis;
         tail = page.at(-1)?.id;
         update(({ rows }) => ({
-          disclosureChanged,
+          disclosureChange,
           rows: appendPage ? [...rows, ...page] : page,
           more: page.length === 100,
           error: null,
@@ -134,7 +134,8 @@ function useList(endpoint, dataset) {
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
   }, [session]);
-  return { ...list, load, refresh };
+  const { rows, busy, more, error, disclosureChange } = list;
+  return { rows, busy, more, error, disclosureChange, load, refresh };
 }
 
 export function More({ list }) {
@@ -376,10 +377,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   });
   useLayoutEffect(() => {
     if (catalogChanged) concealSavedView();
-    else if (list.disclosureChanged || list.error?.code === "opening_answer_withheld") {
+    else if (list.disclosureChange || list.error?.code === "opening_answer_withheld") {
       concealSavedView(selectedRepertoire);
     }
-  }, [catalogChanged, list.disclosureChanged, list.error?.code, selectedRepertoire]);
+  }, [catalogChanged, list.disclosureChange, list.error?.code, selectedRepertoire]);
   useEffect(() => {
     const hide = () => { if (document.hidden) concealSavedView(); };
     document.addEventListener("visibilitychange", hide);
