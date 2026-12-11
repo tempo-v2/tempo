@@ -16,8 +16,10 @@ Stockfish comparison consumes exactly two versioned published card addresses in 
 
 Variant previews obtain the current Study disclosure facts in the same
 snapshot as their addressed Catalog and Coverage facts. They withhold a
-protected base or variant reply before comparing a proposed move. The saved
-replacement list discloses the route through each permitted alternate only.
+protected base or variant reply before comparing a proposed move. Variant
+names, replacement lists and previews verify the requested dataset within the
+read snapshot before reading Catalog data. The saved replacement list discloses
+the route through each permitted alternate only.
 An engine comparison rechecks the profile, variant basis and addressed
 positions before returning notation or evaluation under one operation
 deadline. Fresh saves recheck the prepared protected-position addresses in
@@ -29,10 +31,13 @@ writer rechecks those exact positions before archiving a fresh removal.
 ## Edit and return
 
 The read-only Study disclosure contract obtains the active opening or tactic
-positions from their issued state in the caller's transaction. Opening
-authoring consumes these facts without calling Study card actions. The card
-action service still owns activity-bound confirmation and its accepted
-effects.
+positions from their issued state in the caller's snapshot. For opening lines
+it reads the current day, phase, role and protected positions from the bounded
+issued run. For tactics it checks whether the current attempt is answered and
+reads its position. A full-line position comes from the issued root or the
+exact accepted move receipt for the unfinished step. A required position that
+cannot be verified keeps the guarded operation unavailable. The card action
+service still owns activity-bound confirmation and its accepted effects.
 
 A staged replacement carries the existing dataset, line ID and revision, ply, legal UCI and immutable request. Preview runs the same read-only bounded planner used for replacement and verifies the current disclosure rule before delivering the affected routes. It shares the optional removal-preview slot, with a two-second deadline, eight-million-step SQL cap, 2 KiB request limit and existing 2 MiB output cap. A protected preview returns `{"kind":"blind"}` and can be retried after the current Study exercise. Save binds the preview to the exact request, published generation and reply revision, then publishes through the existing staged replacement writer and recovers through the exact journaled command and receipt.
 
@@ -88,8 +93,10 @@ board route to Gaps. Browse keeps saved-example playback in its guarded view.
 Library draft handoffs use locally entered moves. A separate user action
 authorizes the scan. The existing through-move input, report freshness and
 cancellation rules apply. A current base or linked-variant gap draft stays
-intact if it has edits before dispatch or changes during delivery. A variant
-receipt clears only the unchanged draft that submitted that exact command.
+intact if it has edits before dispatch or changes during delivery. The linked
+variant override editor retains its PGN and selected ply while reauthorizing
+its profile and saved evidence. A variant receipt clears only the unchanged
+draft that submitted that exact command.
 
 Coverage can withhold a report page while retaining its addressed identity for
 receipt recovery. Gaps clears disclosed pages and selected gap evidence when the
