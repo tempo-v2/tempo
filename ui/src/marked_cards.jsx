@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { TempoDataTable } from "./tempo_data_table.jsx";
 import { ChessBoard, position } from "./board.jsx";
 import { readView, visibleRead } from "./api.js";
 import { pendingCardAction } from "./answer-journal.js";
@@ -257,10 +258,13 @@ export function MarkedCards({ dataset, onBack, onEdit, onDeleteOpening }) {
     })}>Resume opening deletion</button>}
     {!selected && !page && !issue && <p role="status">Loading marked cards…</p>}
     {!selected && page?.length === 0 && <p>No marked cards on this page.</p>}
-    {!selected && page?.length > 0 && <ul className="marked-card-list">
-      {page.map(item => <li key={item.id}><button onClick={() => open(item)}>{item.title || "Study card"}</button>
-        {!item.current && <span> Previous version</span>}</li>)}
-    </ul>}
+    {!selected && page?.length > 0 && <TempoDataTable label="Marked cards" rows={page}
+      rowKey={item => item.id} maxRows={30} columnOrder={["card", "version"]}
+      columns={{
+        card: { label: "Card", rowHeader: true, render: item =>
+          <button onClick={() => open(item)}>{item.title || "Study card"}</button> },
+        version: { label: "Version", render: item => item.current ? "Current" : "Previous version" },
+      }} />}
     {!selected && page && <div className="controls">
       {history.length > 0 && <button onClick={() => {
         setBefore(history.at(-1)); setHistory(history.slice(0, -1)); setPage(null);

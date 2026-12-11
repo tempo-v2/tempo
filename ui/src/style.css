@@ -507,9 +507,9 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
   border-bottom: 1px solid var(--divider);
   overflow-wrap: anywhere;
 }
-.tempo-data-table td button { text-align: left; overflow-wrap: anywhere; }
-.tempo-data-table th { background: var(--raised); }
-.tempo-data-table th button { background: transparent; border-color: transparent; padding: 0; text-align: left; }
+.tempo-data-table :is(td, th[scope="row"]) button { text-align: left; overflow-wrap: anywhere; }
+.tempo-data-table th[scope="col"] { background: var(--raised); }
+.tempo-data-table th[scope="col"] button { background: transparent; border-color: transparent; padding: 0; text-align: left; }
 .tempo-data-table nav { margin-block-start: .35rem; }
 .tempo-data-table nav button { border-color: var(--border); }
 
@@ -563,10 +563,6 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
   gap: 0.25rem;
 }
 
-.line-review-table { overflow-x: auto; }
-.line-review-table table { width: 100%; border-collapse: collapse; text-align: left; }
-.line-review-table :is(th, td) { padding: .4rem .55rem; border-bottom: 1px solid var(--divider); }
-.line-review-table td { white-space: nowrap; }
 .position-note form { margin-bottom: .75rem; }
 
 .study-card-controls { margin-block-start: 1rem; }
@@ -574,7 +570,6 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
 .card-annotation-board { width: min(100%, 32rem); }
 .card-annotation-editor { display: grid; gap: 1rem; }
 .card-annotation-editor textarea { display: block; width: 100%; margin-block: .25rem .75rem; }
-.marked-card-list { display: grid; gap: .5rem; padding-inline-start: 1.25rem; }
 @media (min-width: 55rem) {
   .card-annotation-editor { grid-template-columns: minmax(18rem, 32rem) minmax(18rem, 1fr); }
 }
@@ -598,25 +593,15 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
 }
 .opening-analysis .analysis-status:empty { display: none; }
 .opening-analysis .controls label { white-space: nowrap; }
-.opening-browser .line-review-table { margin-block: .75rem; }
 
 .opening-patterns { max-width: 74rem; margin: 0 auto; }
-.pattern-filters, .pattern-counts, .pattern-source-status {
+.pattern-filters, .pattern-source-status {
   display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: center;
 }
 .pattern-filters label { display: grid; gap: .25rem; min-width: 0; }
 .pattern-filters select { max-width: min(20rem, 82vw); }
-.pattern-source-status, .pattern-rows, .pattern-game-list { list-style: none; padding: 0; }
-.pattern-rows > li, .pattern-game-list > li { border-bottom: 1px solid var(--divider); }
-.pattern-row {
-  width: 100%; display: flex; justify-content: space-between; flex-wrap: wrap;
-  gap: .35rem .85rem; text-align: start; padding: .75rem; border: 0; border-radius: 0;
-}
-.pattern-counts { font-size: .875rem; }
+.pattern-source-status { list-style: none; padding: 0; }
 .pattern-examples { padding: .75rem; }
-.pattern-moves th, .pattern-moves td { padding: .25rem .8rem .25rem 0; text-align: start; }
-.pattern-game-list > li { padding: .45rem 0; }
-.pattern-game-list .controls { margin-top: .35rem; }
 .pattern-board { max-width: 18rem; margin: .75rem 0; }
 
 .board-move-glyphs {

@@ -3,6 +3,7 @@ import { Chess } from "chess.js";
 import { ChessBoard } from "./board.jsx";
 import { api, readView, visibleRead } from "./api.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
+import { TempoDataTable } from "./tempo_data_table.jsx";
 
 const path = "openings/patterns";
 const pageSize = 20;
@@ -22,6 +23,10 @@ function SourceStatus({ name, status, noun }) {
   if (!status || status.state === "preparing") return <li>{name} · Preparing</li>;
   if (status.state === "unavailable") return <li>{name} · Temporarily unavailable</li>;
   return <li>{name} · {status.evaluated} {noun} evaluated</li>;
+}
+
+function exampleIdentity(example) {
+  return JSON.stringify([example.source, example.reference]);
 }
 
 function Examples({ row, scope, days, provider, book, onReplay, onDraft, onDatasetChanged }) {
@@ -102,31 +107,34 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft, onDatas
   }
 
   if (!view && !error) return <p role="status">Loading examples…</p>;
-  const example = view?.examples.find(item => item.reference === shown) ?? view?.examples[0];
+  const example = view?.examples.find(item => exampleIdentity(item) === shown) ?? view?.examples[0];
   return <div className="pattern-examples">
     {error && <p role="alert">{error} <button onClick={() => setRetry(n => n + 1)}>Retry</button></p>}
-    {view?.moves.length > 0 && <table className="pattern-moves">
-      <thead><tr><th scope="col">Move played</th><th scope="col">Games</th><th scope="col">Study</th></tr></thead>
-      <tbody>{view.moves.map(move => <tr key={move.played}><th scope="row">{move.played}</th>
-        <td>{view.games_state === "ready" ? move.games : "—"}</td>
-        <td>{row.kind === "miss" && view.study_state === "ready" ? move.study : "—"}</td></tr>)}</tbody>
-    </table>}
+    {view?.moves.length > 0 && <TempoDataTable label="Pattern move counts" rows={view.moves}
+      rowKey={move => move.played} maxRows={32} columnOrder={["move", "games", "study"]}
+      columns={{
+        move: { label: "Move played", rowHeader: true, render: move => move.played },
+        games: { label: "Games", render: move => view.games_state === "ready" ? move.games : "—" },
+        study: { label: "Study", render: move => row.kind === "miss" && view.study_state === "ready" ? move.study : "—" },
+      }} />}
     {example?.fen && <div className="pattern-board" aria-label="Example position">
       <ChessBoard game={new Chess(example.fen)} orientation={book.color} identity={row.id} />
     </div>}
-    <ul className="pattern-game-list" aria-label="Examples">
-      {view?.examples.map(example => <li key={example.source + example.reference}>
-        <div><strong>{example.source === "games" ? "Game vs. " + (example.label || "opponent") : "Study answer"}</strong>
-          <span> · {example.day} · {example.played}</span></div>
-        <div className="controls">
-          {example.fen && <button onClick={() => setShown(example.reference)}>Show position</button>}
+    {view?.examples.length > 0 && <TempoDataTable label="Examples" rows={view.examples}
+      rowKey={exampleIdentity} maxRows={pageSize} columnOrder={["source", "day", "move", "actions"]}
+      columns={{
+        source: { label: "Source", rowHeader: true, render: example =>
+          example.source === "games" ? "Game vs. " + (example.label || "opponent") : "Study answer" },
+        day: { label: "Date", render: example => example.day },
+        move: { label: "Move", render: example => example.played },
+        actions: { label: "Actions", render: example => <div className="controls">
+          {example.fen && <button onClick={() => setShown(exampleIdentity(example))}>Show position</button>}
           {example.source === "games" && <button onClick={() => onReplay(example.reference, example.ply, scope.dataset)}>Replay game</button>}
           {example.source === "games" && row.kind !== "miss" && <button className="primary" disabled={busy} onClick={() => void draft(example)}>
             {row.kind === "gap" ? "Add line" : "Extend line"}
           </button>}
-        </div>
-      </li>)}
-    </ul>
+        </div> },
+      }} />}
     <div className="controls">
       {offset > 0 && <button onClick={() => setOffset(offset - pageSize)}>Previous examples</button>}
       {view?.more && <button onClick={() => setOffset(offset + pageSize)}>More examples</button>}
@@ -183,22 +191,21 @@ function PatternRows({ book, scope, days, provider, onReplay, onDraft, onDataset
       <p role="status">Results appear here as each source finishes.</p>}
     {view?.rows.length === 0 && view.games.state === "ready" && view.study.state === "ready" &&
       <p>No opening patterns in this selection.</p>}
-    <ul className="pattern-rows">
-      {view?.rows.map(row => <li key={row.id}>
-        <button className="pattern-row" type="button" aria-expanded={expanded === row.id}
-          onClick={() => setExpanded(expanded === row.id ? null : row.id)}>
-          <span><strong>{kinds[row.kind]}</strong>
-            <span> · {row.expected || (row.move_count > 1 ? row.move_count + " different moves" : row.example_move)}</span>
-          </span>
-          <span className="pattern-counts">
-            <span>{view.games.state === "ready" ? row.games : "—"} Games</span>
-            {row.kind === "miss" && <span>{view.study.state === "ready" ? row.study : "—"} Study</span>}
-            <span>Last seen {row.last_seen}</span>
-          </span>
-        </button>
-        {expanded === row.id && <Examples key={row.id + view.basis} {...{ row, scope, days, provider, book, onReplay, onDraft, onDatasetChanged }} />}
-      </li>)}
-    </ul>
+    {view?.rows.length > 0 && <TempoDataTable label="Opening pattern results" rows={view.rows}
+      rowKey={row => row.id} maxRows={pageSize} columnOrder={["pattern", "games", "study", "lastSeen"]}
+      columns={{
+        pattern: { label: "Pattern", rowHeader: true, render: row =>
+          <button type="button" aria-expanded={expanded === row.id}
+            onClick={() => setExpanded(expanded === row.id ? null : row.id)}>
+            <strong>{kinds[row.kind]}</strong>
+            {" · "}{row.expected || (row.move_count > 1 ? row.move_count + " different moves" : row.example_move)}
+          </button> },
+        games: { label: "Games", render: row => view.games.state === "ready" ? row.games : "—" },
+        study: { label: "Study", render: row => row.kind === "miss" && view.study.state === "ready" ? row.study : "—" },
+        lastSeen: { label: "Last seen", render: row => row.last_seen },
+      }}
+      renderRowDetail={row => expanded === row.id ? <Examples key={row.id + view.basis}
+        {...{ row, scope, days, provider, book, onReplay, onDraft, onDatasetChanged }} /> : null} />}
     <div className="controls">
       {offset > 0 && <button disabled={busy} onClick={() => { setBusy(true); setExpanded(null); setOffset(offset - pageSize); }}>Previous patterns</button>}
       {view?.more && <button disabled={busy} onClick={() => { setBusy(true); setExpanded(null); setOffset(offset + pageSize); }}>More patterns</button>}

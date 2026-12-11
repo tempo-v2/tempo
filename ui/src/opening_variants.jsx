@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Chess } from "chess.js";
 import { api, AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readView, readViewWithRetry, visibleRead } from "./api.js";
 
@@ -466,9 +467,14 @@ export function VariantEditor({
       Save to {destination}{preview.destination === "base" ? " · shared by its variants" : ""}
     </button>}
     {engine && (engine.status === "evaluated"
-      ? <ul>{engine.lines.map(line => <li key={line.first_move}>
-          {comparison.notation[line.first_move] ?? line.first_move} · {evaluation(line.score)} · {line.variation.join(" ")}
-        </li>)}</ul>
+      ? <TempoDataTable label="Stockfish variant lines" rows={engine.lines}
+        rowKey={line => line.first_move} maxRows={Math.max(1, engine.lines.length)}
+        columnOrder={["move", "score", "variation"]}
+        columns={{
+          move: { label: "Move", rowHeader: true, render: line => comparison.notation[line.first_move] ?? line.first_move },
+          score: { label: "Score", render: line => evaluation(line.score) },
+          variation: { label: "Variation", render: line => line.variation.join(" ") },
+        }} />
       : <p role="status">{engine.status === "busy" ? "Stockfish is busy." : "Stockfish is unavailable."}</p>)}
     {error && <p role="alert">{error}</p>}
   </fieldset>;
@@ -581,10 +587,13 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
   return <fieldset disabled={disabled || busy}>
     <legend>Saved replacement moves</legend>
     {listing?.scope === scope && listing.withheld && <p role="status">Some replacement moves are hidden during your active Study exercise.</p>}
-    {rows.length > 0 && <ul>{rows.map(row => <li key={row.position}>
-      {notation(row.route, row.ply) || row.movement} <button type="button"
-        onClick={() => previewRemoval(row)}>Review removal</button>
-    </li>)}</ul>}
+    {rows.length > 0 && <TempoDataTable label="Saved replacement moves" rows={rows}
+      rowKey={row => row.position} maxRows={Math.max(1, rows.length)} columnOrder={["move", "action"]}
+      columns={{
+        move: { label: "Move", rowHeader: true, render: row => notation(row.route, row.ply) || row.movement },
+        action: { label: "Action", render: row =>
+          <button type="button" onClick={() => previewRemoval(row)}>Review removal</button> },
+      }} />}
     {preview && <>
       <p>Remove {preview.movement} and {preview.removes} saved variant {preview.removes === 1 ? "line" : "lines"}?</p>
       <button type="button" onClick={() => setConfirmation(null)}>Cancel</button>

@@ -1,10 +1,10 @@
 import React, { useMemo, useState } from "react";
 
-// columns maps stable IDs to { label, render(row), compare?(a, b) }.
+// columns maps stable IDs to { label, render(row), compare?(a, b), rowHeader? }.
 // columnOrder lists visible IDs in display order. sortBy is null (source order)
 // or { column, direction: "ascending" | "descending" }. The caller owns it.
 export function TempoDataTable({ label, rows, rowKey, columns, columnOrder, sortBy: controlledSort,
-  onSortChange, sortable = false, maxRows }) {
+  onSortChange, sortable = false, maxRows, renderRowDetail }) {
   const [localSort, setLocalSort] = useState(null);
   const sortBy = controlledSort === undefined ? (sortable ? localSort : null) : controlledSort;
   const changeSort = onSortChange ?? (sortable && controlledSort === undefined ? setLocalSort : null);
@@ -33,9 +33,18 @@ export function TempoDataTable({ label, rows, rowKey, columns, columnOrder, sort
             direction: direction === "ascending" ? "descending" : "ascending" })}>
             {column.label}<span aria-hidden="true">{direction === "ascending" ? " ↑" : direction ? " ↓" : " ↕"}</span>
           </button> : column.label}</th>;
-      })}</tr></thead><tbody>{ordered.slice(page * maxRows, (page + 1) * maxRows).map(row =>
-        <tr key={rowKey(row)}>{columnOrder.map(id => <td key={id}>{columns[id].render(row)}</td>)}</tr>
-      )}</tbody></table>
+      })}</tr></thead><tbody>{ordered.slice(page * maxRows, (page + 1) * maxRows).map(row => {
+        const detail = renderRowDetail?.(row);
+        return <React.Fragment key={rowKey(row)}>
+          <tr>{columnOrder.map(id => {
+            const column = columns[id];
+            return column.rowHeader
+              ? <th key={id} scope="row">{column.render(row)}</th>
+              : <td key={id}>{column.render(row)}</td>;
+          })}</tr>
+          {detail != null && <tr><td colSpan={columnOrder.length}>{detail}</td></tr>}
+        </React.Fragment>;
+      })}</tbody></table>
     </div>
     {pages > 1 && <nav aria-label={label + " pages"}>
       <button type="button" disabled={!page} onClick={() => setPage(page - 1)}>Previous</button>

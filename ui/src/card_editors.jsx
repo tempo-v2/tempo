@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { ReplacementImpact } from "./replacement_impact.jsx";
 import { readView, visibleRead } from "./api.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { AnnotationBoard } from "./marked_cards.jsx";
@@ -199,13 +200,12 @@ export function DeleteOpeningCard({ target, onBack, onSaved }) {
     {preview && <>
       <p>{preview.affected.length} saved {preview.affected.length === 1 ? "line" : "lines"} affected.
         {" "}{preview.removed_cards} Study {preview.removed_cards === 1 ? "card leaves" : "cards leave"} the repertoire.</p>
-      <ul className="marked-card-list">{preview.affected.map(({ name, route, keep }, index) => {
-        const moves = position(route).history();
-        return <li key={index}><strong>{name}</strong>
-          <div>Saved line {moves.join(" ")}</div>
-          <div>{keep === null ? "Archive entire line" : `Keep ${moves.slice(0, keep).join(" ")}`}</div>
-        </li>;
-      })}</ul>
+      {preview.affected.length > 0 && <ReplacementImpact key={preview.basis} sortable={false}
+        impact={preview.affected.map(({ name, route, keep }, id) => {
+          const moves = position(route).history();
+          return { id, name, before: moves.join(" "),
+            after: keep === null ? "Archive entire line" : `Keep ${moves.slice(0, keep).join(" ")}` };
+        })} />}
     </>}
     {checking && <p role="status">Saving repertoire changes…</p>}
     {recovery.kind === "cleanup" && <button onClick={() => retryLineEditCleanup(target.dataset)}>Retry recovery cleanup</button>}
