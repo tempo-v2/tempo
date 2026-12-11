@@ -47,10 +47,10 @@ function decodeReview(reply, report, index, fen) {
   return reply;
 }
 
-export function GapReview({ report, index, fen, color, start, staged, canReview, canStage, canRescan, onStage, onRescan }) {
+export function GapReview({ report, index, fen, color, start, initiallyWithheld, staged, canReview, canStage, canRescan, onStage, onRescan, onWithheld }) {
   const [sortBy, setSortBy] = useState(null);
   const [retry, setRetry] = useState(0);
-  const [review, setReview] = useState(null);
+  const [review, setReview] = useState(initiallyWithheld ? { status: "withheld" } : null);
   const [selection, setSelection] = useState(null);
   const [example, setExample] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -78,6 +78,10 @@ export function GapReview({ report, index, fen, color, start, staged, canReview,
       .then(reply => {
         if (request.signal.aborted) return;
         const current = decodeReview(reply, report, index, fen);
+        if (current.status === "withheld") {
+          onWithheld();
+          return;
+        }
         setReview(current);
         setExample(Boolean(requestedExample && current.choices?.some(choice =>
           choice.first_move === requestedExample.move && choice.example?.fen === requestedExample.fen)));
