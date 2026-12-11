@@ -183,10 +183,7 @@ pub(crate) fn apply_in_destination(
     }
     if let Some(positions) = online_positions {
         let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
-        ensure!(
-            !withheld.iter().any(|position| positions.contains(position)),
-            crate::study_card_actions::OpeningAnswerWithheld
-        );
+        crate::study_card_actions::check_opening_positions(positions, &withheld)?;
     }
     let repertoire = match (destination, source) {
         (Some(OpeningDestination::Existing { repertoire_id }), None) => {

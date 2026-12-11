@@ -51,7 +51,7 @@ function parseMoves(line, text, focus) {
 const directRejectionStatuses = new Map([
   ["invalid_opening_edit", [400, 409]], ["opening_edit_over_budget", [413, 409]],
   ["stale_opening_edit", [409]], ["opening_reply_conflict", [409]], ["superseded_opening_edit", [409]],
-  ["opening_edit_expired", [409]], ["opening_edit_failed", [409]],
+  ["opening_edit_expired", [409]], ["opening_edit_failed", [409]], ["opening_answer_withheld", [409]],
 ]);
 export const terminalLineEditRejection = problem =>
   Boolean(directRejectionStatuses.get(problem?.code)?.includes(problem?.status) && problem.serverMessage?.trim());

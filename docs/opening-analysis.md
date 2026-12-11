@@ -46,6 +46,11 @@ the Save transaction before comparing Catalog replies or writing. A
 protected Save leaves the active exercise and authored rows intact. Offline
 import retains its separately locked entry point.
 
+Direct line edits check the addressed saved route before comparing the
+proposed continuation. The writer checks the old and proposed positions
+again using the current Study disclosure facts before a fresh edit commits.
+Exact accepted receipts resolve before either disclosure check.
+
 After a replacement, the confirmed route can reopen the Browse workspace.
 Normal Browse reads check the current repertoire for that exact route. Checking
 coverage transfers the profile, repertoire address and visible board route to

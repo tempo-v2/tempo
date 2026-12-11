@@ -224,6 +224,14 @@ impl std::fmt::Display for OpeningAnswerWithheld {
 
 impl std::error::Error for OpeningAnswerWithheld {}
 
+pub(crate) fn check_opening_positions(positions: &[String], withheld: &[String]) -> Result<()> {
+    ensure!(
+        !withheld.iter().any(|position| positions.contains(position)),
+        OpeningAnswerWithheld
+    );
+    Ok(())
+}
+
 fn check_tactic_edit_disclosure(
     db: &Connection,
     target: &CardKey,

@@ -1,7 +1,7 @@
 //! Replace one saved line. Authored routes and reply identities are immutable:
 //! archive the old route and publish its replacement in the same transaction.
 use crate::db::interactive::opening_authoring;
-use crate::{catalog, chess, db, opening_catalog, opening_replacement};
+use crate::{catalog, chess, db, opening_catalog, opening_replacement, study_card_actions};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
@@ -178,6 +178,7 @@ pub struct Prepared {
     repertoire: String,
     revision: i64,
     next: catalog::OpeningPlan,
+    positions: Vec<String>,
     removed: BTreeSet<String>,
 }
 
@@ -271,15 +272,26 @@ impl Edit {
             route: serde_json::from_str(&route.ok_or(catalog::RouteUnavailable)?)?,
             start_at,
         };
+        let withheld = study_card_actions::withheld_opening_positions(db)?;
+        let check = || {
+            ensure!(!stopped(), crate::writer::Unavailable);
+            Ok(())
+        };
+        ensure!(
+            !chess::route_crosses_positions(&input.route, &withheld, &check)?,
+            study_card_actions::OpeningAnswerWithheld
+        );
         ensure!(
             self.moves.get(..input.start_at) == input.route.moves.get(..input.start_at),
             Rejected::Invalid("Keep the starting moves of this continuation.".into())
         );
         reject_reply_change(&input, &self.moves, stopped)?;
-        let old = catalog::prepare_opening_until(&input, stopped)?;
+        let (old, mut positions) = catalog::prepare_opening_save_until(&input, stopped)?;
         input.route.moves = self.moves;
-        let next = catalog::prepare_opening_until(&input, stopped)
+        let (next, next_positions) = catalog::prepare_opening_save_until(&input, stopped)
             .map_err(|problem| Rejected::Invalid(problem.to_string()))?;
+        study_card_actions::check_opening_positions(&next_positions, &withheld)?;
+        positions.extend(next_positions);
         let replies: BTreeMap<_, _> = next
             .cards
             .iter()
@@ -309,6 +321,7 @@ impl Edit {
             repertoire,
             revision: self.revision,
             next,
+            positions,
             removed,
         })
     }
@@ -354,6 +367,8 @@ fn commit(db: &mut Connection, edit: Prepared) -> Result<Value> {
     if let Some(receipt) = opening_replacement::receipt(&tx, &edit.command)? {
         return Ok(receipt);
     }
+    let withheld = study_card_actions::withheld_opening_positions(&tx)?;
+    study_card_actions::check_opening_positions(&edit.positions, &withheld)?;
     ensure!(
         opening_replacement::revision(&tx, &edit.repertoire)? == edit.revision
             && tx.query_row(
