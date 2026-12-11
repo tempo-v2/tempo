@@ -355,7 +355,7 @@ impl Repertoire {
     }
 }
 
-store_capability!(RepertoireLines, Query<(String, String, String, String), Vec<catalog::Opening>>, queries::repertoire_lines, database);
+store_capability!(RepertoireLines, queries::RepertoireLines, queries::repertoire_lines, database);
 
 impl RepertoireLines {
     pub(super) async fn lines(
@@ -530,13 +530,13 @@ impl SaveOpeningOperation {
         } else {
             true
         };
-        let plan = prepare_before(
+        let (plan, positions) = prepare_before(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
             deadline,
             Some(self.shutdown.clone()),
             move |stopped| {
-                catalog::prepare_opening_until(&input.opening, &*stopped).map_err(|error| {
+                catalog::prepare_opening_save_until(&input.opening, &*stopped).map_err(|error| {
                     if receipt_checked {
                         db::interactive::opening_authoring::InvalidSave(error.to_string()).into()
                     } else {
@@ -548,6 +548,7 @@ impl SaveOpeningOperation {
         .await?;
         let request = commands::OpeningSave {
             plan,
+            positions,
             destination: input.destination,
             source: input.source_opening,
             dataset: input.dataset,

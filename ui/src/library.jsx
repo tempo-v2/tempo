@@ -81,6 +81,9 @@ function useList(endpoint, dataset) {
         if (error.code === "stale_dataset") {
           retired = true;
           update(() => ({ ...emptyList, error }));
+        } else if (error.code === "opening_answer_withheld") {
+          tail = undefined;
+          update(() => ({ ...emptyList, error: { ...error, append: false } }));
         } else if (!refresh) update(() => ({ error }));
       } finally {
         request = undefined;
@@ -92,7 +95,7 @@ function useList(endpoint, dataset) {
     }
     function visibilityChanged() {
       if (document.hidden) {
-        if (request) refresh = true;
+        if (request || dataset) refresh = true;
         request?.abort();
       } else if (refresh) {
         void read();
@@ -147,7 +150,8 @@ function isContinuationSaveReceipt(receipt, request) {
 }
 
 const continuationSaveRejections = new Map([
-  ["invalid_opening_save", 400], ["invalid_opening_edit", 400], ["opening_reply_conflict", 409], ["content_over_budget", 413],
+  ["invalid_opening_save", 400], ["invalid_opening_edit", 400], ["opening_reply_conflict", 409],
+  ["opening_answer_withheld", 409], ["content_over_budget", 413],
 ]);
 
 function isContinuationSaveRejection(error) {

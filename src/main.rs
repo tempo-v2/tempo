@@ -493,6 +493,13 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if self.0.is::<study_card_actions::OpeningAnswerWithheld>() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"opening_answer_withheld","error":self.0.to_string()})),
+            )
+                .into_response();
+        }
         if let Some(conflict) = self.0.downcast_ref::<catalog::OpeningConflict>() {
             let mut reply = json!({"code":"opening_reply_conflict","error":conflict.to_string()});
             if let Some(replies) = &conflict.replies {
@@ -2611,7 +2618,7 @@ async fn main() -> Result<()> {
                         request.source_opening.as_deref(),
                         request.dataset.as_deref(),
                         identity.as_ref(),
-                        false,
+                        None,
                     )?
                     .id
                 }
@@ -2636,6 +2643,9 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 #[path = "book_miss/worker_tests.rs"]
 mod book_recovery_tests;
+
+#[cfg(test)]
+mod opening_disclosure_tests;
 
 #[cfg(test)]
 mod preview_tests {

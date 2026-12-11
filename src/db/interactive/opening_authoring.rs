@@ -167,7 +167,7 @@ pub(crate) fn apply_in_destination(
     source: Option<&str>,
     dataset: Option<&str>,
     identity: Option<&SaveIdentity>,
-    online: bool,
+    online_positions: Option<&[String]>,
 ) -> Result<SavedOpening> {
     let tx = db.transaction_with_behavior(Immediate)?;
     if let Some(dataset) = dataset {
@@ -180,6 +180,13 @@ pub(crate) fn apply_in_destination(
         && let Some(receipt) = identity.replay(&tx)?
     {
         return Ok(receipt);
+    }
+    if let Some(positions) = online_positions {
+        let withheld = crate::study_card_actions::withheld_opening_positions(&tx)?;
+        ensure!(
+            !withheld.iter().any(|position| positions.contains(position)),
+            crate::study_card_actions::OpeningAnswerWithheld
+        );
     }
     let repertoire = match (destination, source) {
         (Some(OpeningDestination::Existing { repertoire_id }), None) => {
@@ -196,7 +203,7 @@ pub(crate) fn apply_in_destination(
         (None, Some(source)) => Some(catalog::branch_repertoire(&tx, source, &plan.color)?),
         (Some(_), Some(_)) => anyhow::bail!("Choose one opening destination."),
     };
-    let budget = online.then_some(ONLINE_WRITE_LIMIT - usize::from(identity.is_some()));
+    let budget = online_positions.map(|_| ONLINE_WRITE_LIMIT - usize::from(identity.is_some()));
     let result = apply_line(&tx, plan, repertoire.as_deref(), budget)?;
     if let Some(identity) = identity {
         let reply = serde_json::json!({ "fingerprint": identity.fingerprint, "result": result });
@@ -582,7 +589,7 @@ mod tests {
                 None,
                 Some(&dataset),
                 Some(&identity),
-                true
+                Some(&[])
             )
             .is_err()
         );
@@ -597,7 +604,7 @@ mod tests {
             None,
             Some(&dataset),
             Some(&identity),
-            true,
+            Some(&[]),
         )?;
         opening_catalog::archive_line(&db, &accepted.id)?;
         let before = db.total_changes();
@@ -608,7 +615,7 @@ mod tests {
             None,
             Some(&dataset),
             Some(&identity),
-            true,
+            Some(&[]),
         )?;
         assert_eq!(accepted.id, replayed.id);
         assert_eq!(db.total_changes(), before);
@@ -618,7 +625,7 @@ mod tests {
         // The predecessor path has no receipt. Exercise it on the same
         // archived line to witness the restore the browser retry must avoid.
         let legacy =
-            apply_in_destination(&mut db, &plan, Some(&destination), None, None, None, true)?;
+            apply_in_destination(&mut db, &plan, Some(&destination), None, None, None, Some(&[]))?;
         assert_eq!(legacy.id, accepted.id);
         let lines: i64 =
             db.query_row("SELECT count(*) FROM authored_openings", [], |r| r.get(0))?;
@@ -737,6 +744,7 @@ mod tests {
                 dataset: None,
                 identity: None,
                 plan,
+                positions: Vec::new(),
                 destination: Some(OpeningDestination::Existing {
                     repertoire_id: repertoire.clone(),
                 }),

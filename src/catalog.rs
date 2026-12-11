@@ -84,6 +84,25 @@ pub fn repertoire_lines(
     opening_page(db, after, Some((id, color)))
 }
 
+pub(crate) fn repertoire_line_route(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    id: &str,
+) -> Result<Option<Route>> {
+    let stored: Option<Option<String>> = db
+        .query_row(
+            "SELECT CASE WHEN octet_length(route)<=?4 THEN route END
+             FROM authored_openings WHERE repertoire_id=?1 AND color=?2 AND id=?3",
+            (repertoire, color, id, MAX_PUBLISHED_ROUTE_BYTES),
+            |row| row.get(0),
+        )
+        .optional()?;
+    stored
+        .map(|route| Ok(serde_json::from_str(&route.ok_or(RouteUnavailable)?)?))
+        .transpose()
+}
+
 fn opening_page(
     db: &Connection,
     after: &str,
@@ -1044,15 +1063,21 @@ fn visit_opening_replies(
     route: &Route,
     start_at: usize,
     color: &str,
+    mut trace: Option<&mut Vec<String>>,
     mut visit: impl FnMut(&Chess, &Route, &str, String, String) -> Result<()>,
 ) -> Result<Route> {
     canonical_opening_route(route, start_at, |board, ply, prefix, movement| {
-        if ply >= start_at && chess::color_name(board.turn()) == color {
+        let practices_move = ply >= start_at && chess::color_name(board.turn()) == color;
+        let position = (practices_move || trace.is_some()).then(|| chess::position_id(board));
+        if let (Some(trace), Some(position)) = (trace.as_deref_mut(), position.as_ref()) {
+            trace.push(position.clone());
+        }
+        if practices_move {
             visit(
                 board,
                 prefix,
                 movement,
-                chess::position_id(board),
+                position.expect("practice move position"),
                 chess::id(&["answer-v1", movement]),
             )?;
         }
@@ -1068,6 +1093,23 @@ pub(crate) fn prepare_opening_until(
     input: &OpeningInput,
     stopped: &dyn Fn() -> bool,
 ) -> Result<OpeningPlan> {
+    prepare_opening_with_trace(input, stopped, None)
+}
+
+pub(crate) fn prepare_opening_save_until(
+    input: &OpeningInput,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(OpeningPlan, Vec<String>)> {
+    let mut positions = Vec::new();
+    let plan = prepare_opening_with_trace(input, stopped, Some(&mut positions))?;
+    Ok((plan, positions))
+}
+
+fn prepare_opening_with_trace(
+    input: &OpeningInput,
+    stopped: &dyn Fn() -> bool,
+    trace: Option<&mut Vec<String>>,
+) -> Result<OpeningPlan> {
     let name = name(&input.name)?.to_owned();
     ensure!(
         matches!(input.color.as_str(), "white" | "black"),
@@ -1078,6 +1120,7 @@ pub(crate) fn prepare_opening_until(
         &input.route,
         input.start_at,
         &input.color,
+        trace,
         |board, prefix, movement, position, version| {
             ensure!(!stopped(), "Opening preparation expired");
             cards.push(OpeningCard {
@@ -1189,7 +1232,7 @@ pub fn migrate_opening_membership(db: &Connection) -> Result<()> {
         let repertoire = row.get_ref(1)?.as_str()?;
         let color = row.get_ref(2)?.as_str()?;
         let route = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
-        visit_opening_replies(&route, row.get(4)?, color, |_, _, _, position, version| {
+        visit_opening_replies(&route, row.get(4)?, color, None, |_, _, _, position, version| {
             insert.execute((opening_card_id(repertoire, &position, &version), line))?;
             Ok(())
         })

@@ -20,17 +20,58 @@ macro_rules! query {
     };
 }
 
-query!(
-    repertoire_lines,
-    (String, String, String, String),
-    Vec<catalog::Opening>,
-    Openings,
-    |db, (id, color, dataset, after)| {
-        let snapshot = db.transaction()?;
-        db::check_dataset(&snapshot, &dataset)?;
-        catalog::repertoire_lines(&snapshot, &id, &color, &after)
+pub(crate) struct RepertoireLines(PathBuf);
+
+pub(crate) fn repertoire_lines(database: PathBuf) -> RepertoireLines {
+    RepertoireLines(database)
+}
+
+impl RepertoireLines {
+    pub(crate) async fn execute(
+        &self,
+        (id, color, dataset, after): (String, String, String, String),
+    ) -> anyhow::Result<Vec<u8>> {
+        optional_read::project_before(
+            Reader::Openings,
+            self.0.clone(),
+            Reader::Openings.deadline(),
+            optional_read::VM_BUDGET,
+            move |db, stopped| {
+                let snapshot = db.transaction()?;
+                db::check_dataset(&snapshot, &dataset)?;
+                let withheld = crate::study_card_actions::withheld_opening_positions(&snapshot)?;
+                let check = || {
+                    anyhow::ensure!(!stopped(), optional_read::Unavailable);
+                    Ok(())
+                };
+                let check_route = |route: &crate::chess::Route| {
+                    crate::chess::route_crosses_positions(route, &withheld, &check)
+                };
+                if !withheld.is_empty() && !after.is_empty() {
+                    // A guessed or withheld ID must not select a range past hidden rows.
+                    anyhow::ensure!(
+                        match catalog::repertoire_line_route(&snapshot, &id, &color, &after)? {
+                            Some(route) => !check_route(&route)?,
+                            None => false,
+                        },
+                        crate::study_card_actions::OpeningAnswerWithheld
+                    );
+                }
+                let page = catalog::repertoire_lines(&snapshot, &id, &color, &after)?;
+                for line in &page {
+                    anyhow::ensure!(
+                        !check_route(&line.route)?,
+                        crate::study_card_actions::OpeningAnswerWithheld
+                    );
+                }
+                Ok(page)
+            },
+            optional_read::encode,
+        )
+        .await
     }
-);
+}
+
 query!(
     opening_for_edit,
     opening_edit::Locate,

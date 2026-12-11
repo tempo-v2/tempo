@@ -31,6 +31,21 @@ proposal at a protected learner position. Its editing witness ends at the
 addressed reply. Preview verifies disclosure for the addressed route before
 comparing replies and for all affected routes before returning impact.
 
+The Library authorizes one addressed saved-lines page against the active
+Study disclosure facts in the same dataset snapshot. It refuses a page
+containing a protected move and accepts a continuation cursor only if its
+addressed line is still visible. Safe pages retain the 100-line limit and
+the existing cursor. A refusal drops cached rows and can be retried from
+the first page.
+
+For a foreground Save, preparation records one canonical position identity
+per submitted ply while interpreting the route, including lead-in moves.
+The writer resolves an accepted exact receipt first. For a fresh request,
+it intersects those positions with the withheld Study positions inside
+the Save transaction before comparing Catalog replies or writing. A
+protected Save leaves the active exercise and authored rows intact. Offline
+import retains its separately locked entry point.
+
 After a replacement, the confirmed route can reopen the Browse workspace.
 Normal Browse reads check the current repertoire for that exact route. Checking
 coverage transfers the profile, repertoire address and visible board route to

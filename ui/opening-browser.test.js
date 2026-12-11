@@ -311,6 +311,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   const renameReads = [];
   let switchAfterRename = false;
   let foreignSavedLinePage = false;
+  let withheldSavedLinePage = false;
   let replacementCase;
   let resolveReplacement;
   let manualGame;
@@ -393,6 +394,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         savedLineReads.push({ expected, after });
         if (expected !== dataset) return staleFeedback();
         if (foreignSavedLinePage) return Response.json([{ dataset: "B", id: "foreign", name: "Foreign saved line" }]);
+        if (withheldSavedLinePage) return Response.json({ code: "opening_answer_withheld",
+          error: "Finish the active Study exercise before viewing or saving these opening moves." }, { status: 409 });
         return Response.json(Array.from({ length: 100 }, (_, index) => ({ dataset, id: `line-${index}`,
           name: `${dataset} saved line ${index}`, repertoire_id: "saved", color: "white", start_at: 0, route: gameRoute })));
       }
@@ -869,6 +872,16 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Browse moves");
     assert.deepEqual(savedLineReads, [{ expected: "A", after: null }]);
     assert.match(document.body.textContent, /A saved line 0/);
+    withheldSavedLinePage = true;
+    await click("Load more");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99" });
+    assert.match(document.body.textContent, /Finish the active Study exercise/);
+    assert.doesNotMatch(document.body.textContent, /A saved line 0/);
+    assert.equal(Boolean(button("Load more")), false);
+    withheldSavedLinePage = false;
+    await click("Retry list");
+    assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null });
+    assert.match(document.body.textContent, /A saved line 0/);
     dataset = "B";
     await click("Load more");
     assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: "line-99" });
@@ -1181,6 +1194,14 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(document.querySelector("h1").textContent, "Save analysis line", "late preview cannot open Edit line from the shelf");
     assert.equal(document.querySelector("h3").textContent, "Saved lines");
     assert.equal(conflictSignal.aborted, true, "shelf navigation cancels the disposable preview");
+
+    await openReplacementDraft();
+    saveOpeningReply = () => Response.json({ code: "opening_answer_withheld",
+      error: "Finish the active Study exercise before viewing or saving these opening moves." }, { status: 409 });
+    await submit("Add line");
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null, "withheld fresh Save is a definite non-acceptance");
+    assert.match(document.body.textContent, /Finish the active Study exercise/);
+    assert.equal(button("Add line").disabled, false, "the draft remains available");
 
     await openReplacementDraft();
     holdConflictRead = true;
