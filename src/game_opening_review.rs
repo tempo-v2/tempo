@@ -264,6 +264,57 @@ pub(crate) enum BookOutcome {
     Observed(OpeningObservation),
 }
 
+/// A prechecked publication fact for one learner position. An unresolved
+/// authored conflict stops the walk without becoming an authoring gap.
+pub(crate) enum CoverageReply<'a> {
+    Missing,
+    Authored(&'a str),
+    Unresolved,
+}
+
+pub(crate) enum CoverageEncounter {
+    OutsideScope,
+    Reached,
+    Gap { position: String, suffix: Vec<String> },
+}
+
+/// Follow actual opponent moves and only the published learner replies after
+/// the anchor. Count an anchor on the final board without issuing a gap there.
+pub(crate) fn coverage_encounter<'a>(
+    game: &crate::game_ir::Mainline,
+    learner: Color,
+    anchor: &str,
+    horizon: u32,
+    mut reply: impl FnMut(&str) -> CoverageReply<'a>,
+    stopped: &dyn Fn() -> bool,
+) -> Result<CoverageEncounter> {
+    let mut board = chess::position(game.start())?;
+    let mut reached = false;
+    let mut suffix = Vec::new();
+    let mut moves = game.moves();
+    loop {
+        ensure!(!stopped(), Unavailable);
+        if !chess::within_learner_horizon(&board, learner, horizon) {
+            break;
+        }
+        let position = chess::position_id(&board);
+        reached |= position == anchor;
+        let Some(played) = moves.next() else { break };
+        if reached {
+            if board.turn() == learner {
+                match reply(&position) {
+                    CoverageReply::Missing => return Ok(CoverageEncounter::Gap { position, suffix }),
+                    CoverageReply::Authored(expected) if expected == played => {}
+                    _ => break,
+                }
+            }
+            suffix.push(played.clone());
+        }
+        board.play_unchecked(chess::parse_move(&board, &played)?);
+    }
+    Ok(if reached { CoverageEncounter::Reached } else { CoverageEncounter::OutsideScope })
+}
+
 pub(crate) struct OpeningObservation {
     pub(crate) kind: &'static str,
     pub(crate) position: String,

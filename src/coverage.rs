@@ -189,6 +189,7 @@ pub fn backfill_views(db: &Connection) -> Result<()> {
 pub(crate) type WithheldPositions = fn(&Connection) -> Result<Vec<String>>;
 
 pub mod review;
+pub(crate) mod priority;
 mod scan;
 pub use catalog::authored_reply_revision as revision;
 pub use scan::{ScanFailure, start};
@@ -476,6 +477,7 @@ static APPLY: Semaphore = Semaphore::const_new(1);
 pub(crate) async fn drain() {
     let _rank_apply = APPLY.acquire().await;
     scan::drain().await;
+    priority::drain().await;
 }
 
 fn apply_receipt(db: &Connection, report: &str, command: &str) -> Result<Option<Value>> {

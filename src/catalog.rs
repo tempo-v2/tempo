@@ -416,6 +416,33 @@ pub fn next_repertoire(db: &Connection, color: &str, after: &str) -> Result<Opti
         .optional()?)
 }
 
+/// Bounded published replies for an offline Coverage traversal. Conflicted
+/// publications are explicit and must stop the traversal.
+pub(crate) fn coverage_replies(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Result<std::collections::BTreeMap<String, Option<String>>> {
+    const LIMIT: usize = 16_384;
+    let mut statement = db.prepare(
+        "SELECT position_id,
+                CASE WHEN quarantined=0 AND octet_length(answers)<=32 THEN answers END
+         FROM current_opening_cards WHERE repertoire_id=?1 AND color=?2 LIMIT ?3",
+    )?;
+    let mut rows = statement.query((repertoire, color, LIMIT + 1))?;
+    let mut replies = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        ensure!(!stopped() && replies.len() < LIMIT, crate::optional_read::Unavailable);
+        let answer: Option<String> = row.get(1)?;
+        let movement = answer.as_deref()
+            .map(serde_json::from_str::<[String; 1]>)
+            .transpose()?.map(|[movement]| movement);
+        replies.insert(row.get(0)?, movement);
+    }
+    Ok(replies)
+}
+
 pub struct CurrentOpeningReply {
     pub id: String,
     pub version: String,
@@ -787,7 +814,7 @@ pub fn visit_authored_routes(
     stopped: &dyn Fn() -> bool,
     mut visit: impl FnMut(Route) -> Result<()>,
 ) -> Result<bool> {
-    visit_bounded_routes(db, repertoire, color, stopped, false, |route, _| {
+    visit_bounded_routes(db, repertoire, color, stopped, false, |_, route, _| {
         visit(route)
     })
 }
@@ -798,9 +825,36 @@ pub(crate) fn visit_game_pattern_routes(
     repertoire: &str,
     color: &str,
     stopped: &dyn Fn() -> bool,
-    visit: impl FnMut(Route, usize) -> Result<()>,
+    mut visit: impl FnMut(Route, usize) -> Result<()>,
 ) -> Result<bool> {
-    visit_bounded_routes(db, repertoire, color, stopped, true, visit)
+    visit_bounded_routes(db, repertoire, color, stopped, true, |_, route, start| visit(route, start))
+}
+
+pub(crate) fn visit_coverage_anchors(
+    db: &Connection, repertoire: &str, color: &str, stopped: &dyn Fn() -> bool,
+    mut visit: impl FnMut(String, Route) -> Result<()>,
+) -> Result<bool> {
+    visit_bounded_routes(db, repertoire, color, stopped, true, |line, mut route, start| {
+        ensure!(start < route.moves.len(), RouteUnavailable);
+        route.moves.truncate(start);
+        visit(line.into(), route)
+    })
+}
+
+pub(crate) fn has_coverage_anchor(
+    db: &Connection, repertoire: &str, color: &str, line: &str, route: &Route, anchor: usize,
+) -> Result<bool> {
+    let saved: Option<(String, usize)> = db.query_row(
+        "SELECT o.canonical_route,o.start_at FROM opening_catalog_head h
+         CROSS JOIN opening_catalog_line m ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+         CROSS JOIN openings o ON o.id=m.line
+         WHERE (h.repertoire,h.color,m.line)=(?1,?2,?3) AND octet_length(o.canonical_route)<=16384",
+        (repertoire, color, line), |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((saved, start)) = saved else { return Ok(false) };
+    let saved: Route = serde_json::from_str(&saved)?;
+    Ok(start == anchor && saved.fen == route.fen &&
+        saved.moves.get(..start) == route.moves.get(..anchor))
 }
 
 fn visit_bounded_routes(
@@ -809,7 +863,7 @@ fn visit_bounded_routes(
     color: &str,
     stopped: &dyn Fn() -> bool,
     with_authored_start: bool,
-    mut visit: impl FnMut(Route, usize) -> Result<()>,
+    mut visit: impl FnMut(&str, Route, usize) -> Result<()>,
 ) -> Result<bool> {
     let start_at = if with_authored_start {
         "o.start_at"
@@ -818,7 +872,7 @@ fn visit_bounded_routes(
     };
     let mut query = db.prepare(&format!(
         "SELECT CASE WHEN octet_length(o.canonical_route)<=16384
-                    THEN o.canonical_route END,{start_at}
+                    THEN o.canonical_route END,{start_at},m.line
          FROM opening_catalog_head h CROSS JOIN opening_catalog_line m
          ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
          CROSS JOIN openings o ON o.id=m.line
@@ -843,7 +897,7 @@ fn visit_bounded_routes(
             return Ok(false);
         };
         moves_left = remaining;
-        visit(route, row.get(1)?)?;
+        visit(row.get_ref(2)?.as_str()?, route, row.get(1)?)?;
     }
     Ok(false)
 }

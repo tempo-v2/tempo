@@ -70,6 +70,8 @@ pub struct Draft {
     pgn: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     anchor: Option<DraftAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    priority_repertoire: Option<String>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -82,6 +84,7 @@ struct Edit {
     dataset: String,
     repertoire: String,
     revision: i64,
+    priority_line_revision: Option<i64>,
     command: String,
     plans: Vec<catalog::OpeningPlan>,
     batched: bool,
@@ -126,19 +129,24 @@ fn build_with_disclosure(
         "Paste one PGN up to 128 KiB."
     );
     let command = chess::id(&["gap-save-v1", &serde_json::to_string(&draft)?]);
-    let (scan, revision, gap) = coverage::selected(c, &draft.report, draft.gap)?;
+    let (scan, revision, gap) = if let Some(repertoire) = &draft.priority_repertoire {
+        coverage::priority::selected(c, &draft.report, draft.gap, repertoire)?
+    } else {
+        coverage::selected(c, &draft.report, draft.gap)?
+    };
     ensure!(
         scan.variant.is_none(),
         "Use the destination shown by the variant editor."
     );
     let target = chess::position_id(&chess::position(&gap.fen)?);
-    let lead = (draft.anchor.is_some() || disclosure.is_some())
+    let anchor = draft.anchor.or(draft.priority_repertoire.as_ref().map(|_| DraftAnchor::RecordedLeadIn));
+    let lead = (anchor.is_some() || disclosure.is_some())
         .then(|| coverage::recorded_lead_in(&scan, &gap));
     if let Some(scope) = disclosure.as_deref_mut() {
         scope.position(target.clone())?;
         scope.route(lead.as_ref().expect("requested lead"), stopped)?;
     }
-    let prefix = draft.anchor.and(lead);
+    let prefix = anchor.and(lead);
     if let Some(prefix) = &prefix {
         let board = chess::board_at(prefix, prefix.moves.len())?;
         ensure!(
@@ -207,6 +215,9 @@ fn build_with_disclosure(
             "The PGN must reach this gap and supply a reply."
         }
     );
+    if draft.priority_repertoire.is_some() {
+        ensure!(plans.len() == 1 && plans[0].cards.len() == 1, "Confirm one reply for this gap.");
+    }
     let mut responses = BTreeMap::<String, Vec<&catalog::OpeningCard>>::new();
     for card in plans.iter().flat_map(|plan| &plan.cards) {
         ensure!(!stopped(), writer::Unavailable);
@@ -288,6 +299,9 @@ fn build_with_disclosure(
         + reply_writes
         > catalog::ONLINE_WRITE_LIMIT
         || has_checkpoint(c, &command)?;
+    ensure!(draft.priority_repertoire.is_none() || !batched, catalog::OverBudget);
+    let priority_line_revision = draft.priority_repertoire.as_ref()
+        .map(|repertoire| opening_replacement::revision(c, repertoire)).transpose()?;
     let preview = json!({
         "command":command, "responses":rows, "batched":batched,
         "new_replies":new_responses, "conflicts":conflicts.values().collect::<Vec<_>>(),
@@ -296,6 +310,7 @@ fn build_with_disclosure(
         dataset: crate::db::dataset(c)?,
         repertoire: scan.repertoire,
         revision,
+        priority_line_revision,
         command,
         plans,
         batched,
@@ -588,6 +603,7 @@ fn plan_replacement(
     edit: &Edit,
     stopped: &dyn Fn() -> bool,
 ) -> Result<opening_replacement::Replacement> {
+    ensure!(input.draft.priority_repertoire.is_none(), "A priority gap cannot replace saved replies.");
     let (scan, _, _) = coverage::selected(c, &input.draft.report, input.draft.gap)?;
     opening_replacement::plan_until(
         c,
@@ -944,6 +960,9 @@ fn commit(
         coverage::revision(&tx, &edit.repertoire)? == edit.revision,
         Stale
     );
+    if let Some(expected) = edit.priority_line_revision {
+        ensure!(opening_replacement::revision(&tx, &edit.repertoire)? == expected, Stale);
+    }
 
     ensure!(!edit.has_conflicts, Conflicts);
     let before = tx.total_changes();
@@ -1259,7 +1278,7 @@ mod tests {
             db.execute("INSERT INTO coverage_report VALUES('scan',?1,?2,?3,?4)",
                 (&repertoire, before, scan.to_string(), forecast.to_string()))?;
             coverage::backfill_views(&db)?;
-            let draft = Draft { report: "scan".into(), gap: 0, pgn: pgn.into(), anchor: None };
+            let draft = Draft { report: "scan".into(), gap: 0, pgn: pgn.into(), anchor: None, priority_repertoire: None };
             let initial = build(&db, draft.clone())?;
             assert_eq!(initial.batched, batched);
             let command = initial.command.clone();
@@ -1426,6 +1445,7 @@ mod tests {
             gap: 0,
             pgn: "1. Nf3 Nc6 2. e4 e5 3. Nc3 Nf6 4. d4 *".into(),
             anchor: None,
+            priority_repertoire: None,
         };
         let route = main(&draft.pgn)?;
         let anchor = chess::board_at(&route, 2)?;
@@ -1824,6 +1844,7 @@ mod tests {
             gap: 0,
             pgn: pgn.into(),
             anchor: None,
+            priority_repertoire: None,
         };
         let edit = build(&db, draft.clone())?;
         assert!(
@@ -1918,6 +1939,7 @@ mod tests {
             has_conflicts: false,
             preview: Value::Null,
             anchor: String::new(),
+            priority_line_revision: None,
             recorded_moves: None,
             conflicts: BTreeMap::new(),
         };
@@ -2000,6 +2022,7 @@ mod tests {
                 has_conflicts: false,
                 preview: Value::Null,
                 anchor: String::new(),
+                priority_line_revision: None,
                 recorded_moves: None,
                 conflicts: BTreeMap::new(),
             };
@@ -2081,6 +2104,7 @@ mod tests {
                 has_conflicts: false,
                 preview: Value::Null,
                 anchor: String::new(),
+                priority_line_revision: None,
                 recorded_moves: None,
                 conflicts: BTreeMap::new(),
             })

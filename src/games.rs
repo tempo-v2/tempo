@@ -1309,6 +1309,27 @@ pub(crate) fn pattern_high_water(db: &Connection) -> Result<i64> {
     )
 }
 
+pub(crate) fn coverage_archive_revision(db: &Connection) -> Result<i64> {
+    Ok(db.query_row("SELECT revision FROM coverage_game_revision WHERE singleton=1", [], |row| row.get(0))?)
+}
+
+pub(crate) struct CoverageGameAddress {
+    pub(crate) ordinal: i64,
+    pub(crate) id: String,
+    pub(crate) color: String,
+}
+
+pub(crate) fn coverage_archive_page(
+    db: &Connection, after: i64, through: i64,
+) -> Result<Vec<CoverageGameAddress>> {
+    let mut statement = db.prepare_cached(
+        "SELECT ordinal,id,learner_color FROM games WHERE ordinal>?1 AND ordinal<=?2 ORDER BY ordinal LIMIT 16",
+    )?;
+    Ok(statement.query_map((after, through), |row| Ok(CoverageGameAddress {
+        ordinal: row.get(0)?, id: row.get(1)?, color: row.get(2)?,
+    }))?.collect::<rusqlite::Result<_>>()?)
+}
+
 pub(crate) struct PatternGame {
     pub(crate) ordinal: i64,
     pub(crate) id: String,

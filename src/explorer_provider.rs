@@ -372,6 +372,8 @@ impl Endpoint {
 pub(crate) struct Query {
     dataset: String,
     fen: String,
+    #[serde(default)]
+    all_moves: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -385,6 +387,14 @@ struct Counts {
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Moves {
     moves: Vec<Counts>,
+    #[serde(default)]
+    white: Option<u64>,
+    #[serde(default)]
+    draws: Option<u64>,
+    #[serde(default)]
+    black: Option<u64>,
+    #[serde(skip_deserializing)]
+    complete: bool,
 }
 
 #[derive(Serialize)]
@@ -437,11 +447,13 @@ async fn read(endpoint: Endpoint, input: Query) -> Result<View> {
     let Some(credential) = credential else {
         return Ok(View::NeedsToken);
     };
+    let legal_count = crate::chess::legal(&board).len();
+    let limit = if input.all_moves { legal_count } else { 20 };
     let request = client()?
         .get("https://explorer.lichess.org/lichess")
         .query(&[
             ("fen", crate::chess::fen(&board)),
-            ("moves", "20".into()),
+            ("moves", limit.to_string()),
             ("topGames", "0".into()),
             ("variant", "standard".into()),
             ("recentGames", "0".into()),
@@ -478,7 +490,7 @@ async fn read(endpoint: Endpoint, input: Query) -> Result<View> {
             bytes.extend_from_slice(&chunk);
         }
         let mut data: Moves = serde_json::from_slice(&bytes)?;
-        ensure!(data.moves.len() <= 20, "Explorer returned too many moves");
+        ensure!(data.moves.len() <= limit, "Explorer returned too many moves");
         let mut unique = std::collections::BTreeSet::new();
         for row in &mut data.moves {
             let movement = crate::chess::parse_move(&board, &row.uci)?;
@@ -492,6 +504,13 @@ async fn read(endpoint: Endpoint, input: Query) -> Result<View> {
                 "Invalid game statistics"
             );
         }
+        let totals = data.moves.iter().try_fold([0u64; 3], |[white, draws, black], row| {
+            Some([white.checked_add(row.white)?, draws.checked_add(row.draws)?, black.checked_add(row.black)?])
+        });
+        data.complete = data.moves.len() == legal_count || matches!(
+            (totals, data.white, data.draws, data.black),
+            (Some(sum), Some(white), Some(draws), Some(black)) if sum == [white, draws, black]
+        );
         Ok::<View, anyhow::Error>(View::Ready(data))
     };
     Ok(match tokio::time::timeout_at(deadline, work).await {
@@ -725,6 +744,7 @@ mod tests {
         let query = |dataset: &str| Query {
             dataset: dataset.into(),
             fen: fen.into(),
+            all_moves: false,
         };
         assert!(matches!(
             restored_endpoint.moves(query(&prior_dataset)).await?,

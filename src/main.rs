@@ -2301,6 +2301,8 @@ fn browser_routes(app: &App) -> Router<App> {
             post(http_analysis::save_variant).layer(DefaultBodyLimit::max(128 * 1024)),
         )
         .route("/api/coverage/{id}/gaps", get(http_analysis::coverage_gaps))
+        .route("/api/coverage/priority", get(http_analysis::priority_gaps).post(http_analysis::refresh_priority_gaps))
+        .route("/api/coverage/priority/gap", get(http_analysis::inspect_priority_gap))
         .route(
             "/api/coverage/{id}/studied",
             get(http_analysis::coverage_studied),
