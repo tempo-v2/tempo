@@ -1,4 +1,5 @@
 """Coverage arithmetic with explicit conditional opponent distributions."""
+import json
 import unittest
 import chess
 from coverage import forecast
@@ -28,8 +29,16 @@ class CoverageTest(unittest.TestCase):
                 moves["g2g3" if board.piece_at(chess.F3) else "g1f3"] = 1.
             return moves
 
-        report = forecast(data, predict)
-        self.assertEqual([g["probability"] for g in report["gaps"]], [1.])
+        report = json.loads(json.dumps(forecast(data, predict)))
+        gap, = report["gaps"]
+        self.assertEqual(gap["probability"], 1.)
+        self.assertEqual(gap["moves"], ["g2g3", "d7d5", "g1f3"])
+        self.assertEqual(gap.get("alternate_routes"), [["g1f3", "d7d5", "g2g3"]])
+        bounded = forecast(data, predict, limit=4)
+        gap, = bounded["gaps"]
+        self.assertEqual(gap["probability"], .7)
+        self.assertEqual(gap.get("alternate_routes", []), [])
+        self.assertEqual(bounded["unresolved"], .3)
         response(["g1f3", "d7d5", "g2g3"], "shared", "g8f6")
         report = forecast(data, predict)
         self.assertEqual(report["reach"]["shared"], 1.)
