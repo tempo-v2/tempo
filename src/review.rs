@@ -89,7 +89,7 @@ pub fn move_full_line(
     )?;
     let mut reviewed = None;
     let result = if let Some(rating) = step.rating {
-        let mut outcome = full_line::Outcome {
+        let mut outcome = crate::study::FullLineOutcome {
             rating,
             repeat: RepeatDisposition::None,
             due_day: None,

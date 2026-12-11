@@ -1,6 +1,6 @@
 use super::Query;
 use crate::{
-    book_miss, catalog, db, full_line, full_line_store, game_feedback, games, job_store, jobs,
+    book_miss, catalog, db, full_line_store, game_feedback, games, job_store, jobs,
     lichess_catalog, opening_edit, opening_miss, opening_playback,
     optional_read::{self, Reader},
     queue, queue_store,
@@ -246,7 +246,7 @@ query!(
 query!(
     pack_resume,
     i64,
-    full_line::View,
+    crate::study::FullLineView,
     LichessPlays,
     |db, play| full_line_store::resume_tactics(db, play)
 );

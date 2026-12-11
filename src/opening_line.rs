@@ -8,7 +8,7 @@ use crate::{
     chess, db,
     learning::{self, Rating},
     opening_session::{self as session, Action, Phase, Role},
-    study::{self, Activity, AnswerAction, Conflict, Review},
+    study::{self, Activity, AnswerAction, Conflict, OpeningFeedback, OpeningLineView, Review},
 };
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
@@ -40,37 +40,6 @@ impl std::fmt::Display for ContextUnavailable {
     }
 }
 impl std::error::Error for ContextUnavailable {}
-
-#[derive(Serialize)]
-pub struct Feedback {
-    pub before: String,
-    pub moves: Vec<String>,
-    pub correct: bool,
-    pub shown: Option<String>,
-    pub rating: Option<Rating>,
-}
-
-#[derive(Serialize)]
-pub struct View {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) repertoire_label: Option<String>,
-    pub run: i64,
-    pub revision: i64,
-    pub phase: Phase,
-    pub role: Option<Role>,
-    pub index: usize,
-    pub prompts: usize,
-    pub feedback: Option<Feedback>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub settled_feedback: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repertoire_nudge: Option<bool>,
-    pub assessment: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub guide: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub arrival: Option<chess::Route>,
-}
 
 pub struct Assessment {
     pub attempt: i64,
@@ -621,7 +590,7 @@ fn project(
     let guide = (state.phase == Phase::Correction
         || state.phase == Phase::Prompt && matches!(state.role, Some(Role::Teach | Role::Show)))
     .then(|| step.movement.clone());
-    let feedback = state.feedback.as_ref().map(|f| Feedback {
+    let feedback = state.feedback.as_ref().map(|f| OpeningFeedback {
         before: f.before.clone(),
         moves: f.moves.clone(),
         correct: f.correct,
@@ -645,7 +614,7 @@ fn project(
         },
         activity: Activity::OpeningLine {
             result: (),
-            opening: View {
+            opening: OpeningLineView {
                 repertoire_label: run.repertoire_label,
                 run: run.id,
                 revision: state.revision,

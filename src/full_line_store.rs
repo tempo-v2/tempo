@@ -2,10 +2,8 @@
 use crate::{
     chess::{self, Route},
     db,
-    full_line::{
-        Branch, InitialCard, Move, MoveReply, Outcome, PublishedExercise, Step, Surface, View,
-    },
-    study::Conflict,
+    full_line::{Branch, InitialCard, Move, MoveReply, PublishedExercise, Step, Surface},
+    study::{Conflict, FullLineOutcome, FullLineView},
 };
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
@@ -18,7 +16,7 @@ pub struct Play {
     pub mode: String,
     pub review: Option<i64>,
     pub ply: usize,
-    pub result: Option<Outcome>,
+    pub result: Option<FullLineOutcome>,
     pub route: Route,
     final_move: Option<String>,
     pub branches: Vec<Branch>,
@@ -80,7 +78,7 @@ pub fn load(db: &Connection, id: i64) -> Result<Play> {
         branch: row.10,
     })
 }
-fn view(db: &Connection, id: i64) -> Result<View> {
+fn view(db: &Connection, id: i64) -> Result<FullLineView> {
     let Play {
         puzzle,
         mode,
@@ -97,7 +95,7 @@ fn view(db: &Connection, id: i64) -> Result<View> {
     let board = chess::board_at(&route, ply)?;
     let color = chess::color_name(chess::position(&route.fen)?.turn()).to_owned();
     let finished = result.is_some();
-    Ok(View {
+    Ok(FullLineView {
         dataset: db::dataset(db)?,
         play: id,
         puzzle,
@@ -133,10 +131,10 @@ pub fn pending(db: &Connection, after: i64) -> Result<Vec<Pending>> {
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
-pub fn resume(db: &Connection, id: i64) -> Result<View> {
+pub fn resume(db: &Connection, id: i64) -> Result<FullLineView> {
     view(db, id)
 }
-pub fn resume_tactics(db: &Connection, id: i64) -> Result<View> {
+pub fn resume_tactics(db: &Connection, id: i64) -> Result<FullLineView> {
     check_surface(db, id, Surface::Tactics)?;
     view(db, id)
 }
@@ -289,7 +287,7 @@ pub fn replay_start(
     puzzle_key: &str,
     practice_requested: bool,
     catalog_revision: &str,
-) -> Result<Option<View>> {
+) -> Result<Option<FullLineView>> {
     let prior: Option<(String, bool, i64, Option<String>)> = db
         .query_row(
             "SELECT puzzle,practice,play,revision FROM lichess_starts WHERE request=?1",
@@ -316,7 +314,7 @@ pub fn start_published(
     version: &str,
     practice: bool,
     revision: &str,
-) -> Result<View> {
+) -> Result<FullLineView> {
     let existing = if practice {
         None
     } else {
@@ -566,7 +564,7 @@ pub(crate) fn settled_tactic_root(
     let Some((version, fen, Some(best), result, action)) = row else {
         return Ok(None);
     };
-    let tried = match (serde_json::from_str::<Outcome>(&result)?.rating, action) {
+    let tried = match (serde_json::from_str::<FullLineOutcome>(&result)?.rating, action) {
         (crate::learning::Rating::Again, Some(action)) => match serde_json::from_str(&action)? {
             crate::study::AnswerAction::Play(tried) if tried != best => Some(tried),
             _ => None,
@@ -595,9 +593,9 @@ pub fn commit_move(
     input: &Move,
     action: &str,
     step: Step,
-    result: Option<Outcome>,
+    result: Option<FullLineOutcome>,
     reviewed: Option<i64>,
-) -> Result<View> {
+) -> Result<FullLineView> {
     let result = result
         .map(|value| serde_json::to_string(&value))
         .transpose()?;

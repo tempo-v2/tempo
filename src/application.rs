@@ -1031,7 +1031,7 @@ impl PackPending {
     }
 }
 
-store_capability!(PackResume, Query<i64, full_line::View>, queries::pack_resume, database);
+store_capability!(PackResume, Query<i64, crate::study::FullLineView>, queries::pack_resume, database);
 
 impl PackResume {
     pub(super) async fn pack_resume(&self, play: i64) -> ViewResult {
@@ -1039,7 +1039,7 @@ impl PackResume {
     }
 }
 
-store_capability!(PackStart, Command<lichess_play::Start, full_line::View>, commands::pack_start, writer);
+store_capability!(PackStart, Command<lichess_play::Start, crate::study::FullLineView>, commands::pack_start, writer);
 
 impl PackStart {
     pub(super) async fn pack_start(&self, input: lichess_play::Start) -> ApiResult {

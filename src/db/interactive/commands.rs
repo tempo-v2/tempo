@@ -35,7 +35,7 @@ command!(
 command!(
     pack_start,
     lichess_play::Start,
-    full_line::View,
+    crate::study::FullLineView,
     lichess_play::start
 );
 command!(

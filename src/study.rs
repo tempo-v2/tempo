@@ -1,4 +1,5 @@
 use crate::{chess, learning::Rating};
+use opening_study::{Phase, Role};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -224,13 +225,67 @@ pub enum Activity {
     },
     OpeningLine {
         result: (),
-        opening: crate::opening_line::View,
+        opening: OpeningLineView,
     },
     FullLine {
         // Preserve the top-level null expected by browsers from the prior release.
         result: (),
-        puzzle: crate::full_line::View,
+        puzzle: FullLineView,
     },
+}
+
+#[derive(Serialize)]
+pub struct OpeningFeedback {
+    pub before: String,
+    pub moves: Vec<String>,
+    pub correct: bool,
+    pub shown: Option<String>,
+    pub rating: Option<Rating>,
+}
+
+#[derive(Serialize)]
+pub struct OpeningLineView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) repertoire_label: Option<String>,
+    pub run: i64,
+    pub revision: i64,
+    pub phase: Phase,
+    pub role: Option<Role>,
+    pub index: usize,
+    pub prompts: usize,
+    pub feedback: Option<OpeningFeedback>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled_feedback: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repertoire_nudge: Option<bool>,
+    pub assessment: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guide: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrival: Option<chess::Route>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct FullLineOutcome {
+    pub rating: Rating,
+    pub repeat: RepeatDisposition,
+    pub due_day: Option<String>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct FullLineView {
+    pub dataset: String,
+    pub play: i64,
+    pub puzzle: String,
+    pub step: i64,
+    pub mode: String,
+    pub fen: String,
+    pub color: String,
+    pub legal: Vec<String>,
+    pub last_move: Option<String>,
+    pub result: Option<FullLineOutcome>,
+    pub solution: Option<chess::Route>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payoff: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

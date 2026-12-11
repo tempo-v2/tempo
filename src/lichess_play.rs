@@ -1,8 +1,8 @@
 //! Lichess pack Start and first-card identity. Issued plays use full-line Study.
 use crate::{
     chess,
-    full_line::{InitialCard, View},
-    full_line_store, lichess_catalog,
+    full_line::InitialCard,
+    full_line_store, lichess_catalog, study::FullLineView,
 };
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior};
@@ -16,7 +16,7 @@ pub struct Start {
     request: String,
     practice: bool,
 }
-pub fn start(db: &mut Connection, input: Start) -> Result<View> {
+pub fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
     ensure!(
         input.request.len() == 36
             && input
