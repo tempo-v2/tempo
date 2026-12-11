@@ -47,10 +47,10 @@ function decodeReview(reply, report, index, fen) {
   return reply;
 }
 
-export function GapReview({ report, index, fen, color, start, initiallyWithheld, staged, canReview, canStage, canRescan, onStage, onRescan, onWithheld }) {
+export function GapReview({ report, index, fen, color, start, staged, canReview, canStage, canRescan, onStage, onRescan, onWithheld }) {
   const [sortBy, setSortBy] = useState(null);
   const [retry, setRetry] = useState(0);
-  const [review, setReview] = useState(initiallyWithheld ? { status: "withheld" } : null);
+  const [review, setReview] = useState(null);
   const [selection, setSelection] = useState(null);
   const [example, setExample] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -107,7 +107,7 @@ export function GapReview({ report, index, fen, color, start, initiallyWithheld,
   const arrow = selected?.first_move;
   const shapes = arrow ? [{ orig: arrow.slice(0, 2), dest: arrow.slice(2, 4), brush: "green" }] : [];
   const stale = ["covered", "stale", "conflict"].includes(review?.status);
-  const unavailable = ["busy", "unavailable", "withheld"].includes(review?.status);
+  const unavailable = ["busy", "unavailable"].includes(review?.status);
 
   return <section aria-label="Review gap">
     <div className="similar-moves-board">
@@ -117,9 +117,7 @@ export function GapReview({ report, index, fen, color, start, initiallyWithheld,
     {loading && <p role="status">Reviewing moves…</p>}
     {!loading && (!review || unavailable) &&
       <button type="button" disabled={!canReview} onClick={() => setRetry(value => value + 1)}>{review ? "Retry review" : "Review moves"}</button>}
-    {unavailable && <p>{review.status === "withheld"
-      ? "Finish the active Study exercise before reviewing these moves."
-      : "Move review is temporarily unavailable."}</p>}
+    {unavailable && <p>Move review is temporarily unavailable.</p>}
     {review?.status === "covered" && <p>Already covered · {review.san}</p>}
     {review?.status === "conflict" && <p>This position has an unresolved repertoire conflict.</p>}
     {review?.status === "stale" && <p>The repertoire has changed since this scan.</p>}

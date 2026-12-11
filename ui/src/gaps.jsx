@@ -162,9 +162,15 @@ function keepReportFreshness(report, observed) {
     : { ...report, stale, model_superseded };
 }
 
+const withheldReportMessage = "Finish the active Study exercise before viewing these coverage gaps.";
+
+function isWithheldReportPage(page, id, dataset) {
+  return page?.id === id && page.dataset === dataset && page.withheld === true;
+}
+
 function requireReportPage(page, id, dataset) {
-  if (page?.id === id && page.dataset === dataset && page.withheld === true) {
-    throw Object.assign(new Error("Finish the active Study exercise before viewing these coverage gaps."),
+  if (isWithheldReportPage(page, id, dataset)) {
+    throw Object.assign(new Error(withheldReportMessage),
       { code: "opening_answer_withheld" });
   }
   if (page?.id !== id || page.dataset !== dataset || !Array.isArray(page.gaps) ||
@@ -324,7 +330,6 @@ function DatasetGaps({
   const [pickerLookupFailed, setPickerLookupFailed] = useState(false);
   const [pickerLookupRetry, setPickerLookupRetry] = useState(0);
   const [requestedReview, setRequestedReview] = useState(null);
-  const [withheldEvidence, setWithheldEvidence] = useState(null);
   const gapHeading = useRef(null);
   function refreshJournal() {
     const current = currentDraft();
@@ -570,21 +575,20 @@ function DatasetGaps({
       verifyVariantDraft();
       const page = await readViewWithRetry("coverage/" + id + "/gaps", signal);
       signal.throwIfAborted();
+      if (scanOwner.current?.controller !== controller) return;
+      const observed = observedReport.current;
+      if (isWithheldReportPage(page, id, dataset) && observed && observed.id === reportOf(currentDraft()) &&
+          (observed.id === id || observed.disclosure_basis !== page.disclosure_basis)) {
+        // Withholding revokes the old report even when this scan cannot replace the edited draft.
+        rejectReport(withheldReportMessage);
+        return;
+      }
       verifyVariantDraft();
-      if (scanOwner.current?.controller !== controller || localStorage.getItem(storage) !== scanDraft ||
+      if (localStorage.getItem(storage) !== scanDraft ||
           localStorage.getItem(acknowledgementKey(storage, "save")) !== acceptedSave ||
           localStorage.getItem(acknowledgementKey(storage, "apply")) !== acceptedApply ||
           stored(storage + ".save") || stored(storage + ".apply")) return;
-      let next;
-      try {
-        next = requireReportPage(page, id, dataset);
-      } catch (failure) {
-        if (failure.code === "opening_answer_withheld" && observedReport.current &&
-            (observedReport.current.id === id || observedReport.current.disclosure_basis !== page.disclosure_basis)) {
-          concealReport();
-        }
-        throw failure;
-      }
+      const next = requireReportPage(page, id, dataset);
       reportGeneration.current++;
       cancelGapPages();
       setAppendState(null);
@@ -668,7 +672,7 @@ function DatasetGaps({
       if (e.code === "opening_answer_withheld") {
         const latest = currentDraft();
         if (latest.pending?.command === command.command) {
-          withholdEvidence(evidenceScope(latest, observedReport.current?.disclosure_basis));
+          withholdReport(command.draft.report, disclosureBasis, e.message);
         }
       }
       const stale = e.code === "stale_gap" || e.code === "gap_save_interrupted";
@@ -857,11 +861,12 @@ function DatasetGaps({
     setTrim(null);
     setConfirmation(null);
   }
-  function withholdEvidence(scope) {
-    if (!mounted.current || scope !== evidenceScope(currentDraft(), observedReport.current?.disclosure_basis)) return;
-    clearPreview();
-    setRequestedReview(null);
-    setWithheldEvidence(prior => ({ scope, revision: (prior?.revision ?? 0) + 1 }));
+  function withholdReport(id, basis, message) {
+    const observed = observedReport.current;
+    if (!mounted.current || !observed || observed.id !== id ||
+        observed.disclosure_basis !== basis || reportOf(currentDraft()) !== id) return;
+    // An addressed denial can cover the lead-in as well as the optional result.
+    rejectReport(message);
   }
   function isCurrent(candidate, choices) {
     const latest = currentDraft();
@@ -884,8 +889,8 @@ function DatasetGaps({
       const reply = await disposableAttempt(path, payload, controller.signal, AUTHORING_ATTEMPT_MS);
       if (previewOwner.current === request && request.owns()) return show(reply);
     } catch (error) {
-      if (previewOwner.current === request && request.owns() && error.code === "opening_answer_withheld") {
-        withholdEvidence(scope);
+      if (previewOwner.current === request && error.code === "opening_answer_withheld") {
+        withholdReport(candidate.report, disclosureBasis, error.message);
       }
       throw error;
     } finally {
@@ -961,7 +966,6 @@ function DatasetGaps({
   const status = pendingFeedback?.message;
   const blocked = locked || report?.stale || Boolean(saved);
   const blockedSelection = locked || Boolean(saved);
-  const reviewWithheld = withheldEvidence?.scope === currentEvidence ? withheldEvidence : null;
   const reviewStart = requestedReview?.report === reportId && requestedReview?.index === gapIndex &&
     requestedReview?.basis === disclosureBasis ? requestedReview : null;
   const hasGap = Boolean(gap);
@@ -1061,10 +1065,11 @@ function DatasetGaps({
       </section>}
       {gap && !report.scan.variant && <section><h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3><p>{lead(report,gap).text}</p>
         {!saved && <GapReview
-          key={JSON.stringify([currentEvidence, reviewWithheld?.revision])}
+          key={currentEvidence}
           report={report.id} index={gapIndex} fen={gap.fen} color={report.scan.color}
-          start={reviewStart} initiallyWithheld={Boolean(reviewWithheld)}
-          onWithheld={() => withholdEvidence(currentEvidence)}
+          start={reviewStart}
+          onWithheld={() => withholdReport(report.id, disclosureBasis,
+            "Finish the active Study exercise before reviewing these moves.")}
           staged={staged ? draft.stagedReply.movement : null} canReview={!locked}
           canStage={!blocked && !hasReplacements && (!draft.pgn?.trim() || !!staged)}
           canRescan={!locked} onStage={stageReply}

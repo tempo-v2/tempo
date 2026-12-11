@@ -724,7 +724,7 @@ for (const scenario of [
           await act(async () => incomingPreview.resolve(visiblePreview()));
         }
         assert.doesNotMatch(document.body.textContent, /Nc3|Staged repertoire changes/);
-        assert.equal(button("Save to repertoire")?.disabled, true);
+        assert.equal(button("Save to repertoire"), undefined);
       } else {
         if (!cached) {
           assert.equal(reviewSignal?.aborted, true, "withholding aborts this gap's active review");
@@ -733,12 +733,14 @@ for (const scenario of [
         assert.doesNotMatch(document.body.textContent, /Already covered|Bb5/);
       }
       assert.match(document.body.textContent, /Finish the active Study exercise before reviewing these moves/);
-      assert.equal(button("Retry review")?.disabled, false);
+      assert.equal(button("Reload gaps")?.disabled, false);
+      assert.equal(document.querySelector('[aria-label="Review gap"]'), null);
       assert.equal(values.get(draftKey), draft);
       assert.equal(values.size, 1, "disclosure observations do not write to the journal");
       assert.equal(reviewCalls, reviewWithheld && cached ? 2 : 1, "invalidation never starts a review");
       allowFreshReview = true;
-      await click("Retry review");
+      await click("Reload gaps");
+      await click("Review moves");
       assert.match(document.body.textContent, /Already covered · Bb5/);
       assert.doesNotMatch(document.querySelector('[aria-label="Review gap"]').textContent,
         /Finish the active Study exercise before reviewing these moves/);
@@ -957,6 +959,154 @@ test("mounted Coverage drops a variant gap preview when the report basis changes
     assert.equal(button("Save to Linked repertoire"), undefined);
     await click("Preview");
     assert.deepEqual(previews, [edited, edited], "the mounted draft stays with its address");
+    assert.equal(values.get(draftKey), draft);
+  } finally {
+    await view.unmount();
+  }
+});
+
+for (const crossesLeadIn of [true, false]) {
+  test("mounted Coverage reauthorizes " + (crossesLeadIn ? "a protected" : "a safe") + " lead after withheld review", async t => {
+    const draft = JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "1. e4 e5 2. Nf3" });
+    const values = new Map([[draftKey, draft]]);
+    const view = await coverageView(values);
+    const { document, button, click } = view;
+    const reauthorize = Promise.withResolvers();
+    const links = () => document.querySelectorAll('a[href*="lichess.org"]');
+    const gapReads = [];
+    t.mock.method(globalThis, "fetch", async (path, request) => {
+      if (path === "/api/coverage/test-report/gaps") {
+        gapReads.push(path);
+        if (gapReads.length === 2) return reauthorize.promise;
+        return Response.json(page([gapPosition], 1));
+      }
+      if (path === "/api/coverage/gaps/review") {
+        assert.deepEqual(JSON.parse(request.body), { report: "test-report", gap: 0 });
+        return review("withheld");
+      }
+      return coverageRead(path);
+    });
+    try {
+      await view.render();
+      assert.match(document.body.textContent, /1\. e4 e5/);
+      assert.equal(links().length, 1);
+      await click("Review moves");
+      assert.doesNotMatch(document.body.textContent, /1\. e4 e5|Forecast gaps/);
+      assert.equal(links().length, 0);
+      assert.equal(document.querySelector("textarea"), null);
+      assert.equal(gapReads.length, 1);
+      await click("Reload gaps");
+      assert.equal(gapReads.length, 2);
+      assert.equal(links().length, 0, "the link stays concealed until its addressed page resolves");
+      await act(async () => reauthorize.resolve(Response.json(crossesLeadIn ? {
+        id: "test-report", dataset: "B", withheld: true, disclosure_basis: "active-study",
+      } : { ...page([gapPosition], 1), disclosure_basis: "active-study" })));
+      if (crossesLeadIn) {
+        assert.match(document.body.textContent, /before viewing these coverage gaps/);
+        assert.doesNotMatch(document.body.textContent, /1\. e4 e5/);
+        assert.equal(links().length, 0);
+        await click("Reload gaps");
+      } else {
+        assert.equal(button("Review moves")?.disabled, false, "the safe page does not retry Review on its own");
+      }
+      assert.match(document.body.textContent, /1\. e4 e5/);
+      assert.equal(links().length, 1);
+      assert.equal(values.get(draftKey), draft);
+    } finally {
+      await view.unmount();
+    }
+  });
+}
+
+test("mounted Coverage honors withheld scan after another tab changes the draft", async t => {
+  const draft = { book: "italian/white", report: "test-report", index: 0, pgn: "1. e4 e5 2. Nf3" };
+  const values = new Map([[draftKey, JSON.stringify(draft)]]);
+  const view = await coverageView(values);
+  const { document, window, click } = view;
+  const scanPage = Promise.withResolvers();
+  let reads = 0;
+  let scanSignal;
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") {
+      if (!reads++) return Response.json(page([gapPosition], 1));
+      scanSignal = request.signal;
+      return scanPage.promise;
+    }
+    if (path === "/api/coverage") return Response.json({ id: "test-report" });
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await click("Scan repertoire");
+    assert.equal(reads, 2);
+    const edited = JSON.stringify({ ...draft, pgn: "1. e4 e5 2. Bc4" });
+    await act(async () => {
+      values.set(draftKey, edited);
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: draftKey });
+      window.dispatchEvent(event);
+    });
+    assert.equal(scanSignal.aborted, false, "changing PGN keeps the report address current");
+    assert.match(document.body.textContent, /Your white reply/);
+    await act(async () => scanPage.resolve(Response.json({
+      id: "test-report", dataset: "B", withheld: true, disclosure_basis: "active-study",
+    })));
+    assert.match(document.body.textContent, /before viewing these coverage gaps/);
+    assert.doesNotMatch(document.body.textContent, /Your white reply|1\. e4 e5/);
+    assert.equal(document.querySelector('a[href*="lichess.org"]'), null);
+    assert.equal(values.get(draftKey), edited);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("mounted Coverage honors withheld scan after the addressed variant draft changes", async t => {
+  const draft = JSON.stringify({
+    book: "italian/white", report: "test-report", index: 0, variant: "linked", variantDataset: "B",
+  });
+  const values = new Map([[draftKey, draft]]);
+  const view = await coverageView(values);
+  const { document, window, click } = view;
+  const scanPage = Promise.withResolvers();
+  const variantPage = () => {
+    const result = page([gapPosition], 1);
+    return Response.json({ ...result, scan: { ...result.scan, variant: "linked" }, variant_name: "Linked repertoire" });
+  };
+  let reads = 0;
+  let previewPgn;
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return reads++ === 1 ? scanPage.promise : variantPage();
+    if (path === "/api/coverage/variants/italian/white?dataset=B") {
+      return Response.json({ dataset: "B", variants: [{ id: "linked", name: "Linked repertoire" }] });
+    }
+    if (path === "/api/coverage") return Response.json({ id: "test-report" });
+    if (path === "/api/coverage/variants/preview") {
+      const body = JSON.parse(request.body);
+      previewPgn = body.pgn;
+      return Response.json({ address: body.address, dataset: "B", command: "linked-preview",
+        draft: "linked-draft", destination: "variant", variant_name: "Linked repertoire" });
+    }
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await click("Scan repertoire");
+    assert.equal(reads, 2);
+    const edited = "1. e4 e5 2. Bc4";
+    await act(async () => {
+      const input = document.querySelector("textarea");
+      input.value = edited;
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await act(async () => scanPage.resolve(Response.json({
+      id: "test-report", dataset: "B", withheld: true, disclosure_basis: "active-study",
+    })));
+    assert.match(document.body.textContent, /before viewing these coverage gaps/);
+    assert.doesNotMatch(document.body.textContent, /Your white reply|1\. e4 e5/);
+    assert.equal(document.querySelector('a[href*="lichess.org"]'), null);
+    await click("Reload gaps");
+    await click("Preview");
+    assert.equal(previewPgn, edited);
     assert.equal(values.get(draftKey), draft);
   } finally {
     await view.unmount();
