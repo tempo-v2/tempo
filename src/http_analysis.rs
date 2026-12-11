@@ -43,6 +43,13 @@ pub(super) struct PriorityRefresh {
     dataset: String,
 }
 
+pub(super) async fn inspect_priority_gap(
+    State(app): State<application::InspectPriorityGap>,
+    axum::extract::Query(address): axum::extract::Query<crate::coverage::priority::Address>,
+) -> ViewResult {
+    app.call(address).await
+}
+
 pub(super) async fn refresh_priority_gaps(
     State(app): State<application::RefreshPriorityGaps>,
     Json(input): Json<PriorityRefresh>,

@@ -10,12 +10,12 @@ export function moveLabel(move) {
   return move.before.split(" ").at(-1) + (move.color === "w" ? ". " : "… ") + move.san;
 }
 
-export function useWorkspaceAnalysis({ game, route, book, dataset, enabled }) {
+export function useWorkspaceAnalysis({ game, route, book, dataset, enabled, allRepertoires }) {
   const [staleSources, setStaleSources] = useState({});
   const [arrowMeasure, setArrowMeasure] = useState("stockfish");
   const data = useOpeningAnalysis({ game, route, book, dataset, staleSources,
     onScopedDatasetChanged: (source, scope) => setStaleSources(prior => ({ ...prior, [source]: scope })),
-    enabled });
+    enabled, allRepertoires });
   const measure = enabled[arrowMeasure] ? arrowMeasure : "off";
   const side = game.turn() === "w" ? "white" : "black";
   const arrows = moveArrows(measure, data.sources[measure]?.value, data.legal, side);
@@ -53,7 +53,7 @@ export function WorkspaceBoard({ identity, game, orientation, history, ply, seek
 }
 
 export function WorkspaceTools({ game, analysis, enabled, setEnabled, next = [], dataset, book,
-  onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true }) {
+  onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true, selectedMove, gapMode }) {
   const [compare, setCompare] = useState(false);
   const [editorScope, setEditorScope] = useState(null);
   const scope = comparison && dataset ? JSON.stringify([dataset, book?.id, book?.color ?? game.turn()]) : null;
@@ -70,7 +70,8 @@ export function WorkspaceTools({ game, analysis, enabled, setEnabled, next = [],
   if (!visible && !editing) return null;
   return <div>
     {visible && !editing && <OpeningAnalysis data={analysis.data} book={book} side={analysis.side} game={game} dataset={dataset}
-      next={next} onMove={onMove} onSettings={onSettings} enabled={enabled} setEnabled={setEnabled} />}
+      next={next} onMove={onMove} onSettings={onSettings} enabled={enabled} setEnabled={setEnabled}
+      selectedMove={selectedMove} gapMode={gapMode} />}
     {comparison && dataset && <>
       {visible && !editing && <button type="button" aria-expanded={compare} onClick={() => setCompare(value => !value)}>
         Similar positions

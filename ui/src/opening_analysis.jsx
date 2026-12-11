@@ -106,7 +106,7 @@ function SourceStatus({ source, state, onSettings }) {
   }
 }
 
-export function useOpeningAnalysis({ game, route, book, dataset, staleSources, onScopedDatasetChanged, enabled }) {
+export function useOpeningAnalysis({ game, route, book, dataset, staleSources, onScopedDatasetChanged, enabled, allRepertoires = false }) {
   const fen = game.fen();
   const bookKey = book ? book.id + "/" + book.color : "";
   const routeKey = JSON.stringify([route.fen, route.moves]);
@@ -122,13 +122,15 @@ export function useOpeningAnalysis({ game, route, book, dataset, staleSources, o
   }
   const stock = useAnalysisSource(fen, enabled.stockfish && legal.size > 0, async signal =>
     stockfish(await analysisRead("openings/engine-moves", { fen, scored: true }, 5500, signal)));
-  const matches = useAnalysisSource(JSON.stringify([dataset, fen, bookKey]), enabled.similar && scopedReads && !similarChanged && Boolean(book), signal =>
+  const matches = useAnalysisSource(JSON.stringify([dataset, fen, bookKey, allRepertoires]), enabled.similar && scopedReads && !similarChanged && Boolean(book), signal =>
     checkDataset("similar", analysisRead("openings/similar-moves", {
       dataset, fen, repertoire_id: book.id, color: book.color, other_positions: true,
+      ...(allRepertoires ? { all_repertoires: true } : {}),
     }, 1500, signal).then(similar), signal));
   const human = useAnalysisSource(routeKey, enabled.maia && legal.size > 0, signal => analysisRead("openings/maia", route, 9000, signal));
-  const community = useAnalysisSource(JSON.stringify([dataset, fen]), enabled.lichess && scopedReads && !ratedChanged,
-    signal => checkDataset("lichess", analysisRead("openings/explorer", { dataset, fen }, 5500, signal), signal));
+  const community = useAnalysisSource(JSON.stringify([dataset, fen, allRepertoires]), enabled.lichess && scopedReads && !ratedChanged,
+    signal => checkDataset("lichess", analysisRead("openings/explorer",
+      { dataset, fen, ...(allRepertoires ? { all_moves: true } : {}) }, 5500, signal), signal));
   const masters = useAnalysisSource(fen, enabled.masters && legal.size > 0, async signal => ({
     kind: "ready",
     moves: [...await mastersResults(fen, legal, AbortSignal.any([signal, AbortSignal.timeout(5000)]))]
@@ -175,7 +177,7 @@ function EngineVariation({ game, move, other }) {
   return <button type="button" onClick={result.retry}>Retry variation</button>;
 }
 
-export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSettings, enabled, setEnabled, game }) {
+export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSettings, enabled, setEnabled, game, selectedMove, gapMode = false }) {
   const [showAll, setShowAll] = useState(false);
   const [openedLine, openLine] = useState(null);
   const { legal, sources } = data;
@@ -185,10 +187,10 @@ export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSet
   const distances = new Map(matches.value.moves?.map(move => [move.first_move, move.distance]));
   const rated = new Map(community.value.moves?.map(move => [move.uci, move]));
   const master = new Map(masters.value.moves?.map(move => [move.uci, move]));
-  const recommendation = nearbyRecommendation(stock.value, matches.value, next, side);
+  const recommendation = gapMode ? null : nearbyRecommendation(stock.value, matches.value, next, side);
   const probabilities = human.value.probabilities ?? {};
   const likely = Object.entries(probabilities).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([uci]) => uci);
-  const suggested = [...new Set([...next, ...[...evaluations.keys()].slice(0, 5),
+  const suggested = [...new Set([...(selectedMove ? [selectedMove] : []), ...next, ...[...evaluations.keys()].slice(0, 5),
     ...likely, ...[...distances.keys()].slice(0, 5), ...[...rated.keys()].slice(0, 5),
     ...[...master.keys()].slice(0, 5)])].filter(uci => legal.has(uci));
   const rows = showAll ? [...new Set([...suggested, ...legal.keys()])] : suggested;
@@ -215,7 +217,8 @@ export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSet
         {enabled.masters && <th scope="col">Masters</th>}
       </tr></thead>
       <tbody>{rows.map(uci => <tr key={uci}>
-        <th scope="row"><button type="button" onClick={() => onMove(uci)}>{legal.get(uci).san}</button>
+        <th scope="row"><button type="button" aria-pressed={gapMode ? selectedMove === uci : undefined}
+          onClick={() => onMove(uci)}>{legal.get(uci).san}</button>
           {next.includes(uci) && <small> In book</small>}</th>
         {enabled.stockfish && <td>{score(evaluations.get(uci)?.score)}
           {game && evaluations.has(uci) && evaluations.size > 1 && <div>

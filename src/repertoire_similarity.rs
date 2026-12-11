@@ -1,5 +1,6 @@
 //! Read-only similarity evidence for one repertoire's authored replies.
 use crate::{catalog, chess, db};
+use anyhow::ensure;
 use pgn_reader::shakmaty::{ByColor, ByRole, Chess, Position, san::SanPlus};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};

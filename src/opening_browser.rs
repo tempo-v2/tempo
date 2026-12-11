@@ -105,7 +105,7 @@ pub(crate) fn has_authored_prefix(
     db: &Connection, repertoire: &str, color: &str, route: &chess::Route, plies: usize,
 ) -> Result<bool> {
     let book = Address { id: repertoire.into(), color: color.into() };
-    let moves = route.moves.get(..plies).context("Invalid authored prefix")?;
+    let moves = route.moves.get(..plies).ok_or_else(|| anyhow::anyhow!("Invalid authored prefix"))?;
     has_path(db, &book, &route.fen, &path_key(moves)?)
 }
 

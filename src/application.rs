@@ -1967,10 +1967,15 @@ impl StartCoverage {
 
 operation_state!(ReviewGap { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> });
 owned_operation!(PriorityGaps { database: PathBuf }, priority_gaps, (page: crate::coverage::priority::Page) -> ViewResult);
+owned_operation!(InspectPriorityGap { database: PathBuf }, inspect_priority_gap, (address: crate::coverage::priority::Address) -> ViewResult);
 owned_operation!(RefreshPriorityGaps { database: PathBuf, writer: writer::Writer }, crate::coverage::priority::refresh, (dataset: String) -> ApiResult);
 
 async fn priority_gaps(database: PathBuf, page: crate::coverage::priority::Page) -> ViewResult {
     crate::coverage::priority::list(database, page, crate::study_disclosure::withheld_opening_positions).await
+}
+
+async fn inspect_priority_gap(database: PathBuf, address: crate::coverage::priority::Address) -> ViewResult {
+    crate::coverage::priority::inspect(database, address, crate::study_disclosure::withheld_opening_positions).await
 }
 
 impl ReviewGap {

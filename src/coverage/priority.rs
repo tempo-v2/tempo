@@ -394,6 +394,29 @@ pub(crate) struct Page {
     generation: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct Address {
+    dataset: String,
+    generation: String,
+    ordinal: usize,
+    repertoire: String,
+}
+
+pub(crate) async fn inspect(path: PathBuf, address: Address, withheld: super::WithheldPositions) -> ViewResult {
+    optional_read::read(optional_read::Reader::CoverageGaps, path, move |db| {
+        let tx = db.transaction()?;
+        db::check_dataset(&tx, &address.dataset)?;
+        let (scan, _, gap) = selected(&tx, &address.generation, address.ordinal, &address.repertoire)?;
+        let protected = withheld(&tx)?;
+        let position = chess::position_id(&chess::position(&gap.fen)?);
+        if protected.contains(&position) || !super::route_disclosed(&scan.route, &protected)? {
+            return Ok(json!({"status":"withheld"}));
+        }
+        Ok(json!({"status":"ready","route":scan.route,"color":scan.color,"position":position,
+            "dataset":address.dataset,"generation":address.generation,"ordinal":address.ordinal,"repertoire":address.repertoire}))
+    }).await.map(crate::json_view::json_view).map_err(ApiError)
+}
+
 pub(crate) async fn list(path: PathBuf, page: Page, withheld: super::WithheldPositions) -> ViewResult {
     optional_read::read(optional_read::Reader::CoverageGaps, path, move |db| {
         let tx = db.transaction()?;
