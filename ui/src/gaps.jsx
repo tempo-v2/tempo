@@ -218,6 +218,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
   const reportGeneration = useRef(0);
   const reportDelivery = useRef(0);
   const observedDelivery = useRef(0);
+  const firstPageRequest = useRef(null);
   const appendRequest = useRef(null);
   const [appendState, setAppendState] = useState(null);
   const saveProgress = useRef(null);
@@ -263,6 +264,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     return () => { onVariantSaved.current = null; };
   }, [onVariantSaved]);
   const [loadedReport,setReport] = useState(null);
+  const [loadingFirstPage, setLoadingFirstPage] = useState(false);
   const [reportDataset, setReportDataset] = useState(null);
   const [selectedGap, setSelectedGap] = useState(null);
   const [summary, setSummary] = useState(null);
@@ -402,6 +404,10 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     if (!requestedReport || (requestedReport === report?.id && !reload)) return;
     return visibleRead(async signal => {
       const delivery = ++reportDelivery.current;
+      firstPageRequest.current = delivery;
+      cancelGapPages();
+      setAppendState(null);
+      setLoadingFirstPage(true);
       try {
         const result = await readViewWithRetry("coverage/" + requestedReport + "/gaps", signal);
         if (!signal.aborted && reportOf(currentDraft()) === requestedReport) {
@@ -412,12 +418,17 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
         }
       } catch (error) {
         if (!signal.aborted && reportOf(currentDraft()) === requestedReport) setError(error.message);
+      } finally {
+        if (firstPageRequest.current === delivery) {
+          firstPageRequest.current = null;
+          if (mounted.current) setLoadingFirstPage(false);
+        }
       }
     });
   }, [reload, requestedReport, variantSave.dataset]);
-  const needsGapPage = Boolean(report && gapIndex >= report.gaps.length && gapIndex < report.total);
+  const needsGapPage = Boolean(!loadingFirstPage && report && gapIndex >= report.gaps.length && gapIndex < report.total);
   useEffect(() => {
-    if (!needsGapPage) return;
+    if (!needsGapPage || firstPageRequest.current !== null) return;
     const offset = Math.floor(gapIndex / 30) * 30;
     const generation = reportGeneration.current;
     return visibleRead(async signal => {
@@ -773,7 +784,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
     await previewDraft(edit, next);
   }
   async function showMoreGaps() {
-    if (document.hidden || appendRequest.current) return;
+    if (document.hidden || appendRequest.current || firstPageRequest.current !== null) return;
     const { id, gaps } = report;
     const offset = gaps.length;
     const view = viewIdentity(currentDraft());
@@ -992,7 +1003,7 @@ function DatasetGaps({ variantSave, onVariantSaved }) {
         {report.gaps.length < report.total && <p>Sorting applies to the {report.gaps.length} loaded gaps.</p>}
       </>}
       {append?.error && <p role="alert">{append.error}</p>}
-      {report.gaps.length < report.total && <button type="button" disabled={append?.busy} onClick={showMoreGaps}>
+      {report.gaps.length < report.total && <button type="button" disabled={loadingFirstPage || append?.busy} onClick={showMoreGaps}>
         {append?.error ? "Retry gap page" : "Show more gaps"}
       </button>}
     </>}

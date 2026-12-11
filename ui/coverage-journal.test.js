@@ -48,6 +48,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   const mutations = [];
   const scans = [];
   let heldProof = null;
+  let heldFirstPage = null;
   let reportUnavailable = false;
   let reportFailures = 0;
   let pickerUnavailable = true;
@@ -66,7 +67,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", moves: [],
     } },
     model: "Maia", total: id === "b-report" ? 31 : 0,
-    gaps: id === "b-report" ? Array(30).fill(gap) : [],
+    gaps: id === "b-report" ? [{ withheld: true, probability: gap.probability }, ...Array(29).fill(gap)] : [],
     authored: 0, unresolved: 0, ended: 0, conflict: 0,
   });
   t.mock.method(globalThis, "fetch", async (path, request) => {
@@ -85,16 +86,17 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     if (path === "/api/coverage/variants/italian/white") return Response.json({ dataset, variants: [] });
     if (path === "/api/coverage/old-report/identity") {
       if (heldProof) return heldProof;
-      if (reportUnavailable) {
-        reportFailures++;
-        return Response.json({ error: "Report unavailable" }, { status: 503 });
-      }
       return Response.json({ id: "old-report", dataset, ...(dataset === "A" ? { verified_dataset: "A" } : {}) });
     }
     if (path === "/api/coverage/old-report/gaps") {
-      return Response.json({ error: "Study disclosure unavailable" }, { status: 503 });
+      if (reportUnavailable) {
+        reportFailures++;
+        return Response.json({ error: "Study disclosure unavailable" }, { status: 503 });
+      }
+      const old = report("old-report");
+      return Response.json({ ...old, scan: { ...old.scan, route: null } });
     }
-    if (path === "/api/coverage/b-report/gaps") return Response.json(report("b-report"));
+    if (path === "/api/coverage/b-report/gaps") return heldFirstPage ?? Response.json(report("b-report"));
     if (path === "/api/coverage/new-report/gaps") return Response.json(report("b-report"));
     if (path === "/api/coverage/b-report/gaps?offset=30") {
       gapPageReads.push(dataset);
@@ -161,6 +163,20 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     await click("Scan repertoire");
     assert.equal(scans[0].dataset, "B");
     assert.equal(values.get(journal + ".apply"), predecessor);
+
+    const pagesBeforeReload = gapPageReads.length;
+    let releasePage;
+    heldFirstPage = new Promise(resolve => { releasePage = resolve; });
+    await click("Reload gaps");
+    assert.equal(button("Show more gaps")?.disabled, true, "the first-page refresh owns delivery");
+    await act(async () => button("Show more gaps").click());
+    assert.equal(gapPageReads.length, pagesBeforeReload, "the pending first page pauses disjoint page reads");
+    await act(async () => {
+      heldFirstPage = null;
+      releasePage(Response.json(report("b-report")));
+    });
+    assert.equal(button("Show more gaps")?.disabled, false);
+    assert.match(document.body.textContent, /Hidden during Study/);
 
     const switchDataset = next => act(async () => {
       hidden = true;
