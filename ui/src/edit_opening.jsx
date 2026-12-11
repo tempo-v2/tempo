@@ -1,4 +1,5 @@
 import { authorizeCardEditor } from "./study_card_actions.js";
+import { ReplacementImpact } from "./replacement_impact.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { api, commandAttempt, readView, readViewWithRetry, visibleRead } from "./api.js";
@@ -498,10 +499,11 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
         <dt>After this edit</dt><dd>{comparison(moveLabels(game))}</dd></dl>}
       {approvedImpact?.affected && <section aria-label="Replacement preview">
         <h3>Affected saved lines</h3>
-        <ul>{approvedImpact.affected.map((entry, index) => <li key={index}>
-          {entry.name} · {entry.keep == null ? "Archive this continuation" :
-            "Retain through " + (moveLabels(position(entry.route, entry.keep)).at(-1) ?? "the starting position")}
-        </li>)}</ul>
+        <ReplacementImpact key={previewKey} columnOrder={["line", "after"]} sortable={false}
+          impact={approvedImpact.affected.map((entry, id) => ({
+            id, name: entry.name, after: entry.keep == null ? "Archive this continuation" :
+              "Retain through " + (moveLabels(position(entry.route, entry.keep)).at(-1) ?? "the starting position"),
+          }))} />
       </section>}
       {approvedImpact?.withheld && <p role="alert">Finish the current Study exercise, then retry the preview.</p>}
       {stale && <p role="alert">This saved line changed. Copy any unsaved notation before reopening the line.</p>}

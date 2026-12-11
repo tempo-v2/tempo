@@ -1,4 +1,5 @@
 import React, { useEffect, useEffectEvent, useRef, useState } from "react";
+import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Chess } from "chess.js";
 import { api } from "./api.js";
 
@@ -127,10 +128,17 @@ export function PositionEngineReview({ board, played, onUse, onUseLine, intent }
     </>}
     {done && <>
       <p>Stockfish · Depth {result.depth} · Scores from White’s side</p>
-      <ul>{result.roots.map(({ move, san, score }, index) => <li key={move}>
-        {onUse ? <button type="button" onClick={() => onUse(move)}>Play {san}</button> : san}
-        {" · "}{score}{index === 0 && " · Best move"}{move === played && " · Played"}
-      </li>)}</ul>
+      <TempoDataTable label="Stockfish move results"
+        rows={result.roots.map((root, index) => ({ ...root, best: index === 0 }))}
+        rowKey={row => row.move} maxRows={Math.max(1, result.roots.length)}
+        columnOrder={["move", "score", "status"]}
+        columns={{
+          move: { label: "Move", rowHeader: true, render: ({ move, san }) =>
+            onUse ? <button type="button" onClick={() => onUse(move)}>Play {san}</button> : san },
+          score: { label: "Score", render: row => row.score },
+          status: { label: "Status", render: row =>
+            [row.best && "Best move", row.move === played && "Played"].filter(Boolean).join(" · ") },
+        }} />
     </>}
   </section>;
 }

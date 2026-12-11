@@ -385,8 +385,10 @@ test("game and opening draft ask Stockfish only for the explicitly chosen positi
 
     mode = "ready";
     await click("Analyze 5.c3 with Stockfish");
-    assert.match(text(), /Nxf7 · \+4\.11 · Best move/);
-    assert.match(text(), /c3 · \+0\.04 · Played/);
+    const results = document.querySelector('table[aria-label="Stockfish move results"]');
+    assert.deepEqual([...results.querySelectorAll("tbody tr")].map(row =>
+      [...row.querySelectorAll("th, td")].map(cell => cell.textContent)),
+    [["Nxf7", "+4.11", "Best move"], ["Ne6", "+0.04", ""], ["Nxh7", "+0.04", ""], ["c3", "+0.04", "Played"]]);
 
     await mount({ key: "draft-opening", board: opening, onUse: move => used.push(move) });
     assert.equal(calls.length, 2);
