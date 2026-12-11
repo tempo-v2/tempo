@@ -270,6 +270,10 @@ case "${1:-develop}" in
     check_boundary coverage::tests::predecessor_report_proves_only_its_original_dataset
     check_boundary coverage::priority::tests::actual_archive_encounters_change_order_and_share_exact_position_identity
     check_boundary coverage::priority::tests::an_old_gap_cannot_use_a_surviving_line_with_a_later_authored_start
+    check_boundary coverage::priority::tests::archive_scopes_include_the_tenth_learner_decision_for_either_color
+    check_boundary coverage::priority::tests::preparation_keeps_the_last_head_when_an_active_scope_loses_both_sources
+    check_boundary coverage::priority::tests::ranked_list_and_inspection_withhold_evidence_from_any_contributing_route
+    check_boundary repertoire_similarity::tests::all_repertoires_can_match_an_exact_position_owned_by_another_book
     check_boundary coverage::tests::old_report_preserves_commands_but_cannot_set_a_new_order
     check_boundary coverage::tests::apply_receipt_migration_preserves_count_and_rejects_inconsistent_sources
     check_boundary review::tests::first_answer_uses_addressed_queue_membership_amid_unpublished_slots

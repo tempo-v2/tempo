@@ -609,7 +609,7 @@ impl BrowseRequest {
                     let source = snapshot_with_limit(db, &repertoire, &self.color, remaining)?;
                     remaining -= source.replies.len();
                     let target = PositionIr::parse(&self.fen)?;
-                    if let Outcome::Ranked { moves } = analyze_all(target, source, true, None, withheld, stopped)?.outcome {
+                    if let Outcome::Ranked { moves } = analyze_all(target, source, false, None, withheld, stopped)?.outcome {
                         for move_ in moves {
                             if best.get(&move_.first_move).is_none_or(|existing| {
                                 (move_.distance, &move_.example.position_id) < (existing.distance, &existing.example.position_id)
@@ -743,6 +743,34 @@ mod tests {
         assert_eq!(moves[1]["distance"], 12);
         let (_, result) = query(START, &[(AFTER_E5, "g1f3"), (AFTER_C5, "g1f3")]);
         assert_eq!(result["moves"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn all_repertoires_can_match_an_exact_position_owned_by_another_book() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = crate::Database::init(&root.path().join("similar.sqlite"))?;
+        let save = |name: &str, pgn: &str, start_at| {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: name.into(), color: "white".into(), start_at,
+                route: chess::parse_gap_pgn(pgn)?.main,
+            }, None)
+        };
+        let current = save("Current", "1. e4 e5 2. Nf3", 2)?;
+        save("Another book", "1. e4 c5 2. c3", 2)?;
+        let analyze = |all_repertoires| -> anyhow::Result<serde_json::Value> {
+            let request = BrowseRequest {
+                dataset: db::dataset(&db)?, fen: AFTER_C5.into(), repertoire_id: current.clone(),
+                color: "white".into(), other_positions: true, nearby: false, all_repertoires,
+            };
+            Ok(serde_json::to_value(request.read(&db, &[], &|| false)?)?)
+        };
+        let scoped = analyze(false)?;
+        assert!(scoped["moves"].as_array().unwrap().iter().all(|m| m["first_move"] != "c2c3"));
+        let cross = analyze(true)?;
+        assert_eq!(cross["moves"][0]["first_move"], "c2c3");
+        assert_eq!(cross["moves"][0]["distance"], 0);
+        assert_eq!(cross["nearby_distance"], MAX_DISTANCE);
+        Ok(())
     }
 
     #[test]
