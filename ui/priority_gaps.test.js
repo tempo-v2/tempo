@@ -14,7 +14,7 @@ function deferred() {
   return { response, resolve: value => resolve(Response.json(value)) };
 }
 
-async function mountPriorityGaps(t, { list, preview, save, analysis = {} }) {
+async function mountPriorityGaps(t, { list, inspect, preview, save, analysis = {} }) {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: dir, entryPoints: ["src/priority_gaps.jsx"], bundle: true, platform: "node",
@@ -64,7 +64,7 @@ async function mountPriorityGaps(t, { list, preview, save, analysis = {} }) {
         const repertoire = url.searchParams.get("repertoire");
         inspected.push([index, repertoire]);
         const row = fixture.gaps[index];
-        return reply({ status: "ready", position: row.position, repertoire,
+        return inspect?.(index, repertoire) ?? reply({ status: "ready", position: row.position, repertoire,
           route: row.owners.find(owner => owner.repertoire === repertoire).lead_in,
           color: row.color, disclosure_basis: fixture.disclosure_basis });
       }
@@ -148,6 +148,36 @@ test("the board uses the similarity owner's distance limit and requests complete
   assert.equal(ratedRequest.all_moves, true);
   assert.equal(ratedRequest.all_repertoires, undefined);
   assert.match(screen.document.body.textContent, /Most played move in Masters games/);
+});
+
+test("a stale addressed destination leaves another repertoire available on the same gap", async t => {
+  const stale = "The selected gap is no longer open in this repertoire.";
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    inspect: (index, repertoire) => {
+      if (index === 0 && repertoire === "b") return Response.json({ code: "stale_gap", error: stale }, { status: 409 });
+    },
+  });
+
+  await screen.click(/^e4 c5$/);
+  await screen.waitFor(/^Confirm Nf3 and next$/);
+  await screen.chooseOwner("b");
+  assert.match(screen.document.body.textContent, /Gap 1 of 2/);
+  assert.equal(screen.document.querySelector('[role="alert"]').textContent, stale);
+  assert.deepEqual(screen.inspected, [[0, "a"], [0, "b"]]);
+  assert.equal(screen.document.querySelector("select").disabled, false);
+  assert.equal(screen.button(/^Back to list$/).disabled, false);
+  assert.equal(screen.button(/^Skip$/).disabled, false);
+  assert.equal(screen.button(/^Confirm Nf3 and next$/), undefined);
+
+  await screen.chooseOwner("a");
+  assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, false);
+  assert.equal(screen.document.querySelector('[role="alert"]'), null);
+  assert.deepEqual(screen.inspected, [[0, "a"], [0, "b"], [0, "a"]]);
+  await screen.click(/^Skip$/);
+  assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+  await screen.click(/^Back to list$/);
+  assert.ok(screen.button(/^e4 c5$/));
 });
 
 test("an exact save receipt advances across a page while the routine first-page poll is in flight", async t => {

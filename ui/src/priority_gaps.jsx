@@ -320,7 +320,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial }) {
       </select></label>
       <AddressedBoard key={JSON.stringify([active.snapshot.generation, active.index, owner])}
         dataset={dataset} active={active} owner={owner} onSettings={onSettings} onConfirm={confirm}
-        onWithheld={invalidate} onStale={() => next(active)} busy={busy || appending || Boolean(pending)} />
+        onWithheld={invalidate} busy={busy || appending || Boolean(pending)} />
     </> : <>
       <p>Through move 10 · Games from the last 30 days</p>
       <button type="button" disabled={view?.refreshing || view?.status === "preparing"} onClick={() => setRefresh(n => n + 1)}>
@@ -357,7 +357,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial }) {
   </>;
 }
 
-function AddressedBoard({ dataset, active, owner, onSettings, onConfirm, onWithheld, onStale, busy }) {
+function AddressedBoard({ dataset, active, owner, onSettings, onConfirm, onWithheld, busy }) {
   const [result, setResult] = useState(null);
   const book = owner || active.row.owners[0].repertoire;
   useEffect(() => visibleRead(async signal => {
@@ -370,9 +370,7 @@ function AddressedBoard({ dataset, active, owner, onSettings, onConfirm, onWithh
       else if (page.position !== active.row.position || page.repertoire !== book) setResult({ error: "The selected position changed." });
       else setResult(page);
     } catch (error) {
-      if (signal.aborted) return;
-      if (error.code === "stale_gap") onStale();
-      else setResult({ error: error.message });
+      if (!signal.aborted) setResult({ error: error.message });
     }
   }, undefined, { refreshOnReturn: true }), [dataset, active, book]);
   if (result?.error) return <p role="alert">{result.error}</p>;
