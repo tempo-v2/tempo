@@ -213,6 +213,17 @@ pub(crate) fn withheld_opening_positions(db: &Connection) -> Result<Vec<String>>
         .map_or_else(Vec::new, |(_, positions)| positions))
 }
 
+#[derive(Debug)]
+pub(crate) struct OpeningAnswerWithheld;
+
+impl std::fmt::Display for OpeningAnswerWithheld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Finish the active Study exercise before viewing or saving these opening moves.")
+    }
+}
+
+impl std::error::Error for OpeningAnswerWithheld {}
+
 fn check_tactic_edit_disclosure(
     db: &Connection,
     target: &CardKey,
@@ -240,15 +251,11 @@ fn check_disclosure<'a>(
         return Ok(());
     };
     for route in routes {
-        let mut board = chess::position(&route.fen)?;
-        for movement in &route.moves {
+        if chess::route_crosses_positions(route, &positions, &|| {
             ensure!(!stopped(), crate::optional_read::Unavailable);
-            if positions.contains(&chess::position_id(&board)) {
-                return Err(disclosure_required(db, target, activity, surface)?.into());
-            }
-            let movement = chess::parse_move(&board, movement)?;
-            use pgn_reader::shakmaty::Position;
-            board.play_unchecked(movement);
+            Ok(())
+        })? {
+            return Err(disclosure_required(db, target, activity, surface)?.into());
         }
     }
     Ok(())
