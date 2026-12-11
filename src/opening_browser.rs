@@ -442,28 +442,25 @@ pub(crate) fn conflict(
     stopped: &dyn Fn() -> bool,
 ) -> Result<ConflictView> {
     input.book.validate()?;
-    let revision = catalog::game_review_revision(tx, &input.book.id, &input.book.color)?;
     let route = chess::Route {
         fen: "".into(),
         moves: input.moves,
     };
+    if chess::route_crosses_positions(&route, withheld, &|| {
+        ensure!(!stopped(), Unavailable);
+        Ok(())
+    })? {
+        return Ok(ConflictView::Withheld);
+    }
+    let revision = catalog::game_review_revision(tx, &input.book.id, &input.book.color)?;
     let mut found = None;
-    let mut protected_position = false;
     chess::visit_route(&route, |ply, board, movement| {
         use pgn_reader::shakmaty::Position;
         ensure!(!stopped(), Unavailable);
-        if found.is_some()
-            || protected_position
-            || ply < input.start_at
-            || chess::color_name(board.turn()) != input.book.color
-        {
+        if found.is_some() || ply < input.start_at || chess::color_name(board.turn()) != input.book.color {
             return Ok(());
         }
         let position = chess::position_id(board);
-        if withheld.contains(&position) {
-            protected_position = true;
-            return Ok(());
-        }
         let proposed = chess::uci(movement);
         if let Some(saved) =
             catalog::authored_reply_position(tx, &input.book.id, &input.book.color, &position)?
@@ -474,9 +471,6 @@ pub(crate) fn conflict(
         }
         Ok(())
     })?;
-    if protected_position {
-        return Ok(ConflictView::Withheld);
-    }
     let Some((ply, position, card, saved, proposed)) = found else {
         return Ok(ConflictView::Clear);
     };

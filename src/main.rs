@@ -3886,6 +3886,13 @@ mod preview_tests {
         let paging_root = [&prefix[..], &["b1c3", "d7d6", "f1b5"]].concat();
         let paging_book = save("Paging book", &paging_root, None)?;
         assert_ne!(paging_book, book);
+        let earlier_conflict = save("Another root", &["d2d4", "d7d5", "c2c4"], None)?;
+        let black_book = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Black against the Sicilian".into(),
+            color: "black".into(),
+            start_at: 0,
+            route: chess::Route { fen: "".into(), moves: old_line.iter().map(ToString::to_string).collect() },
+        }, None)?;
         // More than one page's worth of public and protected continuations.
         for common in [&old_line[..5], &d6[..]] {
             let route = chess::Route { fen: "".into(), moves: common.iter().map(ToString::to_string).collect() };
@@ -4022,6 +4029,21 @@ mod preview_tests {
             let mut matching = check;
             matching["moves"] = json!(&old_line[..5]);
             assert_eq!(post("browse/conflict", &matching).await?, hidden_check);
+            for proposal in [&old_line[..5], &proposed[..]] {
+                for (id, color, start_at) in [
+                    (&book, "white", proposal.len()),
+                    (&black_book, "black", 0),
+                    (&earlier_conflict, "white", 0),
+                ] {
+                    assert_eq!(post("browse/conflict", &json!({
+                        "dataset":dataset,"moves":proposal,"start_at":start_at,
+                        "book":{"id":id,"color":color},
+                    })).await?, hidden_check, "protected routes have the same response before comparison");
+                }
+            }
+            assert_eq!(post("browse/conflict", &json!({
+                "dataset":dataset,"moves":d6,"start_at":0,"book":selected,
+            })).await?, json!({"kind":"clear"}));
             let protected = post("edit/preview", &edit).await?;
             assert_eq!(protected["kind"], "blind");
             assert!(protected.get("affected").is_none());
