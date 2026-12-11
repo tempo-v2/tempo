@@ -109,7 +109,7 @@ pub(crate) fn locate(tx: &Connection, input: Locate) -> Result<Located> {
                 &input.card,
                 &repertoire,
                 &color,
-                crate::opening_reply_edit::MAX_LINES,
+                catalog::MAX_PUBLISHED_ROUTE_SCAN,
             ),
             |row| row.get::<_, String>(0),
         )

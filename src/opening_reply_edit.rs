@@ -7,7 +7,6 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(crate) const MAX_LINES: usize = 2_000;
 const MAX_ROUTE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PLIES: usize = 100_000;
 const MAX_CONTEXT_WORK: usize = 8_000_000;
@@ -577,7 +576,7 @@ fn saved_lines(
         "SELECT id,name,octet_length(route),start_at FROM authored_openings
          WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT ?3",
     )?;
-    let mut rows = statement.query((repertoire, color, MAX_LINES + 1))?;
+    let mut rows = statement.query((repertoire, color, catalog::MAX_PUBLISHED_ROUTE_SCAN + 1))?;
     let mut payload = db.prepare_cached(
         "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
          FROM authored_openings WHERE id=?1",
@@ -588,7 +587,7 @@ fn saved_lines(
     let mut context_work = 0;
     while let Some(row) = rows.next()? {
         check()?;
-        ensure!(lines.len() < MAX_LINES, Rejected::OverBudget);
+        ensure!(lines.len() < catalog::MAX_PUBLISHED_ROUTE_SCAN, Rejected::OverBudget);
         let id: String = row.get(0)?;
         let size = row.get::<_, Option<usize>>(2)?.ok_or(catalog::RouteUnavailable)?;
         ensure!(size <= remaining_bytes, Rejected::OverBudget);

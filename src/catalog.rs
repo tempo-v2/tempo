@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 // Canonical UCI for one saved route is bounded before crossing a read boundary.
 pub(crate) const MAX_PUBLISHED_ROUTE_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_PUBLISHED_ROUTE_SCAN: usize = 2_000;
 
 #[derive(Debug)]
 pub struct Stale;
@@ -708,7 +709,6 @@ pub fn reply_contexts_until(
     mut wanted: std::collections::BTreeMap<String, String>,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<ReplyContexts> {
-    const LINE_LIMIT: usize = 2000;
     let mut found = ReplyContexts {
         routes: std::collections::BTreeMap::new(),
         limited: false,
@@ -720,12 +720,12 @@ pub fn reply_contexts_until(
         "SELECT CASE WHEN octet_length(route)<=?4 THEN route END,start_at FROM active_opening_routes
          WHERE repertoire_id=?1 AND color=?2 ORDER BY id LIMIT ?3",
     )?;
-    let mut rows = query.query((repertoire, color, LINE_LIMIT + 1, MAX_PUBLISHED_ROUTE_BYTES))?;
+    let mut rows = query.query((repertoire, color, MAX_PUBLISHED_ROUTE_SCAN + 1, MAX_PUBLISHED_ROUTE_BYTES))?;
     let mut moves_left = 100_000usize;
     let mut checked = 0;
     while let Some(row) = rows.next()? {
         check()?;
-        if checked == LINE_LIMIT {
+        if checked == MAX_PUBLISHED_ROUTE_SCAN {
             found.limited = true;
             break;
         }
@@ -811,7 +811,6 @@ fn visit_bounded_routes(
     with_authored_start: bool,
     mut visit: impl FnMut(Route, usize) -> Result<()>,
 ) -> Result<bool> {
-    const LINE_LIMIT: usize = 2_000;
     let start_at = if with_authored_start {
         "o.start_at"
     } else {
@@ -825,17 +824,17 @@ fn visit_bounded_routes(
          CROSS JOIN openings o ON o.id=m.line
          WHERE (h.repertoire,h.color)=(?1,?2) ORDER BY m.line LIMIT ?3",
     ))?;
-    let mut rows = query.query((repertoire, color, LINE_LIMIT + 1))?;
+    let mut rows = query.query((repertoire, color, MAX_PUBLISHED_ROUTE_SCAN + 1))?;
     let mut moves_left = 100_000usize;
     let mut bytes_left = 4 * 1024 * 1024usize;
-    for line in 0..=LINE_LIMIT {
+    for line in 0..=MAX_PUBLISHED_ROUTE_SCAN {
         let Some(row) = rows.next()? else {
             return Ok(true);
         };
         let Ok(route) = row.get_ref(0)?.as_str() else {
             return Ok(false);
         };
-        if stopped() || line == LINE_LIMIT || route.len() > bytes_left {
+        if stopped() || line == MAX_PUBLISHED_ROUTE_SCAN || route.len() > bytes_left {
             return Ok(false);
         }
         bytes_left -= route.len();
