@@ -87,7 +87,8 @@ pub(crate) fn preview_removal(
     input: RemoveQuery,
     stopped: &dyn Fn() -> bool,
 ) -> Result<RemovalPreview> {
-    let plan = prepare_removal(db, &input.dataset, &input.card, &|| {
+    let selected = removal_selection(db, &input.dataset, &input.card)?;
+    let plan = prepare_change(db, selected.repertoire, selected.color, selected.reply, None, &|| {
         ensure!(!stopped(), crate::optional_read::Unavailable);
         Ok(())
     })?;
@@ -147,25 +148,36 @@ impl RemoveReply {
         ])
     }
 
-    pub(crate) fn prepare(
+    pub(crate) fn selection(&self, db: &Connection) -> Result<RemovalSelection> {
+        self.validate()?;
+        removal_selection(db, &self.dataset, &self.card)
+    }
+
+    pub(crate) fn prepare_selected(
         &self,
         db: &Connection,
+        selected: RemovalSelection,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<ReplyEditPlan> {
-        self.validate()?;
-        let tx = db.unchecked_transaction()?;
-        let plan = prepare_removal(&tx, &self.dataset, &self.card, check)?;
+        let plan = prepare_change(db, selected.repertoire, selected.color, selected.reply, None, check)?;
         ensure!(removal_basis(&plan) == self.preview, Rejected::Stale);
         Ok(plan)
     }
 }
 
-fn prepare_removal(
-    db: &Connection,
-    dataset: &str,
-    card: &str,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<ReplyEditPlan> {
+pub(crate) struct RemovalSelection {
+    repertoire: String,
+    color: String,
+    reply: Reply,
+}
+
+impl RemovalSelection {
+    pub(crate) fn position(&self) -> &str {
+        &self.reply.position
+    }
+}
+
+fn removal_selection(db: &Connection, dataset: &str, card: &str) -> Result<RemovalSelection> {
     ensure!(
         dataset.len() <= 64 && is_token(card),
         Rejected::Invalid("Invalid opening card.".into())
@@ -179,7 +191,7 @@ fn prepare_removal(
     let movement = answers.into_iter().next().ok_or(Rejected::Stale)?;
     let old = Reply { position, movement };
     ensure!(old.card(&repertoire) == card, Rejected::Stale);
-    prepare_change(db, repertoire, color, old, None, check)
+    Ok(RemovalSelection { repertoire, color, reply: old })
 }
 
 struct SavedLine {
@@ -392,22 +404,17 @@ fn prepare_change(
         let mut cut = None;
         chess::visit_route(&line.route, |ply, board, movement| {
             check()?;
-            let learner = chess::color_name(board.turn()) == color;
-            if learner || replacement.is_some() {
-                let position = chess::position_id(board);
-                if learner {
-                    let movement = chess::uci(movement);
-                    if cut.is_none() && old.occurs(&position, &movement) {
-                        cut = Some(ply);
-                    }
-                    if ply >= line.start_at {
-                        replies.push((Reply { position: position.clone(), movement }.card(&repertoire), ply));
-                    }
+            let position = chess::position_id(board);
+            if chess::color_name(board.turn()) == color {
+                let movement = chess::uci(movement);
+                if cut.is_none() && old.occurs(&position, &movement) {
+                    cut = Some(ply);
                 }
-                if replacement.is_some() {
-                    route_positions.push(position);
+                if ply >= line.start_at {
+                    replies.push((Reply { position: position.clone(), movement }.card(&repertoire), ply));
                 }
             }
+            route_positions.push(position);
             Ok(())
         })?;
         if let Some(ply) = cut {

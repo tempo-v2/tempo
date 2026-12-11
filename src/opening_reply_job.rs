@@ -6,7 +6,7 @@ use crate::{
     opening_catalog,
     opening_edit::Rejected,
     opening_replacement,
-    opening_reply_edit::{RemoveReply, ReplaceReply, ReplyEditPlan, ReplySelection},
+    opening_reply_edit::{RemovalSelection, RemoveReply, ReplaceReply, ReplyEditPlan, ReplySelection},
     queue_store,
     study_card_actions::{OpeningAnswerWithheld, withheld_opening_positions},
     study_marks,
@@ -180,17 +180,20 @@ impl ReplyCommand {
     }
 
     fn prepare(&self, db: &Connection, check: &dyn Fn() -> Result<()>) -> Result<ReplyEditPlan> {
-        match self {
+        let snapshot = db.unchecked_transaction()?;
+        let withheld = withheld_opening_positions(&snapshot)?;
+        let plan = match self {
             Self::Replace(input) => {
-                let snapshot = db.unchecked_transaction()?;
-                let withheld = withheld_opening_positions(&snapshot)?;
                 let selection = disclosed_selection(&snapshot, input, &withheld, check)?;
-                let plan = input.prepare_selected(&snapshot, selection, check)?;
-                check_publication_disclosure(&plan, &withheld)?;
-                Ok(plan)
+                input.prepare_selected(&snapshot, selection, check)?
             }
-            Self::Remove(input) => input.prepare(db, check),
-        }
+            Self::Remove(input) => {
+                let selection = disclosed_removal(&snapshot, input, &withheld)?;
+                input.prepare_selected(&snapshot, selection, check)?
+            }
+        };
+        check_publication_disclosure(&plan, &withheld)?;
+        Ok(plan)
     }
 }
 
@@ -203,6 +206,19 @@ fn disclosed_selection(
     let selection = input.selection(db)?;
     ensure!(
         !chess::route_crosses_positions(&selection.route, withheld, check)?,
+        OpeningAnswerWithheld
+    );
+    Ok(selection)
+}
+
+fn disclosed_removal(
+    db: &Connection,
+    input: &RemoveReply,
+    withheld: &[String],
+) -> Result<RemovalSelection> {
+    let selection = input.selection(db)?;
+    ensure!(
+        !withheld.iter().any(|position| position == selection.position()),
         OpeningAnswerWithheld
     );
     Ok(selection)
@@ -233,9 +249,16 @@ pub(crate) fn submit(
             if let ReplyCommand::Replace(replacement) = &input {
                 ensure!(replacement.preview.is_some(),
                     Rejected::Invalid("Preview the affected saved lines before replacing this reply.".into()));
-                let withheld = withheld_opening_positions(&tx)?;
-                if !withheld.is_empty() {
-                    disclosed_selection(&tx, replacement, &withheld, &|| Ok(()))?;
+            }
+            let withheld = withheld_opening_positions(&tx)?;
+            if !withheld.is_empty() {
+                match &input {
+                    ReplyCommand::Replace(replacement) => {
+                        disclosed_selection(&tx, replacement, &withheld, &|| Ok(()))?;
+                    }
+                    ReplyCommand::Remove(removal) => {
+                        disclosed_removal(&tx, removal, &withheld)?;
+                    }
                 }
             }
             ensure!(available, crate::writer::Unavailable);
@@ -440,9 +463,7 @@ fn execute(
             writer.recovery_until(deadline, shutdown, move |db| {
                 let tx = db.transaction_with_behavior(Immediate)?;
                 basis(&tx, &plan)?;
-                if plan.destination.is_some() {
-                    check_publication_disclosure(&plan, &withheld_opening_positions(&tx)?)?;
-                }
+                check_publication_disclosure(&plan, &withheld_opening_positions(&tx)?)?;
                 let generation = opening_catalog::reserve(&tx, &plan.repertoire, &plan.color)?;
                 ensure!(
                     tx.execute(
@@ -472,7 +493,7 @@ fn execute(
             let before = tx.total_changes();
             for step in &steps {
                 check(deadline, &stop)?;
-                stage(&tx, &command, &plan, generation, *step)?;
+                stage(&tx, command, plan, generation, *step)?;
             }
             ensure!(tx.execute(
                 "UPDATE opening_reply_job SET cursor=?3 WHERE command=?1 AND state='pending' AND cursor=?2",
@@ -515,9 +536,7 @@ fn publish(
         )?,
         Rejected::Stale
     );
-    if plan.destination.is_some() {
-        check_publication_disclosure(plan, &withheld_opening_positions(&tx)?)?;
-    }
+    check_publication_disclosure(plan, &withheld_opening_positions(&tx)?)?;
     let missed = plan.destination.is_some() && db::has_opening_miss(&tx, &plan.old_card)?;
     let targeted = plan.destination.is_some()
         && (missed || queue_store::has_opening_work(&tx, &plan.old_card)?);
@@ -758,7 +777,12 @@ mod tests {
             Submission::Pending(_)
         ));
         let plan = input.prepare(db, &|| Ok(()))?;
-        let work = staging(&plan);
+        stage_plan(db, &command, &plan)?;
+        Ok(command)
+    }
+
+    fn stage_plan(db: &mut Connection, command: &str, plan: &ReplyEditPlan) -> Result<()> {
+        let work = staging(plan);
         let tx = db.transaction_with_behavior(Immediate)?;
         let generation = opening_catalog::reserve(&tx, &plan.repertoire, &plan.color)?;
         let mut cursor = 0;
@@ -767,9 +791,9 @@ mod tests {
             cursor += 1;
         }
         tx.execute("UPDATE opening_reply_job SET repertoire=?2,color=?3,generation=?4,base_generation=?5,reply_revision=?6,cursor=?7 WHERE command=?1",
-            (&command, &plan.repertoire, &plan.color, generation, plan.head, plan.reply_revision, cursor))?;
+            (command, &plan.repertoire, &plan.color, generation, plan.head, plan.reply_revision, cursor))?;
         tx.commit()?;
-        Ok(command)
+        Ok(())
     }
 
     #[test]
@@ -804,6 +828,77 @@ mod tests {
         assert_eq!(db.total_changes(), before);
         assert_eq!(opening_catalog::head(&db, &plan.repertoire, &plan.color)?, plan.head);
         assert!(matches!(read_status(&db, &command)?, Status::Pending));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn removal_publication_rechecks_newly_protected_affected_route() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("blind-removal-publication.sqlite3");
+        let mut db = Database::init(&path)?;
+        let lead = ["e2e4", "c7c5", "g1f3", "b8c6", "b1c3", "e7e6"];
+        let moves = [&lead[..], &["d2d4"]].concat();
+        let repertoire = save(&db, moves.iter().map(|movement| (*movement).into()).collect(), None)?;
+        let stored = chess::Route {
+            fen: String::new(),
+            moves: moves.iter().map(|movement| (*movement).to_owned()).collect(),
+        };
+        let removed_position = chess::position_id(&chess::board_at(&stored, 4)?);
+        let card = catalog::current_opening_reply(&db, &repertoire, &removed_position)?
+            .context("Expected the saved Sicilian reply")?.id;
+        let version = catalog::card_editor_basis(&db, &card)?
+            .and_then(|basis| basis.opening)
+            .context("Expected the saved reply version")?;
+        let dataset = db::dataset(&db)?;
+        let preview = crate::study_card_actions::preview_opening_removal(
+            &mut db,
+            crate::opening_reply_edit::RemoveQuery {
+                dataset: dataset.clone(),
+                card: card.clone(),
+                version: crate::card_revision::opening_version(version.0, &version.1),
+            },
+            &|| false,
+        )?;
+        let request = || ReplyCommand::Remove(RemoveReply {
+            dataset: dataset.clone(),
+            card: card.clone(),
+            request: "d087dbcf-3219-4cfa-a729-000000000002".into(),
+            preview: preview.basis.clone(),
+        });
+        let command = request().id()?;
+        let plan = request().prepare(&db, &|| Ok(()))?;
+        assert!(matches!(submit(&mut db, request(), true)?, Submission::Pending(_)));
+        stage_plan(&mut db, &command, &plan)?;
+        let staged = pending(&db)?.unwrap();
+        let count = staging(&plan).len();
+        assert_eq!(staged.cursor, count);
+
+        crate::opening_disclosure_tests::issue_blind_position(&mut db, &lead, "d2d4")?;
+        let withheld = withheld_opening_positions(&db)?;
+        assert_eq!(withheld.len(), 1);
+        assert_ne!(withheld[0], removed_position);
+        let before = db.total_changes();
+        let (_signal, stop) = watch::channel(false);
+        let rejection = publish(&mut db, &plan, &command, staged.generation.unwrap(), count,
+            Instant::now() + Duration::from_secs(3), &stop)
+            .expect_err("new disclosure must block removal of an affected continuation");
+        assert!(rejection.is::<OpeningAnswerWithheld>(), "{rejection:#}");
+        assert_eq!(db.total_changes(), before);
+        assert_eq!(opening_catalog::head(&db, &plan.repertoire, &plan.color)?, plan.head);
+        assert!(matches!(submit(&mut db, request(), false)?, Submission::Pending(found) if found == command));
+
+        let retry = request();
+        let writer = Writer::start(db, None)?;
+        assert!(run_worker(path.clone(), writer.clone()).await?);
+        let read = Database::read(&path)?;
+        assert!(matches!(read_status(&read, &command)?,
+            Status::Failed { code, .. } if code == "opening_answer_withheld"));
+        assert!(matches!(
+            writer.foreground(move |db| submit(db, retry, false)).await?,
+            Submission::Failed { code, .. } if code == "opening_answer_withheld"
+        ));
+        assert_eq!(opening_catalog::head(&read, &plan.repertoire, &plan.color)?, plan.head);
+        assert_eq!(live_count(&read, &repertoire)?, 1);
         Ok(())
     }
 
