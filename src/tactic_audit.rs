@@ -119,6 +119,16 @@ pub fn load(db: &mut Connection, after: &str) -> Result<Page> {
     })
 }
 
+fn matches_capture_publication(
+    card: &str,
+    route: &chess::Route,
+    publication: &full_line_store::CardPublication,
+) -> bool {
+    publication.puzzle.strip_prefix("capture:") == Some(card)
+        && publication.version == "1"
+        && publication.route == *route
+}
+
 async fn evaluate_row(
     saved: &Saved,
     route: Option<&chess::Route>,
@@ -148,11 +158,10 @@ async fn evaluate_row(
             source: None,
         })
         .is_ok_and(|plan| plan.id() == saved.catalog.id);
-    let exact_capture = saved.publication.as_ref().is_some_and(|entry| {
-        entry.puzzle == format!("capture:{}", saved.catalog.id)
-            && entry.version == "1"
-            && entry.route == *route
-    });
+    let exact_capture = saved
+        .publication
+        .as_ref()
+        .is_some_and(|entry| matches_capture_publication(&saved.catalog.id, route, entry));
     let publication_matches = saved.publication_error.is_none()
         && if saved.expects_capture_publication {
             exact_capture
@@ -356,6 +365,7 @@ mod tests {
             "INSERT INTO learning VALUES (?1,0.25,6.0,100,200)",
             [original],
         )?;
+        let original_publication = full_line_store::card_publication(&db, original)?.unwrap();
         let publication = full_line_store::card_publication(&db, corrected)?;
         let receipt = json!({
             "entry": {
@@ -365,7 +375,7 @@ mod tests {
                 "incident_play": 46,
                 "old": {
                     "content": catalog::authored_tactic_revision(&db, original)?,
-                    "publication": full_line_store::card_publication(&db, original)?,
+                    "publication": original_publication,
                     "learning": db::learning_snapshot(&db, original)?
                 },
                 "corrected": publication,
@@ -391,6 +401,10 @@ mod tests {
         store(&receipt)?;
         db.execute(
             "INSERT INTO learning VALUES (?1,1.0,5.0,200,300)",
+            [corrected],
+        )?;
+        db.execute(
+            "UPDATE cards SET capture_order=90000 WHERE id=?1",
             [corrected],
         )?;
         let mut read = Database::read(&path)?;
@@ -456,6 +470,55 @@ mod tests {
         assert_eq!(report["counts"]["verified_retained_repair"], 1);
         assert_eq!(read.total_changes(), 0);
         let baseline = report;
+        let mut missing_publication = receipt.clone();
+        missing_publication
+            .pointer_mut("/entry/old")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove("publication");
+        store(&missing_publication)?;
+        db.execute("DELETE FROM lichess_cards WHERE card=?1", [original])?;
+        let report = evaluate(load(&mut read, "")?, None).await;
+        for card in [corrected, original] {
+            let row = reported_card(&report, card);
+            assert_eq!(
+                row["status"], "structural_invalid",
+                "missing original publication on {card}"
+            );
+            assert_eq!(row["repair"]["verified"], false);
+        }
+        for card in &unrelated {
+            assert_eq!(reported_card(&report, card), reported_card(&baseline, card));
+        }
+        assert_eq!(read.total_changes(), 0);
+        db.execute(
+            "INSERT INTO lichess_cards(puzzle,version,card) VALUES (?1,?2,?3)",
+            params![
+                original_publication.puzzle,
+                original_publication.version,
+                original
+            ],
+        )?;
+
+        let mut matching_damage = receipt.clone();
+        *matching_damage
+            .pointer_mut("/entry/old/content/color")
+            .unwrap() = json!("black");
+        store(&matching_damage)?;
+        db.execute("UPDATE cards SET color='black' WHERE id=?1", [original])?;
+        let report = evaluate(load(&mut read, "")?, None).await;
+        assert_eq!(
+            reported_card(&report, corrected)["status"],
+            "structural_invalid"
+        );
+        assert_eq!(
+            reported_card(&report, original)["repair"]["verified"],
+            false
+        );
+        assert_eq!(read.total_changes(), 0);
+        db.execute("UPDATE cards SET color='white' WHERE id=?1", [original])?;
+
         db.execute(
             "UPDATE captured_tactic_repairs SET receipt=CAST(x'7B2261223A22FF227D' AS TEXT)
              WHERE old_card=?1",

@@ -1,7 +1,7 @@
 //! Read-only projection of the accepted Capture repair receipts.
 use crate::{
     catalog::{self, AuthoredTacticRevision},
-    db,
+    chess, db,
     full_line_store::{self, CardPublication},
 };
 use anyhow::{Result, ensure};
@@ -180,6 +180,18 @@ pub(super) fn verifies(db: &Connection, original: &str, corrected: &str) -> Resu
 fn matches_retained_content(db: &Connection, entry: &Entry, saved: &CardBasis) -> Result<bool> {
     let original = entry.old_card.as_str();
     let corrected = entry.corrected_card.as_str();
+    let Some(original_publication) = entry.old.publication.as_ref() else {
+        return Ok(false);
+    };
+    let original_route = &entry.old.content.route;
+    let corrected_route = &entry.corrected.route;
+    if !super::matches_capture_publication(original, original_route, original_publication)
+        || !super::matches_capture_publication(corrected, corrected_route, &entry.corrected)
+        || !matches_approved_content(original, original_route, &entry.old.content)?
+        || !matches_approved_content(corrected, corrected_route, &saved.content)?
+    {
+        return Ok(false);
+    }
     let Some(mut old) = catalog::authored_tactic_audit_revision(db, original)? else {
         return Ok(false);
     };
@@ -193,9 +205,27 @@ fn matches_retained_content(db: &Connection, entry: &Entry, saved: &CardBasis) -
     // Ordinary scheduling and capture order can progress on the destination.
     destination.capture_order = saved.content.capture_order;
     Ok(old == entry.old.content
-        && full_line_store::audit_card_publication(db, original)? == entry.old.publication
+        && full_line_store::audit_card_publication(db, original)?.as_ref()
+            == Some(original_publication)
         && db::learning_snapshot(db, original)? == entry.old.learning
         && destination == saved.content
         && full_line_store::audit_card_publication(db, corrected)?.as_ref()
             == Some(&entry.corrected))
+}
+
+fn matches_approved_content(
+    card: &str,
+    route: &chess::Route,
+    saved: &AuthoredTacticRevision,
+) -> Result<bool> {
+    if chess::validate_solver_route(route.clone())? != *route {
+        return Ok(false);
+    }
+    let plan = catalog::prepare_tactic(catalog::TacticInput {
+        name: "Audit",
+        route,
+        answers: &saved.answers,
+        source: None,
+    })?;
+    Ok(plan.id() == card && plan.matches_authored(saved)?)
 }
