@@ -586,7 +586,7 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
   });
 
   try {
-    await act(async () => root.render(createElement(Notifications, null, createElement(Gaps))));
+    await act(async () => root.render(createElement(Notifications, null, createElement(Gaps, { onDurableDenial: { current: null } }))));
     await click("Retry same variant save");
     assert.match(document.body.textContent, /Writer unavailable/);
     assert.deepEqual(JSON.parse(values.get(pendingKey)), pending);
@@ -794,7 +794,7 @@ test("mounted Coverage uses a base scan until a variant selection is confirmed f
   });
 
   try {
-    await act(async () => root.render(createElement(Notifications, null, createElement(Gaps))));
+    await act(async () => root.render(createElement(Notifications, null, createElement(Gaps, { onDurableDenial: { current: null } }))));
     assert.match(document.body.textContent, /Only A name/);
     await click("Scan repertoire");
     assert.deepEqual([submitted[0].variant, submitted[0].dataset], ["same-id", "A"]);

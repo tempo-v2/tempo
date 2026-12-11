@@ -42,6 +42,19 @@ function viewIdentity(draft) {
   return JSON.stringify([report, accepted]);
 }
 
+function variantScope(address) {
+  return address?.variant ? JSON.stringify([address.base, address.color, address.variant]) : null;
+}
+
+function reportVariantScope(page) {
+  const scan = page?.scan;
+  return scan ? variantScope({ base: scan.repertoire, color: scan.color, variant: scan.variant }) : null;
+}
+
+function evidenceScope(draft, basis) {
+  return JSON.stringify([viewIdentity(draft), gapOf(draft), basis]);
+}
+
 const journalChanged = predecessor + ".changed";
 const acknowledgementKey = (storage, kind) => storage + (kind === "save" ? ".saved" : ".applied");
 
@@ -158,13 +171,24 @@ function keepReportFreshness(report, observed) {
     : { ...report, stale, model_superseded };
 }
 
+const withheldReportMessage = "Finish the active Study exercise before viewing these coverage gaps.";
+const changedReportMessage = "Coverage changed while loading gaps. Reload gaps to continue.";
+
+function isWithheldReportPage(page, id, dataset) {
+  return page?.id === id && page.dataset === dataset && page.withheld === true;
+}
+
+function isReportPage(page, id, dataset) {
+  return page?.id === id && page.dataset === dataset && page.scan?.route && Array.isArray(page.gaps) &&
+    typeof page.disclosure_basis === "string" && Boolean(page.disclosure_basis);
+}
+
 function requireReportPage(page, id, dataset) {
-  if (page?.id === id && page.dataset === dataset && page.withheld === true) {
-    throw Object.assign(new Error("Finish the active Study exercise before viewing these coverage gaps."),
+  if (isWithheldReportPage(page, id, dataset)) {
+    throw Object.assign(new Error(withheldReportMessage),
       { code: "opening_answer_withheld" });
   }
-  if (page?.id !== id || page.dataset !== dataset || !Array.isArray(page.gaps) ||
-      typeof page.disclosure_basis !== "string" || !page.disclosure_basis) {
+  if (!isReportPage(page, id, dataset)) {
     throw new Error("The gap page does not match this Coverage report.");
   }
   return page;
@@ -229,7 +253,7 @@ function useVariantDraft({ dataset, receipt, save }) {
   return { input: value?.dataset === dataset ? value : null, update, read, submit };
 }
 
-export function Gaps({ start }) {
+export function Gaps({ start, onDurableDenial }) {
   const onVariantSaved = useRef(null);
   const variantSave = useVariantSave(() => onVariantSaved.current?.());
   const gapDraft = useVariantDraft(variantSave);
@@ -240,12 +264,13 @@ export function Gaps({ start }) {
       : <p role="status">Loading Coverage for the current profile…</p>}
   </section>;
   return <DatasetGaps key={variantSave.dataset} variantSave={variantSave} onVariantSaved={onVariantSaved}
+    onDurableDenial={onDurableDenial}
     gapDraft={gapDraft} overrideDraft={overrideDraft}
     start={start?.dataset === variantSave.dataset ? start : null} />;
 }
 
 function DatasetGaps({
-  variantSave, onVariantSaved, start, gapDraft, overrideDraft,
+  variantSave, onVariantSaved, onDurableDenial, start, gapDraft, overrideDraft,
 }) {
   const dataset = variantSave.dataset;
   const storage = storageFor(dataset);
@@ -259,6 +284,8 @@ function DatasetGaps({
   const previewOwner = useRef(null);
   const gapPages = useRef(new Map());
   const reportGeneration = useRef(0);
+  const reportOwner = useRef(null);
+  const readingReportPages = useRef(new Set());
   const appendRequest = useRef(null);
   const [appendState, setAppendState] = useState(null);
   const saveProgress = useRef(null);
@@ -269,10 +296,7 @@ function DatasetGaps({
       if (event.key === null || event.key === storage || event.key.startsWith(storage + ".") || event.key.startsWith(predecessor + ".")) refreshJournal();
     };
     const visibilityChanged = () => {
-      if (document.hidden) {
-        scanOwner.current?.controller.abort();
-        concealReport();
-      }
+      if (document.hidden) concealReport();
     };
     document.addEventListener("visibilitychange", visibilityChanged);
     window.addEventListener(journalChanged, refreshJournal);
@@ -295,6 +319,8 @@ function DatasetGaps({
   }, []);
   const [boardStart, setBoardStart] = useState(start);
   const [showOverride, setShowOverride] = useState(false);
+  const mountedVariantScope = useRef(null);
+  const [variantEvidenceRevision, setVariantEvidenceRevision] = useState({ editor: 0, replacements: 0 });
   const [variantEditRevision, setVariantEditRevision] = useState(0);
   useLayoutEffect(() => {
     onVariantSaved.current = () => {
@@ -303,6 +329,17 @@ function DatasetGaps({
     };
     return () => { onVariantSaved.current = null; };
   }, [onVariantSaved]);
+  useLayoutEffect(() => {
+    const receive = (profile, address, message) => {
+      if (profile !== dataset) return;
+      if (address.kind === "report") withholdReport(address.report, message);
+      else if (["gap", "override", "remove"].includes(address.kind)) withholdVariantReport(address, message);
+    };
+    onDurableDenial.current = receive;
+    return () => {
+      if (onDurableDenial.current === receive) onDurableDenial.current = null;
+    };
+  }, [dataset, onDurableDenial]);
   const [loadedReport,setReport] = useState(null);
   const [reportDataset, setReportDataset] = useState(null);
   const [selectedGap, setSelectedGap] = useState(null);
@@ -376,6 +413,7 @@ function DatasetGaps({
   const pendingSave = draft.pending;
   const gapIndex = gapOf(draft);
   const disclosureBasis = report?.disclosure_basis;
+  const currentEvidence = evidenceScope(draft, disclosureBasis);
   const gap = report?.gaps[gapIndex] ?? (disclosureBasis && selectedGap?.basis === disclosureBasis &&
     selectedGap.report === requestedReport && selectedGap.index === gapIndex ? selectedGap.gap : null);
   const headingKey = report && repertoireKey({ id: report.scan.repertoire, color: report.scan.color });
@@ -424,6 +462,10 @@ function DatasetGaps({
     ? variantChoices.rows.find(row => row.id === draft.variant) : null;
   const selectedId = selectedVariant?.id;
   const override = book && selectedId ? { base: book.id, color: book.color, variant: selectedId } : null;
+  const overrideScope = showOverride ? variantScope(override) : null;
+  useLayoutEffect(() => {
+    mountedVariantScope.current = overrideScope;
+  }, [overrideScope]);
   function matchesOverride(input) {
     return override && input?.dataset === dataset && sameAddress(input.address, {
       kind: "override", ...override, ply: input.address.ply,
@@ -459,11 +501,19 @@ function DatasetGaps({
       const ownsRead = () => !signal.aborted && generation === reportGeneration.current &&
         viewIdentity(currentDraft()) === view;
       try {
-        const result = await readViewWithRetry("coverage/" + requestedReport + "/gaps", signal);
-        if (!ownsRead()) return;
-        const page = requireReportPage(result, requestedReport, dataset);
-        setReport(current => keepReportFreshness(page, current));
-        setReportDataset(variantSave.dataset);
+        await readReportPage(requestedReport, signal, (result, denial) => {
+          if (!ownsRead()) return;
+          const page = requireReportPage(result, requestedReport, dataset);
+          if (denial) {
+            rejectReport(denial);
+            return;
+          }
+          const observed = observedReport();
+          if (observed && (observed.id !== page.id || observed.basis !== page.disclosure_basis)) {
+            resetReportReads();
+          }
+          publishReport(page);
+        });
       } catch (error) {
         if (ownsRead()) rejectReport(error.message);
       }
@@ -561,25 +611,47 @@ function DatasetGaps({
       const { id } = await disposableAttempt("coverage", { ...baseRequest, ...(confirmedVariant ? { variant } : {}), dataset },
         signal, AUTHORING_ATTEMPT_MS);
       verifyVariantDraft();
-      const next = requireReportPage(await readViewWithRetry("coverage/" + id + "/gaps", signal), id, dataset);
-      signal.throwIfAborted();
-      verifyVariantDraft();
-      if (scanOwner.current?.controller !== controller || localStorage.getItem(storage) !== scanDraft ||
-          localStorage.getItem(acknowledgementKey(storage, "save")) !== acceptedSave ||
-          localStorage.getItem(acknowledgementKey(storage, "apply")) !== acceptedApply ||
-          stored(storage + ".save") || stored(storage + ".apply")) return;
-      reportGeneration.current++;
-      cancelGapPages();
-      setAppendState(null);
-      setSelectedGap(null);
-      if (scanVariantInput) gapDraft.update(null);
-      setReport(current => keepReportFreshness(next, current));
-      setReportDataset(variantSave.dataset);
-      clearPreview();
-      if (reportId === id) setSummaryRetry(n => n + 1);
-      setRequestedReview(null);
-      update({ ...boardForm, report:id,index:null,pgn:"",stagedReply:null,replacements:noReplacements,previous:null,savedReport:null });
-      setCoverageChange(previous == null ? null : { report: id, previous });
+      await readReportPage(id, signal, (page, denial) => {
+        signal.throwIfAborted();
+        if (scanOwner.current?.controller !== controller) return;
+        let next, pageError;
+        try {
+          next = requireReportPage(page, id, dataset);
+        } catch (failure) {
+          pageError = failure;
+        }
+        const changedBasis = (next || pageError?.code === "opening_answer_withheld") && reportBasisChanged(page);
+        if (pageError?.code === "opening_answer_withheld" && (reportOf(currentDraft()) === id || changedBasis)) {
+          rejectReport(withheldReportMessage);
+          return;
+        }
+        if (denial && next) {
+          withholdReport(id, denial);
+          throw new Error(denial);
+        }
+        if (changedBasis) {
+          // A new disclosure observation retires the old projection even if a local edit wins draft arbitration.
+          rejectReport(changedReportMessage);
+        }
+        verifyVariantDraft();
+        if (localStorage.getItem(storage) !== scanDraft ||
+            localStorage.getItem(acknowledgementKey(storage, "save")) !== acceptedSave ||
+            localStorage.getItem(acknowledgementKey(storage, "apply")) !== acceptedApply ||
+            stored(storage + ".save") || stored(storage + ".apply")) return;
+        if (pageError) throw pageError;
+        if (changedBasis) setError("");
+        reportGeneration.current++;
+        cancelGapPages();
+        setAppendState(null);
+        setSelectedGap(null);
+        if (scanVariantInput) gapDraft.update(null);
+        publishReport(next);
+        clearPreview();
+        if (reportId === id) setSummaryRetry(n => n + 1);
+        setRequestedReview(null);
+        update({ ...boardForm, report:id,index:null,pgn:"",stagedReply:null,replacements:noReplacements,previous:null,savedReport:null });
+        setCoverageChange(previous == null ? null : { report: id, previous });
+      });
     } catch (failure) {
       if (["variant_dataset_changed", "stale_dataset"].includes(failure.code)) variantSave.retryContext();
       throw failure;
@@ -610,7 +682,7 @@ function DatasetGaps({
       clearPreview();
       update({index,pgn:"",stagedReply:null,replacements:noReplacements});
     }
-    setRequestedReview({ report: report.id, index });
+    setRequestedReview({ report: report.id, index, basis: disclosureBasis });
   }
 
   function stageReply(movement) {
@@ -649,6 +721,12 @@ function DatasetGaps({
       receipt = await commandAttempt(command.replacements ? "coverage/replace" : "coverage/save", command, AUTHORING_ATTEMPT_MS);
     } catch(e) {
       if (mounted.current && e.code === "stale_dataset") variantSave.retryContext();
+      if (e.code === "opening_answer_withheld") {
+        const latest = currentDraft();
+        if (JSON.stringify(latest.pending) === JSON.stringify(command)) {
+          onDurableDenial.current?.(dataset, { kind: "report", report: command.draft.report }, e.message);
+        }
+      }
       const stale = e.code === "stale_gap" || e.code === "gap_save_interrupted";
       if(stale || e.code==="opening_reply_conflict" || e.code==="replacement_over_budget" || e.code==="replacement_preview_unavailable") {
         if (await settleCommand(storage, "save", command)) {
@@ -762,9 +840,25 @@ function DatasetGaps({
     const report = kind === "save" ? candidate?.draft?.report : candidate?.report;
     if (!report) return;
     await run(async () => {
+      const generation = reportGeneration.current;
       const proof = await readView("coverage/" + encodeURIComponent(report) + "/gaps");
       if (!mounted.current) return;
       if (proof?.id !== report) throw new Error("Coverage recovery could not verify the original report.");
+      if (proof.dataset === dataset) {
+        observeReportDisclosure(proof);
+        if (reportOf(currentDraft()) === report) {
+          if (isWithheldReportPage(proof, report, dataset)) withholdReport(report, withheldReportMessage);
+          else if (reportBasisChanged(proof)) rejectReport(changedReportMessage);
+          else if (generation === reportGeneration.current && proof.verified_dataset === dataset &&
+              !observedReport() && isReportPage(proof, report, dataset)) {
+            const earlier = [...readingReportPages.current].filter(reading => reading.id === report);
+            if (earlier.length) {
+              for (const reading of earlier) reading.controller.abort();
+              publishReport(proof);
+            }
+          }
+        }
+      }
       if (proof.dataset !== dataset || proof.verified_dataset !== dataset) {
         throw new Error("Return to the original Tempo profile to recover this Coverage command.");
       }
@@ -794,25 +888,96 @@ function DatasetGaps({
   const replacements = draft.replacements ?? noReplacements;
   const hasReplacements = Object.keys(replacements).length > 0;
 
-  function concealReport() {
+  async function readReportPage(id, signal, consume) {
+    const controller = new AbortController();
+    const reading = { id, controller, revokedVariants: new Set(), observedBasis: null, denial: null };
+    readingReportPages.current.add(reading);
+    try {
+      const page = await readViewWithRetry("coverage/" + encodeURIComponent(id) + "/gaps",
+        AbortSignal.any([signal, controller.signal]));
+      if (controller.signal.aborted) return;
+      let denial = reading.denial;
+      if (reading.revokedVariants.has(reportVariantScope(page))) denial = withheldReportMessage;
+      if (!denial && reading.observedBasis !== null && reading.observedBasis !== page?.disclosure_basis) {
+        denial = changedReportMessage;
+      }
+      return consume(page, denial);
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      readingReportPages.current.delete(reading);
+    }
+  }
+
+  function observeReportDisclosure(proof) {
+    // A recovery proof can arrive before the same report's first page has published an owner.
+    for (const reading of readingReportPages.current) {
+      if (reading.id !== proof.id) continue;
+      if (proof.withheld === true) reading.denial = withheldReportMessage;
+      else if (typeof proof.disclosure_basis === "string" && proof.disclosure_basis) {
+        if (reading.observedBasis === null) reading.observedBasis = proof.disclosure_basis;
+        else if (reading.observedBasis !== proof.disclosure_basis) reading.denial ??= changedReportMessage;
+      }
+    }
+  }
+
+  function observedReport() {
+    const owner = reportOwner.current;
+    return owner?.visible ? owner : null;
+  }
+
+  function reportBasisChanged(page) {
+    const owner = currentReportOwner();
+    return typeof page.disclosure_basis === "string" && owner?.basis && owner.basis !== page.disclosure_basis;
+  }
+
+  function publishReport(page) {
+    reportOwner.current = { id: page.id, variant: reportVariantScope(page), basis: page.disclosure_basis, visible: true };
+    setReport(current => keepReportFreshness(page, current));
+    setReportDataset(dataset);
+  }
+
+  function resetVariantEvidence(scope, source) {
+    if (!scope || mountedVariantScope.current !== scope) return;
+    // The source has already cleared its own cache or returned freshly filtered rows.
+    setVariantEvidenceRevision(prior => ({
+      editor: prior.editor + (source === "override" ? 0 : 1),
+      replacements: prior.replacements + (source === "replacements" ? 0 : 1),
+    }));
+  }
+
+  function currentReportOwner() {
+    const owner = reportOwner.current;
+    return owner && owner.id === reportOf(currentDraft()) ? owner : null;
+  }
+
+  function resetReportReads(source) {
     reportGeneration.current++;
+    const owner = reportOwner.current;
+    resetVariantEvidence((observedReport() ?? currentReportOwner())?.variant, source);
+    if (owner) reportOwner.current = { ...owner, visible: false };
+    scanOwner.current?.controller.abort();
     cancelGapPages();
     setAppendState(null);
-    setReport(null);
     setSelectedGap(null);
     setRequestedReview(null);
     setSummary(null);
     clearPreview();
   }
 
-  function rejectReport(message) {
-    concealReport();
+  function concealReport(source) {
+    resetReportReads(source);
+    setReport(null);
+  }
+
+  function rejectReport(message, source) {
+    concealReport(source);
     setError(message);
   }
 
   function allowPage(page, basis) {
     if (page.disclosure_basis === basis) return true;
-    rejectReport("Coverage changed while loading gaps. Reload gaps to continue.");
+    rejectReport(changedReportMessage);
     return false;
   }
 
@@ -823,6 +988,39 @@ function DatasetGaps({
     setTrim(null);
     setConfirmation(null);
   }
+  function withholdReport(id, message, basis) {
+    if (!mounted.current || reportOf(currentDraft()) !== id ||
+        (basis !== undefined && observedReport()?.basis !== basis)) return;
+    // An addressed denial can cover the lead-in as well as the optional result.
+    observeReportDisclosure({ id, withheld: true });
+    rejectReport(message);
+  }
+  function withholdVariantReport(address, message, source) {
+    if (!mounted.current) return;
+    const owner = currentReportOwner();
+    const scope = address.kind === "gap"
+      ? (owner && address.report === owner.id ? owner.variant : null)
+      : variantScope(address);
+    if (address.kind === "gap") {
+      observeReportDisclosure({ id: address.report, withheld: true });
+      if (!scope) {
+        withholdReport(address.report, message);
+        return;
+      }
+    }
+    if (!scope) return;
+    // A first page has no published owner yet. Check its delivered variant against denials received during the read.
+    for (const reading of readingReportPages.current) reading.revokedVariants.add(scope);
+    // Concealment retires the projection, but a reload still addresses the retained report owner.
+    if (scope === owner?.variant) rejectReport(message, source);
+    else resetVariantEvidence(scope, source);
+  }
+  async function submitVariant(payload, submit = variantSave.save) {
+    const result = await submit(payload);
+    if (result?.status === "withheld") {
+      onDurableDenial.current?.(payload.expected.dataset, payload.draft.address, result.message);
+    }
+  }
   function isCurrent(candidate, choices) {
     const latest = currentDraft();
     const anchor = stagedFor(report, gapIndex, latest) ? "recorded_lead_in" : undefined;
@@ -831,28 +1029,31 @@ function DatasetGaps({
       latest.savedReport !== candidate.report &&
       JSON.stringify(latest.replacements ?? noReplacements) === JSON.stringify(choices);
   }
-  async function readDraftPreview(path, payload, candidate, choices) {
-    if (document.hidden || !isCurrent(candidate, choices)) return;
+  async function readDraftPreview(path, payload, candidate, choices, show) {
+    const scope = currentEvidence;
+    const owns = () => scope === evidenceScope(currentDraft(), observedReport()?.basis) &&
+      isCurrent(candidate, choices);
+    if (document.hidden || !owns()) return;
     previewOwner.current?.controller.abort();
     const controller = new AbortController();
-    const request = { controller, owns: () => isCurrent(candidate, choices) };
+    const request = { controller, owns };
     previewOwner.current = request;
     try {
       const reply = await disposableAttempt(path, payload, controller.signal, AUTHORING_ATTEMPT_MS);
-      if (previewOwner.current === request && request.owns()) return reply;
+      if (previewOwner.current === request && request.owns()) return show(reply);
     } catch (error) {
-      if (previewOwner.current === request && request.owns() && error.code === "opening_answer_withheld") {
-        clearPreview();
+      if (previewOwner.current === request && error.code === "opening_answer_withheld") {
+        withholdReport(candidate.report, error.message, disclosureBasis);
       }
       throw error;
     } finally {
       if (previewOwner.current === request) previewOwner.current = null;
     }
   }
-  async function previewDraft(candidate, choices) {
+  function previewDraft(candidate, choices) {
     clearPreview();
-    const view = await readDraftPreview("coverage/preview", { ...candidate, replacements: choices }, candidate, choices);
-    if (view && isCurrent(candidate, choices)) setPreview({ ...view, draft: candidate, choices });
+    return readDraftPreview("coverage/preview", { ...candidate, replacements: choices }, candidate, choices,
+      view => setPreview({ ...view, draft: candidate, choices }));
   }
   async function applyCorrection(correction) {
     if (!isCurrent(correction.draft, correction.choices)) return;
@@ -860,17 +1061,17 @@ function DatasetGaps({
     update({ pgn: next.pgn, replacements: correction.nextChoices });
     await previewDraft(next, correction.nextChoices);
   }
-  async function correct(conflict, reply) {
+  function correct(conflict, reply) {
     setTrim(null);
     setConfirmation(null);
-    const correction = await readDraftPreview("coverage/correct", {
+    return readDraftPreview("coverage/correct", {
       draft: edit, position: conflict.position, movement: reply?.movement,
-    }, edit, replacements);
-    if (!correction || !isCurrent(edit, replacements)) return;
-    const nextChoices = reply ? { ...replacements, [conflict.position]: reply.movement } : replacements;
-    const outcome = { ...correction, draft: edit, choices: replacements, nextChoices };
-    if (outcome.trims.length) setTrim(outcome);
-    else await applyCorrection(outcome);
+    }, edit, replacements, correction => {
+      const nextChoices = reply ? { ...replacements, [conflict.position]: reply.movement } : replacements;
+      const outcome = { ...correction, draft: edit, choices: replacements, nextChoices };
+      if (outcome.trims.length) setTrim(outcome);
+      else return applyCorrection(outcome);
+    });
   }
   async function removeChoice(position) {
     const next = { ...replacements };
@@ -918,7 +1119,8 @@ function DatasetGaps({
   const status = pendingFeedback?.message;
   const blocked = locked || report?.stale || Boolean(saved);
   const blockedSelection = locked || Boolean(saved);
-  const reviewStart = requestedReview?.report === reportId && requestedReview?.index === gapIndex ? requestedReview : null;
+  const reviewStart = requestedReview?.report === reportId && requestedReview?.index === gapIndex &&
+    requestedReview?.basis === disclosureBasis ? requestedReview : null;
   const hasGap = Boolean(gap);
   useEffect(() => {
     if (!reviewStart || !hasGap || !gapHeading.current) return;
@@ -965,17 +1167,20 @@ function DatasetGaps({
       {variantDraftDirty && <p>Save or clear the current gap draft before scanning.</p>}
     </fieldset>}
     {showOverride && override && <React.Fragment key={variantChoices.scope + ":" + selectedId + ":" + variantEditRevision}>
-      <VariantReplacements address={override}
-        saveBlocked={variantSaveBlocked} dataset={variantSave.dataset} save={variantSave.save} />
-      <VariantEditor override={override} baseName={book.example_line}
+      <VariantReplacements key={"replacements:" + variantEvidenceRevision.replacements} address={override}
+        saveBlocked={variantSaveBlocked} dataset={variantSave.dataset} save={submitVariant}
+        onWithheld={(address, message) => withholdVariantReport(address, message, "replacements")} />
+      <VariantEditor key={"override:" + variantEvidenceRevision.editor} override={override} baseName={book.example_line}
         editedPgn={overrideInput?.pgn ?? ""} onEditPgn={pgn => editOverride(input => ({ ...input, pgn }))}
         editedPly={overrideInput?.address.ply?.toString() ?? ""}
         onEditPly={ply => editOverride(input => ({ ...input, address: { ...input.address, ply: ply === "" ? null : Number(ply) } }))}
-        variantName="variant" saveBlocked={variantSaveBlocked} dataset={variantSave.dataset} save={overrideDraft.submit} />
+        variantName="variant" saveBlocked={variantSaveBlocked} dataset={variantSave.dataset}
+        onWithheld={(address, message) => withholdVariantReport(address, message, "override")}
+        save={payload => submitVariant(payload, overrideDraft.submit)} />
     </React.Fragment>}
     {variantSave.pending && <>
       <button type="button" disabled={variantSave.saving}
-        onClick={() => variantSave.save(variantSave.pending)}>Retry same variant save</button>
+        onClick={() => submitVariant(variantSave.pending)}>Retry same variant save</button>
       <button type="button" disabled={variantSave.saving}
         onClick={() => variantSave.discard(variantSave.pending)}>Discard pending variant save</button>
     </>}
@@ -1006,19 +1211,23 @@ function DatasetGaps({
         <p>{lead(report,gap).text}</p>
         <a href={lead(report,gap).url} target="_blank" rel="noreferrer">Open line in Lichess</a>
         {selectedId === report.scan.variant && book?.id === report.scan.repertoire && book?.color === report.scan.color
-          ? <VariantEditor key={report.id + ":" + gapIndex} gap={{report:report.id,gap:gapIndex}}
+          ? <VariantEditor key={currentEvidence} gap={{report:report.id,gap:gapIndex}}
             initial={lead(report,gap).pgn.replace(/\*\s*$/, "").trimEnd()} disabled={report.stale} saveBlocked={variantSaveBlocked}
             editedPgn={gapInput?.pgn}
             onEditPgn={pgn => gapDraft.update({ dataset, address: { kind: "gap", report: report.id, gap: gapIndex }, pgn })}
             baseName={reportBook?.example_line ?? "base repertoire"} variantName={report.variant_name ?? "variant"}
-            dataset={variantSave.dataset} save={gapDraft.submit} />
+            dataset={variantSave.dataset} onWithheld={withholdVariantReport}
+            save={payload => submitVariant(payload, gapDraft.submit)} />
           : <p role="status">Select this variant to edit the gap.</p>}
       </section>}
       {gap && !report.scan.variant && <section><h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3><p>{lead(report,gap).text}</p>
         {!saved && <GapReview
-          key={JSON.stringify([viewIdentity(draft), gapIndex])}
+          key={currentEvidence}
           report={report.id} index={gapIndex} fen={gap.fen} color={report.scan.color}
-          start={reviewStart} staged={staged ? draft.stagedReply.movement : null} canReview={!locked}
+          start={reviewStart}
+          onWithheld={() => withholdReport(report.id,
+            "Finish the active Study exercise before reviewing these moves.", disclosureBasis)}
+          staged={staged ? draft.stagedReply.movement : null} canReview={!locked}
           canStage={!blocked && !hasReplacements && (!draft.pgn?.trim() || !!staged)}
           canRescan={!locked} onStage={stageReply}
           onRescan={() => run(() => scan(report.scan))} />}

@@ -177,9 +177,12 @@ export function useVariantSave(onSaved) {
       // Another tab's identical attempt may still commit after this response.
       // Only an addressed receipt can settle shared durable intent.
       const { saved, pending } = journalFor(dataset);
-      if (dataset === active.current && !matchesVariantReceipt(saved, payload)
+      if (!matchesVariantReceipt(saved, payload)
           && (!command || JSON.stringify(pending) === JSON.stringify(command))) {
-        setFailure({ dataset, message: error.message });
+        if (dataset === active.current) setFailure({ dataset, message: error.message });
+        if (command && !discard && error.code === "opening_answer_withheld") {
+          return { status: "withheld", message: error.message };
+        }
       }
     } finally {
       sending.current.delete(dataset);
@@ -317,7 +320,7 @@ function evaluation(score) {
 
 export function VariantEditor({
   override, gap, initial = "", editedPgn, onEditPgn, editedPly, onEditPly, disabled, dataset, save, saveBlocked,
-  baseName, variantName,
+  baseName, variantName, onWithheld,
 }) {
   const [localPgn, setLocalPgn] = useState(initial);
   const pgn = editedPgn ?? localPgn;
@@ -391,7 +394,10 @@ export function VariantEditor({
       if (expected.dataset !== dataset) throw new Error("Preview belongs to another Tempo profile.");
       if (previewRequest.current === controller) setPreview({ ...result, expected });
     } catch (error) {
-      if (!controller.signal.aborted) setError(error.message);
+      if (!controller.signal.aborted) {
+        if (error.code === "opening_answer_withheld") onWithheld?.(draft.address, error.message);
+        setError(error.message);
+      }
     } finally {
       if (previewRequest.current === controller) {
         previewRequest.current = null;
@@ -415,7 +421,10 @@ export function VariantEditor({
       setComparison(result);
     } catch (error) {
       if (!controller.signal.aborted) {
-        if (error.code === "opening_answer_withheld") setPreview(null);
+        if (error.code === "opening_answer_withheld") {
+          setPreview(null);
+          onWithheld?.(draft.address, error.message);
+        }
         setComparison({ error: error.message, dataset });
       }
     } finally {
@@ -465,7 +474,7 @@ export function VariantEditor({
   </fieldset>;
 }
 
-export function VariantReplacements({ address, disabled, dataset, save, saveBlocked }) {
+export function VariantReplacements({ address, disabled, dataset, save, saveBlocked, onWithheld }) {
   const [listing, setListing] = useState(null);
   const [confirmation, setConfirmation] = useState(null);
   const [error, setError] = useState("");
@@ -511,7 +520,10 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
               || !/^[a-h][1-8][a-h][1-8][nbrq]?$/.test(row.alternate ?? ""))) {
           throw new Error("Saved replacement moves no longer match this dataset.");
         }
-        if (!signal.aborted) setListing({ scope, rows: result.replacements, withheld: result.withheld === true });
+        if (signal.aborted) return;
+        const withheld = result.withheld === true;
+        if (withheld) onWithheld?.(address, "Some replacement moves are hidden during your active Study exercise.");
+        setListing({ scope, rows: result.replacements, withheld });
       } catch (error) {
         if (!signal.aborted) setListError(error.message);
       }
@@ -544,6 +556,7 @@ export function VariantReplacements({ address, disabled, dataset, save, saveBloc
       if (["stale_gap", "variant_dataset_changed", "opening_answer_withheld"].includes(error.code)) {
         setListing(null);
         setListError(error.message);
+        if (error.code === "opening_answer_withheld") onWithheld?.(address, error.message);
       } else {
         setError(error.message);
       }
