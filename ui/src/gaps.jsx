@@ -401,18 +401,20 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
         justLoaded = false;
         return;
       }
+      const before = currentDraft();
+      if (reportOf(before) !== requestedReport) return;
+      const view = viewIdentity(before);
+      const generation = reportGeneration.current;
+      const ownsRead = () => !signal.aborted && generation === reportGeneration.current &&
+        viewIdentity(currentDraft()) === view;
       try {
         const result = await readViewWithRetry("coverage/" + requestedReport + "/gaps", signal);
-        if (!signal.aborted && reportOf(currentDraft()) === requestedReport) {
-          const page = requireReportPage(result, requestedReport, dataset);
-          setReport(current => keepReportFreshness(page, current));
-          setReportDataset(variantSave.dataset);
-        }
+        if (!ownsRead()) return;
+        const page = requireReportPage(result, requestedReport, dataset);
+        setReport(current => keepReportFreshness(page, current));
+        setReportDataset(variantSave.dataset);
       } catch (error) {
-        if (!signal.aborted && reportOf(currentDraft()) === requestedReport) {
-          if (error.code === "opening_answer_withheld") concealReport();
-          setError(error.message);
-        }
+        if (ownsRead()) rejectReport(error.message);
       }
     }, undefined, { refreshOnReturn: true });
   }, [reload, requestedReport, variantSave.dataset]);
@@ -425,9 +427,14 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
       const request = subscribeGapPage(gapPages.current, dataset, reportView, requestedReport, offset);
       const release = request.release;
       signal.addEventListener("abort", release, { once: true });
+      const ownsRead = () => {
+        if (signal.aborted || request.signal.aborted || generation !== reportGeneration.current) return false;
+        const current = currentDraft();
+        return viewIdentity(current) === reportView && (current.pending?.draft.gap ?? current.index) === gapIndex;
+      };
       try {
         const page = await request.result;
-        if (signal.aborted || request.signal.aborted || generation !== reportGeneration.current) return;
+        if (!ownsRead()) return;
         if (!allowPage(page, disclosureBasis)) return;
         setReport(current => current?.id === requestedReport && current.disclosure_basis === disclosureBasis
           ? keepReportFreshness(current, page) : current);
@@ -435,10 +442,7 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
         if (!gap) throw new Error("The saved gap was unavailable.");
         setSelectedGap({ report: requestedReport, index: gapIndex, basis: disclosureBasis, gap });
       } catch (error) {
-        if (!signal.aborted && !request.signal.aborted && generation === reportGeneration.current) {
-          if (error.code === "opening_answer_withheld") concealReport();
-          setError(error.message);
-        }
+        if (ownsRead()) rejectReport(error.message);
       } finally {
         signal.removeEventListener("abort", release);
         if (!signal.aborted) release();
@@ -740,10 +744,14 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
     clearPreview();
   }
 
+  function rejectReport(message) {
+    concealReport();
+    setError(message);
+  }
+
   function allowPage(page, basis) {
     if (page.disclosure_basis === basis) return true;
-    concealReport();
-    setError("Coverage changed while loading gaps. Reload gaps to continue.");
+    rejectReport("Coverage changed while loading gaps. Reload gaps to continue.");
     return false;
   }
 
@@ -817,7 +825,7 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
     const generation = reportGeneration.current;
     const request = subscribeGapPage(gapPages.current, dataset, view, id, offset);
     appendRequest.current = request;
-    setAppendState({ view, offset, busy: true });
+    setAppendState({ view, offset });
     try {
       const page = await request.result;
       if (!mounted.current || request.signal.aborted || generation !== reportGeneration.current || viewIdentity(currentDraft()) !== view) return;
@@ -827,17 +835,12 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
         : current);
     } catch (failure) {
       if (mounted.current && !request.signal.aborted && generation === reportGeneration.current && viewIdentity(currentDraft()) === view) {
-        if (failure.code === "opening_answer_withheld") {
-          concealReport();
-          setError(failure.message);
-        } else {
-          setAppendState({ view, offset, error: failure.message });
-        }
+        rejectReport(failure.message);
       }
     } finally {
       request.release();
       appendRequest.current = null;
-      if (mounted.current) setAppendState(prior => prior?.busy ? null : prior);
+      if (mounted.current) setAppendState(null);
     }
   }
   const append = appendState?.view === viewIdentity(draft) &&
@@ -911,7 +914,10 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
       <button type="button" onClick={variantSave.retryContext}>Retry connecting variant saves</button>
     </>}
     {busy && <p role="status">Working…</p>}{alert && <p role="alert">{alert}</p>}
-    {error && (!report || !books.length) && <button disabled={busy} onClick={() => setReload(n => n + 1)}>Reload gaps</button>}{status && <p role="status">{status}</p>}
+    {error && (!report || !books.length) && <button disabled={busy} onClick={() => {
+      setError("");
+      setReload(n => n + 1);
+    }}>Reload gaps</button>}{status && <p role="status">{status}</p>}
     {legacy.map(kind => <button key={kind} disabled={locked}
       onClick={() => recoverPredecessor(kind)}>Recover previous Coverage {kind === "save" ? "save" : "order"}</button>)}
     {draft.applyCommand && <button disabled={busy} onClick={() => applyOrder(draft.applyCommand)}>Retry applying order</button>}
@@ -1037,9 +1043,8 @@ function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setV
           }} />
         {report.gaps.length < report.total && <p>Sorting applies to the {report.gaps.length} loaded gaps.</p>}
       </>}
-      {append?.error && <p role="alert">{append.error}</p>}
-      {report.gaps.length < report.total && <button type="button" disabled={append?.busy} onClick={showMoreGaps}>
-        {append?.error ? "Retry gap page" : "Show more gaps"}
+      {report.gaps.length < report.total && <button type="button" disabled={Boolean(append)} onClick={showMoreGaps}>
+        Show more gaps
       </button>}
     </>}
   </section>;

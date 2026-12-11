@@ -54,6 +54,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   let boardPageUnavailable = false;
   let heldBoardPage;
   let heldSelectedPage;
+  let selectedPageUnavailable = false;
   let selectedBasis = "current-basis";
   let reportFailures = 0;
   let pickerUnavailable = true;
@@ -62,6 +63,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
   let foreignPage = true;
   let wrongScanReport = false;
   const gapPageReads = [];
+  const coverageReads = [];
   let saveReceipt = null;
   const saveDeliveries = [];
   const previewReads = [];
@@ -104,6 +106,7 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
       return Response.json(report("old-report"));
     }
     if (path === "/api/coverage/b-report/gaps") {
+      coverageReads.push("first");
       if (heldBoardPage) return heldBoardPage;
       if (boardPageUnavailable) return Response.json({ error: "Coverage page temporarily unavailable" }, { status: 503 });
       return Response.json(boardReportWithheld ? { id: "b-report", dataset, withheld: true } : report("b-report"));
@@ -111,7 +114,9 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     if (path === "/api/coverage/new-report/gaps") return Response.json(report("b-report"));
     if (path === "/api/coverage/b-report/gaps?offset=30") {
       gapPageReads.push(dataset);
+      coverageReads.push("selected");
       if (heldSelectedPage) return heldSelectedPage;
+      if (selectedPageUnavailable) return Response.json({ error: "Additional gaps temporarily unavailable" }, { status: 503 });
       return Response.json({ ...report("b-report"), disclosure_basis: selectedBasis, gaps: [selectedPageGap],
         ...(foreignPage ? { dataset: "copied-profile", stale: true } : {}) });
     }
@@ -153,16 +158,11 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     assert.match(document.querySelector("select").textContent, /Italian/);
     assert.equal(document.querySelector('input[placeholder]').value, "1. e4");
     assert.equal(values.get(journal + ":B"), draft);
-    assert.match(document.body.textContent, /Maia/, "the saved result loads independently");
     assert.deepEqual(gapPageReads, ["B"], "restoring the selected gap uses the addressed page");
     assert.match(document.body.textContent, /The gap page does not match this Coverage report/);
-    await click("Show more gaps");
-    assert.equal(gapPageReads.length, 2);
-    assert.equal(button("Apply to opening order for due reviews")?.disabled, false,
-      "a foreign page cannot supersede the report");
-    foreignPage = false;
-    await click("Retry gap page");
-    assert.equal(button("Show more gaps"), undefined);
+    assert.doesNotMatch(document.body.textContent, /31 gaps to cover/,
+      "a failed selected-page authorization conceals the first page too");
+    assert.equal(Boolean(lichess()), false);
     await act(async () => new Promise(resolve => setTimeout(resolve, 350)));
     assert.equal(pickerFailures, 2, "one visible retry");
     assert.equal(button("Scan repertoire")?.disabled, false);
@@ -170,6 +170,12 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     repertoireName = "Updated Italian";
     await click("Retry loading repertoires");
     assert.match(document.querySelector("select").textContent, /Updated Italian/);
+    foreignPage = false;
+    await click("Reload gaps");
+    assert.deepEqual(coverageReads.slice(-2), ["first", "selected"]);
+    assert.equal(gapPageReads.length, 2);
+    assert.match(document.body.textContent, /Maia/, "the saved report returns after both pages authorize");
+    assert.equal(button("Apply to opening order for due reviews")?.disabled, false);
     assert.equal(values.get(journal + ":B"), draft);
     assert.ok(lichess(), "the previously authorized later gap has a Lichess link");
 
@@ -226,6 +232,57 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
     await click("Preview");
     assert.equal(previewReads.at(-1)?.pgn, "1. e4 c5 2. c3", "the resumed report uses the exact unsaved PGN");
     assert.equal(values.get(journal + ":B"), draftWithPgn);
+
+    selectedPageUnavailable = true;
+    await click("Show more gaps");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 350)));
+    assert.match(document.body.textContent, /Additional gaps temporarily unavailable/);
+    assert.doesNotMatch(document.body.textContent, /31 gaps to cover/,
+      "an append failure conceals the previously authorized report");
+    assert.equal(Boolean(lichess()), false, "an append failure removes the independent selected gap export");
+    assert.equal(values.get(journal + ":B"), draftWithPgn);
+    selectedPageUnavailable = false;
+    await click("Reload gaps");
+    assert.deepEqual(coverageReads.slice(-2), ["first", "selected"]);
+    assert.ok(lichess());
+
+    const variantAcceptedKey = "tempo-lean-variant-save-v1:B.accepted";
+    const variantReceipt = JSON.stringify({ dataset: "B", command: "accepted-variant" });
+    boardPageUnavailable = true;
+    await act(async () => {
+      values.set(variantAcceptedKey, variantReceipt);
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: variantAcceptedKey });
+      window.dispatchEvent(event);
+    });
+    await act(async () => new Promise(resolve => setTimeout(resolve, 350)));
+    assert.match(document.body.textContent, /Coverage page temporarily unavailable/);
+    assert.doesNotMatch(document.body.textContent, /31 gaps to cover/,
+      "a same-view first-page refresh failure conceals the report");
+    assert.equal(Boolean(lichess()), false, "a same-view refresh failure removes the selected gap export");
+    assert.equal(values.get(variantAcceptedKey), variantReceipt);
+    assert.equal(values.get(journal + ":B"), draftWithPgn);
+    boardPageUnavailable = false;
+    await click("Reload gaps");
+    assert.deepEqual(coverageReads.slice(-2), ["first", "selected"]);
+    assert.ok(lichess());
+
+    const firstGapDraft = JSON.stringify({ ...JSON.parse(draftWithPgn), index: 0 });
+    await publishDraft(firstGapDraft);
+    const selectedRequests = gapPageReads.length;
+    let releaseCanceledPage;
+    heldSelectedPage = new Promise(resolve => { releaseCanceledPage = resolve; });
+    await publishDraft(draftWithPgn);
+    assert.equal(gapPageReads.length, selectedRequests + 1);
+    await publishDraft(firstGapDraft);
+    await act(async () => {
+      heldSelectedPage = null;
+      releaseCanceledPage(Response.json({ error: "Canceled later page failed" }, { status: 400 }));
+    });
+    assert.ok(lichess(), "a stale later-page failure leaves the currently authorized first gap available");
+    assert.doesNotMatch(document.body.textContent, /Canceled later page failed/);
+    assert.equal(values.get(journal + ":B"), firstGapDraft);
+
     await publishDraft(draft);
     selectedBasis = "advanced-basis";
     await click("Show more gaps");
