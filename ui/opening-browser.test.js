@@ -722,10 +722,17 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       repertoire_id: "saved", color: "white" }]);
     assert.match(document.body.textContent, /profile changed/);
     await selectDestination("new");
+    const openingName = bForm.querySelector("input");
+    assert.equal(openingName.value, "", "a new repertoire still asks for a name");
+    await act(async () => {
+      openingName.value = "New repertoire";
+      openingName.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
     await submit("Save opening");
     assert.equal(document.querySelector("h1").textContent, "Browse openings");
     assert.equal(deliveries.length, 1);
     assert.equal(deliveries[0].dataset, "B");
+    assert.equal(deliveries[0].name, "New repertoire");
     assert.deepEqual(deliveries[0].route.moves, ["a2a3"]);
     assert.equal(session.get(legacyKey), JSON.stringify(aDraft));
     assert.equal(local.get(journalKey), JSON.stringify(pending));
@@ -1761,6 +1768,53 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(savedStartReads.length, 5, "the authorized projection serves the opened route without a duplicate lookup");
     await click("Back to game");
     assert.ok(button("1. a3"));
+
+    const nameField = () => button("Add line").closest("form").querySelector("input");
+    const analysisDraft = { ...lateDraft, name: "", start_at: 8, moves: caroMoves };
+    await act(async () => {
+      local.set(journalKey, JSON.stringify({ ...analysisDraft, continuationId: "san-name" }));
+      window.dispatchEvent(new window.Event("tempo-opening-continuation"));
+    });
+    await click("Resume line draft");
+    const fullName = "1.e4 c6 2.d4 d5 3.exd5 cxd5 4.Nf3 Nc6 5.c4 Nf6 6.Nc3";
+    assert.equal(nameField().value, fullName);
+    await click("Undo");
+    const shortenedName = fullName.replace(" 6.Nc3", "");
+    assert.equal(nameField().value, shortenedName);
+    saveOpeningReply = () => Response.json({}, { status: 502 });
+    await submit("Add line");
+    const sanRequest = deliveries.at(-1);
+    assert.equal(sanRequest.name, shortenedName);
+    saveOpeningReply = undefined;
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), sanRequest);
+
+    const repeatedMoves = ["g1f3", "g8f6", "f3g1", "f6g8"];
+    const longDraft = { ...analysisDraft, continuationId: "long-san-name",
+      moves: Array.from({ length: 10 }, () => repeatedMoves).flat() };
+    await act(async () => {
+      local.set(journalKey, JSON.stringify(longDraft));
+      window.dispatchEvent(new window.Event("tempo-opening-continuation"));
+    });
+    await click("Resume line draft");
+    const longName = nameField().value;
+    assert.ok(longName.length <= 160);
+    const uncutName = Array.from({ length: 20 }, (_, index) =>
+      `${index + 1}.${index % 2 ? "Ng1 Ng8" : "Nf3 Nf6"}`).join(" ");
+    assert.ok(uncutName.startsWith(longName.slice(0, -1)));
+    assert.match(longName, / …$/);
+    await act(async () => {
+      const input = nameField();
+      input.value = "My analysis";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Undo");
+    assert.equal(nameField().value, "My analysis");
+    await click("Browse");
+    await click("Resume line draft");
+    assert.equal(nameField().value, "My analysis");
+    await submit("Add line");
+    assert.equal(deliveries.at(-1).name, "My analysis");
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());

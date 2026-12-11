@@ -8,7 +8,7 @@ import { SimilarMoves } from "./similar_moves.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Study } from "./study.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
-import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
@@ -187,6 +187,27 @@ function isContinuationSaveRejection(error) {
 }
 
 const initial = { fen: new Chess().fen(), moves: [], start_at: 0 };
+const lineNameLimit = 160;
+
+function analysisLineName(route) {
+  const board = new Chess(route.fen);
+  const tokens = [];
+  let length = 0;
+  for (const uci of route.moves) {
+    const number = board.moveNumber();
+    const move = play(board, uci);
+    const prefix = move.color === "w" ? number + "." : tokens.length === 0 ? number + "..." : "";
+    const token = prefix + move.san;
+    const nextLength = length + (tokens.length ? 1 : 0) + token.length;
+    if (nextLength > lineNameLimit) {
+      if (length + 2 > lineNameLimit) tokens.pop();
+      return tokens.join(" ") + " …";
+    }
+    tokens.push(token);
+    length = nextLength;
+  }
+  return tokens.join(" ");
+}
 
 function decodeOpeningPreview(body) {
   const incomplete = "The opening preview reply was incomplete. Try again.";
@@ -276,7 +297,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const choices = !canShowDestination ? [] : saveDestination &&
     !repertoires.some(entry => choiceKey(entry) === choiceKey(saveDestination))
     ? [saveDestination, ...repertoires] : repertoires;
-  const [name, setName] = useState(fromGame?.name ?? "");
+  const [name, setName] = useState(() => fromGame?.source === "browser"
+    ? fromGame.name || null : fromGame?.name ?? "");
   const [color, setColor] = useState(fromGame?.color ?? "white");
   const [startingText, setStartingText] = useState("");
   const [ply, setPly] = useState(0);
@@ -330,6 +352,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     line.route.fen === draft.fen && draft.start_at <= line.route.moves.length &&
     line.route.moves.slice(0, draft.start_at).every((move, ply) => draft.moves[ply] === move)));
   const drafting = creating && !draftPaused && !opening && savedBranchVisible;
+  const useAnalysisName = drafting && Boolean(browserDataset && saveDestination) && name === null && !saveRequest;
+  const defaultName = useMemo(() => useAnalysisName ? analysisLineName(draft) : "", [draft, useAnalysisName]);
+  const displayedName = saveRequest?.name ?? name ?? defaultName;
   const draftPresentation = useRef(0);
   useLayoutEffect(() => {
     draftPresentation.current += 1;
@@ -574,7 +599,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     setBusy(true);
     setOfflineDraft(null);
     const request = saveRequest ?? {
-      name, color: saveDestination?.color ?? color, route: { fen: draft.fen, moves: draft.moves }, start_at: draft.start_at,
+      name: displayedName, color: saveDestination?.color ?? color, route: { fen: draft.fen, moves: draft.moves }, start_at: draft.start_at,
       ...(draftDataset || saveDestination ? { dataset: draftDataset ?? dataset } : {}),
       ...(continuationDataset ? { request: crypto.randomUUID() } : {}),
       destination: destination === "new" ? { kind: "new" } : { kind: "existing", repertoire_id: saveDestination.id },
@@ -1188,7 +1213,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
               dataset={canUseDraftProfile ? dataset : null}
               game={game} repertoire={saveDestination} onUse={appendMove} />}
             <label>{saveDestination ? "Line name (required)" : "Opening name (required)"}
-              <input required maxLength={160} disabled={busy || holdDraft} value={name} onChange={(e) => setName(e.target.value)} />
+              <input required maxLength={lineNameLimit} disabled={busy || holdDraft} value={displayedName} onInput={(e) => setName(e.target.value)} />
             </label>
             <label>Practice color<select disabled={Boolean(saveDestination) || holdDraft || busy} value={color} onChange={(e) => setColor(e.target.value)}>
               <option value="white">White</option><option value="black">Black</option>
