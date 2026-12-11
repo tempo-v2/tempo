@@ -191,16 +191,19 @@ function subscribeGapPage(requests, dataset, view, id, offset) {
 
 export function Gaps({ start }) {
   const onVariantSaved = useRef(null);
+  const [variantGapInput, setVariantGapInput] = useState(null);
   const variantSave = useVariantSave(accepted => onVariantSaved.current?.(accepted));
   if (!variantSave.dataset) return <section><h2>Repertoire gaps</h2>
     {variantSave.contextError ? <><p role="alert">{variantSave.contextError}</p>
       <button type="button" onClick={variantSave.retryContext}>Retry Coverage context</button></>
       : <p role="status">Loading Coverage for the current profile…</p>}
   </section>;
-  return <DatasetGaps key={variantSave.dataset} variantSave={variantSave} onVariantSaved={onVariantSaved} start={start?.dataset === variantSave.dataset ? start : null} />;
+  return <DatasetGaps key={variantSave.dataset} variantSave={variantSave} onVariantSaved={onVariantSaved}
+    variantGapInput={variantGapInput?.dataset === variantSave.dataset ? variantGapInput : null}
+    setVariantGapInput={setVariantGapInput} start={start?.dataset === variantSave.dataset ? start : null} />;
 }
 
-function DatasetGaps({ variantSave, onVariantSaved, start }) {
+function DatasetGaps({ variantSave, onVariantSaved, start, variantGapInput, setVariantGapInput }) {
   const dataset = variantSave.dataset;
   const storage = storageFor(dataset);
   const currentDraft = () => restore(storage, dataset);
@@ -263,7 +266,6 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
   const [loadedReport,setReport] = useState(null);
   const [reportDataset, setReportDataset] = useState(null);
   const [selectedGap, setSelectedGap] = useState(null);
-  const [variantGapInput, setVariantGapInput] = useState(null);
   const [summary, setSummary] = useState(null);
   const [summaryRetry, setSummaryRetry] = useState(0);
   const [preview,setPreview] = useState(null);
@@ -931,7 +933,7 @@ function DatasetGaps({ variantSave, onVariantSaved, start }) {
           ? <VariantEditor key={report.id + ":" + gapIndex} gap={{report:report.id,gap:gapIndex}}
             initial={lead(report,gap).pgn.replace(/\*\s*$/, "").trimEnd()} disabled={report.stale} saveBlocked={variantSaveBlocked}
             editedPgn={variantGapInput?.report === report.id && variantGapInput.index === gapIndex ? variantGapInput.pgn : undefined}
-            onEditPgn={pgn => setVariantGapInput({ report: report.id, index: gapIndex, pgn })}
+            onEditPgn={pgn => setVariantGapInput({ dataset, report: report.id, index: gapIndex, pgn })}
             baseName={reportBook?.example_line ?? "base repertoire"} variantName={report.variant_name ?? "variant"}
             dataset={variantSave.dataset} save={variantSave.save} />
           : <p role="status">Select this variant to edit the gap.</p>}

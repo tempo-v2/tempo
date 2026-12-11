@@ -185,8 +185,12 @@ test("mounted Coverage parks predecessor work and retries it only in its confirm
 
     let releaseBoardPage;
     heldBoardPage = new Promise(resolve => { releaseBoardPage = resolve; });
-    await visible(false);
-    await visible(true);
+    await act(async () => {
+      hidden = true;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+      hidden = false;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
     assert.doesNotMatch(document.body.textContent, /31 gaps to cover/, "the old report is concealed while its return read is held");
     assert.equal(Boolean(lichess()), false, "the old gap cannot export while refreshing");
     assert.equal(values.get(journal + ":B"), draftWithPgn);
