@@ -1656,7 +1656,7 @@ mod tests {
             "preparation must withhold an impacted branch beyond the selected conflict route");
         let snapshot = Database::read(&database)?;
         assert_eq!(coverage::revision(&snapshot, &repertoire)?, before);
-        assert!(receipt(&snapshot, confirmed["command"].as_str().unwrap())?.is_none());
+        assert!(opening_replacement::receipt(&snapshot, confirmed["command"].as_str().unwrap())?.is_none());
         drop(snapshot);
         writer.foreground(|c| crate::study_store::issue(c, None)).await?;
 
