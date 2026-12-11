@@ -42,6 +42,10 @@ function viewIdentity(draft) {
   return JSON.stringify([report, accepted]);
 }
 
+function evidenceScope(draft, basis) {
+  return JSON.stringify([viewIdentity(draft), gapOf(draft), basis]);
+}
+
 const journalChanged = predecessor + ".changed";
 const acknowledgementKey = (storage, kind) => storage + (kind === "save" ? ".saved" : ".applied");
 
@@ -259,6 +263,7 @@ function DatasetGaps({
   const previewOwner = useRef(null);
   const gapPages = useRef(new Map());
   const reportGeneration = useRef(0);
+  const observedReport = useRef(null);
   const appendRequest = useRef(null);
   const [appendState, setAppendState] = useState(null);
   const saveProgress = useRef(null);
@@ -269,10 +274,7 @@ function DatasetGaps({
       if (event.key === null || event.key === storage || event.key.startsWith(storage + ".") || event.key.startsWith(predecessor + ".")) refreshJournal();
     };
     const visibilityChanged = () => {
-      if (document.hidden) {
-        scanOwner.current?.controller.abort();
-        concealReport();
-      }
+      if (document.hidden) concealReport();
     };
     document.addEventListener("visibilitychange", visibilityChanged);
     window.addEventListener(journalChanged, refreshJournal);
@@ -322,6 +324,7 @@ function DatasetGaps({
   const [pickerLookupFailed, setPickerLookupFailed] = useState(false);
   const [pickerLookupRetry, setPickerLookupRetry] = useState(0);
   const [requestedReview, setRequestedReview] = useState(null);
+  const [withheldEvidence, setWithheldEvidence] = useState(null);
   const gapHeading = useRef(null);
   function refreshJournal() {
     const current = currentDraft();
@@ -376,6 +379,7 @@ function DatasetGaps({
   const pendingSave = draft.pending;
   const gapIndex = gapOf(draft);
   const disclosureBasis = report?.disclosure_basis;
+  const currentEvidence = evidenceScope(draft, disclosureBasis);
   const gap = report?.gaps[gapIndex] ?? (disclosureBasis && selectedGap?.basis === disclosureBasis &&
     selectedGap.report === requestedReport && selectedGap.index === gapIndex ? selectedGap.gap : null);
   const headingKey = report && repertoireKey({ id: report.scan.repertoire, color: report.scan.color });
@@ -462,8 +466,11 @@ function DatasetGaps({
         const result = await readViewWithRetry("coverage/" + requestedReport + "/gaps", signal);
         if (!ownsRead()) return;
         const page = requireReportPage(result, requestedReport, dataset);
-        setReport(current => keepReportFreshness(page, current));
-        setReportDataset(variantSave.dataset);
+        const observed = observedReport.current;
+        if (observed && (observed.id !== page.id || observed.disclosure_basis !== page.disclosure_basis)) {
+          resetReportReads();
+        }
+        publishReport(page);
       } catch (error) {
         if (ownsRead()) rejectReport(error.message);
       }
@@ -561,20 +568,29 @@ function DatasetGaps({
       const { id } = await disposableAttempt("coverage", { ...baseRequest, ...(confirmedVariant ? { variant } : {}), dataset },
         signal, AUTHORING_ATTEMPT_MS);
       verifyVariantDraft();
-      const next = requireReportPage(await readViewWithRetry("coverage/" + id + "/gaps", signal), id, dataset);
+      const page = await readViewWithRetry("coverage/" + id + "/gaps", signal);
       signal.throwIfAborted();
       verifyVariantDraft();
       if (scanOwner.current?.controller !== controller || localStorage.getItem(storage) !== scanDraft ||
           localStorage.getItem(acknowledgementKey(storage, "save")) !== acceptedSave ||
           localStorage.getItem(acknowledgementKey(storage, "apply")) !== acceptedApply ||
           stored(storage + ".save") || stored(storage + ".apply")) return;
+      let next;
+      try {
+        next = requireReportPage(page, id, dataset);
+      } catch (failure) {
+        if (failure.code === "opening_answer_withheld" && observedReport.current &&
+            (observedReport.current.id === id || observedReport.current.disclosure_basis !== page.disclosure_basis)) {
+          concealReport();
+        }
+        throw failure;
+      }
       reportGeneration.current++;
       cancelGapPages();
       setAppendState(null);
       setSelectedGap(null);
       if (scanVariantInput) gapDraft.update(null);
-      setReport(current => keepReportFreshness(next, current));
-      setReportDataset(variantSave.dataset);
+      publishReport(next);
       clearPreview();
       if (reportId === id) setSummaryRetry(n => n + 1);
       setRequestedReview(null);
@@ -610,7 +626,7 @@ function DatasetGaps({
       clearPreview();
       update({index,pgn:"",stagedReply:null,replacements:noReplacements});
     }
-    setRequestedReview({ report: report.id, index });
+    setRequestedReview({ report: report.id, index, basis: disclosureBasis });
   }
 
   function stageReply(movement) {
@@ -649,6 +665,12 @@ function DatasetGaps({
       receipt = await commandAttempt(command.replacements ? "coverage/replace" : "coverage/save", command, AUTHORING_ATTEMPT_MS);
     } catch(e) {
       if (mounted.current && e.code === "stale_dataset") variantSave.retryContext();
+      if (e.code === "opening_answer_withheld") {
+        const latest = currentDraft();
+        if (latest.pending?.command === command.command) {
+          withholdEvidence(evidenceScope(latest, observedReport.current?.disclosure_basis));
+        }
+      }
       const stale = e.code === "stale_gap" || e.code === "gap_save_interrupted";
       if(stale || e.code==="opening_reply_conflict" || e.code==="replacement_over_budget" || e.code==="replacement_preview_unavailable") {
         if (await settleCommand(storage, "save", command)) {
@@ -794,15 +816,27 @@ function DatasetGaps({
   const replacements = draft.replacements ?? noReplacements;
   const hasReplacements = Object.keys(replacements).length > 0;
 
-  function concealReport() {
+  function publishReport(page) {
+    observedReport.current = { id: page.id, disclosure_basis: page.disclosure_basis };
+    setReport(current => keepReportFreshness(page, current));
+    setReportDataset(dataset);
+  }
+
+  function resetReportReads() {
     reportGeneration.current++;
+    observedReport.current = null;
+    scanOwner.current?.controller.abort();
     cancelGapPages();
     setAppendState(null);
-    setReport(null);
     setSelectedGap(null);
     setRequestedReview(null);
     setSummary(null);
     clearPreview();
+  }
+
+  function concealReport() {
+    resetReportReads();
+    setReport(null);
   }
 
   function rejectReport(message) {
@@ -823,6 +857,12 @@ function DatasetGaps({
     setTrim(null);
     setConfirmation(null);
   }
+  function withholdEvidence(scope) {
+    if (!mounted.current || scope !== evidenceScope(currentDraft(), observedReport.current?.disclosure_basis)) return;
+    clearPreview();
+    setRequestedReview(null);
+    setWithheldEvidence(prior => ({ scope, revision: (prior?.revision ?? 0) + 1 }));
+  }
   function isCurrent(candidate, choices) {
     const latest = currentDraft();
     const anchor = stagedFor(report, gapIndex, latest) ? "recorded_lead_in" : undefined;
@@ -831,28 +871,31 @@ function DatasetGaps({
       latest.savedReport !== candidate.report &&
       JSON.stringify(latest.replacements ?? noReplacements) === JSON.stringify(choices);
   }
-  async function readDraftPreview(path, payload, candidate, choices) {
-    if (document.hidden || !isCurrent(candidate, choices)) return;
+  async function readDraftPreview(path, payload, candidate, choices, show) {
+    const scope = currentEvidence;
+    const owns = () => scope === evidenceScope(currentDraft(), observedReport.current?.disclosure_basis) &&
+      isCurrent(candidate, choices);
+    if (document.hidden || !owns()) return;
     previewOwner.current?.controller.abort();
     const controller = new AbortController();
-    const request = { controller, owns: () => isCurrent(candidate, choices) };
+    const request = { controller, owns };
     previewOwner.current = request;
     try {
       const reply = await disposableAttempt(path, payload, controller.signal, AUTHORING_ATTEMPT_MS);
-      if (previewOwner.current === request && request.owns()) return reply;
+      if (previewOwner.current === request && request.owns()) return show(reply);
     } catch (error) {
       if (previewOwner.current === request && request.owns() && error.code === "opening_answer_withheld") {
-        clearPreview();
+        withholdEvidence(scope);
       }
       throw error;
     } finally {
       if (previewOwner.current === request) previewOwner.current = null;
     }
   }
-  async function previewDraft(candidate, choices) {
+  function previewDraft(candidate, choices) {
     clearPreview();
-    const view = await readDraftPreview("coverage/preview", { ...candidate, replacements: choices }, candidate, choices);
-    if (view && isCurrent(candidate, choices)) setPreview({ ...view, draft: candidate, choices });
+    return readDraftPreview("coverage/preview", { ...candidate, replacements: choices }, candidate, choices,
+      view => setPreview({ ...view, draft: candidate, choices }));
   }
   async function applyCorrection(correction) {
     if (!isCurrent(correction.draft, correction.choices)) return;
@@ -860,17 +903,17 @@ function DatasetGaps({
     update({ pgn: next.pgn, replacements: correction.nextChoices });
     await previewDraft(next, correction.nextChoices);
   }
-  async function correct(conflict, reply) {
+  function correct(conflict, reply) {
     setTrim(null);
     setConfirmation(null);
-    const correction = await readDraftPreview("coverage/correct", {
+    return readDraftPreview("coverage/correct", {
       draft: edit, position: conflict.position, movement: reply?.movement,
-    }, edit, replacements);
-    if (!correction || !isCurrent(edit, replacements)) return;
-    const nextChoices = reply ? { ...replacements, [conflict.position]: reply.movement } : replacements;
-    const outcome = { ...correction, draft: edit, choices: replacements, nextChoices };
-    if (outcome.trims.length) setTrim(outcome);
-    else await applyCorrection(outcome);
+    }, edit, replacements, correction => {
+      const nextChoices = reply ? { ...replacements, [conflict.position]: reply.movement } : replacements;
+      const outcome = { ...correction, draft: edit, choices: replacements, nextChoices };
+      if (outcome.trims.length) setTrim(outcome);
+      else return applyCorrection(outcome);
+    });
   }
   async function removeChoice(position) {
     const next = { ...replacements };
@@ -918,7 +961,9 @@ function DatasetGaps({
   const status = pendingFeedback?.message;
   const blocked = locked || report?.stale || Boolean(saved);
   const blockedSelection = locked || Boolean(saved);
-  const reviewStart = requestedReview?.report === reportId && requestedReview?.index === gapIndex ? requestedReview : null;
+  const reviewWithheld = withheldEvidence?.scope === currentEvidence ? withheldEvidence : null;
+  const reviewStart = requestedReview?.report === reportId && requestedReview?.index === gapIndex &&
+    requestedReview?.basis === disclosureBasis ? requestedReview : null;
   const hasGap = Boolean(gap);
   useEffect(() => {
     if (!reviewStart || !hasGap || !gapHeading.current) return;
@@ -1006,7 +1051,7 @@ function DatasetGaps({
         <p>{lead(report,gap).text}</p>
         <a href={lead(report,gap).url} target="_blank" rel="noreferrer">Open line in Lichess</a>
         {selectedId === report.scan.variant && book?.id === report.scan.repertoire && book?.color === report.scan.color
-          ? <VariantEditor key={report.id + ":" + gapIndex} gap={{report:report.id,gap:gapIndex}}
+          ? <VariantEditor key={currentEvidence} gap={{report:report.id,gap:gapIndex}}
             initial={lead(report,gap).pgn.replace(/\*\s*$/, "").trimEnd()} disabled={report.stale} saveBlocked={variantSaveBlocked}
             editedPgn={gapInput?.pgn}
             onEditPgn={pgn => gapDraft.update({ dataset, address: { kind: "gap", report: report.id, gap: gapIndex }, pgn })}
@@ -1016,9 +1061,11 @@ function DatasetGaps({
       </section>}
       {gap && !report.scan.variant && <section><h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3><p>{lead(report,gap).text}</p>
         {!saved && <GapReview
-          key={JSON.stringify([viewIdentity(draft), gapIndex])}
+          key={JSON.stringify([currentEvidence, reviewWithheld?.revision])}
           report={report.id} index={gapIndex} fen={gap.fen} color={report.scan.color}
-          start={reviewStart} staged={staged ? draft.stagedReply.movement : null} canReview={!locked}
+          start={reviewStart} initiallyWithheld={Boolean(reviewWithheld)}
+          onWithheld={() => withholdEvidence(currentEvidence)}
+          staged={staged ? draft.stagedReply.movement : null} canReview={!locked}
           canStage={!blocked && !hasReplacements && (!draft.pgn?.trim() || !!staged)}
           canRescan={!locked} onStage={stageReply}
           onRescan={() => run(() => scan(report.scan))} />}
