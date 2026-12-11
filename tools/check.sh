@@ -271,6 +271,8 @@ case "${1:-develop}" in
     check_boundary db::interactive::study::name_deadline_witness::issued_current_survives_a_slow_optional_catalog_name
     check_boundary preview_tests::routed_required_reads_survive_optional_dispatch_deadline
     check_boundary preview_tests::reply_replacement_preview_reports_both_branches_and_withholds_blind_routes
+    check_boundary opening_disclosure_tests::queued_opening_replacement_withholds_fresh_and_retained_guesses
+    check_boundary opening_reply_job::tests::replacement_publication_rechecks_newly_protected_affected_route
     check_boundary coverage::tests::routed_coverage_withholds_retained_answers_and_preserves_unrelated_reports
     check_boundary preview_tests::study_current_and_opening_label_have_independent_admission
     check_boundary opening_line::tests::addressed_repertoire_label_and_answer_are_independent_at_the_same_position

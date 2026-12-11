@@ -16,11 +16,19 @@ fn white_line(name: &str, moves: &[&str]) -> catalog::OpeningInput {
 }
 
 fn issue_blind_reply(db: &mut Connection) -> Result<()> {
+    issue_blind_position(db, &SICILIAN_LEAD, "b1c3")
+}
+
+pub(crate) fn issue_blind_position(
+    db: &mut Connection,
+    lead: &[&str],
+    movement: &str,
+) -> Result<()> {
     let tx = db.transaction()?;
-    let lead = white_line("Lead", &SICILIAN_LEAD).route;
+    let route = white_line("Lead", lead).route;
     let blind_route = chess::Route {
-        fen: chess::fen(&chess::board_at(&lead, SICILIAN_LEAD.len())?),
-        moves: vec!["b1c3".into()],
+        fen: chess::fen(&chess::board_at(&route, lead.len())?),
+        moves: vec![movement.into()],
     };
     let puzzle = catalog::apply_authored_tactic(
         &tx,
@@ -270,5 +278,143 @@ fn direct_route_edit_rechecks_disclosure_after_preparation() -> Result<()> {
         "{failure:#}"
     );
     assert_eq!(db.total_changes(), before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_opening_replacement_withholds_fresh_and_retained_guesses() -> Result<()> {
+    use opening_reply_edit::ReplaceReply;
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    for pending_move in ["b1c3", "c2c3"] {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("queued-replacement.sqlite3");
+        let mut db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let moves = [&SICILIAN_LEAD[..], &["b1c3", "g8f6", "f1b5"]].concat();
+        let line = catalog::save_opening(&db, &white_line("Sicilian", &moves), None)?;
+        let revision = opening_replacement::revision(&db, &line)?;
+        let request = |number: u8, movement: &str| ReplaceReply {
+            dataset: dataset.clone(),
+            request: format!("15d4d01b-2eca-474a-8a4b-21deaf7700{number:02x}"),
+            line_id: line.clone(),
+            revision,
+            ply: SICILIAN_LEAD.len(),
+            movement: movement.into(),
+            preview: Some("a".repeat(64)),
+        };
+        let mut previously_previewed = request(1, "c2c3");
+        previously_previewed.preview = None;
+        let preview = study_card_actions::preview_opening_replacement(
+            &mut db,
+            previously_previewed.clone(),
+            &|| false,
+        )?;
+        let study_card_actions::OpeningReplacementPreview::Ready { basis, .. } = preview else {
+            anyhow::bail!("expected preview before issuance");
+        };
+        previously_previewed.preview = Some(basis);
+        let pending = request(2, pending_move);
+        assert!(matches!(
+            opening_reply_job::submit(&mut db, pending.clone(), true)?,
+            opening_reply_job::Submission::Pending(_)
+        ));
+        issue_blind_reply(&mut db)?;
+        let writer = writer::Writer::start(db, None)?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let (wake, worker) = opening_reply_job::start(database.clone(), writer.clone(), stop)?;
+        let app = Arc::new(
+            Runtime::new(database.clone(), writer, None)
+                .with_opening_reply_worker(Some(wake.clone())),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server =
+            tokio::spawn(axum::serve(listener, router(directory.path(), port, app)).into_future());
+        let result = async {
+            let edit = format!("http://127.0.0.1:{port}/api/openings/edit");
+            let post = async |command: &ReplaceReply| -> Result<(StatusCode, Value)> {
+                let mut body = serde_json::to_value(command)?;
+                body["kind"] = json!("replace_reply");
+                let response = client.post(&edit).json(&body).send().await?;
+                Ok((response.status(), response.json().await?))
+            };
+            let status = async |command: &ReplaceReply| -> Result<Value> {
+                let id = command.command_id();
+                Ok(client
+                    .get(format!("{edit}/status"))
+                    .query(&[("dataset", dataset.as_str()), ("command", id.as_str())])
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?)
+            };
+            let first = request(3, "b1c3");
+            let second = request(4, "c2c3");
+            let holding = post(&first).await?;
+            let alternate = post(&second).await?;
+            let previewed = post(&previously_previewed).await?;
+            assert_eq!(
+                (
+                    holding.0,
+                    alternate.0,
+                    previewed.0,
+                    holding.1["code"].as_str()
+                ),
+                (
+                    StatusCode::CONFLICT,
+                    StatusCode::CONFLICT,
+                    StatusCode::CONFLICT,
+                    Some("opening_answer_withheld")
+                ),
+                "fresh guesses and a prior preview must all be refused before admission"
+            );
+            assert_eq!(holding, alternate);
+            assert_eq!(holding, previewed);
+            for command in [first, second, previously_previewed] {
+                assert_eq!(status(&command).await?, json!({"kind":"missing"}));
+            }
+
+            let observed = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let reply = status(&pending).await?;
+                    if reply["kind"] != "pending" {
+                        break Ok::<Value, anyhow::Error>(reply);
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await??;
+            let expected =
+                json!({"kind":"failed","code":holding.1["code"],"error":holding.1["error"]});
+            assert_eq!(
+                observed, expected,
+                "the retained worker must not compare the protected guess"
+            );
+            assert_eq!(
+                post(&pending).await?,
+                holding,
+                "an exact admitted retry resolves its terminal result"
+            );
+            let inspect = Database::read(&database)?;
+            assert_eq!(opening_replacement::revision(&inspect, &line)?, revision);
+            assert_eq!(
+                inspect.query_row("SELECT count(*) FROM opening_reply_job", [], |row| row
+                    .get::<_, i64>(0))?,
+                1
+            );
+            Ok::<(), anyhow::Error>(())
+        }
+        .await;
+        server.abort();
+        let _ = shutdown.send(true);
+        wake.notify();
+        tokio::task::spawn_blocking(move || worker.join().expect("opening reply worker panicked"))
+            .await?;
+        result?;
+    }
     Ok(())
 }

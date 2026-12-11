@@ -772,6 +772,41 @@ mod tests {
         Ok(command)
     }
 
+    #[test]
+    fn replacement_publication_rechecks_newly_protected_affected_route() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut db = Database::init(&temp.path().join("blind-publication.sqlite3"))?;
+        let moves = |text: &str| text.split_whitespace().map(ToOwned::to_owned).collect();
+        let root = save(&db, moves("e2e4 c7c5 g1f3 b8c6 b1c3 g8f6 f1b5"), None)?;
+        save(&db, moves("e2e4 c7c5 g1f3 b8c6 b1c3 e7e6 d2d4"), Some(&root))?;
+        let mut input = update(&db, &root)?;
+        input.ply = 4;
+        input.movement = "c2c3".into();
+        input.preview = None;
+        let plan = input.prepare(&db, &|| Ok(()))?;
+        input.preview = Some(input.preview_basis(&plan));
+        let command = stage_first(&mut db, &input)?;
+        let staged = pending(&db)?.unwrap();
+        let count = staging(&plan).len();
+        assert_eq!(staged.cursor, count);
+
+        let lead = ["e2e4", "c7c5", "g1f3", "b8c6", "b1c3", "e7e6"];
+        crate::opening_disclosure_tests::issue_blind_position(&mut db, &lead, "d2d4")?;
+        let withheld = withheld_opening_positions(&db)?;
+        assert_eq!(withheld.len(), 1);
+        assert!(!chess::route_crosses_positions(&input.selection(&db)?.route, &withheld, &|| Ok(()))?);
+        let before = db.total_changes();
+        let (_signal, stop) = watch::channel(false);
+        let rejection = publish(&mut db, &plan, &command, staged.generation.unwrap(), count,
+            Instant::now() + Duration::from_secs(3), &stop)
+            .expect_err("a newly protected affected sibling must prevent publication");
+        assert!(rejection.is::<OpeningAnswerWithheld>(), "{rejection:#}");
+        assert_eq!(db.total_changes(), before);
+        assert_eq!(opening_catalog::head(&db, &plan.repertoire, &plan.color)?, plan.head);
+        assert!(matches!(read_status(&db, &command)?, Status::Pending));
+        Ok(())
+    }
+
     async fn run_worker(path: PathBuf, writer: Writer) -> Result<bool> {
         tokio::task::spawn_blocking(move || {
             let (_signal, shutdown) = watch::channel(false);
