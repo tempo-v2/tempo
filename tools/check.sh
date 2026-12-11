@@ -232,6 +232,7 @@ case "${1:-develop}" in
     check_boundary game_feedback::tests::damaged_partial_comparison_retries_a_fresh_generation_after_reopen
     check_boundary game_feedback::tests::bounded_apply_restarts_without_publishing_a_partial_report
     check_boundary uploads::tests::output_resume_preserves_live_prefix_and_recovers_complete_without_source
+    check_boundary db::tests::schema_86_adds_priority_gaps_without_refencing_study_or_reconverting_games
     check_boundary game_payload_migration::tests::legacy_provider_without_spool_keeps_exact_capacity_across_windows
     check_boundary game_payload_migration::tests::missing_predecessor_sidecar_fences_schema_until_resumed
     check_boundary game_payload_migration::tests::stopped_migration_preserves_each_payload_role_and_existing_receipt

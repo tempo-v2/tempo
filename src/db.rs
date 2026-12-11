@@ -20,7 +20,9 @@ pub(crate) const GAME_PAYLOAD_INCOMPLETE: i32 = 83;
 const STUDY_ROUTE_DEFER_SCHEMA: i32 = 84;
 const GAME_OPENING_PRIORITY_SCHEMA: i32 = 85;
 const RESPONSIVE_STUDY_SCHEMA: i32 = 86;
-pub(crate) const SCHEMA: i32 = 87;
+const PRIORITY_GAP_SCHEMA: i32 = 87;
+pub(crate) const SCHEMA: i32 = PRIORITY_GAP_SCHEMA;
+const PRIORITY_GAP_PROJECTION: &str = include_str!("priority_gap_projection.sql");
 const RESPONSIVE_STUDY_ORDER: &str = include_str!("responsive_study_order.sql");
 const GAME_OPENING_PRIORITY: &str = include_str!("game_opening_priority.sql");
 const STUDY_ORDER_ROUTE_DEFER: &str = include_str!("study_order_route_defer.sql");
@@ -523,8 +525,8 @@ impl Database {
         if version >= RESPONSIVE_STUDY_SCHEMA {
             db.execute_batch(RESPONSIVE_STUDY_ORDER)?;
         }
-        if version >= SCHEMA {
-            db.execute_batch(include_str!("priority_gap_projection.sql"))?;
+        if version >= PRIORITY_GAP_SCHEMA {
+            db.execute_batch(PRIORITY_GAP_PROJECTION)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -543,6 +545,14 @@ impl Database {
             version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
+        if version == RESPONSIVE_STUDY_SCHEMA {
+            // This serving schema already has converted Games and validated Study order.
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
+            tx.pragma_update(None, "user_version", PRIORITY_GAP_SCHEMA)?;
+            tx.commit()?;
+            return Ok(());
+        }
         if matches!(version, GAME_PAYLOAD_SCHEMA | STUDY_ROUTE_DEFER_SCHEMA | GAME_OPENING_PRIORITY_SCHEMA | SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
             // Earlier, unpublished candidates could already have created the
             // payload tables. Fix their owner boundaries before resuming
@@ -572,7 +582,7 @@ impl Database {
                 tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
                 install_game_opening_priority(&tx)?;
                 upgrade_responsive_study_order(&tx)?;
-                tx.execute_batch(include_str!("priority_gap_projection.sql"))?;
+                tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
                 if matches!(version, GAME_PAYLOAD_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
                     tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
                 }
@@ -836,7 +846,7 @@ impl Database {
             tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
             install_game_opening_priority(&tx)?;
             upgrade_responsive_study_order(&tx)?;
-            tx.execute_batch(include_str!("priority_gap_projection.sql"))?;
+            tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
@@ -962,7 +972,7 @@ impl Database {
         tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
         install_game_opening_priority(&tx)?;
         upgrade_responsive_study_order(&tx)?;
-        tx.execute_batch(include_str!("priority_gap_projection.sql"))?;
+        tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
@@ -1314,6 +1324,139 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_86_adds_priority_gaps_without_refencing_study_or_reconverting_games() -> Result<()> {
+        use crate::{
+            chess, daily_store, games, queue_store, review,
+            study::{AnswerAction, AnswerIntentV1, Next},
+            study_store,
+        };
+        use anyhow::Context;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("schema86.sqlite3");
+        let mut db = Database::create(&path, RESPONSIVE_STUDY_SCHEMA)?;
+        assert_eq!(Database::version(&db)?, 86);
+        let dataset = dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        let day = daily_store::day_at(now)?;
+        let fen = chess::fen(&chess::position("")?);
+        for card in ["a", "b", "c"] {
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES(?1,'tactic',?1,'white',?2,?1,'[\"e2e4\"]')",
+                (card, &fen),
+            )?;
+            db.execute("INSERT INTO learning VALUES(?1,1,1,?2,?2)", (card, now - 1))?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_required_test_day(&mut db, now)?;
+        let first = review::next_at(
+            &mut db,
+            Next {
+                after: None,
+                dataset: None,
+            },
+            now,
+        )?
+        .context("missing first prepared review")?;
+        let submit = || AnswerIntentV1 {
+            attempt: first.attempt,
+            dataset: dataset.clone(),
+            action: AnswerAction::Play("e2e4".into()),
+        };
+        let accepted = serde_json::to_value(review::answer(&mut db, submit())?)?;
+        daily_store::prepare_required_test_day(&mut db, now)?;
+        let active = review::next_at(
+            &mut db,
+            Next {
+                after: Some(first.attempt),
+                dataset: Some(dataset.clone()),
+            },
+            now,
+        )?
+        .context("missing second prepared review")?;
+        assert_ne!(active.attempt, first.attempt);
+        let active = serde_json::to_value(study_store::current(&db)?)?;
+        let order_basis = |db: &Connection| -> Result<(i64, i64, Option<i64>, Option<i64>)> {
+            Ok(db.query_row(
+                "SELECT head,revision,basis,captured_revision FROM study_order_state WHERE singleton=1",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        };
+        let prepared_target = |db: &Connection| -> Result<(i64, i64, String)> {
+            let entry =
+                daily_store::order::head(db, &day)?.context("missing remaining prepared target")?;
+            Ok((entry.generation, entry.ordinal, entry.card))
+        };
+        let retained_basis = order_basis(&db)?;
+        let retained_target = prepared_target(&db)?;
+        assert_eq!(retained_basis.2, Some(retained_basis.1));
+
+        let archive = |db: &Connection, pgn| -> Result<String> {
+            let pgn = chess::parse_pgn(pgn, false, 1)?.remove(0)?;
+            let candidate = games::archive_game(pgn, "Learner")?;
+            let games::Acceptance::Added(game) = games::accept_game(db, &candidate)? else {
+                anyhow::bail!("expected a new archived game");
+            };
+            Ok(game)
+        };
+        let game = archive(
+            &db,
+            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1-0\"]\n\n1. e4 c5 1-0",
+        )?;
+        let replay = games::book_game(&db, &game)?;
+        let priority_tables = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
+                 ('priority_gap_head','priority_gap_stage','priority_gap_row','coverage_game_revision')",
+                [], |row| row.get(0),
+            )?)
+        };
+        assert_eq!(priority_tables(&db)?, 0);
+        db.execute_batch(
+            "CREATE VIEW coverage_game_revision AS SELECT 1 AS singleton,0 AS revision",
+        )?;
+        drop(db);
+
+        assert!(Database::migrate_games(&path).is_err());
+        let db = Database::open(&path)?;
+        assert_eq!(Database::version(&db)?, 86);
+        assert_eq!(priority_tables(&db)?, 0);
+        assert_eq!(order_basis(&db)?, retained_basis);
+        db.execute_batch("DROP VIEW coverage_game_revision")?;
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        let db = Connection::open(&path)?;
+        assert_eq!(
+            (Database::version(&db)?, order_basis(&db)?),
+            (87, retained_basis)
+        );
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        assert_eq!(priority_tables(&db)?, 4);
+        assert_eq!(order_basis(&db)?, retained_basis);
+        assert_eq!(prepared_target(&db)?, retained_target);
+        assert_eq!(serde_json::to_value(study_store::current(&db)?)?, active);
+        let before_replay = db.total_changes();
+        assert_eq!(
+            serde_json::to_value(review::answer(&mut db, submit())?)?,
+            accepted
+        );
+        assert_eq!(db.total_changes(), before_replay);
+        assert_eq!(games::book_game(&db, &game)?, replay);
+        assert_eq!(games::coverage_archive_revision(&db)?, 0);
+        archive(
+            &db,
+            "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. d4 d5 1-0",
+        )?;
+        assert_eq!(games::coverage_archive_revision(&db)?, 1);
+        assert_eq!(order_basis(&db)?, retained_basis);
+        Ok(())
+    }
 
     #[test]
     fn schema_67_holds_published_fork_without_changing_its_saved_content() -> Result<()> {
