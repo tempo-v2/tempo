@@ -333,6 +333,13 @@ impl IntoResponse for ApiError {
             )
                 .into_response();
         }
+        if let Some(error) = self.0.downcast_ref::<coverage::exclusion::Rejected>() {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"code":"coverage_exclusion_rejected","error":error.to_string()})),
+            )
+                .into_response();
+        }
         if let Some(error) = self.0.downcast_ref::<coverage::ScanFailure>() {
             return (
                 error.status(),

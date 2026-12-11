@@ -361,10 +361,11 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       if (current && permission === authorization.current && !document.hidden) next(current);
       setRefresh(value => value + 1);
     } catch (error) {
-      // These conflicts come from the addressed transaction after receipt lookup.
+      // These replies come from the addressed transaction after receipt lookup.
       const stale = error.status === 409 && error.code === "stale_gap";
       const withheld = error.status === 409 && error.code === "opening_answer_withheld";
-      if (stale || withheld) await settleCommand(markStorage, "save", command);
+      const rejected = error.status === 422 && error.code === "coverage_exclusion_rejected";
+      if (stale || withheld || rejected) await settleCommand(markStorage, "save", command);
       if (mounted.current && !withheld) setOutsideRefresh(value => value + 1);
       if (mounted.current && !document.hidden && permission === authorization.current) {
         if (withheld) invalidate();

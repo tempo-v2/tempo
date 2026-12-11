@@ -2,7 +2,7 @@
 //! have no dependency on this store.
 use std::path::PathBuf;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10,6 +10,29 @@ use serde_json::{Value, json};
 use crate::{ApiError, ApiResult, ViewResult, catalog, chess, db, optional_read, writer};
 
 pub(super) const MAX_MARKS: usize = 4096;
+
+#[derive(Debug)]
+pub(crate) enum Rejected {
+    InvalidEdge,
+    NonstandardRoot,
+    AfterHorizon,
+    MissingTarget,
+    AtCapacity,
+}
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidEdge => "Invalid coverage edge.",
+            Self::NonstandardRoot => "Use the standard opening board.",
+            Self::AfterHorizon => "The move is after the coverage horizon.",
+            Self::MissingTarget => "The selected repertoire is no longer available.",
+            Self::AtCapacity => "Restore an existing mark before adding another.",
+        })
+    }
+}
+
+impl std::error::Error for Rejected {}
 
 pub(super) fn revision(db: &Connection) -> Result<i64> {
     Ok(db.query_row(
@@ -111,6 +134,13 @@ fn change(
                 .all(|b| b.is_ascii_hexdigit() || b == b'-'),
         "Invalid coverage command identity."
     );
+    let prior: Option<String> = tx
+        .query_row(
+            "SELECT receipt FROM coverage_exclusion_receipt WHERE command=?1",
+            [&input.command],
+            |row| row.get(0),
+        )
+        .optional()?;
     ensure!(
         input.mark.route.moves.len() < 20
             && input.mark.route.fen.len() <= 160
@@ -123,24 +153,23 @@ fn change(
             && input.mark.movement.len() <= 5
             && input.mark.target.len() <= 128
             && matches!(input.mark.color.as_str(), "white" | "black"),
-        "Invalid coverage edge."
+        Rejected::InvalidEdge
     );
     let digest = chess::id(&["coverage-exclusion-v1", &serde_json::to_string(input)?]);
-    let prior: Option<String> = tx
-        .query_row(
-            "SELECT receipt FROM coverage_exclusion_receipt WHERE command=?1",
-            [&input.command],
-            |row| row.get(0),
-        )
-        .optional()?;
     if let Some(prior) = prior {
         let prior: Value = serde_json::from_str(&prior)?;
-        ensure!(prior["digest"].as_str() == Some(&digest), catalog::Stale);
+        let recorded = prior["digest"]
+            .as_str()
+            .filter(|recorded| {
+                recorded.len() == digest.len() && recorded.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            .context("Invalid retained coverage receipt digest.")?;
+        ensure!(recorded == digest, catalog::Stale);
         return Ok(prior);
     }
     ensure!(revision(&tx)? == input.revision, catalog::Stale);
     let mark = &input.mark;
-    let root = chess::position(&mark.route.fen)?;
+    let root = chess::position(&mark.route.fen).map_err(|_| Rejected::InvalidEdge)?;
     let learner = if mark.color == "white" {
         pgn_reader::shakmaty::Color::White
     } else {
@@ -148,25 +177,30 @@ fn change(
     };
     ensure!(
         chess::fen(&root) == super::STARTING_FEN,
-        "Use the standard opening board."
+        Rejected::NonstandardRoot
     );
-    let board = chess::board_at(&mark.route, mark.route.moves.len())?;
+    let board = chess::board_at(&mark.route, mark.route.moves.len())
+        .map_err(|_| Rejected::InvalidEdge)?;
     ensure!(
         chess::within_learner_horizon(&board, learner, super::PRIORITY_HORIZON),
-        "The move is after the coverage horizon."
+        Rejected::AfterHorizon
     );
-    let movement = chess::uci(chess::parse_move(&board, &mark.movement)?);
+    let movement = chess::parse_move(&board, &mark.movement).map_err(|_| Rejected::InvalidEdge)?;
+    let movement = chess::uci(movement);
     ensure!(
         !blocked(&mark.route, &board, &withheld(&tx)?)?,
         crate::study_disclosure::OpeningAnswerWithheld
     );
     if input.excluded && !mark.target.is_empty() {
-        if let Some(base) = crate::opening_variants::coverage_base(&tx, &mark.target, &mark.color)?
-        {
-            catalog::existing_repertoire(&tx, &base, &mark.color)?;
-        } else {
-            catalog::existing_repertoire(&tx, &mark.target, &mark.color)?;
-        }
+        let base = crate::opening_variants::coverage_base(&tx, &mark.target, &mark.color)?;
+        catalog::existing_repertoire(&tx, base.as_deref().unwrap_or(&mark.target), &mark.color)
+            .map_err(|error| {
+                if error.is::<catalog::MissingRepertoire>() {
+                    Rejected::MissingTarget.into()
+                } else {
+                    error
+                }
+            })?;
     }
     let position = chess::position_id(&board);
     let key = (&mark.color, &position, &movement, &mark.target);
@@ -181,7 +215,7 @@ fn change(
                 "SELECT EXISTS(SELECT 1 FROM coverage_exclusion INDEXED BY coverage_exclusion_marked
                   WHERE excluded=1 LIMIT 1 OFFSET ?1)", [MAX_MARKS - 1], |row| row.get(0),
             )?;
-            ensure!(!at_limit, "Restore an existing mark before adding another.");
+            ensure!(!at_limit, Rejected::AtCapacity);
         }
         next += 1;
         tx.execute(
@@ -264,7 +298,93 @@ pub(crate) async fn list(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
     use rusqlite::hooks::{AuthAction, Authorization};
+
+    async fn assert_terminal(error: anyhow::Error, message: &str) -> Result<()> {
+        let response = ApiError(error).into_response();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+        assert_eq!(body, json!({"code":"coverage_exclusion_rejected","error":message}));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn terminal_mark_rejections_release_capacity_without_losing_receipts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&dir.path().join("coverage.sqlite"))?;
+        let safe = |_: &Connection| Ok(vec![]);
+        let unavailable = |_: &Connection| anyhow::bail!("Disclosure must not run during replay");
+        let route = chess::Route { fen: super::super::STARTING_FEN.into(), moves: vec![] };
+        let position = chess::position_id(&chess::position(&route.fen)?);
+        db.execute(
+            "WITH RECURSIVE marks(i) AS (
+                SELECT 1 UNION ALL SELECT i+1 FROM marks WHERE i<?1
+             ) INSERT INTO coverage_exclusion
+             SELECT 'white',?2,'e2e4','retained-'||i,?3,1,1 FROM marks",
+            (MAX_MARKS - 1, &position, serde_json::to_string(&route)?),
+        )?;
+        db.execute("UPDATE coverage_exclusion_revision SET revision=1", [])?;
+        let mut command = Command {
+            dataset: db::dataset(&db)?,
+            command: "00000000-0000-0000-0000-000000000001".into(),
+            revision: 1,
+            excluded: true,
+            mark: Mark { color: "white".into(), movement: "e2e4".into(), target: String::new(), route },
+        };
+        let accepted = change(&mut db, &command, safe)?;
+        assert_eq!(accepted["revision"], 2);
+        let saturated = db.total_changes();
+        assert_eq!(change(&mut db, &command, unavailable)?, accepted);
+        command.command = "00000000-0000-0000-0000-000000000002".into();
+        command.revision = 2;
+        command.mark.movement = "d2d4".into();
+        assert_terminal(change(&mut db, &command, safe).unwrap_err(),
+            "Restore an existing mark before adding another.").await?;
+
+        command.mark.target = "retained-1".into();
+        db.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "repertoire_choices", .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let failed_read = change(&mut db, &command, safe).unwrap_err();
+        assert!(failed_read.is::<rusqlite::Error>());
+        assert_eq!(ApiError(failed_read).into_response().status(), StatusCode::INTERNAL_SERVER_ERROR);
+        db.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> Authorization>);
+        assert_terminal(change(&mut db, &command, safe).unwrap_err(),
+            "The selected repertoire is no longer available.").await?;
+        command.mark.movement = "e2e5".into();
+        assert_terminal(change(&mut db, &command, safe).unwrap_err(), "Invalid coverage edge.").await?;
+        let late = chess::parse_gap_pgn("1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6 4. Ng1 Ng8 5. Nf3 Nf6 6. Ng1 Ng8 7. Nf3 Nf6 8. Ng1 Ng8 9. Nf3 Nf6 10. Ng1")?.main;
+        let root = std::mem::replace(&mut command.mark.route, late);
+        command.mark.movement = "f6g8".into();
+        assert_terminal(change(&mut db, &command, safe).unwrap_err(), "The move is after the coverage horizon.").await?;
+        command.mark.route = root;
+        assert_eq!(revision(&db)?, 2);
+        assert_eq!(db.total_changes(), saturated);
+
+        command.command = "00000000-0000-0000-0000-000000000003".into();
+        command.excluded = false;
+        command.mark.movement = "e2e4".into();
+        assert_eq!(change(&mut db, &command, safe)?["revision"], 3);
+        assert_eq!(capture(&db, &|| false)?.len(), MAX_MARKS - 1);
+        command.command = "00000000-0000-0000-0000-000000000004".into();
+        command.revision = 3;
+        command.excluded = true;
+        command.mark.target.clear();
+        command.mark.movement = "d2d4".into();
+        assert_eq!(change(&mut db, &command, safe)?["revision"], 4);
+        assert_eq!(capture(&db, &|| false)?.len(), MAX_MARKS);
+
+        command.command = "00000000-0000-0000-0000-000000000005".into();
+        command.revision = 4;
+        db.execute("INSERT INTO coverage_exclusion_receipt VALUES(?1,'{}')", [&command.command])?;
+        let corrupt = ApiError(change(&mut db, &command, safe).unwrap_err()).into_response();
+        assert_eq!(corrupt.status(), StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(&to_bytes(corrupt.into_body(), 4096).await?)?;
+        assert!(body.get("code").is_none());
+        Ok(())
+    }
 
     #[test]
     fn schema_87_and_coverage_receipts_preserve_opening_and_study_ownership() -> Result<()> {

@@ -113,6 +113,7 @@ case "${1:-develop}" in
     check_boundary coverage::combined::tests::scoped_mark_cuts_one_contributor_and_global_mark_cuts_the_branch
     check_boundary coverage::combined::tests::archive_and_model_share_the_live_proof_budget
     check_boundary coverage::exclusion::tests::schema_87_and_coverage_receipts_preserve_opening_and_study_ownership
+    check_boundary coverage::exclusion::tests::terminal_mark_rejections_release_capacity_without_losing_receipts
     check_boundary coverage::priority::tests::a_combined_address_loses_authority_when_another_repertoire_fills_the_gap
     check_boundary games::coverage_archive_deep_pages_seek_same_day_ordinals
     check_boundary application::nightly_coverage_waits_for_prepared_empty_order_and_recovers_an_unfinished_day

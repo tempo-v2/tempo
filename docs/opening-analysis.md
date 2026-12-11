@@ -28,6 +28,12 @@ remains at a learner decision, Coverage reports the missing reply or the
 intentionally outside outcome. **Restore to coverage** removes the exact mark.
 The marked-moves list pages those decisions independently of the forecast.
 Marks leave authored openings, Study scheduling, and Learning untouched.
+Mark and restore commands check the addressed dataset and exact receipt before
+fresh edge, target, and capacity checks. Coverage rejects an invalid edge,
+unavailable destination, or addition beyond 4,096 active marks with an addressed
+terminal result. Restore stays available at capacity and for a retained mark
+whose repertoire disappeared. The browser retains the exact command until it
+receives a receipt or an authoritative rejection from the addressed transaction.
 
 The application observes Queue's published-day fact, including a complete empty
 order, and attempts one optional nightly preparation per local Study day. It

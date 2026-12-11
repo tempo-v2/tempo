@@ -603,3 +603,46 @@ for (const delivery of ["access denial", "dataset mismatch"]) {
     assert.equal((await screen.waitFor(/^Restore to coverage$/)).disabled, false);
   });
 }
+
+test("Outside moves can restore at capacity and then mark with the released space", async t => {
+  const route = { fen: new Chess().fen(), moves: [] };
+  const move = { color: "white", target: "a", route, movement: "e2e4" };
+  const markJournal = priorityStorage + ".marks.save";
+  const message = "Restore an existing mark before adding another.";
+  const writes = [];
+  let marked = { ...move, movement: "d2d4" };
+  let revision = 5;
+  const screen = await mountPriorityGaps(t, {
+    start: { dataset: "profile", outside: { ...move, name: "Italian", san: "e4" } },
+    list: fixture => Response.json({ ...fixture, exclusion_revision: revision }),
+    exclusions: (_url, body) => {
+      if (!body) return Response.json({ dataset: "profile", revision, marks: marked ? [marked] : [], more: false });
+      writes.push(body);
+      assert.equal(body.revision, revision);
+      if (body.excluded && marked) {
+        return Response.json({ code: "coverage_exclusion_rejected", error: message }, { status: 422 });
+      }
+      marked = body.excluded ? move : null;
+      return Response.json({ command: body.command, dataset: body.dataset, revision: ++revision,
+        excluded: body.excluded, movement: body.movement, target: body.target });
+    },
+  });
+  await screen.click(/^Mark outside selected repertoire$/);
+  await screen.until(() => screen.document.querySelector('[role="alert"]')?.textContent === message, "the capacity denial");
+  assert.equal(screen.journal.has(markJournal), false, "a definitive capacity denial releases the pending write");
+  assert.equal(screen.button(/^Retry coverage change$/), undefined);
+  assert.equal((await screen.waitFor(/^Restore to coverage$/)).disabled, false);
+
+  await screen.click(/^Restore to coverage$/);
+  await screen.until(() => screen.document.body.textContent.includes("No moves marked"), "the restored moves page");
+  await screen.leave();
+  await screen.reopen();
+  await screen.click(/^Mark outside selected repertoire$/);
+  await screen.waitFor(/^Restore to coverage$/);
+  assert.match(screen.document.body.textContent, /e4 · white · Italian/);
+  assert.deepEqual(writes.map(body => [body.revision, body.movement, body.excluded]), [
+    [5, "e2e4", true], [5, "d2d4", false], [6, "e2e4", true],
+  ]);
+  assert.equal(new Set(writes.map(body => body.command)).size, 3);
+  assert.equal(screen.journal.has(markJournal), false);
+});
