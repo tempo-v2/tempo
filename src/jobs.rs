@@ -30,6 +30,7 @@ const DAILY_SYNC_POLL: Duration = Duration::from_secs(60);
 const ARCHIVE_TURN_INTERVAL: Duration = Duration::from_millis(100);
 const ARCHIVE_APPLY_FINDINGS: usize = 4;
 
+const MATE_REVIEW_SEED_RETRY: Duration = Duration::from_secs(1);
 const MATE_APPLY_INTERVAL: Duration = Duration::from_millis(500);
 
 fn daily_sync_day(now: NaiveDateTime) -> NaiveDate {
@@ -126,6 +127,7 @@ pub fn worker(
     let mut mate_maintenance = None;
     let mut next_sync_check = Instant::now();
     let mut next_archive_turn = Instant::now();
+    let mut next_mate_seed = Some(Instant::now());
     while !*shutdown.borrow() {
         if let Some(job) = deferred {
             match yield_turn(&writer, Instant::now() + CLAIM_WAIT, job, None, 0) {
@@ -150,6 +152,17 @@ pub fn worker(
                         .context("Scheduled Games sync failed while stopping");
                 }
                 eprintln!("Could not schedule game sync: {error:#}");
+            }
+        }
+        if next_mate_seed.is_some_and(|due| Instant::now() >= due) {
+            match writer.archive_write(Instant::now() + CLAIM_WAIT, job_store::seed_mate_review_recovery) {
+                Ok(()) => next_mate_seed = None,
+                Err(error) => {
+                    next_mate_seed = Some(Instant::now() + MATE_REVIEW_SEED_RETRY);
+                    if !turn_can_resume(&error) {
+                        eprintln!("Could not seed mate review recovery: {error:#}");
+                    }
+                }
             }
         }
         let allow_mate_maintenance = mate_maintenance.is_none_or(|due| Instant::now() >= due);
@@ -1715,9 +1728,8 @@ mod tests {
         use crate::db::Database;
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("retained.sqlite3");
-        let mut db = Database::init(&path)?;
+        let mut db = Database::predecessor(&path, 93)?;
         let batch = sealed_maintenance_batch(&mut db)?;
-        db.pragma_update(None, "user_version", 93)?;
         assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, batch.job);
         game_pipeline::apply_detector(&mut db, &batch)?;
         job_store::complete(&mut db, batch.job, "archive", "", None)?;
@@ -1730,12 +1742,37 @@ mod tests {
             [], |row| Ok((row.get::<_, i64>(0)?,row.get::<_, i64>(1)?,
                 row.get::<_, i64>(2)?,row.get::<_, i64>(3)?)),
         )?;
+        let rows = |db: &Connection, sql: &str| -> Result<Vec<Vec<rusqlite::types::Value>>> {
+            let mut statement = db.prepare(sql)?;
+            let columns = statement.column_count();
+            let records = statement.query_map([], |row| (0..columns).map(|index| row.get(index)).collect())?;
+            Ok(records.collect::<rusqlite::Result<_>>()?)
+        };
+        let jobs_sql = "SELECT * FROM jobs ORDER BY id";
+        let clock_sql = "SELECT * FROM job_ready_clock";
+        let before_jobs = rows(&db, jobs_sql)?;
+        let before_clock = rows(&db, clock_sql)?;
         drop(db);
         Database::migrate_games(&path)?;
         let mut db = Database::open(&path)?;
+        assert_eq!(rows(&db, jobs_sql)?, before_jobs);
+        assert_eq!(rows(&db, clock_sql)?, before_clock);
+        Database::migrate_games(&path)?;
+        assert_eq!(rows(&db, jobs_sql)?, before_jobs);
+        assert_eq!(rows(&db, clock_sql)?, before_clock);
         let status = serde_json::to_value(job_store::tactic_scan_progress(&db)?)?;
         assert_eq!(status["scan"], "previous");
         assert_eq!(status["recovery"], "queued");
+        assert!(job_store::next(&mut db, None, true)?.is_none());
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let _enter = runtime.enter();
+        let writer = Writer::start(Database::open(&path)?, None)?;
+        for _ in 0..2 {
+            writer.archive_write(Instant::now() + CLAIM_WAIT, job_store::seed_mate_review_recovery)?;
+        }
+        writer.close();
+        assert_eq!(rows(&db, jobs_sql)?.len(), before_jobs.len() + 1);
+        assert!(rows(&db, "SELECT * FROM mate_review_recovery_pending")?.is_empty());
         let job = job_store::next(&mut db, None, true)?.context("missing mate review recovery")?;
         let recovery = game_pipeline::prepare_mate_review_recovery(&db, job.id, Instant::now() + GAME_TURN)?;
         let tx = db.transaction()?;
@@ -1751,7 +1788,11 @@ mod tests {
         let tx = db.transaction()?;
         recovery.apply(&tx, resumed.id)?;
         tx.commit()?;
+        // Re-migrate the same schema from the earlier candidate's layout.
+        db.execute_batch("DROP TABLE mate_review_recovery_pending")?;
         Database::migrate_games(&path)?;
+        assert_eq!(rows(&db, jobs_sql)?.len(), before_jobs.len() + 1);
+        assert!(rows(&db, "SELECT * FROM mate_review_recovery_pending")?.is_empty());
         let dataset = crate::db::dataset(&db)?;
         let page = crate::games::missed_tactics::browse(&mut db, serde_json::from_value(
             serde_json::json!({"dataset": dataset})
@@ -1775,9 +1816,8 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("retained-illegal-move.sqlite3");
-        let mut db = Database::init(&path)?;
+        let mut db = Database::predecessor(&path, 93)?;
         let batch = sealed_maintenance_batch(&mut db)?;
-        db.pragma_update(None, "user_version", 93)?;
         assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, batch.job);
         game_pipeline::apply_detector(&mut db, &batch)?;
         job_store::complete(&mut db, batch.job, "archive", "", None)?;
@@ -1792,41 +1832,92 @@ mod tests {
         drop(db);
 
         Database::migrate_games(&path)?;
-        let mut db = Database::open(&path)?;
-        let job = job_store::next(&mut db, None, true)?.context("missing mate review recovery")?;
-        assert_eq!(job.operation, "mate_review_recovery");
-        assert!(job.archive_maintenance);
-        let checkpoint = job_store::mate_recovery_window(&db, job.id)?;
-        assert_eq!(checkpoint, (None, serde_json::to_string(&(&batch.game, 1))?));
-
+        let db = Database::open(&path)?;
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status)
+             VALUES ('pgn','','upload','queued')",
+            [],
+        )?;
+        let upload = db.last_insert_rowid();
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
         let _enter = runtime.enter();
-        let writer = Writer::start(Database::open(&path)?, None)?;
-        let feed = Feed::new(writer.stopping())?;
-        let read = JobReads::open(&path)?;
-        let deadline = Instant::now() + GAME_TURN;
-        let turn = read.within_turn(deadline, || {
-            run(&read, &writer, &feed, &Staging::default(), &job, deadline, &mut None)
-        });
-        let error = turn.expect_err("recovery published an illegal archived move");
-        assert_eq!(error.to_string(), "Retained mate archived move is illegal");
-        assert!(!turn_can_resume(&error));
-        assert_eq!(job_store::mate_recovery_window(&db, job.id)?, checkpoint);
-        writer.close();
-        let tx = db.transaction()?;
-        job_store::fail_turn(&tx, &FailedTurn {
-            job_id: job.id,
-            message: error.to_string(),
+        let (stopping, stop) = tokio::sync::watch::channel(false);
+        let (writer, writer_thread) = Writer::start_joinable(Database::open(&path)?, None, stop.clone())?;
+        let clock = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT last_order FROM job_ready_clock", [], |row| row.get(0))?)
+        };
+        let order_before_seed = clock(&db)?;
+        // Fail after job insertion so the test observes rollback of both the
+        // job and its ready-order trigger before the ordinary upload is claimed.
+        let (attempted, seed_attempt) = std::sync::mpsc::channel();
+        writer.background_until(Instant::now() + CLAIM_WAIT, move |db| {
+            db.update_hook(Some(move |action, _: &str, table: &str, _| {
+                if action == rusqlite::hooks::Action::SQLITE_INSERT && table == "jobs" {
+                    let _ = attempted.send(());
+                }
+            }));
+            db.execute_batch(
+                "CREATE TEMP TRIGGER refuse_mate_seed BEFORE DELETE ON mate_review_recovery_pending
+                 BEGIN SELECT RAISE(ABORT, 'refuse mate seed'); END;",
+            )?;
+            Ok(())
         })?;
-        tx.commit()?;
+        let (ready, mut observed) = tokio::sync::watch::channel(false);
+        let runner = writer.clone();
+        let task = runtime.spawn_blocking(move || worker(&path, runner, Staging::default(), stop, ready));
+        let result = (|| -> Result<()> {
+            runtime.block_on(async {
+                tokio::time::timeout(CLAIM_WAIT, observed.wait_for(|ready| *ready)).await??;
+                Ok::<_, anyhow::Error>(())
+            })?;
+            let wait_for_failed = |operation: &str| -> Result<()> {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM jobs WHERE operation=?1 AND status='failed')",
+                    [operation], |row| row.get::<_, bool>(0),
+                )? {
+                    ensure!(Instant::now() < deadline, "{operation} was not processed");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Ok(())
+            };
+            seed_attempt.recv_timeout(CLAIM_WAIT)?;
+            wait_for_failed("upload")?;
+            let upload_error: String = db.query_row(
+                "SELECT error FROM jobs WHERE id=?1", [upload], |row| row.get(0),
+            )?;
+            ensure!(upload_error == "accepted PGN payload is missing", "ordinary upload did not advance");
+            ensure!(clock(&db)? == order_before_seed, "failed seed changed the job clock");
+            let progress = job_store::tactic_scan_progress(&db)?;
+            ensure!(progress.recovery.as_deref() == Some("queued") && progress.scan == "missing");
+            let seeded: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM jobs WHERE operation='mate_review_recovery')",
+                [], |row| row.get(0),
+            )?;
+            ensure!(!seeded, "failed seed left a recovery job");
+            writer.background_until(Instant::now() + CLAIM_WAIT, |db| {
+                db.execute_batch("DROP TRIGGER refuse_mate_seed")?;
+                Ok(())
+            })?;
+            wait_for_failed("mate_review_recovery")?;
+            Ok(())
+        })();
+        stopping.send_replace(true);
+        runtime.block_on(task)??;
+        writer.close();
+        writer_thread.join().expect("writer panicked")?;
+        result?;
 
-        let (status, cursor, through, found): (String, Option<String>, String, i64) = db.query_row(
-            "SELECT status,cursor,payload,found FROM jobs WHERE id=?1",
-            [job.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        let (status, cursor, through, found, message): (String, Option<String>, String, i64, String) = db.query_row(
+            "SELECT status,cursor,payload,found,error FROM jobs WHERE operation='mate_review_recovery'",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )?;
         assert_eq!(status, "failed");
-        assert_eq!((cursor, through), checkpoint);
+        assert_eq!(cursor, None);
+        assert_eq!(through, serde_json::to_string(&(&batch.game, 1))?);
         assert_eq!(found, 0);
+        assert_eq!(message, "Retained mate archived move is illegal");
+        assert_eq!(db.query_row("SELECT count(*) FROM mate_review_recovery_pending", [], |row| row.get::<_, i64>(0))?, 0);
         assert_eq!(db.query_row("SELECT count(*) FROM missed_game_tactics", [], |row| row.get::<_, i64>(0))?, 0);
         Ok(())
     }

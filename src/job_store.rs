@@ -1825,6 +1825,19 @@ mod tests {
     }
 }
 
+pub(crate) fn seed_mate_review_recovery(tx: &Transaction<'_>) -> Result<()> {
+    let seeded = tx.execute(
+        "INSERT INTO jobs(provider, username, operation, status, payload)
+         SELECT 'archive', '', 'mate_review_recovery', 'queued', json_array(game_id, ply)
+         FROM mate_review_recovery_pending WHERE singleton=1",
+        [],
+    )?;
+    if seeded == 1 {
+        tx.execute("DELETE FROM mate_review_recovery_pending WHERE singleton=1", [])?;
+    }
+    Ok(())
+}
+
 pub(crate) fn mate_recovery_window(db: &Connection, job: i64) -> Result<(Option<String>, String)> {
     Ok(db.query_row(
         "SELECT cursor,payload FROM jobs WHERE id=?1 AND operation='mate_review_recovery' AND status='running'",
@@ -1855,8 +1868,12 @@ pub(crate) struct TacticScanProgress {
 
 pub(crate) fn tactic_scan_progress(db: &Connection) -> Result<TacticScanProgress> {
     let recovery = db.query_row(
-        "SELECT status FROM jobs WHERE operation='mate_review_recovery'", [], |row| row.get(0),
-    ).optional()?;
+        "SELECT coalesce(
+             (SELECT status FROM jobs WHERE operation='mate_review_recovery'),
+             (SELECT 'queued' FROM mate_review_recovery_pending WHERE singleton=1)
+         )",
+        [], |row| row.get(0),
+    )?;
     let latest: Option<(i64, String, Option<String>)> = db.query_row(
         "SELECT id,status,archive_scan_plan FROM jobs
          WHERE provider='archive' AND operation='scan' AND parent_id IS NULL

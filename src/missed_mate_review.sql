@@ -7,9 +7,8 @@ ON jobs(id) WHERE provider='archive' AND operation='scan' AND parent_id IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS mate_review_recovery_job
 ON jobs(operation) WHERE operation='mate_review_recovery';
 
-INSERT INTO jobs(provider, username, operation, status, payload)
-SELECT 'archive', '', 'mate_review_recovery', 'queued', json_array(game_id,ply)
-FROM game_mate_findings
-WHERE outcome IN ('published','duplicate')
-  AND NOT EXISTS (SELECT 1 FROM jobs WHERE operation='mate_review_recovery')
-ORDER BY game_id DESC, ply DESC LIMIT 1;
+CREATE TABLE IF NOT EXISTS mate_review_recovery_pending (
+    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
+    game_id TEXT NOT NULL,
+    ply INTEGER NOT NULL
+) STRICT;
