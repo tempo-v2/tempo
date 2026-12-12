@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
+// Charge the confirmed replacement, all incoming variations and the receipt
+// to the same transaction budget.
+const GAP_REPLACEMENT_WRITE_LIMIT: usize = 256;
+
 struct Disclosure {
     withheld: Vec<String>,
     exposed: HashSet<String>,
@@ -554,7 +558,7 @@ pub async fn preview(
                     let over_budget = !opening_authoring::replacement_fits(
                         tx,
                         &replacement,
-                        catalog::ONLINE_WRITE_LIMIT,
+                        GAP_REPLACEMENT_WRITE_LIMIT,
                     )?;
                     edit.preview["replacement"] = json!({
                         "command":identity,
@@ -737,16 +741,22 @@ fn commit_replacement(
         Stale
     );
     let before = tx.total_changes();
-    opening_authoring::apply_replacement(&tx, &edit.repertoire, &replacement)?;
+    opening_authoring::apply_replacement_with_limit(
+        &tx,
+        &edit.repertoire,
+        &replacement,
+        GAP_REPLACEMENT_WRITE_LIMIT,
+    )?;
+    // The replacement plan already counts these incoming lines in its aggregate estimate.
     let lines = edit
         .plans
         .iter()
-        .map(|plan| opening_authoring::apply_opening(&tx, plan, Some(&edit.repertoire), true))
+        .map(|plan| opening_authoring::apply_opening(&tx, plan, Some(&edit.repertoire), false))
         .collect::<Result<Vec<_>>>()?;
     let reply = json!({"command":edit.command,"lines":lines});
     opening_replacement::record_receipt(&tx, &edit.command, &reply)?;
     ensure!(
-        tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
+        tx.total_changes() - before <= GAP_REPLACEMENT_WRITE_LIMIT as u64,
         opening_replacement::OverBudget
     );
     tx.commit()?;
@@ -1384,6 +1394,164 @@ mod tests {
                 .unwrap()
                 .starts_with("1. Nf3")
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn preview_and_save_caro_kann_replacement_with_variations() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("fixture.db");
+        let c = Database::init(&database)?;
+        let lead = "1. e4 c6 2. d4 d5 3. Nc3 dxe4 4. Nxe4 Nf6 5. Nxf6+ exf6 6. Nf3 Bd6";
+        let old = chess::parse_gap_pgn(&format!("{lead} 7. Bc4 O-O 8. Be3 Bg4"))?.main;
+        let repertoire = catalog::save_opening(
+            &c,
+            &catalog::OpeningInput {
+                name: "Saved continuation".into(),
+                color: "black".into(),
+                route: old.clone(),
+                start_at: 13,
+            },
+            None,
+        )?;
+        for continuation in [
+            "7. Be3 O-O 8. Be2 Re8",
+            "7. Be3 O-O 8. Bd3 Re8 9. c3 Be6",
+        ] {
+            let route =
+                chess::parse_gap_pgn(&format!("{lead} {continuation}"))?.main;
+            let start_at = route.moves.len() - 1;
+            catalog::save_opening(
+                &c,
+                &catalog::OpeningInput {
+                    name: "Existing reply".into(),
+                    color: "black".into(),
+                    route,
+                    start_at,
+                },
+                Some(&repertoire),
+            )?;
+        }
+        let draft = Draft {
+            report: "caro-kann-scan".into(),
+            gap: 0,
+            pgn: format!(
+                "{lead} 7. Be3 O-O 8. Bd3 (8. Qd2 Re8) (8. Be2 Re8) (8. Bc4 Re8) \
+                 8... Re8 9. Qd2 (9. O-O Be6) (9. c3 Be6) 9... Be6 \
+                 10. O-O-O (10. O-O) (10. a3) (10. c4) 10... Bxa2 \
+                 11. b3 (11. h4 a5) (11. c4 Na6) (11. g4 Na6) 11... Ba3#"
+            ),
+            anchor: None,
+            priority_repertoire: None,
+        };
+        let incoming = chess::parse_gap_pgn(&draft.pgn)?.main;
+        let anchor = chess::board_at(&incoming, 13)?;
+        let scan = json!({
+            "repertoire": repertoire, "color": "black",
+            "route": {"fen": incoming.fen, "moves": []}, "through": 15,
+        });
+        let forecast = json!({
+            "model": "maia3-5m-1500-history-v1",
+            "gaps": [{"fen": chess::fen(&anchor), "moves": incoming.moves[..13], "probability": 1.0}],
+            "reach": {}, "paths": [], "ended": 0.0, "conflict": 0.0, "unresolved": 0.0,
+        });
+        c.execute(
+            "INSERT INTO coverage_report VALUES (?1,?2,?3,?4,?5)",
+            (
+                &draft.report,
+                &repertoire,
+                coverage::revision(&c, &repertoire)?,
+                scan.to_string(),
+                forecast.to_string(),
+            ),
+        )?;
+        coverage::backfill_views(&c)?;
+
+        let position = chess::position_id(&chess::board_at(&old, 15)?);
+        let choices = opening_replacement::Choices::from([(position.clone(), "f8e8".into())]);
+        let original = catalog::current_opening_reply(&c, &repertoire, &position)?.unwrap();
+        c.execute("INSERT INTO learning VALUES (?1,1,1,1,2)", [&original.id])?;
+
+        let mut old_edit = build(&c, draft.clone())?;
+        assert!(stage(&mut old_edit, &choices)[0].valid);
+        let old_plan = opening_replacement::plan(&c, &repertoire, "black", &choices, &old_edit.plans)?;
+        assert!(!opening_authoring::replacement_fits(&c, &old_plan, catalog::ONLINE_WRITE_LIMIT)?);
+
+        let dataset = crate::db::dataset(&c)?;
+        let app = std::sync::Arc::new(crate::Runtime::new(
+            database.clone(),
+            writer::Writer::start(c, None)?,
+            Some(crate::uploads::Staging::start(&database)?),
+        ));
+        let view = crate::http_analysis::preview_gap_edit(
+            State(axum::extract::FromRef::from_ref(&app)),
+            Json(Preview {
+                draft: draft.clone(),
+                replacements: choices.clone(),
+            }),
+        )
+        .await
+        .map_err(|error| error.0)?
+        .0;
+        assert_eq!(view["new_replies"], 10);
+        assert_eq!(view["conflicts"], json!([]));
+        assert_eq!(view["replacement"]["impact"].as_array().unwrap().len(), 1);
+        assert_eq!(view["replacement"]["over_budget"], false);
+
+        let confirmation = json!({
+            "draft": draft, "dataset": dataset, "replacements": choices,
+            "command": view["replacement"]["command"], "revision": view["replacement"]["revision"],
+            "line_revision": view["replacement"]["line_revision"],
+        });
+        let save = || {
+            crate::http_analysis::replace_gap(
+                State(axum::extract::FromRef::from_ref(&app)),
+                Json(serde_json::from_value(confirmation.clone()).unwrap()),
+            )
+        };
+        let db = Connection::open(&database)?;
+        let learning_count = || db.query_row("SELECT count(*) FROM learning", [], |row| row.get::<_, u64>(0));
+        let original_learning_count = learning_count()?;
+        let original_revision = coverage::revision(&db, &repertoire)?;
+        let queued = || db.query_row(
+            "SELECT active FROM prepared_queue WHERE card_id=?1",
+            [&original.id],
+            |row| row.get::<_, bool>(0),
+        );
+        let original_queued = queued()?;
+        db.execute_batch(
+            "CREATE TABLE fixture_write_overrun(n INTEGER);
+             CREATE TRIGGER fixture_write_overrun AFTER INSERT ON gap_save_receipt BEGIN
+                 INSERT INTO fixture_write_overrun
+                 WITH RECURSIVE rows(n) AS (VALUES(1) UNION ALL SELECT n + 1 FROM rows WHERE n < 257)
+                 SELECT n FROM rows;
+             END;",
+        )?;
+        let rejected = save().await;
+        assert!(matches!(rejected, Err(error) if error.0.is::<opening_replacement::OverBudget>()));
+        let after = catalog::current_opening_reply(&db, &repertoire, &position)?.unwrap();
+        assert_eq!(after.id, original.id);
+        assert_eq!(queued()?, original_queued);
+        assert_eq!(coverage::revision(&db, &repertoire)?, original_revision);
+        assert!(receipt(&db, view["replacement"]["command"].as_str().unwrap())?.is_none());
+
+        db.execute_batch("DROP TRIGGER fixture_write_overrun; DROP TABLE fixture_write_overrun")?;
+        let accepted = save().await.map_err(|error| error.0)?.0;
+        assert!(!queued()?);
+        assert_eq!(learning_count()?, original_learning_count);
+        assert_eq!(db.query_row("SELECT due_at FROM learning WHERE card_id = ?1", [&original.id], |row| row.get::<_, i64>(0))?, 2);
+        let data_version = || db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
+        let accepted_version = data_version()?;
+        assert_eq!(accepted, save().await.map_err(|error| error.0)?.0);
+        assert_eq!(data_version()?, accepted_version);
+
+        let reply = catalog::current_opening_reply(&db, &repertoire, &position)?.unwrap();
+        assert_eq!(first_reply(&reply.answers)?, "f8e8");
+        for row in view["responses"].as_array().unwrap() {
+            let position = row["position"].as_str().unwrap();
+            let current = catalog::current_opening_reply(&db, &repertoire, position)?.unwrap();
+            assert_eq!(first_reply(&current.answers)?, row["move"].as_str().unwrap());
+        }
         Ok(())
     }
 
