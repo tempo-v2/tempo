@@ -1,11 +1,11 @@
 # Queue-independent opening Study
 
 Every selected opening target enters one contextual exercise. Queue returns an
-opaque completion ticket and an `OpeningRoute`: an authored line and version,
-its route, and an ordered set of target addresses on that route. The
-application calls the same opening builder for fresh work, pending work,
-same-day retries and work retained over a day boundary. There is no source flag,
-direct-position opening consumer, singleton exception or compatibility runner.
+opaque completion ticket, compiled authored positions and moves, the route
+version and its ordered target addresses. The application uses the same Study
+issuance path for ordinary work, Focus, retries, and Game opening work.
+Queue checks the prepared content against its published digest before issuing
+the lease. A corrupt group can yield its already prepared first target.
 
 ## User behavior
 
@@ -19,8 +19,10 @@ always assessed even if it already appeared as context.
 
 For Giuoco Piano followed by Two Knights with only the fourth moves due, the first
 exercise recalls e4, Nf3 and Bc4 and then tests c3 after ...Bc5. The second replays
-the shared prefix and asks its selected fourth move after ...Nf6. Queue order
-changes which branch comes first, never how either exercise is constructed.
+the shared prefix and asks its selected fourth move after ...Nf6. When both
+4. c3 and 6. b4 are eligible on one authored route, the background Queue can
+prepare them in one pass. Ordinary intervening tactics resume after the pass.
+Ready retries and published Game opening work keep priority.
 
 Correct incidental recall changes only Study coverage. An eligible repertoire
 mix-up gets a reminder and leaves the same blind prompt open. Other blind
@@ -34,8 +36,9 @@ alternative leaves the saved route, the route move is shown before continuing.
 
 | Owner | Inputs and responsibilities |
 | --- | --- |
-| Queue | Selects addressed targets and their authored route, owns the opaque lease, introduction accounting and pending retries. It cannot query Study attempts, phases, cursors or run tables. |
-| Opening content adapter | Reads the addressed authored route and version, canonical positions, exact reply versions, Learning introduction facts and daily Study coverage. It snapshots the ordered targets and exercise. It cannot query daily plans, prepared queue, reservations or retry tables. |
+| Queue | Selects addressed targets and their authored route, owns the opaque lease, introduction accounting and pending retries. It keeps eligible targets on one exact route together within a bounded prepared window. It cannot query Study attempts, phases, cursors or run tables. |
+| Openings and Chess | Compile the legal board steps and published reply addresses for the exact authored route through its last target during preparation. Match the same repertoire, side, canonical root and exact move prefix. |
+| Study content adapter | Validates the addressed route and selected reply versions, batches current Learning introduction facts, and reads relevant daily Study coverage. It pins the ordered targets and exercise at issuance. |
 | `opening-study` crate | Pure progression over steps, actions and coverage facts. Its only dependency is serde; it cannot obtain a database connection, Queue handle or application callback. |
 | Application transaction | Delivers the command, persists its exact receipt, accepts any Learning intent and completes the addressed opaque ticket atomically. |
 | Learning | Stores accepted schedules and content-versioned next-day obligations. Correct contextual recall never receives Good. |

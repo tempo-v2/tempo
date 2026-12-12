@@ -21,7 +21,9 @@ const STUDY_ROUTE_DEFER_SCHEMA: i32 = 84;
 const GAME_OPENING_PRIORITY_SCHEMA: i32 = 85;
 const RESPONSIVE_STUDY_SCHEMA: i32 = 86;
 const PRIORITY_GAP_SCHEMA: i32 = 87;
-pub(crate) const SCHEMA: i32 = 88;
+const COMBINED_COVERAGE_SCHEMA: i32 = 88;
+pub(crate) const SCHEMA: i32 = 89;
+const PREPARED_OPENING_CONTENT: &str = include_str!("prepared_opening_content.sql");
 const COMBINED_COVERAGE: &str = include_str!("combined_coverage.sql");
 const COVERAGE_ARCHIVE_INDEX: &str = include_str!("coverage_archive_index.sql");
 const PRIORITY_GAP_PROJECTION: &str = include_str!("priority_gap_projection.sql");
@@ -79,6 +81,33 @@ fn upgrade_responsive_study_order(db: &Connection) -> Result<()> {
     )?;
     if needs_upgrade {
         db.execute_batch(RESPONSIVE_STUDY_ORDER)?;
+    }
+    Ok(())
+}
+
+fn upgrade_prepared_opening_content(db: &Connection) -> Result<()> {
+    install_prepared_opening_content(db)?;
+    // A predecessor head has route witnesses but no executable preparation.
+    // The issued exercise and its accepted receipts already own their content.
+    db.execute_batch(
+        "UPDATE study_order_state SET basis=NULL,captured_revision=NULL,
+            required_stage=NULL,forecast_stage=NULL WHERE singleton=1 AND EXISTS(
+              SELECT 1 FROM study_order_entry WHERE generation=study_order_state.head
+              AND (ordinal=-1 OR (ordinal>=study_order_state.cursor AND ordinal<study_order_state.size))
+              AND kind='opening' AND opening_prepared IS NULL
+            );",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn install_prepared_opening_content(db: &Connection) -> Result<()> {
+    let installed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('study_order_entry') WHERE name='opening_prepared')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !installed {
+        db.execute_batch(PREPARED_OPENING_CONTENT)?;
     }
     Ok(())
 }
@@ -232,6 +261,15 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn remove_card_action_fixture(db: &Connection) -> Result<()> {
         Self::remove_legacy_tactic_order_fixture(db)?;
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('study_order_entry') WHERE name='opening_prepared')",
+            [], |row| row.get::<_, bool>(0),
+        )? {
+            db.execute_batch(
+                "ALTER TABLE study_order_entry DROP COLUMN opening_prepared;
+                 ALTER TABLE study_order_entry DROP COLUMN opening_singleton;",
+            )?;
+        }
         db.execute_batch(
             "DROP TABLE study_card_holds; DROP TABLE study_card_marks;
              DROP TABLE study_card_annotations; DROP TABLE study_card_action_receipts;
@@ -536,9 +574,12 @@ impl Database {
         if version >= PRIORITY_GAP_SCHEMA {
             db.execute_batch(PRIORITY_GAP_PROJECTION)?;
         }
-        if version >= SCHEMA {
+        if version >= COMBINED_COVERAGE_SCHEMA {
             db.execute_batch(COMBINED_COVERAGE)?;
             db.execute_batch(COVERAGE_ARCHIVE_INDEX)?;
+        }
+        if version >= SCHEMA {
+            db.execute_batch(PREPARED_OPENING_CONTENT)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -557,11 +598,14 @@ impl Database {
             version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if matches!(version, RESPONSIVE_STUDY_SCHEMA | PRIORITY_GAP_SCHEMA) {
+        if matches!(version, RESPONSIVE_STUDY_SCHEMA | PRIORITY_GAP_SCHEMA | COMBINED_COVERAGE_SCHEMA) {
             // This serving schema already has converted Games and validated Study order.
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
-            upgrade_combined_coverage(&tx)?;
+            if version < COMBINED_COVERAGE_SCHEMA {
+                tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
+                upgrade_combined_coverage(&tx)?;
+            }
+            upgrade_prepared_opening_content(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -596,7 +640,8 @@ impl Database {
                 install_game_opening_priority(&tx)?;
                 upgrade_responsive_study_order(&tx)?;
                 tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
-            upgrade_combined_coverage(&tx)?;
+                upgrade_combined_coverage(&tx)?;
+                upgrade_prepared_opening_content(&tx)?;
                 if matches!(version, GAME_PAYLOAD_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
                     tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
                 }
@@ -862,6 +907,7 @@ impl Database {
             upgrade_responsive_study_order(&tx)?;
             tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
             upgrade_combined_coverage(&tx)?;
+            upgrade_prepared_opening_content(&tx)?;
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
@@ -988,7 +1034,8 @@ impl Database {
         install_game_opening_priority(&tx)?;
         upgrade_responsive_study_order(&tx)?;
         tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
-            upgrade_combined_coverage(&tx)?;
+        upgrade_combined_coverage(&tx)?;
+        upgrade_prepared_opening_content(&tx)?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;

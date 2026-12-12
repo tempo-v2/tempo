@@ -62,6 +62,21 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::unavailable_opening_work_leaves_personal_backlogs_available
     check_boundary preview_tests::study_next_serves_personal_tactics_when_opening_witness_is_unavailable
     check_boundary review::tests::unavailable_group_member_keeps_the_first_opening_issuable
+    check_boundary review::prepared_opening_tests::prepared_pass_connects_due_and_new_before_the_intervening_tactic
+    check_boundary review::prepared_opening_tests::transposed_saved_continuation_keeps_the_ordinary_queue_order
+    check_boundary review::prepared_opening_tests::prepared_next_needs_neither_route_membership_nor_per_ply_catalog_reads
+    check_boundary review::prepared_opening_tests::compatible_queue_refill_keeps_issued_pass_successor
+    check_boundary review::prepared_opening_tests::schema_88_opening_pass_migrates_with_its_active_run_and_receipt
+    check_boundary review::prepared_opening_tests::malformed_prepared_opening_recovers_without_charging_unissued_work
+    check_boundary review::prepared_opening_tests::malformed_prepared_game_offer_yields_to_the_ordinary_tactic
+    check_boundary review::prepared_opening_tests::malformed_queue_only_opening_lease_returns_to_pending
+    check_boundary review::prepared_opening_tests::malformed_retained_queue_pass_preserves_the_active_study_receipt
+    check_boundary review::prepared_opening_tests::stale_queue_only_opening_lease_recovers_the_exact_work
+    check_boundary review::prepared_opening_tests::tampered_prepared_board_recovers_before_opening_issuance
+    check_boundary daily_store::opening_pass::tests::ready_group_keeps_late_anchor_on_shortest_prefix
+    check_boundary daily_store::opening_pass::tests::alternate_routes_stop_after_first_unadmitted_probe
+    check_boundary daily_store::order::tests::expired_group_encoding_leaves_the_ordinary_inventory
+    check_boundary daily_store::order::tests::expired_refill_copy_discards_the_optional_prefix
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_single_opening
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_grouped_opening
     check_boundary daily_store::tests::saturated_pending_counts_report_lower_bounds_without_scanning_the_suffix

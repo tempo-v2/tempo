@@ -7,6 +7,8 @@
 use crate::{
     chess, db,
     learning::{self, Rating},
+    opening_catalog::study_content::{self, MAX_TARGETS, Prepared},
+    opening_learning_store,
     opening_session::{self as session, Action, Phase, Role},
     study::{self, Activity, AnswerAction, Conflict, OpeningFeedback, OpeningLineView, Review},
 };
@@ -17,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 const MAX_CONTEXT_BYTES: usize = 32768;
-const MAX_EXERCISE_BYTES: usize = 1048576;
+const MAX_EXERCISE_BYTES: usize = study_content::MAX_BYTES;
 const MAX_REPERTOIRE_LABEL_BYTES: usize = 4096;
 
 #[derive(Deserialize)]
@@ -174,15 +176,12 @@ fn decode_label(value: ValueRef<'_>) -> Option<String> {
     bounded_label(std::str::from_utf8(bytes).ok()?).map(str::to_owned)
 }
 
-/// Interpret only the already parsed, saved prefix for this addressed card.
-/// There is no repertoire scan and no source-specific routing policy here.
-/// The authored route and addressed assessment positions. Queue policy and
-/// pending work are intentionally absent from this value.
+/// The published chess facts and addressed assessment positions for one pass.
 pub(crate) struct PassContent {
     pub line: String,
     pub version: String,
-    pub route: chess::Route,
     pub targets: Vec<(usize, String)>,
+    pub prepared: Prepared,
 }
 
 struct SingletonContext {
@@ -217,146 +216,104 @@ fn singleton_context(db: &Connection, card: &str) -> Result<Option<SingletonCont
     .map_err(Into::into)
 }
 
-fn hydrate(
+/// Validate only the scheduled reply address. The compiled route already owns
+/// the learner and opponent moves and the complete authored answer sets.
+fn scheduled_label(
     db: &Connection,
-    card: &str,
-    pass: Option<&PassContent>,
-) -> Result<(Exercise, Option<chess::Route>, Option<String>)> {
-    let row = db
+    template: &Prepared,
+    reply: &study_content::Reply,
+) -> Result<Option<String>> {
+    let (fen, label) = db
         .query_row(
-            "SELECT c.color,
-             CASE WHEN octet_length(c.fen)<=?3 THEN c.fen END,
-             c.position_id,c.repertoire_id,c.answer_version,
-             CASE WHEN octet_length(c.answers)<=?2 THEN c.answers END,
-             published.epoch, EXISTS(SELECT 1 FROM learning l WHERE l.card_id=c.id), published.study_label
-         FROM active_cards c
-         CROSS JOIN current_opening_catalog_reply published ON published.card=c.id
-         WHERE c.id=?1 AND c.kind='opening'",
-            (card, MAX_EXERCISE_BYTES, MAX_CONTEXT_BYTES),
-            |r| {
+            "SELECT CASE WHEN octet_length(c.fen)<=256 THEN c.fen END,
+                    published.study_label
+             FROM active_cards c
+             CROSS JOIN current_opening_catalog_reply published ON published.card=c.id
+             WHERE c.id=?1 AND c.kind='opening' AND c.repertoire_id=?2 AND c.color=?3
+               AND c.position_id=?4 AND c.answer_version=?5 AND published.epoch=?6",
+            (
+                &reply.card,
+                &template.repertoire,
+                &template.color,
+                &reply.position,
+                &reply.version,
+                reply.epoch,
+            ),
+            |row| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, bool>(7)?,
-                    decode_label(r.get_ref(8)?),
+                    row.get::<_, Option<String>>(0)?,
+                    decode_label(row.get_ref(1)?),
                 ))
             },
         )
         .optional()?
         .ok_or(ContextUnavailable)?;
-    let (color, fen, position, repertoire, version, answers, epoch, introduced, label) = row;
-    let (route, terminal_movement, context_version) = if let Some(pass) = pass {
-        let mut route = pass.route.clone();
-        let terminal = route.moves.pop().ok_or(ContextUnavailable)?;
-        (route, Some(terminal), pass.version.clone())
-    } else {
-        let context = singleton_context(db, card)?
-            .and_then(|context| context.text)
-            .ok_or(ContextUnavailable)?;
-        let route = serde_json::from_str(&context).context(ContextUnavailable)?;
-        (route, None, chess::id(&[&context]))
-    };
-    ensure!(route.moves.len() < chess::MAX_PLIES, ContextUnavailable);
-    ensure!(
-        matches!(color.as_str(), "white" | "black"),
-        ContextUnavailable
-    );
     let fen = fen.ok_or(ContextUnavailable)?;
-    let answers = answers.ok_or(ContextUnavailable)?;
-    let mut answer_budget = MAX_EXERCISE_BYTES - answers.len();
-    let answers: Vec<String> = serde_json::from_str(&answers).context(ContextUnavailable)?;
+    let board = chess::position(&fen).context(ContextUnavailable)?;
     ensure!(
-        !answers.is_empty() && !version.is_empty(),
+        chess::position_id(&board) == reply.position
+            && chess::color_name(board.turn()) == template.color,
         ContextUnavailable
     );
-    let mut board = chess::position(&route.fen).context(ContextUnavailable)?;
-    let mut steps: Vec<session::Step> = Vec::new();
-    let mut prefix = crate::opening_study_branches::root(&board);
-    let mut prefixes = Vec::new();
-    let mut content = Vec::new();
-    let mut arrival = None;
-    for (ply, input) in route.moves.iter().enumerate() {
-        let movement = chess::parse_move(&board, input).context(ContextUnavailable)?;
-        let movement_text = chess::uci(movement);
-        ensure!(&movement_text == input, ContextUnavailable);
-        if chess::color_name(board.turn()) == color {
-            let fact = read_content(
-                db,
-                &repertoire,
-                &color,
-                &chess::position_id(&board),
-                answer_budget,
-            )?
-            .map(|(fact, bytes)| {
-                answer_budget -= bytes;
-                fact
-            });
-            let target = pass.and_then(|pass| pass.targets.iter().find(|(index, _)| *index == ply));
-            if let Some((_, target)) = target {
-                ensure!(
-                    fact.as_ref()
-                        .is_some_and(|f| f.card == *target && f.answers.contains(&movement_text)),
-                    ContextUnavailable
-                );
-            }
-            prefixes.push(prefix.clone());
-            steps.push(session::Step {
-                fen: chess::fen(&board),
-                movement: movement_text,
-                opponent: None,
-                answers: fact.as_ref().map_or_else(Vec::new, |f| f.answers.clone()),
-                introduced: fact.as_ref().is_some_and(|f| f.introduced),
-                target: target.is_some(),
-            });
-            content.push(fact);
-        } else if let Some(previous) = steps.last_mut() {
-            ensure!(previous.opponent.is_none(), ContextUnavailable);
-            previous.opponent = Some(movement_text);
-        } else {
-            ensure!(arrival.is_none(), ContextUnavailable);
-            arrival = Some(chess::Route {
-                fen: chess::fen(&board),
-                moves: vec![movement_text],
-            });
-        }
-        prefix = crate::opening_study_branches::extend(&prefix, input);
-        board.play_unchecked(movement);
-    }
+    Ok(label)
+}
+
+fn hydrate(
+    db: &Connection,
+    card: &str,
+    template: Prepared,
+    targets: Vec<(usize, String)>,
+    context_version: String,
+    source: Option<(String, String)>,
+) -> Result<(Exercise, Option<chess::Route>, Option<String>)> {
     ensure!(
-        chess::position_id(&board) == position
-            && chess::position_id(&chess::position(&fen).context(ContextUnavailable)?) == position
-            && chess::color_name(board.turn()) == color,
+        (1..=MAX_TARGETS).contains(&targets.len())
+            && targets.first().is_some_and(|(_, first)| first == card)
+            && targets.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            && targets.last().map(|target| target.0) == template.steps.last().map(|step| step.ply)
+            && template.steps.len() <= chess::MAX_PLIES / 2 + 1,
         ContextUnavailable
     );
-    for answer in &answers {
-        let movement = chess::parse_move(&board, answer).context(ContextUnavailable)?;
-        ensure!(chess::uci(movement) == *answer, ContextUnavailable);
+    let mut label = None;
+    for (ply, card) in &targets {
+        ensure!(template.contains(*ply, card), ContextUnavailable);
+        let reply = template
+            .step(*ply)
+            .and_then(|step| step.reply.as_ref())
+            .ok_or(ContextUnavailable)?;
+        label = scheduled_label(db, &template, reply)?;
     }
-    let movement = terminal_movement.unwrap_or_else(|| answers[0].clone());
-    ensure!(answers.contains(&movement), ContextUnavailable);
-    steps.push(session::Step {
-        fen: chess::fen(&board),
-        movement,
-        opponent: None,
-        answers: answers.clone(),
-        introduced,
-        target: true,
-    });
-    content.push(Some(Content {
-        card: card.to_owned(),
-        version,
-        epoch,
-        position,
-        answers,
-        introduced,
-    }));
-    ensure!(steps.len() <= chess::MAX_PLIES / 2 + 1, ContextUnavailable);
-    prefixes.push(prefix);
+    let cards: Vec<_> = template.steps.iter()
+        .filter_map(|step| step.reply.as_ref().map(|reply| reply.card.as_str()))
+        .collect();
+    let introductions = opening_learning_store::introduced(db, &cards)?;
+    let mut targets = targets.into_iter().peekable();
+    let mut steps = Vec::with_capacity(template.steps.len());
+    let mut content = Vec::with_capacity(template.steps.len());
+    let mut prefixes = Vec::with_capacity(template.steps.len());
+    for step in template.steps {
+        let target = targets.next_if(|(ply, _)| *ply == step.ply).is_some();
+        let fact = step.reply.map(|reply| Content {
+            introduced: introductions.contains(&reply.card),
+            card: reply.card,
+            version: reply.version,
+            epoch: reply.epoch,
+            position: reply.position,
+            answers: reply.answers,
+        });
+        steps.push(session::Step {
+            fen: step.fen,
+            movement: step.movement,
+            opponent: step.opponent,
+            answers: fact
+                .as_ref()
+                .map_or_else(Vec::new, |fact| fact.answers.clone()),
+            introduced: fact.as_ref().is_some_and(|fact| fact.introduced),
+            target,
+        });
+        content.push(fact);
+        prefixes.push(step.prefix);
+    }
     let prompts: Vec<_> = prefixes
         .iter()
         .zip(&steps)
@@ -364,21 +321,70 @@ fn hydrate(
         .filter(|(_, (_, step))| step.introduced && step.answers.contains(&step.movement))
         .map(|(index, (prefix, step))| (index, prefix.as_str(), step.movement.as_str()))
         .collect();
-    let repertoire_retries =
-        crate::opening_study_branches::issued_retries(db, &repertoire, &color, &prompts);
+    let repertoire_retries = crate::opening_study_branches::issued_retries(
+        db,
+        &template.repertoire,
+        &template.color,
+        &prompts,
+    );
     Ok((
         Exercise {
-            color,
-            repertoire,
+            color: template.color,
+            repertoire: template.repertoire,
             context_version,
-            source: pass.map(|pass| (pass.line.clone(), pass.version.clone())),
+            source,
             steps,
             repertoire_retries,
             content,
         },
-        arrival,
+        template.arrival,
         label,
     ))
+}
+
+// Predecessor fixture writers still need to create exercises with the earlier
+// singleton address. The runtime only reads those previously issued exercises.
+#[cfg(test)]
+fn hydrate_predecessor(
+    db: &Connection,
+    card: &str,
+) -> Result<(Exercise, Option<chess::Route>, Option<String>)> {
+    let (repertoire, color, position): (String, String, String) = db
+        .query_row(
+            "SELECT repertoire_id,color,position_id FROM active_cards WHERE id=?1 AND kind='opening'",
+            [card],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or(ContextUnavailable)?;
+    let context = singleton_context(db, card)?
+        .and_then(|context| context.text)
+        .ok_or(ContextUnavailable)?;
+    let mut route: chess::Route = serde_json::from_str(&context).context(ContextUnavailable)?;
+    let board = chess::board_at(&route, route.moves.len()).context(ContextUnavailable)?;
+    ensure!(chess::position_id(&board) == position, ContextUnavailable);
+    let (reply, _) = read_content(db, &repertoire, &color, &position, MAX_CONTEXT_BYTES)?
+        .ok_or(ContextUnavailable)?;
+    ensure!(
+        reply.card == card && !reply.answers.is_empty(),
+        ContextUnavailable
+    );
+    for answer in &reply.answers {
+        let movement = chess::parse_move(&board, answer).context(ContextUnavailable)?;
+        ensure!(chess::uci(movement) == *answer, ContextUnavailable);
+    }
+    let ply = route.moves.len();
+    route.moves.push(reply.answers[0].clone());
+    let prepared =
+        study_content::prepare_test(db, &repertoire, &color, &route).context(ContextUnavailable)?;
+    hydrate(
+        db,
+        card,
+        prepared,
+        vec![(ply, card.to_owned())],
+        chess::id(&[&context]),
+        None,
+    )
 }
 
 fn covered(db: &Connection, exercise: &Exercise, index: usize, day: &str) -> Result<bool> {
@@ -424,16 +430,29 @@ pub(crate) fn start_pass(
         "Opening start requires the application transaction"
     );
     ensure!(work > 0 && !has_current(db)?, Conflict::Attempt);
-    // Hydration is fallible before any writes. A caller rollback also abandons
-    // its selection ticket; missing context never becomes a direct-card test.
-    let terminal = pass
-        .as_ref()
-        .and_then(|p| p.targets.last())
-        .map_or(card, |(_, card)| card);
-    let (mut exercise, arrival, repertoire_label) = hydrate(db, terminal, pass.as_ref())?;
-    if let Some((line, version)) = &exercise.source {
-        ensure!(source_current(db, line, version)?, ContextUnavailable);
-    }
+    // Validation is fallible before any writes. The same issue path consumes
+    // each published pass, including a pass containing a single target.
+    let (mut exercise, arrival, repertoire_label) = match pass {
+        Some(pass) => {
+            ensure!(
+                study_content::current_line(db, &pass.line, &pass.version)?,
+                ContextUnavailable
+            );
+            let context_version = pass.version.clone();
+            hydrate(
+                db,
+                card,
+                pass.prepared,
+                pass.targets,
+                context_version,
+                Some((pass.line, pass.version)),
+            )?
+        }
+        #[cfg(test)]
+        None => hydrate_predecessor(db, card)?,
+        #[cfg(not(test))]
+        None => return Err(ContextUnavailable.into()),
+    };
     let mut encoded = serde_json::to_string(&exercise)?;
     if encoded.len() > MAX_EXERCISE_BYTES && !exercise.repertoire_retries.is_empty() {
         exercise.repertoire_retries.clear();
@@ -442,29 +461,22 @@ pub(crate) fn start_pass(
     ensure!(encoded.len() <= MAX_EXERCISE_BYTES, ContextUnavailable);
     let day = learning::day_at(now)?;
     let state = session::State::new(&exercise.steps[0], covered(db, &exercise, 0, &day)?);
-    let attempt = insert_attempt(
-        db,
-        exercise
-            .content
-            .iter()
-            .flatten()
-            .find(|content| content.card == card)
-            .ok_or(ContextUnavailable)?,
-    )?;
+    let target = exercise
+        .steps
+        .iter()
+        .position(|step| step.target)
+        .and_then(|index| exercise.content[index].as_ref())
+        .filter(|content| content.card == card)
+        .ok_or(ContextUnavailable)?;
+    let attempt = insert_attempt(db, target)?;
     db.execute(
         "INSERT INTO opening_session_run(work,target,attempt,day,exercise,state,issued_repertoire_label)
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
         (work, card, attempt, &day, encoded, serde_json::to_string(&state)?, &repertoire_label),
     )?;
     let id = db.last_insert_rowid();
-    if pass.is_some() {
-        let content = exercise
-            .content
-            .iter()
-            .flatten()
-            .find(|c| c.card == card)
-            .ok_or(ContextUnavailable)?;
-        remember_pass_target(db, id, 0, content)?;
+    if exercise.source.is_some() {
+        remember_pass_target(db, id, 0, target)?;
     }
     db.execute("INSERT INTO opening_session_current VALUES(1,?1)", [id])?;
     project(
@@ -938,22 +950,9 @@ pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
     ).optional()?)
 }
 
-fn source_current(db: &Connection, line: &str, version: &str) -> Result<bool> {
-    let route = db
-        .query_row(
-            "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
-             FROM active_opening_routes WHERE id=?1",
-            (line, MAX_CONTEXT_BYTES),
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()?
-        .flatten();
-    Ok(route.is_some_and(|route| chess::id(&[&route]) == version))
-}
-
 fn content_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
     if let Some((line, version)) = &run.exercise.source {
-        return Ok(source_current(db, line, version)? && step_current(db, run, index)?);
+        return Ok(study_content::current_line(db, line, version)? && step_current(db, run, index)?);
     }
     let target = run
         .exercise

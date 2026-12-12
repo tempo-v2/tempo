@@ -1,28 +1,36 @@
 //! Queue preparation for taking eligible work along one authored route.
 use super::{Day, order::Entry};
-use crate::{catalog, chess, daily_store::Preparing};
+use crate::{
+    catalog, chess,
+    daily_store::Preparing,
+    opening_catalog::{daily_reads, study_content},
+};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::Instant,
 };
 
 const MAX_PASS_BYTES: usize = 262144;
+pub(super) const MAX_GROUP_MEMBERS: usize = study_content::MAX_TARGETS;
+const ALTERNATE_ROUTES: usize = 32;
 // One board has at most 64 pieces and a single piece has at most 27
 // destinations (including promotion alternatives and castling). A compact
 // JSON array of every distinct legal UCI move fits within this limit.
 pub(super) const MAX_ANSWER_BYTES: usize = 16 * 1024;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Pass {
     pub line: String,
     pub version: String,
     pub route: chess::Route,
     pub members: Vec<Member>,
     pub balances: Vec<Option<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -36,6 +44,82 @@ impl Pass {
         self.members.truncate(1);
         self.balances.truncate(1);
         Ok(())
+    }
+}
+
+pub(crate) struct Payload {
+    pub pass: Pass,
+    pub prepared: study_content::Prepared,
+}
+
+impl Payload {
+    pub(crate) fn retain_first(&mut self, card: &str) -> Result<()> {
+        self.pass.retain_first(card)?;
+        self.prepared.retain_through(self.pass.members[0].ply)
+    }
+
+    pub(crate) fn encode(&self) -> Result<(String, String)> {
+        let prepared = serde_json::to_string(&self.prepared)?;
+        let mut pass = self.pass.clone();
+        pass.prepared_digest = Some(chess::id(&["prepared-opening-content", &prepared]));
+        let plan = serde_json::to_string(&pass)?;
+        ensure!(plan.len() <= MAX_PASS_BYTES && prepared.len() <= study_content::MAX_BYTES, Preparing);
+        Ok((plan, prepared))
+    }
+
+    pub(crate) fn decode(plan: &str, prepared: &str) -> Option<Self> {
+        let pass: Pass = serde_json::from_str(plan).ok()?;
+        let digest = chess::id(&["prepared-opening-content", prepared]);
+        if pass.prepared_digest.as_deref() != Some(digest.as_str()) {
+            return None;
+        }
+        Some(Self { pass, prepared: serde_json::from_str(prepared).ok()? })
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct RouteContent {
+    line: String,
+    version: String,
+    route: chess::Route,
+    start_at: usize,
+    repertoire: String,
+    color: String,
+    prepared: study_content::Prepared,
+}
+
+impl RouteContent {
+    fn occurrence(&self, ply: usize) -> (&str, &str, &str) {
+        let step = self.prepared.step(ply).expect("prepared route occurrence");
+        (&self.route.fen, &step.prefix, &step.movement)
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Witness {
+    pub(super) member: Member,
+    content: RouteContent,
+    focus: Option<String>,
+}
+
+impl Witness {
+    pub(super) fn into_single(self, balance: Option<i64>, selected: i64) -> Payload {
+        let exhausted_focus_repeat = self.focus.is_some()
+            && self.member.pending_after.is_some_and(|after| after > selected);
+        let RouteContent { line, version, route, prepared, .. } = self.content;
+        Payload {
+            pass: Pass {
+                line,
+                version,
+                route,
+                members: vec![self.member],
+                balances: vec![balance],
+                prepared_digest: None,
+                focus: self.focus,
+                exhausted_focus_repeat,
+            },
+            prepared,
+        }
     }
 }
 
@@ -63,6 +147,19 @@ impl Member {
             && self.pending_after == entry.pending_after
             && self.pending_accepted_at == entry.pending_accepted_at
             && self.obligation == entry.obligation
+    }
+
+    pub(super) fn remains_ready(&self, db: &Connection, day: &Day, focus: Option<&str>) -> Result<bool> {
+        let introductions = day.opening_limit != 0 && !day.opening_paused;
+        Ok(self.game.is_none() && self.pending_after.is_none()
+            && eligible(db, day, &self.card, self.ply, introductions, focus)?.is_some_and(|work| {
+                work.waiting == 0
+                    && work.member.schedule == self.schedule
+                    && work.member.availability == self.availability
+                    && work.member.pending_after.is_none()
+                    && work.member.introduction == self.introduction
+                    && work.member.review_slot == self.review_slot
+            }))
     }
 }
 
@@ -128,7 +225,7 @@ pub(super) async fn prepare_one(
     remaining: &mut usize,
     deadline: Instant,
     quantum: &super::Quantum,
-) -> Result<Option<Pass>> {
+) -> Result<Option<Witness>> {
     ensure!(*remaining >= MAX_ANSWER_BYTES, Preparing);
     let identity = db.query_row(
         "SELECT repertoire_id,color,position_id,CASE WHEN octet_length(answers)<=?2 THEN answers END
@@ -157,9 +254,9 @@ pub(super) async fn prepare_one(
     loop {
         quantum.checkpoint().await;
         ensure!(Instant::now() < deadline, Preparing);
-        let witnesses = crate::opening_catalog::daily_reads::study_routes(
+        let witnesses = daily_reads::study_routes(
             db, &entry.card, &repertoire, &color, focus.and_then(|scope| scope.line.as_deref()),
-            &after, remaining,
+            &after, daily_reads::STUDY_ROUTE_PAGE, remaining,
         )?;
         for row in witnesses.routes {
             quantum.checkpoint().await;
@@ -207,19 +304,33 @@ pub(super) async fn prepare_one(
                     .ok_or(Preparing)?;
                 ensure!(work.waiting == 0 && work.member.matches(entry), Preparing);
                 route.moves.truncate(ply + 1);
-                let witness = Pass {
-                    line: row.line,
-                    version: chess::id(&[&raw]),
-                    route,
-                    members: vec![work.member],
-                    balances: vec![entry.balance],
-                    focus: focus_request,
-                    exhausted_focus_repeat: focus.is_some(),
+                let prepared = match study_content::prepare(
+                    db, &repertoire, &color, &route, remaining, async || {
+                        quantum.checkpoint().await;
+                        ensure!(Instant::now() < deadline, Preparing);
+                        Ok(())
+                    },
+                ).await {
+                    Ok(prepared) if prepared.contains(ply, &entry.card) => prepared,
+                    Ok(_) => continue,
+                    Err(error) if error.is::<crate::catalog::RouteUnavailable>() => continue,
+                    Err(error) => return Err(error),
                 };
-                let reserved = serde_json::to_vec(&witness)?.len() + 24;
-                ensure!(reserved <= MAX_PASS_BYTES, Preparing);
+                let reserved = raw.len() + row.line.len() + entry.card.len() + 512;
                 *remaining = remaining.checked_sub(reserved).ok_or(Preparing)?;
-                return Ok(Some(witness));
+                return Ok(Some(Witness {
+                    member: work.member,
+                    content: RouteContent {
+                        line: row.line,
+                        version: chess::id(&[&raw]),
+                        route,
+                        start_at: row.start_at,
+                        repertoire,
+                        color,
+                        prepared,
+                    },
+                    focus: focus_request,
+                }));
             }
         }
         ensure!(!witnesses.budget_exhausted, Preparing);
@@ -229,51 +340,194 @@ pub(super) async fn prepare_one(
     Ok(None)
 }
 
-/// A group joins already witnessed adjacent entries. Relative order and
-/// the projected balance of each member match issuing those entries singly.
-pub(super) fn attach(
-    entries: &mut [Entry],
-    mut witnesses: std::collections::HashMap<String, Pass>,
-    first_selected: i64,
+/// Explore only routes addressed by this turn's already witnessed candidates.
+/// Every admitted route is compiled once and reused across eligible anchors.
+pub(super) async fn alternate_routes<'a>(
+    db: &Connection,
+    cards: impl Iterator<Item = &'a str>,
+    witnesses: &HashMap<String, Witness>,
     remaining: &mut usize,
-) -> Result<()> {
-    for index in 0..entries.len() {
-        if entries[index].kind != "opening" || entries[index].opening_pass.is_some() {
+    deadline: Instant,
+    quantum: &super::Quantum,
+) -> Result<Vec<RouteContent>> {
+    let mut routes = Vec::new();
+    let mut examined = HashSet::new();
+    let mut probes = ALTERNATE_ROUTES;
+    let mut scopes = HashMap::new();
+    for witness in witnesses.values().filter(|witness| witness.member.pending_after.is_none()) {
+        *scopes.entry((witness.content.repertoire.as_str(), witness.content.color.as_str()))
+            .or_insert(0_usize) += 1;
+    }
+    for card in cards {
+        if probes == 0 || Instant::now() >= deadline {
+            break;
+        }
+        let Some(witness) = witnesses.get(card) else { continue };
+        let content = &witness.content;
+        if scopes.get(&(content.repertoire.as_str(), content.color.as_str())).copied().unwrap_or(0) < 2 {
             continue;
         }
-        let mut pass = witnesses.remove(&entries[index].card).ok_or(Preparing)?;
-        pass.balances[0] = entries[index].balance;
-        let next_selected = first_selected.saturating_add(index as i64);
-        let shortened_repeat = entries[index].pending_after.is_some_and(|after| after > next_selected);
-        pass.exhausted_focus_repeat &= shortened_repeat;
-        let mut bytes = serde_json::to_string(&pass)?;
-        let base = bytes.len();
-        if !shortened_repeat {
-            for (offset, next) in entries[index + 1..].iter().enumerate() {
-                let Some(witness) = witnesses.get(&next.card) else {
-                    break;
-                };
-                let member = &witness.members[0];
-                if witness.line != pass.line || witness.version != pass.version
-                    || member.ply <= pass.members.last().expect("primary witness").ply
-                    || next.pending_after.is_some_and(|after| after > next_selected.saturating_add(offset as i64 + 1))
-                {
-                    break;
-                }
-                pass.members.push(member.clone());
-                pass.balances.push(next.balance);
-                pass.route = witness.route.clone();
-                let grouped = serde_json::to_string(&pass)?;
-                if grouped.len() > MAX_PASS_BYTES || grouped.len().saturating_sub(base) > *remaining {
-                    break;
-                }
-                bytes = grouped;
+        quantum.checkpoint().await;
+        let page = daily_reads::study_routes(
+            db, card, &content.repertoire, &content.color, None, "",
+            probes.min(8), remaining,
+        )?;
+        // A row rejected at the byte limit was still fetched within this
+        // page's SQL LIMIT. Stop rather than probing the remaining cards.
+        probes -= page.routes.len() + usize::from(page.budget_exhausted);
+        if page.budget_exhausted {
+            break;
+        }
+        for row in page.routes {
+            if Instant::now() >= deadline {
+                return Ok(routes);
+            }
+            if row.line == content.line || !examined.insert(row.line.clone()) {
+                continue;
+            }
+            let Some(raw) = row.route else { continue };
+            let Ok(mut route) = serde_json::from_str::<chess::Route>(&raw) else { continue };
+            let Ok(board) = chess::position(&route.fen) else { continue };
+            let first_learner = usize::from(chess::color_name(board.turn()) != content.color);
+            if route.moves.len() % 2 == first_learner {
+                route.moves.pop();
+            }
+            if route.moves.is_empty() || route.moves.len() > chess::MAX_PLIES {
+                continue;
+            }
+            let prepared = study_content::prepare(
+                db, &content.repertoire, &content.color, &route, remaining, async || {
+                    quantum.checkpoint().await;
+                    ensure!(Instant::now() < deadline, Preparing);
+                    Ok(())
+                },
+            ).await;
+            if let Ok(prepared) = prepared {
+                routes.push(RouteContent {
+                    line: row.line,
+                    version: chess::id(&[&raw]),
+                    route,
+                    start_at: row.start_at,
+                    repertoire: content.repertoire.clone(),
+                    color: content.color.clone(),
+                    prepared,
+                });
             }
         }
-        *remaining -= bytes.len().saturating_sub(base);
-        entries[index].opening_pass = Some(bytes);
     }
-    Ok(())
+    Ok(routes)
+}
+
+pub(super) async fn connect(
+    anchor: &str,
+    ready: &HashSet<&str>,
+    witnesses: &HashMap<String, Witness>,
+    alternates: &[RouteContent],
+    limit: usize,
+    deadline: Instant,
+    quantum: &super::Quantum,
+) -> Result<Option<Payload>> {
+    debug_assert!(limit > 1);
+    let anchor_witness = &witnesses[anchor];
+    let scope = &anchor_witness.content;
+    let mut best: Option<(&RouteContent, Vec<Member>)> = None;
+    let mut candidates: Vec<_> = ready.iter().filter_map(|card| witnesses.get(*card))
+        .map(|witness| &witness.content)
+        .chain(alternates)
+        .filter(|other| other.repertoire == scope.repertoire && other.color == scope.color)
+        .collect();
+    candidates.sort_unstable_by(|a, b| {
+        (&a.line, &a.version, a.route.moves.len()).cmp(&(&b.line, &b.version, b.route.moves.len()))
+    });
+    candidates.dedup_by(|a, b| a.line == b.line && a.version == b.version
+        && a.route.moves.len() == b.route.moves.len());
+
+    // The singleton capture already proved authorship for its chosen
+    // occurrence. For other prelude moves, use only a bounded captured route
+    // that authors the same reply at the same exact root and move prefix.
+    let mut authored = HashSet::new();
+    if candidates.iter().any(|route| route.start_at > 0) {
+        for &card in ready {
+            let witness = &witnesses[card];
+            let content = &witness.content;
+            if content.repertoire == scope.repertoire && content.color == scope.color {
+                authored.insert((content.occurrence(witness.member.ply), card));
+            }
+        }
+        for &route in &candidates {
+            quantum.checkpoint().await;
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            for (ply, card) in route.prepared.authored_occurrences() {
+                if ply >= route.start_at && ready.contains(card) {
+                    authored.insert((route.occurrence(ply), card));
+                }
+            }
+        }
+    }
+
+    for route in candidates {
+        quantum.checkpoint().await;
+        if Instant::now() >= deadline {
+            break;
+        }
+        let mut seen = HashSet::new();
+        let mut members = Vec::new();
+        for (ply, card) in route.prepared.authored_occurrences() {
+            if !ready.contains(card) || seen.contains(card) {
+                continue;
+            }
+            quantum.checkpoint().await;
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            if ply < route.start_at && !authored.contains(&(route.occurrence(ply), card)) {
+                continue;
+            }
+            let mut member = witnesses[card].member.clone();
+            member.ply = ply;
+            seen.insert(card);
+            members.push(member);
+        }
+        let Some(anchor_index) = members.iter().position(|member| member.card == anchor)
+        else { continue };
+        if members.len() < 2 {
+            continue;
+        }
+        // Members already follow authored order. Keep the earliest ones and,
+        // if required, use the final slot for the anchor beyond that prefix.
+        if anchor_index >= limit {
+            members.swap(limit - 1, anchor_index);
+        }
+        members.truncate(limit);
+        let last = members.last().expect("nonempty group").ply;
+        if best.as_ref().is_none_or(|(other, assigned)| {
+            (std::cmp::Reverse(members.len()), last, &route.line)
+                < (std::cmp::Reverse(assigned.len()), assigned.last().expect("nonempty group").ply, &other.line)
+        }) {
+            best = Some((route, members));
+        }
+    }
+    let Some((content, members)) = best else { return Ok(None) };
+    let through = members.last().expect("nonempty group").ply;
+    let mut route = content.route.clone();
+    route.moves.truncate(through + 1);
+    let mut prepared = content.prepared.clone();
+    prepared.retain_through(through)?;
+    Ok(Some(Payload {
+        pass: Pass {
+            line: content.line.clone(),
+            version: content.version.clone(),
+            route,
+            balances: vec![None; members.len()],
+            members,
+            prepared_digest: None,
+            focus: anchor_witness.focus.clone(),
+            exhausted_focus_repeat: false,
+        },
+        prepared,
+    }))
 }
 
 async fn legal_alternatives(
@@ -304,6 +558,134 @@ mod tests {
     use anyhow::Context;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use serde_json::json;
+    use std::{cell::Cell, time::Duration};
+
+    #[test]
+    fn alternate_routes_stop_after_first_unadmitted_probe() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db = crate::db::Database::init(&directory.path().join("alternate-budget.sqlite3"))?;
+        let route = chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main;
+        let repertoire = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Two witnessed moves".into(),
+                color: "white".into(),
+                route: route.clone(),
+                start_at: 0,
+            },
+            None,
+        )?;
+        let (line, raw): (String, String) = db.query_row(
+            "SELECT id,route FROM active_opening_routes WHERE repertoire_id=?1",
+            [&repertoire],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let prepared = study_content::prepare_test(&db, &repertoire, "white", &route)?;
+        let content = RouteContent {
+            line,
+            version: chess::id(&[&raw]),
+            route,
+            start_at: 0,
+            repertoire,
+            color: "white".into(),
+            prepared,
+        };
+        let witnesses: HashMap<_, _> = content
+            .prepared
+            .authored_occurrences()
+            .map(|(ply, card)| {
+                (
+                    card.to_owned(),
+                    Witness {
+                        member: Member {
+                            ply,
+                            card: card.to_owned(),
+                            schedule: 0,
+                            availability: 0,
+                            pending_after: None,
+                            pending_accepted_at: None,
+                            obligation: None,
+                            introduction: false,
+                            review_slot: true,
+                            game: None,
+                        },
+                        content: content.clone(),
+                        focus: None,
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(witnesses.len(), 2);
+        let addressed = Cell::new(0);
+        let cards = witnesses
+            .keys()
+            .map(String::as_str)
+            .inspect(|_| addressed.set(addressed.get() + 1));
+        let mut remaining = 0;
+        let quantum = super::super::Quantum::default();
+        let alternates = crate::daily_plan::complete_inline(alternate_routes(
+            &db,
+            cards,
+            &witnesses,
+            &mut remaining,
+            Instant::now() + Duration::from_secs(3),
+            &quantum,
+        ))?;
+        assert!(alternates.is_empty());
+        assert_eq!(
+            addressed.get(),
+            1,
+            "the first budget failure must stop further probes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ready_group_keeps_late_anchor_on_shortest_prefix() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("shortest-prefix.sqlite3"))?;
+        crate::catalog::save_opening(
+            &db,
+            &crate::catalog::OpeningInput {
+                name: "Italian".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn(
+                    "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 Nf6 5. d4 exd4 6. b4 *",
+                )?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let now = chrono::Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO learning
+             SELECT id,5,3,?1,CASE WHEN answers=json_array('c2c3') THEN ?2 ELSE ?1 END
+             FROM active_cards WHERE kind='opening'",
+            (now - 172_800, now + 172_800),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let day = daily_store::day_at(now)?;
+        db.execute("UPDATE daily_due SET ordinal=ordinal+100 WHERE kind='opening'", [])?;
+        assert_eq!(db.execute(
+            "UPDATE daily_due SET ordinal=0
+             WHERE day=?1 AND generation=(SELECT due_head FROM daily_day WHERE day=?1)
+               AND card_id=(SELECT id FROM active_cards WHERE answers=json_array('d2d4'))",
+            [&day],
+        )?, 1);
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        daily_store::order::prepare_test(&mut db, now)?;
+
+        let entry = daily_store::order::head(&db, &day)?.context("ready anchor pass")?;
+        let pass: Pass = serde_json::from_str(entry.opening_pass.as_deref().context("opening pass")?)?;
+        let plies: Vec<_> = pass.members.iter().map(|member| member.ply).collect();
+        assert_eq!(plies, [0, 2, 4, 8]);
+        assert_eq!(pass.route.moves.len(), 9);
+        let issued = review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?
+            .context("issued shortest pass")?;
+        assert_eq!(serde_json::to_value(issued)?["opening"]["prompts"], 5);
+        Ok(())
+    }
 
     #[test]
     fn planner_prerequisites_are_metered_and_recover_on_the_same_slot() -> Result<()> {

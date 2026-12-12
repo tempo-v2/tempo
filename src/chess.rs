@@ -156,6 +156,14 @@ pub fn position_id(board: &Chess) -> String {
     id(&["standard-position-v1", position_key(&fen(board))])
 }
 
+pub(crate) fn opening_prefix_root(board: &Chess) -> String {
+    id(&["opening-study-prefix-v1", &position_id(board)])
+}
+
+pub(crate) fn extend_opening_prefix(prefix: &str, movement: &str) -> String {
+    id(&["opening-study-prefix-move-v1", prefix, movement])
+}
+
 pub fn uci(m: Move) -> String {
     UciMove::from_move(m, MODE).to_string()
 }

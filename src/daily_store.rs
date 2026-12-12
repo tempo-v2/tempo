@@ -3093,7 +3093,7 @@ mod tests {
             (Lane::Due, false, "queue_pending") => &["accepted_at", "availability", "available_after", "card_id", "kind", "obligation", "opening_focus"],
             (Lane::Due, false, "queue_state") => &["last_kind", "selected", "singleton"],
             (Lane::Due, false, "study_card_holds") => &["card", "until_day"],
-            (Lane::Due, false, "study_order_state") => &["revision", "singleton"],
+            (Lane::Due, false, "study_order_state") => &["authored_prefix_ready", "basis", "cursor", "day", "grouped_ready", "head", "revision", "singleton", "size"],
             // Due stages addressed Queue rows and checks current Catalog existence and holds.
             (Lane::Due, true, "active_cards") => &["id"],
             (Lane::Due, true, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
@@ -3179,6 +3179,9 @@ mod tests {
             (Lane::Order, false, "queue_state") => &["last_kind", "selected", "singleton"],
             (Lane::Order, false, "study_card_holds") => &["card", "until_day"],
             (Lane::Order, false, "study_order_state") => &["authored_prefix_ready", "basis", "complete", "cursor", "day", "grouped_ready", "head", "opening_unavailable", "revision", "singleton", "size"],
+            // Compatible refills reuse up to three exact published suffix rows.
+            (Lane::Due | Lane::Order, false, "queue_opening_pass") => &["cursor", "day", "opening_prepared", "plan", "singleton"],
+            (Lane::Due | Lane::Order, false, "study_order_entry") => &["affects_kind_order", "availability", "balance", "card", "generation", "kind", "obligation", "opening_pass", "opening_prepared", "ordinal", "pending_accepted_at", "pending_after", "schedule"],
             (Lane::Order, false, "study_order_witness_progress") => &["generation", "singleton"],
             (Lane::Order, true, "daily_clock") => &["authoring", "current_day", "singleton"],
             (Lane::Order, true, "queue_issued") => &["work"],
@@ -3291,7 +3294,8 @@ mod tests {
                 // its replacement together with the order.
                 let published_content = matches!(
                     (lane, writer, column_name),
-                    (Lane::Openings | Lane::AddNew, false, "answers") | (Lane::Order | Lane::Due | Lane::GameOpening, false, "fen")
+                    (Lane::Openings | Lane::AddNew | Lane::Order | Lane::Due | Lane::GameOpening, false, "answers")
+                        | (Lane::Order | Lane::Due | Lane::GameOpening, false, "fen")
                 );
                 (!restricted_card_read
                     || published_content

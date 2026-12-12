@@ -13,6 +13,7 @@ pub(crate) struct MissRoute {
 }
 
 pub(crate) mod daily_reads;
+pub(crate) mod study_content;
 
 pub(crate) fn head(db: &Connection, repertoire: &str, color: &str) -> Result<i64> {
     Ok(db.query_row(

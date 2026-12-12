@@ -369,8 +369,8 @@ fn next_with_source(
                 let content = opening_line::PassContent {
                     line: pass.line,
                     version: pass.version,
-                    route: pass.route,
                     targets: pass.targets,
+                    prepared: pass.prepared,
                 };
                 match opening_line::start_pass(&tx, &target.card, target.work, now, Some(content)) {
                     Ok(view) => Some(view),
@@ -379,6 +379,10 @@ fn next_with_source(
                         if grouped && singleton.is_none() {
                             singleton = Some(target.card);
                             continue;
+                        }
+                        if queue_store::recover_opening_lease(&tx, target.work, now)? {
+                            tx.commit()?;
+                            return Err(Preparing.into());
                         }
                         match queue_store::defer_opening_head(&tx, &target.card, now)? {
                             queue_store::DeferredHead::RetrySelection => continue,
@@ -408,6 +412,10 @@ fn next_with_source(
         return Ok(view);
     }
 }
+
+#[cfg(test)]
+#[path = "review/prepared_opening_tests.rs"]
+mod prepared_opening_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2808,7 +2816,19 @@ mod tests {
                 .opening_pass
                 .unwrap(),
         )?;
-        legacy["members"][1]["pending_after"] = json!(2);
+        // The current planner leaves retries independent. Construct the old
+        // grouped record from the two exact retained singleton identities.
+        let old_second: String = db.query_row(
+            "SELECT e.opening_pass FROM study_order_state s JOIN study_order_entry e
+             ON e.generation=s.head AND e.ordinal=1",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut old_second: Value = serde_json::from_str(&old_second)?;
+        old_second["members"][0]["pending_after"] = json!(2);
+        legacy["route"] = old_second["route"].take();
+        legacy["members"].as_array_mut().unwrap().push(old_second["members"][0].take());
+        legacy["balances"].as_array_mut().unwrap().push(Value::Null);
         db.execute(
             "UPDATE queue_pending SET available_after=2 WHERE accepted_at=?1",
             [now],
@@ -3251,9 +3271,12 @@ mod tests {
         daily_store::order::prepare_test(&mut db, now)?;
         assert_eq!(
             db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM json_each(c.answers) WHERE value=?1) FROM study_order_state s
-             JOIN study_order_entry e ON (e.generation,e.ordinal)=(s.head,s.cursor)
-             JOIN cards c ON c.id=e.card",
+                "SELECT EXISTS(
+                   SELECT 1 FROM json_each(e.opening_pass,'$.members') member
+                   JOIN cards c ON c.id=json_extract(member.value,'$.card')
+                   JOIN json_each(c.answers) reply ON reply.value=?1
+                 ) FROM study_order_state s
+                 JOIN study_order_entry e ON (e.generation,e.ordinal)=(s.head,s.cursor)",
                 [anchor],
                 |r| r.get::<_, bool>(0)
             )?,
