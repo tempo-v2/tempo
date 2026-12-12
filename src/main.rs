@@ -5657,7 +5657,7 @@ mod preview_tests {
             json!({
                 "dataset": command["dataset"],
                 "request": "00000000-0000-4000-8000-000000000013",
-                "input": {"pgn":"1. e4 e5 *","first_move_is_setup":false}
+                "input": command["input"]
             }),
         )
         .await?;
@@ -5742,14 +5742,6 @@ mod preview_tests {
             clock_conflict.json::<Value>().await?["code"],
             "capture_identity_conflict"
         );
-        app.test_writer()
-            .submit(true, |db| {
-                daily_store::prepare_test_day(db, chrono::Utc::now().timestamp())?;
-                db.authorizer(Some(deny_import_provenance));
-                Ok(())
-            })?
-            .wait()
-            .await?;
         engine_behavior.store(5, SeqCst);
         let audit = tactic_import::audit_route(
             &chess::Route {
@@ -5763,10 +5755,49 @@ mod preview_tests {
         assert_eq!(audit["verdict"], "unavailable");
         assert!(audit["evidence"][0].is_object(), "{audit}");
         assert!(audit["evidence"][1].is_null(), "{audit}");
-        engine_behavior.store(0, SeqCst);
 
+        let mut confirmed = command.clone();
+        confirmed["request"] = json!("00000000-0000-4000-8000-000000000015");
+        confirmed["input"]["first_move_is_setup"] = json!(true);
+        let calls_before_confirmed = engine_calls.load(SeqCst);
+        // Mode 5 rejects every paired request while this solver's roots are available.
+        let response = post("tactics/capture", confirmed.clone()).await?;
+        let status = response.status();
+        let confirmed_reply: Value = response.json().await?;
+        assert_eq!(status, StatusCode::OK, "{confirmed_reply}");
+        assert_eq!(confirmed_reply["id"], id);
+        assert_eq!(engine_calls.load(SeqCst), calls_before_confirmed + 1);
+        let decision: String = read.query_row(
+            "SELECT decision FROM tactic_import_provenance WHERE json_extract(decision, '$.capture_request')=?1",
+            [confirmed["request"].as_str().unwrap()],
+            |row| row.get(0),
+        )?;
+        let decision: Value = serde_json::from_str(&decision)?;
+        assert_eq!(decision["explicit_setup"], true);
+        assert!(decision["evidence"][0].is_null());
+        assert!(decision["evidence"][1].is_object());
+
+        app.test_writer()
+            .submit(true, |db| {
+                daily_store::prepare_test_day(db, chrono::Utc::now().timestamp())?;
+                db.authorizer(Some(deny_import_provenance));
+                Ok(())
+            })?
+            .wait()
+            .await?;
         let calls_after_save = engine_calls.load(SeqCst);
         engine.abort(); // The companion is absent when the accepted delivery is replayed.
+        let data_version = || read.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
+        let version_before_replay = data_version()?;
+        let confirmed_replay = post("tactics/capture", confirmed)
+            .await?
+            .error_for_status()?
+            .json::<Value>()
+            .await?;
+        assert_eq!(confirmed_replay, confirmed_reply);
+        assert_eq!(engine_calls.load(SeqCst), calls_after_save);
+        assert_eq!(data_version()?, version_before_replay);
+
         let captured = post(
             "study/next",
             json!({"after":attempt["attempt"],"dataset":attempt["dataset"]}),
@@ -5810,7 +5841,7 @@ mod preview_tests {
         assert_eq!(
             read.query_row("SELECT count(*) FROM tactic_capture_receipts", [], |r| r
                 .get::<_, i64>(0))?,
-            2
+            3
         );
         let oversized = json!({
             "dataset": command["dataset"], "request": command["request"],

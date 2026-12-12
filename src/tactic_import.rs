@@ -839,6 +839,12 @@ impl Parsed {
             {
                 false
             }
+            Some(setup) if near(setup) => {
+                return Err(Rejection::new(
+                    Verdict::Inconclusive,
+                    "Set Puzzle start in Import options to confirm which side solves, then save again.",
+                ));
+            }
             _ => {
                 return Err(Rejection::new(
                     Verdict::Inconclusive,
@@ -854,29 +860,48 @@ impl Parsed {
         endpoint: Option<&opening_engine::Endpoint>,
         deadline: Instant,
     ) -> Result<Verification, Rejection> {
-        self.validate_selected()?;
-        let evidence = self.collect_evidence(endpoint, deadline).await?;
-        self.decide(evidence)
+        self.check_with_engine(
+            |fen| opening_engine::quick_roots(endpoint, fen, deadline),
+            |fens| opening_engine::quick_root_pair(endpoint, fens, deadline),
+        )
+        .await
     }
 
-    async fn collect_evidence(
+    async fn check_with_engine<RootReply, PairReply>(
         &self,
-        endpoint: Option<&opening_engine::Endpoint>,
-        deadline: Instant,
-    ) -> Result<[Option<Coverage>; 2], Rejection> {
-        if let Some(second) = &self.h1 {
-            let pair = [self.h0.route.fen.clone(), second.route.fen.clone()];
-            let [first, last] = opening_engine::quick_root_pair(endpoint, pair, deadline)
-                .await
-                .map_err(verification_failure)?;
-            return Ok([
+        roots: impl Fn(String) -> RootReply,
+        pair: impl Fn([String; 2]) -> PairReply,
+    ) -> Result<Verification, Rejection>
+    where
+        RootReply: Future<Output = wire::QuickRootsReply>,
+        PairReply: Future<Output = Result<[wire::QuickRootsReply; 2], wire::QuickRootsReply>>,
+    {
+        self.validate_selected()?;
+        let evidence = if let Some(setup) = self.explicit_setup {
+            let start = self.candidate(setup).expect("validated explicit start");
+            let selected = coverage(start, roots(start.route.fen.clone()).await)?;
+            let mut evidence = [None, None];
+            // Only a decisive loss on the main move can support an alternate proposal.
+            if matches!(quality(start, &selected, false), Quality::DecisiveLoss)
+                && let Some(other) = self.candidate(!setup).filter(|other| !other.solver_mated)
+            {
+                evidence[usize::from(!setup)] =
+                    Some(coverage(other, roots(other.route.fen.clone()).await)?);
+            }
+            evidence[usize::from(setup)] = Some(selected);
+            evidence
+        } else if let Some(second) = &self.h1 {
+            let fens = [self.h0.route.fen.clone(), second.route.fen.clone()];
+            let [first, last] = pair(fens).await.map_err(verification_failure)?;
+            [
                 Some(coverage(&self.h0, first)?),
                 Some(coverage(second, last)?),
-            ]);
-        }
-        let first =
-            opening_engine::quick_roots(endpoint, self.h0.route.fen.clone(), deadline).await;
-        Ok([Some(coverage(&self.h0, first)?), None])
+            ]
+        } else {
+            let first = roots(self.h0.route.fen.clone()).await;
+            [Some(coverage(&self.h0, first)?), None]
+        };
+        self.decide(evidence)
     }
 
     pub(crate) fn prepared_before(
@@ -1191,7 +1216,10 @@ mod tests {
         Ok(())
     }
 
-    fn complete(start: &Interpretation, white: impl Fn(&str) -> i32) -> Result<Coverage> {
+    fn exact_reply(
+        start: &Interpretation,
+        white: impl Fn(&str) -> i32,
+    ) -> Result<wire::QuickRootsReply> {
         let board = chess::position(&start.route.fen)?;
         let lines = chess::legal(&board)
             .into_iter()
@@ -1202,14 +1230,15 @@ mod tests {
                 wire::Root { first_move, score }
             })
             .collect();
-        Ok(coverage(
-            start,
-            wire::QuickRootsReply::Evaluated {
-                engine: "Stockfish fixture".into(),
-                depth: 9,
-                lines,
-            },
-        )?)
+        Ok(wire::QuickRootsReply::Evaluated {
+            engine: "Stockfish fixture".into(),
+            depth: 9,
+            lines,
+        })
+    }
+
+    fn complete(start: &Interpretation, white: impl Fn(&str) -> i32) -> Result<Coverage> {
+        Ok(coverage(start, exact_reply(start, white)?)?)
     }
 
     #[test]
@@ -1287,6 +1316,131 @@ mod tests {
         ));
         let explicit = parse(input(pgn, Some(false)), false)?;
         assert!(!explicit.decide(alternatives()?)?.setup);
+        Ok(())
+    }
+
+    const FORK_WITH_FINAL_REPLY: &str = r#"[FEN "8/1P3ppk/4p2p/P2p4/1q3P2/4QKP1/2r2P1P/5R2 b - - 0 1"]
+[Link "https://www.chess.com/puzzles/problem/3156182"]
+
+1... Qxb7 2. Qd3+ f5 3. Qxc2 d4+ 4. Ke2 Qb5+ 5. Qd3 *"#;
+
+    #[tokio::test]
+    async fn confirmed_fork_uses_selected_evidence_when_automatic_needs_both_starts() -> Result<()> {
+        use std::{cell::Cell, future::ready};
+
+        let mut automatic = input(FORK_WITH_FINAL_REPLY, None);
+        automatic.setup_default = Some(SetupDefault::MainLineParity);
+        let inferred = parse(automatic, false)?;
+        let white = inferred.candidate(true).unwrap();
+        let black = &inferred.h0;
+        let selected = || exact_reply(white, |root| if root == "e3d3" { 283 } else { 0 }).unwrap();
+        let no_single = |_| -> std::future::Ready<_> { panic!("automatic needs both positions") };
+        let rejection = inferred
+            .check_with_engine(no_single, |fens| {
+                assert_eq!(fens, [black.route.fen.clone(), white.route.fen.clone()]);
+                let alternate = exact_reply(black, |root| match root {
+                    "c2c3" => -10,
+                    "b4b7" => 249,
+                    _ => 100,
+                })
+                .unwrap();
+                ready(Ok([alternate, selected()]))
+            })
+            .await
+            .err()
+            .context("Expected inconclusive automatic verification")?;
+        assert_eq!(rejection.verdict, Verdict::Inconclusive);
+        assert!(rejection.reason.contains("Set Puzzle start in Import options"));
+
+        let paired_unavailable = |_| ready(Err(wire::QuickRootsReply::Unavailable {}));
+        let blocked = inferred.check_with_engine(no_single, paired_unavailable).await;
+        assert!(matches!(
+            blocked,
+            Err(Rejection { verdict: Verdict::Unavailable, .. })
+        ));
+
+        let confirmed = parse(input(FORK_WITH_FINAL_REPLY, Some(true)), false)?;
+        let calls = Cell::new(0);
+        let verified = confirmed
+            .check_with_engine(
+                |fen| {
+                    assert_eq!(fen, white.route.fen);
+                    calls.set(calls.get() + 1);
+                    ready(selected())
+                },
+                paired_unavailable,
+            )
+            .await?;
+        assert_eq!(calls.get(), 1);
+        let prepared = confirmed.prepared_before(verified, None, &|| false)?;
+        let decision: Value = serde_json::from_str(&prepared.decision)?;
+        assert_eq!(decision["start"]["solver"], "white");
+        assert_eq!(decision["start"]["move_uci"], "e3d3");
+        assert_eq!(decision["applied_setup"], 1);
+        assert!(decision["evidence"][0].is_null());
+        assert!(decision["evidence"][1].is_object());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn confirmed_start_only_compares_an_alternate_after_a_decisive_main_loss() -> Result<()> {
+        use std::{cell::Cell, future::ready};
+
+        let parsed = parse(input(FORK_WITH_FINAL_REPLY, Some(false)), false)?;
+        let calls = Cell::new(0);
+        let no_pair = |_| -> std::future::Ready<_> { panic!("confirmed starts request positions separately") };
+        let rejected = parsed
+            .check_with_engine(
+                |fen| {
+                    let step = calls.get();
+                    calls.set(step + 1);
+                    assert!(step < 2);
+                    let start = parsed.candidate(step == 1).unwrap();
+                    assert_eq!(fen, start.route.fen);
+                    ready(exact_reply(start, |root| {
+                        if root == "b4b7" { 400 } else { 0 }
+                    }).unwrap())
+                },
+                no_pair,
+            )
+            .await
+            .err()
+            .context("Expected a suggestion that needs a new confirmation")?;
+        assert_eq!(calls.get(), 2);
+        assert_eq!(rejected.verdict, Verdict::SetupMismatch);
+        assert_eq!(rejected.current.unwrap().move_uci, "b4b7");
+        assert_eq!(rejected.proposed.unwrap().move_uci, "e3d3");
+
+        let with_branch = parse(input("1. e4 (1. d4) e5 *", Some(false)), false)?;
+        let declined = with_branch
+            .check_with_engine(
+                |fen| {
+                    assert_eq!(fen, with_branch.h0.route.fen);
+                    ready(exact_reply(&with_branch.h0, |root| {
+                        if root == "d2d4" { -400 } else { 0 }
+                    }).unwrap())
+                },
+                no_pair,
+            )
+            .await;
+        assert!(matches!(
+            declined,
+            Err(Rejection { verdict: Verdict::Inconclusive, .. })
+        ));
+
+        let incomplete = with_branch
+            .check_with_engine(
+                |fen| {
+                    assert_eq!(fen, with_branch.h0.route.fen);
+                    ready(wire::QuickRootsReply::Incomplete {})
+                },
+                no_pair,
+            )
+            .await;
+        assert!(matches!(
+            incomplete,
+            Err(Rejection { verdict: Verdict::Inconclusive, .. })
+        ));
         Ok(())
     }
 

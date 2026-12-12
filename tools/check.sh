@@ -27,6 +27,9 @@ case "${1:-develop}" in
     check_boundary move_glyph_batch::tests::schema_74_adds_glyphs_without_refencing_study_order
     check_boundary move_glyph_batch::tests::schema_75_adds_glyphs_and_preserves_focused_study
     check_boundary preview_tests::authored_pgn_import_normalizes_then_uses_the_existing_study_card
+    check_boundary tactic_import::tests::confirmed_fork_uses_selected_evidence_when_automatic_needs_both_starts
+    check_boundary tactic_import::tests::confirmed_start_only_compares_an_alternate_after_a_decisive_main_loss
+    check_boundary opening_engine::tests::contradictory_status_rejects_a_valid_root_pair
     check_boundary preview_tests::preparation_slots_keep_preview_staging_and_commands_independent
     check_boundary preview_tests::shutdown_retains_database_lock_until_detached_gap_preparation_exits
     check_boundary preview_tests::shutdown_retains_database_lock_until_detached_coverage_child_is_reaped
