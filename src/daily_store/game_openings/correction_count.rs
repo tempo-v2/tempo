@@ -18,6 +18,7 @@ const BYTES: usize = 1024 * 1024;
 const WITNESS_BYTES: usize = 65536;
 const TURN: Duration = Duration::from_millis(500);
 const WRITE: Duration = Duration::from_millis(25);
+const CAPTURE: Duration = TURN.saturating_sub(WRITE.saturating_mul(2));
 const RETRY_SECONDS: i64 = 60;
 const DEFERRED: &str = "null";
 
@@ -85,6 +86,12 @@ pub(crate) fn read(db: &Connection, now: i64) -> Result<Summary> {
             break;
         }
         inspected += 1;
+        // A matching active lease is already issued. Authoring evidence is
+        // only required to decide whether an unissued goal can be selected.
+        if row.get::<_, bool>(2)? {
+            count += 1;
+            continue;
+        }
         let goal: i64 = row.get(0)?;
         let fact = witness.query_row((goal, revision, remaining_bytes), |r| {
             Ok((r.get::<_, bool>(0)?, r.get::<_, Option<String>>(1)?))
@@ -112,9 +119,7 @@ pub(crate) fn read(db: &Connection, now: i64) -> Result<Summary> {
             break;
         };
         remaining_addresses = left;
-        // The exact active Game lease already has work in progress. Other
-        // leases and retry spacing can postpone a turn without removing it.
-        if row.get::<_, bool>(2)? || available(&mut reply_state, &day, paused, &replies)? {
+        if available(&mut reply_state, &day, paused, &replies)? {
             count += 1;
         }
     }
@@ -214,7 +219,13 @@ impl Page {
     }
 }
 
-async fn capture(db: &Connection, mut cursor: Cursor, deadline: Instant, quantum: &Quantum) -> Result<Page> {
+async fn capture(
+    db: &Connection,
+    mut cursor: Cursor,
+    deadline: Instant,
+    stop: Option<&Receiver<bool>>,
+    quantum: &Quantum,
+) -> Result<Page> {
     let now = Utc::now().timestamp();
     let revision = authoring(db)?;
     if cursor.authoring != Some(revision) {
@@ -238,6 +249,10 @@ async fn capture(db: &Connection, mut cursor: Cursor, deadline: Instant, quantum
     let mut checked = 0;
     loop {
         quantum.checkpoint().await;
+        ensure!(!stop.is_some_and(|stop| *stop.borrow()), crate::writer::Unavailable);
+        if Instant::now() >= deadline {
+            break;
+        }
         let row = match rows.next() {
             Ok(Some(row)) => row,
             Ok(None) => {
@@ -252,9 +267,6 @@ async fn capture(db: &Connection, mut cursor: Cursor, deadline: Instant, quantum
             Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) => break,
             Err(error) => return Err(error.into()),
         };
-        if Instant::now() >= deadline {
-            break;
-        }
         let id = row.get(0)?;
         checked += 1;
         if !row.get::<_, bool>(5)? {
@@ -269,11 +281,12 @@ async fn capture(db: &Connection, mut cursor: Cursor, deadline: Instant, quantum
                 }
                 proof
             };
-            let replies = match facts.await {
+            let facts = facts.await;
+            ensure!(!stop.is_some_and(|stop| *stop.borrow()), crate::writer::Unavailable);
+            let replies = match facts {
                 Ok(replies) => replies,
                 Err(error) if error.is::<catalog::RouteUnavailable>() => None,
-                Err(error) if error.is::<PrefixDeferred>() => Some(DEFERRED.to_owned()),
-                Err(error) if resumable(&error) => break,
+                Err(error) if error.is::<PrefixDeferred>() || resumable(&error) => Some(DEFERRED.to_owned()),
                 Err(error) => return Err(error),
             };
             page.routes.push((id, replies));
@@ -291,6 +304,8 @@ async fn route_replies(
     quantum: &Quantum,
     progress: &mut PrefixProgress,
 ) -> Result<Option<String>> {
+    #[cfg(test)]
+    ensure!(!super::EXPIRE_GOAL.with(|expired| expired.get() == goal.id), Preparing);
     let Some(authored) = goal.published_route(db, None, remaining)? else {
         return Ok(None);
     };
@@ -341,27 +356,35 @@ pub(in crate::daily_store) async fn turn(
     cursor: &Cell<Cursor>,
     quantum: &Quantum,
 ) -> Result<bool> {
-    let deadline = Instant::now() + TURN;
-    let db = super::super::capture_before(path, deadline, Some(stop))?;
-    quantum.limit_sql(&db, deadline, Some(stop));
+    let start = Instant::now();
+    let deadline = start + TURN;
+    let capture_deadline = start + CAPTURE;
+    let db = super::super::capture_before(path, capture_deadline, Some(stop))?;
+    quantum.limit_sql(&db, capture_deadline, Some(stop));
     let snapshot = db.unchecked_transaction()?;
-    let page = capture(&snapshot, cursor.get(), deadline, quantum).await?;
+    let page = capture(&snapshot, cursor.get(), capture_deadline, Some(stop), quantum).await?;
     snapshot.commit()?;
+    ensure!(!*stop.borrow(), crate::writer::Unavailable);
     let next = page.cursor;
     if page.routes.is_empty() && page.reclaim.is_empty() {
         cursor.set(next);
         return Ok(false);
     }
+    let deferred_goal = page.routes.iter().any(|(_, replies)| replies.as_deref() == Some(DEFERRED));
     let publish = move |db: &mut Connection| {
         crate::writer::bounded_transaction(db, deadline.min(Instant::now() + WRITE), |tx| page.publish(tx))
     };
     #[cfg(test)]
     let publish = super::super::tests::guard_scheduler_write(publish);
-    let published = writer.optional_until(deadline, publish).await?;
-    if published {
+    let published = writer.optional_until(deadline, publish).await;
+    if matches!(&published, Ok(true)) {
         cursor.set(next);
+    } else if deferred_goal && !*stop.borrow() {
+        // Publication is optional. If admission fails, keep traversing past
+        // the timed-out goal and retry missing evidence on the next sweep.
+        cursor.set(Cursor { reclaim_after: cursor.get().reclaim_after, ..next });
     }
-    Ok(published)
+    published
 }
 
 #[cfg(test)]
@@ -372,7 +395,7 @@ pub(crate) fn prepare_test(db: &mut Connection) -> Result<()> {
 #[cfg(test)]
 pub(in crate::daily_store) fn prepare_test_with(db: &mut Connection, quantum: &Quantum) -> Result<()> {
     let page = crate::daily_plan::complete_inline(capture(
-        db, Cursor::default(), Instant::now() + TURN, quantum,
+        db, Cursor::default(), Instant::now() + CAPTURE, None, quantum,
     ))?;
     let tx = db.transaction()?;
     ensure!(page.publish(&tx)?);

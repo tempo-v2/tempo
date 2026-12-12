@@ -8554,17 +8554,32 @@ mod tests {
             [], |row| row.get(0),
         )?;
         let direct_epoch = crate::opening_catalog::reply_epoch(&deferred, &direct_card)?.context("Direct reply")?;
-        game_openings::accept(&deferred, &direct_card, direct_epoch, &crate::opening_catalog::MissRoute {
+        let (direct, _) = game_openings::accept(&deferred, &direct_card, direct_epoch, &crate::opening_catalog::MissRoute {
             line: direct_line,
             root: route.root.clone(),
             moves: vec!["d2d4".into()],
         })?;
         while !queue_store::seed_batch(&mut deferred)? {}
         prepare_required_test_day(&mut deferred, now)?;
+        use game_openings::correction_count::{self, Availability};
+        let prior_expiry = game_openings::EXPIRE_GOAL.with(|expired| expired.replace(deep));
+        let expired_first: Result<()> = (|| {
+            for _ in 0..2 {
+                deferred.execute("DELETE FROM opening_correction_route WHERE goal=?1", [direct])?;
+                correction_count::prepare_test_with(&mut deferred, &Quantum::default())?;
+                assert_eq!(correction_count::read(&deferred, now)?.availability, Availability::Limited { at_least: 1 },
+                    "a whole-goal timeout cannot hide a later eligible correction");
+                deferred.execute("UPDATE opening_correction_route SET retry_after=1 WHERE goal=?1", [deep])?;
+            }
+            Ok(())
+        })();
+        game_openings::EXPIRE_GOAL.with(|expired| expired.set(prior_expiry));
+        expired_first?;
+        deferred.execute("DELETE FROM opening_correction_route", [])?;
+
         let original_pages = game_openings::PREFIX_TEST_PAGES.with(|limit| limit.replace(1));
         let quantum = Quantum::default();
         let slow_first: Result<()> = (|| {
-            use game_openings::correction_count::{self, Availability};
             for _ in 0..2 {
                 correction_count::prepare_test_with(&mut deferred, &quantum)?;
                 assert_eq!(correction_count::read(&deferred, now)?.availability, Availability::Limited { at_least: 1 });

@@ -1121,6 +1121,9 @@ mod tests {
         imported_game(&db, now, "Bb5")?;
         recover_forward(&path)?;
         let receipts = db.query_row("SELECT receipt FROM opening_miss_receipts", [], |r| r.get::<_, String>(0))?;
+        daily_store::prepare_test_day(&mut db, now)?;
+        let retained = next_opening(&mut db, now)?;
+        assert_eq!(retained["opening"]["guide"], "e2e4");
         drop(db);
         db::Database::migrate_games(&path)?;
         let mut db = db::Database::init(&path)?;
@@ -1158,10 +1161,19 @@ mod tests {
             Ok(crate::queue_store::opening_correction_count(&tx, now)?.availability)
         };
 
+        assert_eq!(db.query_row("SELECT count(*) FROM opening_correction_route", [], |r| r.get::<_, usize>(0))?, 0);
+        assert_eq!(read()?, Availability::Exact { count: 1 }, "the migrated lease supplies its own evidence");
+        correction_count::prepare_test(&mut db)?;
+        db.execute("UPDATE opening_catalog_reply SET quarantined=1 WHERE card=?1", [&cards[2]])?;
+        assert_eq!(read()?, Availability::Exact { count: 1 }, "stale authoring evidence cannot hide issued work");
+        correction_count::prepare_test(&mut db)?;
+        assert_eq!(read()?, Availability::Exact { count: 1 }, "an invalid current route cannot hide issued work");
+        study_command(&mut db, now, &retained, json!({"kind":"leave"}))?;
+        assert_eq!(read()?, Availability::Exact { count: 0 }, "unissued work needs a valid current route");
+        db.execute("UPDATE opening_catalog_reply SET quarantined=0 WHERE card=?1", [&cards[2]])?;
         assert_eq!(read()?, Availability::Updating);
         correction_count::prepare_test(&mut db)?;
-        assert_eq!(read()?, Availability::Exact { count: 1 }, "no order has been prepared");
-        assert_eq!(db.query_row("SELECT count(*) FROM study_order_entry", [], |r| r.get::<_, usize>(0))?, 0);
+        assert_eq!(read()?, Availability::Exact { count: 1 });
         db.execute(
             "WITH RECURSIVE shadow(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM shadow WHERE n<10000)
              INSERT INTO study_order_entry(generation,ordinal,card,kind,availability,schedule,opening_prepared)
