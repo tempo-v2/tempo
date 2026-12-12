@@ -7,6 +7,7 @@ import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { installBoardGeometry } from "./board-fixture.js";
 
 test("Study opens the issued reply, compares a saved d5, and recovers an edit without losing the original draft", async t => {
   const dir = fileURLToPath(new URL(".", import.meta.url));
@@ -15,10 +16,13 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     format: "cjs", external: ["react", "react-dom"], write: false,
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const restoreGeometry = installBoardGeometry(window);
   const journal = new Map();
   const saved = [];
   const calls = [];
   let withholdPreview = true;
+  let holdStockfish = false;
+  const heldStockfish = [];
   const globals = {
     window, document, IS_REACT_ACT_ENVIRONMENT: true, HTMLElement: window.HTMLElement, Event: window.Event,
     ResizeObserver: class { observe() {} disconnect() {} },
@@ -79,6 +83,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
           return held ?? Response.json(card === current.card ? left : right);
         }
       case "/api/openings/engine-moves":
+        if (holdStockfish) await new Promise(resolve => heldStockfish.push(resolve));
         return Response.json({ status: "evaluated", depth: 8, lines: [
           { first_move: "b4c3", score: { kind: "centipawns", white: 20 } },
           { first_move: "d7d5", score: { kind: "centipawns", white: 64 } },
@@ -96,6 +101,8 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
       case "/api/openings/consistency/compare":
         assert.deepEqual(input, { dataset, targets: [current, similar] });
         return Response.json({ status: "busy" });
+      case "/api/analysis/threat":
+        return Response.json({ status: "unavailable" });
       case "/api/openings/edit/preview":
         assert.equal(input.line_id, right.id);
         if (withholdPreview) return Response.json({ kind: "blind" });
@@ -116,6 +123,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   };
   const lookups = card => calls.filter(call => call.path === "/api/openings/edit" && call.query.card === card)
     .map(call => call.query);
+  const threatCalls = () => calls.filter(call => call.path === "/api/analysis/threat").map(call => call.input);
   const click = label => act(async () => {
     const control = [...document.querySelectorAll("button")].find(node => node.textContent.trim() === label && !node.disabled);
     assert.ok(control && !control.disabled, label);
@@ -137,10 +145,30 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     assert.equal(calls.find(call => call.path === "/api/openings/engine-moves").input.fen, firstFen);
     const history = document.querySelector('[aria-label="Line moves"]');
     assert.equal(history.querySelector('[aria-current="step"]').textContent, "8. O-O");
+    await act(async () => key(history, "x"));
+    await settle();
+    assert.deepEqual(threatCalls(), [{ fen: firstFen }]);
+
+    holdStockfish = true;
     await act(async () => key(history, "ArrowLeft"));
     assert.equal(history.querySelector('[aria-current="step"]').textContent, "7… Nxe4");
+    await settle();
+    assert.equal(heldStockfish.length, 1, "ordinary Stockfish started for the earlier position");
+    assert.deepEqual(threatCalls(), [{ fen: firstFen }]);
     await act(async () => key(history, "ArrowRight"));
     assert.equal(history.querySelector('[aria-current="step"]').textContent, "8. O-O");
+    await act(async () => heldStockfish.shift()());
+    await settle();
+    assert.equal(heldStockfish.length, 1, "ordinary Stockfish started for the revisited position");
+    assert.deepEqual(calls.filter(call => call.path === "/api/openings/engine-moves").slice(-2).map(call => call.input), [
+      { fen: firstMoves[14].before, scored: true }, { fen: firstFen, scored: true },
+    ]);
+    assert.deepEqual(threatCalls(), [{ fen: firstFen }], "returning to the same FEN waits for its fresh Stockfish delivery");
+    holdStockfish = false;
+    await act(async () => heldStockfish.shift()());
+    await settle();
+    assert.deepEqual(threatCalls(), [{ fen: firstFen }, { fen: firstFen }]);
+    await act(async () => key(history, "x"));
     await settle();
 
     await click("d5");
@@ -178,11 +206,25 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await click("Retry");
     assert.equal(notation(), originalDraft, "the authorized Study draft survives");
     await settle();
+    const priorThreats = threatCalls();
     await act(async () => key(document.querySelector('[aria-label="Line moves"]'), "ArrowLeft"));
     await click("Similar positions");
     await settle();
     await click("d5 · Distance 6");
     assert.match(document.querySelector('[aria-label="Compare positions"]').textContent, /Current position.*Bxc3.*Similar saved position.*d5/s);
+    const compared = document.querySelector('[aria-label="Compare positions"]');
+    const [originalBoard, similarBoard] = compared.querySelectorAll(".board-display");
+    const [originalToggle, similarToggle] = compared.querySelectorAll("[data-threat-toggle]");
+    assert.deepEqual(threatCalls(), priorThreats);
+    await act(async () => key(similarBoard, "x"));
+    await settle();
+    assert.equal(originalToggle.getAttribute("aria-pressed"), "false");
+    assert.equal(similarToggle.getAttribute("aria-pressed"), "true");
+    await act(async () => key(originalBoard, "x"));
+    await settle();
+    assert.deepEqual(threatCalls(), [
+      ...priorThreats, { fen: similarBoard.dataset.fen }, { fen: originalBoard.dataset.fen },
+    ]);
     await click("Check both with Stockfish");
     await settle();
     assert.match(document.querySelector('[aria-label="Compare positions"]').textContent, /could not compare/);
@@ -223,7 +265,11 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     assert.equal(button("Preview reply replacement").disabled, true);
     assert.ok(calls.every(call => !call.path.startsWith("/api/study/")), "analysis and authoring use no Study commands");
   } finally {
-    await act(async () => root.unmount());
+    restoreGeometry();
+    await act(async () => {
+      root.unmount();
+      for (const release of heldStockfish) release();
+    });
     for (const [key, descriptor] of Object.entries(previous)) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete globalThis[key];

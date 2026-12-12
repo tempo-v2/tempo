@@ -395,6 +395,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     <div className="split">
       <div inert={comparingEdit || undefined}>
         <WorkspaceBoard game={game} orientation={orientation} identity={analysis ? "opening-analysis" : "opening-game"}
+          threatActive={!comparingEdit}
           history={history} ply={ply} seek={seek} analysis={workspace} enabled={visibleAnalysis ? enabled : null}
           flipped={flipped} onFlip={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
@@ -438,6 +439,13 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         {current?.error && <p role="alert">{current.error}{" "}<button type="button" onClick={retry}>Retry book lookup</button></p>}
         {!current && dataset && !checkingHandoff && <p role="status">Checking saved lines…</p>}
         {replyWithheld && <p role="status">Saved replies are hidden during your active Study exercise.</p>}
+        {onCoverage && dataset && selected && !replyWithheld && enteredRoute &&
+            ply > 0 && ply <= (selected.color === "white" ? 19 : 20) && history[ply - 1] && <button type="button"
+          onClick={() => onCoverage({ dataset, outside: {
+            color: selected.color, target: selected.id, name: selectedName,
+            route: { fen: route.fen, moves: route.moves.slice(0, ply - 1) },
+            movement: history[ply - 1].lan,
+          } })}>Review marking {moveLabel(history[ply - 1])} outside repertoire</button>}
         {!analysis && <>
           {!entered.length && <p>Play both sides on the board. Your saved lines narrow as you enter the moves.</p>}
           {chosen && <>
@@ -503,13 +511,6 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           <div className="controls">
             {onCoverage && dataset && selected && !replyWithheld && enteredRoute && <button type="button"
               onClick={() => onCoverage({ dataset, book: address(selected), route: enteredRoute })}>Check coverage from here</button>}
-            {onCoverage && dataset && selected && !replyWithheld && enteredRoute &&
-                ply > 0 && ply <= (selected.color === "white" ? 19 : 20) && history[ply - 1] && <button type="button"
-              onClick={() => onCoverage({ dataset, outside: {
-                color: selected.color, target: selected.id, name: selectedName,
-                route: { fen: route.fen, moves: route.moves.slice(0, ply - 1) },
-                movement: history[ply - 1].lan,
-              } })}>Mark {history[ply - 1].san} outside repertoire</button>}
             <LichessAnalysis route={route} color={orientation} opening />
           </div>
           {selected && noNewMove && !resumableDraft && analysis.lastGameMove &&

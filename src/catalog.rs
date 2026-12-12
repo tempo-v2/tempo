@@ -435,6 +435,21 @@ pub(crate) fn next_bounded_repertoire(
         .optional()?)
 }
 
+/// Check for a same-side repertoire omitted by a bounded picker. Read one
+/// indexed address beyond the number of distinct scopes already admitted.
+pub(crate) fn has_unlisted_coverage_repertoire(
+    db: &Connection,
+    color: &str,
+    admitted: usize,
+) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM repertoire_choices INDEXED BY repertoire_choices_color
+         WHERE color=?1 LIMIT 1 OFFSET ?2)",
+        )?
+        .query_row((color, admitted), |row| row.get(0))?)
+}
+
 /// Bounded published replies for an offline Coverage traversal. At each
 /// position the active publication takes precedence over retained holds.
 fn record_coverage_reply<T>(
@@ -530,6 +545,30 @@ pub struct AuthoredReplyPosition {
     pub fen: String,
     pub movement: String,
     pub version: String,
+}
+
+/// The published, unheld move at one exact position in a base repertoire.
+pub(crate) fn coverage_reply_move(
+    db: &Connection,
+    repertoire: &str,
+    color: &str,
+    position: &str,
+) -> Result<Option<String>> {
+    let answers: Option<Option<String>> = db
+        .prepare_cached(
+            "SELECT CASE WHEN octet_length(answers)<=32 THEN answers END
+             FROM active_opening_position WHERE (repertoire_id,color,position_id)=(?1,?2,?3)",
+        )?
+        .query_row((repertoire, color, position), |row| row.get(0))
+        .optional()?;
+    answers
+        .map(|answers| {
+            let [movement] = serde_json::from_str::<[String; 1]>(
+                &answers.context("Invalid published reply size")?,
+            )?;
+            Ok(movement)
+        })
+        .transpose()
 }
 
 /// The unambiguous authored reply at one canonical position.

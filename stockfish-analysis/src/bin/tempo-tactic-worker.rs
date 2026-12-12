@@ -21,7 +21,7 @@ use wire::{Failure, Request as Message, Work};
 
 const ENGINE_HANDSHAKE: Duration = Duration::from_millis(250);
 const BUSY_DELIVERY: Duration = Duration::from_millis(25);
-const QUICK_CLEANUP_MARGIN: Duration = Duration::from_millis(50);
+const ENGINE_CLEANUP_MARGIN: Duration = Duration::from_millis(50);
 
 async fn request(path: &Path, message: &Message) -> Result<Value> {
     let deadline = if matches!(message, Message::Status) {
@@ -295,11 +295,10 @@ async fn glyph_frame(
     Ok(Some(evidence))
 }
 
-fn bind_engine(database: &Path) -> Result<UnixListener> {
-    let path = wire::engine_path(database);
+fn bind_engine(database: &Path, path: &Path) -> Result<UnixListener> {
     wire::private_directory_owner(database)?;
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&path)?,
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(path)?,
         Ok(_) => anyhow::bail!("Opening engine path is occupied"),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
@@ -307,10 +306,27 @@ fn bind_engine(database: &Path) -> Result<UnixListener> {
     Ok(UnixListener::bind(path)?)
 }
 
+#[derive(Clone, Copy)]
+enum EngineService {
+    Analysis,
+    Verification,
+}
+
+impl EngineService {
+    fn accepts(self, mode: &wire::EngineMode) -> bool {
+        use wire::EngineMode::{QuickRootPair, QuickRoots};
+        match self {
+            Self::Analysis => !matches!(mode, QuickRootPair { .. }),
+            Self::Verification => matches!(mode, QuickRoots { .. } | QuickRootPair { .. }),
+        }
+    }
+}
+
 async fn serve_engine(
     mut stream: UnixStream,
     engine: &Stockfish,
     admission: &Semaphore,
+    service: EngineService,
     accepted_at: Instant,
 ) -> Result<()> {
     use wire::{EngineMode, EngineReply};
@@ -330,6 +346,7 @@ async fn serve_engine(
         "Invalid opening analysis frame"
     );
     let request: wire::EngineRequest = serde_json::from_slice(&input)?;
+    ensure!(service.accepts(&request.mode), "Unsupported engine operation");
     let coverage = match &request.mode {
         EngineMode::TopFive => Coverage::Top { count: 5 },
         EngineMode::ScoredRoots | EngineMode::LineReviewRoots => Coverage::All {},
@@ -345,7 +362,7 @@ async fn serve_engine(
             let budget =
                 Duration::from_millis(u64::from((*remaining_ms).min(wire::QUICK_MAX_MILLIS)));
             let deadline = accepted_at + budget;
-            let response = if budget > QUICK_CLEANUP_MARGIN {
+            let response = if budget > ENGINE_CLEANUP_MARGIN {
                 quick_roots(engine, admission, request.fen, &mut reader, deadline).await
             } else {
                 wire::QuickRootsReply::TimedOut {}
@@ -362,13 +379,13 @@ async fn serve_engine(
                 Duration::from_millis(u64::from((*remaining_ms).min(wire::QUICK_MAX_MILLIS)));
             let deadline = accepted_at + budget;
             use wire::QuickRootPairReply::{Compared, Failure};
-            let response = if budget <= QUICK_CLEANUP_MARGIN {
+            let response = if budget <= ENGINE_CLEANUP_MARGIN {
                 Failure(wire::QuickRootsReply::TimedOut {})
             } else if let Ok(_permit) = admission.try_acquire() {
                 let result = engine
                     .quick_root_pair_until(
                         [request.fen, second_fen.clone()],
-                        (deadline - QUICK_CLEANUP_MARGIN).into_std(),
+                        (deadline - ENGINE_CLEANUP_MARGIN).into_std(),
                         wire::QUICK_MIN_DEPTH..=wire::QUICK_MAX_DEPTH,
                         async {
                             let _ = reader.read_u8().await;
@@ -384,6 +401,16 @@ async fn serve_engine(
             } else {
                 Failure(wire::QuickRootsReply::Busy {})
             };
+            drop(reader);
+            timeout_at(deadline, wire::send(&mut stream, &response)).await??;
+            return Ok(());
+        }
+        EngineMode::ThreatPair { second_fen, remaining_ms } => {
+            let budget = Duration::from_millis(u64::from((*remaining_ms).min(wire::THREAT_MAX_MILLIS)));
+            let deadline = accepted_at + budget;
+            let response = threat_pair(
+                engine, admission, [request.fen, second_fen.clone()], &mut reader, deadline,
+            ).await;
             drop(reader);
             timeout_at(deadline, wire::send(&mut stream, &response)).await??;
             return Ok(());
@@ -523,7 +550,7 @@ async fn quick_roots(
     let result = engine
         .quick_roots_until(
             fen,
-            (deadline - QUICK_CLEANUP_MARGIN).into_std(),
+            (deadline - ENGINE_CLEANUP_MARGIN).into_std(),
             wire::QUICK_MIN_DEPTH..=wire::QUICK_MAX_DEPTH,
             async {
                 let _ = reader.read_u8().await;
@@ -531,6 +558,39 @@ async fn quick_roots(
         )
         .await;
     quick_engine_reply(result)
+}
+
+async fn threat_pair(
+    engine: &Stockfish,
+    admission: &Semaphore,
+    fens: [String; 2],
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    deadline: Instant,
+) -> wire::ThreatPairReply {
+    use wire::ThreatPairReply::{Busy, Evaluated, Unavailable};
+    if deadline.saturating_duration_since(Instant::now()) <= ENGINE_CLEANUP_MARGIN {
+        return Unavailable;
+    }
+    let Ok(_permit) = admission.try_acquire() else { return Busy };
+    let result = engine.best_pair_until(
+        fens, wire::THREAT_DEPTH, (deadline - ENGINE_CLEANUP_MARGIN).into_std(), async {
+            let _ = reader.read_u8().await;
+        },
+    ).await;
+    match result {
+        Ok(frames) => {
+            let best = frames.map(|frame| match frame {
+                Analysis::Evaluated { mut lines, .. } => lines.pop().map(wire_root),
+                Analysis::Terminal { .. } => None,
+            });
+            match best {
+                [Some(first), Some(second)] => Evaluated { roots: [first, second] },
+                _ => Unavailable,
+            }
+        }
+        Err(Error::Busy) => Busy,
+        Err(_) => Unavailable,
+    }
 }
 
 fn quick_engine_reply(result: Result<Analysis, Error>) -> wire::QuickRootsReply {
@@ -557,13 +617,14 @@ fn quick_engine_reply(result: Result<Analysis, Error>) -> wire::QuickRootsReply 
 }
 
 fn wire_roots(lines: Vec<tempo_stockfish_analysis::Line>) -> Vec<wire::Root> {
-    lines
-        .into_iter()
-        .map(|line| wire::Root {
-            first_move: line.first_move,
-            score: wire_score(&line.score),
-        })
-        .collect()
+    lines.into_iter().map(wire_root).collect()
+}
+
+fn wire_root(line: tempo_stockfish_analysis::Line) -> wire::Root {
+    wire::Root {
+        first_move: line.first_move,
+        score: wire_score(&line.score),
+    }
 }
 
 fn wire_score(score: &tempo_stockfish_analysis::Score) -> wire::Score {
@@ -596,6 +657,7 @@ async fn accept_engine(
     engine: Stockfish,
     admission: std::sync::Arc<Semaphore>,
     connections: std::sync::Arc<Semaphore>,
+    service: EngineService,
 ) {
     while let Ok((stream, _)) = listener.accept().await {
         let accepted_at = Instant::now();
@@ -609,8 +671,48 @@ async fn accept_engine(
         let admission = admission.clone();
         tokio::spawn(async move {
             let _connection = connection;
-            let _ = serve_engine(stream, &engine, &admission, accepted_at).await;
+            let _ = serve_engine(stream, &engine, &admission, service, accepted_at).await;
         });
+    }
+}
+
+fn start_engine_listener(
+    database: &Path,
+    path: &Path,
+    engine: Stockfish,
+    admission: std::sync::Arc<Semaphore>,
+    service: EngineService,
+) -> Result<()> {
+    let listener = bind_engine(database, path)?;
+    // One running request and one bounded handshake can coexist.
+    let connections = std::sync::Arc::new(Semaphore::new(2));
+    tokio::spawn(accept_engine(listener, engine, admission, connections, service));
+    Ok(())
+}
+
+fn start_watch_engines(
+    database: &Path,
+    engine: &Stockfish,
+    admission: &std::sync::Arc<Semaphore>,
+    executable: PathBuf,
+) {
+    if let Err(error) = start_engine_listener(
+        database,
+        &wire::engine_path(database),
+        engine.clone(),
+        admission.clone(),
+        EngineService::Analysis,
+    ) {
+        eprintln!("Opening analysis unavailable: {error:#}");
+    }
+    if let Err(error) = start_engine_listener(
+        database,
+        &wire::verification_path(database),
+        Stockfish::new(executable),
+        std::sync::Arc::new(Semaphore::new(1)),
+        EngineService::Verification,
+    ) {
+        eprintln!("Authored tactic verification unavailable: {error:#}");
     }
 }
 
@@ -659,7 +761,7 @@ async fn main() -> Result<()> {
     _lock
         .try_lock_exclusive()
         .context("Another tactic worker owns this database")?;
-    let engine = Stockfish::new(executable);
+    let engine = Stockfish::new(executable.clone());
     if glyph_batch {
         let slot = Semaphore::new(1);
         loop {
@@ -677,19 +779,7 @@ async fn main() -> Result<()> {
     }
     let admission = std::sync::Arc::new(Semaphore::new(1));
     if operation == "watch" {
-        match bind_engine(&database) {
-            Ok(listener) => {
-                let engine = engine.clone();
-                let admission = admission.clone();
-                tokio::spawn(async move {
-                    // One running request and one bounded handshake can coexist.
-                    // A new caller never waits behind search or physical cancellation.
-                    let connections = std::sync::Arc::new(Semaphore::new(2));
-                    accept_engine(listener, engine, admission, connections).await;
-                });
-            }
-            Err(error) => eprintln!("Opening analysis unavailable: {error:#}"),
-        }
+        start_watch_engines(&database, &engine, &admission, executable);
     }
     let mut pending = None;
     loop {
@@ -921,7 +1011,7 @@ mod tests {
         let mut frame = serde_json::to_vec(&request).unwrap();
         frame.push(b'\n');
         let (serving, reply) = tokio::join!(
-            serve_engine(server, engine, admission, accepted_at),
+            serve_engine(server, engine, admission, EngineService::Verification, accepted_at),
             async {
                 // Leave the writer open as the real forwarding client does.
                 client.write_all(&frame).await.unwrap();
@@ -1065,6 +1155,7 @@ mod tests {
             Stockfish::new("/nonexistent/stockfish".into()),
             admission.clone(),
             connections.clone(),
+            EngineService::Analysis,
         ));
 
         drop(UnixStream::connect(&socket).await.unwrap());
@@ -1108,7 +1199,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quick_request_shares_worker_admission() {
+    async fn quick_request_respects_its_worker_admission() {
         let engine = Stockfish::new("/nonexistent/stockfish".into());
         let admission = Semaphore::new(1);
         let fen = "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1";
@@ -1122,6 +1213,159 @@ mod tests {
             request_quick(&engine, &admission, fen).await,
             wire::QuickRootsReply::Unavailable {}
         ));
+    }
+
+    #[tokio::test]
+    async fn watch_verification_runs_while_the_analysis_child_is_busy() -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use tokio::io::AsyncWriteExt;
+        use wire::{EngineMode, EngineRequest, QuickRootPairReply, QuickRootsReply, ThreatPairReply};
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = std::env::temp_dir().join(format!("tempo-watch-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+        let scratch = Scratch(scratch);
+        let database = scratch.0.join("fixture.sqlite3");
+        fs::File::create(&database)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(database.with_extension("tq"))?;
+        let executable = scratch.0.join("stockfish");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+printf 'id name Stockfish watch fixture\nuciok\n'
+while IFS= read -r line; do
+    case "$line" in
+        isready) printf 'readyok\n' ;;
+        'position fen rnbqkbnr/'*) stall=1 ;;
+        go*)
+            if [ "$stall" = 1 ]; then
+                : > "${0%/*}/analysis-started"
+                exec /bin/sleep 30
+            fi
+            printf 'info depth 6 multipv 1 score cp 20 pv d8g5\n'
+            printf 'info depth 6 multipv 2 score cp 15 pv g7f6\n'
+            printf 'info depth 6 multipv 3 score cp 9 pv g7h8\n'
+            printf 'bestmove d8g5\n'
+            ;;
+    esac
+done
+"#,
+        )?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+
+        let engine = Stockfish::new(executable.clone());
+        let admission = std::sync::Arc::new(Semaphore::new(1));
+        start_watch_engines(&database, &engine, &admission, executable);
+
+        let open_request = |path: PathBuf, input: EngineRequest| async move {
+            let mut frame = serde_json::to_vec(&input)?;
+            frame.push(b'\n');
+            let mut stream = UnixStream::connect(path).await?;
+            stream.write_all(&frame).await?;
+            Ok::<_, anyhow::Error>(stream)
+        };
+        let analysis_fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let threat = || EngineRequest {
+            fen: analysis_fen.into(),
+            mode: EngineMode::ThreatPair {
+                second_fen: analysis_fen.replace(" w ", " b "),
+                remaining_ms: wire::THREAT_MAX_MILLIS,
+            },
+        };
+        let analysis_path = wire::engine_path(&database);
+        let held = open_request(analysis_path.clone(), threat()).await?;
+        let started = scratch.0.join("analysis-started");
+        timeout(Duration::from_secs(2), async {
+            while !started.exists() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("optional analysis never entered the subprocess")?;
+
+        let solver_fen = "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1";
+        let mut verification = open_request(
+            wire::verification_path(&database),
+            EngineRequest {
+                fen: solver_fen.into(),
+                mode: EngineMode::QuickRootPair {
+                    second_fen: solver_fen.replace(" 0 1", " 1 2"),
+                    remaining_ms: wire::QUICK_MAX_MILLIS,
+                },
+            },
+        )
+        .await?;
+        let reply: QuickRootPairReply =
+            timeout(Duration::from_secs(2), wire::read(&mut verification)).await??;
+        let mut second_analysis = open_request(analysis_path, threat()).await?;
+        let busy = timeout(
+            Duration::from_secs(1),
+            wire::read::<ThreatPairReply>(&mut second_analysis),
+        )
+        .await??;
+        drop(held);
+        ensure!(
+            matches!(busy, ThreatPairReply::Busy),
+            "optional analysis already released its slot"
+        );
+        let QuickRootPairReply::Compared { frames } = &reply else {
+            anyhow::bail!(
+                "authored verification blocked by a live optional search: {}",
+                serde_json::to_string(&reply)?
+            );
+        };
+        for frame in frames {
+            let QuickRootsReply::Evaluated { depth: 6, lines, .. } = frame else {
+                anyhow::bail!(
+                    "missing exact verification frame: {}",
+                    serde_json::to_string(frame)?
+                );
+            };
+            assert_eq!(lines.len(), 3);
+            assert_eq!(lines[0].first_move, "d8g5");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a host-provisioned Stockfish 19 binary"]
+    async fn native_threat_pair_finds_the_opposing_mate() {
+        use tokio::io::AsyncWriteExt;
+
+        let path = std::env::var_os("TEMPO_TEST_STOCKFISH").expect("set TEMPO_TEST_STOCKFISH");
+        let engine = Stockfish::new(path.into());
+        let admission = Semaphore::new(1);
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let first = "rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR w KQkq - 0 3";
+        let second = first.replace(" w ", " b ");
+        let request = wire::EngineRequest {
+            fen: first.into(),
+            mode: wire::EngineMode::ThreatPair { second_fen: second, remaining_ms: wire::THREAT_MAX_MILLIS },
+        };
+        let mut frame = serde_json::to_vec(&request).unwrap();
+        frame.push(b'\n');
+        let (served, response) = tokio::join!(
+            serve_engine(server, &engine, &admission, EngineService::Analysis, Instant::now()),
+            async {
+                client.write_all(&frame).await.unwrap();
+                wire::read::<wire::ThreatPairReply>(&mut client).await.unwrap()
+            },
+        );
+        served.unwrap();
+        let wire::ThreatPairReply::Evaluated { roots: [before, after] } = response else {
+            panic!("Stockfish did not evaluate both turns");
+        };
+        assert!(matches!(before.score, wire::Score::Centipawns { white } if white < 0));
+        assert_eq!(after.first_move, "d8h4");
+        assert!(matches!(after.score, wire::Score::Mate { winner: wire::Side::Black, moves: 1 }));
+        assert_eq!(admission.available_permits(), 1);
     }
 
     #[tokio::test]

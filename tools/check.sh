@@ -28,6 +28,8 @@ case "${1:-develop}" in
     check_boundary move_glyph_batch::tests::schema_75_adds_glyphs_and_preserves_focused_study
     check_boundary preview_tests::authored_pgn_import_normalizes_then_uses_the_existing_study_card
     check_boundary preview_tests::authored_capture_checks_all_solver_variations_independently_of_source_links
+    check_boundary preview_tests::capture_verification_is_independent_of_a_held_browser_engine
+    check_boundary threat_analysis::tests::threat_http_compares_only_the_two_legal_turns
     check_boundary tactic_import::tests::confirmed_fork_uses_selected_evidence_when_automatic_needs_both_starts
     check_boundary tactic_import::tests::confirmed_start_only_compares_an_alternate_after_a_decisive_main_loss
     check_boundary opening_engine::tests::contradictory_status_rejects_a_valid_root_pair
@@ -138,6 +140,10 @@ case "${1:-develop}" in
     check_boundary coverage::exclusion::tests::schema_87_and_coverage_receipts_preserve_opening_and_study_ownership
     check_boundary coverage::exclusion::tests::terminal_mark_rejections_release_capacity_without_losing_receipts
     check_boundary coverage::exclusion::tests::outside_moves_uses_its_own_reader_and_receipts_without_a_priority_report
+    check_boundary coverage::exclusion::tests::handoff_checks_published_replies_at_the_disclosed_learner_decision
+    check_boundary coverage::exclusion::tests::handoff_respects_earlier_marks_on_the_exact_route
+    check_boundary coverage::exclusion::tests::handoff_predicts_marks_on_repeated_learner_edges
+    check_boundary coverage::exclusion::tests::handoff_reports_incomplete_for_unpickable_retained_scopes
     check_boundary coverage::exclusion::tests::marked_page_uses_addressed_marks_labels_and_disclosure_only
     check_boundary coverage::priority::tests::a_combined_address_loses_authority_when_another_repertoire_fills_the_gap
     check_boundary games::coverage_archive_deep_pages_seek_same_day_ordinals
@@ -369,7 +375,7 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js
+    time npm --prefix ui test -- board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::admitted_foreground_keeps_its_order_under_replenished_study
     check_boundary writer::tests::limits_waiting_work_and_reserves_a_background_turn

@@ -9,9 +9,73 @@ import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { retainContinuation, settleLineSave } from "./src/opening_continuation.js";
+import { installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
 
 const caroMoves = ["e2e4", "c7c6", "d2d4", "d7d5", "e4d5", "c6d5", "g1f3", "b8c6", "c2c4", "g8f6", "b1c3"];
 const caroSan = ["1. e4", "1… c6", "2. d4", "2… d5", "3. exd5", "3… cxd5", "4. Nf3", "4… Nc6", "5. c4", "5… Nf6", "6. Nc3"];
+
+test("mounted Similar Moves waits for the engine delivery for its displayed board", async t => {
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: fileURLToPath(new URL(".", import.meta.url)), entryPoints: ["src/similar_moves.jsx"],
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], write: false,
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { SimilarMoves } = module.exports;
+  const { window, document } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
+  window.matchMedia = () => ({ matches: true });
+  const globals = {
+    window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+    ResizeObserver: class { observe() {} disconnect() {} },
+  };
+  const original = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  }
+  const root = createRoot(document.querySelector("main"));
+  const game = new Chess();
+  game.move("e4");
+  game.move("e5");
+  const fen = game.fen();
+  const engine = Promise.withResolvers();
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    const input = JSON.parse(request.body);
+    requests.push({ path, input });
+    if (path === "/api/openings/similar-moves") return Response.json({
+      status: "ranked", coverage: { kind: "gap" }, moves: [{ first_move: "g1f3", san: "Nf3", distance: 2 }],
+    });
+    if (path === "/api/openings/engine-moves") return engine.promise;
+    assert.equal(path, "/api/analysis/threat");
+    return Response.json({ status: "unavailable" });
+  });
+  const threatRequests = () => requests.filter(request => request.path === "/api/analysis/threat").map(request => request.input);
+  const waitForDebounce = () => act(() => new Promise(resolve => setTimeout(resolve, 150)));
+  try {
+    await act(async () => root.render(createElement(SimilarMoves, {
+      dataset: "profile", game, repertoire: { id: "italian", color: "white" }, onUse: assert.fail,
+    })));
+    await act(async () => document.querySelector("button").click());
+    const board = document.querySelector(".board-display");
+    assert.equal(board.dataset.fen, fen);
+    assert.deepEqual(requests.map(request => request.path), ["/api/openings/similar-moves", "/api/openings/engine-moves"]);
+    await act(async () => pressBoardKey(window, board, "x"));
+    assert.equal(document.querySelector("[data-threat-toggle]").getAttribute("aria-pressed"), "true");
+    await waitForDebounce();
+    assert.deepEqual(threatRequests(), [], "the held Stockfish request owns this position's search");
+    await act(async () => engine.resolve(Response.json({ status: "unavailable" })));
+    await waitForDebounce();
+    assert.deepEqual(threatRequests(), [{ fen }]);
+  } finally {
+    await act(async () => root.unmount());
+    for (const [key, descriptor] of Object.entries(original)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});
 
 test("mounted Openings plays while profile confirmation is pending and restores only an idle matching board", async t => {
   const dir = fileURLToPath(new URL(".", import.meta.url));
@@ -58,6 +122,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   ]) {
     await t.test(label, async t => {
       const { window, document } = parseHTML("<html><body><main></main></body></html>");
+      t.after(installBoardGeometry(window));
       window.matchMedia = () => ({ matches: true });
       let hidden = false;
       Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
@@ -144,13 +209,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         assert.deepEqual(played(), []);
         assert.equal(document.querySelector('[aria-label="Repertoire"]').options.length, 1);
         if (edit) {
-          for (const key of ["ArrowUp", "Enter", "ArrowUp", "Enter"]) {
-            await act(async () => {
-              const event = new window.Event("keydown", { bubbles: true, cancelable: true });
-              Object.defineProperty(event, "key", { value: key });
-              board().dispatchEvent(event);
-            });
-          }
+          await act(async () => playBoardMove(window, board(), "a2a3"));
           // Chessground delivers a selected move asynchronously.
           await act(() => new Promise(resolve => setTimeout(resolve, 5)));
           assert.deepEqual(played(), ["1. a3"]);
@@ -276,7 +335,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           const [start] = coverageStarts;
           assert.deepEqual(start, { dataset, book: { id: savedBook.id, color: savedBook.color },
             route: { fen: new Chess().fen(), moves } });
-          await act(async () => click("Mark d5 outside repertoire"));
+          await act(async () => click("Review marking 2… d5 outside repertoire"));
           assert.deepEqual(coverageStarts[1], { dataset, outside: {
             color: savedBook.color, target: savedBook.id, name: savedBook.example_line,
             route: { fen: new Chess().fen(), moves: moves.slice(0, -1) }, movement: moves.at(-1),
@@ -293,6 +352,11 @@ test("mounted Openings plays while profile confirmation is pending and restores 
             .filter(element => element.textContent.startsWith("Add played line"));
           assert.equal(playedLineActions.length, Number(addPlayedLine));
           if (addPlayedLine) {
+            await act(async () => click("Review marking 6. Nc3 outside repertoire"));
+            assert.deepEqual(coverageStarts[0], { dataset, outside: {
+              color: savedBook.color, target: savedBook.id, name: savedBook.example_line,
+              route: { fen: new Chess().fen(), moves: moves.slice(0, -1) }, movement: moves.at(-1),
+            } });
             await act(async () => click("1. e4"));
             await act(async () => click("Add played line through 6. Nc3"));
             assert.deepEqual(drafts[0].moves, caroMoves);
@@ -341,6 +405,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".css": "empty" }, write: false,
   });
   const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
+  t.after(installBoardGeometry(window));
   window.matchMedia = () => ({ matches: true });
   const legacyKey = "tempo-opening-browser-draft";
   const parkedA = legacyKey + ":dataset:A";
@@ -415,6 +480,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   const repertoireReads = [];
   const feedbackRequests = [];
   const engineRequests = [];
+  const threatRequests = [];
   const suggestedLine = ["f3e5", "d7d6", "e5f3", "f6e4", "d2d4", "d6d5", "f1d3", "f8d6",
     "e1g1", "e8g8", "c2c4", "c7c6"];
   let engineFixture = false;
@@ -587,6 +653,11 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
           .map((first_move, index) => ({ first_move, score: { kind: "centipawns", white: index ? -24 : 118 } })) });
       }
       case "/api/openings/explorer": return Response.json({ kind: "needs_token" });
+      case "/api/analysis/threat": {
+        const input = JSON.parse(request.body);
+        threatRequests.push(input);
+        return Response.json({ status: "unavailable" });
+      }
       case "/api/openings/maia": return Response.json({ kind: "unavailable" });
       case "/api/openings/similar-moves": {
         const input = JSON.parse(request.body);
@@ -669,13 +740,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   });
   async function playA3() {
     const board = document.querySelector('[aria-label="Interactive chessboard"]');
-    for (const key of ["ArrowUp", "Enter", "ArrowUp", "Enter"]) {
-      await act(async () => {
-        const event = new window.Event("keydown", { bubbles: true, cancelable: true });
-        Object.defineProperty(event, "key", { value: key });
-        board.dispatchEvent(event);
-      });
-    }
+    await act(async () => playBoardMove(window, board, "a2a3"));
     await act(() => new Promise(resolve => setTimeout(resolve, 5)));
   }
   async function openPatternEvidence() {
@@ -987,6 +1052,11 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Use this continuation");
     assert.match(document.body.textContent, /Line through 8\.\.\.c6/);
 
+    const draftFen = document.querySelector(".openings-board .board-display").dataset.fen;
+    await click("Threat (X)");
+    await act(() => new Promise(resolve => setTimeout(resolve, 150)));
+    assert.deepEqual(threatRequests, [{ fen: draftFen }]);
+    assert.ok(button("Retry threat"));
     saveOpeningReply = command => {
       assert.equal(continuationLockHeld, true, "first delivery starts while the dataset journal is locked");
       assert.deepEqual(JSON.parse(local.get(journalKey)).saveRequest, command, "persist before sending");
@@ -1004,6 +1074,10 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(button("Undo").disabled, true);
     assert.equal(button("Discard line draft").disabled, true);
     assert.equal(Boolean(button("Build a line with Stockfish")), false);
+    assert.equal(document.querySelector(".openings-board .board-display").dataset.fen, draftFen);
+    assert.equal(button("Threat (X)")?.getAttribute("aria-pressed"), "true", "a pending save cannot withdraw the threat");
+    assert.ok(button("Retry threat"));
+    assert.deepEqual(threatRequests, [{ fen: draftFen }]);
     assert.equal(JSON.parse(local.get(journalKey)).source, "game");
     const retainedGameSave = local.get(journalKey);
 

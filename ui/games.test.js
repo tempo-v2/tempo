@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Chess } from "chess.js";
 import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { installBoardGeometry, pressBoardKey } from "./board-fixture.js";
 import { fitsGameUploadBody } from "./src/game-upload-journal.js";
 
 test("Games upload preflight counts the exact encoded JSON envelope", () => {
@@ -37,6 +39,7 @@ async function gamesComponent() {
 
 test("mounted Games keeps archive browsing independent of Runner job status", async t => {
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
   window.matchMedia = () => ({ matches: true });
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
   globalThis.requestAnimationFrame = callback => setTimeout(callback, 0);
@@ -61,7 +64,8 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     let jobsReads = 0;
     let jobDeliveries = 0;
     let networkDeliveries = 0;
-    t.mock.method(globalThis, "fetch", async path => {
+    const threatRequests = [];
+    t.mock.method(globalThis, "fetch", async (path, options) => {
       networkDeliveries += 1;
       const request = new URL(path, "http://tempo.test");
       switch (request.pathname) {
@@ -82,6 +86,9 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
             route: { fen: "", moves: ["e2e4"] } });
         case "/api/games/archive/accepted-game/repertoires":
           return Response.json({ game: game.id, learner_color: "white", choices: [], more: false });
+        case "/api/analysis/threat":
+          threatRequests.push(JSON.parse(options.body));
+          return Response.json({ status: "unavailable" });
         case "/api/openings/engine-moves":
         case "/api/openings/maia":
           return Response.json({ kind: "unavailable", status: "unavailable" });
@@ -139,6 +146,12 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     const archiveButton = document.querySelector('table[aria-label="Game archive"] button[aria-pressed]');
     await act(async () => archiveButton.click());
     const button = label => [...document.querySelectorAll("button")].find(item => item.textContent === label);
+    assert.deepEqual(threatRequests, []);
+    await act(async () => pressBoardKey(window, document.querySelector(".board-display"), "x"));
+    await advance(140);
+    assert.equal(threatRequests.length, 1);
+    assert.match(threatRequests[0].fen, /^[^ ]+ [wb] /);
+    assert.ok(button("Retry threat"));
     await act(async () => button("Analyze position").click());
     const deliveriesWhileHidden = [jobDeliveries, archiveRequests.length];
     await advance(10000);
@@ -146,6 +159,94 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     await act(async () => button("Back to game").click());
     assert.ok(button("Analyze position"));
     assert.ok(jobDeliveries > deliveriesWhileHidden[0]);
+  } finally {
+    await act(async () => { root.unmount(); });
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    delete globalThis.window;
+    delete globalThis.document;
+    delete globalThis.requestAnimationFrame;
+    delete globalThis.cancelAnimationFrame;
+  }
+});
+
+test("mounted Games sequences a new replay threat after its automatic Stockfish review", async t => {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
+  window.matchMedia = () => ({ matches: true });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  globalThis.requestAnimationFrame = callback => setTimeout(callback, 0);
+  globalThis.cancelAnimationFrame = clearTimeout;
+  const root = createRoot(document.querySelector("main"));
+  const game = { id: "reviewed-game", white: "Learner", black: "Opponent", played_on: "2026.11.01",
+    learner_color: "white", dataset: "archive", route: { fen: "", moves: ["e2e4", "e7e5", "g1f3"] } };
+  const repertoire = { id: "white-repertoire", color: "white", example_line: "Open Game" };
+  const threats = [];
+  const stockfish = [];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    switch (new URL(path, "http://tempo.test").pathname) {
+      case "/api/games": return Response.json([game], { headers: { "x-tempo-archive-basis": "replay" } });
+      case "/api/games/jobs": return Response.json([]);
+      case "/api/games/archive/reviewed-game": return Response.json(game);
+      case "/api/games/archive/reviewed-game/repertoires":
+        return Response.json({ game: game.id, learner_color: "white", choices: [repertoire], more: false });
+      case "/api/games/archive/reviewed-game/opening-review/white-repertoire":
+        return Response.json({ game: game.id, repertoire: repertoire.id, basis: "a".repeat(64),
+          outcome: "departure", color: "white", ply: 2, move_number: 2, played: "Nf3", prepared: ["Bc4"] });
+      case "/api/openings/engine-moves":
+        return new Promise(resolve => stockfish.push({ body: JSON.parse(options.body), signal: options.signal, resolve }));
+      case "/api/analysis/threat":
+        threats.push(JSON.parse(options.body));
+        return Response.json({ status: "unavailable" });
+      default:
+        assert.fail("Unexpected Games request " + path);
+    }
+  });
+  try {
+    const Games = await gamesComponent();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const advance = milliseconds => act(async () => { t.mock.timers.tick(milliseconds); });
+    const button = label => [...document.querySelectorAll("button")]
+      .find(item => (item.getAttribute("aria-label") ?? item.textContent) === label);
+    async function click(label) {
+      assert.ok(button(label), label);
+      await act(async () => button(label).click());
+    }
+    await act(async () => root.render(createElement(Games, { sounds: { cancel() {}, play() {} } })));
+    await click("Learner vs Opponent");
+    await act(async () => pressBoardKey(window, document.querySelector(".board-display"), "x"));
+    await advance(140);
+    const position = new Chess();
+    const initialFen = position.fen();
+    assert.deepEqual(threats, [{ fen: initialFen }]);
+    position.move("e4");
+    position.move("e5");
+    const reviewFen = position.fen();
+    await click("Analyze your move with Stockfish");
+    assert.equal(document.querySelector(".board-display").dataset.fen, reviewFen);
+    assert.deepEqual(stockfish.map(entry => entry.body), [{ fen: reviewFen, scored: true }]);
+    await advance(140);
+    assert.deepEqual(threats, [{ fen: initialFen }], "the new position waits for its ordinary Stockfish delivery");
+    await click("Analyze your move with Stockfish");
+    await advance(140);
+    assert.equal(stockfish.length, 1, "a repeated feedback action shares the active delivery");
+    assert.deepEqual(threats, [{ fen: initialFen }], "the repeated action keeps the wait in place");
+    await act(async () => stockfish[0].resolve(Response.json({ status: "unavailable" })));
+    await advance(140);
+    assert.deepEqual(threats, [{ fen: initialFen }, { fen: reviewFen }], "an unavailable result still releases exactly one threat");
+
+    await click("First position");
+    await advance(140);
+    await click("Analyze your move with Stockfish");
+    assert.equal(stockfish.length, 2);
+    await click("Next move");
+    assert.equal(stockfish[1].signal.aborted, true);
+    position.move("Nf3");
+    const endFen = position.fen();
+    await advance(140);
+    assert.deepEqual(threats, [{ fen: initialFen }, { fen: reviewFen }, { fen: initialFen }, { fen: endFen }]);
+    await act(async () => stockfish[1].resolve(Response.json({ status: "unavailable" })));
+    await advance(140);
+    assert.equal(threats.length, 4, "settling an obsolete delivery cannot schedule more work");
   } finally {
     await act(async () => { root.unmount(); });
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;

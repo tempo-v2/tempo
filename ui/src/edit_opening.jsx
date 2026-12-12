@@ -471,6 +471,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     {authorized && <><h1>Edit line</h1>{!desktop && <h2>{line.name}</h2>}</>}
     <div className="split">{authorized && <div inert={comparingEdit || undefined}>
       <WorkspaceBoard game={board} focusTimeline orientation={line.color} identity={line.id} analysis={analysis}
+        threatActive={!comparingEdit}
         history={history} ply={ply} seek={setCursor} enabled={toolsOpen && !comparingEdit ? enabled : null}
         onRejectedMove={() => sounds.play("illegal")} onMove={comparingEdit || ply >= 1024 ? undefined : explore}>
         {(exploration || replacement) && <div className="controls">
@@ -642,6 +643,7 @@ export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdite
     <div className="split">
       <div inert={editing || undefined}>
         <WorkspaceBoard game={game} focusTimeline orientation={line.color} identity={line.id} history={history} ply={ply} seek={setPly}
+          threatActive={!editing}
           onMove={ply < 1024 ? explore : undefined} onRejectedMove={() => sounds.play("illegal")} analysis={analysis} enabled={enabled} />
       </div>
       <WorkspaceTools game={game} analysis={analysis} book={book} dataset={line.dataset}

@@ -176,7 +176,8 @@ function Session({ color, opening, stop, overlayOpen, playbackDelayMs }) {
   let board;
   if (motion.boardProps) {
     const { key, ...boardProps } = motion.boardProps;
-    board = <ChessBoard key={key} {...boardProps} orientation={view.color} legal={view.legal_moves}
+    board = <ChessBoard boardKey={key} {...boardProps} orientation={view.color} legal={view.legal_moves}
+      shortcutsBlocked={motion.held || motion.moving || motion.previewed || busy}
       shapes={motion.moving || motion.previewed ? undefined : moveShapes(view.revealed_uci)} locked={locked}
       onMove={locked ? undefined : playMove} />;
   }

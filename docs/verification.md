@@ -33,6 +33,11 @@ execute and pass:
   UI dev dependencies and runs without launching a browser.
 - The read-only Capture audit verifies retained repair receipts against the
   addressed original and corrected content.
+- Authored Capture commits and replays its exact receipt during a held
+  browser engine request. The threat route verifies legal turns, exact move
+  notation, and bounded failure without a readable profile database. Mounted
+  tests cover the shared board shortcut, Games replay, width, and cancelled
+  results.
 - Coverage forecast fixtures run with the locked chess-only Python tools project.
   Use `uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py`
   to run them directly. They check ownership of shared and variant gaps with

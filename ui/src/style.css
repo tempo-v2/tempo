@@ -68,8 +68,8 @@ body { margin: 0; }
 header { display: flex; align-items: baseline; gap: 1.7rem; padding: .8rem max(1rem, calc((100vw - 1100px)/2)); background: var(--header); color: #fff; }
 header strong { font-size: 1.3rem; }
 .header-actions { display: flex; align-items: center; gap: .65rem; }
-.tactic-capture, .position-note { width: min(36rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); overflow: auto; border: 1px solid var(--border); border-radius: .55rem; padding: 1rem; background: var(--surface); color: var(--surface-ink); }
-.tactic-capture::backdrop, .position-note::backdrop { background: rgb(0 0 0 / .44); }
+.tactic-capture, .position-note, .coverage-mark-warning { width: min(36rem, calc(100vw - 2rem)); max-height: calc(100dvh - 2rem); overflow: auto; border: 1px solid var(--border); border-radius: .55rem; padding: 1rem; background: var(--surface); color: var(--surface-ink); }
+.tactic-capture::backdrop, .position-note::backdrop, .coverage-mark-warning::backdrop { background: rgb(0 0 0 / .44); }
 .tactic-capture-heading { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
 .tactic-capture details > .puzzle-import-fields { margin-top: .5rem; }
 .tactic-capture textarea, .position-note textarea { resize: vertical; }

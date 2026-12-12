@@ -386,7 +386,8 @@ export function OpeningLineBoard({
     visibleResult && (canShowBadge || actionsOpen));
   const badges = canShowBadge
     ? boardGlyphs([displayedAnswer.from, displayedAnswer.to], boardProps.game, annotations?.move) : null;
-  const board = <ChessBoard key={key} {...boardProps} legal={correction ? [line.guide] : card.legal} orientation={card.color}
+  const board = <ChessBoard boardKey={key} {...boardProps} legal={correction ? [line.guide] : card.legal} orientation={card.color}
+    shortcutsBlocked={held || blocked || moving || motion.previewed}
     locked={locked} badges={badges}
     shapes={shapes}
     onRejectedMove={() => sounds.play("illegal")} onMove={!locked ? acceptMove : undefined} />;
