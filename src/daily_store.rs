@@ -1650,10 +1650,7 @@ impl Openings<AuthoredRows> {
             }
             if priority {
                 *bytes += 3 * (card.len() + size_of::<String>() + size_of::<i64>());
-                ensure!(
-                    *bytes <= CAPTURE_BYTES,
-                    "Daily opening priority snapshot exceeds its byte budget"
-                );
+                ensure!(*bytes <= CAPTURE_BYTES, Preparing);
                 self.lifecycles.insert(card.clone(), availability);
                 if !learned && schedule > day.high_water {
                     self.schedule_held.insert(card.clone());
