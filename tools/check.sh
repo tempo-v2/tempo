@@ -114,6 +114,8 @@ case "${1:-develop}" in
     check_boundary coverage::combined::tests::archive_and_model_share_the_live_proof_budget
     check_boundary coverage::exclusion::tests::schema_87_and_coverage_receipts_preserve_opening_and_study_ownership
     check_boundary coverage::exclusion::tests::terminal_mark_rejections_release_capacity_without_losing_receipts
+    check_boundary coverage::exclusion::tests::outside_moves_uses_its_own_reader_and_receipts_without_a_priority_report
+    check_boundary coverage::exclusion::tests::marked_page_uses_addressed_marks_labels_and_disclosure_only
     check_boundary coverage::priority::tests::a_combined_address_loses_authority_when_another_repertoire_fills_the_gap
     check_boundary games::coverage_archive_deep_pages_seek_same_day_ordinals
     check_boundary application::nightly_coverage_waits_for_prepared_empty_order_and_recovers_an_unfinished_day
@@ -344,7 +346,7 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js
+    time npm --prefix ui test -- position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::admitted_foreground_keeps_its_order_under_replenished_study
     check_boundary writer::tests::limits_waiting_work_and_reserves_a_background_turn

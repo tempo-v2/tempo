@@ -67,6 +67,21 @@ pub(crate) fn coverage_base(db: &Connection, variant: &str, color: &str) -> Resu
         (variant, color), |row| row.get(0)).optional()?)
 }
 
+pub(crate) fn coverage_label(
+    db: &Connection,
+    id: &str,
+    color: &str,
+) -> Result<Option<(String, String)>> {
+    Ok(db
+        .query_row(
+            "SELECT base,name FROM opening_variant WHERE id=?1 AND color=?2
+             AND octet_length(base)<=128 AND octet_length(name)<=?3",
+            (id, color, catalog::MAX_NAME_BYTES),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?)
+}
+
 pub fn name(db: &Connection, variant: &str) -> Result<String> {
     Ok(db.query_row(
         "SELECT name FROM opening_variant WHERE id=?1",
@@ -87,6 +102,29 @@ pub fn list(db: &Connection, base: &str, color: &str) -> Result<Vec<Variant>> {
                 revision: row.get(2)?,
             })
         })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn coverage_labels(
+    db: &Connection,
+    base: &str,
+    color: &str,
+    limit: usize,
+    address_bytes: usize,
+) -> Result<Vec<(String, String)>> {
+    let mut query = db.prepare_cached(
+        "SELECT id,CASE WHEN octet_length(name)<=?5 THEN name END FROM opening_variant
+         WHERE base=?1 AND color=?2 AND octet_length(id)<=?4 ORDER BY id LIMIT ?3",
+    )?;
+    Ok(query
+        .query_map(
+            (base, color, limit, address_bytes, catalog::MAX_NAME_BYTES),
+            |row| {
+                let id: String = row.get(0)?;
+                let name = row.get_ref(1)?.as_str().unwrap_or(&id).to_owned();
+                Ok((id, name))
+            },
+        )?
         .collect::<rusqlite::Result<_>>()?)
 }
 

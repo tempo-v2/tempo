@@ -3,13 +3,23 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
+use pgn_reader::{
+    SanPlus,
+    shakmaty::{Chess, Color, Move},
+};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{ApiError, ApiResult, ViewResult, catalog, chess, db, optional_read, writer};
+use crate::{
+    ApiError, ApiResult, ViewResult, catalog, chess, db, opening_variants, optional_read, writer,
+};
 
 pub(super) const MAX_MARKS: usize = 4096;
+const MAX_CHOICES: usize = 128;
+const PAGE_SIZE: usize = 30;
+const MAX_TARGET_BYTES: usize = 128;
+const MAX_HANDOFF_BYTES: usize = 2048;
 
 #[derive(Debug)]
 pub(crate) enum Rejected {
@@ -110,13 +120,51 @@ pub(crate) struct Command {
     mark: Mark,
 }
 
-fn blocked(
-    route: &chess::Route,
-    board: &pgn_reader::shakmaty::Chess,
-    withheld: &[String],
-) -> Result<bool> {
+fn blocked(route: &chess::Route, board: &Chess, withheld: &[String]) -> Result<bool> {
     Ok(withheld.contains(&chess::position_id(board))
         || chess::route_crosses_positions(route, withheld, &|| Ok(()))?)
+}
+
+fn check_edge_size(mark: &Mark) -> Result<()> {
+    ensure!(
+        mark.route.moves.len() < 20
+            && mark.route.fen.len() <= 160
+            && mark.route.moves.iter().all(|movement| movement.len() <= 5)
+            && mark.movement.len() <= 5
+            && mark.target.len() <= MAX_TARGET_BYTES
+            && matches!(mark.color.as_str(), "white" | "black"),
+        Rejected::InvalidEdge
+    );
+    Ok(())
+}
+
+fn legal_edge(mark: &Mark) -> Result<(Chess, Move)> {
+    let root = chess::position(&mark.route.fen).map_err(|_| Rejected::InvalidEdge)?;
+    let learner = if mark.color == "white" {
+        Color::White
+    } else {
+        Color::Black
+    };
+    ensure!(
+        chess::fen(&root) == super::STARTING_FEN,
+        Rejected::NonstandardRoot
+    );
+    let board =
+        chess::board_at(&mark.route, mark.route.moves.len()).map_err(|_| Rejected::InvalidEdge)?;
+    ensure!(
+        chess::within_learner_horizon(&board, learner, super::PRIORITY_HORIZON),
+        Rejected::AfterHorizon
+    );
+    let movement = chess::parse_move(&board, &mark.movement).map_err(|_| Rejected::InvalidEdge)?;
+    Ok((board, movement))
+}
+
+fn check_disclosure(mark: &Mark, board: &Chess, withheld: &[String]) -> Result<()> {
+    ensure!(
+        !blocked(&mark.route, board, withheld)?,
+        crate::study_disclosure::OpeningAnswerWithheld
+    );
+    Ok(())
 }
 
 fn change(
@@ -141,20 +189,7 @@ fn change(
             |row| row.get(0),
         )
         .optional()?;
-    ensure!(
-        input.mark.route.moves.len() < 20
-            && input.mark.route.fen.len() <= 160
-            && input
-                .mark
-                .route
-                .moves
-                .iter()
-                .all(|movement| movement.len() <= 5)
-            && input.mark.movement.len() <= 5
-            && input.mark.target.len() <= 128
-            && matches!(input.mark.color.as_str(), "white" | "black"),
-        Rejected::InvalidEdge
-    );
+    check_edge_size(&input.mark)?;
     let digest = chess::id(&["coverage-exclusion-v1", &serde_json::to_string(input)?]);
     if let Some(prior) = prior {
         let prior: Value = serde_json::from_str(&prior)?;
@@ -169,28 +204,9 @@ fn change(
     }
     ensure!(revision(&tx)? == input.revision, catalog::Stale);
     let mark = &input.mark;
-    let root = chess::position(&mark.route.fen).map_err(|_| Rejected::InvalidEdge)?;
-    let learner = if mark.color == "white" {
-        pgn_reader::shakmaty::Color::White
-    } else {
-        pgn_reader::shakmaty::Color::Black
-    };
-    ensure!(
-        chess::fen(&root) == super::STARTING_FEN,
-        Rejected::NonstandardRoot
-    );
-    let board = chess::board_at(&mark.route, mark.route.moves.len())
-        .map_err(|_| Rejected::InvalidEdge)?;
-    ensure!(
-        chess::within_learner_horizon(&board, learner, super::PRIORITY_HORIZON),
-        Rejected::AfterHorizon
-    );
-    let movement = chess::parse_move(&board, &mark.movement).map_err(|_| Rejected::InvalidEdge)?;
+    let (board, movement) = legal_edge(mark)?;
     let movement = chess::uci(movement);
-    ensure!(
-        !blocked(&mark.route, &board, &withheld(&tx)?)?,
-        crate::study_disclosure::OpeningAnswerWithheld
-    );
+    check_disclosure(mark, &board, &withheld(&tx)?)?;
     if input.excluded && !mark.target.is_empty() {
         let base = crate::opening_variants::coverage_base(&tx, &mark.target, &mark.color)?;
         catalog::existing_repertoire(&tx, base.as_deref().unwrap_or(&mark.target), &mark.color)
@@ -259,6 +275,137 @@ pub(crate) struct Query {
     dataset: String,
     #[serde(default)]
     offset: usize,
+    handoff: Option<String>,
+}
+
+fn repertoire_name(db: &Connection, id: &str, color: &str) -> Option<String> {
+    catalog::repertoire_label(db, id, color)
+        .ok()
+        .flatten()
+        .filter(|name| name.len() <= catalog::MAX_NAME_BYTES)
+}
+
+fn target_name(db: &Connection, id: &str, color: &str) -> Option<String> {
+    if id.is_empty() {
+        return None;
+    }
+    if let Some((base, variant)) = opening_variants::coverage_label(db, id, color)
+        .ok()
+        .flatten()
+    {
+        let name = repertoire_name(db, &base, color).unwrap_or(base);
+        return Some(format!("{name} · {variant}"));
+    }
+    repertoire_name(db, id, color)
+}
+
+fn targets(db: &Connection, color: &str, stopped: &dyn Fn() -> bool) -> Result<Vec<Value>> {
+    let mut choices = Vec::new();
+    let mut after = String::new();
+    while choices.len() < MAX_CHOICES {
+        ensure!(!stopped(), optional_read::Unavailable);
+        let Some(base) = catalog::next_bounded_repertoire(db, color, &after, MAX_TARGET_BYTES)?
+        else {
+            break;
+        };
+        let name = repertoire_name(db, &base, color).unwrap_or_else(|| base.clone());
+        choices.push(json!({"id":base,"name":name}));
+        for (id, variant) in opening_variants::coverage_labels(
+            db,
+            &base,
+            color,
+            MAX_CHOICES - choices.len(),
+            MAX_TARGET_BYTES,
+        )? {
+            choices.push(json!({"id":id,"name":format!("{name} · {variant}")}));
+        }
+        after = base;
+    }
+    Ok(choices)
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Handoff {
+    Ready { san: String, targets: Vec<Value> },
+    Withheld,
+    Unavailable,
+}
+
+fn handoff(
+    db: &Connection,
+    input: &str,
+    withheld: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Handoff> {
+    let addressed = (|| -> Result<_> {
+        ensure!(input.len() <= MAX_HANDOFF_BYTES, Rejected::InvalidEdge);
+        let mark: Mark = serde_json::from_str(input)?;
+        check_edge_size(&mark)?;
+        let (board, movement) = legal_edge(&mark)?;
+        check_disclosure(&mark, &board, withheld)?;
+        Ok((mark.color, board, movement))
+    })();
+    let (color, board, movement) = match addressed {
+        Ok(edge) => edge,
+        Err(error) if error.is::<crate::study_disclosure::OpeningAnswerWithheld>() => {
+            return Ok(Handoff::Withheld);
+        }
+        Err(_) => return Ok(Handoff::Unavailable),
+    };
+    // The addressed Browse choice and the side-wide option remain usable
+    // when the supplemental choices are unavailable.
+    let targets = targets(db, &color, stopped).unwrap_or_default();
+    ensure!(!stopped(), optional_read::Unavailable);
+    Ok(Handoff::Ready {
+        san: SanPlus::from_move(board, movement).to_string(),
+        targets,
+    })
+}
+
+fn page(
+    db: &mut Connection,
+    query: Query,
+    withheld: super::WithheldPositions,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Value> {
+    let tx = db.transaction()?;
+    db::check_dataset(&tx, &query.dataset)?;
+    let withheld = withheld(&tx)?;
+    let mut statement = tx.prepare(
+        "SELECT color,position,movement,target,route FROM coverage_exclusion
+         WHERE excluded=1 ORDER BY color,position,movement,target LIMIT ?1 OFFSET ?2",
+    )?;
+    let mut cursor = statement.query([PAGE_SIZE + 1, query.offset.min(MAX_MARKS)])?;
+    let mut marks = Vec::new();
+    let mut more = false;
+    while let Some(row) = cursor.next()? {
+        ensure!(!stopped(), optional_read::Unavailable);
+        if marks.len() == PAGE_SIZE {
+            more = true;
+            break;
+        }
+        let route: chess::Route = serde_json::from_str(row.get_ref(4)?.as_str()?)?;
+        let board = chess::board_at(&route, route.moves.len())?;
+        if blocked(&route, &board, &withheld)? {
+            marks.push(Value::Null);
+        } else {
+            let color = row.get_ref(0)?.as_str()?;
+            let target = row.get_ref(3)?.as_str()?;
+            // A retired or unreadable display name cannot prevent restoring a mark.
+            let name = target_name(&tx, target, color);
+            marks.push(json!({
+                "color":color,"position":row.get::<_, String>(1)?,"movement":row.get::<_, String>(2)?,
+                "target":target,"target_name":name,"route":route
+            }));
+        }
+    }
+    let mut result =
+        json!({"dataset":query.dataset,"revision":revision(&tx)?,"marks":marks,"more":more});
+    if let Some(input) = query.handoff {
+        result["handoff"] = json!(handoff(&tx, &input, &withheld, stopped)?);
+    }
+    Ok(result)
 }
 
 pub(crate) async fn list(
@@ -266,40 +413,265 @@ pub(crate) async fn list(
     query: Query,
     withheld: super::WithheldPositions,
 ) -> ViewResult {
-    optional_read::read_until(optional_read::Reader::CoverageGaps, path, move |db, stopped| {
-        let tx = db.transaction()?;
-        db::check_dataset(&tx, &query.dataset)?;
-        let withheld = withheld(&tx)?;
-        let mut statement = tx.prepare(
-            "SELECT color,position,movement,target,route FROM coverage_exclusion
-             WHERE excluded=1 ORDER BY color,position,movement,target LIMIT 31 OFFSET ?1",
-        )?;
-        let mut cursor = statement.query([query.offset.min(MAX_MARKS)])?;
-        let mut rows = Vec::new();
-        while let Some(row) = cursor.next()? {
-            ensure!(!stopped(), optional_read::Unavailable);
-            if rows.len() == 30 {
-                return Ok(json!({"dataset":query.dataset,"revision":revision(&tx)?,"marks":rows,"more":true}));
-            }
-            let position: String = row.get(1)?;
-            let route: chess::Route = serde_json::from_str(row.get_ref(4)?.as_str()?)?;
-            let board = chess::board_at(&route, route.moves.len())?;
-            if blocked(&route, &board, &withheld)? {
-                rows.push(Value::Null);
-            } else {
-                rows.push(json!({"color":row.get::<_, String>(0)?,"position":position,
-                    "movement":row.get::<_, String>(2)?,"target":row.get::<_, String>(3)?,"route":route}));
-            }
-        }
-        Ok(json!({"dataset":query.dataset,"revision":revision(&tx)?,"marks":rows,"more":false}))
-    }).await.map(crate::json_view::json_view).map_err(ApiError)
+    optional_read::read_until(
+        optional_read::Reader::CoverageExclusions,
+        path,
+        move |db, stopped| page(db, query, withheld, stopped),
+    )
+    .await
+    .map(crate::json_view::json_view)
+    .map_err(ApiError)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Database;
     use axum::{body::to_bytes, http::StatusCode, response::IntoResponse};
     use rusqlite::hooks::{AuthAction, Authorization};
+
+    #[tokio::test]
+    async fn outside_moves_uses_its_own_reader_and_receipts_without_a_priority_report() -> Result<()>
+    {
+        use std::{future::IntoFuture, sync::Arc, time::Duration};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("outside.sqlite");
+        let db = Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        db.execute_batch(
+            "INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES
+                ('italian','white','Italian'),('other','black','French');
+             INSERT INTO opening_variant(id,base,color,name) VALUES('evans','italian','white','Evans');
+             DROP TABLE priority_gap_head;",
+        )?;
+        db.execute(
+            "INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES(?1,'white','Too long')",
+            ["a".repeat(MAX_TARGET_BYTES + 1)],
+        )?;
+        let writer = writer::Writer::start(Database::open(&path)?, None)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let app = Arc::new(crate::Runtime::new(path.clone(), writer, None));
+        let server =
+            tokio::spawn(axum::serve(listener, crate::router(dir.path(), port, app)).into_future());
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .build()?;
+        let endpoint = format!("http://127.0.0.1:{port}/api/coverage/exclusions");
+        let route = chess::Route {
+            fen: super::super::STARTING_FEN.into(),
+            moves: vec![],
+        };
+        let edge = json!({"color":"white","movement":"e2e4","target":"evans","route":route});
+        let address = edge.to_string();
+        let request = |edge: &str| {
+            client
+                .get(&endpoint)
+                .query(&[("dataset", dataset.as_str()), ("handoff", edge)])
+        };
+        let get = || request(&address);
+
+        let report_reader = optional_read::Reader::CoverageGaps.slot().try_acquire()?;
+        let run = async {
+            let empty: Value = get().send().await?.error_for_status()?.json().await?;
+            assert_eq!(empty["marks"], json!([]));
+            assert_eq!(empty["handoff"]["san"], "e4");
+            assert_eq!(empty["handoff"]["targets"], json!([
+                {"id":"italian","name":"Italian"},
+                {"id":"evans","name":"Italian · Evans"}
+            ]));
+            let mark = json!({
+                "dataset":dataset, "command":"00000000-0000-0000-0000-000000000001",
+                "revision":0,"excluded":true,"color":"white","movement":"e2e4","target":"evans","route":route
+            });
+            let post = |body: &Value| client.post(&endpoint).json(body).send();
+            let accepted: Value = post(&mark).await?.error_for_status()?.json().await?;
+            assert_eq!(accepted["revision"], 1);
+            db.execute("UPDATE repertoire_choices SET example_line='King Pawn' WHERE repertoire_id='italian'", [])?;
+            let marked: Value = get().send().await?.error_for_status()?.json().await?;
+            assert_eq!(marked["revision"], 1);
+            assert_eq!(marked["marks"][0]["target_name"], "King Pawn · Evans");
+            assert_eq!(marked["handoff"]["targets"][1]["name"], "King Pawn · Evans");
+
+            db.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<126)
+                 INSERT INTO opening_variant(id,base,color,name)
+                 SELECT printf('variant-%03d',i),'italian','white',printf('Variant %03d',i) FROM n",
+                [],
+            )?;
+            let choices = |page: &Value| {
+                page["handoff"]["targets"].as_array().unwrap().iter()
+                    .map(|target| target["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+            };
+            let full: Value = get().send().await?.error_for_status()?.json().await?;
+            let selected = choices(&full);
+            assert_eq!(selected.len(), MAX_CHOICES);
+            assert_eq!(selected.last().map(String::as_str), Some("variant-125"));
+            db.execute("UPDATE opening_variant SET name='A first label' WHERE id='variant-126'", [])?;
+            db.execute(
+                "UPDATE repertoire_choices SET example_line=?1 WHERE repertoire_id='italian'",
+                ["\u{1}".repeat(4096)],
+            )?;
+            let bounded: Value = get().send().await?.error_for_status()?.json().await?;
+            assert_eq!(choices(&bounded), selected, "display names do not change the admitted addresses");
+            assert_eq!(bounded["marks"][0]["target_name"], "italian · Evans");
+            assert_eq!(bounded["handoff"]["targets"][0]["name"], "italian");
+            db.execute("DELETE FROM opening_variant WHERE id LIKE 'variant-%'", [])?;
+            db.execute("UPDATE repertoire_choices SET example_line='King Pawn' WHERE repertoire_id='italian'", [])?;
+
+            let invalid: Value = request(&"a".repeat(MAX_HANDOFF_BYTES + 1))
+                .send().await?.error_for_status()?.json().await?;
+            assert_eq!(invalid["handoff"], json!({"status":"unavailable"}));
+            assert_eq!(invalid["marks"], marked["marks"]);
+
+            let blind = db.unchecked_transaction()?;
+            let position = chess::position_id(&chess::position(&route.fen)?);
+            blind.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES('blind','tactic','Blind fixture','white',?1,?2,'[\"e2e4\"]')",
+                (&route.fen, position),
+            )?;
+            crate::study_store::issue(&blind, Some(("blind", "tactic")))?;
+            blind.commit()?;
+            let hidden: Value = get().send().await?.error_for_status()?.json().await?;
+            assert_eq!(hidden["marks"], json!([null]));
+            assert_eq!(hidden["handoff"], json!({"status":"withheld"}));
+            let mut prefix = edge.clone();
+            prefix["route"]["moves"] = json!(["e2e4","e7e5"]);
+            prefix["movement"] = json!("g1f3");
+            let hidden_prefix: Value = request(&prefix.to_string())
+                .send().await?.error_for_status()?.json().await?;
+            assert_eq!(hidden_prefix["handoff"], json!({"status":"withheld"}));
+            let replay_while_blind: Value = post(&mark).await?.error_for_status()?.json().await?;
+            assert_eq!(replay_while_blind, accepted);
+            crate::study_store::issue(&db, None)?;
+
+            db.execute("DELETE FROM opening_variant WHERE id='evans'", [])?;
+            let retained: Value = get().send().await?.error_for_status()?.json().await?;
+            assert_eq!(retained["marks"][0]["target"], "evans");
+            assert_eq!(retained["marks"][0]["target_name"], Value::Null);
+            assert_eq!(retained["handoff"]["targets"], json!([{"id":"italian","name":"King Pawn"}]));
+            db.execute("DROP TABLE opening_variant", [])?;
+            let unavailable: Value = get().send().await?.error_for_status()?.json().await?;
+            assert_eq!(unavailable["marks"], retained["marks"]);
+            assert_eq!(unavailable["handoff"]["targets"], json!([]));
+            let restored: Value = post(&json!({
+                "dataset":dataset,"command":"00000000-0000-0000-0000-000000000002",
+                "revision":1,"excluded":false,"color":"white","movement":"e2e4","target":"evans","route":route
+            })).await?.error_for_status()?.json().await?;
+            assert_eq!(restored["revision"], 2);
+            let replayed: Value = post(&mark).await?.error_for_status()?.json().await?;
+            assert_eq!(replayed, accepted);
+            let final_page: Value = get().send().await?.error_for_status()?.json().await?;
+            assert_eq!(final_page["marks"], json!([]));
+            assert_eq!(final_page["revision"], 2);
+            let ordinary: Value = client.get(&endpoint).query(&[("dataset", &dataset)])
+                .send().await?.error_for_status()?.json().await?;
+            assert!(ordinary.get("handoff").is_none());
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM coverage_exclusion_receipt", [], |row| row.get::<_, i64>(0))?,
+                2
+            );
+            Ok(())
+        }.await;
+        drop(report_reader);
+        server.abort();
+        run
+    }
+
+    #[test]
+    fn marked_page_uses_addressed_marks_labels_and_disclosure_only() -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("outside.sqlite");
+        let mut db = Database::init(&path)?;
+        db.execute(
+            "INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES('active','white','Italian')",
+            [],
+        )?;
+        let route = chess::Route {
+            fen: super::super::STARTING_FEN.into(),
+            moves: vec![],
+        };
+        let dataset = db::dataset(&db)?;
+        change(
+            &mut db,
+            &Command {
+                dataset: dataset.clone(),
+                command: "00000000-0000-0000-0000-000000000001".into(),
+                revision: 0,
+                excluded: true,
+                mark: Mark {
+                    color: "white".into(),
+                    movement: "e2e4".into(),
+                    target: "active".into(),
+                    route,
+                },
+            },
+            |_| Ok(vec![]),
+        )?;
+        db.execute(
+            "UPDATE repertoire_choices SET example_line=CAST(x'ff' AS TEXT) WHERE repertoire_id='active'",
+            [],
+        )?;
+        drop(db);
+        // Fresh statement preparation checks reads and writes at the actual projection.
+        let mut db = Database::open(&path)?;
+        let denied = Arc::new(AtomicUsize::new(0));
+        let attempts = denied.clone();
+        db.authorizer(Some(
+            move |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                AuthAction::Read { table_name, .. }
+                    if matches!(
+                        table_name,
+                        "metadata"
+                            | "coverage_exclusion"
+                            | "coverage_exclusion_revision"
+                            | "repertoire_choices"
+                            | "opening_variant"
+                    ) =>
+                {
+                    Authorization::Allow
+                }
+                AuthAction::Select
+                | AuthAction::Function { .. }
+                | AuthAction::Transaction { .. } => Authorization::Allow,
+                _ => {
+                    attempts.fetch_add(1, Ordering::Relaxed);
+                    Authorization::Deny
+                }
+            },
+        ));
+        let query = || Query {
+            dataset: dataset.clone(),
+            offset: 0,
+            handoff: None,
+        };
+        let visible = page(&mut db, query(), |_| Ok(vec![]), &|| false)?;
+        assert_eq!(visible["marks"][0]["target"], "active");
+        assert_eq!(visible["marks"][0]["target_name"], Value::Null);
+        assert!(visible.get("handoff").is_none());
+        let withheld = page(
+            &mut db,
+            query(),
+            |_| {
+                Ok(vec![chess::position_id(&chess::position(
+                    super::super::STARTING_FEN,
+                )?)])
+            },
+            &|| false,
+        )?;
+        assert_eq!(withheld["marks"], json!([null]));
+        assert_eq!(withheld["revision"], visible["revision"]);
+        assert_eq!(denied.load(Ordering::Relaxed), 0);
+        assert_eq!(db.total_changes(), 0);
+        Ok(())
+    }
 
     async fn assert_terminal(error: anyhow::Error, message: &str) -> Result<()> {
         let response = ApiError(error).into_response();

@@ -62,10 +62,13 @@ pub struct Tactic {
     pub source_url: Option<String>,
 }
 
+const MAX_NAME_CHARS: usize = 160;
+pub(crate) const MAX_NAME_BYTES: usize = MAX_NAME_CHARS * 4;
+
 pub fn name(value: &str) -> Result<&str> {
     let value = value.trim();
     ensure!(
-        !value.is_empty() && value.chars().count() <= 160,
+        !value.is_empty() && value.chars().count() <= MAX_NAME_CHARS,
         "enter a name of 1–160 characters"
     );
     Ok(value)
@@ -413,6 +416,22 @@ pub fn next_repertoire(db: &Connection, color: &str, after: &str) -> Result<Opti
             (color, after),
             |r| r.get(0),
         )
+        .optional()?)
+}
+
+pub(crate) fn next_bounded_repertoire(
+    db: &Connection,
+    color: &str,
+    after: &str,
+    address_bytes: usize,
+) -> Result<Option<String>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT repertoire_id FROM repertoire_choices
+         WHERE color=?1 AND repertoire_id>?2 AND octet_length(repertoire_id)<=?3
+         ORDER BY repertoire_id LIMIT 1",
+        )?
+        .query_row((color, after, address_bytes), |row| row.get(0))
         .optional()?)
 }
 

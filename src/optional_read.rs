@@ -45,6 +45,7 @@ pub enum Reader {
     OpeningSettings,
     Coverage,
     CoverageGaps,
+    CoverageExclusions,
     CoverageStudied,
     CoverageApplyReceipt,
     VariantList,
@@ -170,6 +171,7 @@ impl Reader {
             | ProviderSettings
             | OpeningSettings
             | CoverageGaps
+            | CoverageExclusions
             | RepertoireChoice
             | VariantList
             | CaptureContext
