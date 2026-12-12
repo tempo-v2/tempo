@@ -1749,6 +1749,46 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn ready_game_timeout_allows_later_goal_and_revisits_deferred_goal() -> Result<()> {
+        use crate::{catalog, chess, daily_store};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("ready-timeout.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        study_fixture(&mut db, now, 0)?;
+        catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Later Game route".into(),
+            color: "white".into(),
+            route: chess::parse_gap_pgn("1. d4 d5 2. c4 *")?.main,
+            start_at: 0,
+        }, None)?;
+        imported_game(&db, now, "Bb5")?;
+        recover_forward(&path)?;
+        let early = db.query_row("SELECT id FROM opening_priority", [], |r| r.get(0))?;
+        archive_pgn(&db, now, "1. d4 d5 2. Nf3")?;
+        recover_forward(&path)?;
+        daily_store::prepare_required_test_day(&mut db, now)?;
+
+        let previous = daily_store::game_openings::EXPIRE_GOAL.with(|goal| goal.replace(early));
+        let later: Result<Value> = (|| {
+            for _ in 0..3 {
+                daily_store::game_openings::prepare_test(&mut db, now)?;
+            }
+            next_opening(&mut db, now)
+        })();
+        daily_store::game_openings::EXPIRE_GOAL.with(|goal| goal.set(previous));
+        let later = later.context("a repeatedly expiring earlier goal cannot starve the later Game offer")?;
+        assert_eq!(later["opening"]["guide"], "d2d4");
+        study_command(&mut db, now, &later, json!({"kind":"leave"}))?;
+
+        daily_store::prepare_test_day(&mut db, now)?;
+        let retried = next_opening(&mut db, now)?;
+        assert_eq!(retried["opening"]["guide"], "e2e4", "the earlier goal remains eligible after its deadline clears");
+        assert_eq!(db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn yielded_game_timeout_keeps_a_ready_game_offer() -> Result<()> {
         use crate::{catalog, chess, daily_store};
         let directory = tempfile::tempdir()?;
@@ -1770,11 +1810,13 @@ mod tests {
         archive_pgn(&db, now, "1. d4 d5 2. Nf3")?;
         recover_forward(&path)?;
 
-        daily_store::game_openings::EXPIRE_GOAL.with(|goal| goal.set(waiting));
-        let prepared = daily_store::prepare_test_day(&mut db, now);
-        daily_store::game_openings::EXPIRE_GOAL.with(|goal| goal.set(0));
-        prepared?;
-        let next = next_opening(&mut db, now)?;
+        let previous = daily_store::game_openings::EXPIRE_GOAL.with(|goal| goal.replace(waiting));
+        let next = (|| {
+            daily_store::prepare_test_day(&mut db, now)?;
+            next_opening(&mut db, now)
+        })();
+        daily_store::game_openings::EXPIRE_GOAL.with(|goal| goal.set(previous));
+        let next = next?;
         assert_eq!(next["opening"]["guide"], "d2d4");
         assert_eq!(db.query_row("SELECT opening_charged FROM daily_day", [], |r| r.get::<_, i64>(0))?, 0);
         Ok(())

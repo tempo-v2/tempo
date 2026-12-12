@@ -19,6 +19,8 @@ use std::{cell::RefCell, collections::BTreeMap, time::{Duration, Instant}};
 const PAGE: usize = 12;
 const MAX_PREFIX_BYTES: usize = 16 * 1024;
 const TURN_BUDGET: Duration = Duration::from_millis(500);
+const WRITE_BUDGET: Duration = Duration::from_millis(25);
+const CAPTURE_BUDGET: Duration = TURN_BUDGET.saturating_sub(WRITE_BUDGET.saturating_mul(2));
 const CAPTURE_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn accept(
@@ -152,12 +154,15 @@ pub(super) async fn turn(
     day: String,
     quantum: &Quantum,
 ) -> Result<Outcome> {
-    let deadline = Instant::now() + TURN_BUDGET;
-    let db = super::capture_before(path, deadline, Some(stop))?;
-    quantum.limit_sql(&db, deadline, Some(stop));
+    let start = Instant::now();
+    let deadline = start + TURN_BUDGET;
+    let capture_deadline = start + CAPTURE_BUDGET;
+    let db = super::capture_before(path, capture_deadline, Some(stop))?;
+    quantum.limit_sql(&db, capture_deadline, Some(stop));
     let snapshot = db.unchecked_transaction()?;
-    let prepared = capture(&snapshot, &day, deadline, quantum).await?;
+    let prepared = capture(&snapshot, &day, capture_deadline, quantum).await?;
     snapshot.commit()?;
+    ensure!(!*stop.borrow(), crate::writer::Unavailable);
     let Some(prepared) = prepared else {
         return Ok(Outcome::Recheck);
     };
@@ -169,7 +174,7 @@ pub(super) async fn turn(
         if super::day_at(chrono::Utc::now().timestamp())? != day {
             return Ok(false);
         }
-        crate::writer::bounded_transaction(db, deadline.min(Instant::now() + Duration::from_millis(25)), |tx| {
+        crate::writer::bounded_transaction(db, deadline.min(Instant::now() + WRITE_BUDGET), |tx| {
             prepared.publish(tx, &day)
         })
     };
@@ -188,7 +193,7 @@ pub(super) async fn turn(
 pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
     let day = super::day_at(now)?;
     let prepared = crate::daily_plan::complete_inline(capture(
-        db, &day, Instant::now() + TURN_BUDGET, &Quantum::default(),
+        db, &day, Instant::now() + CAPTURE_BUDGET, &Quantum::default(),
     ))?;
     if let Some(prepared) = prepared.filter(Prepared::needs_publish) {
         let tx = db.transaction()?;
@@ -278,10 +283,9 @@ async fn prepare(
                 Ok(Some(Offer::AfterLease(work))) => scan.waiting_work = Some(work),
                 Ok(None) => {}
                 Err(error) if error.is::<catalog::RouteUnavailable>() || error.is::<PrefixDeferred>() => {}
-                Err(error) if resumable(&error) => {
-                    scan.resume = Some(checked);
-                    break;
-                }
+                // This goal was tried. The bounded scan can continue after
+                // it now and will revisit it when the checkpoint wraps.
+                Err(error) if resumable(&error) => {}
                 Err(error) => return Err(error),
             }
         }

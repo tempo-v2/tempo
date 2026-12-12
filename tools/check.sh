@@ -218,6 +218,7 @@ case "${1:-develop}" in
     check_boundary book_miss::tests::stale_game_offer_for_different_card_keeps_ordinary_opening_continuation
     check_boundary book_miss::tests::malformed_game_route_leaves_a_later_goal_issuable
     check_boundary book_miss::tests::paginated_game_priority_leaves_regular_opening_available
+    check_boundary book_miss::tests::ready_game_timeout_allows_later_goal_and_revisits_deferred_goal
     check_boundary book_miss::tests::yielded_game_timeout_keeps_a_ready_game_offer
     check_boundary book_miss::tests::ordinary_teach_keeps_bounded_work_with_historical_priority_receipts
     check_boundary book_miss::tests::ordinary_active_lease_wakes_waiting_game_priority_on_release
