@@ -9,6 +9,7 @@ import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { retainContinuation, settleLineSave } from "./src/opening_continuation.js";
+import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
 
 const caroMoves = ["e2e4", "c7c6", "d2d4", "d7d5", "e4d5", "c6d5", "g1f3", "b8c6", "c2c4", "g8f6", "b1c3"];
 const caroSan = ["1. e4", "1… c6", "2. d4", "2… d5", "3. exd5", "3… cxd5", "4. Nf3", "4… Nc6", "5. c4", "5… Nf6", "6. Nc3"];
@@ -58,6 +59,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
   ]) {
     await t.test(label, async t => {
       const { window, document } = parseHTML("<html><body><main></main></body></html>");
+      t.after(installBoardGeometry(window));
       window.matchMedia = () => ({ matches: true });
       let hidden = false;
       Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
@@ -144,13 +146,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
         assert.deepEqual(played(), []);
         assert.equal(document.querySelector('[aria-label="Repertoire"]').options.length, 1);
         if (edit) {
-          for (const key of ["ArrowUp", "Enter", "ArrowUp", "Enter"]) {
-            await act(async () => {
-              const event = new window.Event("keydown", { bubbles: true, cancelable: true });
-              Object.defineProperty(event, "key", { value: key });
-              board().dispatchEvent(event);
-            });
-          }
+          await act(async () => playBoardMove(window, board(), "a2a3"));
           // Chessground delivers a selected move asynchronously.
           await act(() => new Promise(resolve => setTimeout(resolve, 5)));
           assert.deepEqual(played(), ["1. a3"]);
@@ -341,6 +337,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], loader: { ".css": "empty" }, write: false,
   });
   const { window, document } = parseHTML("<html><body><div id='root'></div></body></html>");
+  t.after(installBoardGeometry(window));
   window.matchMedia = () => ({ matches: true });
   const legacyKey = "tempo-opening-browser-draft";
   const parkedA = legacyKey + ":dataset:A";
@@ -669,13 +666,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   });
   async function playA3() {
     const board = document.querySelector('[aria-label="Interactive chessboard"]');
-    for (const key of ["ArrowUp", "Enter", "ArrowUp", "Enter"]) {
-      await act(async () => {
-        const event = new window.Event("keydown", { bubbles: true, cancelable: true });
-        Object.defineProperty(event, "key", { value: key });
-        board.dispatchEvent(event);
-      });
-    }
+    await act(async () => playBoardMove(window, board, "a2a3"));
     await act(() => new Promise(resolve => setTimeout(resolve, 5)));
   }
   async function openPatternEvidence() {

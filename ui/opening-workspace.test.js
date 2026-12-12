@@ -7,6 +7,7 @@ import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { installBoardGeometry } from "./board-fixture.js";
 
 test("Study opens the issued reply, compares a saved d5, and recovers an edit without losing the original draft", async t => {
   const dir = fileURLToPath(new URL(".", import.meta.url));
@@ -15,6 +16,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     format: "cjs", external: ["react", "react-dom"], write: false,
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const restoreGeometry = installBoardGeometry(window);
   const journal = new Map();
   const saved = [];
   const calls = [];
@@ -223,6 +225,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     assert.equal(button("Preview reply replacement").disabled, true);
     assert.ok(calls.every(call => !call.path.startsWith("/api/study/")), "analysis and authoring use no Study commands");
   } finally {
+    restoreGeometry();
     await act(async () => root.unmount());
     for (const [key, descriptor] of Object.entries(previous)) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);

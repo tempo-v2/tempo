@@ -1,13 +1,13 @@
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import { GameTacticComparison, remainingSubmittedGlyphs } from "./game_tactic_feedback.jsx";
 import { useSuccessContinuation } from "./success_continuation.js";
-import React, { useLayoutEffect, useRef, useState } from "react";
+import React, { useId, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ActionMenuButton } from "./floating_actions.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { commandAttempt } from "./api.js";
-import { MoveSteps, stepBoard, ChessBoard, play, position } from "./board.jsx";
+import { MoveSteps, ChessBoard, play, position } from "./board.jsx";
 import { isMove, SavedStudyDecision } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
 import { nextPuzzleCommand, preparePuzzleCommandImport, resolvePuzzleCommand, savedPuzzleStart, savePuzzleCommand } from "./puzzle-journal.js";
@@ -281,12 +281,14 @@ export function PuzzleBoard({
     });
   }
   const finished = view.result !== null;
+  const shortcutScope = useId();
+  const flipIdentity = `${scope}/${view.dataset}/${view.play}`;
   const [review, setReview] = useState(null);
-  const cursor = finished && review?.decision === decision ? review.cursor : null;
+  const reviewPly = finished && review?.decision === decision ? review.ply : null;
   const solved = onSolved && view.result?.rating === "Good";
-  const setCursor = cursor => setReview({ decision, cursor });
+  const seek = ply => setReview({ decision, ply });
   useSuccessContinuation(solved ? JSON.stringify([view.dataset, view.play, view.step]) : null,
-    blocked || pending || Boolean(issue) || holdContinuation || pauseContinuation || cursor !== null, onSolved);
+    blocked || pending || Boolean(issue) || holdContinuation || pauseContinuation || reviewPly !== null, onSolved);
   // The receipt remains at the failed decision. Only its presentation applies
   // the shown answer; rendering or resuming this result never submits a move.
   const failed = view.result?.rating === "Again";
@@ -298,19 +300,23 @@ export function PuzzleBoard({
   const lastMove = view.last_move ? [view.last_move.slice(0, 2), view.last_move.slice(2, 4)] : undefined;
   // A solved route can end with an opponent reply. Keep that final board while
   // identifying the learner's accepted answer in the shared feedback.
-  const displayedIndex = finished ? cursor ?? (failed ? answerIndex : view.step - 1) : null;
-  const showAnnotations = finished && !blocked && !holdContinuation;
+  const feedbackIndex = finished ? (failed ? answerIndex : view.step - 1) : null;
+  const displayedIndex = reviewPly === null ? feedbackIndex : reviewPly === 0 ? null : reviewPly - 1;
+  const showAnnotations = displayedIndex !== null && !blocked && !holdContinuation;
   const annotations = useMoveGlyphs("puzzle", view.dataset, view.play, displayedIndex, showAnnotations);
   const submittedGlyphs = remainingSubmittedGlyphs(annotations,
     failed && view.step === 0 && displayedIndex === 0 ? tacticFeedback : null);
-  const reviewMove = cursor === null ? null : play(position(view.solution, cursor), view.solution.moves[cursor]);
-  const shownGame = cursor === null ? (failed ? presentation.game : new Chess(view.fen)) : position(view.solution, cursor + 1);
-  const shownMove = reviewMove ? [reviewMove.from, reviewMove.to] : failed ? presentation.lastMove : lastMove;
+  const reviewing = reviewPly !== null;
+  const shownGame = reviewing ? position(view.solution, Math.max(0, reviewPly - 1)) :
+    failed ? presentation.game : new Chess(view.fen);
+  const reviewMove = reviewPly > 0 ? play(shownGame, view.solution.moves[reviewPly - 1]) : null;
+  const shownMove = reviewing ? reviewMove && [reviewMove.from, reviewMove.to] : failed ? presentation.lastMove : lastMove;
   const board = <ChessBoard game={shownGame} orientation={view.color}
     badges={showAnnotations ? boardGlyphs(shownMove, shownGame, annotations?.move) : null}
-    legal={view.legal} identity={`${scope}/${view.dataset}/${view.play}/${view.step}`}
-    onReplayKey={reviewMove && ((event, shifted) => stepBoard(event, setCursor, cursor, view.solution.moves.length - 1, shifted))}
-    lastMove={shownMove} shapes={cursor === null ? [...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])] : []}
+    legal={view.legal} identity={`${flipIdentity}/${view.step}`} flipIdentity={flipIdentity} shortcutScope={shortcutScope}
+    timeline={reviewing ? { ply: reviewPly, end: view.solution.moves.length, seek } : undefined}
+    shortcutsBlocked={blocked || holdContinuation}
+    lastMove={shownMove} shapes={!reviewing ? [...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])] : []}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={finished ? undefined : move} locked={blocked || pending || Boolean(issue)} retainMoveOnLock={pending} />;
   const retryControl = issue && <span role="alert">{issue} <button disabled={pending}
@@ -322,8 +328,8 @@ export function PuzzleBoard({
     {finished
       ? <ExerciseFeedback fen={answerFen} answers={answers} rating={view.result.rating}>
         {continuation}
-        {view.solution.moves.length > 1 && cursor === null &&
-          <ActionMenuButton group="exercise" onClick={() => setCursor(displayedIndex)}>Review solution</ActionMenuButton>}
+        {view.solution.moves.length > 1 && !reviewing &&
+          <ActionMenuButton group="exercise" onClick={() => seek(feedbackIndex + 1)}>Review solution</ActionMenuButton>}
         {retryControl}
       </ExerciseFeedback>
       : <div className="controls">
@@ -331,9 +337,9 @@ export function PuzzleBoard({
           onClick={() => move(null)}>Reveal answer</ActionMenuButton>
         {retryControl}
       </div>}
-    {reviewMove && <div className="controls" aria-label="Solution review">
-      <MoveSteps ply={cursor} end={view.solution.moves.length - 1} seek={setCursor} />
-      <span>{reviewMove.san}</span>
+    {reviewing && <div className="controls" aria-label="Solution review" data-board-shortcuts={shortcutScope}>
+      <MoveSteps ply={reviewPly} end={view.solution.moves.length} seek={seek} />
+      <span>{reviewMove?.san ?? "Starting position"}</span>
       <button onClick={() => setReview(null)}>Close review</button>
     </div>}
     {submittedGlyphs.length > 0 &&
