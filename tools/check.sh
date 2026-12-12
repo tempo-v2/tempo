@@ -125,6 +125,10 @@ case "${1:-develop}" in
     check_boundary coverage::exclusion::tests::schema_87_and_coverage_receipts_preserve_opening_and_study_ownership
     check_boundary coverage::exclusion::tests::terminal_mark_rejections_release_capacity_without_losing_receipts
     check_boundary coverage::exclusion::tests::outside_moves_uses_its_own_reader_and_receipts_without_a_priority_report
+    check_boundary coverage::exclusion::tests::handoff_checks_published_replies_at_the_disclosed_learner_decision
+    check_boundary coverage::exclusion::tests::handoff_respects_earlier_marks_on_the_exact_route
+    check_boundary coverage::exclusion::tests::handoff_predicts_marks_on_repeated_learner_edges
+    check_boundary coverage::exclusion::tests::handoff_reports_incomplete_for_unpickable_retained_scopes
     check_boundary coverage::exclusion::tests::marked_page_uses_addressed_marks_labels_and_disclosure_only
     check_boundary coverage::priority::tests::a_combined_address_loses_authority_when_another_repertoire_fills_the_gap
     check_boundary games::coverage_archive_deep_pages_seek_same_day_ordinals

@@ -11,16 +11,24 @@ import { createRoot } from "react-dom/client";
 function deferred() {
   let resolve;
   const response = new Promise(done => { resolve = done; });
-  return { response, resolve: value => resolve(Response.json(value)) };
+  return { response, resolve: (value, init) => resolve(Response.json(value, init)) };
 }
 
-async function mountPriorityGaps(t, { start, list, refreshPriorities, inspect, preview, save, exclusions, analysis = {} }) {
+async function mountPriorityGaps(t, {
+  start, list, refreshPriorities, inspect, preview, save, exclusions, scopedRequest, analysis = {},
+}) {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
-    absWorkingDir: dir, entryPoints: ["src/priority_gaps.jsx"], bundle: true, platform: "node",
+    absWorkingDir: dir, bundle: true, platform: "node",
+    stdin: { resolveDir: dir, contents: `
+      export { OpeningGaps } from "./src/priority_gaps.jsx";
+      export { Notifications } from "./src/notifications.jsx";
+    ` },
     format: "cjs", external: ["react", "react-dom"], write: false,
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  window.HTMLElement.prototype.showModal = function () { this.setAttribute("open", ""); };
+  window.HTMLElement.prototype.close = function () { this.removeAttribute("open"); };
   let hidden = false;
   Object.defineProperty(document, "hidden", { get: () => hidden });
   const journal = new Map();
@@ -29,7 +37,7 @@ async function mountPriorityGaps(t, { start, list, refreshPriorities, inspect, p
     ResizeObserver: class { observe() {} disconnect() {} },
     requestAnimationFrame: handler => setTimeout(handler, 0), cancelAnimationFrame: clearTimeout,
     getComputedStyle: () => ({ display: "block" }),
-    navigator: { locks: { request: (_name, work) => Promise.resolve().then(work) } },
+    navigator: { locks: { request: (_name, options, work) => Promise.resolve().then(() => (work ?? options)({})) } },
     localStorage: { getItem: key => journal.get(key) ?? null,
       setItem: (key, value) => journal.set(key, value), removeItem: key => journal.delete(key) },
   };
@@ -40,7 +48,8 @@ async function mountPriorityGaps(t, { start, list, refreshPriorities, inspect, p
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
   const root = createRoot(document.querySelector("main"));
   const denial = { current: null };
-  const render = () => root.render(createElement(module.exports.OpeningGaps, { start, onDurableDenial: denial }));
+  const render = () => root.render(createElement(module.exports.Notifications, null,
+    createElement(module.exports.OpeningGaps, { start, onDurableDenial: denial })));
   const fen = new Chess().fen();
   const gap = (position, moves, destinations) => ({
     position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4,
@@ -59,6 +68,8 @@ async function mountPriorityGaps(t, { start, list, refreshPriorities, inspect, p
     const url = new URL(path, "https://tempo.test");
     const body = request?.body && JSON.parse(request.body);
     const reply = value => Response.json(value);
+    const scoped = scopedRequest?.(url, body, request?.signal);
+    if (scoped) return scoped;
     switch (url.pathname) {
       case "/api/context": return reply({ dataset: "profile" });
       case "/api/coverage/priority":
@@ -68,7 +79,7 @@ async function mountPriorityGaps(t, { start, list, refreshPriorities, inspect, p
         const index = Number(url.searchParams.get("ordinal"));
         inspected.push(index);
         const row = fixture.gaps[index];
-        return inspect?.(index) ?? reply({ status: "ready", position: row.position,
+        return inspect?.(index, request.signal) ?? reply({ status: "ready", position: row.position,
           route: row.route,
           color: row.color, disclosure_basis: fixture.disclosure_basis });
       }
@@ -76,8 +87,9 @@ async function mountPriorityGaps(t, { start, list, refreshPriorities, inspect, p
       case "/api/openings/similar-moves": return reply(analysis.similar?.(body) ?? { status: "ranked", moves: [] });
       case "/api/openings/maia": return reply({ kind: "ready", probabilities: {} });
       case "/api/openings/explorer": return reply(analysis.rated?.(body) ?? { kind: "needs_token" });
+      case "/api/openings/repertoires": return reply([]);
       case "/masters": return reply({ moves: [{ uci: "g1f3", white: 50, draws: 20, black: 30 }] });
-      case "/api/coverage/exclusions": return exclusions?.(url, body, request.signal) ?? reply({ dataset: "profile", revision: 0, marks: [] });
+      case "/api/coverage/exclusions": return exclusions?.(url, body, request.signal) ?? outsidePage(url, 0, []);
       case "/api/coverage/preview": return preview(body, request.signal);
       case "/api/coverage/save": return save(request);
       default: throw new Error("Unexpected request " + url);
@@ -124,7 +136,8 @@ const previewResult = { command: "accepted-command", new_replies: 1, conflicts: 
 const saveReceipt = { command: "accepted-command", lines: ["saved-line"] };
 const scopedStorage = "tempo-lean-gap-draft-v1:profile";
 const priorityStorage = scopedStorage + ".priority";
-const readyOutsideHandoff = { status: "ready", san: "e4", target_available: true, targets: [] };
+const readyOutsideHandoff = { status: "ready", san: "e4", target_available: true, targets: [],
+  responses: { status: "ready", complete: true, replies: [{ target: "a", san: "d4", outside: false, affected: false }] } };
 
 function outsidePage(url, revision, marks, handoff = readyOutsideHandoff) {
   return Response.json({ dataset: "profile", revision, marks, more: false,
@@ -574,8 +587,8 @@ test("combined coverage shows both sides and an outside move survives a lost rec
       route: { fen, moves: index === 0 ? ["e2e4", "c7c5"] : ["d2d4", "d7d5"] },
       color: "white", disclosure_basis: "private-basis",
     }),
-    exclusions: (_url, body) => {
-      if (!body) return Response.json({ dataset: "profile", revision: 1, marks: storedMark ? [storedMark] : [], more: false });
+    exclusions: (url, body) => {
+      if (!body) return outsidePage(url, 1, storedMark ? [storedMark] : []);
       deliveries.push(body);
       if (deliveries.length === 1) return Response.json({ error: "Response lost" }, { status: 503 });
       const { color, movement, target, route } = body;
@@ -588,13 +601,14 @@ test("combined coverage shows both sides and an outside move survives a lost rec
   assert.match(coverage.textContent, /White.*Covered 10%.*Outside repertoire 20%.*Black/s);
   await screen.click(/^e4 c5$/);
   await screen.waitFor(/^Confirm Nf3 and next$/);
-  await screen.click(/^Outside repertoire$/);
+  await screen.click(/^Review marking 1… c5 outside repertoire$/);
   await screen.click(/^Mark outside selected repertoire$/);
   await screen.waitFor(/^Retry coverage change$/);
   await screen.click(/^Retry coverage change$/);
   assert.deepEqual(deliveries[0], deliveries[1]);
   assert.equal(deliveries[1].target, "a");
-  assert.equal(deliveries[1].movement, "g1f3");
+  assert.equal(deliveries[1].movement, "c7c5");
+  assert.deepEqual(deliveries[1].route, { fen, moves: ["e2e4"] });
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
   await screen.click(/^Back to list$/);
   await screen.click(/^Outside repertoire moves$/);
@@ -602,6 +616,473 @@ test("combined coverage shows both sides and an outside move survives a lost rec
   assert.equal(deliveries.at(-1).excluded, false);
   assert.deepEqual(deliveries.at(-1).route, deliveries[1].route);
   await screen.until(() => screen.document.body.textContent.includes("No moves marked"), "the restored moves list");
+});
+
+test("a held coverage change and a reply save recover their exact receipts independently", async t => {
+  const marking = deferred();
+  const markRetry = deferred();
+  const saving = deferred();
+  const saveRetry = deferred();
+  const markAttempts = [];
+  const saveAttempts = [];
+  const previews = [];
+  const markJournal = priorityStorage + ".marks.save";
+  const saveJournal = priorityStorage + ".save";
+  let reportReads = 0;
+  let unavailableReport = false;
+  t.after(() => act(async () => {
+    for (const request of [marking, markRetry, saving, saveRetry]) request.resolve({}, { status: 503 });
+  }));
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => {
+      reportReads++;
+      return unavailableReport ? new Response(null, { status: 503 }) : Response.json(fixture);
+    },
+    exclusions: (url, body) => {
+      if (!body) return outsidePage(url, 0, []);
+      markAttempts.push(body);
+      return markAttempts.length === 1 ? marking.response : markRetry.response;
+    },
+    preview: body => {
+      previews.push(body);
+      return Response.json(previewResult);
+    },
+    save: request => {
+      saveAttempts.push(request.body);
+      return saveAttempts.length === 1 ? saving.response : saveRetry.response;
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("a");
+  await screen.click(/^Review marking 1… c5 outside repertoire$/);
+  await screen.click(/^Mark outside selected repertoire$/);
+  assert.equal(markAttempts.length, 1);
+  assert.deepEqual([markAttempts[0].target, markAttempts[0].movement], ["a", "c7c5"]);
+  assert.equal((await screen.waitFor(/^Retry coverage change$/)).disabled, true);
+  assert.equal(screen.document.querySelector("select").disabled, false, "held coverage delivery must leave the reply destination editable");
+  await screen.chooseOwner("b");
+  assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, false);
+  await screen.click(/^Confirm Nf3 and next$/);
+  assert.equal(previews.length, 1);
+  assert.equal(previews[0].priority_repertoire, "b");
+  assert.match(previews[0].pgn, /e4 c5 2. Nf3/);
+  assert.deepEqual(JSON.parse(saveAttempts[0]), { dataset: "profile", draft: previews[0], command: saveReceipt.command });
+
+  await act(async () => marking.resolve({ error: "Coverage response lost" }, { status: 503 }));
+  assert.equal((await screen.waitFor(/^Retry coverage change$/)).disabled, false, "a held reply save must leave the exact coverage retry available");
+  await screen.click(/^Retry coverage change$/);
+  assert.deepEqual(markAttempts, [markAttempts[0], markAttempts[0]]);
+  await act(async () => saving.resolve({ error: "Reply response lost" }, { status: 503 }));
+  assert.equal((await screen.waitFor(/^Retry same save$/)).disabled, false);
+  await screen.click(/^Retry same save$/);
+  assert.deepEqual(saveAttempts, [saveAttempts[0], saveAttempts[0]]);
+  assert.equal(screen.journal.get(saveJournal), saveAttempts[0]);
+  assert.deepEqual(JSON.parse(screen.journal.get(markJournal)), markAttempts[0]);
+
+  const { command, dataset, excluded, movement, target } = markAttempts[0];
+  const readsBeforeReceipt = reportReads;
+  unavailableReport = true;
+  await act(async () => markRetry.resolve({ command, dataset, revision: 1, excluded, movement, target }));
+  unavailableReport = false;
+  assert.equal(screen.journal.has(markJournal), false);
+  assert.deepEqual(JSON.parse(screen.journal.get(priorityStorage + ".marks.saved")), { command, revision: 1 });
+  assert.equal(screen.journal.get(saveJournal), saveAttempts[0]);
+  assert.match(screen.document.body.textContent, /Gap 1 of 2/, "a late coverage receipt must preserve the reply being saved");
+  assert.equal(reportReads, readsBeforeReceipt, "settling a mark must leave the active board on its existing report poll");
+  assert.deepEqual(screen.inspected, [0]);
+
+  await act(async () => saveRetry.resolve(saveReceipt));
+  assert.equal(screen.journal.has(saveJournal), false);
+  assert.deepEqual(JSON.parse(screen.journal.get(priorityStorage + ".saved")), { command: saveReceipt.command, report: "current" });
+  assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+  assert.deepEqual(screen.inspected, [0, 1]);
+});
+
+test("recovering a lost coverage receipt leaves the reopened board and its draft usable", async t => {
+  const retry = deferred();
+  const marks = [];
+  const previews = [];
+  t.after(() => act(async () => retry.resolve({}, { status: 503 })));
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    exclusions: (url, body) => {
+      if (!body) return outsidePage(url, 0, []);
+      marks.push(body);
+      return marks.length === 1 ? Response.json({ error: "Coverage response lost" }, { status: 503 }) : retry.response;
+    },
+    preview: body => {
+      previews.push(body);
+      return Response.json(previewResult);
+    },
+    save: () => Response.json(saveReceipt),
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("a");
+  await screen.click(/^Review marking 1… c5 outside repertoire$/);
+  await screen.click(/^Mark outside selected repertoire$/);
+  await screen.click(/^Back to list$/);
+  await screen.click(/^e4 c5$/);
+  assert.equal(screen.document.querySelector("select").disabled, false, "a lost mark response must leave reply authoring available");
+  await screen.chooseOwner("b");
+  assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, false);
+  await screen.click(/^Retry coverage change$/);
+  assert.deepEqual(marks, [marks[0], marks[0]]);
+  const { command, dataset, excluded, movement, target } = marks[0];
+  await act(async () => retry.resolve({ command, dataset, revision: 1, excluded, movement, target }));
+  assert.match(screen.document.body.textContent, /Gap 1 of 2/, "the matching rank belongs to a new board visit");
+  assert.deepEqual(screen.inspected, [0, 0]);
+  await screen.click(/^Confirm Nf3 and next$/);
+  assert.equal(previews.length, 1);
+  assert.equal(previews[0].priority_repertoire, "b");
+  assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+});
+
+for (const outside of [true, false]) {
+  test(outside ? "opening a repertoire scan from an Outside handoff shows the normal picker"
+    : "opening a repertoire scan from a board handoff preserves the addressed route", async t => {
+    const route = { fen: new Chess().fen(), moves: [] };
+    let priorityReads = 0;
+    const screen = await mountPriorityGaps(t, {
+      start: outside
+        ? { dataset: "profile", outside: { color: "white", target: "a", movement: "e2e4", route } }
+        : { dataset: "profile", book: { id: "a", color: "white" }, route },
+      list: fixture => { priorityReads++; return Response.json(fixture); },
+    });
+    if (outside) {
+      await screen.waitFor(/^Mark outside selected repertoire$/);
+      await screen.click(/^Scan a repertoire$/);
+      await screen.waitFor(/^Scan repertoire$/);
+      assert.equal(screen.button(/^Scan from board position$/), undefined);
+    } else {
+      await screen.waitFor(/^Scan from board position$/);
+      assert.match(screen.document.body.textContent, /Starting position · white/);
+      assert.equal(screen.button(/^Scan repertoire$/), undefined);
+    }
+    assert.equal(priorityReads, 0);
+  });
+}
+
+test("a linked scan keeps its draft and exact save through the mark form while suspending scan reads", async t => {
+  const board = new Chess();
+  const route = { fen: board.fen(), moves: [] };
+  board.move("e4");
+  board.move("e5");
+  const book = { id: "a", color: "white", example_line: "Italian" };
+  const report = {
+    id: "linked-report", dataset: "profile", disclosure_basis: "current-basis", model: "Maia",
+    scan: { repertoire: book.id, color: book.color, variant: "linked", route, through: 10 },
+    variant_name: "Linked repertoire", authored: 0, ended: 0, unresolved: 0, conflict: 0, total: 1,
+    gaps: [{ fen: board.fen(), moves: ["e2e4", "e7e5"], probability: 0.5 }],
+  };
+  const address = { kind: "gap", report: report.id, gap: 0 };
+  const pgn = "1. e4 e5 2. Bc4";
+  const receipt = { address, command: "linked-save", dataset: report.dataset, draft: "draft-digest", destination: "variant" };
+  const save = deferred();
+  const scanReads = [];
+  const markedReads = [];
+  const saves = [];
+  let priorityReads = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => { priorityReads++; return Response.json(fixture); },
+    exclusions: (url, body) => {
+      assert.equal(body, undefined);
+      markedReads.push(JSON.parse(url.searchParams.get("handoff")));
+      return outsidePage(url, 0, [], { ...readyOutsideHandoff, san: "e5",
+        targets: [{ id: "linked", name: report.variant_name }] });
+    },
+    scopedRequest: (url, body) => {
+      const reads = {
+        "/api/openings/repertoires": [book],
+        "/api/openings/repertoires/a/white": book,
+        "/api/coverage/variants/a/white": { dataset: report.dataset, variants: [{ id: "linked", name: report.variant_name }] },
+        "/api/coverage/linked-report/gaps": report,
+      };
+      if (reads[url.pathname]) {
+        scanReads.push(url.pathname);
+        return Response.json(reads[url.pathname]);
+      }
+      if (url.pathname === "/api/coverage/variants/preview") {
+        assert.deepEqual(body, { address, pgn, dataset: report.dataset });
+        return Response.json(receipt);
+      }
+      if (url.pathname === "/api/coverage/variants/save") {
+        saves.push(body);
+        return save.response;
+      }
+    },
+  });
+  screen.journal.set(scopedStorage, JSON.stringify({
+    book: "a/white", variant: "linked", variantDataset: report.dataset, report: report.id, index: 0,
+  }));
+  const editor = () => screen.document.querySelector("textarea");
+  const editorText = textarea => textarea.value || textarea.defaultValue;
+  const mark = /^Review marking e5 outside repertoire$/;
+  const back = /^Back to repertoire scan$/;
+  const scanTab = /^Scan a repertoire$/;
+  await screen.click(scanTab);
+  const initial = editorText(await screen.until(editor, "linked gap editor"));
+  await act(async () => {
+    editor().value = pgn;
+    editor().dispatchEvent(new screen.document.defaultView.Event("input", { bubbles: true }));
+  });
+  const readsBeforeMark = scanReads.length;
+  const priorityBeforeMark = priorityReads;
+  await screen.click(mark);
+  await screen.until(() => markedReads.length === 1, "exact mark handoff");
+  assert.deepEqual(markedReads[0], {
+    color: "white", target: "linked", movement: "e7e5", route: { ...route, moves: ["e2e4"] },
+  });
+  await screen.visibility(true);
+  await screen.visibility(false);
+  await screen.until(() => markedReads.length === 2, "mark handoff refresh");
+  assert.equal(scanReads.length, readsBeforeMark, "mark view must not load the scan report or picker");
+  assert.equal(priorityReads, priorityBeforeMark, "mark view must not load ranked gaps");
+  assert.equal(editor(), null);
+  await screen.click(back);
+  assert.equal(editorText(await screen.until(editor, "restored linked gap editor")), pgn);
+  assert.ok(scanReads.slice(readsBeforeMark).includes("/api/coverage/linked-report/gaps"));
+  assert.equal(screen.button(/^Scan repertoire$/).disabled, true, "the retained draft still guards a rescan");
+
+  await screen.click(mark);
+  assert.equal(screen.button(scanTab).getAttribute("aria-pressed"), "true");
+  await screen.click(scanTab);
+  assert.equal(editorText(await screen.until(editor, "linked gap editor after selecting the active scan tab")), pgn);
+
+  await screen.click(/^Preview$/);
+  await screen.click(/^Save to Linked repertoire$/);
+  assert.deepEqual(saves, [{ draft: { address, pgn }, command: receipt.command, dataset: report.dataset }]);
+  const saveKey = "tempo-lean-variant-save-v1:profile";
+  const command = screen.journal.get(saveKey);
+  assert.deepEqual(JSON.parse(command), { draft: { address, pgn }, command: receipt.command, expected: receipt });
+  await screen.click(mark);
+  assert.equal(screen.journal.get(saveKey), command);
+  const readsBeforeReceipt = scanReads.length;
+  await act(async () => save.resolve(receipt));
+  assert.equal(screen.journal.has(saveKey), false);
+  assert.deepEqual(JSON.parse(screen.journal.get(saveKey + ".accepted")), receipt);
+  assert.equal(scanReads.length, readsBeforeReceipt, "an accepted save must not reopen the scan while marking");
+  await screen.click(back);
+  assert.equal(editorText(await screen.until(editor, "linked gap editor after acceptance")), initial);
+  assert.equal(screen.button(/^Scan repertoire$/).disabled, false, "the exact receipt clears the submitted draft");
+});
+
+for (const throughScan of [false, true]) {
+  test(throughScan ? "Priority gaps selects the ranked list after visiting Scan from a Browse mark"
+    : "Priority gaps selects the ranked list directly from a Browse mark", async t => {
+    const move = { color: "white", target: "a", route: { fen: new Chess().fen(), moves: [] }, movement: "e2e4" };
+    const markJournal = priorityStorage + ".marks.save";
+    const priority = /^Priority gaps$/;
+    const scan = /^Scan a repertoire$/;
+    const markedPanel = '[aria-label="Outside repertoire moves"]';
+    const deliveries = [];
+    const screen = await mountPriorityGaps(t, {
+      start: { dataset: "profile", outside: move },
+      list: fixture => Response.json(fixture),
+      exclusions: (url, body) => {
+        if (!body) return outsidePage(url, 0, []);
+        deliveries.push(body);
+        return deliveries.length === 1 ? new Response(null, { status: 503 }) : Response.json({ ...body, revision: 1 });
+      },
+    });
+    await screen.click(/^Mark outside selected repertoire$/);
+    const pending = screen.journal.get(markJournal);
+    assert.deepEqual(JSON.parse(pending), deliveries[0]);
+    const priorityPressedInOutside = screen.button(priority).getAttribute("aria-pressed");
+    if (throughScan) {
+      await screen.click(scan);
+      await screen.waitFor(/^Scan repertoire$/);
+      assert.equal(screen.button(scan).getAttribute("aria-pressed"), "true");
+      assert.equal(screen.journal.get(markJournal), pending);
+    }
+
+    await screen.click(priority);
+    assert.equal(Boolean(screen.document.querySelector(markedPanel)), false, "explicit Priority selection must dismiss the Browse handoff");
+    await screen.waitFor(/^e4 c5$/);
+    assert.equal(priorityPressedInOutside, "false");
+    assert.equal(screen.button(priority).getAttribute("aria-pressed"), "true");
+    assert.equal(screen.button(scan).getAttribute("aria-pressed"), "false");
+    assert.equal(screen.journal.get(markJournal), pending);
+    assert.equal(deliveries.length, 1);
+    await screen.click(/^Retry coverage change$/);
+    assert.deepEqual(deliveries, [deliveries[0], deliveries[0]]);
+    assert.equal(screen.journal.has(markJournal), false);
+    assert.deepEqual(JSON.parse(screen.journal.get(priorityStorage + ".marks.saved")),
+      { command: deliveries[0].command, revision: 1 });
+
+    await screen.click(/^Outside repertoire moves$/);
+    assert.equal(screen.button(/^Mark outside selected repertoire$/), undefined, "the dismissed handoff must stay closed");
+    await screen.click(/^Back to priority gaps$/);
+    await screen.waitFor(/^e4 c5$/);
+    assert.equal(screen.button(priority).getAttribute("aria-pressed"), "true");
+  });
+}
+
+for (const withheld of [false, true]) {
+  test(withheld ? "the addressed gap check hides an active board when its reply becomes protected"
+    : "the addressed gap check keeps a valid reply save available during a failed Priority list refresh", async t => {
+    const fen = new Chess().fen();
+    const route = { fen, moves: ["e2e4", "c7c5"] };
+    const stages = [];
+    const saves = [];
+    let reportReads = 0;
+    let gapReads = 0;
+    const screen = await mountPriorityGaps(t, {
+      list: fixture => reportReads++ === 0 ? Response.json(fixture) : new Response(null, { status: 500 }),
+      inspect: () => {
+        gapReads++;
+        return Response.json(withheld && gapReads > 1 ? { status: "withheld" } : {
+          status: "ready", route, position: "sicilian", color: "white", disclosure_basis: "private-basis",
+        });
+      },
+      preview: draft => { stages.push(draft); return Response.json(previewResult); },
+      save: request => { saves.push(JSON.parse(request.body)); return Response.json(saveReceipt); },
+    });
+    await screen.click(/^e4 c5$/);
+    await screen.chooseOwner("a");
+    await screen.waitFor(/^Confirm Nf3 and next$/);
+    await screen.until(() => gapReads > 1, "the narrow board check after ranking became unavailable");
+    if (withheld) {
+      assert.equal(screen.button(/^Confirm Nf3 and next$/), undefined);
+      assert.deepEqual(stages, []);
+      assert.deepEqual(saves, []);
+    } else {
+      await screen.click(/^Confirm Nf3 and next$/);
+      assert.equal(stages.length, 1);
+      assert.equal(stages[0].priority_repertoire, "a");
+      assert.deepEqual(saves, [{ dataset: "profile", draft: stages[0], command: saveReceipt.command }]);
+      assert.equal(screen.journal.has(priorityStorage + ".save"), false);
+    }
+  });
+}
+
+test("failed Priority list refreshes allow one addressed recheck to reach its deadline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const advance = ms => act(async () => { t.mock.timers.tick(ms); });
+  const confirm = /^Confirm Nf3 and next$/;
+  const checks = [];
+  let reportReads = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => reportReads++ === 0 ? Response.json(fixture) : new Response(null, { status: 500 }),
+    inspect: (_index, signal) => {
+      checks.push(signal);
+      if (checks.length > 1) return new Promise(() => {});
+    },
+  });
+  assert.ok(screen.button(/^e4 c5$/));
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("a");
+  await advance(110);
+  assert.equal(screen.button(confirm)?.disabled, false);
+  assert.equal(checks.length, 1);
+
+  await advance(1690);
+  assert.equal(checks.length, 2);
+  await advance(1000);
+  assert.equal(checks[1].reason?.name, "TimeoutError");
+  await advance(300);
+  assert.equal(checks.length, 3);
+  await advance(500);
+  assert.equal(reportReads, 3, "the next ranked poll fails during the addressed retry");
+  const interrupted = checks[2].aborted;
+  await advance(500);
+  assert.ok(!screen.button(confirm), "Confirm disappears when the addressed retry times out");
+  assert.equal(interrupted, false, "the ranked poll leaves the addressed retry in flight");
+  assert.equal(checks.length, 3);
+  assert.equal(checks[2].reason?.name, "TimeoutError");
+});
+
+test("Back to list withholds previously ranked gaps after list and board checks fail", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const advance = ms => act(async () => { t.mock.timers.tick(ms); });
+  let listReads = 0;
+  let boardReads = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => {
+      if (++listReads === 1) return Response.json(fixture);
+      if (listReads === 2) return new Response(null, { status: 500 });
+      return Response.json({ ...fixture, gaps: [fixture.gaps[0], { withheld: true }], disclosure_basis: "fresh" });
+    },
+    inspect: () => ++boardReads === 1 ? undefined : new Response(null, { status: 500 }),
+  });
+  assert.ok(screen.button(/^d4 d5$/));
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("a");
+  await advance(110);
+  assert.equal(screen.button(/^Confirm Nf3 and next$/)?.disabled, false);
+
+  await advance(1690);
+  assert.ok(!screen.button(/^Confirm Nf3 and next$/));
+  const skipDisabled = screen.button(/^Skip$/)?.disabled;
+  await screen.click(/^Back to list$/);
+  assert.ok(!screen.button(/^d4 d5$/), "Back cannot redisclose a cached row after the ranked read fails");
+  assert.ok(!screen.button(/^e4 c5$/));
+  assert.equal(skipDisabled, true);
+  assert.deepEqual(screen.inspected, [0, 0]);
+
+  await advance(1800);
+  assert.ok(screen.button(/^e4 c5$/), "the next successful response restores its disclosed row");
+  assert.ok(!screen.button(/^d4 d5$/));
+  assert.match(screen.document.body.textContent, /Hidden during Study/);
+});
+
+test("an active gap navigates only fresh ranked pages after a same-generation list recovery", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const advance = ms => act(async () => { t.mock.timers.tick(ms); });
+  let listReads = 0;
+  const offsets = [];
+  const screen = await mountPriorityGaps(t, {
+    list: (fixture, url) => {
+      const offset = url.searchParams.get("offset");
+      if (offset !== null) {
+        offsets.push(offset);
+        return Response.json({ ...fixture, gaps: [{ withheld: true }] });
+      }
+      if (++listReads === 1) return Response.json(fixture);
+      if (listReads === 2) return new Response(null, { status: 500 });
+      return Response.json({ ...fixture, gaps: fixture.gaps.slice(0, 1) });
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await advance(1800);
+  await advance(1800);
+  await screen.click(/^Skip$/);
+  assert.deepEqual(screen.inspected, [0, 0], "navigation cannot open the old second gap");
+  assert.deepEqual(offsets, ["1"], "the recovered list supplies a fresh continuation");
+});
+
+test("a recovered ranked disclosure basis revokes a board with an addressed retry in flight", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const advance = ms => act(async () => { t.mock.timers.tick(ms); });
+  const recheck = deferred();
+  const probes = [];
+  let listReads = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => {
+      if (++listReads === 1) return Response.json(fixture);
+      if (listReads === 2) return new Response(null, { status: 500 });
+      return Response.json({ ...fixture, gaps: [{ withheld: true }, fixture.gaps[1]], disclosure_basis: "fresh" });
+    },
+    inspect: (_index, signal) => {
+      probes.push(signal);
+      if (probes.length > 1) return recheck.response;
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("a");
+  await advance(110);
+  assert.equal(screen.button(/^Confirm Nf3 and next$/)?.disabled, false);
+  await advance(1690);
+  await advance(1000);
+  await advance(300);
+  assert.equal(probes.length, 3);
+  assert.equal(probes[2].aborted, false);
+
+  await advance(500);
+  assert.ok(!screen.button(/^Confirm Nf3 and next$/));
+  assert.equal(probes[2].aborted, true);
+  await act(async () => recheck.resolve({ ...screen.fixture.gaps[0], status: "ready", disclosure_basis: "private-basis" }));
+  assert.ok(!screen.button(/^Confirm Nf3 and next$/), "the superseded reply cannot restore the board");
+  assert.ok(screen.button(/^d4 d5$/));
 });
 
 for (const staleRestore of [false, true]) {
@@ -622,10 +1103,10 @@ for (const staleRestore of [false, true]) {
       },
       exclusions: (url, body) => {
         if (!body) {
-          reads.push({ dataset: url.searchParams.get("dataset"), offset: url.searchParams.get("offset") });
-          return Response.json({ dataset: "profile", revision, marks: [
+          if (!url.searchParams.has("handoff")) reads.push({ dataset: url.searchParams.get("dataset"), offset: url.searchParams.get("offset") });
+          return outsidePage(url, revision, [
             ...(marked ? [marked] : []), ...(withheld ? [null] : []),
-          ], more: false });
+          ]);
         }
         writes.push(body);
         if (body.revision !== revision) {
@@ -640,7 +1121,7 @@ for (const staleRestore of [false, true]) {
     await screen.click(/^e4 c5$/);
     await screen.chooseOwner("a");
     await screen.waitFor(/^Confirm Nf3 and next$/);
-    await screen.click(/^Outside repertoire$/);
+    await screen.click(/^Review marking 1… c5 outside repertoire$/);
     await screen.click(/^Mark outside selected repertoire$/);
     await screen.click(/^Back to list$/);
     outside = true;
@@ -889,8 +1370,81 @@ test("Outside clears a selected alternate target when the owning page drops that
   assert.equal(screen.document.querySelector("select").value, "__choose");
   assert.equal(screen.button(/^Mark outside selected repertoire$/).disabled, true);
   await screen.chooseOwner("");
-  await screen.click(/^Mark outside all repertoires$/);
+  assert.equal((await screen.waitFor(/^Continue to confirmation$/)).getAttribute("aria-haspopup"), "dialog");
+  await screen.click(/^Continue to confirmation$/);
+  await screen.click(/^Mark outside anyway$/);
   assert.deepEqual(writes.map(body => body.target), [""]);
+});
+
+for (const covered of [true, false]) {
+  test(covered ? "Browse shows the other book's saved reply and marks the move in Slav"
+    : "Browse requires confirmation before marking a move with no saved reply", async t => {
+    const route = { fen: new Chess().fen(), moves: [] };
+    const writes = [];
+    const targets = [{ id: "slav", name: "Slav" }, { id: "sicilian", name: "Sicilian" }];
+    const movement = covered ? "e2e4" : "c2c4";
+    const screen = await mountPriorityGaps(t, {
+      start: { dataset: "profile", outside: { color: "black", target: "slav", route, movement } },
+      list: () => { throw new Error("The mark form must never read Priority"); },
+      exclusions: (url, body) => {
+        if (!body) return outsidePage(url, 9, writes, {
+          status: "ready", label: covered ? "1.e4" : "1.c4", target_available: true, targets,
+          responses: { status: "ready", complete: true,
+            replies: covered ? [{ target: "sicilian", san: "c5", affected: true, outside: false }] : [] },
+        });
+        writes.push(body);
+        return Response.json({ ...body, revision: 10 });
+      },
+    });
+    const action = covered ? /^Mark outside selected repertoire$/ : /^Continue to confirmation$/;
+    const control = await screen.waitFor(action);
+    if (covered) assert.match(screen.document.body.textContent, /Saved replies remaining at this position.*Sicilian · c5/s);
+    else assert.equal(control.getAttribute("aria-haspopup"), "dialog");
+    await screen.click(action);
+    if (covered) {
+      assert.equal(screen.document.querySelector("dialog[open]"), null);
+    } else {
+      const dialog = screen.document.querySelector("dialog[open]");
+      assert.match(dialog?.textContent ?? "", /No saved reply is available for 1\.c4 in any Black repertoire\./);
+      assert.equal(writes.length, 0, "the first click must not deliver an uncovered mark");
+      await act(async () => dialog.querySelector("button").click());
+      assert.equal(screen.document.querySelector("dialog[open]"), null);
+      assert.equal(writes.length, 0);
+      await screen.click(action);
+      await screen.click(/^Mark outside anyway$/);
+    }
+    assert.deepEqual(writes.map(write => [write.target, write.movement, write.revision]), [["slav", movement, 9]]);
+  });
+}
+
+test("Browse shows the selected repertoire's saved reply when marking a different learner move", async t => {
+  const move = { color: "black", target: "sicilian", route: { fen: new Chess().fen(), moves: ["e2e4"] }, movement: "e7e5" };
+  const writes = [];
+  const screen = await mountPriorityGaps(t, {
+    start: { dataset: "profile", outside: move },
+    list: () => { throw new Error("The mark form must never read Priority"); },
+    exclusions: (url, body) => {
+      if (!body) return outsidePage(url, 9, [], {
+        status: "ready", label: "1…e5", target_available: true,
+        targets: [{ id: "sicilian", name: "Sicilian" }, { id: "open", name: "Open Games" }, { id: "cut", name: "Scandinavian" }],
+        responses: { status: "ready", complete: true, replies: [
+          { target: "sicilian", san: "c5", affected: false, outside: false },
+          { target: "open", san: "e5", affected: true, outside: false },
+          { target: "cut", san: "d5", affected: false, outside: true },
+        ] },
+      });
+      writes.push(body);
+      return Response.json({ ...body, revision: 10 });
+    },
+  });
+  const action = /^Mark outside selected repertoire$/;
+  assert.equal((await screen.waitFor(action)).getAttribute("aria-haspopup"), null);
+  assert.match(screen.document.body.textContent, /Saved replies remaining at this position/);
+  assert.deepEqual([...screen.document.querySelectorAll("fieldset li")].map(item => item.textContent),
+    ["Sicilian · c5", "Open Games · e5"]);
+  await screen.click(action);
+  assert.equal(screen.document.querySelector("dialog[open]"), null);
+  assert.deepEqual(writes.map(write => [write.target, write.movement, write.revision]), [["sicilian", "e7e5", 9]]);
 });
 
 test("Outside offers an omitted current start target and removes it when its scope disappears", async t => {
