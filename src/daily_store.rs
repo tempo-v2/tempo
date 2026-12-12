@@ -3343,6 +3343,8 @@ mod tests {
                 AuthAction::Read { table_name: "daily_day", column_name: "order_profile" } if !writer => true,
                 AuthAction::Read { table_name: "daily_new_stage", column_name } if writer =>
                     matches!(column_name, "day" | "kind" | "generation" | "expires"),
+                // Basis::current fences the published priority proof after a reset.
+                AuthAction::Read { table_name: "daily_clock", column_name: "introduction_reset" } => true,
                 AuthAction::Read { table_name: "daily_clock", column_name: "new_generation" } if writer => true,
                 AuthAction::Read { table_name: "daily_new_size", column_name } =>
                     matches!(column_name, "day" | "kind" | "generation" | "ready" | "total"),
@@ -3355,11 +3357,10 @@ mod tests {
                     worker_sql_allowed(Lane::Order, true, event)
                         || worker_sql_allowed(Lane::Openings, true, event)
                         || matches!(event.action, AuthAction::Read { .. })
-                           && (worker_sql_allowed(Lane::Order, false, event)
-                               || worker_sql_allowed(Lane::AddNew, false, event))
+                           && worker_sql_allowed(Lane::Order, false, event)
                 }
-                _ => [Lane::Order, Lane::Openings, Lane::AddNew].into_iter()
-                    .any(|source| worker_sql_allowed(source, false, event)),
+                _ => worker_sql_allowed(Lane::Order, false, event)
+                    || worker_sql_allowed(Lane::Openings, false, event),
             };
         }
         match event.action {
@@ -3577,6 +3578,13 @@ mod tests {
         let mut db = Database::init(&path)?;
         let now = Utc::now().timestamp();
         let (_, higher) = rebuild::fixture(&mut db, now)?;
+        db.execute("UPDATE daily_clock SET priority=1", [])?;
+        let basis = crate::opening_priority::Basis::current(&db)?.context("priority basis")?;
+        let prefix = serde_json::to_string(&[crate::opening_priority::Proof {
+            card: higher.clone(),
+            parents: Vec::new(),
+        }])?;
+        crate::opening_priority::publish_prefix(&db, &basis, &prefix, 0, 1)?;
         let dataset = db::dataset(&db)?;
         let before = counts(&db, now)?.context("counts before rebuild")?;
         let request = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -3587,9 +3595,17 @@ mod tests {
         let changed = guarded_worker_turn(&path, &writer, now, Lane::Rebuild, &mut None, &guard).await?;
         assert!(changed);
         assert_worker_guard(&guard);
-        let probe = WorkerSqlGuard::default();
+        fn assert_private_goal_reads_denied(db: &Connection) {
+            for column in ["game_line", "summary", "completion_cards"] {
+                let sql = format!("SELECT {column} FROM opening_priority");
+                let denied = db.prepare(&sql).err().and_then(|error| error.sqlite_error_code());
+                assert_eq!(denied, Some(rusqlite::ErrorCode::AuthorizationForStatementDenied), "{sql}");
+            }
+        }
+
         writer.foreground(move |db| {
-            install_worker_guard(db, Lane::Rebuild, probe, true);
+            install_worker_guard(db, Lane::Rebuild, WorkerSqlGuard::default(), true);
+            assert_private_goal_reads_denied(db);
             let denied = db.execute("UPDATE daily_day SET opening_charged=opening_charged", []);
             db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
             db.flush_prepared_statement_cache();
@@ -3597,6 +3613,10 @@ mod tests {
             Ok(())
         }).await?;
         let after = Database::read(&path)?;
+        install_worker_guard(&after, Lane::Rebuild, WorkerSqlGuard::default(), false);
+        assert_private_goal_reads_denied(&after);
+        after.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        after.flush_prepared_statement_cache();
         let after_counts = counts(&after, now)?.context("counts after rebuild")?;
         for key in ["new", "reviews", "captured", "games", "immediate"] {
             assert_eq!(before[key], after_counts[key], "{key}");
