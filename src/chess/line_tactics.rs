@@ -554,6 +554,13 @@ fn check_restricted_targets(
         {
             restricted.add(from);
         }
+        // A different piece may interpose between the attacker and a
+        // stationary victim. Credit only the threat this reply blocks.
+        for target in targets.without(from) {
+            if attacks::between(attacker, target).contains(reply.to()) {
+                restricted.add(target);
+            }
+        }
     }
     Ok(restricted)
 }
@@ -790,6 +797,45 @@ mod tests {
         let already_pinned = position("k7/8/8/3r4/8/8/N5B1/R6K w - - 0 1")?;
         assert!(roots(&already_pinned, Family::Discovery, deadline())?.contains(&root));
         assert!(prove(&already_pinned, &root, deadline())?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn discovered_check_denies_interposition_on_the_movers_threat_ray() -> Result<()> {
+        let root = Root {
+            movement: "a2d5".to_owned(),
+            kind: Kind::DiscoveredCheck,
+        };
+        for (fen, defense, interposes) in [
+            ("2B5/1np5/k7/8/8/8/B7/R6K w - - 0 1", "c7c6", true),
+            ("2B5/1n1p4/k7/8/8/8/B7/R6K w - - 0 1", "d7d6", false),
+        ] {
+            let board = position(fen)?;
+            assert!(roots(&board, Family::Discovery, deadline())?.contains(&root));
+            let after = board.clone().play(parse_move(&board, &root.movement)?)?;
+            assert_eq!(after.checkers().single_square(), Some(Square::A1));
+            assert!(parse_move(&after, defense).is_err());
+            let without_check =
+                position_without_slider(&after, Square::A1).expect("remove the revealed rook");
+            let defended = without_check
+                .clone()
+                .play(parse_move(&without_check, defense)?)?;
+            assert_eq!(legal_threat(&defended, Square::D5, Square::B7), !interposes);
+            let proof = prove(&board, &root, deadline())?;
+            if interposes {
+                let mut replies: Vec<_> = after.legal_moves().into_iter().map(uci).collect();
+                replies.sort_unstable();
+                assert_eq!(replies, ["a6b5", "a6b6"]);
+                let proof = proof.expect("the opened check prevents a legal ray interposition");
+                assert_eq!(proof.payoff.movements.last().unwrap(), "d5b7");
+                assert_eq!(proof.payoff.gain, 3);
+            } else {
+                assert!(
+                    proof.is_none(),
+                    "a move outside the threat ray changes no capture"
+                );
+            }
+        }
         Ok(())
     }
 

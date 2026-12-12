@@ -317,6 +317,48 @@ mod tests {
     }
 
     #[test]
+    fn qualification_publishes_discovered_check_that_denies_interposition() -> Result<()> {
+        use super::super::{
+            next, submit,
+            test_support::{fixture_evidence, test_deadline},
+        };
+
+        let directory = tempfile::tempdir()?;
+        let mut db = db::Database::init(&directory.path().join("check-interposition.sqlite3"))?;
+        let fen = "2B5/1np5/k7/8/8/8/B7/R6K w - - 0 1";
+        let pgn = format!(
+            "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kh2 1/2-1/2"
+        );
+        let archived =
+            games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
+            panic!("fixture game should be new");
+        };
+        let board = chess::position(fen)?;
+        let finding = LineFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            played: "h1h2".into(),
+            fen: fen.into(),
+            roots: line_tactics::roots(&board, line_tactics::Family::Discovery, test_deadline())?,
+        };
+        let tx = db.transaction()?;
+        assert_eq!(record(&tx, "discovery", 1, &game, &finding)?, 1);
+        tx.commit()?;
+        let work = next(&db, 0)?.expect("addressed discovery finding");
+        let evidence = fixture_evidence(&work, "a2d5")?;
+        assert_eq!(
+            submit(&mut db, &work, &evidence, test_deadline())?,
+            "published"
+        );
+        let exercises = catalog::tactics(&db, "")?;
+        assert_eq!(exercises.len(), 1);
+        assert_eq!(exercises[0].name, "Discovered check");
+        assert_eq!(exercises[0].route.moves.last().unwrap(), "d5b7");
+        Ok(())
+    }
+
+    #[test]
     fn qualified_fork_replaces_only_the_current_motif_in_either_order() -> Result<()> {
         let root = tempfile::tempdir()?;
         let fen = "4q3/8/8/4k3/8/8/8/R6K w - - 0 1";
