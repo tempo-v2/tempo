@@ -6,7 +6,7 @@ export const exclusionEndpoint = "coverage/exclusions";
 
 export function OutsideMove({ targets, owner, san, disabled, onMark, initiallyOpen = false }) {
   const [open, setOpen] = useState(initiallyOpen);
-  const [choice, setChoice] = useState(owner || (targets.length === 1 ? targets[0].id : null));
+  const [choice, setChoice] = useState(initiallyOpen ? owner : owner || (targets.length === 1 ? targets[0].id : null));
   const selected = choice === "" || targets.some(target => target.id === choice) ? choice : null;
   useLayoutEffect(() => {
     if (choice != null && selected == null) setChoice(null);
@@ -57,13 +57,16 @@ export function OutsideMoves({ dataset, refresh, busy, start, onMark, onRestore,
     };
   }, [dataset, offset, handoff, refresh]);
   const ready = start && view?.handoffRequest === handoff && view.handoff?.status === "ready";
-  const targets = ready ? (view.handoff.targets ?? []) : [];
+  const hasStartTarget = ready && view.handoff.target_available;
+  const targets = ready ? (view.handoff.targets ?? []).filter(target => hasStartTarget || target.id !== start.target) : [];
+  if (hasStartTarget && start.target && !targets.some(target => target.id === start.target)) {
+    targets.unshift({ id: start.target, name: start.name ?? "Selected repertoire" });
+  }
   return <section aria-label="Outside repertoire moves">
     <button type="button" onClick={onClose}>Back to priority gaps</button>
     <h3>Outside repertoire</h3>
-    {ready && <OutsideMove initiallyOpen owner={start.target} san={view.handoff.san}
-      targets={targets.some(target => target.id === start.target) ? targets
-        : [{ id: start.target, name: start.name ?? "Selected repertoire" }, ...targets]}
+    {ready && <OutsideMove initiallyOpen owner={hasStartTarget ? start.target : null} san={view.handoff.san}
+      targets={targets}
       disabled={busy} onMark={target => onMark({ color: start.color, route: start.route, movement: start.movement, target }, view.revision)} />}
     {start && view?.handoff?.status === "withheld" && <p role="status">Finish the active Study exercise to mark this move.</p>}
     {start && view?.handoff?.status === "unavailable" && <p role="status">This move is unavailable for marking.</p>}

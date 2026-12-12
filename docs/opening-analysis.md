@@ -52,9 +52,11 @@ and Catalog and Variants supply bounded display labels. A withheld handoff
 hides its move and choices. An addressed command denial clears that handoff
 while accepted receipt recovery continues through the exact journal.
 
-When choice metadata is unavailable, an authorized handoff can still use
-its addressed target or the side-wide scope. A retained mark with an
-unavailable label keeps its exact restore address. The read has its own
+The read checks the handoff's exact target through the fresh mark command's
+scope rule. A current target remains a choice when the choice page omits it
+or its label is unavailable. A retired target leaves the side-wide scope and
+any available alternates selectable. A retained mark with an unavailable
+label keeps its exact restore address. The read has its own
 physical admission slot, a 750-millisecond deadline, a two-million-step
 SQLite limit, and a 2 MiB response limit.
 

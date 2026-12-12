@@ -167,6 +167,21 @@ fn check_disclosure(mark: &Mark, board: &Chess, withheld: &[String]) -> Result<(
     Ok(())
 }
 
+fn check_target(db: &Connection, mark: &Mark) -> Result<()> {
+    if mark.target.is_empty() {
+        return Ok(());
+    }
+    let base = opening_variants::coverage_base(db, &mark.target, &mark.color)?;
+    catalog::existing_repertoire(db, base.as_deref().unwrap_or(&mark.target), &mark.color)
+        .map_err(|error| {
+            if error.is::<catalog::MissingRepertoire>() {
+                Rejected::MissingTarget.into()
+            } else {
+                error
+            }
+        })
+}
+
 fn change(
     db: &mut Connection,
     input: &Command,
@@ -207,16 +222,8 @@ fn change(
     let (board, movement) = legal_edge(mark)?;
     let movement = chess::uci(movement);
     check_disclosure(mark, &board, &withheld(&tx)?)?;
-    if input.excluded && !mark.target.is_empty() {
-        let base = crate::opening_variants::coverage_base(&tx, &mark.target, &mark.color)?;
-        catalog::existing_repertoire(&tx, base.as_deref().unwrap_or(&mark.target), &mark.color)
-            .map_err(|error| {
-                if error.is::<catalog::MissingRepertoire>() {
-                    Rejected::MissingTarget.into()
-                } else {
-                    error
-                }
-            })?;
+    if input.excluded {
+        check_target(&tx, mark)?;
     }
     let position = chess::position_id(&board);
     let key = (&mark.color, &position, &movement, &mark.target);
@@ -327,7 +334,11 @@ fn targets(db: &Connection, color: &str, stopped: &dyn Fn() -> bool) -> Result<V
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Handoff {
-    Ready { san: String, targets: Vec<Value> },
+    Ready {
+        san: String,
+        target_available: bool,
+        targets: Vec<Value>,
+    },
     Withheld,
     Unavailable,
 }
@@ -344,21 +355,21 @@ fn handoff(
         check_edge_size(&mark)?;
         let (board, movement) = legal_edge(&mark)?;
         check_disclosure(&mark, &board, withheld)?;
-        Ok((mark.color, board, movement))
+        Ok((mark, board, movement))
     })();
-    let (color, board, movement) = match addressed {
+    let (mark, board, movement) = match addressed {
         Ok(edge) => edge,
         Err(error) if error.is::<crate::study_disclosure::OpeningAnswerWithheld>() => {
             return Ok(Handoff::Withheld);
         }
         Err(_) => return Ok(Handoff::Unavailable),
     };
-    // The addressed Browse choice and the side-wide option remain usable
-    // when the supplemental choices are unavailable.
-    let targets = targets(db, &color, stopped).unwrap_or_default();
+    let target_available = check_target(db, &mark).is_ok();
+    let targets = targets(db, &mark.color, stopped).unwrap_or_default();
     ensure!(!stopped(), optional_read::Unavailable);
     Ok(Handoff::Ready {
         san: SanPlus::from_move(board, movement).to_string(),
+        target_available,
         targets,
     })
 }
@@ -477,6 +488,7 @@ mod tests {
             let empty: Value = get().send().await?.error_for_status()?.json().await?;
             assert_eq!(empty["marks"], json!([]));
             assert_eq!(empty["handoff"]["san"], "e4");
+            assert_eq!(empty["handoff"]["target_available"], true);
             assert_eq!(empty["handoff"]["targets"], json!([
                 {"id":"italian","name":"Italian"},
                 {"id":"evans","name":"Italian · Evans"}
@@ -508,6 +520,12 @@ mod tests {
             let selected = choices(&full);
             assert_eq!(selected.len(), MAX_CHOICES);
             assert_eq!(selected.last().map(String::as_str), Some("variant-125"));
+            let mut beyond_cap = edge.clone();
+            beyond_cap["target"] = json!("variant-126");
+            let direct: Value = request(&beyond_cap.to_string())
+                .send().await?.error_for_status()?.json().await?;
+            assert_eq!(direct["handoff"]["target_available"], true);
+            assert_eq!(choices(&direct), selected);
             db.execute("UPDATE opening_variant SET name='A first label' WHERE id='variant-126'", [])?;
             db.execute(
                 "UPDATE repertoire_choices SET example_line=?1 WHERE repertoire_id='italian'",
@@ -551,6 +569,7 @@ mod tests {
             let retained: Value = get().send().await?.error_for_status()?.json().await?;
             assert_eq!(retained["marks"][0]["target"], "evans");
             assert_eq!(retained["marks"][0]["target_name"], Value::Null);
+            assert_eq!(retained["handoff"]["target_available"], false);
             assert_eq!(retained["handoff"]["targets"], json!([{"id":"italian","name":"King Pawn"}]));
             db.execute("DROP TABLE opening_variant", [])?;
             let unavailable: Value = get().send().await?.error_for_status()?.json().await?;

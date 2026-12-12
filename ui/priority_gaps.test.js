@@ -124,7 +124,7 @@ const previewResult = { command: "accepted-command", new_replies: 1, conflicts: 
 const saveReceipt = { command: "accepted-command", lines: ["saved-line"] };
 const scopedStorage = "tempo-lean-gap-draft-v1:profile";
 const priorityStorage = scopedStorage + ".priority";
-const readyOutsideHandoff = { status: "ready", san: "e4", targets: [] };
+const readyOutsideHandoff = { status: "ready", san: "e4", target_available: true, targets: [] };
 
 function outsidePage(url, revision, marks, handoff = readyOutsideHandoff) {
   return Response.json({ dataset: "profile", revision, marks, more: false,
@@ -843,11 +843,11 @@ test("Outside reauthorizes the exact Browse handoff before redisclosing its move
   assert.deepEqual(requests[0], move);
   assert.equal(screen.document.querySelector("legend")?.textContent, "Mark e4 outside repertoire");
   await screen.visibility(true);
-  assert.equal(screen.document.querySelector("legend"), null);
+  assert.equal(screen.document.querySelector("legend")?.textContent, undefined);
   withheld = true;
   await screen.visibility(false);
   await screen.until(() => screen.document.body.textContent.includes("Finish the active Study exercise"), "the withheld handoff");
-  assert.equal(screen.document.querySelector("legend"), null);
+  assert.equal(screen.document.querySelector("legend")?.textContent, undefined);
   assert.equal(screen.button(/^Mark outside selected repertoire$/), undefined);
   assert.match(screen.document.body.textContent, /No moves marked outside repertoire/);
   assert.deepEqual(requests[1], move);
@@ -856,7 +856,7 @@ test("Outside reauthorizes the exact Browse handoff before redisclosing its move
   await screen.waitFor(/^Mark outside selected repertoire$/);
   await screen.click(/^Mark outside selected repertoire$/);
   await screen.until(() => requests.includes(null), "a fresh page after clearing the denied handoff");
-  assert.equal(screen.document.querySelector("legend"), null);
+  assert.equal(screen.document.querySelector("legend")?.textContent, undefined);
   assert.equal(screen.journal.has(priorityStorage + ".marks.save"), false);
   assert.match(screen.document.body.textContent, /Study is protecting this move/);
 });
@@ -891,6 +891,36 @@ test("Outside clears a selected alternate target when the owning page drops that
   await screen.chooseOwner("");
   await screen.click(/^Mark outside all repertoires$/);
   assert.deepEqual(writes.map(body => body.target), [""]);
+});
+
+test("Outside offers an omitted current start target and removes it when its scope disappears", async t => {
+  const move = { color: "white", target: "base", route: { fen: new Chess().fen(), moves: [] }, movement: "e2e4" };
+  const writes = [];
+  let available = true;
+  const screen = await mountPriorityGaps(t, {
+    start: { dataset: "profile", outside: { ...move, name: "Italian" } },
+    list: () => { throw new Error("Priority is unavailable"); },
+    exclusions: (url, body) => {
+      if (!body) return outsidePage(url, 4, [], { ...readyOutsideHandoff, target_available: available,
+        targets: [{ id: "linked", name: "Evans" }] });
+      writes.push(body);
+      return Response.json({ command: body.command, dataset: body.dataset, revision: 5,
+        excluded: body.excluded, movement: body.movement, target: body.target });
+    },
+  });
+  await screen.waitFor(/^Mark outside selected repertoire$/);
+  assert.equal(screen.document.querySelector("select").value, "base");
+  available = false;
+  await screen.visibility(true);
+  await screen.visibility(false);
+  await screen.waitFor(/^Mark outside selected repertoire$/);
+  assert.equal(Boolean(screen.document.querySelector('option[value="base"]')), false);
+  assert.equal(screen.document.querySelector("select").value, "__choose");
+  assert.equal(screen.button(/^Mark outside selected repertoire$/).disabled, true);
+  assert.deepEqual(writes, []);
+  await screen.chooseOwner("linked");
+  await screen.click(/^Mark outside selected repertoire$/);
+  assert.deepEqual(writes.map(body => body.target), ["linked"]);
 });
 
 test("Outside moves can restore at capacity and then mark with the released space", async t => {
