@@ -100,11 +100,10 @@ finishes for the shown defense. The SAN solution and payoff feedback appear
 after the terminal result. Blind exercises keep the payoff and its category
 concealed.
 
-Capture and fork submissions that can change Study availability use the
-same Queue offer interval as automatic mate publication. The writer checks
-the current Queue order inside the transaction that would change the catalog
-or its prepared work. A verdict that only saves evidence can still commit
-while the order is preparing.
+Material submissions that change published content or its Study availability
+use the same Queue offer interval as automatic mate publication. Catalog
+determines the actual change inside the same writer transaction. An equally
+or lower ranked lesson can settle its evidence while the order is preparing.
 A deferred submission records no verdict, failure or retry delay. The worker
 retries the same evidence after 250 ms. Busy or lost deliveries keep the
 ordinary exact retry interval. An existing committed verdict can replay

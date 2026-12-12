@@ -108,6 +108,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::line_qualification::tests::line_finding_intake_preserves_distinct_revisions_and_exact_replay
     check_boundary capture_publication::line_qualification::tests::qualification_retains_incidental_alignment_without_publishing_a_pin
     check_boundary capture_publication::line_qualification::tests::qualification_publishes_discovered_check_that_denies_interposition
+    check_boundary tactic_worker_socket::tests::duplicate_game_line_verdict_settles_without_queue_reads
     check_boundary chess::line_tactics::tests::discovered_check_denies_interposition_on_the_movers_threat_ray
     check_boundary game_tactic_feedback::tests::saves_only_attacks_from_the_specified_origin
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
