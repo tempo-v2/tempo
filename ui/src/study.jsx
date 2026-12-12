@@ -82,7 +82,10 @@ function useStudyCounts(dataset, enabled) {
   const [snapshot, setSnapshot] = useState(null);
   const invalidate = useRef(null);
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled) {
+      setSnapshot(null);
+      return;
+    }
     let active = true;
     let pending = null;
     let dirty = false;
@@ -160,7 +163,7 @@ function useStudyCounts(dataset, enabled) {
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [enabled]);
-  const matching = snapshot?.latest.dataset === dataset ? snapshot : null;
+  const matching = enabled && snapshot?.latest.dataset === dataset ? snapshot : null;
   return [matching, invalidate];
 }
 
@@ -363,7 +366,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const recoveryRequested = useRef(false);
   const confirmedHandoff = useRef(null);
   const attemptedHandoff = useRef(null);
-  const [counts, invalidateCounts] = useStudyCounts(recoveryDataset, !tacticBacklog);
+  const [counts, invalidateCounts] = useStudyCounts(recoveryDataset, !tacticBacklog && !staleDataset);
   const partialFields = counts ? studyCountFields.filter(field => isPartialStudyCount(counts.latest[field])) : [];
   const displayCounts = counts && Object.fromEntries(studyCountFields.map(field => {
     const current = counts.latest[field];

@@ -75,18 +75,20 @@ test("Study shows provisional counts without granting them queue or command auth
     let current = prompt;
     let totals = null;
     let countsUnavailable = false;
+    let currentUnavailable = false;
     let nextUnavailable = false;
     const commands = [];
     const reads = [];
     const unexpected = [];
-    const answer = Promise.withResolvers();
+    let answer = Promise.withResolvers();
     let additionAttempts = 0;
     t.mock.method(globalThis, "fetch", async (path, options) => {
       const endpoint = new URL(path, "http://tempo.test").pathname;
       if (options?.method === "POST") commands.push({ path: endpoint, body: JSON.parse(options.body) });
       else reads.push(endpoint);
       switch (endpoint) {
-        case "/api/study": return Response.json(current);
+        case "/api/study": return currentUnavailable
+          ? Response.json({ code: "view_unavailable" }, { status: 503 }) : Response.json(current);
         case "/api/context": return Response.json({ dataset });
         case "/api/study/next": return nextUnavailable
           ? Response.json({ code: "study_unavailable" }, { status: 503 }) : Response.json(null);
@@ -364,6 +366,25 @@ test("Study shows provisional counts without granting them queue or command auth
       assert.deepEqual(commands, [{
         path: "/api/study/next", body: { after: prompt.attempt, dataset },
       }], "dismissing the menu resumes the original continuation");
+    });
+
+    await t.test("a rejected dataset cannot keep or redisplay its last counts", async () => {
+      await act(async () => root.render(null));
+      desktopMedia.matches = true;
+      current = prompt;
+      totals = completeTotals;
+      answer = Promise.withResolvers();
+      await mount();
+      assert.match(summary(), /19 new · 373 reviews/);
+      pendingCounts = Promise.withResolvers();
+      await refresh();
+      currentUnavailable = true;
+      await act(async () => button("Reveal answer").click());
+      await act(async () => answer.resolve(Response.json({ code: "stale_dataset" }, { status: 409 })));
+      assert.match(summary(), /Updating counts…/);
+      assert.doesNotMatch(summary(), /19 new|373 reviews/);
+      await releaseCounts();
+      assert.doesNotMatch(summary(), /19 new|373 reviews/, "the former dataset's in-flight response stays hidden");
     });
     assert.deepEqual(unexpected, []);
   } finally {
