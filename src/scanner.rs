@@ -38,6 +38,14 @@ pub struct CaptureFinding {
     pub captures: Vec<String>,
 }
 
+pub(crate) const CAPTURE_VERSION: i64 = 1;
+pub(crate) const MATE_VERSION: i64 = 1;
+
+pub(crate) struct VersionedCapture<'a> {
+    pub version: i64,
+    pub finding: &'a CaptureFinding,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct MateFinding {
     pub ply: usize,
@@ -110,7 +118,7 @@ pub type TacticProgram = fn(&Decision, Instant) -> Result<Vec<Observation>>;
 
 pub fn tactic_program(detector: Detector, version: i64) -> Result<TacticProgram> {
     match (detector, version) {
-        (Detector::Capture, 1) => Ok(|decision, _| {
+        (Detector::Capture, CAPTURE_VERSION) => Ok(|decision, _| {
             Ok(capture(decision)
                 .map(Observation::Capture)
                 .into_iter()
@@ -125,18 +133,21 @@ impl Detector {
     pub fn current_version(self) -> i64 {
         match self {
             Self::Repertoire => REPERTOIRE_VERSION,
-            Self::Capture | Self::Fork | Self::Mate => 1,
+            Self::Capture => CAPTURE_VERSION,
+            Self::Fork => 1,
+            Self::Mate => MATE_VERSION,
         }
     }
 
-    pub fn accepts(self, observation: &Observation) -> bool {
+    pub fn accepts(self, version: i64, observation: &Observation) -> bool {
         matches!(
-            (self, observation),
-            (Self::Repertoire, Observation::Repertoire { .. })
-                | (Self::Capture, Observation::Capture(_))
-                | (Self::Fork, Observation::Fork { .. })
+            (self, version, observation),
+            (Self::Repertoire, REPERTOIRE_VERSION, Observation::Repertoire { .. })
+                | (Self::Capture, CAPTURE_VERSION, Observation::Capture(_))
+                | (Self::Fork, 1, Observation::Fork { .. })
                 | (
                     Self::Mate,
+                    MATE_VERSION,
                     Observation::Mate(_) | Observation::NoShortMate { .. }
                 )
         )

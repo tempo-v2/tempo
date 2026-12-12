@@ -15,7 +15,9 @@ The runner seals one game per preparation turn under the existing 60-second
 deadline and 32 MiB output limit. It applies at most 40 findings and 128
 trigger-inclusive rows per turn. A new explicit archive scan uses its frozen
 ordinal cutoff. Imports enqueue scans through the existing Games intake.
-Existing capture jobs keep their exact versions and checkpoints. A new
+Existing scan jobs keep their exact detector revisions and checkpoints. A
+sealed result is validated against its recorded revision. The current
+default is used only when admitting new work. A new
 archive scan starts capture, fork and mate lanes. A failed fork turn cannot prevent
 capture findings from being applied or qualified.
 

@@ -4,7 +4,7 @@ use crate::{
     chess, db,
     full_line::{Branch, PublishedExercise},
     game_mates, game_tactic_feedback, games, queue_store,
-    scanner::{CaptureFinding, Detector},
+    scanner::VersionedCapture,
     tactic_qualification::{self, Decision, Evidence},
     tactic_worker_protocol::{
         FORK_COMPARISON_DEPTH, Failure, FindingKind, ScoredPosition, TACTIC_FOLLOWUP_LIMIT, Work,
@@ -59,10 +59,6 @@ pub(crate) struct ForkFinding<'a> {
 
 /// Record one detector finding under the caller's scan checkpoint transaction.
 pub(crate) fn record_fork(tx: &Transaction<'_>, finding: ForkFinding<'_>) -> Result<usize> {
-    ensure!(
-        finding.detector_version == Detector::Fork.current_version(),
-        "unsupported fork finding"
-    );
     Ok(tx.execute(
         "INSERT OR IGNORE INTO fork_findings
            (game_id,ply,detector_version,position_id,played_move,fen,roots)
@@ -1366,7 +1362,7 @@ pub(crate) fn finish_material_audit(
     tx: &Transaction<'_>,
     game: &str,
     ply: usize,
-    observed_capture: Option<&CaptureFinding>,
+    observed_capture: Option<VersionedCapture<'_>>,
 ) -> Result<()> {
     settle_capture_material_audit(tx, game, ply, observed_capture, PublicationPermit::Granted)
 }
@@ -1375,7 +1371,7 @@ fn settle_capture_material_audit(
     tx: &Transaction<'_>,
     game: &str,
     ply: usize,
-    observed_capture: Option<&CaptureFinding>,
+    observed_capture: Option<VersionedCapture<'_>>,
     permit: PublicationPermit,
 ) -> Result<()> {
     let Some(card) = game_mates::audit_card(tx, game, ply)? else {
@@ -1409,7 +1405,8 @@ fn settle_capture_material_audit(
         game_mates::settle_material_audit(tx, &card.card, "withdrawn")?;
         return Ok(());
     }
-    let observed_capture = observed_capture.filter(|candidate| {
+    let observed_capture = observed_capture.filter(|observed| {
+        let candidate = observed.finding;
         candidate.ply == ply
             && candidate.position == card.position
             && candidate.fen == card.fen
@@ -1418,7 +1415,7 @@ fn settle_capture_material_audit(
     let captures = capture_finding
         .as_ref()
         .map(|finding| finding.roots.as_slice())
-        .or_else(|| observed_capture.map(|candidate| candidate.captures.as_slice()))
+        .or_else(|| observed_capture.as_ref().map(|observed| observed.finding.captures.as_slice()))
         .unwrap_or(&[]);
     if card.fork && capture.is_none() {
         if capture_finding
@@ -1431,9 +1428,10 @@ fn settle_capture_material_audit(
             .as_ref()
             .and_then(|(_, answers)| answers.first())
             .filter(|best| captures.contains(best));
-        if let (None, Some(_), Some(observed)) = (&capture_finding, fork_capture, observed_capture)
+        if let (None, Some(_), Some(observed)) =
+            (&capture_finding, fork_capture, observed_capture.as_ref())
         {
-            games::record_capture(tx, game, Detector::Capture.current_version(), observed)?;
+            games::record_capture(tx, game, observed.version, observed.finding)?;
             return game_mates::await_capture(tx, &card.card);
         }
     }
@@ -4270,8 +4268,8 @@ mod tests {
         games::record_capture(
             db,
             "game",
-            Detector::Capture.current_version(),
-            &CaptureFinding {
+            crate::scanner::CAPTURE_VERSION,
+            &crate::scanner::CaptureFinding {
                 ply: 54,
                 position: chess::position_id(&board),
                 fen: QUEEN_CAPTURE_FEN.into(),

@@ -193,15 +193,11 @@ pub(crate) fn apply_detector_in(
     let mut found = 0;
     for observation in &batch.findings {
         ensure!(
-            batch.detector.accepts(observation),
+            batch.detector.accepts(batch.version, observation),
             "unexpected detector observation"
         );
         match observation {
             Observation::Mate(finding) => {
-                ensure!(
-                    batch.version == Detector::Mate.current_version(),
-                    "unsupported mate finding"
-                );
                 found += game_mates::publish(tx, &batch.game, finding)?;
                 crate::capture_publication::settle_fork_mate_prerequisite(
                     tx,
@@ -211,15 +207,15 @@ pub(crate) fn apply_detector_in(
                 )?;
             }
             Observation::NoShortMate { ply, capture } => {
-                ensure!(
-                    batch.version == Detector::Mate.current_version(),
-                    "unsupported mate audit"
-                );
                 crate::capture_publication::finish_material_audit(
                     tx,
                     &batch.game,
                     *ply,
-                    capture.as_ref(),
+                    capture.as_ref().map(|finding| scanner::VersionedCapture {
+                        // The v1 mate seal embeds a v1 capture observation.
+                        version: scanner::CAPTURE_VERSION,
+                        finding,
+                    }),
                 )?;
             }
             Observation::Repertoire {
@@ -908,6 +904,42 @@ pub(crate) mod tests {
     fn scan_forks(db: &mut Connection, game: &str, parent: i64, archive: bool) -> Result<()> {
         let batch = fork_batch(db, game, parent, archive)?;
         apply_detector(db, &batch)
+    }
+
+    #[test]
+    fn sealed_fork_resumes_with_its_saved_revision() -> Result<()> {
+        use std::io::Read;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("sealed-fork.sqlite3");
+        let mut db = crate::db::Database::init(&path)?;
+        db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
+        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
+        let saved = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        archive_upload(&mut db, &saved, 1, 50)?;
+        let mut batch = fork_batch(&mut db, &saved.game.id, 1, false)?;
+        // A deployed revision can differ from the existing job and its seal.
+        db.execute("UPDATE jobs SET detector_version=1 WHERE id=?1", [batch.job])?;
+        drop(db);
+
+        let mut db = crate::db::Database::open(&path)?;
+        let (version, seal) = job_store::detector_checkpoint(&db, batch.job)?;
+        let (game, file) = seal.expect("retained seal");
+        assert_eq!(version, 1);
+        assert_eq!(game, batch.game);
+        let mut bytes = Vec::new();
+        crate::game_payload_store::open(&db, &file, Instant::now() + std::time::Duration::from_secs(5))?
+            .read_to_end(&mut bytes)?;
+        batch.findings = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<Observation>()
+            .collect::<std::result::Result<_, _>>()?;
+        batch.version = version;
+        apply_detector(&mut db, &batch)?;
+        let after = db.total_changes();
+        assert!(apply_detector(&mut db, &batch).is_err());
+        assert_eq!(db.total_changes(), after);
+        assert_eq!(db.query_row("SELECT detector_version FROM fork_findings", [], |row| row.get::<_, i64>(0))?, version);
+        Ok(())
     }
 
     #[test]

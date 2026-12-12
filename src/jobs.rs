@@ -364,7 +364,7 @@ fn detector_turn(
     let file = staging.output_until(writer, id, Kind::Detector, &game, deadline, || {
         if detector == Detector::Mate {
             ensure!(
-                version == Detector::Mate.current_version(),
+                version == scanner::MATE_VERSION,
                 "unsupported mate detector version"
             );
             db.mate_plan(&game, deadline)

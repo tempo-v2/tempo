@@ -84,6 +84,7 @@ case "${1:-develop}" in
     check_boundary chess::mates::tests::shortest_distance_and_all_roots_are_proved
     check_boundary game_pipeline::tests::mates_from_real_import_deduplicate_and_issue_every_shortest_branch
     check_boundary game_pipeline::tests::retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two
+    check_boundary game_pipeline::tests::sealed_fork_resumes_with_its_saved_revision
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
     check_boundary capture_publication::tests::missed_queen_capture_issues_one_card_with_both_safe_answers
     check_boundary capture_publication::tests::material_audit_uses_committed_capture_answers_and_does_not_requalify_legacy_scores
