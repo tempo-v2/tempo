@@ -1270,7 +1270,7 @@ mod tests {
             generation: Some(1),
         };
         let before_request = db.total_changes();
-        game_feedback::request(&mut db, Pair { game: game.clone(), repertoire }, request, &Admission::Enabled)?;
+        game_feedback::request(&mut db, game_feedback::Pair { game: game.clone(), repertoire }, request, &Admission::Enabled)?;
         assert_eq!(db.total_changes(), before_request, "explicit request joins the accepted pair");
         assert!(job_store::claim(&mut db, None, true, false)?.is_none());
 
