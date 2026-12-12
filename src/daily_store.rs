@@ -1506,7 +1506,7 @@ fn openings(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings> {
 
 fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<AuthoredRows>> {
     daily_plan::complete_inline(capture_opening_rows(
-        db, day, clock, false, async || false,
+        db, day, clock, async || false,
     ))
 }
 
@@ -1514,9 +1514,18 @@ async fn capture_opening_rows(
     db: &Connection,
     day: &Day,
     clock: &Clock,
-    manual_rebuild: bool,
     stopped: impl AsyncFn() -> bool,
 ) -> Result<Openings<AuthoredRows>> {
+    Ok(capture_opening_input(db, day, clock, false, stopped).await?.0)
+}
+
+async fn capture_opening_input(
+    db: &Connection,
+    day: &Day,
+    clock: &Clock,
+    manual_rebuild: bool,
+    stopped: impl AsyncFn() -> bool,
+) -> Result<(Openings<AuthoredRows>, usize)> {
     let mut focus = match focus::scope(db, &day.key)? {
         Some(scope) => {
             let cards = scope.cards_resumable(db, &stopped).await?.ok_or(OpeningProjectionExpired)?;
@@ -1574,13 +1583,14 @@ async fn capture_opening_rows(
             order
         }
         Some(_) => HashMap::new(),
-        None => capture_saved_order(db, day, clock, None, CAPTURE_BYTES, &stopped).await?,
+        None => capture_saved_order(db, day, clock, None, CAPTURE_BYTES - bytes, &stopped).await?,
     };
     input.limit = day.opening_limit.saturating_sub(charged(db, day, "opening")?);
     input.authored = authored;
     input.focus = focus;
+    bytes += saved_order.keys().map(|key| key.len() + size_of::<(String, usize)>()).sum::<usize>();
     input.saved_order = saved_order;
-    Ok(input)
+    Ok((input, bytes))
 }
 
 impl Openings<AuthoredRows> {
@@ -1628,7 +1638,7 @@ impl Openings<AuthoredRows> {
             ))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         for (card, availability, schedule, learned, reserved, committed, active, eligible) in rows {
-            if scoped {
+            if scoped || manual_rebuild {
                 *bytes += 3 * (card.len() + size_of::<(String, i64)>());
                 ensure!(*bytes <= CAPTURE_BYTES, Preparing);
             }
@@ -3294,12 +3304,20 @@ mod tests {
                     matches!(column_name, "request" | "day" | "expires" | "state"),
                 AuthAction::Update { table_name: "queue_rebuild", column_name: "state" }
                 | AuthAction::Update { table_name: "study_order_state", column_name: "rebuild_stage" } => writer,
+                AuthAction::Read { table_name: "daily_opening_order", column_name } if !writer =>
+                    matches!(column_name, "day" | "card_id" | "ordinal"),
+                AuthAction::Read { table_name: "opening_priority_projection", column_name } =>
+                    matches!(column_name, "allowance" | "commitments" | "day" | "openings" | "paused" | "prefix" | "prefix_generation" | "priority" | "revision"),
+                AuthAction::Read { table_name: "daily_new_prefix", column_name } if !writer =>
+                    matches!(column_name, "generation" | "ordinal" | "payload"),
                 AuthAction::Read { table_name: "daily_day", column_name: "order_profile" } if !writer => true,
                 AuthAction::Read { table_name: "daily_new_stage", column_name } if writer =>
                     matches!(column_name, "day" | "kind" | "generation" | "expires"),
                 AuthAction::Read { table_name: "daily_clock", column_name: "new_generation" } if writer => true,
                 AuthAction::Read { table_name: "daily_new_size", column_name } =>
                     matches!(column_name, "day" | "kind" | "generation" | "ready" | "total"),
+                AuthAction::Update { table_name: "daily_day", column_name: "opening_charged" | "tactic_charged" } =>
+                    writer && event.accessor == Some("daily_new_insert"),
                 AuthAction::Update { table_name: "daily_clock", column_name: "new_generation" }
                 | AuthAction::Update { table_name: "daily_new_stage", column_name: "expires" } => writer,
                 AuthAction::Insert { table_name: "daily_new_stage" | "daily_new_parent" } => writer,
@@ -3539,6 +3557,15 @@ mod tests {
         let changed = guarded_worker_turn(&path, &writer, now, Lane::Rebuild, &mut None, &guard).await?;
         assert!(changed);
         assert_worker_guard(&guard);
+        let probe = WorkerSqlGuard::default();
+        writer.foreground(move |db| {
+            install_worker_guard(db, Lane::Rebuild, probe, true);
+            let denied = db.execute("UPDATE daily_day SET opening_charged=opening_charged", []);
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            db.flush_prepared_statement_cache();
+            assert_eq!(denied.unwrap_err().sqlite_error_code(), Some(rusqlite::ErrorCode::AuthorizationForStatementDenied));
+            Ok(())
+        }).await?;
         let after = Database::read(&path)?;
         let after_counts = counts(&after, now)?.context("counts after rebuild")?;
         for key in ["new", "reviews", "captured", "games", "immediate"] {

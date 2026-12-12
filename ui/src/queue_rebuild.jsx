@@ -10,6 +10,7 @@ const terminal = {
   rebuilt: "Study queue rebuilt.",
   expired: "This rebuild expired. Select Rebuild queue to try again.",
   unavailable: "The queue could not be rebuilt. Select Rebuild queue to try again.",
+  busy: "A queue rebuild is already running.",
 };
 
 const keyFor = dataset => "tempo.queue-rebuild:" + dataset;

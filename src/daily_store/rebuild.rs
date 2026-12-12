@@ -108,8 +108,8 @@ pub(crate) fn submit(db: &mut Connection, input: Command, worker_available: bool
     if input.day != day {
         return Ok(Status { day, request: Some(input.request), state: "expired".into() });
     }
-    if let Some(job) = active(&tx)? {
-        return Ok(job.status(day));
+    if active(&tx)?.is_some() {
+        return Ok(Status { day, request: Some(input.request), state: "busy".into() });
     }
     ensure!(worker_available, add_new::PreparationUnavailable);
     tx.execute(
@@ -208,18 +208,28 @@ async fn attempt(
     } else {
         None
     };
-    let (prefix, priority_revision) = if let Some(basis) = &priority_basis {
-        let revision = crate::opening_priority::published_revision(&tx, basis)?;
-        let mut scan = crate::opening_priority::PrefixScan::default();
-        let prefix = scan.resume(&tx, basis, &stopped).await?.ok_or(Preparing)?;
-        (prefix.unwrap_or_default(), revision)
-    } else {
-        (Vec::new(), None)
-    };
-    let input = if replace {
-        Some(capture_opening_rows(&tx, &day, &clock, true, &stopped).await?)
+    let priority_revision = if let Some(basis) = &priority_basis {
+        crate::opening_priority::published_revision(&tx, basis)?
     } else {
         None
+    };
+    // Keep the published slots when a changed commitment invalidates the
+    // priority proof before the ordinary worker reconstructs its frontier.
+    let (input, prefix) = if replace && (clock.priority == 0 || priority_revision.is_some()) {
+        let (input, bytes) = capture_opening_input(&tx, &day, &clock, true, &stopped).await?;
+        if let Some(basis) = &priority_basis {
+            let mut scan = crate::opening_priority::PrefixScan::bounded(CAPTURE_BYTES - bytes);
+            match scan.resume(&tx, basis, &stopped).await {
+                Ok(Some(Some(prefix))) => (Some(input), prefix),
+                Ok(_) => (None, Vec::new()),
+                Err(error) if error.is::<Preparing>() => (None, Vec::new()),
+                Err(error) => return Err(error),
+            }
+        } else {
+            (Some(input), Vec::new())
+        }
+    } else {
+        (None, Vec::new())
     };
     tx.commit()?;
 
@@ -285,6 +295,11 @@ async fn attempt(
 
 #[cfg(test)]
 pub(crate) fn fixture(db: &mut Connection, now: i64) -> Result<(String, String)> {
+    fixture_with_slots(db, now, 1)
+}
+
+#[cfg(test)]
+fn fixture_with_slots(db: &mut Connection, now: i64, slots: usize) -> Result<(String, String)> {
     let opening = |name: &str, pgn| -> Result<crate::catalog::OpeningInput> {
         Ok(crate::catalog::OpeningInput {
             name: name.into(),
@@ -293,8 +308,11 @@ pub(crate) fn fixture(db: &mut Connection, now: i64) -> Result<(String, String)>
             start_at: 0,
         })
     };
-    db.execute("UPDATE new_opening_settings SET opening_limit=1,tactic_limit=0", [])?;
+    db.execute("UPDATE new_opening_settings SET opening_limit=?1,tactic_limit=0", [slots])?;
     crate::catalog::save_opening(db, &opening("Existing", "1. e4 *")?, None)?;
+    if slots == 2 {
+        crate::catalog::save_opening(db, &opening("Another existing", "1. c4 *")?, None)?;
+    }
     while !crate::queue_store::seed_batch(db)? {}
     prepare_required_test_day(db, now)?;
     crate::catalog::save_opening(db, &opening("Added today", "1. d4 *")?, None)?;
@@ -312,13 +330,92 @@ pub(crate) fn fixture(db: &mut Connection, now: i64) -> Result<(String, String)>
     db.execute("INSERT INTO daily_opening_order VALUES(?1,?2,0)", (&key, &higher))?;
     prepare_required_test_day(db, now)?;
     let before = order::peek_test(db, now)?.context("expected original slot")?;
-    assert_eq!(before.0, previous);
+    assert_ne!(before.0, higher);
+    if slots == 1 {
+        assert_eq!(before.0, previous);
+    }
     Ok((previous, higher))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn manual_refresh_holds_membership_during_priority_frontier_recovery() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("priority-rebuild.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        fixture_with_slots(&mut db, now, 2)?;
+        db.execute("UPDATE daily_clock SET priority=1", [])?;
+        let basis = crate::opening_priority::Basis::current(&db)?.unwrap();
+        db.execute(
+            "INSERT INTO opening_priority_projection
+             (singleton,day,openings,priority,commitments,paused,prefix,processed_through,allowance)
+             VALUES(1,?1,?2,?3,?4,?5,'[]',1,?6)",
+            (&key, basis.openings, basis.priority, basis.commitments, basis.paused, basis.allowance),
+        )?;
+        let lease = crate::queue_store::select(&db, now)?.context("opening lease")?;
+        let current = crate::opening_priority::Basis::current(&db)?.unwrap();
+        assert!(current.commitments > basis.commitments);
+        assert!(crate::opening_priority::published_revision(&db, &current)?.is_none());
+        let before = day(&db, &key)?.unwrap();
+        assert_eq!(lane_size(&db, &before, "opening")?.0, 1);
+        let command = Command { dataset: db::dataset(&db)?, day: key.clone(), request: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into() };
+        submit(&mut db, command, true)?;
+        let writer = Writer::start(db, None)?;
+        let (_live, stop) = tokio::sync::watch::channel(false);
+        let read = Database::read(&path)?;
+        assert!(turn(&path, &read, Preparation::Required(&writer, &stop), now, &Quantum::default()).await?);
+        assert_eq!(day(&read, &key)?.unwrap().opening_head, before.opening_head);
+        assert_eq!(lane_size(&read, &before, "opening")?.0, 1);
+        assert_eq!(read.query_row("SELECT card_id FROM queue_issued WHERE work=?1", [lease.work], |row| row.get::<_, String>(0))?, lease.card);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_real_answer_fences_a_staged_rebuild_without_consuming_opening_slots() -> Result<()> {
+        use crate::study::{AnswerAction, AnswerIntentV1, Next};
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("rebuild-race.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        fixture(&mut db, now)?;
+        let fen = crate::chess::fen(&crate::chess::position("")?);
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers,tactic_captured)
+             VALUES('race','tactic','Race','white',?1,'race',json_array('e2e4'),1)",
+            [&fen],
+        )?;
+        prepare_required_test_day(&mut db, now)?;
+        let dataset = db::dataset(&db)?;
+        let active = crate::review::next_requested(&mut db, (
+            Next { after: None, dataset: Some(dataset.clone()) },
+            Some(crate::queue_store::TacticSource::Captured),
+        ))?.context("captured attempt")?;
+        let opening_count = counts(&db, now)?.unwrap()["new"].clone();
+        let writer = Writer::start(db, None)?;
+        let (_live, stop) = tokio::sync::watch::channel(false);
+        let preparation = Preparation::Required(&writer, &stop);
+        let quantum = Quantum::default();
+        let staged = order::StagedOrder::stage_replacement(
+            &path, preparation, &key, None, Instant::now() + Duration::from_secs(5), &quantum, true,
+        ).await?.context("staged rebuild")?;
+        let read = Database::read(&path)?;
+        assert!(staged.current(&read, &key)?);
+        let answer = || AnswerIntentV1 { attempt: active.attempt, dataset: dataset.clone(), action: AnswerAction::Reveal };
+        let intent = answer();
+        let accepted = writer.study(move |db| crate::review::answer(db, intent)).await?;
+        assert!(!staged.current(&read, &key)?);
+        assert_eq!(counts(&read, now)?.unwrap()["new"], opening_count);
+        let intent = answer();
+        let replayed = writer.study(move |db| crate::review::answer(db, intent)).await?;
+        assert_eq!(serde_json::to_value(accepted)?, serde_json::to_value(replayed)?);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn schema_91_migrates_and_restart_expires_only_the_addressed_request() -> Result<()> {
@@ -337,7 +434,9 @@ mod tests {
         let issue = || Command { dataset: dataset.clone(), day: day.clone(), request: request.into() };
         let other = Command { dataset: dataset.clone(), day: day.clone(), request: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into() };
         assert_eq!(submit(&mut db, issue(), true)?.state, "preparing");
-        assert_eq!(submit(&mut db, other, true)?.request.as_deref(), Some(request));
+        let rejected = submit(&mut db, other, true)?;
+        assert_eq!(rejected.state, "busy");
+        assert!(addressed(&db, rejected.request.as_deref().unwrap())?.is_none());
         db.execute("UPDATE queue_rebuild SET expires=0", [])?;
         drop(db);
         let reopened = Database::init(&path)?;

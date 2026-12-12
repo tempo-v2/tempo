@@ -83,6 +83,8 @@ case "${1:-develop}" in
     check_boundary book_miss::tests::game_correction_count_is_owned_by_the_goal_through_migration_and_receipt_replay
     check_boundary book_miss::tests::game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart
     check_boundary daily_store::tests::manual_rebuild_reorders_new_members_without_study_capabilities
+    check_boundary daily_store::rebuild::tests::manual_refresh_holds_membership_during_priority_frontier_recovery
+    check_boundary daily_store::rebuild::tests::a_real_answer_fences_a_staged_rebuild_without_consuming_opening_slots
     check_boundary daily_store::rebuild::tests::schema_91_migrates_and_restart_expires_only_the_addressed_request
     check_boundary preview_tests::settings_rebuild_http_publishes_ranked_slot_and_replays
     check_boundary daily_store::tests::study_counts_follow_accepted_grades_during_order_rebuild

@@ -385,9 +385,19 @@ pub(crate) struct PrefixScan {
     after_comma: bool,
     closed: bool,
     entries: Vec<Proof>,
+    capture_limit: Option<usize>,
+    decoded_bytes: usize,
 }
 
 impl PrefixScan {
+    pub(crate) fn bounded(capture_limit: usize) -> Self {
+        Self { capture_limit: Some(capture_limit), ..Self::default() }
+    }
+
+    fn within_budget(&self, payload: usize, decoded: usize) -> bool {
+        self.capture_limit.is_none_or(|limit| payload.saturating_add(decoded) <= limit)
+    }
+
     pub(crate) async fn resume(
         &mut self,
         db: &Connection,
@@ -405,6 +415,7 @@ impl PrefixScan {
             self.head = Some(generation);
             self.ordinal = -1;
             if generation == 0 {
+                ensure!(self.within_budget(inline.len(), 0), crate::daily_store::Preparing);
                 self.payload = inline.into_bytes();
             }
         }
@@ -428,6 +439,7 @@ impl PrefixScan {
                     self.payload.len() + chunk.len() <= 32 * 1024 * 1024,
                     "Opening priority prefix exceeds its byte budget"
                 );
+                ensure!(self.within_budget(self.payload.len() + chunk.len(), 0), crate::daily_store::Preparing);
                 self.payload.extend(chunk);
                 self.ordinal = ordinal;
             }
@@ -467,6 +479,11 @@ impl PrefixScan {
             let entry = items.next().transpose()?
                 .ok_or_else(|| anyhow::anyhow!("Missing opening priority proof"))?;
             self.decode += items.byte_offset();
+            if self.capture_limit.is_some() {
+                self.decoded_bytes += size_of::<Proof>() + entry.card.len()
+                    + entry.parents.iter().map(|parent| size_of::<String>() + parent.len()).sum::<usize>();
+                ensure!(self.within_budget(self.payload.len(), self.decoded_bytes), crate::daily_store::Preparing);
+            }
             self.entries.push(entry);
             self.after_comma = false;
         }
