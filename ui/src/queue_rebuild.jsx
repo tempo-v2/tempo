@@ -3,7 +3,7 @@ import { commandAttempt, readView, visibleRead } from "./api.js";
 import { ProgressBar } from "./progress_bar.jsx";
 
 const path = "settings/queue-rebuild";
-const requestPattern = /^[a-f0-9]{32}$/;
+const requestPattern = /^[a-f0-9]{32}$/i;
 const dayPattern = /^\d{4}-\d{2}-\d{2}$/;
 const stages = { preparing: "Preparing the Study queue…", publishing: "Publishing the rebuilt queue…" };
 const terminal = {

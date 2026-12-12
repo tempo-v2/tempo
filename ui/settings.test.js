@@ -259,7 +259,7 @@ test("mounted Settings recovers a rebuild and polls only while visible", async t
   const nextDay = "2026-12-13";
   let day = firstDay;
   const idle = () => ({ day, request: null, request_day: null, state: "idle" });
-  let status = idle();
+  let status = { day, request: "ABCDEF0123456789ABCDEF0123456789", request_day: day, state: "rebuilt" };
   let reads = 0;
   const commands = [];
   t.mock.method(globalThis, "fetch", async (path, options) => {
@@ -290,6 +290,7 @@ test("mounted Settings recovers a rebuild and polls only while visible", async t
   try {
     await mount();
     assert.equal(button().disabled, false);
+    assert.equal(document.querySelector(".queue-rebuild [role=status]").textContent, "Study queue rebuilt.");
     assert.deepEqual(commands, []);
     await act(async () => button().click());
     assert.equal(commands.length, 1);
