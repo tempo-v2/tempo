@@ -295,8 +295,17 @@ pub(crate) fn apply_replacement(
     repertoire: &str,
     replacement: &opening_replacement::Replacement,
 ) -> Result<Vec<String>> {
+    apply_replacement_with_limit(db, repertoire, replacement, ONLINE_WRITE_LIMIT)
+}
+
+pub(crate) fn apply_replacement_with_limit(
+    db: &Connection,
+    repertoire: &str,
+    replacement: &opening_replacement::Replacement,
+    limit: usize,
+) -> Result<Vec<String>> {
     ensure!(
-        replacement_fits(db, replacement, ONLINE_WRITE_LIMIT)?,
+        replacement_fits(db, replacement, limit)?,
         opening_replacement::OverBudget
     );
     ensure!(
