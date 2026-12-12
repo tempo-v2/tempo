@@ -6,6 +6,7 @@ import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { installBoardGeometry, pressBoardKey } from "./board-fixture.js";
 import { fitsGameUploadBody } from "./src/game-upload-journal.js";
 
 test("Games upload preflight counts the exact encoded JSON envelope", () => {
@@ -37,6 +38,7 @@ async function gamesComponent() {
 
 test("mounted Games keeps archive browsing independent of Runner job status", async t => {
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
   window.matchMedia = () => ({ matches: true });
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
   globalThis.requestAnimationFrame = callback => setTimeout(callback, 0);
@@ -144,11 +146,7 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     await act(async () => archiveButton.click());
     const button = label => [...document.querySelectorAll("button")].find(item => item.textContent === label);
     assert.deepEqual(threatRequests, []);
-    await act(async () => {
-      const event = new window.Event("keydown", { bubbles: true, cancelable: true });
-      Object.assign(event, { key: "x" });
-      document.querySelector(".board-display").dispatchEvent(event);
-    });
+    await act(async () => pressBoardKey(window, document.querySelector(".board-display"), "x"));
     await advance(140);
     assert.equal(threatRequests.length, 1);
     assert.match(threatRequests[0].fen, /^[^ ]+ [wb] /);

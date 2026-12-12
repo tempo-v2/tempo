@@ -49,7 +49,7 @@ const messages = {
   in_check: "The side to move is in check.",
 };
 
-export function useThreatOverlay({ fen, turn, scope, active, stockfishPending }) {
+export function useThreatOverlay({ fen, turn, scope, active, stockfishPending, shortcutScope }) {
   const shown = useContext(ThreatVisibility) && active;
   const documentVisible = useSyncExternalStore(subscribeVisibility, visibleDocument);
   const [toggle, setToggle] = useState({ scope, enabled: false });
@@ -71,18 +71,6 @@ export function useThreatOverlay({ fen, turn, scope, active, stockfishPending })
     setToggle({ scope, enabled: !enabled });
   }
 
-  function onKeyDown(event) {
-    if (!shown || event.defaultPrevented || event.repeat || event.isComposing || event.nativeEvent?.isComposing ||
-        event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || event.key?.toLowerCase() !== "x") return;
-    const target = event.target;
-    if (!target?.closest?.(".board-shell, [data-board-navigation], [data-threat-toggle]") ||
-        target.closest("input, textarea, select, [contenteditable], [role=dialog], .promotion") ||
-        event.currentTarget.querySelector(".promotion")) return;
-    event.preventDefault();
-    event.stopPropagation();
-    flipToggle();
-  }
-
   const opponent = turn === "w" ? "black" : "white";
   const ready = visible && value.kind === "ready";
   const status = ready ? `${opponent === "white" ? "White" : "Black"} threat · ${value.san}`
@@ -91,12 +79,12 @@ export function useThreatOverlay({ fen, turn, scope, active, stockfishPending })
     orig: value.uci.slice(0, 2), dest: value.uci.slice(2, 4), brush: "red",
     modifiers: { lineWidth: threatWidth(value.before, value.after, opponent), hilite: "#f7c873" },
   } : null;
-  const control = shown && <div className="controls threat-controls">
+  const control = shown && <div className="controls threat-controls" data-board-shortcuts={shortcutScope}>
     <button type="button" aria-keyshortcuts="X" aria-pressed={enabled} data-threat-toggle
       onClick={flipToggle}>Threat (X)</button>
     {visible && status && <span role="status">{status}</span>}
     {visible && ["busy", "unavailable"].includes(value.kind) &&
       <button type="button" onClick={retry}>Retry threat</button>}
   </div>;
-  return { shape, control, onKeyDown };
+  return { shape, control, toggle: shown ? flipToggle : undefined };
 }

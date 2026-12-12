@@ -7,6 +7,7 @@ import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
 
 const dataset = "italian";
 const run = 7;
@@ -118,6 +119,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
     }],
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
   let desktop = true;
   window.matchMedia = () => ({ matches: desktop });
   window.HTMLElement.prototype.showModal = function () { this.open = true; this.setAttribute("open", ""); };
@@ -171,16 +173,10 @@ test("mounted Study delivers the same opening commands and effects for every tit
     }
     assert.ok(predicate(), label);
   }
-  async function move(keys) {
+  async function move(uci) {
     const board = document.querySelector('[aria-label="Interactive chessboard"]');
     await until(() => board.getAttribute("aria-disabled") === "false", "opening board is interactive");
-    for (const key of keys) {
-      await act(async () => {
-        const event = new window.Event("keydown", { bubbles: true, cancelable: true });
-        Object.defineProperty(event, "key", { value: key });
-        board.dispatchEvent(event);
-      });
-    }
+    await act(async () => playBoardMove(window, board, uci));
   }
 
   const armTimer = globalThis.setTimeout;
@@ -307,6 +303,17 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assertQuietScreen();
           assertNoActiveCount();
           assert.equal(menuTrigger().closest(".floating-actions").getAttribute("data-side"), desktop ? "right" : null);
+          const board = document.querySelector(".board-display");
+          await act(async () => {
+            pressBoardKey(window, board, "ArrowLeft", { shiftKey: true });
+            pressBoardKey(window, board, "ArrowRight");
+            pressBoardKey(window, board, "Enter");
+            pressBoardKey(window, board, "f");
+          });
+          assert.equal(board.dataset.fen, initial.fen);
+          assert.equal(board.dataset.orientation, "black");
+          assert.deepEqual(trace.posted, []);
+          await act(async () => pressBoardKey(window, board, "f"));
           if (earlyLeave) {
             await clickAction("Leave line");
             await until(() => trace.posted.length === 1, "manual Leave is in flight");
@@ -342,7 +349,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
             });
           } else {
             if (nudge) {
-              await move(["ArrowRight", "ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
+              await move("d2d4");
               const reminder = () => document.querySelector("main").textContent.includes(
                 `Try the move for ${label ?? "this repertoire"}.`);
               await until(() => button("Retry") || reminder(), "uncertain nudge can recover");
@@ -353,7 +360,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               assert.ok(button("Reveal answer"));
               assert.deepEqual(trace.effects, []);
             }
-            await move(["ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "Enter"]);
+            await move("c2c3");
           }
           if (playReply) {
             await until(() => trace.posted.length === 1, "the opening Play is in flight");
@@ -373,7 +380,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           await until(() => current?.opening.role === "recall" && button("Reveal answer"), "d4 remains a blind recall");
           assert.doesNotMatch(document.querySelector("main").textContent, /Play b4/);
           assertNoActiveCount();
-          await move(["ArrowRight", "ArrowRight", "ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
+          await move("d2d4");
           await until(() => current?.opening.role === "teach" && !button("Reveal answer"), "b4 is taught in the same run");
           assert.equal(button("Reveal answer"), undefined);
           assertQuietScreen();
@@ -385,7 +392,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assert.equal(notesReads, 1);
           await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
           assertNoActiveCount();
-          await move(["ArrowRight", "ArrowUp", "Enter", "ArrowUp", "ArrowUp", "Enter"]);
+          await move("b2b4");
           if (leaveReply) {
             await until(() => trace.commands.at(-1)?.action.kind === "leave", "final glide sends Leave");
             await openMenu();

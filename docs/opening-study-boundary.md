@@ -124,8 +124,8 @@ authoritative playback step. A contiguous successor can add up to two steps.
 An accepted learner move keeps its position and cue. An off-route or wrong move
 can be silently restored as an explicit correction stage. Only fresh issuance
 carries initial opponent playback. Current and Next resumption render the
-settled position directly, including on revision zero. When keyboard movement
-opens promotion choices, a held key cannot activate the newly focused piece.
+settled position directly, including on revision zero. An open promotion
+picker owns keyboard input until a piece is chosen or the picker is dismissed.
 
 ```mermaid
 flowchart TD

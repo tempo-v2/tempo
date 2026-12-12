@@ -1170,8 +1170,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             </div>
           </Replay>
         </> : drafting && <AnalysisBoard game={game} legal={legal} orientation={color} identity="opening-editor"
-          threatActive={canUseDraftProfile && !holdDraft}
-          threatScope={JSON.stringify([dataset, continuationId])}
+          threatScope={continuationId ?? "draft"}
           onRejectedMove={() => sounds.play("illegal")}
           locked={Boolean(continuation && (busy || holdDraft))}
           onMove={appendMove} />}

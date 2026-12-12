@@ -7,6 +7,7 @@ import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { installBoardGeometry, pressBoardKey } from "./board-fixture.js";
 
 test("mounted analysis scopes X and keeps threat shapes current and independent", async t => {
   const { outputFiles: [bundle] } = await build({
@@ -21,6 +22,7 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
   const { AnalysisBoard, ChessBoard, WorkspaceBoard } = module.exports;
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
   const globals = {
     window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
     ResizeObserver: class { observe() {} disconnect() {} },
@@ -31,7 +33,6 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
   for (const [key, value] of Object.entries(globals)) {
     Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
   }
-  window.HTMLElement.prototype.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 500 });
   const root = createRoot(document.querySelector("main"));
   const first = new Chess("rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR w KQkq - 0 3");
   const second = new Chess(first.fen());
@@ -74,23 +75,20 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     return [
       h("section", { key: "line", id: "line" },
         h(WorkspaceBoard, { identity: scope, orientation: "white", game, analysis, history: [], ply: 0, seek() {} },
-          h("div", { "data-board-navigation": true }, h("input", { "aria-label": "Move notation" })))),
+          h("input", { "aria-label": "Move notation" }))),
       h("section", { key: "comparison", id: "comparison" },
         h(AnalysisBoard, { identity: "comparison", orientation: "black", game: quiet, locked: true })),
       h("section", { key: "study", id: "study" },
         h(ChessBoard, { identity: "study", orientation: "white", game: quiet })),
     ];
   }
-  const key = (element, data = {}) => act(async () => {
-    const event = new window.Event("keydown", { bubbles: true, cancelable: true });
-    Object.assign(event, { key: "x" }, data);
-    element.dispatchEvent(event);
-  });
+  const key = (element, name = "x", options) => act(async () => pressBoardKey(window, element, name, options));
   try {
     await render(first, "loading");
     await key(board("study"));
     await key(section("line").querySelector("input"));
-    await key(board("line"), { altKey: true });
+    await key(board("line"), "x", { altKey: true });
+    await key(document.body);
     await settle();
     assert.deepEqual(requests, []);
     assert.equal(toggle("line").getAttribute("aria-pressed"), "false");
@@ -108,8 +106,7 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     assert.equal(arrows("line", "#4f8a59").length, 1);
     assert.equal(threat("comparison"), undefined);
     const file = Number(threat("line").getAttribute("x1"));
-    await act(async () => [...section("line").querySelectorAll("button")]
-      .find(button => button.textContent === "Flip board").click());
+    await key(board("line"), "f");
     await frame();
     assert.equal(Number(threat("line").getAttribute("x1")), -file);
     assert.equal(requests.length, 1);
@@ -133,7 +130,7 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     await frame();
     assert.equal(width("comparison"), 8);
     assert.equal(width("line"), 14);
-    await key(board("line"), { repeat: true });
+    await key(board("line"), "x", { repeat: true });
     assert.equal(toggle("line").getAttribute("aria-pressed"), "true");
     await key(board("line"));
     assert.equal(toggle("line").getAttribute("aria-pressed"), "false");

@@ -7,6 +7,7 @@ import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { installBoardGeometry } from "./board-fixture.js";
 
 test("Study opens the issued reply, compares a saved d5, and recovers an edit without losing the original draft", async t => {
   const dir = fileURLToPath(new URL(".", import.meta.url));
@@ -15,6 +16,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     format: "cjs", external: ["react", "react-dom"], write: false,
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const restoreGeometry = installBoardGeometry(window);
   const journal = new Map();
   const saved = [];
   const calls = [];
@@ -96,6 +98,8 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
       case "/api/openings/consistency/compare":
         assert.deepEqual(input, { dataset, targets: [current, similar] });
         return Response.json({ status: "busy" });
+      case "/api/analysis/threat":
+        return Response.json({ status: "unavailable" });
       case "/api/openings/edit/preview":
         assert.equal(input.line_id, right.id);
         if (withholdPreview) return Response.json({ kind: "blind" });
@@ -183,6 +187,19 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await settle();
     await click("d5 · Distance 6");
     assert.match(document.querySelector('[aria-label="Compare positions"]').textContent, /Current position.*Bxc3.*Similar saved position.*d5/s);
+    const compared = document.querySelector('[aria-label="Compare positions"]');
+    const [originalBoard, similarBoard] = compared.querySelectorAll(".board-display");
+    const [originalToggle, similarToggle] = compared.querySelectorAll("[data-threat-toggle]");
+    assert.equal(calls.filter(call => call.path === "/api/analysis/threat").length, 0);
+    await act(async () => key(similarBoard, "x"));
+    await settle();
+    assert.equal(originalToggle.getAttribute("aria-pressed"), "false");
+    assert.equal(similarToggle.getAttribute("aria-pressed"), "true");
+    await act(async () => key(originalBoard, "x"));
+    await settle();
+    assert.deepEqual(calls.filter(call => call.path === "/api/analysis/threat").map(call => call.input), [
+      { fen: similarBoard.dataset.fen }, { fen: originalBoard.dataset.fen },
+    ]);
     await click("Check both with Stockfish");
     await settle();
     assert.match(document.querySelector('[aria-label="Compare positions"]').textContent, /could not compare/);
@@ -223,6 +240,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     assert.equal(button("Preview reply replacement").disabled, true);
     assert.ok(calls.every(call => !call.path.startsWith("/api/study/")), "analysis and authoring use no Study commands");
   } finally {
+    restoreGeometry();
     await act(async () => root.unmount());
     for (const [key, descriptor] of Object.entries(previous)) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);

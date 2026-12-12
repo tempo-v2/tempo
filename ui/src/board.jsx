@@ -1,10 +1,11 @@
 import { BoardGlyphs } from "./move_glyphs.jsx";
-import React, { useContext, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useContext, useEffect, useEffectEvent, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Board } from "@tempo-v2/core-components";
 import { createPortal } from "react-dom";
 import { Chess } from "chess.js";
 import { PieceGlideContext } from "./piece_glide.js";
 import { moveCue } from "./sounds.js";
+import { useBoardShortcuts } from "./board_shortcuts.js";
 import { useThreatOverlay } from "./threat_overlay.jsx";
 
 const promotions = {
@@ -160,9 +161,13 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
 }
 
 export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes,
-  drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs, badges, onReplayKey }) {
+  drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs, badges,
+  boardKey, flipIdentity = identity, onFlip, onToggleThreat, timeline, shortcutScope, shortcutsBlocked = false }) {
   const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
+  const [flippedBoard, setFlippedBoard] = useState(null);
+  const internalScope = useId();
+  const shell = useRef(null);
   const ref = useRef(null);
   const firstPromotion = useRef(null);
   const fen = game.fen();
@@ -176,11 +181,20 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
     }
     return result;
   }, [legal]);
-  const key = identity + fen;
+  const key = JSON.stringify([identity, boardKey, fen]);
   const choices = !locked && onMove && promotion?.key === key ? promotion.choices : null;
   const defaultPromotion = choices?.find(move => move[4] === "q") ?? choices?.[0];
   const promotionSpaceTarget = useRef(null);
   if (promotion && !choices) setPromotion(null);
+  if (flippedBoard !== null && flippedBoard.identity !== flipIdentity) setFlippedBoard(null);
+  const flipped = flippedBoard !== null && flippedBoard.identity === flipIdentity;
+  const displayOrientation = flipped ? (orientation === "white" ? "black" : "white") : orientation;
+  useBoardShortcuts(shortcutScope ?? internalScope, shell, {
+    timeline,
+    flip: onFlip ?? (() => setFlippedBoard(value => value ? null : { identity: flipIdentity })),
+    threat: onToggleThreat,
+    blocked: shortcutsBlocked || Boolean(choices) || retainMoveOnLock,
+  });
   useLayoutEffect(() => {
     promotionSpaceTarget.current = null;
     if (choices) firstPromotion.current?.focus();
@@ -222,10 +236,12 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
     </div>
     <button type="button" onClick={cancelPromotion}>Cancel</button>
   </div>;
-  return <div className="board-shell">
-    <Board ref={ref} className="board-display" animationDurationMs={animationDurationMs ?? pieceGlideMs} positionIdentity={key} positionRevision={0} fen={fen}
-      surfaceOverlay={badges?.glyphs.length ? <BoardGlyphs {...badges} orientation={orientation} /> : undefined}
-      orientation={orientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={shapes}
+  return <div className="board-shell" ref={shell} data-board-shortcuts={shortcutScope ?? internalScope}
+    data-board-playable={onMove && !locked && !choices ? "" : undefined}>
+    <Board key={boardKey} ref={ref} className="board-display" animationDurationMs={animationDurationMs ?? pieceGlideMs}
+      ariaDescribedBy={internalScope} positionIdentity={key} positionRevision={0} fen={fen}
+      surfaceOverlay={badges?.glyphs.length ? <BoardGlyphs {...badges} orientation={displayOrientation} /> : undefined}
+      orientation={displayOrientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={shapes}
       drawnShapes={drawnShapes} lockedDrawingBrush={onDrawingChange ? "blue" : undefined}
       drawingEnabled={drawnShapes ? Boolean(onDrawingChange) : undefined}
       drawingWhileLocked={Boolean(onDrawingChange)}
@@ -233,12 +249,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
         if (event.positionIdentity === key && onDrawingChange(event.shapes) === false)
           ref.current?.clearInput();
       } : undefined}
-      onKeyDown={onReplayKey && (event => {
-        if (choices || event.target !== event.currentTarget) return;
-        const pieceKeyboard = Boolean(onMove && !locked);
-        if (event.shiftKey === pieceKeyboard) onReplayKey(event, pieceKeyboard);
-      })}
-      mode="legal" keyboardMoves={Boolean(onMove)} readOnly={!onMove} locked={locked || Boolean(choices)}
+      mode="legal" readOnly={!onMove} locked={locked || Boolean(choices)}
       retainMoveOnLock={Boolean(choices) || retainMoveOnLock} coordinates="edges" maxSize={570}
       destinations={destinations}
       onRejectedMove={onRejectedMove}
@@ -248,45 +259,44 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
         if (matching.length === 1) onMove(matching[0]);
         if (matching.length > 1) setPromotion({ key, choices: matching });
       } : undefined} />
+    <span id={internalScope} hidden>F flips the board. {timeline?.end > 0 &&
+      "Left and Right step through moves. Shift plus Left or Right, Home, or End jumps to the first or last position."}
+      {onToggleThreat && " X shows or hides the opposing threat."}</span>
     {promotionControls}
   </div>;
 }
 
-export function AnalysisBoard({ children, className, threatScope, threatActive = true, stockfishPending, ...board }) {
+export function AnalysisBoard({ children, className, shortcutScope, threatScope, threatActive = true, stockfishPending, ...board }) {
+  const internalScope = useId();
+  const scope = shortcutScope ?? internalScope;
   const threat = useThreatOverlay({
     fen: board.game.fen(), turn: board.game.turn(), scope: threatScope ?? board.identity,
-    active: threatActive, stockfishPending,
+    active: threatActive, stockfishPending, shortcutScope: scope,
   });
   const shapes = threat.shape ? [...(board.shapes ?? []), threat.shape] : board.shapes;
-  return <div className={className} onKeyDown={threat.onKeyDown}>
-    <ChessBoard {...board} shapes={shapes} />
+  const content = <>
+    <ChessBoard {...board} shapes={shapes} shortcutScope={scope} onToggleThreat={threat.toggle} />
     {threat.control}
     {children}
-  </div>;
+  </>;
+  return className ? <div className={className}>{content}</div> : content;
 }
 
-export function stepBoard(event, seek, ply, end, shifted = false) {
-  if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey ||
-      event.metaKey || event.shiftKey !== shifted || event.target?.closest?.(
-        "input, textarea, select, [contenteditable], [role=dialog], .promotion")) return;
-  const delta = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
-  if (!delta) return;
-  event.preventDefault();
-  const next = Math.min(end, Math.max(0, ply + delta));
-  if (next !== ply) seek(next);
-}
-
-export function MoveSteps({ ply, end, seek }) {
-  return <div className="controls" role="group" aria-label="Move navigation" data-board-navigation
-    onKeyDown={event => stepBoard(event, seek, ply, end)}>
-    <button type="button" disabled={ply === 0} onClick={() => seek(0)} aria-label="First position">⏮</button>
-    <button type="button" disabled={ply === 0} onClick={() => seek(ply - 1)} aria-label="Previous move">◀</button>
-    <button type="button" disabled={ply === end} onClick={() => seek(ply + 1)} aria-label="Next move">▶</button>
-    <button type="button" disabled={ply === end} onClick={() => seek(end)} aria-label="Last position">⏭</button>
+export function MoveSteps({ ply, end, seek, shortcutScope }) {
+  return <div className="controls" role="group" aria-label="Move navigation" data-board-shortcuts={shortcutScope}>
+    <button type="button" disabled={ply === 0} onClick={() => seek(0)} aria-label="First position"
+      title="First position (Shift+← or Home)" aria-keyshortcuts="Shift+ArrowLeft Home">⏮</button>
+    <button type="button" disabled={ply === 0} onClick={() => seek(ply - 1)} aria-label="Previous move"
+      title="Previous move (←)" aria-keyshortcuts="ArrowLeft">◀</button>
+    <button type="button" disabled={ply === end} onClick={() => seek(ply + 1)} aria-label="Next move"
+      title="Next move (→)" aria-keyshortcuts="ArrowRight">▶</button>
+    <button type="button" disabled={ply === end} onClick={() => seek(end)} aria-label="Last position"
+      title="Last position (Shift+→ or End)" aria-keyshortcuts="Shift+ArrowRight End">⏭</button>
   </div>;
 }
 
 export function Replay({ route, color, ply, onPly, sounds, controlsTarget, renderPositionControls, children, threatScope }) {
+  const shortcutScope = useId();
   const forward = useRef(null);
   useLayoutEffect(() => sounds.cancel, [sounds]);
   useLayoutEffect(() => {
@@ -314,10 +324,9 @@ export function Replay({ route, color, ply, onPly, sounds, controlsTarget, rende
     onPly(next);
   }
   const controls = <>
-    <MoveSteps ply={ply} end={timeline.length} seek={seek} />
+    <MoveSteps ply={ply} end={timeline.length} seek={seek} shortcutScope={shortcutScope} />
     <span>Position {ply} of {route.moves.length}</span>
-    <div className="moves" aria-label="Game moves" data-board-navigation
-      onKeyDown={event => stepBoard(event, seek, ply, timeline.length)}>
+    <div className="moves" aria-label="Game moves" data-board-shortcuts={shortcutScope}>
       {timeline.map(({ san }, index) => <button className={index + 1 === ply ? "selected" : ""} key={index}
         onClick={() => seek(index + 1)}>{san}</button>)}
     </div>
@@ -325,7 +334,7 @@ export function Replay({ route, color, ply, onPly, sounds, controlsTarget, rende
     {renderPositionControls?.(game)}
   </>;
   return <AnalysisBoard game={game} orientation={color} identity="replay" threatScope={threatScope}
-    onReplayKey={(event, shifted) => stepBoard(event, seek, ply, timeline.length, shifted)}>
+    flipIdentity={route} shortcutScope={shortcutScope} timeline={{ seek, ply, end: timeline.length }}>
     {controlsTarget ? createPortal(controls, controlsTarget) : controls}
   </AnalysisBoard>;
 }

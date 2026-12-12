@@ -1,6 +1,6 @@
-import React, { useLayoutEffect, useRef, useState } from "react";
+import React, { useId, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { AnalysisBoard, MoveSteps, position, stepBoard } from "./board.jsx";
+import { AnalysisBoard, MoveSteps, position } from "./board.jsx";
 import { OpeningAnalysis, useOpeningAnalysis, score } from "./opening_analysis.jsx";
 import { analysisRead, useAnalysisSource } from "./analysis_source.js";
 import { MoveArrowControl, moveArrows } from "./opening_arrows.jsx";
@@ -28,29 +28,31 @@ export function WorkspaceBoard({ identity, game, orientation, history, ply, seek
   threatActive, threatScope }) {
   const [localFlip, setFlipped] = useState(false);
   const flipped = flip ?? localFlip;
+  const flipBoard = onFlip ?? (() => setFlipped(value => !value));
+  const shortcutScope = useId();
   const timeline = useRef(null);
   useLayoutEffect(() => {
     if (focusTimeline) timeline.current?.focus({ preventScroll: true });
   }, [focusTimeline]);
   const last = history[ply - 1];
-  const nav = (event, shifted = false) => stepBoard(event, seek, ply, history.length, shifted);
   return <AnalysisBoard className="opening-workspace-board" game={game}
     orientation={flipped ? (orientation === "white" ? "black" : "white") : orientation}
     identity={identity} legal={onMove ? [...analysis.data.legal.keys()] : []} shapes={analysis.arrows}
-    onMove={onMove} onRejectedMove={onRejectedMove} lastMove={last && [last.from, last.to]} onReplayKey={nav}
+    onMove={onMove} onRejectedMove={onRejectedMove} lastMove={last && [last.from, last.to]}
+    onFlip={flipBoard} shortcutScope={shortcutScope} timeline={{ seek, ply, end: history.length }}
     threatScope={threatScope} threatActive={threatActive}
     stockfishPending={analysis.data.sources.stockfish.value.kind === "loading"}>
-    <div className="controls opening-workspace-controls">
+    <div className="controls opening-workspace-controls" data-board-shortcuts={shortcutScope}>
       <MoveSteps ply={ply} end={history.length} seek={seek} />
-      <button type="button" onClick={onFlip ?? (() => setFlipped(value => !value))}>Flip board</button>
+      <button type="button" onClick={flipBoard} title="Flip board (F)" aria-keyshortcuts="F">Flip board</button>
     </div>
-    <div ref={timeline} className="opening-browser-moves" role="group" aria-label={moveLabelText} tabIndex={0} data-board-navigation
-      aria-keyshortcuts="ArrowLeft ArrowRight" onKeyDown={event => nav(event)}>
+    <div ref={timeline} className="opening-browser-moves" role="group" aria-label={moveLabelText} tabIndex={0}
+      data-board-shortcuts={shortcutScope}
+      aria-keyshortcuts="ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight Home End F">
       {history.map((move, index) => <button type="button" key={index} aria-current={ply === index + 1 ? "step" : undefined}
         className={index === departure ? "opening-departure-ply" : undefined}
         onClick={() => seek(index + 1)}>{moveLabel(move)}</button>)}
     </div>
-    {onMove && <small>Use ← and → in the move list, or Shift + ← and → on the board.</small>}
     {enabled && <MoveArrowControl measure={analysis.measure} onMeasure={analysis.setArrowMeasure} enabled={enabled} />}
     {children}
   </AnalysisBoard>;
