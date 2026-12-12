@@ -18,6 +18,7 @@ import { TacticCapture } from "./tactic_capture.jsx";
 import { createBoardSounds } from "./sounds.js";
 import { PieceGlideContext, usePieceGlide } from "./piece_glide.js";
 import { useOpeningPlayback } from "./opening_playback.js";
+import { ThreatVisibility } from "./threat_overlay.jsx";
 import { Notifications, ToastOutlet, useNotifications } from "./notifications.jsx";
 
 import { OpeningGaps } from "./priority_gaps.jsx";
@@ -315,7 +316,7 @@ function App({ privateAccess }) {
         setOpeningTab("Browse"); setCreateOpening(false); setOpeningEdit(null); setMarked(null); setOpeningEdited(null); }}
         aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
     </nav></header>
-    <main>
+    <ThreatVisibility value={!captureOpener}><main>
       {page === "Opening study" && openingStudy && (openingStudyMode === "recall"
         ? <Drill opening={openingStudy} onExit={() => setOpeningStudyMode(null)}
           playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)} />
@@ -392,7 +393,7 @@ function App({ privateAccess }) {
         openBoard={openBoard} onOpeningPatterns={openPatterns} settings={() => setPage("Settings")} />}
       {page === "Settings" && <Settings appearance={appearance} sounds={sounds} pieceGlide={pieceGlide} openingPlayback={openingPlayback}
         openExplorer={openingSettings} onBackToOpenings={openingSettings ? openBoard : undefined} />}
-    </main>
+    </main></ThreatVisibility>
     <ToastOutlet surface="page" />
     {captureOpener && <TacticCapture onSaved={setCaptured} onViewSaved={viewCaptured} onClose={closeCapture} />}
   </div>

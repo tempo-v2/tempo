@@ -395,6 +395,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     <div className="split">
       <div inert={comparingEdit || undefined}>
         <WorkspaceBoard game={game} orientation={orientation} identity={analysis ? "opening-analysis" : "opening-game"}
+          threatActive={!comparingEdit}
           history={history} ply={ply} seek={seek} analysis={workspace} enabled={visibleAnalysis ? enabled : null}
           flipped={flipped} onFlip={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}

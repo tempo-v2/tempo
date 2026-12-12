@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { Chess } from "chess.js";
 import { PieceGlideContext } from "./piece_glide.js";
 import { moveCue } from "./sounds.js";
+import { useThreatOverlay } from "./threat_overlay.jsx";
 
 const promotions = {
   q: { role: "queen", label: "Queen" },
@@ -251,6 +252,19 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   </div>;
 }
 
+export function AnalysisBoard({ children, className, threatScope, threatActive = true, stockfishPending, ...board }) {
+  const threat = useThreatOverlay({
+    fen: board.game.fen(), turn: board.game.turn(), scope: threatScope ?? board.identity,
+    active: threatActive, stockfishPending,
+  });
+  const shapes = threat.shape ? [...(board.shapes ?? []), threat.shape] : board.shapes;
+  return <div className={className} onKeyDown={threat.onKeyDown}>
+    <ChessBoard {...board} shapes={shapes} />
+    {threat.control}
+    {children}
+  </div>;
+}
+
 export function stepBoard(event, seek, ply, end, shifted = false) {
   if (event.defaultPrevented || event.isComposing || event.altKey || event.ctrlKey ||
       event.metaKey || event.shiftKey !== shifted || event.target?.closest?.(
@@ -263,7 +277,7 @@ export function stepBoard(event, seek, ply, end, shifted = false) {
 }
 
 export function MoveSteps({ ply, end, seek }) {
-  return <div className="controls" role="group" aria-label="Move navigation"
+  return <div className="controls" role="group" aria-label="Move navigation" data-board-navigation
     onKeyDown={event => stepBoard(event, seek, ply, end)}>
     <button type="button" disabled={ply === 0} onClick={() => seek(0)} aria-label="First position">⏮</button>
     <button type="button" disabled={ply === 0} onClick={() => seek(ply - 1)} aria-label="Previous move">◀</button>
@@ -272,7 +286,7 @@ export function MoveSteps({ ply, end, seek }) {
   </div>;
 }
 
-export function Replay({ route, color, ply, onPly, sounds, controlsTarget, renderPositionControls, children }) {
+export function Replay({ route, color, ply, onPly, sounds, controlsTarget, renderPositionControls, children, threatScope }) {
   const forward = useRef(null);
   useLayoutEffect(() => sounds.cancel, [sounds]);
   useLayoutEffect(() => {
@@ -299,17 +313,19 @@ export function Replay({ route, color, ply, onPly, sounds, controlsTarget, rende
     }
     onPly(next);
   }
-  const board = <ChessBoard game={game} orientation={color} identity="replay"
-    onReplayKey={(event, shifted) => stepBoard(event, seek, ply, timeline.length, shifted)} />;
   const controls = <>
     <MoveSteps ply={ply} end={timeline.length} seek={seek} />
     <span>Position {ply} of {route.moves.length}</span>
-    <div className="moves" aria-label="Game moves" onKeyDown={event => stepBoard(event, seek, ply, timeline.length)}>
+    <div className="moves" aria-label="Game moves" data-board-navigation
+      onKeyDown={event => stepBoard(event, seek, ply, timeline.length)}>
       {timeline.map(({ san }, index) => <button className={index + 1 === ply ? "selected" : ""} key={index}
         onClick={() => seek(index + 1)}>{san}</button>)}
     </div>
     {children}
     {renderPositionControls?.(game)}
   </>;
-  return <>{board}{controlsTarget ? createPortal(controls, controlsTarget) : controls}</>;
+  return <AnalysisBoard game={game} orientation={color} identity="replay" threatScope={threatScope}
+    onReplayKey={(event, shifted) => stepBoard(event, seek, ply, timeline.length, shifted)}>
+    {controlsTarget ? createPortal(controls, controlsTarget) : controls}
+  </AnalysisBoard>;
 }

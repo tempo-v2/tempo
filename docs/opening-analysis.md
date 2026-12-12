@@ -112,6 +112,20 @@ Openings Browse, saved-line replay, game replay and the opening editor use the s
 
 Arrow keys step through the move list and a read-only replay board. Shift with either arrow steps through an interactive board, where the unmodified arrows still move the keyboard focus between squares. A board with no disclosed timeline does not register a replay action.
 
+## Opposing threats
+
+Press **X** with focus on an analysis or review board or its move navigation.
+The **Threat (X)** button also works by touch. The outlined red arrow shows
+Stockfish's best move for the side that is waiting, as if that side could
+move immediately. The arrow is thin when the evaluation barely changes and
+thicker when giving that side the move improves its position. Check and
+terminal positions have no threat arrow. Each board starts with threats off.
+
+The threat request uses only the displayed position and the existing
+Stockfish analysis companion. Position changes cancel obsolete deliveries.
+Turning threats off or hiding the board ends its outstanding read. Board
+orientation and other move arrows are independent of the threat search.
+
 ## Position evidence and comparison
 
 The active board provides its canonical FEN and exact root and move prefix. Stockfish, Maia, repertoire similarity, rated Explorer and Masters have independent visible reads. Results use the applicable FEN, root and prefix, dataset and repertoire. All five sources start enabled for each visible analysis operation. Source controls apply to that operation. Browse restores the route, cursor, repertoire and orientation independently of the source controls. Changing position aborts obsolete delivery and coalesces seeks for 110 ms before fetching. Hidden sources stop polling or requesting. Each source uses its existing server admission and deadline. Engine variations request two distinct legal roots through the same Stockfish companion, with its single physical slot and five-second deadline.

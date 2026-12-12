@@ -392,6 +392,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
       <div>{visibleGame && <>
         {!desktop && <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>}
         <Replay sounds={sounds} route={reviewRoute} color={game.learner_color} ply={ply} onPly={setPly}
+          threatScope={JSON.stringify([game.dataset, game.id])}
           controlsTarget={controlsTarget} renderPositionControls={board => !fork && !variation && ply < game.route.moves.length &&
             <PositionEngineReview key={JSON.stringify([game.dataset, game.id, ply, board.fen()])}
               board={board} played={game.route.moves[ply]}

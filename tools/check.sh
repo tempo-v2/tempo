@@ -28,6 +28,8 @@ case "${1:-develop}" in
     check_boundary move_glyph_batch::tests::schema_75_adds_glyphs_and_preserves_focused_study
     check_boundary preview_tests::authored_pgn_import_normalizes_then_uses_the_existing_study_card
     check_boundary preview_tests::authored_capture_checks_all_solver_variations_independently_of_source_links
+    check_boundary preview_tests::capture_verification_is_independent_of_a_held_browser_engine
+    check_boundary threat_analysis::tests::threat_http_compares_only_the_two_legal_turns
     check_boundary tactic_import::tests::confirmed_fork_uses_selected_evidence_when_automatic_needs_both_starts
     check_boundary tactic_import::tests::confirmed_start_only_compares_an_alternate_after_a_decisive_main_loss
     check_boundary opening_engine::tests::contradictory_status_rejects_a_valid_root_pair
@@ -354,7 +356,7 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js
+    time npm --prefix ui test -- position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::admitted_foreground_keeps_its_order_under_replenished_study
     check_boundary writer::tests::limits_waiting_work_and_reserves_a_background_turn

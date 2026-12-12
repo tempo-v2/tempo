@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { api } from "./api.js";
-import { ChessBoard } from "./board.jsx";
+import { AnalysisBoard } from "./board.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
 function defaultMove(similarity, engine) {
@@ -79,7 +79,7 @@ export function SimilarMoves({ dataset, game, repertoire, onUse }) {
     {similarity?.status === "ranked" && !moves.length && <p>No legal saved replies match this position.</p>}
     {moves.length > 0 && <>
       <div className="similar-moves-board">
-        <ChessBoard game={game} orientation={repertoire.color} identity="similar-moves" shapes={arrow} />
+        <AnalysisBoard game={game} orientation={repertoire.color} identity="similar-moves" shapes={arrow} />
       </div>
       <TempoDataTable label="Familiar moves" rows={moves} rowKey={row => row.first_move} maxRows={20}
         sortable columnOrder={["move", "distance"]} columns={{

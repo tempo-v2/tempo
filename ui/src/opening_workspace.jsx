@@ -1,7 +1,8 @@
 import React, { useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { ChessBoard, MoveSteps, position, stepBoard } from "./board.jsx";
-import { OpeningAnalysis, analysisRead, useAnalysisSource, useOpeningAnalysis, score } from "./opening_analysis.jsx";
+import { AnalysisBoard, MoveSteps, position, stepBoard } from "./board.jsx";
+import { OpeningAnalysis, useOpeningAnalysis, score } from "./opening_analysis.jsx";
+import { analysisRead, useAnalysisSource } from "./analysis_source.js";
 import { MoveArrowControl, moveArrows } from "./opening_arrows.jsx";
 import { readViewWithRetry } from "./api.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
@@ -23,7 +24,8 @@ export function useWorkspaceAnalysis({ game, route, book, dataset, enabled, allR
 }
 
 export function WorkspaceBoard({ identity, game, orientation, history, ply, seek, onMove, onRejectedMove,
-  enabled, analysis, departure, children, flipped: flip, onFlip, focusTimeline, moveLabelText = "Line moves" }) {
+  enabled, analysis, departure, children, flipped: flip, onFlip, focusTimeline, moveLabelText = "Line moves",
+  threatActive, threatScope }) {
   const [localFlip, setFlipped] = useState(false);
   const flipped = flip ?? localFlip;
   const timeline = useRef(null);
@@ -32,15 +34,17 @@ export function WorkspaceBoard({ identity, game, orientation, history, ply, seek
   }, [focusTimeline]);
   const last = history[ply - 1];
   const nav = (event, shifted = false) => stepBoard(event, seek, ply, history.length, shifted);
-  return <div className="opening-workspace-board">
-    <ChessBoard game={game} orientation={flipped ? (orientation === "white" ? "black" : "white") : orientation}
-      identity={identity} legal={onMove ? [...analysis.data.legal.keys()] : []} shapes={analysis.arrows}
-      onMove={onMove} onRejectedMove={onRejectedMove} lastMove={last && [last.from, last.to]} onReplayKey={nav} />
+  return <AnalysisBoard className="opening-workspace-board" game={game}
+    orientation={flipped ? (orientation === "white" ? "black" : "white") : orientation}
+    identity={identity} legal={onMove ? [...analysis.data.legal.keys()] : []} shapes={analysis.arrows}
+    onMove={onMove} onRejectedMove={onRejectedMove} lastMove={last && [last.from, last.to]} onReplayKey={nav}
+    threatScope={threatScope} threatActive={threatActive}
+    stockfishPending={analysis.data.sources.stockfish.value.kind === "loading"}>
     <div className="controls opening-workspace-controls">
       <MoveSteps ply={ply} end={history.length} seek={seek} />
       <button type="button" onClick={onFlip ?? (() => setFlipped(value => !value))}>Flip board</button>
     </div>
-    <div ref={timeline} className="opening-browser-moves" role="group" aria-label={moveLabelText} tabIndex={0}
+    <div ref={timeline} className="opening-browser-moves" role="group" aria-label={moveLabelText} tabIndex={0} data-board-navigation
       aria-keyshortcuts="ArrowLeft ArrowRight" onKeyDown={event => nav(event)}>
       {history.map((move, index) => <button type="button" key={index} aria-current={ply === index + 1 ? "step" : undefined}
         className={index === departure ? "opening-departure-ply" : undefined}
@@ -49,7 +53,7 @@ export function WorkspaceBoard({ identity, game, orientation, history, ply, seek
     {onMove && <small>Use ← and → in the move list, or Shift + ← and → on the board.</small>}
     {enabled && <MoveArrowControl measure={analysis.measure} onMeasure={analysis.setArrowMeasure} enabled={enabled} />}
     {children}
-  </div>;
+  </AnalysisBoard>;
 }
 
 export function WorkspaceTools({ game, analysis, enabled, setEnabled, next = [], dataset, book,
@@ -221,7 +225,7 @@ function ComparePositions({ dataset, fen, color, current, movement, result, onEd
         const alternative = sanAt(board, moves[1 - i]);
         return <article key={i}>
           <h4>{i === 0 ? "Current position" : "Similar saved position"}</h4>
-          <ChessBoard game={new Chess(board)} orientation={color} identity={board} locked />
+          <AnalysisBoard game={new Chess(board)} orientation={color} identity={board} locked />
           <dl>
             <dt>Saved reply</dt><dd>{saved ?? "Unavailable"}</dd>
             {moves[1 - i] && <><dt>Other reply here</dt><dd>{alternative ?? "Illegal in this position"}</dd></>}

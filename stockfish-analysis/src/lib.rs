@@ -179,6 +179,27 @@ impl Stockfish {
         self.run_positions(positions, deadline, cancel).await
     }
 
+    /// Compare the best move from each position at the same completed depth.
+    pub async fn best_pair_until(
+        &self,
+        fens: [String; 2],
+        depth: u8,
+        deadline: Instant,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<[Analysis; 2], Error> {
+        let [first, second] = fens.map(|fen| {
+            Search::validate(Request {
+                fen,
+                options: Options { depth, coverage: Coverage::Top { count: 1 } },
+            })
+        });
+        let positions = [first?, second?];
+        if positions.iter().any(|(_, search)| search.lines != 1) {
+            return Err(Error::InvalidRequest { reason: "expected two playable positions" });
+        }
+        self.run_positions(positions, deadline, cancel).await
+    }
+
     async fn run(
         &self,
         board: Chess,

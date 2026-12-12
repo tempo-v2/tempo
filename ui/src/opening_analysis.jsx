@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { TempoDataTable } from "./tempo_data_table.jsx";
-import { api, visibleRead } from "./api.js";
+import { analysisRead, useAnalysisSource } from "./analysis_source.js";
 import { explorerLink, mastersResults } from "./opening_explorer.js";
 
 const sourceLabels = {
@@ -11,50 +11,6 @@ const sourceLabels = {
   masters: "Masters",
 };
 export const analysisSources = { stockfish: true, similar: true, maia: true, lichess: true, masters: true };
-const empty = { kind: "empty" };
-
-export function useAnalysisSource(key, enabled, load) {
-  const [attempt, retry] = useState(0);
-  const [result, setResult] = useState(null);
-  const delivery = useRef(null);
-  useEffect(() => {
-    if (!enabled) {
-      setResult(null);
-      return;
-    }
-    return visibleRead(async signal => {
-      setResult(null);
-      await new Promise(resolve => {
-        const timer = setTimeout(resolve, 110);
-        signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
-      });
-      while (delivery.current) {
-        await delivery.current;
-        if (signal.aborted) return;
-      }
-      if (signal.aborted) return;
-      const pending = Promise.resolve().then(() => load(signal));
-      delivery.current = pending.then(() => {}, () => {});
-      const settled = delivery.current;
-      try {
-        const value = await pending;
-        if (!signal.aborted) setResult({ key, value });
-      } catch {
-        if (!signal.aborted) setResult({ key, value: { kind: "unavailable" } });
-      } finally {
-        if (delivery.current === settled) delivery.current = null;
-      }
-    }, undefined, { refreshOnReturn: true });
-  }, [key, enabled, attempt]);
-  return {
-    value: enabled ? (result?.key === key ? result.value : { kind: "loading" }) : empty,
-    retry: () => retry(n => n + 1),
-  };
-}
-
-export function analysisRead(path, data, ms, signal) {
-  return api(path, data, AbortSignal.any([signal, AbortSignal.timeout(ms)]), { requireJson: true });
-}
 
 function stockfish(reply) {
   return reply.status === "evaluated" && Array.isArray(reply.lines)

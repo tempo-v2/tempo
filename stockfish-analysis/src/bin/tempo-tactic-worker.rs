@@ -21,7 +21,7 @@ use wire::{Failure, Request as Message, Work};
 
 const ENGINE_HANDSHAKE: Duration = Duration::from_millis(250);
 const BUSY_DELIVERY: Duration = Duration::from_millis(25);
-const QUICK_CLEANUP_MARGIN: Duration = Duration::from_millis(50);
+const ENGINE_CLEANUP_MARGIN: Duration = Duration::from_millis(50);
 
 async fn request(path: &Path, message: &Message) -> Result<Value> {
     let deadline = if matches!(message, Message::Status) {
@@ -295,11 +295,10 @@ async fn glyph_frame(
     Ok(Some(evidence))
 }
 
-fn bind_engine(database: &Path) -> Result<UnixListener> {
-    let path = wire::engine_path(database);
+fn bind_engine(database: &Path, path: &Path) -> Result<UnixListener> {
     wire::private_directory_owner(database)?;
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&path)?,
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(path)?,
         Ok(_) => anyhow::bail!("Opening engine path is occupied"),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
@@ -307,10 +306,27 @@ fn bind_engine(database: &Path) -> Result<UnixListener> {
     Ok(UnixListener::bind(path)?)
 }
 
+#[derive(Clone, Copy)]
+enum EngineService {
+    Analysis,
+    Verification,
+}
+
+impl EngineService {
+    fn accepts(self, mode: &wire::EngineMode) -> bool {
+        use wire::EngineMode::{QuickRootPair, QuickRoots};
+        match self {
+            Self::Analysis => !matches!(mode, QuickRootPair { .. }),
+            Self::Verification => matches!(mode, QuickRoots { .. } | QuickRootPair { .. }),
+        }
+    }
+}
+
 async fn serve_engine(
     mut stream: UnixStream,
     engine: &Stockfish,
     admission: &Semaphore,
+    service: EngineService,
     accepted_at: Instant,
 ) -> Result<()> {
     use wire::{EngineMode, EngineReply};
@@ -330,6 +346,7 @@ async fn serve_engine(
         "Invalid opening analysis frame"
     );
     let request: wire::EngineRequest = serde_json::from_slice(&input)?;
+    ensure!(service.accepts(&request.mode), "Unsupported engine operation");
     let coverage = match &request.mode {
         EngineMode::TopFive => Coverage::Top { count: 5 },
         EngineMode::ScoredRoots | EngineMode::LineReviewRoots => Coverage::All {},
@@ -345,7 +362,7 @@ async fn serve_engine(
             let budget =
                 Duration::from_millis(u64::from((*remaining_ms).min(wire::QUICK_MAX_MILLIS)));
             let deadline = accepted_at + budget;
-            let response = if budget > QUICK_CLEANUP_MARGIN {
+            let response = if budget > ENGINE_CLEANUP_MARGIN {
                 quick_roots(engine, admission, request.fen, &mut reader, deadline).await
             } else {
                 wire::QuickRootsReply::TimedOut {}
@@ -362,13 +379,13 @@ async fn serve_engine(
                 Duration::from_millis(u64::from((*remaining_ms).min(wire::QUICK_MAX_MILLIS)));
             let deadline = accepted_at + budget;
             use wire::QuickRootPairReply::{Compared, Failure};
-            let response = if budget <= QUICK_CLEANUP_MARGIN {
+            let response = if budget <= ENGINE_CLEANUP_MARGIN {
                 Failure(wire::QuickRootsReply::TimedOut {})
             } else if let Ok(_permit) = admission.try_acquire() {
                 let result = engine
                     .quick_root_pair_until(
                         [request.fen, second_fen.clone()],
-                        (deadline - QUICK_CLEANUP_MARGIN).into_std(),
+                        (deadline - ENGINE_CLEANUP_MARGIN).into_std(),
                         wire::QUICK_MIN_DEPTH..=wire::QUICK_MAX_DEPTH,
                         async {
                             let _ = reader.read_u8().await;
@@ -384,6 +401,16 @@ async fn serve_engine(
             } else {
                 Failure(wire::QuickRootsReply::Busy {})
             };
+            drop(reader);
+            timeout_at(deadline, wire::send(&mut stream, &response)).await??;
+            return Ok(());
+        }
+        EngineMode::ThreatPair { second_fen, remaining_ms } => {
+            let budget = Duration::from_millis(u64::from((*remaining_ms).min(wire::THREAT_MAX_MILLIS)));
+            let deadline = accepted_at + budget;
+            let response = threat_pair(
+                engine, admission, [request.fen, second_fen.clone()], &mut reader, deadline,
+            ).await;
             drop(reader);
             timeout_at(deadline, wire::send(&mut stream, &response)).await??;
             return Ok(());
@@ -523,7 +550,7 @@ async fn quick_roots(
     let result = engine
         .quick_roots_until(
             fen,
-            (deadline - QUICK_CLEANUP_MARGIN).into_std(),
+            (deadline - ENGINE_CLEANUP_MARGIN).into_std(),
             wire::QUICK_MIN_DEPTH..=wire::QUICK_MAX_DEPTH,
             async {
                 let _ = reader.read_u8().await;
@@ -531,6 +558,39 @@ async fn quick_roots(
         )
         .await;
     quick_engine_reply(result)
+}
+
+async fn threat_pair(
+    engine: &Stockfish,
+    admission: &Semaphore,
+    fens: [String; 2],
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    deadline: Instant,
+) -> wire::ThreatPairReply {
+    use wire::ThreatPairReply::{Busy, Evaluated, Unavailable};
+    if deadline.saturating_duration_since(Instant::now()) <= ENGINE_CLEANUP_MARGIN {
+        return Unavailable;
+    }
+    let Ok(_permit) = admission.try_acquire() else { return Busy };
+    let result = engine.best_pair_until(
+        fens, wire::THREAT_DEPTH, (deadline - ENGINE_CLEANUP_MARGIN).into_std(), async {
+            let _ = reader.read_u8().await;
+        },
+    ).await;
+    match result {
+        Ok(frames) => {
+            let best = frames.map(|frame| match frame {
+                Analysis::Evaluated { mut lines, .. } => lines.pop().map(wire_root),
+                Analysis::Terminal { .. } => None,
+            });
+            match best {
+                [Some(first), Some(second)] => Evaluated { roots: [first, second] },
+                _ => Unavailable,
+            }
+        }
+        Err(Error::Busy) => Busy,
+        Err(_) => Unavailable,
+    }
 }
 
 fn quick_engine_reply(result: Result<Analysis, Error>) -> wire::QuickRootsReply {
@@ -557,13 +617,14 @@ fn quick_engine_reply(result: Result<Analysis, Error>) -> wire::QuickRootsReply 
 }
 
 fn wire_roots(lines: Vec<tempo_stockfish_analysis::Line>) -> Vec<wire::Root> {
-    lines
-        .into_iter()
-        .map(|line| wire::Root {
-            first_move: line.first_move,
-            score: wire_score(&line.score),
-        })
-        .collect()
+    lines.into_iter().map(wire_root).collect()
+}
+
+fn wire_root(line: tempo_stockfish_analysis::Line) -> wire::Root {
+    wire::Root {
+        first_move: line.first_move,
+        score: wire_score(&line.score),
+    }
 }
 
 fn wire_score(score: &tempo_stockfish_analysis::Score) -> wire::Score {
@@ -596,6 +657,7 @@ async fn accept_engine(
     engine: Stockfish,
     admission: std::sync::Arc<Semaphore>,
     connections: std::sync::Arc<Semaphore>,
+    service: EngineService,
 ) {
     while let Ok((stream, _)) = listener.accept().await {
         let accepted_at = Instant::now();
@@ -609,9 +671,23 @@ async fn accept_engine(
         let admission = admission.clone();
         tokio::spawn(async move {
             let _connection = connection;
-            let _ = serve_engine(stream, &engine, &admission, accepted_at).await;
+            let _ = serve_engine(stream, &engine, &admission, service, accepted_at).await;
         });
     }
+}
+
+fn start_engine_listener(
+    database: &Path,
+    path: &Path,
+    engine: Stockfish,
+    admission: std::sync::Arc<Semaphore>,
+    service: EngineService,
+) -> Result<()> {
+    let listener = bind_engine(database, path)?;
+    // One running request and one bounded handshake can coexist.
+    let connections = std::sync::Arc::new(Semaphore::new(2));
+    tokio::spawn(accept_engine(listener, engine, admission, connections, service));
+    Ok(())
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -659,7 +735,7 @@ async fn main() -> Result<()> {
     _lock
         .try_lock_exclusive()
         .context("Another tactic worker owns this database")?;
-    let engine = Stockfish::new(executable);
+    let engine = Stockfish::new(executable.clone());
     if glyph_batch {
         let slot = Semaphore::new(1);
         loop {
@@ -677,18 +753,23 @@ async fn main() -> Result<()> {
     }
     let admission = std::sync::Arc::new(Semaphore::new(1));
     if operation == "watch" {
-        match bind_engine(&database) {
-            Ok(listener) => {
-                let engine = engine.clone();
-                let admission = admission.clone();
-                tokio::spawn(async move {
-                    // One running request and one bounded handshake can coexist.
-                    // A new caller never waits behind search or physical cancellation.
-                    let connections = std::sync::Arc::new(Semaphore::new(2));
-                    accept_engine(listener, engine, admission, connections).await;
-                });
-            }
-            Err(error) => eprintln!("Opening analysis unavailable: {error:#}"),
+        if let Err(error) = start_engine_listener(
+            &database,
+            &wire::engine_path(&database),
+            engine.clone(),
+            admission.clone(),
+            EngineService::Analysis,
+        ) {
+            eprintln!("Opening analysis unavailable: {error:#}");
+        }
+        if let Err(error) = start_engine_listener(
+            &database,
+            &wire::verification_path(&database),
+            Stockfish::new(executable),
+            std::sync::Arc::new(Semaphore::new(1)),
+            EngineService::Verification,
+        ) {
+            eprintln!("Authored tactic verification unavailable: {error:#}");
         }
     }
     let mut pending = None;
@@ -921,7 +1002,7 @@ mod tests {
         let mut frame = serde_json::to_vec(&request).unwrap();
         frame.push(b'\n');
         let (serving, reply) = tokio::join!(
-            serve_engine(server, engine, admission, accepted_at),
+            serve_engine(server, engine, admission, EngineService::Verification, accepted_at),
             async {
                 // Leave the writer open as the real forwarding client does.
                 client.write_all(&frame).await.unwrap();
@@ -1065,6 +1146,7 @@ mod tests {
             Stockfish::new("/nonexistent/stockfish".into()),
             admission.clone(),
             connections.clone(),
+            EngineService::Analysis,
         ));
 
         drop(UnixStream::connect(&socket).await.unwrap());
@@ -1108,7 +1190,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quick_request_shares_worker_admission() {
+    async fn quick_request_respects_its_worker_admission() {
         let engine = Stockfish::new("/nonexistent/stockfish".into());
         let admission = Semaphore::new(1);
         let fen = "6k1/6P1/7p/8/5K2/3Q3P/1rp4n/8 b - - 0 1";
@@ -1122,6 +1204,40 @@ mod tests {
             request_quick(&engine, &admission, fen).await,
             wire::QuickRootsReply::Unavailable {}
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "needs a host-provisioned Stockfish 19 binary"]
+    async fn native_threat_pair_finds_the_opposing_mate() {
+        use tokio::io::AsyncWriteExt;
+
+        let path = std::env::var_os("TEMPO_TEST_STOCKFISH").expect("set TEMPO_TEST_STOCKFISH");
+        let engine = Stockfish::new(path.into());
+        let admission = Semaphore::new(1);
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let first = "rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR w KQkq - 0 3";
+        let second = first.replace(" w ", " b ");
+        let request = wire::EngineRequest {
+            fen: first.into(),
+            mode: wire::EngineMode::ThreatPair { second_fen: second, remaining_ms: wire::THREAT_MAX_MILLIS },
+        };
+        let mut frame = serde_json::to_vec(&request).unwrap();
+        frame.push(b'\n');
+        let (served, response) = tokio::join!(
+            serve_engine(server, &engine, &admission, EngineService::Analysis, Instant::now()),
+            async {
+                client.write_all(&frame).await.unwrap();
+                wire::read::<wire::ThreatPairReply>(&mut client).await.unwrap()
+            },
+        );
+        served.unwrap();
+        let wire::ThreatPairReply::Evaluated { roots: [before, after] } = response else {
+            panic!("Stockfish did not evaluate both turns");
+        };
+        assert!(matches!(before.score, wire::Score::Centipawns { white } if white < 0));
+        assert_eq!(after.first_move, "d8h4");
+        assert!(matches!(after.score, wire::Score::Mate { winner: wire::Side::Black, moves: 1 }));
+        assert_eq!(admission.available_permits(), 1);
     }
 
     #[tokio::test]

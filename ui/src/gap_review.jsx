@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api } from "./api.js";
-import { ChessBoard } from "./board.jsx";
+import { AnalysisBoard } from "./board.jsx";
 
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
@@ -111,7 +111,7 @@ export function GapReview({ report, index, fen, color, start, staged, canReview,
 
   return <section aria-label="Review gap">
     <div className="similar-moves-board">
-      <ChessBoard game={new Chess(savedFen ?? fen)} orientation={color}
+      <AnalysisBoard game={new Chess(savedFen ?? fen)} orientation={color} threatScope={report}
         identity={savedFen ? "saved-gap-example" : "coverage-gap"} shapes={shapes} />
     </div>
     {loading && <p role="status">Reviewing moves…</p>}

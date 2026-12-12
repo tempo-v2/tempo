@@ -539,6 +539,7 @@ function PriorityAnalysis({ route, color, dataset, book, owner, targets, busy, o
   if (withheld) return null;
   return <div className="split">
     <WorkspaceBoard identity={game.fen()} game={game} orientation={color} history={history}
+      threatScope={JSON.stringify([dataset, book, route.fen, route.moves])}
       ply={ply} seek={seek} onMove={select} enabled={enabled} analysis={analysis}>
       <LichessAnalysis route={route} color={color} opening />
     </WorkspaceBoard>

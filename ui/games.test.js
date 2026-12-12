@@ -61,7 +61,8 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     let jobsReads = 0;
     let jobDeliveries = 0;
     let networkDeliveries = 0;
-    t.mock.method(globalThis, "fetch", async path => {
+    const threatRequests = [];
+    t.mock.method(globalThis, "fetch", async (path, options) => {
       networkDeliveries += 1;
       const request = new URL(path, "http://tempo.test");
       switch (request.pathname) {
@@ -82,6 +83,9 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
             route: { fen: "", moves: ["e2e4"] } });
         case "/api/games/archive/accepted-game/repertoires":
           return Response.json({ game: game.id, learner_color: "white", choices: [], more: false });
+        case "/api/analysis/threat":
+          threatRequests.push(JSON.parse(options.body));
+          return Response.json({ status: "unavailable" });
         case "/api/openings/engine-moves":
         case "/api/openings/maia":
           return Response.json({ kind: "unavailable", status: "unavailable" });
@@ -139,6 +143,16 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     const archiveButton = document.querySelector('table[aria-label="Game archive"] button[aria-pressed]');
     await act(async () => archiveButton.click());
     const button = label => [...document.querySelectorAll("button")].find(item => item.textContent === label);
+    assert.deepEqual(threatRequests, []);
+    await act(async () => {
+      const event = new window.Event("keydown", { bubbles: true, cancelable: true });
+      Object.assign(event, { key: "x" });
+      document.querySelector(".board-display").dispatchEvent(event);
+    });
+    await advance(140);
+    assert.equal(threatRequests.length, 1);
+    assert.match(threatRequests[0].fen, /^[^ ]+ [wb] /);
+    assert.ok(button("Retry threat"));
     await act(async () => button("Analyze position").click());
     const deliveriesWhileHidden = [jobDeliveries, archiveRequests.length];
     await advance(10000);
