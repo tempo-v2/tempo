@@ -54,6 +54,7 @@ struct Occurrence {
     generation: i64,
     outcome: Option<String>,
     archive: bool,
+    review_saved: bool,
 }
 
 fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
@@ -61,7 +62,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
     let found = db
         .query_row(
             "SELECT game_id,ply,revision,position_id,played,fen,candidates,legal,scores,engine,
-                cursor,generation,outcome,archive FROM simple_game_tactic_work WHERE id=?1",
+                cursor,generation,outcome,archive,review_saved FROM simple_game_tactic_work WHERE id=?1",
             [id],
             |r| {
                 let game: String = r.get(0)?;
@@ -106,6 +107,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
                     generation,
                     r.get(12)?,
                     r.get(13)?,
+                    r.get(14)?,
                 ))
             },
         )
@@ -125,6 +127,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
                 generation,
                 outcome,
                 archive,
+                review_saved,
             )| {
                 Ok(Occurrence {
                     work,
@@ -139,6 +142,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
                     generation,
                     outcome,
                     archive,
+                    review_saved,
                 })
             },
         )
@@ -149,38 +153,12 @@ pub(super) fn offer(db: &Connection, now: i64) -> Result<Value> {
     if db::Database::version(db)? < db::SIMPLE_GAME_TACTICS_SCHEMA {
         return Ok(json!({"status":"ok", "work":null}));
     }
-    let fresh_turns = db.query_row(
-        "SELECT fresh_turns FROM simple_tactic_scheduling WHERE singleton=1",
+    let reviewed_first: bool = db.query_row(
+        "SELECT reviewed_first FROM simple_tactic_phase WHERE singleton=1",
         [],
-        |row| row.get::<_, u8>(0),
+        |row| row.get(0),
     )?;
-    let archive_first = fresh_turns >= FRESH_TURNS;
-    let mut id = None;
-    for archive in [archive_first, !archive_first] {
-        id = db
-            .query_row(
-                "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_continuation
-             WHERE outcome IS NULL AND archive=?1 AND cursor>0 AND retry_at<=?2
-             ORDER BY retry_at,id LIMIT 1",
-                params![archive, now],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if id.is_none() {
-            id = db
-                .query_row(
-                    "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_ready
-                 WHERE outcome IS NULL AND archive=?1 AND cursor=0 AND retry_at<=?2
-                 ORDER BY retry_at,id LIMIT 1",
-                    params![archive, now],
-                    |r| r.get(0),
-                )
-                .optional()?;
-        }
-        if id.is_some() {
-            break;
-        }
-    }
+    let id = next_id(db, now, reviewed_first)?;
     let Some(found) = id.map(|id| occurrence(db, id)).transpose()?.flatten() else {
         return Ok(json!({"status":"ok", "work":null}));
     };
@@ -192,6 +170,40 @@ pub(super) fn offer(db: &Connection, now: i64) -> Result<Value> {
         "Invalid tactic score cursor"
     );
     Ok(json!({"status":"ok", "work":found.work, "evidence":{"status":"terminal"}}))
+}
+
+fn next_id(db: &Connection, now: i64, reviewed_first: bool) -> Result<Option<i64>> {
+    for reviewed in [reviewed_first, !reviewed_first] {
+        let (fresh_turns, deferred_archive) = db.query_row(
+            "SELECT fresh_turns,deferred_archive FROM simple_tactic_scheduling WHERE review_saved=?1",
+            [reviewed],
+            |row| Ok((row.get::<_, u8>(0)?, row.get::<_, Option<bool>>(1)?)),
+        )?;
+        let archive_first = deferred_archive.map_or(fresh_turns >= FRESH_TURNS, |archive| !archive);
+        let queries: &[&str] = if reviewed {
+            &["SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_ready
+               WHERE outcome IS NULL AND review_saved=1 AND archive=?1 AND retry_at<=?2
+               ORDER BY retry_at,id LIMIT 1"]
+        } else {
+            &[
+                "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation
+                 WHERE outcome IS NULL AND review_saved=0 AND cursor>0 AND archive=?1 AND retry_at<=?2
+                 ORDER BY retry_at,id LIMIT 1",
+                "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready
+                 WHERE outcome IS NULL AND review_saved=0 AND cursor=0 AND archive=?1 AND retry_at<=?2
+                 ORDER BY retry_at,id LIMIT 1",
+            ]
+        };
+        for archive in [archive_first, !archive_first] {
+            for sql in queries {
+                let head = db.query_row(sql, params![archive, now], |row| row.get(0)).optional()?;
+                if head.is_some() {
+                    return Ok(head);
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(super) fn owns_review(db: &Connection, game: &str, ply: usize) -> Result<bool> {
@@ -259,12 +271,15 @@ pub(crate) fn retry(tx: &Transaction<'_>, work: &Work, error: Failure, now: i64)
     if found.outcome.is_none() && work.kind == found.work.kind {
         // Busy turns yield without counting against the engine failure backoff.
         let failed = !matches!(error, Failure::Busy | Failure::Cancelled);
-        tx.execute(
+        let postponed = tx.execute(
             "UPDATE simple_game_tactic_work SET failures=failures+?3,
                 retry_at=?2+CASE WHEN ?3 THEN min(3600,60*(1<<min(failures,6))) ELSE 1 END
              WHERE id=?1 AND retry_at<=?2",
             params![id, now, failed],
         )?;
+        if postponed == 1 {
+            settle_turn(tx, &found, true)?;
+        }
     }
     Ok(())
 }
@@ -765,13 +780,24 @@ pub(crate) fn apply(
         }
         Prepared::Replay(_) | Prepared::NeedPosition(_) => return Err(StaleWork.into()),
     };
-    tx.execute(
-        "UPDATE simple_tactic_scheduling
-         SET fresh_turns=CASE WHEN ?1 THEN 0 ELSE fresh_turns+1 END
-         WHERE singleton=1 AND ((?1 AND fresh_turns>0) OR (NOT ?1 AND fresh_turns<?2))",
-        params![found.archive, FRESH_TURNS],
-    )?;
+    settle_turn(tx, &found, false)?;
     Ok(outcome.to_owned())
+}
+
+fn settle_turn(tx: &Transaction<'_>, found: &Occurrence, postponed: bool) -> Result<()> {
+    tx.execute(
+        "UPDATE simple_tactic_phase SET reviewed_first=NOT ?1
+         WHERE singleton=1 AND reviewed_first=?1",
+        [found.review_saved],
+    )?;
+    tx.execute(
+        "UPDATE simple_tactic_scheduling SET
+            fresh_turns=CASE WHEN ?3 THEN fresh_turns WHEN ?2 THEN 0 ELSE min(fresh_turns+1,?4) END,
+            deferred_archive=CASE WHEN ?3 THEN ?2 ELSE NULL END
+         WHERE review_saved=?1",
+        params![found.review_saved, found.archive, postponed, FRESH_TURNS],
+    )?;
+    Ok(())
 }
 
 fn finish(
@@ -1056,6 +1082,151 @@ mod tests {
             FindingKind::Simple { cursor: 1, .. }
         ));
         step(&mut db, "fresh-1")?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_study_and_game_review_get_turns_across_both_origins() -> Result<()> {
+        use crate::{tactic_worker_protocol as wire, tactic_worker_socket, writer::Writer};
+        use tokio::net::UnixStream;
+
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let path = directory.path().join("fairness.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let board = chess::position(fen)?;
+        let finding = SimpleFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            fen: fen.into(),
+            played: "e1e2".into(),
+            legal: chess::legal(&board),
+            captures: vec!["a1a5".into()],
+            forks: vec![],
+            lines: vec![],
+        };
+        let evaluated = |root: &str| Evidence::Evaluated {
+            depth: DEPTH,
+            engine: "fixture".into(),
+            lines: scores(&board, &[("a1a5", 400)])
+                .into_iter()
+                .filter(|line| line.first_move == root)
+                .collect(),
+        };
+        let now = chrono::Utc::now().timestamp();
+        let game_day = chrono::Utc::now().date_naive().to_string();
+        let ready = [
+            ("fresh-study-1", false, true),
+            ("fresh-study-2", false, true),
+            ("archive-study-1", true, true),
+            ("archive-study-2", true, true),
+            ("archive-study-3", true, true),
+            ("fresh-review", false, false),
+            ("archive-review", true, false),
+        ];
+        for (game, archive, reviewed) in ready {
+            let tx = db.transaction()?;
+            games::test_puzzle_game(&tx, game, Some(&game_day))?;
+            record(&tx, 1, game, &finding, archive)?;
+            let id = tx.last_insert_rowid();
+            if reviewed {
+                for evidence in finding.legal.iter().map(|root| evaluated(root))
+                    .chain([Evidence::Terminal])
+                {
+                    let work = occurrence(&tx, id)?.context("Seeded occurrence")?.work;
+                    let prepared = prepare(&tx, &work, &evidence, &[], Instant::now() + Duration::from_secs(5))?;
+                    apply(&tx, &work, &prepared, PublicationPermit::Probe, now)?;
+                }
+            }
+            tx.commit()?;
+        }
+        // A saturated Study-phase quantum is possible with fresh fork follow-up turns.
+        db.execute(
+            "UPDATE simple_tactic_scheduling SET fresh_turns=?1 WHERE review_saved=1",
+            [FRESH_TURNS],
+        )?;
+        assert!(matches!(
+            crate::queue_store::maintenance_order(&db, now)?,
+            crate::queue_store::MaintenanceOrder::Preparing
+        ));
+        let writer = Writer::start(db, None)?;
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let _handoff = tactic_worker_socket::start(&path, writer.clone(), stop)?;
+        let reader = db::Database::read(&path)?;
+        let request = |message| {
+            let socket = wire::socket_path(&path);
+            async move {
+                let mut stream = UnixStream::connect(socket).await?;
+                wire::send(&mut stream, &message).await?;
+                Ok::<Value, anyhow::Error>(wire::read(&mut stream).await?)
+            }
+        };
+        let next = || async {
+            let offer = request(wire::Request::NextShared).await?;
+            let work: Work = serde_json::from_value(offer["work"].clone())?;
+            let evidence = if let Some(root) = offer["root"].as_str() {
+                serde_json::to_value(evaluated(root))?
+            } else {
+                offer["evidence"].clone()
+            };
+            Ok::<_, anyhow::Error>((work, evidence))
+        };
+        let submit = |work, evidence| request(wire::Request::Submit { work, evidence, followups: vec![] });
+        let defer = |work| request(wire::Request::Retry { work, error: Failure::Busy });
+
+        let (archive, evidence) = next().await?;
+        assert_eq!(archive.game, "archive-study-1");
+        assert_eq!(submit(archive.clone(), evidence).await?["status"], "queue_deferred");
+        assert_eq!(next().await?.0.token, archive.token);
+        assert_eq!(defer(archive).await?["status"], "ok");
+
+        let (fresh_review, evidence) = next().await?;
+        assert_eq!(fresh_review.game, "fresh-review");
+        assert!(matches!(fresh_review.kind, FindingKind::Simple { cursor: 0, .. }));
+        assert_eq!(submit(fresh_review.clone(), evidence.clone()).await?["status"], "ok");
+        assert_eq!(submit(fresh_review, evidence).await?["status"], "ok");
+
+        let (fresh_study, evidence) = next().await?;
+        assert_eq!(fresh_study.game, "fresh-study-1");
+        assert_eq!(submit(fresh_study.clone(), evidence).await?["status"], "queue_deferred");
+        assert_eq!(defer(fresh_study).await?["status"], "ok");
+
+        let mut review_saved = false;
+        let mut archive_review_served = false;
+        for _ in 0..(2 * finding.legal.len() + 12) {
+            let (work, evidence) = next().await?;
+            let game = work.game.as_str();
+            let reply = submit(work.clone(), evidence).await?;
+            if reply["status"] == "queue_deferred" {
+                assert_eq!(defer(work).await?["status"], "ok");
+            } else {
+                assert_eq!(reply["status"], "ok", "{reply}");
+                archive_review_served |= game == "archive-review";
+                review_saved = owns_review(&reader, "fresh-review", 0)?;
+                if review_saved {
+                    break;
+                }
+            }
+        }
+        assert!(archive_review_served, "The review phase must honor the archive quantum");
+        assert!(review_saved, "Games must review a new position under held Queue");
+        let movement: String = reader.query_row(
+            "SELECT movement FROM missed_game_tactics WHERE game_id='fresh-review' AND ply=0",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(movement, "a1a5");
+        assert_eq!(reader.query_row("SELECT count(*) FROM tactics", [], |row| row.get::<_, usize>(0))?, 0);
+
+        writer.foreground(move |db| {
+            while !crate::queue_store::seed_batch(db)? {}
+            crate::daily_store::prepare_test_day(db, now)
+        }).await?;
+        let (study, evidence) = next().await?;
+        assert_eq!(evidence["status"], "terminal");
+        assert_ne!(study.game, "archive-review");
+        let accepted = submit(study, evidence).await?;
+        assert_eq!(accepted, json!({"status":"ok","outcome":"published"}));
         Ok(())
     }
 

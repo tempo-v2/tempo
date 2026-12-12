@@ -37,16 +37,25 @@ CREATE TABLE simple_game_tactic_work (
     outcome TEXT,
     UNIQUE(game_id, ply, revision)
 );
-CREATE INDEX simple_tactic_ready
-ON simple_game_tactic_work(archive,retry_at,id) WHERE outcome IS NULL AND cursor=0;
-CREATE INDEX simple_tactic_continuation
-ON simple_game_tactic_work(archive,retry_at,id) WHERE outcome IS NULL AND cursor>0;
+CREATE INDEX simple_tactic_review_ready
+ON simple_game_tactic_work(archive,retry_at,id) WHERE outcome IS NULL AND review_saved=0 AND cursor=0;
+CREATE INDEX simple_tactic_review_continuation
+ON simple_game_tactic_work(archive,retry_at,id) WHERE outcome IS NULL AND review_saved=0 AND cursor>0;
+CREATE INDEX simple_tactic_study_ready
+ON simple_game_tactic_work(archive,retry_at,id) WHERE outcome IS NULL AND review_saved=1;
+
+CREATE TABLE simple_tactic_phase (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    reviewed_first INTEGER NOT NULL CHECK(reviewed_first IN (0,1))
+) STRICT;
+INSERT INTO simple_tactic_phase VALUES (1, 0);
 
 CREATE TABLE simple_tactic_scheduling (
-    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-    fresh_turns INTEGER NOT NULL CHECK(fresh_turns BETWEEN 0 AND 8)
+    review_saved INTEGER PRIMARY KEY CHECK(review_saved IN (0,1)),
+    fresh_turns INTEGER NOT NULL CHECK(fresh_turns BETWEEN 0 AND 8),
+    deferred_archive INTEGER CHECK(deferred_archive IN (0,1))
 ) STRICT;
-INSERT INTO simple_tactic_scheduling VALUES (1, 0);
+INSERT INTO simple_tactic_scheduling VALUES (0, 0, NULL), (1, 0, NULL);
 
 CREATE TABLE simple_tactic_previous_generation (
     work INTEGER NOT NULL REFERENCES simple_game_tactic_work(id) ON DELETE CASCADE,

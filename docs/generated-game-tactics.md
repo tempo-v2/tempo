@@ -17,10 +17,17 @@ A proved short mate, or a winning mate score, suppresses a material verdict.
 The worker scores one legal root per turn at depth 14, with one engine slot
 and the existing five-second engine deadline. The private handoff retains its
 64 KiB frame and its two-second server deadline. Each accepted turn advances
-an addressed SQLite cursor by one root. After eight accepted fresh turns, the
-next ready turn goes to the archive lane. A committed archive turn resets the
-count. Within each lane, ready continuations precede untouched positions. The
-handoff uses the dataset,
+an addressed SQLite cursor by one root. After an accepted turn, the next offer
+prefers the other phase between scoring for Games review and finishing
+already reviewed Study work.
+Each phase keeps its own eight accepted fresh-turn count before preferring a
+ready archive turn. A committed archive turn resets its phase's count.
+An addressed retry that postpones ready work yields to the other phase and
+prefers the other origin on its next turn. It leaves the accepted-turn count
+unchanged. A deferred Study publication can be retried while Games review
+continues. Within each origin before Games review,
+started positions precede untouched positions. Offers require at most six
+indexed work probes. The handoff uses the dataset,
 game, ply, position, played move, detector revision, score cursor and engine
 generation. An exact retry has zero new effects. A change of engine identity
 starts a new score generation. Partial, failed and outdated results cannot
