@@ -61,6 +61,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::correction_worker_waits_for_committed_goal_and_authoring_changes
     check_boundary job_store::tests::archive_cooldown_preserves_checkpoints_and_other_ready_jobs
     check_boundary jobs::tests::archive_comparison_waits_behind_foreground_with_its_checkpoint_intact
+    check_boundary jobs::tests::retained_mate_backfill_waits_for_the_writer_and_prepared_study
     check_boundary daily_store::tests::game_offer_worker_publishes_under_its_own_sql_capability
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation
     check_boundary daily_store::tests::regular_daily_work_precedes_large_captured_and_game_backlogs
