@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
     sync::Semaphore,
     time::{Instant, timeout_at},
@@ -238,7 +238,7 @@ async fn forward<T: serde::de::DeserializeOwned>(
 }
 
 async fn exchange<T: serde::de::DeserializeOwned>(
-    stream: &mut UnixStream,
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     request: &[u8],
 ) -> Result<T, wire::QuickRootsReply> {
     use wire::QuickRootsReply::{Busy, Malformed, Unavailable};
@@ -268,6 +268,36 @@ async fn exchange<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn contradictory_status_rejects_a_valid_root_pair() -> Result<()> {
+        let evaluated = wire::QuickRootsReply::Evaluated {
+            engine: "fixture".into(),
+            depth: 8,
+            lines: vec![wire::Root {
+                first_move: "e2e4".into(),
+                score: wire::Score::Centipawns { white: 0 },
+            }],
+        };
+        let evaluated = serde_json::to_value(evaluated)?;
+        let valid = serde_json::json!({"frames": [&evaluated, &evaluated]});
+        let mut contradictory = valid.clone();
+        contradictory["status"] = serde_json::json!("busy");
+        for (reply, malformed) in [(valid, false), (contradictory, true)] {
+            let (mut client, mut companion) = tokio::io::duplex(1024);
+            wire::send(&mut companion, &reply).await?;
+            let result = exchange::<wire::QuickRootPairReply>(&mut client, b"request\n").await;
+            if malformed {
+                assert!(matches!(result, Err(wire::QuickRootsReply::Malformed {})));
+            } else {
+                assert!(matches!(
+                    result,
+                    Ok(wire::QuickRootPairReply::Compared { .. })
+                ));
+            }
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn only_complete_busy_survives_a_closed_request_stream() {
