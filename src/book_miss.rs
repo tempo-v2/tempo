@@ -1126,7 +1126,8 @@ mod tests {
             for (index, movement) in ["e2e4", "g1f3", "f1c4"].into_iter().enumerate() {
                 crate::daily_store::prepare_test_day(&mut db, now)?;
                 let counts = crate::daily_store::counts(&db, now)?.context("published counts")?;
-                assert_eq!(counts["new"], if allowance == spent { 1 } else { 3 - index }, "{counts}");
+                assert_eq!(counts["new"], if allowance == spent { 0 } else { 3 - index }, "{counts}");
+                assert_eq!(counts["order_has_work"], true);
                 let mut view = next_opening(&mut db, now)?;
                 let active_counts = crate::daily_store::counts(&db, now)?.context("active counts")?;
                 assert_eq!(active_counts["new"], counts["new"], "opening one lesson cannot add a card");
@@ -1149,6 +1150,44 @@ mod tests {
                 "fulfilled",
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn game_introduction_preserves_the_count_of_a_charged_pending_opening() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("overlapping-opening.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let cards = study_fixture(&mut db, now, 1)?;
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let ordinary = next_opening(&mut db, now)?;
+        assert_eq!(ordinary["opening"]["guide"], "e2e4");
+        study_command(&mut db, now, &ordinary, json!({"kind":"leave"}))?;
+
+        let committed = |db: &Connection| db.query_row(
+            "SELECT available_after,accepted_at FROM queue_pending WHERE card_id=?1",
+            [&cards[0]], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        );
+        let pending = committed(&db)?;
+        let new = |db: &mut Connection| -> Result<Value> {
+            Ok(crate::review::counts(db)?.context("Study counts")?["new"].clone())
+        };
+        assert_eq!(new(&mut db)?, 1);
+        imported_game(&db, now, "Bb5")?;
+        recover_forward(&path)?;
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let game = next_opening(&mut db, now)?;
+        assert_eq!(game["opening"]["guide"], "e2e4");
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM opening_game_lease g JOIN queue_issued q USING(work)
+             WHERE g.introduction=1 AND q.card_id=?1)", [&cards[0]], |row| row.get::<_, bool>(0),
+        )?);
+        assert_eq!(committed(&db)?, pending);
+        assert_eq!(new(&mut db)?, 1);
+        study_command(&mut db, now, &game, json!({"kind":"leave"}))?;
+        assert_eq!(committed(&db)?, pending);
+        assert_eq!(new(&mut db)?, 1);
         Ok(())
     }
 

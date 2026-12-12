@@ -1566,7 +1566,7 @@ mod tests {
         )?;
         assert!(matches!(apply_at(&mut db, command, now)?, Receipt::Removed));
         let counts = daily_store::counts(&db, now)?.unwrap();
-        assert_eq!(counts["reviews"], 0);
+        assert_eq!(counts["reviews"], serde_json::json!({"at_least":0}));
         assert_eq!(counts["new"], 1);
         assert!(
             next(&mut db, now)
@@ -1575,6 +1575,7 @@ mod tests {
             "the withdrawn review must invalidate the previously published head",
         );
         prepare(&mut db, now)?;
+        assert_eq!(daily_store::counts(&db, now)?.unwrap()["reviews"], 0);
         let issued = next(&mut db, now)?.unwrap();
         assert_eq!(
             study_store::test_attempt_card(&db, issued.attempt)?,
