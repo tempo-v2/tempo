@@ -276,6 +276,11 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           const [start] = coverageStarts;
           assert.deepEqual(start, { dataset, book: { id: savedBook.id, color: savedBook.color },
             route: { fen: new Chess().fen(), moves } });
+          await act(async () => click("Mark d5 outside repertoire"));
+          assert.deepEqual(coverageStarts[1], { dataset, outside: {
+            color: savedBook.color, target: savedBook.id, name: savedBook.example_line,
+            route: { fen: new Chess().fen(), moves: moves.slice(0, -1) }, movement: moves.at(-1),
+          } });
           const exportLink = [...document.querySelectorAll("a")].find(link => link.textContent === "Analyze on Lichess");
           const lichessRoute = new Chess();
           lichessRoute.loadPgn(decodeURIComponent(new URL(exportLink.href).pathname.split("/pgn/")[1]));

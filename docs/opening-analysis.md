@@ -26,7 +26,6 @@ branch. Other repertoires still supply their published replies. A global mark
 stops the branch and contributes to the outside total. If no unmarked coverage
 remains at a learner decision, Coverage reports the missing reply or the
 intentionally outside outcome. **Restore to coverage** removes the exact mark.
-The marked-moves list pages those decisions independently of the forecast.
 Marks leave authored openings, Study scheduling, and Learning untouched.
 Mark and restore commands check the addressed dataset and exact receipt before
 fresh edge, target, and capacity checks. Coverage rejects an invalid edge,
@@ -34,6 +33,34 @@ unavailable destination, or addition beyond 4,096 active marks with an addressed
 terminal result. Restore stays available at capacity and for a retained mark
 whose repertoire disappeared. The browser retains the exact command until it
 receives a receipt or an authoritative rejection from the addressed transaction.
+
+The Outside repertoire panel polls its addressed page every 1.8 seconds while
+visible and rereads after a mark or restore settles. Opening the panel cancels
+the ranked report delivery and clears that report's disclosed rows. The panel
+keeps its current offset while replacing each response with the result checked
+against current Study disclosure. It clears the page on hide and rechecks that
+offset on return. Ranking and model availability leave the panel usable.
+
+Coverage reads the dataset, mark revision and one page of 30 marks with one
+lookahead in the same snapshot as Study's withheld positions. An optional
+Browse handoff contains one exact edge and is capped at 2 KiB. The read checks
+the edge's legal starting-board prefix, horizon and withholding through the
+same rules as a fresh mark. An authorized handoff returns Chess's SAN and up
+to 128 same-color base or variant choices. Each choice uses the same 128-byte
+target-address bound as the mark command. Address order determines membership,
+and Catalog and Variants supply bounded display labels. A withheld handoff
+hides its move and choices. A matching mark denied by Study's disclosure rule
+clears that handoff. A stale revision refreshes the marked page, where a
+freshly authorized handoff can remain available. Accepted receipt recovery
+continues through the exact journal.
+
+The read checks the handoff's exact target through the fresh mark command's
+scope rule. A current target remains a choice when the choice page omits it
+or its label is unavailable. A retired target leaves the side-wide scope and
+any available alternates selectable. A retained mark with an unavailable
+label keeps its exact restore address. The read has its own
+physical admission slot, a 750-millisecond deadline, a two-million-step
+SQLite limit, and a 2 MiB response limit.
 
 The application observes Queue's published-day fact, including a complete empty
 order, and attempts one optional nightly preparation per local Study day. It
@@ -192,12 +219,15 @@ checks the prepared positions against current disclosure before its first effect
 An exact accepted receipt or admitted batch checkpoint resolves first.
 Browse and Gaps use the same PGN link export for disclosed routes.
 
-Browse, Coverage and Library page sets carry an opaque disclosure basis from
-their read snapshot. The server changes it when the protected position set
-changes. Browse and Library requests for further pages carry the previous basis.
+Browse, ranked and scoped Coverage reports, and Library page sets carry an
+opaque disclosure basis from their read snapshot. The server changes it when
+the protected position set changes. Browse and Library requests for further
+pages carry the previous basis.
 A changed basis withdraws the previous pages and saved replay. A Library page
 without a basis can start a fresh list, and unbound pagination is unavailable
 while a Study answer is protected. Scoped Library reads check the addressed
 profile before the basis, then check the cursor and at most 100 saved routes
 against the same Study disclosure snapshot. Entered moves and accepted command
 recovery remain independent.
+
+Outside repertoire replaces one checked page on each read.

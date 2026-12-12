@@ -508,7 +508,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               onClick={() => onCoverage({ dataset, outside: {
                 color: selected.color, target: selected.id, name: selectedName,
                 route: { fen: route.fen, moves: route.moves.slice(0, ply - 1) },
-                movement: history[ply - 1].lan, san: history[ply - 1].san,
+                movement: history[ply - 1].lan,
               } })}>Mark {history[ply - 1].san} outside repertoire</button>}
             <LichessAnalysis route={route} color={orientation} opening />
           </div>

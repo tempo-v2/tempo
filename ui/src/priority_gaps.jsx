@@ -27,7 +27,6 @@ export function OpeningGaps({ start, onSettings, onDurableDenial }) {
   useEffect(() => {
     if (scoped) return;
     return visibleRead(async signal => {
-      setContext(null);
       try {
         const result = await readViewWithRetry("context", signal);
         if (!signal.aborted) setContext(result);
@@ -148,6 +147,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
   }
 
   useLayoutEffect(() => {
+    if (outside) return;
     let admitted = null;
     return visibleRead(async signal => {
       if (append.current) return;
@@ -161,7 +161,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
         if (pageSignal.aborted || revision !== authorization.current) return;
         adopt(page);
         const adopted = authorization.current;
-        if (!outside && admitted !== page.input_version && !page.refreshing &&
+        if (admitted !== page.input_version && !page.refreshing &&
             (refresh || page.stale || page.status === "unavailable")) {
           admitted = page.input_version;
           try {
@@ -383,6 +383,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       }
       if (!await settleCommand(markStorage, "save", command, { revision: receipt.revision }) || !mounted.current) return;
       setMarkedRevision(value => Math.max(value, receipt.revision));
+      setOutsideRefresh(value => value + 1);
       if (!current) setMarkStart(null);
       setMessage(command.excluded ? "Move marked outside repertoire." : "Move restored to coverage.");
       if (current && permission === authorization.current && !document.hidden) next(current);
@@ -393,7 +394,11 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       const withheld = error.status === 409 && error.code === "opening_answer_withheld";
       const rejected = error.status === 422 && error.code === "coverage_exclusion_rejected";
       if (stale || withheld || rejected) await settleCommand(markStorage, "save", command);
-      if (mounted.current && !withheld) setOutsideRefresh(value => value + 1);
+      if (mounted.current) setOutsideRefresh(value => value + 1);
+      if (mounted.current && withheld && command.excluded && !current) {
+        setMarkStart(start => start?.color === command.color && start.movement === command.movement &&
+          JSON.stringify(start.route) === JSON.stringify(command.route) ? null : start);
+      }
       if (mounted.current && !document.hidden && permission === authorization.current) {
         if (withheld) invalidate();
         setError(error.message);
@@ -411,7 +416,6 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
       generation: active.snapshot.generation, ordinal: active.index }, active);
   }
 
-  const targets = view?.summary?.flatMap(side => side.targets ?? []) ?? [];
   const currentTargets = active ? openOwners(active.snapshot, active.row) : [];
   const selectedTarget = currentTargets.find(item => item.id === owner);
   const markTargets = active?.snapshot.summary?.find(side => side.color === active.row.color)?.targets ?? [];
@@ -426,10 +430,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
     {pending && <button type="button" disabled={busy} onClick={() => saveAction(() => pending)}>
       Retry same save
     </button>}
-    {outside ? <OutsideMoves key={view?.disclosure_basis ?? ""} dataset={dataset}
-      revision={Math.max(markedRevision, view?.exclusion_revision ?? 0)} refresh={outsideRefresh}
-      targets={markStart ? targets.filter(target => view?.summary?.find(side =>
-        side.color === markStart.color)?.targets?.some(item => item.id === target.id)) : targets}
+    {outside ? <OutsideMoves dataset={dataset} refresh={outsideRefresh}
       busy={busy || Boolean(pendingMark)} start={markStart} onClose={() => { setOutside(false); setMarkStart(null); }}
       onMark={(mark, revision) => deliverMark({ ...mark, dataset, revision, command: crypto.randomUUID(), excluded: true }, null)}
       onRestore={(mark, revision) => deliverMark({ ...mark, dataset, revision, command: crypto.randomUUID(), excluded: false }, null)} />
@@ -453,7 +454,11 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart }) {
         onWithheld={invalidate} busy={busy || appending || Boolean(pending || pendingMark)} />
     </> : <>
       <p>All repertoires together, through move 10. Game evidence covers the last 30 days.</p>
-      <button type="button" onClick={() => setOutside(true)}>Outside repertoire moves</button>
+      <button type="button" onClick={() => {
+        invalidate();
+        setError("");
+        setOutside(true);
+      }}>Outside repertoire moves</button>
       {view?.prepared_at && <p>Last prepared {new Date(view.prepared_at).toLocaleString()}</p>}
       {view?.nightly?.status === "unavailable" && <p role="status">Nightly preparation was unavailable. You can refresh now.</p>}
       <button type="button" disabled={view?.refreshing || view?.status === "preparing"} onClick={() => setRefresh(n => n + 1)}>
