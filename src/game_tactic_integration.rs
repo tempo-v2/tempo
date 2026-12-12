@@ -172,7 +172,7 @@ async fn imported_line_motifs_publish_and_issue_through_real_workers() -> Result
 
     {
         let migrated = Database::read(&database)?;
-        ensure!(Database::version(&migrated)? == db::SIMPLE_GAME_TACTICS_SCHEMA);
+        ensure!(Database::version(&migrated)? == db::SCHEMA);
         let old_feedback: u8 = migrated.query_row(
             "SELECT depth FROM game_tactic_feedback WHERE card='archived-feedback' AND version='issued'",
             [], |r| r.get(0),

@@ -683,7 +683,7 @@ mod tests {
         drop(predecessor);
         Database::migrate_games(&path)?;
         let db = Database::init(&path)?;
-        assert_eq!(Database::version(&db)?, 93);
+        assert_eq!(Database::version(&db)?, db::SCHEMA);
         assert_eq!(db::dataset(&db)?, dataset);
         assert!(active(&db)?.is_none());
         Ok(())
@@ -699,7 +699,7 @@ mod tests {
         drop(db);
         Database::migrate_games(&path)?;
         let mut db = Database::init(&path)?;
-        assert_eq!(Database::version(&db)?, 93);
+        assert_eq!(Database::version(&db)?, db::SCHEMA);
         assert_eq!(db.query_row("SELECT revision FROM study_order_state", [], |row| row.get::<_, i64>(0))?, revision);
         let day = day_at(Utc::now().timestamp())?;
         let request = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
