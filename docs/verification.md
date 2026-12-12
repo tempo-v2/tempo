@@ -10,8 +10,11 @@ Run `tools/check.sh` for these short tests.
   Add `*.test.js` cases under `ui` for changed behavior.
 
 Use `tools/check.sh typecheck` for a locked Rust workspace type check. Before
-merging, run `tools/check.sh boundary`. It requires each named Rust case to
-execute and pass:
+merging, run `tools/check.sh boundary`. It starts with the full locked
+`opening-study` package suite, including future package tests. The runner
+requires `an_intermediate_target_is_assessed_and_advances_after_correction`
+to execute and pass, so an empty run fails verification. It then requires
+each named Rust case to execute and pass:
 
 - SQLite Answer returns the same receipt after replay and reopen with zero writes.
 - Queue planning and selection cannot read Study state.
