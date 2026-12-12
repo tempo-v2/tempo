@@ -1587,7 +1587,7 @@ mod tests {
         use crate::{chess, games};
 
         let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n\
-                   [FEN \"4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1\"]\n\n1. Kc6 1/2-1/2";
+                   [FEN \"5k2/8/3K4/2Q5/8/8/8/8 b - - 0 1\"]\n\n1... Ke8 2. Kc6 1/2-1/2";
         let game = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
         games::accept_game(db, &game)?;
         let game_id = &game.game.id;
@@ -1766,6 +1766,66 @@ mod tests {
                     (SELECT count(*) FROM attempts),(SELECT count(*) FROM game_mate_findings)",
             [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
         )?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn migrated_mate_recovery_rejects_illegal_archived_move_at_checkpoint() -> Result<()> {
+        use crate::Database;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("retained-illegal-move.sqlite3");
+        let mut db = Database::init(&path)?;
+        let batch = sealed_maintenance_batch(&mut db)?;
+        db.pragma_update(None, "user_version", 93)?;
+        assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, batch.job);
+        game_pipeline::apply_detector(&mut db, &batch)?;
+        job_store::complete(&mut db, batch.job, "archive", "", None)?;
+        db.execute("DELETE FROM missed_game_tactics", [])?;
+
+        let mut ir: Vec<u8> = db.query_row("SELECT game_ir FROM games WHERE id=?1", [&batch.game], |row| row.get(0))?;
+        // Zero only the last packed move. The stored root and first move stay valid.
+        ir.last_chunk_mut::<2>().unwrap().fill(0);
+        db.execute("UPDATE games SET game_ir=?2 WHERE id=?1", (&batch.game, ir))?;
+        let (mainline, _) = crate::games::book_game(&db, &batch.game)?;
+        assert_eq!(mainline.moves().collect::<Vec<_>>(), ["f8e8", "a1a1"]);
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        let mut db = Database::open(&path)?;
+        let job = job_store::next(&mut db, None, true)?.context("missing mate review recovery")?;
+        assert_eq!(job.operation, "mate_review_recovery");
+        assert!(job.archive_maintenance);
+        let checkpoint = job_store::mate_recovery_window(&db, job.id)?;
+        assert_eq!(checkpoint, (None, serde_json::to_string(&(&batch.game, 1))?));
+
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let _enter = runtime.enter();
+        let writer = Writer::start(Database::open(&path)?, None)?;
+        let feed = Feed::new(writer.stopping())?;
+        let read = JobReads::open(&path)?;
+        let deadline = Instant::now() + GAME_TURN;
+        let turn = read.within_turn(deadline, || {
+            run(&read, &writer, &feed, &Staging::default(), &job, deadline, &mut None)
+        });
+        let error = turn.expect_err("recovery published an illegal archived move");
+        assert_eq!(error.to_string(), "Retained mate archived move is illegal");
+        assert!(!turn_can_resume(&error));
+        assert_eq!(job_store::mate_recovery_window(&db, job.id)?, checkpoint);
+        settle_archive_turn(&writer, Instant::now() + CLAIM_WAIT, ArchiveSettlement::Failed(FailedTurn {
+            job_id: job.id,
+            message: error.to_string(),
+        }))?;
+        writer.close();
+
+        let (status, cursor, through, found): (String, Option<String>, String, i64) = db.query_row(
+            "SELECT status,cursor,payload,found FROM jobs WHERE id=?1",
+            [job.id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+        assert_eq!(status, "failed");
+        assert_eq!((cursor, through), checkpoint);
+        assert_eq!(found, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM missed_game_tactics", [], |row| row.get::<_, i64>(0))?, 0);
         Ok(())
     }
 

@@ -66,6 +66,7 @@ case "${1:-develop}" in
     check_boundary jobs::tests::archive_comparison_waits_behind_foreground_with_its_checkpoint_intact
     check_boundary jobs::tests::retained_mate_backfill_yields_to_writer_and_applies_without_queue
     check_boundary jobs::tests::migrated_mate_recovery_restores_review_only_and_resumes
+    check_boundary jobs::tests::migrated_mate_recovery_rejects_illegal_archived_move_at_checkpoint
     check_boundary jobs::tests::tactic_scan_status_follows_only_current_tactic_lanes
     check_boundary jobs::tests::retained_archive_cursor_and_completion_yield_to_the_foreground_writer
     check_boundary daily_store::tests::game_offer_worker_publishes_under_its_own_sql_capability

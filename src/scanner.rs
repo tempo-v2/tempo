@@ -2,7 +2,7 @@ use crate::{
     chess::{self, line_tactics::{self, Family}},
     game_ir::Mainline,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::{Chess, Color, Move, Position, san::SanPlus};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -315,8 +315,9 @@ pub(crate) fn reprove_retained_mate(
         let played = chess::parse_move(&board, &movement)?;
         board.play_unchecked(played);
     }
-    let played = moves.next().ok_or_else(|| anyhow::anyhow!("Retained mate has no archived move"))?;
+    let archived = moves.next().ok_or_else(|| anyhow::anyhow!("Retained mate has no archived move"))?;
     ensure!(board.turn() == learner && chess::position_id(&board) == position, "Retained mate position changed");
+    let played = chess::uci(chess::parse_move(&board, &archived).context("Retained mate archived move is illegal")?);
     let proof = chess::mates::prove(&board, deadline)?
         .ok_or_else(|| anyhow::anyhow!("Retained mate could not be proved"))?;
     ensure!(proof.distance == distance && !proof.accepts(&played), "Retained mate verdict differs");
