@@ -116,7 +116,7 @@ test("two Settings clients retain a stale draft on conflict and protect edited u
   t.mock.method(globalThis, "fetch", (path, request) => {
     if (path === "/api/context") return Promise.resolve(Response.json({ dataset: current.dataset }));
     if (path.startsWith("/api/settings/queue-rebuild?")) return Promise.resolve(Response.json({
-      day: "2026-12-12", request: null, state: "idle",
+      day: "2026-12-12", request: null, request_day: null, state: "idle",
     }));
     if (path === "/api/settings" && request.method !== "POST") return new Promise(resolve => heldNames.push(resolve));
     if (path === "/api/settings" && request.method === "POST") {
@@ -255,8 +255,11 @@ test("mounted Settings recovers a rebuild and polls only while visible", async t
   } });
   let hidden = false;
   Object.defineProperty(document, "hidden", { get: () => hidden });
-  const day = "2026-12-12";
-  let status = { day, request: null, state: "idle" };
+  const firstDay = "2026-12-12";
+  const nextDay = "2026-12-13";
+  let day = firstDay;
+  const idle = () => ({ day, request: null, request_day: null, state: "idle" });
+  let status = idle();
   let reads = 0;
   const commands = [];
   t.mock.method(globalThis, "fetch", async (path, options) => {
@@ -265,11 +268,13 @@ test("mounted Settings recovers a rebuild and polls only while visible", async t
     if (options.method === "POST") {
       const command = JSON.parse(options.body);
       commands.push(command);
-      status = { day, request: command.request, state: "publishing" };
+      status = { day, request: command.request, request_day: command.day, state: "publishing" };
       throw new Error("Lost acceptance response");
     }
     reads++;
-    return Response.json(status);
+    const addressed = new URL(path, "http://localhost").searchParams.get("request");
+    if (!addressed && status.request_day !== day && status.state === "rebuilt") return Response.json(idle());
+    return Response.json({ ...status, day });
   });
 
   let root;
@@ -289,7 +294,7 @@ test("mounted Settings recovers a rebuild and polls only while visible", async t
     await act(async () => button().click());
     assert.equal(commands.length, 1);
     assert.equal(commands[0].dataset, "test-dataset");
-    assert.equal(commands[0].day, day);
+    assert.equal(commands[0].day, firstDay);
     assert.equal(button().disabled, true);
     assert.equal(progress()?.hasAttribute("value"), false);
     assert.match(document.querySelector(".queue-rebuild [role=status]").textContent, /Publishing/);
@@ -305,6 +310,7 @@ test("mounted Settings recovers a rebuild and polls only while visible", async t
     });
     const before = reads;
     status = { ...status, state: "rebuilt" };
+    day = nextDay;
     await act(async () => new Promise(resolve => setTimeout(resolve, 1050)));
     assert.equal(reads, before);
     await act(async () => {
@@ -313,9 +319,12 @@ test("mounted Settings recovers a rebuild and polls only while visible", async t
     });
     assert.equal(progress(), null);
     assert.equal(button().disabled, false);
-    assert.match(document.querySelector(".queue-rebuild [role=status]").textContent, /queue rebuilt/i);
+    assert.equal(document.querySelector(".queue-rebuild [role=status]").textContent, "Study queue rebuilt for " + firstDay + ".");
     assert.equal(stored.size, 0);
     assert.equal(commands.length, 1);
+    await act(async () => button().click());
+    assert.equal(commands.length, 2);
+    assert.equal(commands[1].day, nextDay);
   } finally {
     await act(async () => root?.unmount());
     if (storage) Object.defineProperty(globalThis, "sessionStorage", storage);

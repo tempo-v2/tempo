@@ -33,10 +33,11 @@ function settle(command) {
   }
 }
 
-function checked(value, request) {
+function checked(value, entry) {
   if (!dayPattern.test(value?.day) || !["idle", "missing", ...Object.keys(stages), ...Object.keys(terminal)].includes(value.state)
     || (value.state === "idle" ? value.request !== null : !requestPattern.test(value.request))
-    || (request && value.request !== request)) {
+    || (["idle", "missing"].includes(value.state) ? value.request_day !== null : !dayPattern.test(value.request_day))
+    || (entry && (value.request !== entry.request || (value.request_day !== null && value.request_day !== entry.day)))) {
     throw new Error("Queue rebuild status is unavailable.");
   }
   return value;
@@ -61,7 +62,7 @@ export function QueueRebuild() {
         command.current = entry;
         const params = new URLSearchParams({ dataset });
         if (entry) params.set("request", entry.request);
-        const status = checked(await readView(path + "?" + params, signal), entry?.request);
+        const status = checked(await readView(path + "?" + params, signal), entry);
         if (signal.aborted) return;
         if (entry && terminal[status.state]) {
           settle(entry);
@@ -72,7 +73,14 @@ export function QueueRebuild() {
           command.current = null;
           status.state = "expired";
         }
-        setSnapshot({ dataset, status });
+        setSnapshot(current => {
+          const previous = current?.status;
+          if (current?.dataset === dataset && status.state === "idle" && previous?.state === "rebuilt"
+            && previous.request_day < status.day) {
+            return { dataset, status: { ...previous, day: status.day } };
+          }
+          return { dataset, status };
+        });
         setError("");
       } catch (failure) {
         if (!signal.aborted) setError(failure.message);
@@ -96,8 +104,8 @@ export function QueueRebuild() {
     setSending(true);
     setError("");
     try {
-      const next = checked(await commandAttempt(path, entry));
-      if (next.request !== entry.request || terminal[next.state]) {
+      const next = checked(await commandAttempt(path, entry), entry);
+      if (terminal[next.state]) {
         settle(entry);
         command.current = null;
       }
@@ -110,7 +118,11 @@ export function QueueRebuild() {
     }
   }
 
-  const state = snapshot?.status.state;
+  const status = snapshot?.status;
+  const state = status?.state;
+  const message = state === "rebuilt" && status.request_day !== status.day
+    ? "Study queue rebuilt for " + status.request_day + "."
+    : terminal[state];
   const progress = sending ? "Requesting a queue rebuild…" : stages[state];
   return <div className="queue-rebuild">
     <p>Refresh today’s Study order. Higher-priority moves can take the place of unissued moves within today’s remaining slots.</p>
@@ -118,7 +130,7 @@ export function QueueRebuild() {
       {state === "missing" ? "Retry rebuild request" : "Rebuild queue"}
     </button>
     {progress && <ProgressBar label={progress} />}
-    {terminal[state] && <p role={state === "rebuilt" ? "status" : "alert"}>{terminal[state]}</p>}
+    {message && <p role={state === "rebuilt" ? "status" : "alert"}>{message}</p>}
     {state === "missing" && <p role="status">The request was not found. Retry to confirm the rebuild.</p>}
     {error && <p role="alert">{error} <button type="button" onClick={() => setReload(n => n + 1)}>Reload rebuild status</button></p>}
   </div>;

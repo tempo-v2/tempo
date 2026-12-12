@@ -85,6 +85,8 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::manual_rebuild_reorders_new_members_without_study_capabilities
     check_boundary daily_store::rebuild::tests::manual_refresh_holds_membership_during_priority_frontier_recovery
     check_boundary daily_store::rebuild::tests::a_real_answer_fences_a_staged_rebuild_without_consuming_opening_slots
+    check_boundary daily_store::rebuild::tests::retained_receipt_preserves_its_day_across_get_and_post_replay
+    check_boundary daily_store::rebuild::tests::expiry_or_rollover_at_final_publication_rolls_back_lane_order_and_receipt
     check_boundary daily_store::rebuild::tests::schema_91_migrates_and_restart_expires_only_the_addressed_request
     check_boundary preview_tests::settings_rebuild_http_publishes_ranked_slot_and_replays
     check_boundary daily_store::tests::study_counts_follow_accepted_grades_during_order_rebuild

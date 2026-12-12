@@ -23,6 +23,7 @@ pub(crate) struct Query {
 pub(crate) struct Status {
     day: String,
     request: Option<String>,
+    request_day: Option<String>,
     state: String,
 }
 
@@ -44,7 +45,7 @@ impl Job {
     }
 
     fn status(self, day: String) -> Status {
-        Status { day, request: Some(self.request), state: self.state }
+        Status { day, request: Some(self.request), request_day: Some(self.day), state: self.state }
     }
 }
 
@@ -71,13 +72,21 @@ fn active(db: &Connection) -> Result<Option<Job>> {
 }
 
 pub(crate) fn status(db: &mut Connection, input: Query) -> Result<Status> {
+    status_with_clock(db, input, Utc::now)
+}
+
+fn status_with_clock(
+    db: &mut Connection,
+    input: Query,
+    now: impl FnOnce() -> DateTime<Utc>,
+) -> Result<Status> {
     let tx = db.transaction()?;
     db::check_dataset(&tx, &input.dataset)?;
-    let day = day_at(Utc::now().timestamp())?;
+    let day = day_at(now().timestamp())?;
     if let Some(request) = input.request {
         valid_request(&request)?;
         return Ok(addressed(&tx, &request)?.map_or_else(
-            || Status { day: day.clone(), request: Some(request), state: "missing".into() },
+            || Status { day: day.clone(), request: Some(request), request_day: None, state: "missing".into() },
             |job| job.status(day.clone()),
         ));
     }
@@ -90,26 +99,35 @@ pub(crate) fn status(db: &mut Connection, input: Query) -> Result<Status> {
         ).optional()?,
     };
     Ok(current.map_or_else(
-        || Status { day: day.clone(), request: None, state: "idle".into() },
+        || Status { day: day.clone(), request: None, request_day: None, state: "idle".into() },
         |job| job.status(day.clone()),
     ))
 }
 
 pub(crate) fn submit(db: &mut Connection, input: Command, worker_available: bool) -> Result<Status> {
+    submit_with_clock(db, input, worker_available, Utc::now)
+}
+
+fn submit_with_clock(
+    db: &mut Connection,
+    input: Command,
+    worker_available: bool,
+    now: impl FnOnce() -> DateTime<Utc>,
+) -> Result<Status> {
     valid_request(&input.request)?;
     let tx = db.transaction_with_behavior(Immediate)?;
     db::check_dataset(&tx, &input.dataset)?;
-    let now = Utc::now();
+    let now = now();
     let day = day_at(now.timestamp())?;
     if let Some(job) = addressed(&tx, &input.request)? {
         ensure!(job.day == input.day, "Queue rebuild request was already used for another day");
         return Ok(job.status(day));
     }
     if input.day != day {
-        return Ok(Status { day, request: Some(input.request), state: "expired".into() });
+        return Ok(Status { day, request: Some(input.request), request_day: Some(input.day), state: "expired".into() });
     }
     if active(&tx)?.is_some() {
-        return Ok(Status { day, request: Some(input.request), state: "busy".into() });
+        return Ok(Status { day, request: Some(input.request), request_day: Some(input.day), state: "busy".into() });
     }
     ensure!(worker_available, add_new::PreparationUnavailable);
     tx.execute(
@@ -117,7 +135,7 @@ pub(crate) fn submit(db: &mut Connection, input: Command, worker_available: bool
         (&input.request, &day, now.timestamp_millis() + LIFETIME_MS),
     )?;
     tx.commit()?;
-    Ok(Status { day, request: Some(input.request), state: "preparing".into() })
+    Ok(Status { day, request: Some(input.request), request_day: Some(input.day), state: "preparing".into() })
 }
 
 fn set_state(db: &Connection, request: &str, state: &str) -> Result<bool> {
@@ -254,43 +272,89 @@ async fn attempt(
         path, preparation, &day.key, draft.as_ref().and_then(|draft| draft.staged), deadline, quantum, true,
     ).await? else { return Ok(false) };
 
-    let request = job.request.clone();
-    let expires = job.expires;
-    let authoring = clock.authoring;
+    let publication = Publication {
+        day,
+        draft,
+        order,
+        slots,
+        priority_basis,
+        priority_revision,
+        request: job.request.clone(),
+        authoring: clock.authoring,
+    };
+    let cutoff = Cutoff { deadline, expires: job.expires };
     preparation.write_resumable(deadline, move |db| {
+        publication.apply(db, cutoff, || (Instant::now(), Utc::now()))
+    }).await
+}
+
+struct Publication {
+    day: Day,
+    draft: Option<Draft>,
+    order: order::StagedOrder,
+    slots: i64,
+    priority_basis: Option<crate::opening_priority::Basis>,
+    priority_revision: Option<i64>,
+    request: String,
+    authoring: i64,
+}
+
+#[derive(Clone, Copy)]
+struct Cutoff {
+    deadline: Instant,
+    expires: i64,
+}
+
+impl Cutoff {
+    fn permits(self, day: &str, (monotonic, wall): (Instant, DateTime<Utc>)) -> Result<bool> {
+        Ok(monotonic < self.deadline && wall.timestamp_millis() < self.expires
+            && day_at(wall.timestamp())? == day)
+    }
+}
+
+impl Publication {
+    fn apply(
+        &self,
+        db: &mut Connection,
+        cutoff: Cutoff,
+        now: impl Fn() -> (Instant, DateTime<Utc>),
+    ) -> Result<bool> {
         let tx = db.transaction_with_behavior(Immediate)?;
-        let now = Utc::now();
-        if now.timestamp_millis() >= expires || day_at(now.timestamp())? != day.key
-            || !order.current(&tx, &day.key)? || self::clock(&tx)?.authoring != authoring
+        let day = &self.day;
+        if !cutoff.permits(&day.key, now())? || !self.order.current(&tx, &day.key)?
+            || clock(&tx)?.authoring != self.authoring
         {
             return Ok(false);
         }
         let before = tx.total_changes();
-        if let Some(draft) = &draft {
+        if let Some(draft) = &self.draft {
             if focus::scope(&tx, &day.key)?.is_some()
-                || !draft_current(&tx, &day, draft)?
-                || lane_size(&tx, &day, "opening")?.0 != slots
-                || order::has_continuing_pass(&tx, &day, deadline)?
+                || !draft_current(&tx, day, draft)?
+                || lane_size(&tx, day, "opening")?.0 != self.slots
+                || order::has_continuing_pass(&tx, day, cutoff.deadline)?
             {
                 return Ok(false);
             }
-            if let Some(basis) = &priority_basis
+            if let Some(basis) = &self.priority_basis
                 && (crate::opening_priority::Basis::current(&tx)?.as_ref() != Some(basis)
-                    || crate::opening_priority::published_revision(&tx, basis)? != priority_revision)
+                    || crate::opening_priority::published_revision(&tx, basis)? != self.priority_revision)
             {
                 return Ok(false);
             }
-            if !publish_slots(&tx, &day, draft)? {
+            if !publish_slots(&tx, day, draft)? {
                 return Ok(false);
             }
         }
-        order.activate(&tx, &day.key)?;
-        ensure!(set_state(&tx, &request, "rebuilt")?, "Queue rebuild is no longer active");
+        self.order.activate(&tx, &day.key)?;
+        ensure!(set_state(&tx, &self.request, "rebuilt")?, "Queue rebuild is no longer active");
         tx.execute("UPDATE study_order_state SET rebuild_stage=NULL WHERE singleton=1", [])?;
         ensure!(tx.total_changes() - before <= 128, "Queue rebuild publication exceeds write bound");
+        if !cutoff.permits(&day.key, now())? {
+            return Ok(false);
+        }
         tx.commit()?;
         Ok(true)
-    }).await
+    }
 }
 
 #[cfg(test)]
@@ -414,6 +478,126 @@ mod tests {
         let intent = answer();
         let replayed = writer.study(move |db| crate::review::answer(db, intent)).await?;
         assert_eq!(serde_json::to_value(accepted)?, serde_json::to_value(replayed)?);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_receipt_preserves_its_day_across_get_and_post_replay() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("rollover-receipt.sqlite3");
+        let mut db = Database::init(&path)?;
+        let first = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let later = first + chrono::Duration::hours(26);
+        let request_day = day_at(first.timestamp())?;
+        let today = day_at(later.timestamp())?;
+        assert_ne!(today, request_day);
+        let dataset = db::dataset(&db)?;
+        let request = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let command = || Command { dataset: dataset.clone(), day: request_day.clone(), request: request.into() };
+        submit_with_clock(&mut db, command(), true, || first)?;
+        assert!(set_state(&db, request, "rebuilt")?);
+        drop(db);
+
+        let mut db = Database::init(&path)?;
+        let before = db.total_changes();
+        let read = status_with_clock(&mut db, Query { dataset: dataset.clone(), request: Some(request.into()) }, || later)?;
+        let replayed = submit_with_clock(&mut db, command(), false, || later)?;
+        for reply in [read, replayed] {
+            assert_eq!(reply.day, today);
+            assert_eq!(reply.request_day.as_deref(), Some(request_day.as_str()));
+            assert_eq!(reply.request.as_deref(), Some(request));
+            assert_eq!(reply.state, "rebuilt");
+        }
+        let idle = status_with_clock(&mut db, Query { dataset, request: None }, || later)?;
+        assert_eq!(idle.day, today);
+        assert!(idle.request_day.is_none());
+        assert_eq!(idle.state, "idle");
+        assert_eq!(db.total_changes(), before);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expiry_or_rollover_at_final_publication_rolls_back_lane_order_and_receipt() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("rebuild-cutoff.sqlite3");
+        let mut db = Database::init(&path)?;
+        let wall = Local::now().date_naive().and_hms_opt(12, 0, 0).unwrap()
+            .and_local_timezone(Local).single().unwrap().with_timezone(&Utc);
+        let key = day_at(wall.timestamp())?;
+        let (_, higher) = fixture(&mut db, wall.timestamp())?;
+        let day = day(&db, &key)?.unwrap();
+        let clock = clock(&db)?;
+        let slots = lane_size(&db, &day, "opening")?.0;
+        let (input, _) = capture_opening_input(&db, &day, &clock, true, async || false).await?;
+        let input = input.compile(|| false)?;
+        let ordered = input.saved_order_resumable(async || false).await.unwrap();
+        let mut draft = input.draft(clock.openings, &ordered, input.source(&day));
+        assert_eq!(draft.selected.len(), slots as usize);
+        let request = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let rollover = wall.with_timezone(&Local).date_naive().succ_opt().unwrap().and_hms_opt(12, 0, 0).unwrap()
+            .and_local_timezone(Local).single().unwrap().with_timezone(&Utc);
+        assert_ne!(day_at(rollover.timestamp())?, key);
+        let command = Command { dataset: db::dataset(&db)?, day: key.clone(), request: request.into() };
+        submit_with_clock(&mut db, command, true, || wall)?;
+        assert!(set_state(&db, request, "publishing")?);
+        let writer = Writer::start(db, None)?;
+        let (_live, stop) = tokio::sync::watch::channel(false);
+        let preparation = Preparation::Required(&writer, &stop);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(30);
+        let quantum = Quantum::default();
+        stage_new_resumable(preparation, &day, &mut draft, deadline, true).await?;
+        let order = order::StagedOrder::stage_replacement(
+            &path, preparation, &key, draft.staged, deadline, &quantum, true,
+        ).await?.context("staged rebuild")?;
+        let read = Database::read(&path)?;
+        assert!(order.current(&read, &key)?);
+        let expires = addressed(&read, request)?.unwrap().expires;
+        let before = |db: &Connection| -> Result<(i64, i64, Option<i64>)> {
+            Ok(db.query_row(
+                "SELECT s.head, d.opening_new_head, s.rebuild_stage
+                 FROM study_order_state s CROSS JOIN daily_day d WHERE d.day=?1",
+                [&key],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        };
+        let original = before(&read)?;
+        let publication = Arc::new(Publication {
+            day, draft: Some(draft), order, slots,
+            priority_basis: None, priority_revision: None,
+            request: request.into(), authoring: clock.authoring,
+        });
+        let cutoff = Cutoff { deadline, expires };
+        let wall_expiry = DateTime::from_timestamp_millis(expires).unwrap();
+        assert_eq!(day_at(wall_expiry.timestamp())?, key);
+        for (cutoff, late, latest_wall) in [
+            (cutoff, deadline, wall),
+            (cutoff, start, wall_expiry),
+            (Cutoff { deadline, expires: rollover.timestamp_millis() + 1 }, start, rollover),
+        ] {
+            let publication = publication.clone();
+            let accepted = preparation.write_resumable(deadline, move |db| {
+                let samples = Cell::new(0);
+                let result = publication.apply(db, cutoff, || {
+                    let sample = samples.get();
+                    samples.set(sample + 1);
+                    if sample == 0 { (start, wall) } else { (late, latest_wall) }
+                })?;
+                assert_eq!(samples.get(), 2, "the transaction reached the final publication fence");
+                Ok(result)
+            }).await?;
+            assert!(!accepted);
+            assert_eq!(before(&read)?, original);
+            assert_eq!(addressed(&read, request)?.unwrap().state, "publishing");
+        }
+
+        let accepted = preparation.write_resumable(deadline, move |db| {
+            publication.apply(db, cutoff, || (start, wall))
+        }).await?;
+        assert!(accepted);
+        assert_ne!(before(&read)?, original);
+        assert_eq!(order::head(&read, &key)?.unwrap().card, higher);
+        assert_eq!(addressed(&read, request)?.unwrap().state, "rebuilt");
         Ok(())
     }
 
