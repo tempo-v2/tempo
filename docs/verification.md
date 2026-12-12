@@ -85,15 +85,16 @@ The read executors retain at most one read-only connection per existing
 physical worker for application context, Current Study, Study counts and the
 opening correction count. Each query gets its own transaction and work limits.
 Queue preparation retains an idle connection for short probes. The correction
-lane probes current authoring identity and one indexed goal after its cursor
-before opening a new capture snapshot. Deferred evidence and cleanup still
-have periodic entry points.
+lane wakes on coalesced hints after writer turns exit their transactions.
+Inserts into opening priority and updates to the daily clock supply hints.
+Only a changed authoring identity or a new indexed goal after the cursor
+can start capture between 60-second deferred-proof and cleanup sweeps.
 
-Games Runner starts at most one archive turn per 100 ms cooldown. Other
+Games Runner starts at most one archive or comparison turn per 100 ms cooldown. Other
 eligible Games work can claim during that interval. The background scan
-intake, detector publication and comparison feeder yield to foreground
+intake, detector publication, comparison feeder and comparison report apply yield to foreground
 commands and required Queue publication through the optional writer slot.
 Admission into that slot is limited to 15 ms and the transaction receives a
-10 ms pre-commit budget. Detector apply takes at most four observations per
-turn. An expired apply leaves the last committed checkpoint available for
+10 ms pre-commit budget. Detector apply takes at most four observations per turn. Comparison
+report apply takes at most four decisions per turn. An expired apply leaves the last committed checkpoint available for
 retry. Existing single-writer commit semantics preserve any accepted effects.
