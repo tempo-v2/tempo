@@ -791,7 +791,7 @@ impl InitialInput {
                 };
                 let page: Vec<_> = page.iter().collect();
                 let focused = focused.iter().map(String::as_str).collect();
-                input.read_member_page(db, day, &page, &focused, scoped, self.priority, &mut bytes)?;
+                input.read_member_page(db, day, &page, &focused, scoped, self.priority, false, &mut bytes)?;
                 self.bytes = bytes;
                 self.member = end;
             }
@@ -1391,7 +1391,7 @@ pub(super) async fn extended_draft(
         quantum.checkpoint().await;
         stopped()
     };
-    let input = capture_opening_rows(db, day, clock, &checkpoint).await?
+    let input = capture_opening_rows(db, day, clock, false, &checkpoint).await?
         .compile_resumable(&checkpoint, &stopped).await?;
     let basis = Basis::current(db)?.context("Missing opening priority basis")?;
     let mut pass = Pass::new(basis.clone(), input, day.fresh, clock.sequence, None, 0);

@@ -114,6 +114,10 @@ test("two Settings clients retain a stale draft on conflict and protect edited u
   const accountWrites = [];
   const heldNames = [];
   t.mock.method(globalThis, "fetch", (path, request) => {
+    if (path === "/api/context") return Promise.resolve(Response.json({ dataset: current.dataset }));
+    if (path.startsWith("/api/settings/queue-rebuild?")) return Promise.resolve(Response.json({
+      day: "2026-12-12", request: null, state: "idle",
+    }));
     if (path === "/api/settings" && request.method !== "POST") return new Promise(resolve => heldNames.push(resolve));
     if (path === "/api/settings" && request.method === "POST") {
       const changes = JSON.parse(request.body);
@@ -232,6 +236,90 @@ test("Settings saves and restores dark mode locally and surfaces a failed save",
     assert.equal(createAppearance().get(), "light");
   } finally {
     await act(async () => root?.unmount());
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
+test("mounted Settings recovers a rebuild and polls only while visible", async t => {
+  const { Settings, Notifications } = await loadSettings();
+  const { window, document } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+  const stored = new Map();
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: {
+    getItem: key => stored.get(key) ?? null,
+    setItem: (key, value) => stored.set(key, value),
+    removeItem: key => stored.delete(key),
+  } });
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { get: () => hidden });
+  const day = "2026-12-12";
+  let status = { day, request: null, state: "idle" };
+  let reads = 0;
+  const commands = [];
+  t.mock.method(globalThis, "fetch", async (path, options) => {
+    if (path === "/api/context") return Response.json({ dataset: "test-dataset" });
+    if (!path.startsWith("/api/settings/queue-rebuild")) return Response.json({});
+    if (options.method === "POST") {
+      const command = JSON.parse(options.body);
+      commands.push(command);
+      status = { day, request: command.request, state: "publishing" };
+      throw new Error("Lost acceptance response");
+    }
+    reads++;
+    return Response.json(status);
+  });
+
+  let root;
+  const mount = () => act(async () => {
+    root = createRoot(document.querySelector("main"));
+    root.render(createElement(Notifications, null, createElement(Settings, {
+      appearance: createAppearance(), sounds: { subscribe: () => () => {}, getEnabled: () => false },
+      pieceGlide: { duration: 100 }, openingPlayback: { delay: 250 },
+    })));
+  });
+  const button = () => [...document.querySelectorAll("button")].find(node => node.textContent === "Rebuild queue");
+  const progress = () => document.querySelector(".queue-rebuild progress");
+  try {
+    await mount();
+    assert.equal(button().disabled, false);
+    assert.deepEqual(commands, []);
+    await act(async () => button().click());
+    assert.equal(commands.length, 1);
+    assert.equal(commands[0].dataset, "test-dataset");
+    assert.equal(commands[0].day, day);
+    assert.equal(button().disabled, true);
+    assert.equal(progress()?.hasAttribute("value"), false);
+    assert.match(document.querySelector(".queue-rebuild [role=status]").textContent, /Publishing/);
+    assert.equal(stored.size, 1);
+
+    await act(async () => root.unmount());
+    await mount();
+    assert.equal(commands.length, 1);
+    assert.ok(progress());
+    await act(async () => {
+      hidden = true;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    const before = reads;
+    status = { ...status, state: "rebuilt" };
+    await act(async () => new Promise(resolve => setTimeout(resolve, 1050)));
+    assert.equal(reads, before);
+    await act(async () => {
+      hidden = false;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.equal(progress(), null);
+    assert.equal(button().disabled, false);
+    assert.match(document.querySelector(".queue-rebuild [role=status]").textContent, /queue rebuilt/i);
+    assert.equal(stored.size, 0);
+    assert.equal(commands.length, 1);
+  } finally {
+    await act(async () => root?.unmount());
+    if (storage) Object.defineProperty(globalThis, "sessionStorage", storage);
+    else delete globalThis.sessionStorage;
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
     delete globalThis.document;
     delete globalThis.window;

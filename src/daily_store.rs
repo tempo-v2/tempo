@@ -7,6 +7,7 @@ pub(crate) mod forecast;
 pub(crate) mod opening_pass;
 pub(crate) mod order;
 mod priority;
+pub(crate) mod rebuild;
 use crate::{
     daily_forecast::{self, Request, Response, Score},
     daily_openings::{self, ForecastReply, OpeningProjectionExpired, Projection, Reply, SavedLine},
@@ -1505,7 +1506,7 @@ fn openings(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings> {
 
 fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<AuthoredRows>> {
     daily_plan::complete_inline(capture_opening_rows(
-        db, day, clock, async || false,
+        db, day, clock, false, async || false,
     ))
 }
 
@@ -1513,6 +1514,7 @@ async fn capture_opening_rows(
     db: &Connection,
     day: &Day,
     clock: &Clock,
+    manual_rebuild: bool,
     stopped: impl AsyncFn() -> bool,
 ) -> Result<Openings<AuthoredRows>> {
     let mut focus = match focus::scope(db, &day.key)? {
@@ -1563,7 +1565,7 @@ async fn capture_opening_rows(
     }
     for members in members.chunks(BATCH) {
         ensure!(!stopped().await, OpeningProjectionExpired);
-        input.read_member_page(db, day, members, &focused, focus.is_some(), priority, &mut bytes)?;
+        input.read_member_page(db, day, members, &focused, focus.is_some(), priority, manual_rebuild, &mut bytes)?;
     }
     let saved_order = match &mut focus {
         Some((scope, cards)) if scope.line.is_none() => {
@@ -1606,6 +1608,7 @@ impl Openings<AuthoredRows> {
         focused: &HashSet<&str>,
         scoped: bool,
         priority: bool,
+        manual_rebuild: bool,
         bytes: &mut usize,
     ) -> Result<()> {
         let mut stmt = db.prepare_cached("SELECT p.card_id,p.availability_version,p.schedule_version,
@@ -1648,7 +1651,7 @@ impl Openings<AuthoredRows> {
             }
             if eligible && schedule <= day.high_water && !learned && !reserved && !committed && !active
             {
-                if availability <= day.high_water || focused.contains(card.as_str()) {
+                if availability <= day.high_water || focused.contains(card.as_str()) || manual_rebuild {
                     self.available.insert(card.clone(), availability);
                 }
                 if priority {
@@ -2457,6 +2460,7 @@ enum Lane {
     AddNew,
     TacticAddNew,
     Order,
+    Rebuild,
     GameOpening,
     OpeningCorrectionCount,
     Cleanup,
@@ -2545,6 +2549,9 @@ async fn turn_controlled(
         Lane::AddNew => return add_new::turn(&read, preparation, now, add_new::Kind::Opening, quantum).await,
         Lane::TacticAddNew => return add_new::turn(&read, preparation, now, add_new::Kind::Tactic, quantum).await,
         _ => {}
+    }
+    if matches!(lane, Lane::Rebuild) {
+        return rebuild::turn(path, &read, preparation, now, quantum).await;
     }
     if matches!(lane, Lane::Order) {
         return order::prepare(&read, preparation, &key, read_deadline, deadline, quantum).await;
@@ -2683,6 +2690,7 @@ async fn reclaim_preparation(
 ) {
     let stage_day = day.clone();
     let deferred_day = day.clone();
+    let stage_day_for_rebuild = day.clone();
     let observe = |outcome: Result<()>| {
         if let Err(error) = outcome
             && !error.is::<crate::writer::Unavailable>()
@@ -2702,6 +2710,7 @@ async fn reclaim_preparation(
     observe(preparation.write_resumable(deadline(), move |db| prune_new_stages(db, &stage_day, now)).await);
     observe(preparation.write_resumable(deadline(), |db| order::prune(db)).await);
     observe(preparation.write_resumable(deadline(), move |db| order::prune_deferred(db, &deferred_day)).await);
+    observe(preparation.write_resumable(deadline(), move |db| rebuild::prune(db, &stage_day_for_rebuild)).await);
 }
 
 fn interrupted(error: &anyhow::Error) -> bool {
@@ -2742,6 +2751,7 @@ pub fn run(
         Lane::AddNew,
         Lane::TacticAddNew,
         Lane::Order,
+        Lane::Rebuild,
         Lane::GameOpening,
         Lane::OpeningCorrectionCount,
         Lane::Cleanup,
@@ -2784,6 +2794,8 @@ pub fn run(
                                 *retry = Instant::now() + Duration::from_secs(15);
                             } else if matches!(lane, Lane::GameOpening) {
                                 *retry = Instant::now() + game_retry.get();
+                            } else if matches!(lane, Lane::Rebuild) {
+                                *retry = Instant::now() + Duration::from_millis(250);
                             } else if matches!(lane, Lane::OpeningCorrectionCount) {
                                 *retry = Instant::now() + Duration::from_secs(1);
                             }
@@ -3124,7 +3136,7 @@ mod tests {
             (Lane::Due, true, "daily_due_size") => &["day", "generation", "remaining"],
             (Lane::Due, true, "queue_state") => &["selected", "singleton"],
             (Lane::Due, true, "study_order_entry") => &["generation"],
-            (Lane::Due, true, "study_order_state") => &["authored_prefix_ready", "basis", "captured_revision", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "required_stage", "revision", "singleton", "size"],
+            (Lane::Due, true, "study_order_state") => &["authored_prefix_ready", "basis", "captured_revision", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "rebuild_stage", "required_stage", "revision", "singleton", "size"],
             (Lane::Due, true, "study_order_witness_progress") => &["generation", "singleton"],
             (Lane::Openings, false, "active_cards") => &["id"],
             (Lane::Openings, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
@@ -3205,7 +3217,7 @@ mod tests {
             (Lane::Order, true, "queue_issued") => &["work"],
             (Lane::Order, true, "queue_state") => &["selected", "singleton"],
             (Lane::Order, true, "study_order_entry") => &["generation", "ordinal"],
-            (Lane::Order, true, "study_order_state") => &["authored_prefix_ready", "basis", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "required_stage", "revision", "singleton", "size"],
+            (Lane::Order, true, "study_order_state") => &["authored_prefix_ready", "basis", "captured_revision", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "rebuild_stage", "required_stage", "revision", "singleton", "size"],
             (Lane::Order, true, "study_order_witness_progress") => &["generation", "singleton"],
             (Lane::Tactics, false, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "openings", "priority", "sequence", "tactics"],
             (Lane::Tactics, false, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_charged", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_charged", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
@@ -3273,6 +3285,34 @@ mod tests {
     fn worker_sql_allowed(lane: Lane, writer: bool, event: AuthContext<'_>) -> bool {
         if !matches!(event.database_name, None | Some("main")) {
             return false;
+        }
+        if lane == Lane::Rebuild {
+            // The manual rebuild combines the existing authored opening input
+            // with the prepared-order operations and never changes allowance.
+            return match event.action {
+                AuthAction::Read { table_name: "queue_rebuild", column_name } =>
+                    matches!(column_name, "request" | "day" | "expires" | "state"),
+                AuthAction::Update { table_name: "queue_rebuild", column_name: "state" }
+                | AuthAction::Update { table_name: "study_order_state", column_name: "rebuild_stage" } => writer,
+                AuthAction::Read { table_name: "daily_day", column_name: "order_profile" } if !writer => true,
+                AuthAction::Read { table_name: "daily_new_stage", column_name } if writer =>
+                    matches!(column_name, "day" | "kind" | "generation" | "expires"),
+                AuthAction::Read { table_name: "daily_clock", column_name: "new_generation" } if writer => true,
+                AuthAction::Read { table_name: "daily_new_size", column_name } =>
+                    matches!(column_name, "day" | "kind" | "generation" | "ready" | "total"),
+                AuthAction::Update { table_name: "daily_clock", column_name: "new_generation" }
+                | AuthAction::Update { table_name: "daily_new_stage", column_name: "expires" } => writer,
+                AuthAction::Insert { table_name: "daily_new_stage" | "daily_new_parent" } => writer,
+                _ if writer => {
+                    worker_sql_allowed(Lane::Order, true, event)
+                        || worker_sql_allowed(Lane::Openings, true, event)
+                        || matches!(event.action, AuthAction::Read { .. })
+                           && (worker_sql_allowed(Lane::Order, false, event)
+                               || worker_sql_allowed(Lane::AddNew, false, event))
+                }
+                _ => [Lane::Order, Lane::Openings, Lane::AddNew].into_iter()
+                    .any(|source| worker_sql_allowed(source, false, event)),
+            };
         }
         match event.action {
             AuthAction::Read {
@@ -3480,6 +3520,33 @@ mod tests {
             observed.denied
         );
         result
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn manual_rebuild_reorders_new_members_without_study_capabilities() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("rebuild.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let (_, higher) = rebuild::fixture(&mut db, now)?;
+        let dataset = db::dataset(&db)?;
+        let before = counts(&db, now)?.context("counts before rebuild")?;
+        let request = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let command = serde_json::from_value(json!({"dataset":dataset,"day":day_at(now)?,"request":request}))?;
+        rebuild::submit(&mut db, command, true)?;
+        let writer = Writer::start(db, None)?;
+        let guard = WorkerSqlGuard::default();
+        let changed = guarded_worker_turn(&path, &writer, now, Lane::Rebuild, &mut None, &guard).await?;
+        assert!(changed);
+        assert_worker_guard(&guard);
+        let after = Database::read(&path)?;
+        let after_counts = counts(&after, now)?.context("counts after rebuild")?;
+        for key in ["new", "reviews", "captured", "games", "immediate"] {
+            assert_eq!(before[key], after_counts[key], "{key}");
+        }
+        assert_eq!(order::head(&after, &day_at(now)?)?.unwrap().card, higher);
+        assert_eq!(after.query_row("SELECT state FROM queue_rebuild WHERE request=?1", [request], |row| row.get::<_, String>(0))?, "rebuilt");
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

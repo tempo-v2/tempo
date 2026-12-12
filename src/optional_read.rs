@@ -69,6 +69,7 @@ pub enum Reader {
     OpeningStudyFocus,
     OpeningStudyFocusAvailability,
     StudyAddition,
+    QueueRebuildStatus,
     BookMissStatus,
     BookMissSettings,
     GameSyncSettings,
@@ -171,6 +172,7 @@ impl Reader {
             | LichessPlays
             | ProviderSettings
             | OpeningSettings
+            | QueueRebuildStatus
             | CoverageGaps
             | CoverageExclusions
             | RepertoireChoice

@@ -1399,6 +1399,20 @@ async fn opening_correction_count(
 async fn study_counts(State(api): State<application::StudyCounts>) -> impl IntoResponse {
     api.study_counts().await
 }
+async fn rebuild_queue(
+    State(api): State<application::RebuildQueue>,
+    Json(command): Json<daily_store::rebuild::Command>,
+) -> ApiResult {
+    api.start(command).await
+}
+
+async fn queue_rebuild_status(
+    State(api): State<application::QueueRebuildStatus>,
+    Query(query): Query<daily_store::rebuild::Query>,
+) -> impl IntoResponse {
+    api.read(query).await
+}
+
 async fn add_study_new(
     State(api): State<application::AddStudyNew>,
     Json(command): Json<daily_store::add_new::Command>,
@@ -2489,6 +2503,10 @@ fn browser_routes(app: &App) -> Router<App> {
                 )),
         )
         .route("/api/games/jobs/{id}/retry", post(retry_job))
+        .route(
+            "/api/settings/queue-rebuild",
+            get(queue_rebuild_status).post(rebuild_queue).layer(DefaultBodyLimit::max(1024)),
+        )
         .route("/api/settings", get(settings).post(save_settings))
         .route(
             "/api/settings/game-sync",
@@ -2856,6 +2874,66 @@ mod preview_tests {
         let stopped = tokio::time::timeout(Duration::from_secs(8), server).await??;
         result?;
         stopped
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_rebuild_http_publishes_ranked_slot_and_replays() -> Result<()> {
+        let _admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("queue-rebuild.sqlite3");
+        let mut db = Database::init(&database)?;
+        let now = chrono::Utc::now().timestamp();
+        let day = daily_store::day_at(now)?;
+        let (_, higher) = daily_store::rebuild::fixture(&mut db, now)?;
+        let dataset = db::dataset(&db)?;
+        let writer = writer::Writer::start(db, None)?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let (completion, ready) = tokio::sync::watch::channel(());
+        let worker = start_study_preparation(database.clone(), writer.clone(), stop, completion)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer, None).with_study_preparation(ready));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(axum::serve(listener, router(Path::new("."), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+            let origin = format!("http://127.0.0.1:{port}");
+            let endpoint = format!("{origin}/api/settings/queue-rebuild");
+            let count_url = format!("{origin}/api/study/counts");
+            let before: Value = client.get(&count_url).send().await?.error_for_status()?.json().await?;
+            assert_eq!(before["new"], 1);
+            let request = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            let intent = json!({"dataset":dataset,"day":day,"request":request});
+            let status: Value = client.post(&endpoint).json(&intent).send().await?.error_for_status()?.json().await?;
+            assert_eq!(status["state"], "preparing");
+            let receipt = tokio::time::timeout(Duration::from_secs(6), async {
+                loop {
+                    let read: Value = client.get(&endpoint).query(&[("dataset", dataset.as_str()), ("request", request)])
+                        .send().await?.error_for_status()?.json().await?;
+                    if !matches!(read["state"].as_str(), Some("preparing" | "publishing")) {
+                        break Ok::<_, anyhow::Error>(read);
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }).await??;
+            assert_eq!(receipt["state"], "rebuilt");
+            let after: Value = client.get(&count_url).send().await?.error_for_status()?.json().await?;
+            for key in ["new", "reviews", "captured", "games", "immediate"] {
+                assert_eq!(before[key], after[key], "{key}");
+            }
+            let replay: Value = client.post(&endpoint).json(&intent).send().await?.error_for_status()?.json().await?;
+            assert_eq!(replay, receipt);
+            client.post(format!("{origin}/api/study/next")).json(&json!({"dataset":dataset}))
+                .send().await?.error_for_status()?;
+            let read = Database::read(&database)?;
+            let issued: String = read.query_row("SELECT card_id FROM queue_issued", [], |row| row.get(0))?;
+            assert_eq!(issued, higher);
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        server.abort();
+        let _ = server.await;
+        shutdown.send(true)?;
+        tokio::task::spawn_blocking(move || worker.join().expect("Study worker panicked")).await??;
+        result
     }
 
     #[tokio::test]
