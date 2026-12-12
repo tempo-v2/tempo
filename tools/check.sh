@@ -88,6 +88,7 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::a_substituted_detector_uses_the_same_seal_and_material_intake
     check_boundary game_tactic_integration::imported_line_motifs_publish_and_issue_through_real_workers
     check_boundary capture_publication::line_qualification::tests::qualified_fork_replaces_only_the_current_motif_in_either_order
+    check_boundary capture_publication::line_qualification::tests::line_finding_intake_preserves_distinct_revisions_and_exact_replay
     check_boundary game_tactic_feedback::tests::saves_only_attacks_from_the_specified_origin
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
     check_boundary capture_publication::tests::missed_queen_capture_issues_one_card_with_both_safe_answers

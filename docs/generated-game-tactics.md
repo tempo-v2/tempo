@@ -27,9 +27,13 @@ sealed result is validated against its recorded revision. The current
 default is used only when admitting new work. A failed unsealed turn releases
 its production lease after physical reclamation. A failed complete seal is
 parked at its original payload and byte offset. One 32 MiB producer and at
-most one parked 32 MiB seal per registered tactic family are allowed. A parked
-seal delays new production for its own family and leaves other families
-eligible. Explicit Retry applies the retained bytes.
+most one parked 32 MiB seal per registered tactic family are allowed. The
+256 MiB active Games staging pool and the separate 192 MiB parking pool
+permit up to 448 MiB in total for new admissions. A parked seal delays
+new production for its own family and leaves other families eligible.
+Explicit Retry applies the retained bytes. New detector revisions retain
+separate findings at the same occurrence and exact re-delivery preserves
+the original verdict.
 
 Qualification pulls one indexed ready head per finding lane, including a
 shared lane for the three new families. It selects by
@@ -50,7 +54,11 @@ queen. A king on that opened ray makes it a discovered check. The played
 move and all legal alternatives compete in the same qualification frame.
 
 Publish a missed unique best root only when the motif explains the payoff
-against every legal defense within the existing material horizon. If an
+against every legal defense within the existing material horizon. A later
+motif conversion must itself gain material after counterplay. An earlier
+capture can contribute to the full line's gain. A capture that exploits a
+pin or discovered check must retain more material because the claimed
+constraint prevents a legal recapture. If an
 immediate clean capture could take the same material, compare it and the
 candidate in the same depth-14 frame and prefer the capture within 30
 centipawns. Ambiguous, played and unproved results retain their Games
