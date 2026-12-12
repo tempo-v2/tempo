@@ -1143,7 +1143,8 @@ mod tests {
                         "study_card_holds" => matches!(column_name, "card" | "until_day"),
                         _ => false,
                     },
-                    AuthAction::Select | AuthAction::Transaction { .. } => true,
+                    AuthAction::Select | AuthAction::Transaction { .. } |
+                    AuthAction::Function { function_name: "octet_length" } => true,
                     _ => false,
                 };
                 if allowed {
@@ -1328,6 +1329,9 @@ mod tests {
         assert_eq!(crate::daily_store::counts(&db, now)?.unwrap()["new"], 1);
         imported_game(&db, now, "Bb5")?;
         recover_forward(&path)?;
+        // The already introduced lead-in is context. Its stored board is
+        // irrelevant because the issued line reconstructs it from the route.
+        db.execute("UPDATE cards SET fen='unreadable context FEN' WHERE id=?1", [&cards[0]])?;
         correction_count::prepare_test(&mut db)?;
         assert_eq!(correction_count::read(&db, now)?.availability, Availability::Exact { count: 1 });
         let after_game = serde_json::to_value(crate::opening_learning_store::memory(&db, &cards[2])?)?;

@@ -81,12 +81,12 @@ function formatStudyCount(value) {
 
 function useStudyCounts(dataset, enabled) {
   const [snapshot, setSnapshot] = useState(null);
-  const [readFailed, setReadFailed] = useState(false);
+  const [readState, setReadState] = useState("updating");
   const invalidate = useRef(null);
   useEffect(() => {
     if (!enabled) {
       setSnapshot(null);
-      setReadFailed(false);
+      setReadState("updating");
       return;
     }
     let active = true;
@@ -102,14 +102,17 @@ function useStudyCounts(dataset, enabled) {
           try {
             return await readView("study/counts", request.signal);
           } catch (error) {
-            if (active && !dirty) markUnconfirmed();
+            if (active && !dirty) {
+              markUnconfirmed();
+              setReadState("updating");
+            }
             throw error;
           }
         }, request.signal);
         if (active && !dirty && totals === null) {
           // Queue has no row for the current Study day yet.
           setSnapshot(null);
-          setReadFailed(false);
+          setReadState("empty");
           return;
         }
         const valid = [...studyCountFields, "immediate"].every(field => validStudyCount(totals?.[field])) &&
@@ -118,7 +121,7 @@ function useStudyCounts(dataset, enabled) {
           /^\d{4}-\d{2}-\d{2}$/.test(totals.day) &&
           (totals.order_has_work == null || typeof totals.order_has_work === "boolean");
         if (active && !dirty && valid) {
-          setReadFailed(false);
+          setReadState("ready");
           setSnapshot(previous => {
             const sameDay = previous?.latest.dataset === totals.dataset &&
               previous.latest.day === totals.day;
@@ -130,12 +133,12 @@ function useStudyCounts(dataset, enabled) {
           });
         } else if (active && !dirty) {
           markUnconfirmed();
-          setReadFailed(true);
+          setReadState("unavailable");
         }
       } catch {
         if (active && !dirty) {
           markUnconfirmed();
-          setReadFailed(true);
+          setReadState("unavailable");
         }
       } finally {
         pending = null;
@@ -146,7 +149,7 @@ function useStudyCounts(dataset, enabled) {
       setSnapshot(previous => previous?.fresh ? { ...previous, fresh: false } : previous);
     }
     invalidate.current = () => {
-      setReadFailed(false);
+      setReadState("updating");
       markUnconfirmed();
       dirty = true;
       refresh();
@@ -174,7 +177,7 @@ function useStudyCounts(dataset, enabled) {
     };
   }, [enabled]);
   const matching = enabled && snapshot?.latest.dataset === dataset ? snapshot : null;
-  return [matching, invalidate, readFailed];
+  return [matching, invalidate, readState];
 }
 
 function playableMoves(fen, incompleteReply) {
@@ -376,7 +379,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const recoveryRequested = useRef(false);
   const confirmedHandoff = useRef(null);
   const attemptedHandoff = useRef(null);
-  const [counts, invalidateCounts, countsReadFailed] = useStudyCounts(recoveryDataset, !tacticBacklog && !staleDataset);
+  const [counts, invalidateCounts, countsReadState] = useStudyCounts(recoveryDataset, !tacticBacklog && !staleDataset);
   const partialFields = counts ? studyCountFields.filter(field => isPartialStudyCount(counts.latest[field])) : [];
   const displayCounts = counts && Object.fromEntries(studyCountFields.map(field => {
     const current = counts.latest[field];
@@ -1328,11 +1331,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         onClick={() => { recoveryCursors.current.retryRequested = true; void recoverOtherCommands(); }}>Retry saved command</button>
     </div>}
   </>;
-  const countsUpdating = !countsReadFailed && (!counts?.fresh || partialFields.length > 0);
+  const countsUpdating = countsReadState === "updating" ||
+    countsReadState === "ready" && (!counts?.fresh || partialFields.length > 0);
   const nextPreparing = nextUnavailable && error.code === "study_preparing" && retryDelay !== undefined;
   const summaryStatus = nextPreparing ? "Preparing the next card…"
     : !tacticBacklog && !focus && (countsUpdating || generalSummary && corrections.state === "updating") ? "Updating counts…"
-      : generalSummary && countsReadFailed ? (displayCounts ? "Showing last reported counts" : "Counts unavailable")
+      : generalSummary && countsReadState === "unavailable" ? (displayCounts ? "Showing last reported counts" : "Counts unavailable")
         : null;
   const heading = <>
     <div className="study-title-row">

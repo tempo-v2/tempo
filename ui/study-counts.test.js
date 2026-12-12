@@ -128,7 +128,7 @@ test("Study shows provisional counts without granting them queue or command auth
     const button = name => [...main.querySelectorAll("button")].find(element => element.textContent === name);
 
     await mount();
-    assert.match(summary(), /Updating counts…/);
+    assert.doesNotMatch(summary(), /Updating counts…/);
     assert.doesNotMatch(summary(), /\d+ new|\d+ reviews/);
     assert.equal(button("Add more").disabled, true, "unknown counts do not invent a Study day");
     assert.equal(button("Reveal answer").disabled, false);
@@ -234,7 +234,7 @@ test("Study shows provisional counts without granting them queue or command auth
 
     totals = null;
     await refresh();
-    assert.match(summary(), /Updating counts…/);
+    assert.doesNotMatch(summary(), /Updating counts…/, "a settled empty response has no refresh in progress");
     assert.doesNotMatch(summary(), /19 new|373 reviews/, "a day with no published row clears the earlier snapshot");
     assert.equal(button("Add more").disabled, true);
     totals = { ...completeTotals, day: "2026-12-09", new: { at_least: 0 }, preparing: true };

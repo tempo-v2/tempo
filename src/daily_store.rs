@@ -3276,6 +3276,12 @@ mod tests {
                 table_name,
                 column_name,
             } => {
+                if lane == Lane::OpeningCorrectionCount
+                    && table_name == "opening_catalog_reply"
+                    && matches!(column_name, "title" | "context")
+                {
+                    return !writer && event.accessor == Some("catalog_visible_cards");
+                }
                 if (lane, writer, table_name, column_name) == (Lane::AddNew, false, "opening_catalog_head", "study_label") {
                     // SQLite expands the reply epoch view's unused label.
                     // The priority query itself is authorized only for card and epoch.
@@ -8449,9 +8455,38 @@ mod tests {
             route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main,
             start_at: 2,
         }, Some(&base))?;
+        use pgn_reader::shakmaty::Position;
+        let mut board = chess::position("")?;
+        board.play_unchecked(chess::parse_move(&board, "e2e4")?);
+        let lead_ins = board.legal_moves().into_iter().flat_map(|opponent| {
+            let mut position = board.clone();
+            position.play_unchecked(opponent);
+            position.play_unchecked(chess::parse_move(&position, "g1f3").expect("safe learner route"));
+            position.legal_moves().into_iter().map(move |reply| {
+                ["e2e4".into(), chess::uci(opponent), "g1f3".into(), chess::uci(reply)].to_vec()
+            })
+        });
+        for moves in lead_ins.take(129) {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: "Additional authored continuation".into(),
+                color: "white".into(),
+                route: chess::Route { fen: String::new(), moves },
+                start_at: 2,
+            }, Some(&base))?;
+        }
+        let root: String = db.query_row(
+            "SELECT drill_root FROM opening_catalog_line WHERE line=?1",
+            [&line], |row| row.get(0),
+        )?;
+        assert!(matches!(
+            catalog::published_authorizes_prefix(&db, &base, "white", &root, &["e2e4".into()]),
+            Err(error) if error.is::<catalog::RouteUnavailable>()
+        ), "the first prefix page cannot confirm the authorizing line");
+
         let card = db.query_row(
-            "SELECT id FROM active_cards WHERE answers=json_array('g1f3')",
-            [], |row| row.get::<_, String>(0),
+            "SELECT c.id FROM active_cards c JOIN opening_reply_line r ON r.card=c.id
+             WHERE r.line=?1 AND c.answers=json_array('g1f3')",
+            [&line], |row| row.get::<_, String>(0),
         )?;
         let epoch = crate::opening_catalog::reply_epoch(&db, &card)?.context("Current reply")?;
         while !queue_store::seed_batch(&mut db)? {}
@@ -8536,6 +8571,10 @@ mod tests {
             game_openings::correction_count::read(&db, now)?.availability,
             game_openings::correction_count::Availability::Exact { count: 1 },
         );
+
+        let unauthorized = Database::read(&path)?;
+        install_worker_guard(&unauthorized, Lane::OpeningCorrectionCount, WorkerSqlGuard::default(), false);
+        assert!(unauthorized.prepare("SELECT title,context FROM opening_catalog_reply").is_err());
 
         db.flush_prepared_statement_cache();
         db.authorizer(Some(|event: AuthContext<'_>| match event.action {

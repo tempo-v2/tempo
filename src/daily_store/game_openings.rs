@@ -468,7 +468,7 @@ impl Goal {
         }))
     }
 
-    fn authorized_reply(
+    async fn authorized_reply(
         &self,
         db: &Connection,
         authored: &PublishedRoute,
@@ -476,6 +476,7 @@ impl Goal {
         ply: usize,
         movement: &str,
         remaining: &mut usize,
+        stopped: &impl AsyncFn() -> bool,
     ) -> Result<Option<String>> {
         let target = &authored.target;
         let Some(card) = daily_reads::route_reply(
@@ -483,11 +484,15 @@ impl Goal {
         )? else {
             return Ok(None);
         };
-        let authorized = ply >= authored.start_at
-            || catalog::published_authorizes_prefix(
-                db, &target.repertoire_id, &target.color, &authored.route.fen,
-                &authored.route.moves[..=ply],
-            )?;
+        if ply >= authored.start_at {
+            return Ok(Some(card));
+        }
+        let Some(mut witness) = catalog::PrefixWitness::new(
+            &target.repertoire_id, &target.color, &authored.route.fen, &authored.route.moves[..=ply],
+        )? else {
+            return Ok(None);
+        };
+        let authorized = witness.resume(db, stopped).await?.ok_or(Preparing)?;
         Ok(authorized.then_some(card))
     }
 
@@ -514,6 +519,10 @@ impl Goal {
         } else {
             None
         };
+        let stopped = async || {
+            quantum.checkpoint().await;
+            Instant::now() >= deadline
+        };
         let last = self.route.moves.len() - 1;
         for (ply, movement) in self.route.moves.iter().enumerate() {
             quantum.checkpoint().await;
@@ -521,7 +530,9 @@ impl Goal {
             if chess::color_name(board.turn()) == target.color {
                 let position = chess::position_id(&board);
                 let terminal = ply == last;
-                let reply = self.authorized_reply(db, &authored, &position, ply, movement, remaining)?;
+                let reply = self.authorized_reply(
+                    db, &authored, &position, ply, movement, remaining, &stopped,
+                ).await?;
                 if let Some(card) = reply {
                     if terminal && card != self.target {
                         return Ok(None);

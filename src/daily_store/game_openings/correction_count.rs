@@ -3,7 +3,7 @@ use super::{Goal, PAGE, Preparing, Quantum, catalog, chess, daily_reads, read_go
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     cell::Cell,
     path::Path,
@@ -35,6 +35,12 @@ pub(crate) struct Summary {
     pub(crate) availability: Availability,
 }
 
+#[derive(Deserialize, Serialize)]
+struct ReplyAddress {
+    card: String,
+    position_available: bool,
+}
+
 fn authoring(db: &Connection) -> Result<i64> {
     Ok(db.query_row("SELECT authoring FROM daily_clock WHERE singleton=1", [], |row| row.get(0))?)
 }
@@ -44,15 +50,20 @@ pub(crate) fn read(db: &Connection, now: i64) -> Result<Summary> {
     let dataset = crate::db::dataset(db)?;
     let paused = db.query_row("SELECT paused FROM new_opening_settings", [], |row| row.get(0))?;
     let mut goals = db.prepare(
-        "SELECT g.target,r.authoring,r.replies,EXISTS(
+        "SELECT g.id,g.target,EXISTS(
             SELECT 1 FROM opening_game_lease l CROSS JOIN queue_issued q ON q.work=l.work
             WHERE l.singleton=1 AND l.goal=g.id AND l.generation=g.game_generation)
          FROM opening_priority g INDEXED BY opening_game_priority_sequence
-         LEFT JOIN opening_correction_route r ON r.goal=g.id AND r.authoring=?1
          WHERE g.game_line IS NOT NULL AND g.state='preparing' AND g.id>0
-         ORDER BY g.id LIMIT ?2",
+         ORDER BY g.id LIMIT ?1",
     )?;
-    let mut rows = goals.query((authoring(db)?, GOALS + 1))?;
+    let mut rows = goals.query([GOALS + 1])?;
+    let revision = authoring(db)?;
+    let mut witness = db.prepare(
+        "SELECT replies IS NULL,
+                CASE WHEN octet_length(replies)<=?3 THEN replies END
+         FROM opening_correction_route WHERE goal=?1 AND authoring=?2",
+    )?;
     let mut reply_state = db.prepare(
         "SELECT p.active, p.due_at IS NULL, EXISTS(
             SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id
@@ -71,21 +82,25 @@ pub(crate) fn read(db: &Connection, now: i64) -> Result<Summary> {
             break;
         }
         inspected += 1;
-        if row.get::<_, Option<i64>>(1)?.is_none() {
+        let goal: i64 = row.get(0)?;
+        let fact = witness.query_row((goal, revision, remaining_bytes), |r| {
+            Ok((r.get::<_, bool>(0)?, r.get::<_, Option<String>>(1)?))
+        }).optional()?;
+        let Some((invalid, raw)) = fact else {
             updating = true;
             continue;
-        }
-        let Some(raw) = row.get_ref(2)?.as_str_or_null()? else {
-            continue;
         };
-        let Some(left) = remaining_bytes.checked_sub(raw.len()) else {
+        if invalid {
+            continue;
+        }
+        let Some(raw) = raw else {
             limited = true;
             break;
         };
-        remaining_bytes = left;
-        let replies: Vec<String> = serde_json::from_str(raw)?;
-        let target = row.get_ref(0)?.as_str()?;
-        ensure!(replies.last().is_some_and(|card| card == target) && replies.len() <= chess::MAX_PLIES / 2 + 1);
+        remaining_bytes -= raw.len();
+        let replies: Vec<ReplyAddress> = serde_json::from_str(&raw)?;
+        let target = row.get_ref(1)?.as_str()?;
+        ensure!(replies.last().is_some_and(|reply| reply.card == target) && replies.len() <= chess::MAX_PLIES / 2 + 1);
         let Some(left) = remaining_addresses.checked_sub(replies.len()) else {
             limited = true;
             break;
@@ -93,7 +108,7 @@ pub(crate) fn read(db: &Connection, now: i64) -> Result<Summary> {
         remaining_addresses = left;
         // The exact active Game lease already has work in progress. Other
         // leases and retry spacing can postpone a turn without removing it.
-        if row.get::<_, bool>(3)? || available(&mut reply_state, &day, paused, &replies)? {
+        if row.get::<_, bool>(2)? || available(&mut reply_state, &day, paused, &replies)? {
             count += 1;
         }
     }
@@ -113,19 +128,19 @@ fn available(
     reply_state: &mut rusqlite::Statement<'_>,
     day: &str,
     paused: bool,
-    replies: &[String],
+    replies: &[ReplyAddress],
 ) -> Result<bool> {
     let terminal = replies.len() - 1;
-    for (index, card) in replies.iter().enumerate() {
+    for (index, reply) in replies.iter().enumerate() {
         let state = reply_state
-            .query_row((card, day), |row| {
+            .query_row((&reply.card, day), |row| {
                 Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?))
             })
             .optional()?;
         let Some((true, unseen, held)) = state else {
             return Ok(false);
         };
-        if (unseen || index == terminal) && held || unseen && paused {
+        if (unseen || index == terminal) && (held || !reply.position_available) || unseen && paused {
             return Ok(false);
         }
     }
@@ -253,6 +268,10 @@ async fn route_replies(
     let color = &authored.target.color;
     let mut board = authored.board.clone();
     let mut replies = Vec::new();
+    let stopped = async || {
+        quantum.checkpoint().await;
+        Instant::now() >= deadline
+    };
     for (ply, movement) in goal.route.moves.iter().enumerate() {
         quantum.checkpoint().await;
         ensure!(Instant::now() < deadline, Preparing);
@@ -263,11 +282,15 @@ async fn route_replies(
         }
         if learner {
             let position = chess::position_id(&board);
-            if let Some(card) = goal.authorized_reply(db, &authored, &position, ply, movement, remaining)? {
-                if !daily_reads::issued_position_available(db, &card, &position, color)? {
+            let reply = goal.authorized_reply(
+                db, &authored, &position, ply, movement, remaining, &stopped,
+            ).await?;
+            if let Some(card) = reply {
+                let position_available = daily_reads::issued_position_available(db, &card, &position, color)?;
+                if terminal && (card != goal.target || !position_available) {
                     return Ok(None);
                 }
-                replies.push(card);
+                replies.push(ReplyAddress { card, position_available });
             } else if terminal {
                 return Ok(None);
             }
@@ -277,13 +300,8 @@ async fn route_replies(
         };
         board.play_unchecked(movement);
     }
-    if replies.last() != Some(&goal.target) {
-        return Ok(None);
-    }
     let replies = serde_json::to_string(&replies)?;
-    if replies.len() > WITNESS_BYTES {
-        return Ok(None);
-    }
+    ensure!(replies.len() <= WITNESS_BYTES, Preparing);
     Ok(Some(replies))
 }
 
