@@ -60,6 +60,7 @@ test("Study shows provisional counts without granting them queue or command auth
   Object.assign(globalThis, globals);
   const main = document.querySelector("main");
   const root = createRoot(main);
+  let pendingCounts;
   try {
     const module = { exports: {} };
     new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
@@ -89,8 +90,10 @@ test("Study shows provisional counts without granting them queue or command auth
         case "/api/context": return Response.json({ dataset });
         case "/api/study/next": return nextUnavailable
           ? Response.json({ code: "study_unavailable" }, { status: 503 }) : Response.json(null);
-        case "/api/study/counts": return countsUnavailable
-          ? Response.json({ code: "view_unavailable" }, { status: 503 }) : Response.json(totals);
+        case "/api/study/counts":
+          if (pendingCounts) await pendingCounts.promise;
+          return countsUnavailable
+            ? Response.json({ code: "view_unavailable" }, { status: 503 }) : Response.json(totals);
         case "/api/study/opening-focus": return Response.json({ focus: null });
         case "/api/study/card-notes": return Response.json(null);
         case "/api/study/tactic-feedback/19":
@@ -138,6 +141,40 @@ test("Study shows provisional counts without granting them queue or command auth
     await refresh();
     assert.match(summary(), /19 new · 373 reviews · 5 captured puzzles · 650 game puzzles/);
     assert.doesNotMatch(summary(), /[Uu]pdating|Last reported/);
+
+    const confirmed = summary();
+    const countReads = () => reads.filter(endpoint => endpoint === "/api/study/counts").length;
+    const beforeRefresh = countReads();
+    const releaseCounts = () => act(async () => {
+      pendingCounts.resolve();
+      pendingCounts = null;
+    });
+    pendingCounts = Promise.withResolvers();
+    await refresh();
+    await refresh();
+    assert.equal(summary(), confirmed, "a pending passive refresh keeps confirmed counts steady");
+    assert.equal(button("Add cards").disabled, false);
+    assert.equal(countReads(), beforeRefresh + 1, "focus events coalesce during the same refresh");
+    await releaseCounts();
+    assert.equal(summary(), confirmed, "an unchanged successful refresh keeps the confirmed display");
+    assert.equal(countReads(), beforeRefresh + 1);
+
+    await act(async () => {
+      document.hidden = true;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.match(summary(), /Last reported counts — updating…/);
+    assert.equal(button("Add cards").disabled, true, "leaving Study invalidates add admission");
+    pendingCounts = Promise.withResolvers();
+    await act(async () => {
+      document.hidden = false;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.equal(button("Add cards").disabled, true, "a pending read cannot renew an invalidated snapshot");
+    await releaseCounts();
+    assert.equal(summary(), confirmed);
+    assert.equal(button("Add cards").disabled, false);
+    assert.deepEqual(commands, []);
 
     countsUnavailable = true;
     await refresh();
@@ -288,6 +325,7 @@ test("Study shows provisional counts without granting them queue or command auth
     });
     assert.deepEqual(unexpected, []);
   } finally {
+    pendingCounts?.resolve();
     await act(async () => root.unmount());
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete globalThis[key];

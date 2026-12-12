@@ -355,7 +355,7 @@ pub(super) async fn turn(
                 quantum.checkpoint().await;
                 stopped()
             };
-            let input = capture_opening_rows(&tx, &proposed, &clock, &checkpoint, quantum).await?
+            let input = capture_opening_rows(&tx, &proposed, &clock, &checkpoint).await?
                 .compile_resumable(&checkpoint, stopped).await?;
             let draft = input
                 .draft_resumable(clock.openings, &[], input.source(&proposed), &[], checkpoint).await

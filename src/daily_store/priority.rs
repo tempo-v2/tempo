@@ -1391,7 +1391,7 @@ pub(super) async fn extended_draft(
         quantum.checkpoint().await;
         stopped()
     };
-    let input = capture_opening_rows(db, day, clock, &checkpoint, quantum).await?
+    let input = capture_opening_rows(db, day, clock, &checkpoint).await?
         .compile_resumable(&checkpoint, &stopped).await?;
     let basis = Basis::current(db)?.context("Missing opening priority basis")?;
     let mut pass = Pass::new(basis.clone(), input, day.fresh, clock.sequence, None, 0);

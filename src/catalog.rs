@@ -946,7 +946,88 @@ pub(crate) fn published_scope_is_incomplete(
     )?)
 }
 
-/// Check the indexed, exact prefix through the target move on a published line.
+/// Proof that a currently published line authors this exact prefix. Resume
+/// the cursor only on the captured Catalog basis.
+pub(crate) struct PrefixWitness {
+    repertoire: String,
+    color: String,
+    root: String,
+    ply: usize,
+    upper: String,
+    after: (String, String),
+}
+
+impl PrefixWitness {
+    pub(crate) fn new(
+        repertoire: &str,
+        color: &str,
+        root: &str,
+        prefix: &[String],
+    ) -> Result<Option<Self>> {
+        let Some(ply) = prefix.len().checked_sub(1) else {
+            return Ok(None);
+        };
+        let mut lower = serde_json::to_string(prefix)?;
+        lower.pop();
+        Ok(Some(Self {
+            repertoire: repertoire.to_owned(),
+            color: color.to_owned(),
+            root: root.to_owned(),
+            ply,
+            upper: format!("{lower}~"),
+            after: (lower, String::new()),
+        }))
+    }
+
+    /// A settled proof is true or false. A full page without a witness
+    /// leaves the result unsettled and advances the exact path cursor.
+    fn page(&mut self, db: &Connection) -> Result<Option<bool>> {
+        const WITNESSES: usize = 128;
+        let mut stmt = db.prepare_cached(
+            "SELECT m.drill_path,m.line,o.start_at<=?6
+             FROM opening_catalog_head h
+             CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
+               ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
+             CROSS JOIN openings o ON o.id=m.line
+             WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
+               AND (m.drill_path,m.line)>(?4,?7) AND m.drill_path<?5
+             ORDER BY m.drill_path,m.line LIMIT ?8",
+        )?;
+        let mut rows = stmt.query(params![
+            self.repertoire, self.color, self.root, self.after.0, self.upper,
+            self.ply, self.after.1, WITNESSES + 1,
+        ])?;
+        let mut next = None;
+        for index in 0..=WITNESSES {
+            let Some(row) = rows.next()? else {
+                return Ok(Some(false));
+            };
+            if row.get(2)? {
+                return Ok(Some(true));
+            }
+            if index == WITNESSES - 1 {
+                next = Some((row.get(0)?, row.get(1)?));
+            }
+        }
+        self.after = next.expect("full witness page");
+        Ok(None)
+    }
+
+    pub(crate) async fn resume(
+        &mut self,
+        db: &Connection,
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<Option<bool>> {
+        while !stopped().await {
+            if let Some(proved) = self.page(db)? {
+                return Ok(Some(proved));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Resolve the same exact prefix with a single interactive page.
 pub(crate) fn published_authorizes_prefix(
     db: &Connection,
     repertoire: &str,
@@ -954,32 +1035,10 @@ pub(crate) fn published_authorizes_prefix(
     root: &str,
     prefix: &[String],
 ) -> Result<bool> {
-    let Some(ply) = prefix.len().checked_sub(1) else {
+    let Some(mut witness) = PrefixWitness::new(repertoire, color, root, prefix)? else {
         return Ok(false);
     };
-    let mut lower = serde_json::to_string(prefix)?;
-    lower.pop();
-    let upper = format!("{lower}~");
-    const WITNESSES: usize = 128;
-    let (checked, authorized): (usize, bool) = db
-        .prepare_cached(
-            "WITH candidates AS MATERIALIZED (
-                SELECT m.line FROM opening_catalog_head h
-                CROSS JOIN opening_catalog_line m INDEXED BY opening_catalog_drill
-                    ON (m.repertoire,m.color,m.generation)=(h.repertoire,h.color,h.generation)
-                WHERE (h.repertoire,h.color,m.drill_root)=(?1,?2,?3)
-                  AND m.drill_path>=?4 AND m.drill_path<?5
-                LIMIT ?7
-            )
-            SELECT count(*),coalesce(max(o.start_at<=?6),0)
-            FROM candidates CROSS JOIN openings o ON o.id=candidates.line",
-        )?
-        .query_row(
-            (repertoire, color, root, lower, upper, ply, WITNESSES + 1),
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-    ensure!(authorized || checked <= WITNESSES, RouteUnavailable);
-    Ok(authorized)
+    witness.page(db)?.ok_or_else(|| RouteUnavailable.into())
 }
 
 pub fn authored_reply_revision(c: &Connection, rep: &str) -> Result<i64> {
