@@ -82,6 +82,7 @@ case "${1:-develop}" in
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_grouped_opening
     check_boundary book_miss::tests::game_correction_count_is_owned_by_the_goal_through_migration_and_receipt_replay
     check_boundary book_miss::tests::game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart
+    check_boundary opening_priority::tests::bounded_priority_prefix_signals_combined_capture_budget
     check_boundary daily_store::tests::manual_rebuild_reorders_new_members_without_study_capabilities
     check_boundary daily_store::rebuild::tests::unavailable_candidate_route_still_publishes_the_ready_order
     check_boundary daily_store::rebuild::tests::manual_refresh_holds_membership_during_priority_frontier_recovery
