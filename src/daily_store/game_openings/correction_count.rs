@@ -1,5 +1,5 @@
 //! Queue's optional count of unfinished Game corrections in general Study.
-use super::{Goal, PAGE, PrefixDeferred, Preparing, Quantum, catalog, chess, daily_reads, read_goal, resumable};
+use super::{Goal, PAGE, PrefixDeferred, PrefixProgress, Preparing, Quantum, catalog, chess, daily_reads, read_goal, resumable};
 use anyhow::{Result, ensure};
 use chrono::Utc;
 use pgn_reader::shakmaty::Position;
@@ -262,7 +262,12 @@ async fn capture(db: &Connection, mut cursor: Cursor, deadline: Instant, quantum
                 let Some(goal) = read_goal(row, &mut remaining)? else {
                     return Ok(None);
                 };
-                route_replies(db, &goal, &mut remaining, deadline, quantum).await
+                let mut progress = quantum.correction_prefixes.take(goal.id, revision);
+                let proof = route_replies(db, &goal, &mut remaining, deadline, quantum, &mut progress).await;
+                if proof.is_err() {
+                    quantum.correction_prefixes.retain(goal.id, revision, progress);
+                }
+                proof
             };
             let replies = match facts.await {
                 Ok(replies) => replies,
@@ -284,6 +289,7 @@ async fn route_replies(
     remaining: &mut usize,
     deadline: Instant,
     quantum: &Quantum,
+    progress: &mut PrefixProgress,
 ) -> Result<Option<String>> {
     let Some(authored) = goal.published_route(db, None, remaining)? else {
         return Ok(None);
@@ -306,7 +312,7 @@ async fn route_replies(
         if learner {
             let position = chess::position_id(&board);
             let reply = goal.authorized_reply(
-                db, &authored, &position, ply, movement, remaining, &stopped,
+                db, &authored, &position, ply, movement, remaining, progress, &stopped,
             ).await?;
             if let Some(card) = reply {
                 let position_available = daily_reads::issued_position_available(db, &card, &position, color)?;
@@ -360,8 +366,13 @@ pub(in crate::daily_store) async fn turn(
 
 #[cfg(test)]
 pub(crate) fn prepare_test(db: &mut Connection) -> Result<()> {
+    prepare_test_with(db, &Quantum::default())
+}
+
+#[cfg(test)]
+pub(in crate::daily_store) fn prepare_test_with(db: &mut Connection, quantum: &Quantum) -> Result<()> {
     let page = crate::daily_plan::complete_inline(capture(
-        db, Cursor::default(), Instant::now() + TURN, &Quantum::default(),
+        db, Cursor::default(), Instant::now() + TURN, quantum,
     ))?;
     let tx = db.transaction()?;
     ensure!(page.publish(&tx)?);

@@ -106,6 +106,8 @@ struct Quantum {
     sql_end: Arc<Mutex<Option<Instant>>>,
     empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
     correction_cursor: Cell<game_openings::correction_count::Cursor>,
+    game_prefixes: game_openings::PrefixCache,
+    correction_prefixes: game_openings::PrefixCache,
     #[cfg(test)]
     delayed: Cell<bool>,
 }
@@ -8560,26 +8562,24 @@ mod tests {
         while !queue_store::seed_batch(&mut deferred)? {}
         prepare_required_test_day(&mut deferred, now)?;
         let original_pages = game_openings::PREFIX_TEST_PAGES.with(|limit| limit.replace(1));
+        let quantum = Quantum::default();
         let slow_first: Result<()> = (|| {
             use game_openings::correction_count::{self, Availability};
             for _ in 0..2 {
-                correction_count::prepare_test(&mut deferred)?;
+                correction_count::prepare_test_with(&mut deferred, &quantum)?;
                 assert_eq!(correction_count::read(&deferred, now)?.availability, Availability::Limited { at_least: 1 });
             }
             game_openings::prepare_test(&mut deferred, now)?;
             let view = review::next_at(&mut deferred, Next { after: None, dataset: None }, now)?
                 .context("The ready correction after the deferred one")?;
             assert_eq!(serde_json::to_value(view)?["opening"]["guide"], "d2d4");
+            deferred.execute("UPDATE opening_correction_route SET retry_after=1 WHERE goal=?1", [deep])?;
+            correction_count::prepare_test_with(&mut deferred, &quantum)?;
+            assert_eq!(correction_count::read(&deferred, now)?.availability, Availability::Exact { count: 2 });
             Ok(())
         })();
         game_openings::PREFIX_TEST_PAGES.with(|limit| limit.set(original_pages));
         slow_first?;
-        deferred.execute("UPDATE opening_correction_route SET retry_after=1 WHERE goal=?1", [deep])?;
-        game_openings::correction_count::prepare_test(&mut deferred)?;
-        assert_eq!(
-            game_openings::correction_count::read(&deferred, now)?.availability,
-            game_openings::correction_count::Availability::Exact { count: 2 },
-        );
 
         let current_card = card.clone();
         writer.foreground(move |connection| game_openings::accept(connection, &current_card, epoch, &route)).await?;

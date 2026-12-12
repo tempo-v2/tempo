@@ -14,7 +14,7 @@ use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::{cell::RefCell, collections::BTreeMap, time::{Duration, Instant}};
 
 const PAGE: usize = 12;
 const MAX_PREFIX_BYTES: usize = 16 * 1024;
@@ -49,6 +49,7 @@ struct GameDay<'a> {
     key: &'a str,
     due_head: Option<i64>,
     opening_paused: bool,
+    authoring: i64,
 }
 
 struct Prepared {
@@ -87,10 +88,10 @@ async fn capture(
         return Ok(None);
     }
     let Some(day_state) = db.query_row(
-        "SELECT d.due_head,s.paused FROM daily_day d
-         CROSS JOIN new_opening_settings s WHERE d.day=?1",
+        "SELECT d.due_head,s.paused,c.authoring FROM daily_day d
+         CROSS JOIN new_opening_settings s CROSS JOIN daily_clock c WHERE d.day=?1 AND c.singleton=1",
         [day],
-        |row| Ok(GameDay { key: day, due_head: row.get(0)?, opening_paused: row.get(1)? }),
+        |row| Ok(GameDay { key: day, due_head: row.get(0)?, opening_paused: row.get(1)?, authoring: row.get(2)? }),
     ).optional()? else {
         return Ok(None);
     };
@@ -341,6 +342,41 @@ impl std::fmt::Display for PrefixDeferred {
 
 impl std::error::Error for PrefixDeferred {}
 
+// A lane can revisit later goals while retaining the exact Catalog cursor
+// for a long proof. Retain only facts from the same authoring revision.
+#[derive(Default)]
+pub(super) struct PrefixCache(RefCell<BTreeMap<i64, CachedPrefix>>);
+
+struct CachedPrefix {
+    authoring: i64,
+    touched: Instant,
+    progress: PrefixProgress,
+}
+
+#[derive(Default)]
+struct PrefixProgress {
+    settled: BTreeMap<usize, bool>,
+    pending: Option<(usize, catalog::PrefixWitness)>,
+}
+
+impl PrefixCache {
+    fn take(&self, goal: i64, authoring: i64) -> PrefixProgress {
+        let mut cached = self.0.borrow_mut();
+        cached.retain(|_, value| value.authoring == authoring && value.touched.elapsed() < Duration::from_secs(600));
+        cached.remove(&goal).map_or_else(PrefixProgress::default, |value| value.progress)
+    }
+
+    fn retain(&self, goal: i64, authoring: i64, progress: PrefixProgress) {
+        if progress.pending.is_none() {
+            return;
+        }
+        let mut cached = self.0.borrow_mut();
+        if cached.len() < 32 {
+            cached.insert(goal, CachedPrefix { authoring, touched: Instant::now(), progress });
+        }
+    }
+}
+
 pub(super) fn resumable(error: &anyhow::Error) -> bool {
     error.is::<Preparing>()
         || error.is::<daily_reads::RouteReadBudgetExceeded>()
@@ -488,6 +524,7 @@ impl Goal {
         ply: usize,
         movement: &str,
         remaining: &mut usize,
+        progress: &mut PrefixProgress,
         stopped: &impl AsyncFn() -> bool,
     ) -> Result<Option<String>> {
         let target = &authored.target;
@@ -499,10 +536,14 @@ impl Goal {
         if ply >= authored.start_at {
             return Ok(Some(card));
         }
-        let Some(mut witness) = catalog::PrefixWitness::new(
-            &target.repertoire_id, &target.color, &authored.route.fen, &authored.route.moves[..=ply],
-        )? else {
-            return Ok(None);
+        if let Some(authorized) = progress.settled.get(&ply) {
+            return Ok(authorized.then_some(card));
+        }
+        let mut witness = match progress.pending.take() {
+            Some((pending_ply, witness)) if pending_ply == ply => witness,
+            _ => catalog::PrefixWitness::new(
+                &target.repertoire_id, &target.color, &authored.route.fen, &authored.route.moves[..=ply],
+            )?.ok_or(Preparing)?,
         };
         // A prefix proof has its own slice so an expensive route cannot
         // consume the entire Game turn or hide later routes.
@@ -518,9 +559,18 @@ impl Goal {
             visited >= page_limit || Instant::now() >= deadline || stopped().await
         }).await;
         match proof {
-            Ok(Some(authorized)) => Ok(authorized.then_some(card)),
-            Ok(None) => Err(PrefixDeferred.into()),
-            Err(error) if super::interrupted(&error) => Err(PrefixDeferred.into()),
+            Ok(Some(authorized)) => {
+                progress.settled.insert(ply, authorized);
+                Ok(authorized.then_some(card))
+            }
+            Ok(None) => {
+                progress.pending = Some((ply, witness));
+                Err(PrefixDeferred.into())
+            }
+            Err(error) if super::interrupted(&error) => {
+                progress.pending = Some((ply, witness));
+                Err(PrefixDeferred.into())
+            }
             Err(error) => Err(error),
         }
     }
@@ -533,6 +583,24 @@ impl Goal {
         remaining: &mut usize,
         deadline: Instant,
         quantum: &Quantum,
+    ) -> Result<Option<Offer>> {
+        let mut progress = quantum.game_prefixes.take(self.id, day.authoring);
+        let offered = self.offer_with_prefix(db, day, scope, remaining, deadline, quantum, &mut progress).await;
+        if offered.is_err() {
+            quantum.game_prefixes.retain(self.id, day.authoring, progress);
+        }
+        offered
+    }
+
+    async fn offer_with_prefix(
+        &self,
+        db: &Connection,
+        day: &GameDay<'_>,
+        scope: Option<&Scope>,
+        remaining: &mut usize,
+        deadline: Instant,
+        quantum: &Quantum,
+        progress: &mut PrefixProgress,
     ) -> Result<Option<Offer>> {
         #[cfg(test)]
         ensure!(!EXPIRE_GOAL.with(|goal| goal.get() == self.id), Preparing);
@@ -560,7 +628,7 @@ impl Goal {
                 let position = chess::position_id(&board);
                 let terminal = ply == last;
                 let reply = self.authorized_reply(
-                    db, &authored, &position, ply, movement, remaining, &stopped,
+                    db, &authored, &position, ply, movement, remaining, progress, &stopped,
                 ).await?;
                 if let Some(card) = reply {
                     if terminal && card != self.target {

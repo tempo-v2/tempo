@@ -425,8 +425,8 @@ test("Study shows provisional counts without granting them queue or command auth
       currentUnavailable = true;
       await act(async () => button("Reveal answer").click());
       await act(async () => answer.resolve(Response.json({ code: "stale_dataset" }, { status: 409 })));
-      assert.match(summary(), /Updating counts…/);
-      assert.doesNotMatch(summary(), /19 new|373 reviews/);
+      assert.doesNotMatch(summary(), /Updating counts…|19 new|373 reviews/,
+        "the rejected dataset disables count reads until context recovers");
       await releaseCounts();
       assert.doesNotMatch(summary(), /19 new|373 reviews/, "the former dataset's in-flight response stays hidden");
     });

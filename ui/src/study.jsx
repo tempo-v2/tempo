@@ -1335,7 +1335,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     countsReadState === "ready" && (!counts?.fresh || partialFields.length > 0);
   const nextPreparing = nextUnavailable && error.code === "study_preparing" && retryDelay !== undefined;
   const summaryStatus = nextPreparing ? "Preparing the next card…"
-    : !tacticBacklog && !focus && (countsUpdating || generalSummary && corrections.state === "updating") ? "Updating counts…"
+    : generalSummary && (countsUpdating || corrections.state === "updating") ? "Updating counts…"
       : generalSummary && countsReadState === "unavailable" ? (displayCounts ? "Showing last reported counts" : "Counts unavailable")
         : null;
   const heading = <>
