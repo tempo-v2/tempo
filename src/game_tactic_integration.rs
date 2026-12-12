@@ -332,3 +332,114 @@ async fn imported_line_motifs_publish_and_issue_through_real_workers() -> Result
     run?;
     stopped??
 }
+
+#[tokio::test]
+async fn archive_rescan_keeps_issued_capture_feedback_and_settles_the_new_verdict() -> Result<()> {
+    use crate::{
+        capture_publication::{self, test_support::test_deadline},
+        game_tactic_feedback, review, scanner, study::{AnswerAction, AnswerIntentV1},
+        study_store,
+    };
+
+    let _study_admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
+    let folder = tempfile::Builder::new().prefix("tempo-cap-").tempdir_in("/tmp")?;
+    let database = folder.path().join("db");
+    let example = Example {
+        label: "Hanging piece",
+        fen: "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1",
+        missed: "a1a5",
+        played_san: "Ke2",
+    };
+    let played = "e1e2";
+    let day = crate::learning::day_at(chrono::Utc::now().timestamp())?
+        .replace('-', ".");
+    let pgn = example.pgn("Retained capture", &day);
+    let archived = games::archive_game(
+        chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner",
+    )?;
+    let game = &archived.game.id;
+    let card = chess::id(&["game-puzzle-v1", game, "0"]);
+    let mut predecessor = Database::predecessor(&database, db::OPENING_CORRECTION_SCHEMA)?;
+    games::accept_game(&predecessor, &archived)?;
+    let position = chess::position_id(&chess::position(example.fen)?);
+    assert_eq!(games::record_capture(&predecessor, game, scanner::CAPTURE_V1, &scanner::CaptureFinding {
+        ply: 0,
+        position,
+        fen: example.fen.into(),
+        played: played.into(),
+        captures: vec![example.missed.into()],
+    })?, 1);
+    let work = capture_publication::next(&predecessor, 0)?.context("Predecessor capture offer")?;
+    let evidence = fixture_evidence(&work, example.missed)?;
+    assert_eq!(
+        capture_publication::submit(&mut predecessor, &work, &evidence, test_deadline())?,
+        "published",
+    );
+    study_store::issue(&predecessor, Some((&card, "tactic")))?;
+    let dataset = db::dataset(&predecessor)?;
+    let attempt = study_store::state(&predecessor)?.context("Predecessor capture attempt")?;
+    let missed = AnswerIntentV1 {
+        dataset: dataset.clone(),
+        attempt,
+        action: AnswerAction::Play(played.into()),
+    };
+    let receipt = serde_json::to_value(review::answer(&mut predecessor, missed)?)?;
+    assert_eq!(receipt["rating"], "Again");
+    let old_feedback = serde_json::to_value(game_tactic_feedback::read(
+        &predecessor, &card, example.fen, example.missed, "", Some(played),
+    )?)?;
+    assert_eq!(old_feedback["depth"], 10);
+    drop(predecessor);
+    Database::migrate_games(&database)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let (stop, stopping) = oneshot::channel();
+    let server = tokio::spawn(crate::serve_on(
+        database.clone(),
+        listener,
+        None,
+        false,
+        async { let _ = stopping.await; },
+        crate::start_study_preparation,
+    ));
+    let run = async {
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(3)).build()?;
+        let db = Database::read(&database)?;
+        let receipt: Value = serde_json::from_slice(&post(|| {
+            http.post(format!("{origin}/api/games/jobs"))
+                .json(&json!({"provider": "archive", "operation": "scan"}))
+        }).await?)?;
+        wait_for_job(&db, receipt["id"].as_i64().context("Archive scan id")?).await?;
+
+        let socket = wire::socket_path(&database);
+        let mut submitted = 0;
+        loop {
+            let next = deliver(&socket, &Request::Next).await?;
+            let Some(work) = serde_json::from_value::<Option<Work>>(next["work"].clone())? else {
+                break;
+            };
+            ensure!(work.game == *game && matches!(work.kind, FindingKind::Simple { .. }));
+            submitted += 1;
+            ensure!(submitted <= chess::legal(&chess::position(example.fen)?).len() + 2);
+            qualify(&socket, work, &next, &example).await?;
+        }
+        let (outcome, feedback_records, active_captures): (String, u64, u64) = db.query_row(
+            "SELECT outcome,
+                    (SELECT count(*) FROM game_tactic_feedback WHERE card=?2),
+                    (SELECT count(*) FROM tactics WHERE id=?2 AND retired=0 AND game_discovery=0)
+             FROM simple_game_tactic_work WHERE game_id=?1 AND ply=0",
+            rusqlite::params![game, card],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!((outcome.as_str(), feedback_records, active_captures), ("published", 1, 1));
+        let feedback: Value = http.get(format!("{origin}/api/study/tactic-feedback/{attempt}?dataset={dataset}"))
+            .send().await?.error_for_status()?.json().await?;
+        assert_eq!(feedback, old_feedback);
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    let _ = stop.send(());
+    let stopped = timeout(Duration::from_secs(10), server).await;
+    run?;
+    stopped??
+}

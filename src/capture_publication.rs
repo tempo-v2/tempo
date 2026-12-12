@@ -1042,17 +1042,24 @@ fn settle_replaced_material(tx: &Transaction<'_>, candidate: &Candidate, evidenc
     if let FindingKind::Line(id) = work.kind {
         return line_qualification::settle(tx, id, "kept", &serde_json::to_string(evidence)?, None, false);
     }
-    let table = if candidate.capture_answer_recheck {
-        "capture_answer_recheck"
-    } else if candidate.recheck {
-        "fork_payoff_recheck"
+    if candidate.capture_answer_recheck || candidate.recheck {
+        let pending = if candidate.capture_answer_recheck {
+            "capture_answer_recheck"
+        } else {
+            "fork_payoff_recheck"
+        };
+        tx.execute(
+            &format!("UPDATE {pending} SET outcome='kept',last_error=NULL WHERE game_id=?1 AND ply=?2 AND outcome IS NULL"),
+            params![work.game, work.ply],
+        )?;
     } else {
-        table(work.kind)
-    };
-    tx.execute(
-        &format!("UPDATE {table} SET outcome='kept',last_error=NULL WHERE game_id=?1 AND ply=?2 AND outcome IS NULL"),
-        params![work.game, work.ply],
-    )?;
+        let finding = table(work.kind);
+        tx.execute(
+            &format!("UPDATE {finding} SET outcome='kept',last_error=NULL,evidence=?3
+                      WHERE game_id=?1 AND ply=?2 AND outcome IS NULL"),
+            params![work.game, work.ply, serde_json::to_string(evidence)?],
+        )?;
+    }
     Ok(())
 }
 
@@ -1745,7 +1752,7 @@ pub(crate) fn publish_capture_feedback(
     evidence: &Evidence,
 ) -> Result<()> {
     let best = answers.first().context("Missing capture answer")?;
-    game_tactic_feedback::publish(
+    game_tactic_feedback::publish_capture(
         db,
         card,
         fen,
@@ -1753,7 +1760,6 @@ pub(crate) fn publish_capture_feedback(
         &crate::card_revision::capture_feedback_version(answers)?,
         played,
         evidence,
-        &[],
     )
 }
 

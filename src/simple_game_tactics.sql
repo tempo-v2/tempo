@@ -42,6 +42,12 @@ ON simple_game_tactic_work(archive,retry_at,id) WHERE outcome IS NULL AND cursor
 CREATE INDEX simple_tactic_continuation
 ON simple_game_tactic_work(archive,retry_at,id) WHERE outcome IS NULL AND cursor>0;
 
+CREATE TABLE simple_tactic_scheduling (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    fresh_turns INTEGER NOT NULL CHECK(fresh_turns BETWEEN 0 AND 8)
+) STRICT;
+INSERT INTO simple_tactic_scheduling VALUES (1, 0);
+
 CREATE TABLE simple_tactic_previous_generation (
     work INTEGER NOT NULL REFERENCES simple_game_tactic_work(id) ON DELETE CASCADE,
     generation INTEGER NOT NULL,

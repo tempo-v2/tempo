@@ -20,6 +20,24 @@ pub(crate) struct View {
     submitted_is_game: bool,
 }
 
+enum Markup<'a> {
+    Capture,
+    Targets(&'a [String]),
+    Arrows(&'a [[String; 2]]),
+}
+
+pub(crate) fn publish_capture(
+    db: &Connection,
+    card: &str,
+    fen: &str,
+    best: &str,
+    version: &str,
+    played: &str,
+    evidence: &Evidence,
+) -> Result<()> {
+    insert(db, card, fen, best, version, played, evidence, Markup::Capture)
+}
+
 pub(crate) fn publish(
     db: &Connection,
     card: &str,
@@ -31,7 +49,7 @@ pub(crate) fn publish(
     targets: &[String],
 ) -> Result<()> {
     insert(
-        db, card, fen, best, version, played, evidence, targets, None,
+        db, card, fen, best, version, played, evidence, Markup::Targets(targets),
     )
 }
 
@@ -71,8 +89,7 @@ pub(crate) fn publish_with_arrows(
         version,
         played,
         evidence,
-        &[],
-        Some(arrows),
+        Markup::Arrows(arrows),
     )
 }
 
@@ -84,36 +101,39 @@ fn insert(
     version: &str,
     played: &str,
     evidence: &Evidence,
-    targets: &[String],
-    arrows: Option<&[[String; 2]]>,
+    markup: Markup<'_>,
 ) -> Result<()> {
     let Evidence::Evaluated { depth, lines, .. } = evidence else {
         anyhow::bail!("Missing evaluated tactic scores");
     };
     ensure!(lines.first().is_some_and(|root| root.first_move == best) && played != best);
     let scores = serde_json::to_string(lines)?;
-    if let Some(arrows) = arrows {
-        db.execute(
-            "INSERT INTO game_tactic_feedback (card,fen,best,version,played,depth,scores,targets,arrows)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,'[]',?8)",
-            params![card, fen, best, version, played, depth, scores, serde_json::to_string(arrows)?],
-        )?;
-    } else {
-        // Schema 62 publication also uses this encoding during stopped migration.
-        db.execute(
-            "INSERT INTO game_tactic_feedback (card,fen,best,version,played,depth,scores,targets)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![
-                card,
-                fen,
-                best,
-                version,
-                played,
-                depth,
-                scores,
-                serde_json::to_string(targets)?
-            ],
-        )?;
+    match markup {
+        Markup::Capture => {
+            // A rescan can requalify an already issued capture with deeper scores.
+            // Its issued answer address still identifies the first accepted feedback.
+            db.execute(
+                "INSERT INTO game_tactic_feedback (card,fen,best,version,played,depth,scores,targets)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,'[]')
+                 ON CONFLICT(card,fen,best,version) DO NOTHING",
+                params![card, fen, best, version, played, depth, scores],
+            )?;
+        }
+        Markup::Arrows(arrows) => {
+            db.execute(
+                "INSERT INTO game_tactic_feedback (card,fen,best,version,played,depth,scores,targets,arrows)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,'[]',?8)",
+                params![card, fen, best, version, played, depth, scores, serde_json::to_string(arrows)?],
+            )?;
+        }
+        Markup::Targets(targets) => {
+            // Schema 62 publication also uses this encoding during stopped migration.
+            db.execute(
+                "INSERT INTO game_tactic_feedback (card,fen,best,version,played,depth,scores,targets)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+                params![card, fen, best, version, played, depth, scores, serde_json::to_string(targets)?],
+            )?;
+        }
     }
     Ok(())
 }

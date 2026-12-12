@@ -17,8 +17,10 @@ A proved short mate, or a winning mate score, suppresses a material verdict.
 The worker scores one legal root per turn at depth 14, with one engine slot
 and the existing five-second engine deadline. The private handoff retains its
 64 KiB frame and its two-second server deadline. Each accepted turn advances
-an addressed SQLite cursor by one root. Ready fresh games and partially scored
-positions receive bounded priority over untouched archive work. The handoff uses the dataset,
+an addressed SQLite cursor by one root. After eight accepted fresh turns, the
+next ready turn goes to the archive lane. A committed archive turn resets the
+count. Within each lane, ready continuations precede untouched positions. The
+handoff uses the dataset,
 game, ply, position, played move, detector revision, score cursor and engine
 generation. An exact retry has zero new effects. A change of engine identity
 starts a new score generation. Partial, failed and outdated results cannot
@@ -169,7 +171,7 @@ Games jobs can still run, and empty scan turns advance without this check.
 The publisher saves one addressed immutable feedback record with the catalog
 publication. It contains the legal root scores from the accepted depth-14
 evaluation, or recorded depth-10 predecessor evidence, plus the played move
-and the verified targets or arrows. The published position, preferred move and issued answer version identify a same-piece capture comparison. Earlier singleton captures retain their original feedback address. An issued full-line version identifies the fork solution and targets.
+and the verified targets or arrows. The published position, preferred move and issued answer version identify a same-piece capture comparison. Earlier singleton captures retain their original feedback address. A rescan that confirms the same capture address keeps its first accepted comparison while the new qualification retains its own scores. An issued full-line version identifies the fork solution and targets.
 
 The browser may request `GET /api/study/tactic-feedback/{attempt}?dataset=…`
 for a visible, settled `Again` at the first decision. It keys the result by

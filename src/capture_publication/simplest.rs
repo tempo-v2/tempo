@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::time::Instant;
 
 const DEPTH: u8 = crate::tactic_worker_protocol::FORK_COMPARISON_DEPTH;
+const FRESH_TURNS: u8 = 8;
 
 pub(crate) fn record(
     tx: &Transaction<'_>,
@@ -52,6 +53,7 @@ struct Occurrence {
     cursor: usize,
     generation: i64,
     outcome: Option<String>,
+    archive: bool,
 }
 
 fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
@@ -59,7 +61,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
     let found = db
         .query_row(
             "SELECT game_id,ply,revision,position_id,played,fen,candidates,legal,scores,engine,
-                cursor,generation,outcome FROM simple_game_tactic_work WHERE id=?1",
+                cursor,generation,outcome,archive FROM simple_game_tactic_work WHERE id=?1",
             [id],
             |r| {
                 let game: String = r.get(0)?;
@@ -103,6 +105,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
                     cursor,
                     generation,
                     r.get(12)?,
+                    r.get(13)?,
                 ))
             },
         )
@@ -121,6 +124,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
                 cursor,
                 generation,
                 outcome,
+                archive,
             )| {
                 Ok(Occurrence {
                     work,
@@ -134,6 +138,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
                     cursor,
                     generation,
                     outcome,
+                    archive,
                 })
             },
         )
@@ -144,8 +149,14 @@ pub(super) fn offer(db: &Connection, now: i64) -> Result<Value> {
     if db::Database::version(db)? < db::SIMPLE_GAME_TACTICS_SCHEMA {
         return Ok(json!({"status":"ok", "work":null}));
     }
+    let fresh_turns = db.query_row(
+        "SELECT fresh_turns FROM simple_tactic_scheduling WHERE singleton=1",
+        [],
+        |row| row.get::<_, u8>(0),
+    )?;
+    let archive_first = fresh_turns >= FRESH_TURNS;
     let mut id = None;
-    for archive in [false, true] {
+    for archive in [archive_first, !archive_first] {
         id = db
             .query_row(
                 "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_continuation
@@ -712,7 +723,7 @@ pub(crate) fn apply(
                  failures=0,retry_at=?4 WHERE id=?1",
                 params![id, scores, engine, now],
             )?;
-            return Ok("kept".to_owned());
+            "kept"
         }
         Prepared::Restart => {
             tx.execute(
@@ -724,7 +735,7 @@ pub(crate) fn apply(
                  scores='[]',engine=NULL,failures=0,retry_at=?2 WHERE id=?1",
                 params![id, now + 1],
             )?;
-            return Ok("kept".to_owned());
+            "kept"
         }
         Prepared::Review(review) => {
             save_review(tx, &found, review)?;
@@ -732,7 +743,7 @@ pub(crate) fn apply(
                 "UPDATE simple_game_tactic_work SET cursor=cursor+1,review_saved=1,failures=0,retry_at=?2 WHERE id=?1",
                 params![id, now],
             )?;
-            return Ok("kept".to_owned());
+            "kept"
         }
         Prepared::SaveFollowups(frames) => {
             tx.execute(
@@ -740,14 +751,23 @@ pub(crate) fn apply(
                     failures=0,retry_at=?3 WHERE id=?1",
                 params![id, frames, now],
             )?;
-            return Ok("kept".to_owned());
+            "kept"
         }
-        Prepared::Finish(lesson) => finish(tx, &found, lesson.as_ref(), permit)?,
+        Prepared::Finish(lesson) => {
+            let outcome = finish(tx, &found, lesson.as_ref(), permit)?;
+            tx.execute(
+                "UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1",
+                params![id, outcome],
+            )?;
+            outcome
+        }
         Prepared::Replay(_) | Prepared::NeedPosition(_) => return Err(StaleWork.into()),
     };
     tx.execute(
-        "UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1",
-        params![id, outcome],
+        "UPDATE simple_tactic_scheduling
+         SET fresh_turns=CASE WHEN ?1 THEN 0 ELSE fresh_turns+1 END
+         WHERE singleton=1 AND ((?1 AND fresh_turns>0) OR (NOT ?1 AND fresh_turns<?2))",
+        params![found.archive, FRESH_TURNS],
     )?;
     Ok(outcome.to_owned())
 }
@@ -938,6 +958,83 @@ mod tests {
     }
 
     #[test]
+    fn ready_archive_continuation_gets_a_turn_after_eight_fresh_commits() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("scheduler.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let board = chess::position(fen)?;
+        let finding = SimpleFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            fen: fen.into(),
+            played: "e1e2".into(),
+            legal: chess::legal(&board),
+            captures: vec!["a1a5".into()],
+            forks: Vec::new(),
+            lines: Vec::new(),
+        };
+        let enqueue = |db: &mut Connection, game, archive| -> Result<()> {
+            let tx = db.transaction()?;
+            games::test_puzzle_game(&tx, game, None)?;
+            assert_eq!(record(&tx, 1, game, &finding, archive)?, 1);
+            tx.commit()?;
+            Ok(())
+        };
+        let step = |db: &mut Connection, game| -> Result<Work> {
+            let offered = offer(db, 0)?;
+            let work: Work = serde_json::from_value(offered["work"].clone())?;
+            assert_eq!(work.game, game);
+            let root = offered["root"].as_str().context("Scored root offer")?;
+            let evidence = Evidence::Evaluated {
+                depth: DEPTH,
+                engine: "fixture".into(),
+                lines: scores(&board, &[("a1a5", 400)])
+                    .into_iter()
+                    .filter(|line| line.first_move == root)
+                    .collect(),
+            };
+            let prepared = prepare(
+                db,
+                &work,
+                &evidence,
+                &[],
+                Instant::now() + Duration::from_secs(5),
+            )?;
+            let tx = db.transaction()?;
+            apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+            let after = tx.total_changes();
+            apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+            assert_eq!(
+                tx.total_changes(),
+                after,
+                "An exact retry cannot spend a turn"
+            );
+            tx.commit()?;
+            Ok(work)
+        };
+
+        enqueue(&mut db, "archive-started", true)?;
+        step(&mut db, "archive-started")?;
+        enqueue(&mut db, "archive-new", true)?;
+        for game in ["fresh-1", "fresh-2", "fresh-3"] {
+            enqueue(&mut db, game, false)?;
+        }
+        for _ in 0..8 {
+            step(&mut db, "fresh-1")?;
+        }
+        drop(db);
+        let mut db = db::Database::init(&path)?;
+        let archive = step(&mut db, "archive-started")?;
+        assert!(matches!(
+            archive.kind,
+            FindingKind::Simple { cursor: 1, .. }
+        ));
+        step(&mut db, "fresh-1")?;
+        Ok(())
+    }
+
+    #[test]
     fn review_commits_before_study_pacing_and_is_independent_of_legacy_payloads() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let directory = tempfile::tempdir()?;
@@ -1074,6 +1171,74 @@ mod tests {
                 .get::<_, usize>(0))?,
             0
         );
+        let tx = writer.transaction()?;
+        games::record_capture(
+            &tx,
+            &game,
+            crate::scanner::CAPTURE_V1,
+            &crate::scanner::CaptureFinding {
+                ply: 0,
+                position: finding.position.clone(),
+                fen: fen.into(),
+                played: finding.played.clone(),
+                captures: vec!["b6c7".into()],
+            },
+        )?;
+        super::super::record_fork(
+            &tx,
+            super::super::ForkFinding {
+                game: &game,
+                ply: 0,
+                detector_version: 1,
+                position: &finding.position,
+                played: &finding.played,
+                fen,
+                roots: &finding.forks,
+            },
+        )?;
+        tx.commit()?;
+
+        for kind in [FindingKind::Capture, FindingKind::Fork] {
+            let (table, root) = match kind {
+                FindingKind::Capture => ("capture_qualification", "b6c7"),
+                FindingKind::Fork => ("fork_findings", "g4f6"),
+                _ => unreachable!(),
+            };
+            let work = super::super::next(&writer, 0)?.context("Saved predecessor offer")?;
+            assert_eq!(work.kind, kind);
+            let evidence = super::super::test_support::fixture_evidence(&work, root)?;
+            writer.flush_prepared_statement_cache();
+            writer.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Insert { .. } | AuthAction::Delete { .. } => Authorization::Deny,
+                AuthAction::Update { table_name, .. }
+                    if table_name != table
+                        && table_name != "capture_status"
+                        && table_name != "fork_status" =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }));
+            assert_eq!(
+                super::super::submit(&mut writer, &work, &evidence, deadline)?,
+                "kept",
+            );
+            let saved: (String, Option<String>) = writer.query_row(
+                &format!("SELECT outcome,evidence FROM {table} WHERE game_id=?1 AND ply=0"),
+                [&game],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(
+                saved,
+                ("kept".into(), Some(serde_json::to_string(&evidence)?))
+            );
+            let before = writer.total_changes();
+            assert_eq!(
+                super::super::submit(&mut writer, &work, &evidence, deadline)?,
+                "kept",
+            );
+            assert_eq!(writer.total_changes(), before);
+        }
         Ok(())
     }
 }
