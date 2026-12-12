@@ -438,7 +438,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
         return Response.json({ move: [], played: ["white_better", "white_winning"] });
       case "/api/study/tactic-feedback/24":
         captureFeedbackReads += 1;
-        return Response.json({ depth: 10, best: "f1h3", targets: [],
+        return Response.json({ depth: 10, best: "f1h3", arrows: [],
           best_score: { kind: "centipawns", white: 652 }, game: {
             first_move: "d2d1", score: { kind: "centipawns", white: 200 },
           }, game_glyphs: ["white_better"], submitted_is_game: true });

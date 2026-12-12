@@ -1,5 +1,8 @@
-use crate::{chess, game_ir::Mainline};
-use anyhow::Result;
+use crate::{
+    chess::{self, line_tactics::{self, Family}},
+    game_ir::Mainline,
+};
+use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Chess, Color, Move, Position, san::SanPlus};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -27,6 +30,7 @@ pub enum Observation {
         roots: Vec<chess::forks::ForkRoot>,
     },
     Capture(CaptureFinding),
+    Material(LineFinding),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -36,6 +40,23 @@ pub struct CaptureFinding {
     pub fen: String,
     pub played: String,
     pub captures: Vec<String>,
+}
+
+pub(crate) const CAPTURE_V1: i64 = 1;
+pub(crate) const MATE_VERSION: i64 = 1;
+
+pub(crate) struct VersionedCapture<'a> {
+    pub version: i64,
+    pub finding: &'a CaptureFinding,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct LineFinding {
+    pub ply: usize,
+    pub position: String,
+    pub fen: String,
+    pub played: String,
+    pub roots: Vec<line_tactics::Root>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -56,7 +77,9 @@ pub enum AuthoredReply {
     Expected { uci: String, version: String },
 }
 
-pub const REPERTOIRE_VERSION: i64 = 2;
+const REPERTOIRE_V1: i64 = 1;
+pub(crate) const REPERTOIRE_V2: i64 = 2;
+pub const REPERTOIRE_VERSION: i64 = REPERTOIRE_V2;
 
 #[derive(Serialize, Deserialize)]
 pub struct RepertoireDecision {
@@ -104,42 +127,108 @@ pub enum Detector {
     Capture,
     Fork,
     Mate,
+    Line(Family),
 }
 
-pub type TacticProgram = fn(&Decision, Instant) -> Result<Vec<Observation>>;
+type Emit<'a> = &'a mut dyn FnMut(Observation) -> Result<()>;
+pub(crate) type TacticProgram = fn(&[Decision], Instant, Emit<'_>) -> Result<()>;
+
+pub(crate) struct TacticDetector {
+    pub detector: Detector,
+    pub key: &'static str,
+    pub operations: [&'static str; 2],
+    pub programs: &'static [(i64, TacticProgram)],
+}
+
+impl TacticDetector {
+    pub fn operation(&self, archive: bool) -> &'static str {
+        self.operations[usize::from(archive)]
+    }
+}
+
+pub(crate) const TACTIC_DETECTORS: &[TacticDetector] = &[
+    TacticDetector {
+        detector: Detector::Capture,
+        key: "capture",
+        operations: ["capture_new", "capture_all"],
+        programs: &[(CAPTURE_V1, scan_captures)],
+    },
+    TacticDetector {
+        detector: Detector::Fork,
+        key: "fork",
+        operations: ["fork_new", "fork_all"],
+        programs: &[(1, scan_forks)],
+    },
+    TacticDetector {
+        detector: Detector::Mate,
+        key: "mate",
+        operations: ["mate_new", "mate_all"],
+        programs: &[(MATE_VERSION, scan_mates)],
+    },
+    TacticDetector {
+        detector: Detector::Line(Family::Skewer),
+        key: "skewer",
+        operations: ["skewer_new", "skewer_all"],
+        programs: &[(1, |decisions, deadline, emit| {
+            scan_lines(decisions, Family::Skewer, deadline, emit)
+        })],
+    },
+    TacticDetector {
+        detector: Detector::Line(Family::Pin),
+        key: "pin",
+        operations: ["pin_new", "pin_all"],
+        programs: &[(1, |decisions, deadline, emit| {
+            scan_lines(decisions, Family::Pin, deadline, emit)
+        })],
+    },
+    TacticDetector {
+        detector: Detector::Line(Family::Discovery),
+        key: "discovery",
+        operations: ["discovery_new", "discovery_all"],
+        programs: &[(1, |decisions, deadline, emit| {
+            scan_lines(decisions, Family::Discovery, deadline, emit)
+        })],
+    },
+];
 
 pub fn tactic_program(detector: Detector, version: i64) -> Result<TacticProgram> {
-    match (detector, version) {
-        (Detector::Capture, 1) => Ok(|decision, _| {
-            Ok(capture(decision)
-                .map(Observation::Capture)
-                .into_iter()
-                .collect())
-        }),
-        (Detector::Fork, 1) => Ok(forks),
-        _ => anyhow::bail!("unsupported tactic detector version"),
-    }
+    detector
+        .tactic()
+        .and_then(|registered| registered.programs.iter().find(|(revision, _)| *revision == version))
+        .map(|(_, scan)| *scan)
+        .ok_or_else(|| anyhow::anyhow!("unsupported tactic detector version"))
 }
 
 impl Detector {
+    pub(crate) fn tactic(self) -> Option<&'static TacticDetector> {
+        TACTIC_DETECTORS.iter().find(|item| item.detector == self)
+    }
+
     pub fn current_version(self) -> i64 {
         match self {
             Self::Repertoire => REPERTOIRE_VERSION,
-            Self::Capture | Self::Fork | Self::Mate => 1,
+            other => other.tactic().expect("registered tactic detector").programs[0].0,
         }
     }
 
-    pub fn accepts(self, observation: &Observation) -> bool {
-        matches!(
-            (self, observation),
-            (Self::Repertoire, Observation::Repertoire { .. })
-                | (Self::Capture, Observation::Capture(_))
+    pub fn accepts(self, version: i64, observation: &Observation) -> bool {
+        if self == Self::Repertoire {
+            // The sealed mismatch codec outlives selection of the comparator
+            // for new work. Both revisions use the same observation shape.
+            return matches!(version, REPERTOIRE_V1 | REPERTOIRE_V2)
+                && matches!(observation, Observation::Repertoire { .. });
+        }
+        tactic_program(self, version).is_ok()
+            && match (self, observation) {
+                (Self::Capture, Observation::Capture(_))
                 | (Self::Fork, Observation::Fork { .. })
-                | (
-                    Self::Mate,
-                    Observation::Mate(_) | Observation::NoShortMate { .. }
-                )
-        )
+                | (Self::Mate, Observation::Mate(_) | Observation::NoShortMate { .. }) => true,
+                (Self::Line(family), Observation::Material(finding)) => {
+                    !finding.roots.is_empty()
+                        && finding.roots.iter().all(|root| root.kind.family() == family)
+                }
+                _ => false,
+            }
     }
 }
 
@@ -227,46 +316,78 @@ pub fn capture(decision: &Decision) -> Option<CaptureFinding> {
     })
 }
 
-fn forks(decision: &Decision, deadline: Instant) -> Result<Vec<Observation>> {
-    let mut findings = Vec::new();
-    let roots = chess::forks::roots(&decision.board, deadline)?;
-    if !roots.is_empty() {
-        findings.push(Observation::Fork {
+fn for_positions(
+    decisions: &[Decision],
+    deadline: Instant,
+    emit: Emit<'_>,
+    mut find: impl FnMut(&Decision) -> Result<Option<Observation>>,
+) -> Result<()> {
+    for decision in decisions {
+        ensure!(Instant::now() < deadline, "Games turn timed out.");
+        if let Some(finding) = find(decision)? {
+            emit(finding)?;
+        }
+    }
+    Ok(())
+}
+
+fn scan_captures(decisions: &[Decision], deadline: Instant, emit: Emit<'_>) -> Result<()> {
+    for_positions(decisions, deadline, emit, |decision| {
+        Ok(capture(decision).map(Observation::Capture))
+    })
+}
+
+fn scan_forks(decisions: &[Decision], deadline: Instant, emit: Emit<'_>) -> Result<()> {
+    for_positions(decisions, deadline, emit, |decision| {
+        let roots = chess::forks::roots(&decision.board, deadline)?;
+        Ok((!roots.is_empty()).then(|| Observation::Fork {
             ply: decision.ply,
             position: decision.position.clone(),
             fen: chess::fen(&decision.board),
             played: decision.uci.clone(),
             roots,
-        });
-    }
-    Ok(findings)
+        }))
+    })
 }
 
-pub(crate) fn scan_mates(decisions: &[Decision], deadline: Instant) -> Result<Vec<Observation>> {
+fn scan_lines(decisions: &[Decision], family: Family, deadline: Instant, emit: Emit<'_>) -> Result<()> {
+    for_positions(decisions, deadline, emit, |decision| {
+        let roots = line_tactics::roots(&decision.board, family, deadline)?;
+        Ok((!roots.is_empty()).then(|| Observation::Material(LineFinding {
+            ply: decision.ply,
+            position: decision.position.clone(),
+            fen: chess::fen(&decision.board),
+            played: decision.uci.clone(),
+            roots,
+        })))
+    })
+}
+
+fn scan_mates(decisions: &[Decision], deadline: Instant, emit: Emit<'_>) -> Result<()> {
     let mut covered = false;
-    let mut findings = Vec::new();
     for decision in decisions {
+        ensure!(Instant::now() < deadline, "Games turn timed out.");
         match chess::mates::prove(&decision.board, deadline)? {
             Some(proof) => {
                 let missed = !proof.accepts(&decision.uci);
-                findings.push(Observation::Mate(MateFinding {
+                emit(Observation::Mate(MateFinding {
                     ply: decision.ply,
                     position: decision.position.clone(),
                     fen: chess::fen(&decision.board),
                     played: decision.uci.clone(),
                     proof,
                     covered,
-                }));
+                }))?;
                 covered |= missed;
             }
             None => {
                 covered = false;
-                findings.push(Observation::NoShortMate {
+                emit(Observation::NoShortMate {
                     ply: decision.ply,
                     capture: None,
-                });
+                })?;
             }
         }
     }
-    Ok(findings)
+    Ok(())
 }

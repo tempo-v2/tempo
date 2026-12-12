@@ -1,6 +1,7 @@
 //! Immutable feedback published with a qualified game tactic.
 use crate::tactic_qualification::{Evidence, Root, Score};
 use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::{Position, Square};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
@@ -9,6 +10,7 @@ pub(crate) struct View {
     depth: u8,
     best: String,
     targets: Vec<String>,
+    arrows: Vec<[String; 2]>,
     best_score: Score,
     game: Root,
     tried: Option<Root>,
@@ -28,23 +30,91 @@ pub(crate) fn publish(
     evidence: &Evidence,
     targets: &[String],
 ) -> Result<()> {
+    insert(
+        db, card, fen, best, version, played, evidence, targets, None,
+    )
+}
+
+pub(crate) fn publish_with_arrows(
+    db: &Connection,
+    card: &str,
+    fen: &str,
+    best: &str,
+    version: &str,
+    played: &str,
+    evidence: &Evidence,
+    arrows: &[[String; 2]],
+) -> Result<()> {
+    ensure!(arrows.len() <= 2, "Too many tactic arrows");
+    if !arrows.is_empty() {
+        let mut position = crate::chess::position(fen)?;
+        let color = position.turn();
+        let root = crate::chess::parse_move(&position, best)?;
+        position.play_unchecked(root);
+        let board = position.board();
+        for (i, arrow @ [from, to]) in arrows.iter().enumerate() {
+            let from = Square::from_ascii(from.as_bytes())?;
+            let to = Square::from_ascii(to.as_bytes())?;
+            ensure!(
+                !arrows[..i].contains(arrow)
+                    && board.color_at(to) == Some(!color)
+                    && board.attacks_to(to, color, board.occupied()).contains(from),
+                "Invalid tactic arrow"
+            );
+        }
+    }
+    insert(
+        db,
+        card,
+        fen,
+        best,
+        version,
+        played,
+        evidence,
+        &[],
+        Some(arrows),
+    )
+}
+
+fn insert(
+    db: &Connection,
+    card: &str,
+    fen: &str,
+    best: &str,
+    version: &str,
+    played: &str,
+    evidence: &Evidence,
+    targets: &[String],
+    arrows: Option<&[[String; 2]]>,
+) -> Result<()> {
     let Evidence::Evaluated { depth, lines, .. } = evidence else {
         anyhow::bail!("Missing evaluated tactic scores");
     };
     ensure!(lines.first().is_some_and(|root| root.first_move == best) && played != best);
-    db.execute(
-        "INSERT INTO game_tactic_feedback VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-        params![
-            card,
-            fen,
-            best,
-            version,
-            played,
-            depth,
-            serde_json::to_string(lines)?,
-            serde_json::to_string(targets)?
-        ],
-    )?;
+    let scores = serde_json::to_string(lines)?;
+    if let Some(arrows) = arrows {
+        db.execute(
+            "INSERT INTO game_tactic_feedback (card,fen,best,version,played,depth,scores,targets,arrows)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,'[]',?8)",
+            params![card, fen, best, version, played, depth, scores, serde_json::to_string(arrows)?],
+        )?;
+    } else {
+        // Schema 62 publication also uses this encoding during stopped migration.
+        db.execute(
+            "INSERT INTO game_tactic_feedback (card,fen,best,version,played,depth,scores,targets)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                card,
+                fen,
+                best,
+                version,
+                played,
+                depth,
+                scores,
+                serde_json::to_string(targets)?
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -58,7 +128,7 @@ pub(crate) fn read(
 ) -> Result<Option<View>> {
     let saved = db
         .query_row(
-            "SELECT played,depth,scores,targets FROM game_tactic_feedback
+            "SELECT played,depth,scores,targets,arrows FROM game_tactic_feedback
          WHERE card=?1 AND fen=?2 AND best=?3 AND version=?4",
             params![card, fen, best, version],
             |row| {
@@ -67,11 +137,12 @@ pub(crate) fn read(
                     row.get::<_, u8>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             },
         )
         .optional()?;
-    let Some((played, depth, scores, targets)) = saved else {
+    let Some((played, depth, scores, targets, arrows)) = saved else {
         return Ok(None);
     };
     let lines: Vec<Root> = serde_json::from_str(&scores)?;
@@ -90,8 +161,35 @@ pub(crate) fn read(
         }
     }
     let game = game.ok_or_else(|| anyhow::anyhow!("Missing played tactic score"))?;
-    use pgn_reader::shakmaty::Position;
-    let color = crate::chess::position(fen)?.turn();
+    let position = crate::chess::position(fen)?;
+    let color = position.turn();
+    let (targets, arrows) = if attempted.is_some() {
+        let targets: Vec<String> = serde_json::from_str(&targets)?;
+        let arrows: Vec<[String; 2]> = if let Some(arrows) = arrows {
+            serde_json::from_str(&arrows)?
+        } else if targets.is_empty() {
+            Vec::new()
+        } else {
+            let root = crate::chess::parse_move(&position, &best.first_move)?;
+            let origin = root.to().to_string();
+            targets
+                .iter()
+                .map(|target| [origin.clone(), target.clone()])
+                .collect()
+        };
+        ensure!(
+            arrows.len() <= 2
+                && (arrows.len() < 2 || arrows[0] != arrows[1])
+                && arrows
+                    .iter()
+                    .flatten()
+                    .all(|square| Square::from_ascii(square.as_bytes()).is_ok()),
+            "Invalid saved tactic arrows"
+        );
+        (targets, arrows)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let glyphs = |score| crate::move_glyphs::comparison_glyphs(color, best.score, score);
     let game_glyphs = glyphs(game.score);
     let tried_glyphs = tried
@@ -104,13 +202,58 @@ pub(crate) fn read(
         submitted_is_game: attempted == Some(played.as_str()),
         depth,
         best: best.first_move,
-        targets: if attempted.is_some() {
-            serde_json::from_str(&targets)?
-        } else {
-            Vec::new()
-        },
+        targets,
+        arrows,
         best_score: best.score,
         game,
         tried,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn saves_only_attacks_from_the_specified_origin() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("game_tactic_feedback.sql"))?;
+        db.execute_batch(include_str!("game_tactic_feedback_arrows.sql"))?;
+        let fen = "k7/8/8/3p4/8/8/N7/R6K w - - 0 1";
+        let root = "a2c3";
+        let played = "h1g1";
+        let evidence = Evidence::Evaluated {
+            depth: 10,
+            engine: "test".into(),
+            lines: vec![
+                Root {
+                    first_move: root.into(),
+                    score: Score::Centipawns { white: 300 },
+                },
+                Root {
+                    first_move: played.into(),
+                    score: Score::Centipawns { white: 0 },
+                },
+            ],
+        };
+        let save = |arrows: &[[String; 2]]| {
+            publish_with_arrows(&db, "card", fen, root, "version", played, &evidence, arrows)
+        };
+        assert!(save(&[["c3".into(), "a8".into()]]).is_err());
+        assert_eq!(db.total_changes(), 0);
+        let arrows = [["a1".into(), "a8".into()], ["c3".into(), "d5".into()]];
+        assert_eq!(serde_json::to_vec(&arrows)?.len(), 25);
+        save(&arrows)?;
+        let feedback = |attempted| -> Result<_> {
+            Ok(serde_json::to_value(read(
+                &db, "card", fen, root, "version", attempted,
+            )?)?)
+        };
+        let missed = feedback(Some(played))?;
+        assert_eq!(missed["arrows"], json!(arrows));
+        assert_eq!(missed["targets"], json!([]));
+        assert_eq!(feedback(None)?["arrows"], json!([]));
+        Ok(())
+    }
 }

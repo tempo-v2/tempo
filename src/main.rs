@@ -51,6 +51,8 @@ mod opening_study_branches;
 mod study_marks;
 use opening_study as opening_session;
 mod game_tactic_feedback;
+#[cfg(test)]
+mod game_tactic_integration;
 mod move_glyph_batch;
 mod move_glyphs;
 mod opening_miss;

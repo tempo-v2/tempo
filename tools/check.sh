@@ -102,6 +102,16 @@ case "${1:-develop}" in
     check_boundary chess::mates::tests::shortest_distance_and_all_roots_are_proved
     check_boundary game_pipeline::tests::mates_from_real_import_deduplicate_and_issue_every_shortest_branch
     check_boundary game_pipeline::tests::retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two
+    check_boundary game_pipeline::tests::sealed_fork_resumes_with_its_saved_revision
+    check_boundary game_pipeline::tests::a_substituted_detector_uses_the_same_seal_and_material_intake
+    check_boundary game_tactic_integration::imported_line_motifs_publish_and_issue_through_real_workers
+    check_boundary capture_publication::line_qualification::tests::qualified_fork_replaces_only_the_current_motif_in_either_order
+    check_boundary capture_publication::line_qualification::tests::line_finding_intake_preserves_distinct_revisions_and_exact_replay
+    check_boundary capture_publication::line_qualification::tests::qualification_retains_incidental_alignment_without_publishing_a_pin
+    check_boundary capture_publication::line_qualification::tests::qualification_publishes_discovered_check_that_denies_interposition
+    check_boundary tactic_worker_socket::tests::duplicate_game_line_verdict_settles_without_queue_reads
+    check_boundary chess::line_tactics::tests::discovered_check_denies_interposition_on_the_movers_threat_ray
+    check_boundary game_tactic_feedback::tests::saves_only_attacks_from_the_specified_origin
     check_boundary capture_publication::tests::immediate_mate_blocks_material_without_waiting_for_the_mate_job
     check_boundary capture_publication::tests::missed_queen_capture_issues_one_card_with_both_safe_answers
     check_boundary capture_publication::tests::material_audit_uses_committed_capture_answers_and_does_not_requalify_legacy_scores
@@ -257,7 +267,16 @@ case "${1:-develop}" in
     check_boundary jobs::tests::sqlite_busy_and_locked_feedback_claims_requeue_the_same_checkpoint
     check_boundary jobs::tests::provider_capacity_precedes_download_and_manual_pressure_cannot_take_worker_slot
     check_boundary uploads::tests::failed_accepted_uploads_stay_charged_and_replay_when_manual_intake_is_full
-    check_boundary game_pipeline::tests::game_acceptance_defers_detector_until_a_failed_lease_is_recovered
+    check_boundary game_pipeline::tests::failed_sealed_detector_preserves_retry_and_admits_siblings
+    check_boundary uploads::tests::failed_unsealed_detector_releases_capacity_and_retries_through_admission
+    check_boundary game_pipeline::tests::schema_88_failed_detector_recovers_the_exact_remaining_sealed_bytes
+    check_boundary jobs::tests::retained_v1_comparison_retry_applies_only_the_saved_mismatch_suffix
+    check_boundary jobs::tests::retained_v2_mismatch_seal_keeps_drill_projection
+    check_boundary jobs::tests::accepted_archive_scan_keeps_its_detectors_through_schema_89_cutover
+    check_boundary job_store::tests::legacy_unscanned_games_migrate_and_resume_through_the_current_worker
+    check_boundary job_store::tests::queued_turns_migrate_and_rotate_in_durable_order
+    check_boundary jobs::tests::archive_rotates_detector_capacity_after_each_game
+    check_boundary book_recovery_tests::games_checkpoints_a_held_provider_after_the_launcher_runtime_stops
     check_boundary game_pipeline::tests::archive_upload_rolls_back_game_and_job_fanout_when_checkpoint_fails
     check_boundary game_pipeline::tests::pipeline_composition_uses_only_transaction_controls_and_owned_operations
     check_boundary jobs::reads::tests::worker_read_adapter_only_uses_owner_sql_capabilities
@@ -273,6 +292,7 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::archive_parent_retries_admitted_lane_and_waits_for_deferred_siblings
     check_boundary game_feedback::tests::damaged_partial_comparison_retries_a_fresh_generation_after_reopen
     check_boundary game_feedback::tests::bounded_apply_restarts_without_publishing_a_partial_report
+    check_boundary game_feedback::tests::retained_v2_report_applies_its_saved_codec_and_drill_projection
     check_boundary uploads::tests::output_resume_preserves_live_prefix_and_recovers_complete_without_source
     check_boundary db::tests::schema_86_adds_priority_gaps_without_refencing_study_or_reconverting_games
     check_boundary game_payload_migration::tests::legacy_provider_without_spool_keeps_exact_capacity_across_windows

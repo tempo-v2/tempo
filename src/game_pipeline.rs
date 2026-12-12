@@ -67,40 +67,42 @@ pub fn start_scan(db: &mut Connection, job: i64, cursor: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn prepare_capture(
+pub(crate) const DETECTOR_RECORD_BYTES: usize = 64 * 1024;
+
+pub(crate) fn prepare_tactics(
     db: &Connection,
     game: &str,
-    capture: TacticProgram,
+    detector: Detector,
+    version: i64,
     deadline: Instant,
 ) -> Result<Vec<u8>> {
-    let (mainline, learner) = games::book_game(db, game)?;
-    let mut bytes = Vec::new();
-    for decision in scanner::decisions(&mainline, learner)? {
-        ensure!(Instant::now() < deadline, "Games turn timed out.");
-        for finding in capture(&decision, deadline)? {
-            let encoded = serde_json::to_vec(&finding)?;
-            ensure!(
-                bytes.len() + encoded.len() < 32 * 1024 * 1024,
-                "detector output exceeds 32 MiB"
-            );
-            bytes.extend_from_slice(&encoded);
-            bytes.push(b'\n');
-        }
-    }
-    Ok(bytes)
+    let scan = scanner::tactic_program(detector, version)?;
+    collect_tactics(db, game, detector, scan, deadline)
 }
 
-pub(crate) fn prepare_mates(db: &Connection, game: &str, deadline: Instant) -> Result<Vec<u8>> {
+fn collect_tactics(
+    db: &Connection,
+    game: &str,
+    detector: Detector,
+    scan: TacticProgram,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    ensure!(Instant::now() < deadline, "Games turn timed out.");
     let (mainline, learner) = games::book_game(db, game)?;
-    let audit = game_mates::audit_plies(db, game)?;
+    // The v1 mate format can settle a retained material audit. The
+    // application supplies only the addressed audit facts to its intake.
+    let audit = if detector == Detector::Mate {
+        game_mates::audit_plies(db, game)?
+    } else {
+        Default::default()
+    };
     let decisions = scanner::decisions(&mainline, learner)?;
-    let findings = scanner::scan_mates(&decisions, deadline)?;
     let mut bytes = Vec::new();
-    for mut finding in findings {
+    scan(&decisions, deadline, &mut |mut finding| {
         ensure!(Instant::now() < deadline, "Games turn timed out.");
         if let Observation::NoShortMate { ply, capture } = &mut finding {
             let Some(&retained_fork) = audit.get(ply) else {
-                continue;
+                return Ok(());
             };
             if retained_fork {
                 let index = decisions
@@ -110,13 +112,16 @@ pub(crate) fn prepare_mates(db: &Connection, game: &str, deadline: Instant) -> R
                 ensure!(Instant::now() < deadline, "Games turn timed out.");
             }
         }
-        serde_json::to_writer(&mut bytes, &finding)?;
-        bytes.push(b'\n');
+        let encoded = serde_json::to_vec(&finding)?;
+        ensure!(encoded.len() < DETECTOR_RECORD_BYTES, "detector record exceeds 64 KiB");
         ensure!(
-            bytes.len() <= 32 * 1024 * 1024,
+            bytes.len() + encoded.len() < crate::game_payload_store::Kind::Detector.limit(),
             "detector output exceeds 32 MiB"
         );
-    }
+        bytes.extend_from_slice(&encoded);
+        bytes.push(b'\n');
+        Ok(())
+    })?;
     Ok(bytes)
 }
 
@@ -193,15 +198,11 @@ pub(crate) fn apply_detector_in(
     let mut found = 0;
     for observation in &batch.findings {
         ensure!(
-            batch.detector.accepts(observation),
+            batch.detector.accepts(batch.version, observation),
             "unexpected detector observation"
         );
         match observation {
             Observation::Mate(finding) => {
-                ensure!(
-                    batch.version == Detector::Mate.current_version(),
-                    "unsupported mate finding"
-                );
                 found += game_mates::publish(tx, &batch.game, finding)?;
                 crate::capture_publication::settle_fork_mate_prerequisite(
                     tx,
@@ -211,15 +212,15 @@ pub(crate) fn apply_detector_in(
                 )?;
             }
             Observation::NoShortMate { ply, capture } => {
-                ensure!(
-                    batch.version == Detector::Mate.current_version(),
-                    "unsupported mate audit"
-                );
                 crate::capture_publication::finish_material_audit(
                     tx,
                     &batch.game,
                     *ply,
-                    capture.as_ref(),
+                    capture.as_ref().map(|finding| scanner::VersionedCapture {
+                        // The v1 mate seal embeds a v1 capture observation.
+                        version: scanner::CAPTURE_V1,
+                        finding,
+                    }),
                 )?;
             }
             Observation::Repertoire {
@@ -265,6 +266,12 @@ pub(crate) fn apply_detector_in(
             }
             Observation::Capture(capture) => {
                 found += games::record_capture(tx, &batch.game, batch.version, capture)?;
+            }
+            Observation::Material(finding) => {
+                let detector = batch.detector.tactic().expect("validated material detector");
+                found += capture_publication::record_line(
+                    tx, detector.key, batch.version, &batch.game, finding,
+                )?;
             }
         }
     }
@@ -393,15 +400,16 @@ pub(crate) mod tests {
         job_store::complete(&mut db, feeder.id, "archive", "", None)?;
         let lane = job_store::next(&mut db, None, true)?.unwrap();
         assert_eq!(lane.operation, "capture_all");
-        assert!(job_store::next(&mut db, Some(&job_store::FailedTurn {
+        let sibling = job_store::next(&mut db, Some(&job_store::FailedTurn {
             job_id: lane.id, message: "retry this detector".into(),
-        }), true)?.is_none());
+        }), true)?.unwrap();
+        assert_eq!(sibling.operation, "fork_all");
         assert_eq!(job_store::views(&db)?[0].status, "failed");
         job_store::retry(&mut db, parent)?;
         assert_eq!(job_store::views(&db)?[0].status, "running");
-        assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, lane.id);
-        job_store::complete(&mut db, lane.id, "archive", "", None)?;
-        for operation in ["fork_all", "mate_all"] {
+        assert!(job_store::next(&mut db, None, true)?.is_none());
+        job_store::complete(&mut db, sibling.id, "archive", "", None)?;
+        for operation in ["mate_all", "skewer_all", "pin_all", "discovery_all", "capture_all"] {
             assert_eq!(job_store::views(&db)?[0].status, "running");
             let sibling = job_store::next(&mut db, None, true)?.unwrap();
             assert_eq!(sibling.operation, operation);
@@ -413,86 +421,226 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn game_acceptance_defers_detector_until_a_failed_lease_is_recovered() -> Result<()> {
+    fn failed_sealed_detector_preserves_retry_and_admits_siblings() -> Result<()> {
         use crate::game_payload_store::{self, Kind};
+        use std::io::Read;
+
         let directory = tempfile::tempdir()?;
-        let mut db = crate::db::Database::init(&directory.path().join("deferred.sqlite3"))?;
+        let path = directory.path().join("failed-seal.sqlite3");
+        let mut db = crate::db::Database::init(&path)?;
         db.execute(
             "INSERT INTO jobs(provider,username,operation,status)
-             VALUES ('archive','','capture_new','running')", [],
-        )?;
-        let blocked = db.last_insert_rowid();
-        assert!(game_payload_store::admit_output(&db, blocked, "detector")?);
-        game_payload_store::reserve_output(&db, blocked, "retained", "game", Kind::Detector, 1)?;
-        game_payload_store::append(&mut db, "retained", 0, b"x")?;
-        db.execute("UPDATE jobs SET game_payload_id='retained' WHERE id=?1", [blocked])?;
-        assert!(job_store::next(&mut db, Some(&job_store::FailedTurn {
-            job_id: blocked, message: "stored detector failure".into(),
-        }), true)?.is_none());
-
-        db.execute(
-            "INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','running')",
+             VALUES ('pgn','Learner','upload','running')",
             [],
         )?;
         let import = db.last_insert_rowid();
-        let text = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
-        let archived = games::archive_game(chess::parse_pgn(text, false, 1)?.remove(0)?, "Learner")?;
-        archive_upload(&mut db, &archived, import, text.len() as u64)?;
-        let (child, state): (i64, String) = db.query_row(
-            "SELECT id,deferred_intake FROM jobs WHERE parent_id=?1 AND operation='capture_new'",
-            [import], |row| Ok((row.get(0)?,row.get(1)?)),
-        )?;
-        assert_eq!(state, "detector");
-        assert!(job_store::views(&db)?.iter().all(|view| view.id != child));
-        assert_eq!(db.query_row("SELECT count(*) FROM games", [], |row| row.get::<_, usize>(0))?, 1);
-        let lead = job_store::next(&mut db, None, true)?.unwrap();
-        assert_eq!(lead.operation, "compare_new");
-        job_store::complete(&mut db, lead.id, "archive", "", None)?;
-
-        let choose_import = |db: &mut Connection| -> Result<()> {
-            let saved = job_store::next(db, None, true)?.unwrap();
-            ensure!(saved.id == import, "worker took an unreserved detector ahead of the import");
-            Ok(())
-        };
-        // Recreate the pre-reservation dispatch state in the real worker
-        // selector. The older child immediately comes ahead of the import.
-        db.execute("UPDATE jobs SET deferred_intake=NULL,intake_visible=1 WHERE id=?1", [child])?;
-        assert_eq!(
-            choose_import(&mut db).unwrap_err().to_string(),
-            "worker took an unreserved detector ahead of the import"
-        );
-        assert_eq!(db.execute(
-            "UPDATE jobs SET status='queued',deferred_intake='detector',intake_visible=0
-             WHERE id=?1 AND status='running'",
-            [child],
-        )?, 1);
-        choose_import(&mut db)?;
+        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
+        let archived = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        let game = archived.game.id.clone();
+        archive_upload(&mut db, &archived, import, pgn.len() as u64)?;
         job_store::complete(&mut db, import, "pgn", "Learner", None)?;
-        assert!(job_store::next(&mut db, None, true)?.is_none());
+        let comparison = job_store::next(&mut db, None, true)?.unwrap();
+        assert_eq!(comparison.operation, "compare_new");
+        job_store::complete(&mut db, comparison.id, "archive", "", None)?;
 
-        job_store::retry(&mut db, blocked)?;
-        let retry = job_store::next(&mut db, None, true)?.unwrap();
-        assert_eq!(retry.id, blocked);
-        assert_eq!(game_payload_store::read_chunk(&db, "retained", 0)?, b"x");
-        job_store::complete(&mut db, blocked, "archive", "", None)?;
-        assert!(job_store::next(&mut db, None, true)?.is_none());
+        let producer = job_store::next(&mut db, None, true)?.unwrap();
+        assert_eq!(producer.operation, "capture_new");
+        let detector = producer.id;
+        let deadline = || Instant::now() + std::time::Duration::from_secs(5);
+        let bytes = prepare_tactics(
+            &db, &game, Detector::Capture, scanner::CAPTURE_V1, deadline(),
+        )?;
+        assert!(!bytes.is_empty());
+        let file = "retained";
+        game_payload_store::reserve_output(&db, detector, file, &game, Kind::Detector, bytes.len())?;
+        game_payload_store::append(&mut db, file, 0, &bytes)?;
+        seal_detector(&mut db, detector, &game, file)?;
+        assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, detector);
+        let decode = |bytes: &[u8]| {
+            serde_json::Deserializer::from_slice(bytes)
+                .into_iter::<Observation>()
+                .collect::<std::result::Result<_, _>>()
+        };
+        let mut batch = DetectorBatch {
+            job: detector,
+            detector: Detector::Capture,
+            version: scanner::CAPTURE_V1,
+            game: game.clone(),
+            file: Some(file.into()),
+            before: 0,
+            after: bytes.len() as u64,
+            findings: decode(&bytes)?,
+            prefixes: Default::default(),
+            finished: true,
+            cursor: None,
+        };
+        db.execute_batch(
+            "CREATE TEMP TRIGGER reject_sealed_capture BEFORE INSERT ON missed_captures
+             BEGIN SELECT RAISE(ABORT, 'sealed capture fixture'); END;",
+        )?;
+        let error = apply_detector(&mut db, &batch).unwrap_err();
+        assert!(error.to_string().contains("sealed capture fixture"));
+        let failed = job_store::FailedTurn {
+            job_id: detector, message: error.to_string(),
+        };
+        let select_sibling = |db: &mut Connection| {
+            job_store::next(db, Some(&failed), true)?
+                .ok_or_else(|| anyhow::anyhow!("sealed failure stopped a sibling detector"))
+        };
+        // Restore the old exclusive lease while the sealed retry stays failed.
+        db.execute_batch(
+            "CREATE TEMP TRIGGER keep_failed_seal_in_active_slot
+             BEFORE UPDATE OF parked_detector ON main.game_output_lease
+             BEGIN SELECT RAISE(IGNORE); END;",
+        )?;
+        assert_eq!(
+            select_sibling(&mut db).err().unwrap().to_string(),
+            "sealed failure stopped a sibling detector"
+        );
+        assert!(game_payload_store::output_held(&db, detector)?);
+        assert!(!game_payload_store::output_parked(&db, detector)?);
+        db.execute_batch("DROP TRIGGER keep_failed_seal_in_active_slot;")?;
+        db.execute("UPDATE jobs SET status='running' WHERE id=?1", [detector])?;
+        let sibling = select_sibling(&mut db)?;
+        assert_eq!(sibling.operation, "fork_new");
+        assert!(game_payload_store::output_parked(&db, detector)?);
+        assert_eq!(game_payload_store::read_chunk(&db, file, 0)?, bytes);
+
+        // A parked result never debits manual admission or creates a second producer.
+        for (id, mib) in [("manual-a", 64), ("manual-b", 64), ("manual-c", 63)] {
+            game_payload_store::reserve(&db, id, Kind::Pgn, mib * 1024 * 1024, i64::MAX)?;
+        }
+        assert!(game_payload_store::reserve(&db, "manual-extra", Kind::Pgn, 1, i64::MAX)
+            .expect_err("manual staging quota").is::<game_payload_store::Unavailable>());
+        assert!(!game_payload_store::output_available(&db, "detector")?);
+        assert!(!game_payload_store::detector_recovery_available(&db, "capture")?);
+        assert!(game_payload_store::detector_recovery_available(&db, "fork")?);
+        assert_eq!(
+            db.query_row("SELECT parked_files,parked_bytes,detector_files FROM game_payload_quota",
+                [], |row| Ok((row.get::<_, usize>(0)?,row.get::<_, usize>(1)?,row.get::<_, usize>(2)?)))?,
+            (1, bytes.len(), 0)
+        );
+
+        let another = pgn.replace("1. Ke2", "1. Kd2");
+        let another = games::archive_game(chess::parse_pgn(&another, false, 1)?.remove(0)?, "Learner")?;
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status)
+             VALUES ('pgn','Learner','upload','running')",
+            [],
+        )?;
+        let another_import = db.last_insert_rowid();
+        archive_upload(&mut db, &another, another_import, 10)?;
+        job_store::complete(&mut db, another_import, "pgn", "Learner", None)?;
+        assert_eq!(db.query_row("SELECT count(*) FROM games", [], |row| row.get::<_, usize>(0))?, 2);
+        let comparison = job_store::next(&mut db, None, true)?.unwrap();
+        assert_eq!(comparison.operation, "compare_new");
+        job_store::complete(&mut db, comparison.id, "archive", "", None)?;
+
+        db.execute_batch("DROP TRIGGER reject_sealed_capture;")?;
+        job_store::retry(&mut db, detector)?;
+        drop(db);
+        let mut db = crate::db::Database::open(&path)?;
+        let (revision, sealed) = job_store::detector_checkpoint(&db, detector)?;
+        assert_eq!(revision, batch.version);
+        assert_eq!(sealed, Some((game, file.into())));
+        let mut retry = Vec::new();
+        game_payload_store::open(&db, file, deadline())?.read_to_end(&mut retry)?;
+        assert_eq!(retry, bytes);
+        batch.findings = decode(&retry)?;
+        assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, detector);
+        apply_detector(&mut db, &batch)?;
+        assert!(apply_detector(&mut db, &batch).is_err());
+        assert_eq!(db.query_row("SELECT count(*) FROM missed_captures", [], |row| row.get::<_, usize>(0))?, 1);
+        assert!(game_payload_store::output_parked(&db, detector)?);
         assert!(crate::uploads::reclaim_payload(&mut db, &[], 0)?);
-        let admitted = job_store::next(&mut db, None, true)?.unwrap();
-        assert_eq!(admitted.id, child);
-        assert!(job_store::views(&db)?.iter().any(|view| view.id == child));
-        game_payload_store::reserve_output(&db, child, "done-spool", "game", Kind::Detector, 1)?;
-        game_payload_store::append(&mut db, "done-spool", 0, b"x")?;
-        db.execute("UPDATE jobs SET game_payload_id='done-spool' WHERE id=?1", [child])?;
-        job_store::complete(&mut db, child, "archive", "", None)?;
-        db.execute("UPDATE jobs SET status='running' WHERE id=?1", [import])?;
-        let another = text.replace("e4 e5", "d4 d5");
-        let archived = games::archive_game(chess::parse_pgn(&another, false, 1)?.remove(0)?, "Learner")?;
-        archive_upload(&mut db, &archived, import, (text.len() + another.len()) as u64)?;
-        assert!(db.query_row(
-            "SELECT deferred_intake='detector' FROM jobs WHERE id=?1", [child], |row| row.get::<_, bool>(0),
-        )?);
-        let previous = job_store::views(&db)?.into_iter().find(|view| view.id == child).unwrap();
-        assert_eq!(previous.status, "done");
+        assert!(!game_payload_store::output_held(&db, detector)?);
+        assert_eq!(
+            db.query_row("SELECT parked_files,parked_bytes FROM game_payload_quota",
+                [], |row| Ok((row.get::<_, usize>(0)?,row.get::<_, usize>(1)?)))?,
+            (0, 0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn schema_88_failed_detector_recovers_the_exact_remaining_sealed_bytes() -> Result<()> {
+        use crate::{db::Database, game_payload_store::{self, Kind}};
+        use std::io::{Read, Seek, SeekFrom};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("retained-seal.sqlite3");
+        let mut db = Database::predecessor(&path, 88)?;
+        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 Kf7 2. Ke1 1/2-1/2";
+        let candidate = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        let Acceptance::Added(game) = games::accept_game(&db, &candidate)? else {
+            panic!("fixture game should be added")
+        };
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status)
+             VALUES ('archive','','capture_new','running')",
+            [],
+        )?;
+        let job = db.last_insert_rowid();
+        db.execute("INSERT INTO game_output_lease (job,kind) VALUES (?1,'detector')", [job])?;
+        let deadline = || Instant::now() + std::time::Duration::from_secs(5);
+        let bytes = prepare_tactics(
+            &db, &game, Detector::Capture, scanner::CAPTURE_V1, deadline(),
+        )?;
+        let cut = 1 + bytes.iter().position(|byte| *byte == b'\n').unwrap();
+        assert!(cut < bytes.len());
+        let file = "v88-capture";
+        game_payload_store::reserve_output(&db, job, file, &game, Kind::Detector, bytes.len())?;
+        game_payload_store::append(&mut db, file, 0, &bytes)?;
+        seal_detector(&mut db, job, &game, file)?;
+        let Observation::Capture(first) = serde_json::from_slice(&bytes[..cut])? else {
+            panic!("capture seal");
+        };
+        let tx = db.transaction()?;
+        games::record_capture(&tx, &game, scanner::CAPTURE_V1, &first)?;
+        tx.execute(
+            "UPDATE jobs SET status='failed',error='retained failure',window_offset=?2,found=1 WHERE id=?1",
+            params![job,cut],
+        )?;
+        tx.commit()?;
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        assert_eq!(job_store::recover_running(&mut db)?, 0);
+        assert!(game_payload_store::output_parked(&db, job)?);
+        assert!(game_payload_store::output_available(&db, "detector")?);
+        job_store::retry(&mut db, job)?;
+        let resumed = job_store::next(&mut db, None, true)?.unwrap();
+        assert_eq!((resumed.id, resumed.window_offset), (job, cut as u64));
+        let (revision, seal) = job_store::detector_checkpoint(&db, job)?;
+        assert_eq!(revision, scanner::CAPTURE_V1);
+        assert_eq!(seal, Some((game.clone(), file.into())));
+        let mut tail = Vec::new();
+        let mut input = game_payload_store::open(&db, file, deadline())?;
+        input.seek(SeekFrom::Start(resumed.window_offset))?;
+        input.read_to_end(&mut tail)?;
+        drop(input);
+        assert_eq!(tail, &bytes[cut..]);
+        let last = DetectorBatch {
+            job,
+            detector: Detector::Capture,
+            version: revision,
+            game,
+            file: Some(file.into()),
+            before: resumed.window_offset,
+            after: bytes.len() as u64,
+            findings: vec![serde_json::from_slice(&tail)?],
+            prefixes: Default::default(),
+            finished: true,
+            cursor: None,
+        };
+        apply_detector(&mut db, &last)?;
+        assert!(crate::uploads::reclaim_payload(&mut db, &[], 0)?);
+        assert!(!game_payload_store::output_held(&db, job)?);
+        assert_eq!(
+            db.query_row("SELECT found FROM jobs WHERE id=?1", [job], |row| row.get::<_, usize>(0))?,
+            2
+        );
         Ok(())
     }
 
@@ -524,8 +672,8 @@ pub(crate) mod tests {
              WHEN NEW.operation='upload'
                   AND NEW.added=1
                   AND (SELECT count(*) FROM games)=1
-                  AND (SELECT count(*) FROM jobs WHERE parent_id=NEW.id)=4
-                  AND (SELECT count(*) FROM job_games)=5
+                  AND (SELECT count(*) FROM jobs WHERE parent_id=NEW.id)=7
+                  AND (SELECT count(*) FROM job_games)=8
              BEGIN SELECT RAISE(ABORT, 'checkpoint fixture'); END;",
         )?;
         let offset = text.len() as u64;
@@ -537,7 +685,7 @@ pub(crate) mod tests {
 
         db.execute_batch("DROP TRIGGER reject_upload_checkpoint;")?;
         archive_upload(&mut db, &game, job, offset)?;
-        let accepted = (1, 5, 4, 1, 0, Some(offset.to_string()));
+        let accepted = (1, 8, 7, 1, 0, Some(offset.to_string()));
         assert_eq!(counts(&db)?, accepted);
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [job])?;
         archive_upload(&mut db, &game, job, offset)?;
@@ -595,15 +743,16 @@ pub(crate) mod tests {
 
     pub(crate) fn run_mate_scan(db: &mut Connection, game: &str, scan: i64) -> Result<()> {
         let deadline = crate::capture_publication::test_support::test_deadline();
-        let bytes = prepare_mates(db, game, deadline)?;
+        let bytes = prepare_tactics(db, game, Detector::Mate, scanner::MATE_VERSION, deadline)?;
         run_fixture_scan(db, game, scan, Detector::Mate, &bytes)
     }
 
     pub(crate) fn run_capture_scan(db: &mut Connection, game: &str) -> Result<()> {
-        let bytes = prepare_capture(
+        let bytes = prepare_tactics(
             db,
             game,
-            scanner::tactic_program(Detector::Capture, 1)?,
+            Detector::Capture,
+            scanner::CAPTURE_V1,
             crate::capture_publication::test_support::test_deadline(),
         )?;
         db.execute(
@@ -875,10 +1024,11 @@ pub(crate) mod tests {
             parent,
             job_store::scan_operation(Detector::Fork, archive),
         )?;
-        let bytes = prepare_capture(
+        let bytes = prepare_tactics(
             db,
             game,
-            scanner::tactic_program(Detector::Fork, 1)?,
+            Detector::Fork,
+            1,
             test_deadline(),
         )?;
         let findings = serde_json::Deserializer::from_slice(&bytes)
@@ -908,6 +1058,81 @@ pub(crate) mod tests {
     fn scan_forks(db: &mut Connection, game: &str, parent: i64, archive: bool) -> Result<()> {
         let batch = fork_batch(db, game, parent, archive)?;
         apply_detector(db, &batch)
+    }
+
+    #[test]
+    fn a_substituted_detector_uses_the_same_seal_and_material_intake() -> Result<()> {
+        use crate::chess::line_tactics::{Family, Kind, Root};
+
+        const FEN: &str = "4q3/8/8/4k3/8/8/8/R6K w - - 0 1";
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("detector.sqlite3"))?;
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')",
+            [],
+        )?;
+        let pgn = format!("[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{FEN}\"]\n\n1. Ra2 1/2-1/2");
+        let saved = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        archive_upload(&mut db, &saved, 1, 50)?;
+        let address = &saved.game.id;
+        let detector = Detector::Line(Family::Skewer);
+        let deadline = || Instant::now() + std::time::Duration::from_secs(5);
+        let empty: TacticProgram = |_, _, _| Ok(());
+        assert!(collect_tactics(&db, address, detector, empty, deadline())?.is_empty());
+        let alternate: TacticProgram = |decisions, _, emit| {
+            let decision = &decisions[0];
+            emit(Observation::Material(scanner::LineFinding {
+                ply: decision.ply,
+                position: decision.position.clone(),
+                fen: FEN.into(),
+                played: "a1a2".into(),
+                roots: vec![Root { movement: "a1e1".into(), kind: Kind::Skewer }],
+            }))
+        };
+        let output = collect_tactics(&db, address, detector, alternate, deadline())?;
+        let job = stage(&db, 1, job_store::scan_operation(detector, false))?;
+        run_fixture_scan(&mut db, address, job, detector, &output)?;
+        let work = capture_publication::next(&db, 0)?.expect("saved detector finding");
+        assert_eq!(work.game, *address);
+        assert_eq!(work.fen, FEN);
+        assert!(matches!(work.kind, crate::tactic_worker_protocol::FindingKind::Line(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_fork_resumes_with_its_saved_revision() -> Result<()> {
+        use std::io::Read;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("sealed-fork.sqlite3");
+        let mut db = crate::db::Database::init(&path)?;
+        db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')", [])?;
+        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"8/p7/8/1Nn2r2/8/5k2/8/6K1 w - - 0 1\"]\n\n1. Nc7 1/2-1/2";
+        let saved = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        archive_upload(&mut db, &saved, 1, 50)?;
+        let mut batch = fork_batch(&mut db, &saved.game.id, 1, false)?;
+        // A deployed revision can differ from the existing job and its seal.
+        db.execute("UPDATE jobs SET detector_version=1 WHERE id=?1", [batch.job])?;
+        drop(db);
+
+        let mut db = crate::db::Database::open(&path)?;
+        let (version, seal) = job_store::detector_checkpoint(&db, batch.job)?;
+        let (game, file) = seal.expect("retained seal");
+        assert_eq!(version, 1);
+        assert_eq!(game, batch.game);
+        let mut bytes = Vec::new();
+        crate::game_payload_store::open(&db, &file, Instant::now() + std::time::Duration::from_secs(5))?
+            .read_to_end(&mut bytes)?;
+        batch.findings = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<Observation>()
+            .collect::<std::result::Result<_, _>>()?;
+        batch.version = version;
+        apply_detector(&mut db, &batch)?;
+        let after = db.total_changes();
+        assert!(apply_detector(&mut db, &batch).is_err());
+        assert_eq!(db.total_changes(), after);
+        assert_eq!(db.query_row("SELECT detector_version FROM fork_findings", [], |row| row.get::<_, i64>(0))?, version);
+        Ok(())
     }
 
     #[test]
@@ -1223,6 +1448,8 @@ pub(crate) mod tests {
 
     #[test]
     fn final_capture_turn_counts_index_trigger_and_progress_writes_in_the_budget() -> Result<()> {
+        use crate::job_store::{Admission, NewJob, StartJob};
+
         let directory = tempfile::tempdir()?;
         let mut db = crate::db::Database::init(&directory.path().join("row-budget.sqlite3"))?;
         let game = games::archive_game(
@@ -1237,8 +1464,12 @@ pub(crate) mod tests {
         let Acceptance::Added(game) = games::accept_game(&db, &game)? else {
             panic!("new fixture game")
         };
-        db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('archive','','scan','running')", [])?;
-        let parent = db.last_insert_rowid();
+        let parent = job_store::start(
+            &mut db,
+            NewJob::Command(StartJob { provider: "archive".into(), operation: "scan".into() }),
+            &Admission::Enabled,
+        )?;
+        assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, parent);
         start_scan(&mut db, parent, "fixture-cursor")?;
         let comparison = stage(
             &db,
@@ -1302,10 +1533,11 @@ pub(crate) mod tests {
             job_store::pending_game(&db, scan)?.as_deref(),
             Some(game.game.id.as_str())
         );
-        let bytes = prepare_capture(
+        let bytes = prepare_tactics(
             &db,
             &game.game.id,
-            scanner::tactic_program(Detector::Capture, 1)?,
+            Detector::Capture,
+            scanner::CAPTURE_V1,
             Instant::now() + std::time::Duration::from_secs(5),
         )?;
         let findings = serde_json::Deserializer::from_slice(&bytes)
@@ -1344,18 +1576,21 @@ pub(crate) mod tests {
             })?;
         assert_eq!(catalog::tactics(&db, "")?.len(), 1);
 
-        // Substitute a detector using the same addressed game and persisted
-        // apply path. This version keeps a single candidate from the result.
-        let program: TacticProgram = |decision, _| {
-            let Some(mut finding) = scanner::capture(decision) else {
-                return Ok(Vec::new());
-            };
-            finding.captures.truncate(1);
-            Ok(vec![Observation::Capture(finding)])
+        // The same sealed path must reject evidence from an unregistered
+        // revision, including when its accepted job and checkpoint match.
+        let program: TacticProgram = |decisions, _, emit| {
+            for decision in decisions {
+                if let Some(mut finding) = scanner::capture(decision) {
+                    finding.captures.truncate(1);
+                    emit(Observation::Capture(finding))?;
+                }
+            }
+            Ok(())
         };
-        let replacement = prepare_capture(
+        let replacement = collect_tactics(
             &db,
             &game.game.id,
+            Detector::Capture,
             program,
             Instant::now() + std::time::Duration::from_secs(5),
         )?;
@@ -1373,10 +1608,10 @@ pub(crate) mod tests {
             "UPDATE jobs SET status='running',detector_version=2 WHERE id=?1",
             [second],
         )?;
-        crate::game_payload_store::stage_fixture(&mut db, "replacement", crate::game_payload_store::Kind::Detector, &bytes)?;
+        crate::game_payload_store::stage_fixture(&mut db, "replacement", crate::game_payload_store::Kind::Detector, &replacement)?;
         seal_detector(&mut db, second, &game.game.id, "replacement")?;
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [second])?;
-        apply_detector(
+        let error = apply_detector(
             &mut db,
             &DetectorBatch {
                 job: second,
@@ -1391,14 +1626,15 @@ pub(crate) mod tests {
                 findings,
                 cursor: None,
             },
-        )?;
+        ).expect_err("the sealed detector revision has no registered codec");
+        assert!(error.to_string().contains("unexpected detector observation"));
         let mut versions = db.prepare(
             "SELECT detector_version,json_array_length(captures) FROM missed_captures ORDER BY detector_version",
         )?;
         let lengths = versions
             .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(lengths, [(1, 2), (2, 1)]);
+        assert_eq!(lengths, [(1, 2)]);
         assert_eq!(
             db.query_row("SELECT id,route FROM tactics", [], |row| Ok((
                 row.get(0)?,

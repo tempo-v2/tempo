@@ -5,7 +5,7 @@ use crate::{
     maintenance_pacing::PublicationPacing,
     providers::{self, Feed, Provider},
     queue_store,
-    scanner::{self, Detector, Observation, REPERTOIRE_VERSION},
+    scanner::{Detector, Observation},
     game_payload_store::Kind,
     uploads::Staging,
     writer::Writer,
@@ -168,11 +168,20 @@ pub fn worker(
                 });
             }
             Ok(None) => {
-                failed = None;
-                if let Some(wait) = mate_maintenance.wait(Instant::now()) {
-                    sleep(wait);
-                } else if allow_mate_maintenance {
-                    sleep(Duration::from_secs(1));
+                if failed.take().is_some() {
+                    staging.request_reclaim();
+                }
+                let wait = mate_maintenance.wait(Instant::now());
+                if wait.is_some() || allow_mate_maintenance {
+                    let wait = wait.unwrap_or(Duration::from_secs(1));
+                    let mut stop = shutdown.clone();
+                    tokio::runtime::Handle::current().block_on(async {
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = stop.wait_for(|stopping| *stopping) => {}
+                            _ = staging.reclaim_progress() => {}
+                        }
+                    });
                 }
             }
             Err(error) if *shutdown.borrow() => {
@@ -304,6 +313,7 @@ fn detector_turn(
                 .map(|cursor| serde_json::to_string(&cursor))
                 .transpose()?,
         };
+        let released = batch.finished;
         if matches!(job.operation.as_str(), "mate_audit" | "mate_backfill")
             && !batch.findings.is_empty()
         {
@@ -317,6 +327,9 @@ fn detector_turn(
 
                 game_pipeline::apply_detector(db, &batch)
             })?;
+        }
+        if released {
+            staging.request_reclaim();
         }
         return Ok(true);
     }
@@ -362,15 +375,7 @@ fn detector_turn(
         return Ok(true);
     }
     let file = staging.output_until(writer, id, Kind::Detector, &game, deadline, || {
-        if detector == Detector::Mate {
-            ensure!(
-                version == Detector::Mate.current_version(),
-                "unsupported mate detector version"
-            );
-            db.mate_plan(&game, deadline)
-        } else {
-            db.capture_plan(&game, scanner::tactic_program(detector, version)?, deadline)
-        }
+        db.tactic_plan(&game, detector, version, deadline)
     })?;
     let Some(file) = file else {
         let batch = game_pipeline::DetectorBatch {
@@ -389,6 +394,7 @@ fn detector_turn(
         writer.background_until(deadline, move |db| {
             game_pipeline::apply_detector(db, &batch)
         })?;
+        staging.request_reclaim();
         return Ok(true);
     };
     writer.background_until(deadline, move |db| {
@@ -408,14 +414,14 @@ fn feedback_turn(
     let claim = db.feedback_claim(id)?;
     let (version, sealed) = db.detector_checkpoint(id)?;
     ensure!(
-        version == REPERTOIRE_VERSION,
+        game_feedback::supports_report_version(version),
         "unsupported repertoire comparator version"
     );
     let Some((game, file)) = sealed else {
         let game = claim.pair.game.clone();
         let basis = claim.generation.to_string();
         let file = staging.output_until(writer, id, Kind::Comparison, &basis, deadline, || {
-            db.feedback_plan(claim.pair, deadline)
+            db.feedback_plan(claim.pair, version, deadline)
         })?.context("comparison produced an empty report")?;
         return writer.background_until(deadline, move |db| {
             game_pipeline::seal_detector(db, id, &game, &file)
@@ -434,6 +440,7 @@ fn feedback_turn(
         Ok(bytes) => db.decode_feedback(
             id,
             claim,
+            version,
             file.clone(),
             job.window_offset.try_into()?,
             bytes,
@@ -496,7 +503,7 @@ fn read_detector_batch(
     let mut line = Vec::new();
     for _ in 0..limit {
         line.clear();
-        let read = (&mut input).take(64 * 1024).read_until(b'\n', &mut line)?;
+        let read = (&mut input).take(game_pipeline::DETECTOR_RECORD_BYTES as u64).read_until(b'\n', &mut line)?;
         if read == 0 {
             return Ok((findings, after, true));
         }
@@ -883,7 +890,363 @@ mod tests {
     use crate::{
         maintenance_pacing::{MAINTENANCE_PROBE, STUDY_OFFER},
         queue_store::MaintenanceOrder,
+        scanner::REPERTOIRE_VERSION,
     };
+
+    #[test]
+    fn retained_v1_comparison_retry_applies_only_the_saved_mismatch_suffix() -> Result<()> {
+        retained_comparison_mismatch_suffix(1, 0)
+    }
+
+    #[test]
+    fn retained_v2_mismatch_seal_keeps_drill_projection() -> Result<()> {
+        retained_comparison_mismatch_suffix(crate::scanner::REPERTOIRE_V2, 1)
+    }
+
+    fn retained_comparison_mismatch_suffix(version: i64, projected: usize) -> Result<()> {
+        use crate::{Database, chess, game_payload_store, games, scanner};
+        use rusqlite::{
+            hooks::{AuthAction, AuthContext, Authorization},
+            params,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("retained-comparison.sqlite3");
+        let mut predecessor = Database::predecessor(&path, 88)?;
+        let pgn =
+            "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0";
+        let candidate =
+            games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(game) = games::accept_game(&predecessor, &candidate)? else {
+            panic!("fixture game should be added");
+        };
+        let (mainline, color) = games::book_game(&predecessor, &game)?;
+        let decisions = scanner::decisions(&mainline, color)?;
+        let positions = [decisions[0].position.clone(), decisions[1].position.clone()];
+        let encode = |ply: usize, position: &str, answer_version: &str, played: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"Repertoire":{
+                    "ply":ply, "position":position, "repertoire":"saved-repertoire", "answer_version":answer_version, "played":played,
+                }})
+            )
+        };
+        let first = encode(0, &positions[0], "prior-answer", "e2e4");
+        let tail = encode(2, &positions[1], "sealed-answer", "g1f3");
+        let bytes = [first.as_bytes(), tail.as_bytes()].concat();
+
+        predecessor.execute(
+            "INSERT INTO jobs(provider,username,operation,status,detector_version)
+             VALUES ('archive','','compare_new','running',?1)",
+            [version],
+        )?;
+        let job = predecessor.last_insert_rowid();
+        let file = "retained-repertoire";
+        predecessor.execute(
+            "INSERT INTO game_output_lease(job,kind,grandfathered) VALUES(?1,'detector',1)",
+            [job],
+        )?;
+        predecessor.execute(
+            "INSERT INTO job_games(job_id,game_id) VALUES(?1,?2)",
+            params![job, game],
+        )?;
+        game_payload_store::reserve_output(
+            &predecessor,
+            job,
+            file,
+            &game,
+            Kind::Detector,
+            bytes.len(),
+        )?;
+        game_payload_store::append(&mut predecessor, file, 0, &bytes)?;
+        game_pipeline::seal_detector(&mut predecessor, job, &game, file)?;
+        let transaction = predecessor.transaction()?;
+        transaction.execute(
+            "INSERT INTO mismatches VALUES (?1,0,?2,'saved-repertoire','prior-answer','e2e4',?3)",
+            params![game, positions[0], version],
+        )?;
+        transaction.execute(
+            "UPDATE jobs SET status='failed',error='retained failure',window_offset=?2 WHERE id=?1",
+            params![job, first.len()],
+        )?;
+        transaction.commit()?;
+        drop(predecessor);
+
+        Database::migrate_games(&path)?;
+        let mut db = Database::open(&path)?;
+        job_store::retry(&mut db, job)?;
+        drop(db);
+        let mut db = Database::open(&path)?;
+        let resumed = job_store::next(&mut db, None, true)?.expect("retried retained comparison");
+        assert_eq!(
+            (resumed.id, resumed.window_offset),
+            (job, first.len() as u64)
+        );
+        assert_eq!(
+            job_store::detector_checkpoint(&db, job)?,
+            (version, Some((game.clone(), file.into())))
+        );
+        assert_eq!(game_payload_store::read_chunk(&db, file, 0)?, bytes);
+
+        let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+        if projected == 0 {
+            read.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "games",
+                    column_name: "game_ir",
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+        }
+        let reads = JobReads::from_connection_for_test(read);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let _runtime = runtime.enter();
+        let writer = Writer::start(db, None)?;
+        let staging = Staging::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(reads.within_turn(deadline, || detector_turn(
+            &reads,
+            &writer,
+            &staging,
+            &resumed,
+            Detector::Repertoire,
+            false,
+            deadline,
+            &mut PublicationPacing::default(),
+        ))?);
+        writer.close();
+
+        let db = Database::read(&path)?;
+        assert_eq!(job_store::detector_checkpoint(&db, job)?, (version, None));
+        assert_eq!(
+            db.query_row("SELECT window_offset FROM jobs WHERE id=?1", [job], |row| {
+                row.get::<_, usize>(0)
+            })?,
+            bytes.len()
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT scanned FROM job_games WHERE job_id=?1 AND game_id=?2",
+                params![job, game],
+                |row| row.get::<_, i64>(0)
+            )?,
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM drill_game_misses", [], |row| row
+                .get::<_, usize>(0))?,
+            projected
+        );
+        let mut rows = db.prepare("SELECT ply,position_id,repertoire_id,answer_version,played_move,detector_version FROM mismatches WHERE game_id=?1 ORDER BY ply")?;
+        let saved = rows
+            .query_map([game], |row| {
+                Ok((
+                    row.get::<_, usize>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            saved,
+            [
+                (
+                    0,
+                    positions[0].clone(),
+                    "saved-repertoire".into(),
+                    "prior-answer".into(),
+                    "e2e4".into(),
+                    version
+                ),
+                (
+                    2,
+                    positions[1].clone(),
+                    "saved-repertoire".into(),
+                    "sealed-answer".into(),
+                    "g1f3".into(),
+                    version
+                ),
+            ]
+        );
+        assert_eq!(Detector::Repertoire.current_version(), REPERTOIRE_VERSION);
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_archive_scan_keeps_its_detectors_through_schema_89_cutover() -> Result<()> {
+        use crate::{Database, chess, games};
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("archive-scope.sqlite3");
+        let predecessor = Database::predecessor(&database, crate::db::PREPARED_OPENING_SCHEMA)?;
+        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+        let game = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        assert!(matches!(games::accept_game(&predecessor, &game)?, games::Acceptance::Added(_)));
+        // Schema 89 durably acknowledged the command before the worker created its lanes.
+        predecessor.execute(
+            "INSERT INTO jobs(provider,username,operation,game_payload_id,status)
+             VALUES ('archive','','scan',NULL,'queued')",
+            [],
+        )?;
+        let retained = predecessor.last_insert_rowid();
+        drop(predecessor);
+        Database::migrate_games(&database)?;
+        let mut db = Database::init(&database)?;
+
+        let request = || NewJob::Command(StartJob {
+            provider: "archive".into(),
+            operation: "scan".into(),
+        });
+        assert_eq!(job_store::start(&mut db, request(), &Admission::Enabled)?, retained);
+        let job = job_store::next(&mut db, None, true)?.unwrap();
+        assert_eq!(job.id, retained);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let _runtime = runtime.enter();
+        let read = JobReads::open(&database)?;
+        let writer = Writer::start(db, None)?;
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let feed = Feed::new(shutdown)?;
+        let staging = Staging::start(&database)?;
+        let deadline = || Instant::now() + Duration::from_secs(8);
+        let mut pacing = PublicationPacing::default();
+
+        let verify = (|| {
+            let lanes = |parent| -> Result<Vec<(String, i64)>> {
+                let db = Database::read(&database)?;
+                let mut rows = db.prepare(
+                    "SELECT operation,detector_version,cursor FROM jobs WHERE parent_id=?1 ORDER BY id",
+                )?;
+                let saved = rows.query_map([parent], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
+                })?;
+                saved.map(|row| {
+                    let (operation, version, cursor) = row?;
+                    let ArchiveCheckpoint::Ordinal { v2 } = ArchiveCheckpoint::decode(Some(&cursor))?
+                        else { anyhow::bail!("Archive lane has no ordinal cutoff"); };
+                    assert!(v2.through > 0 && v2.after_ordinal == 0);
+                    Ok((operation, version))
+                }).collect()
+            };
+
+            writer.background_until(deadline(), move |db| {
+                db.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER stop_archive_expansion BEFORE INSERT ON jobs
+                     WHEN NEW.parent_id={retained} AND NEW.operation='fork_all'
+                     BEGIN SELECT RAISE(ABORT,'archive expansion fixture'); END;"
+                ))?;
+                Ok(())
+            })?;
+            let failure = run(&read, &writer, &feed, &staging, &job, deadline(), &mut pacing)
+                .expect_err("The plan and the child inserts must commit together");
+            assert!(failure.to_string().contains("archive expansion fixture"));
+            assert!(lanes(retained)?.is_empty());
+            writer.background_until(deadline(), |db| {
+                db.execute_batch("DROP TRIGGER stop_archive_expansion")?;
+                Ok(())
+            })?;
+            run(&read, &writer, &feed, &staging, &job, deadline(), &mut pacing)?;
+            let prior = [("compare_all", 2), ("capture_all", 1), ("fork_all", 1), ("mate_all", 1)];
+            assert_eq!(lanes(retained)?, prior.map(|(operation, version)| (operation.to_owned(), version)));
+            let fresh = writer.background_until(deadline(), move |db| {
+                for _ in prior {
+                    let lane = job_store::next(db, None, true)?.context("retained archive lane")?;
+                    job_store::complete(db, lane.id, "archive", "", None)?;
+                }
+                job_store::start(db, request(), &Admission::Enabled)
+            })?;
+            assert_ne!(retained, fresh);
+            let next = writer.background_until(deadline(), |db| {
+                job_store::next(db, None, true)?.context("newly accepted archive scan")
+            })?;
+            assert_eq!(next.id, fresh);
+            run(&read, &writer, &feed, &staging, &next, deadline(), &mut pacing)?;
+            let expected = prior.into_iter().chain([("skewer_all", 1), ("pin_all", 1), ("discovery_all", 1)])
+                .map(|(operation, version)| (operation.to_owned(), version)).collect::<Vec<_>>();
+            assert_eq!(lanes(fresh)?, expected);
+            Ok(())
+        })();
+        writer.close();
+        verify
+    }
+
+    #[test]
+    fn archive_rotates_detector_capacity_after_each_game() -> Result<()> {
+        use crate::{chess, game_payload_store, games};
+
+        let material = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
+        let opening = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+        for (first, second, sealed) in [(material, opening, true), (opening, material, false)] {
+            let directory = tempfile::tempdir()?;
+            let database = directory.path().join("rotation.sqlite3");
+            let mut db = crate::Database::init(&database)?;
+            for pgn in [first, second] {
+                let game = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+                assert!(matches!(games::accept_game(&db, &game)?, games::Acceptance::Added(_)));
+            }
+            assert!(job_store::next(&mut db, None, true)?.is_none());
+            let parent = job_store::start(
+                &mut db,
+                NewJob::Command(StartJob { provider: "archive".into(), operation: "scan".into() }),
+                &Admission::Enabled,
+            )?;
+            assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, parent);
+            let through = games::archive_end(&db)?;
+            let initial = serde_json::to_string(&ArchiveCheckpoint::Ordinal {
+                v2: ArchiveCursor { through, after_ordinal: 0, legacy_after_id: None },
+            })?;
+            game_pipeline::start_scan(&mut db, parent, &initial)?;
+            let comparison = job_store::next(&mut db, None, true)?.unwrap();
+            assert_eq!(comparison.operation, "compare_all");
+            job_store::complete(&mut db, comparison.id, "archive", "", None)?;
+            let capture = job_store::next(&mut db, None, true)?.unwrap();
+            assert_eq!(capture.operation, "capture_all");
+            let capture_id = capture.id;
+
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+            let _runtime = runtime.enter();
+            let writer = Writer::start(db, None)?;
+            let read = JobReads::open(&database)?;
+            let staging = Staging::start(&database)?;
+            let mut pacing = PublicationPacing::default();
+            let deadline = || Instant::now() + Duration::from_secs(5);
+            assert!(detector_turn(
+                &read, &writer, &staging, &capture, Detector::Capture, true, deadline(), &mut pacing,
+            )?);
+            assert_eq!(read.detector_checkpoint(capture_id)?.1.is_some(), sealed);
+            if sealed {
+                let apply = writer.background_until(deadline(), |db| {
+                    Ok(job_store::next(db, None, true)?.unwrap())
+                })?;
+                assert_eq!(apply.id, capture_id);
+                assert!(detector_turn(
+                    &read, &writer, &staging, &apply, Detector::Capture, true, deadline(), &mut pacing,
+                )?);
+            }
+            writer.background_until(deadline(), move |db| {
+                assert!(!game_payload_store::output_available(db, "detector")?);
+                assert!(crate::uploads::reclaim_payload(db, &[], 0)?);
+                let sibling = job_store::next(db, None, true)?.unwrap();
+                assert_eq!(sibling.operation, "fork_all");
+                let checkpoint = job_store::cursor(db, capture_id)?.unwrap();
+                let ArchiveCheckpoint::Ordinal { v2 } = ArchiveCheckpoint::decode(Some(&checkpoint))? else {
+                    panic!("ordinal checkpoint");
+                };
+                assert!(v2.after_ordinal > 0 && v2.after_ordinal < v2.through);
+                let captured: usize = db.query_row(
+                    "SELECT count(*) FROM missed_captures", [], |row| row.get(0),
+                )?;
+                assert_eq!(captured, usize::from(sealed));
+                Ok(())
+            })?;
+            writer.close();
+        }
+        Ok(())
+    }
 
     fn sealed_maintenance_batch(db: &mut Connection) -> Result<game_pipeline::DetectorBatch> {
         use crate::{chess, games};
@@ -899,7 +1262,8 @@ mod tests {
             [],
         )?;
         let job = db.last_insert_rowid();
-        let bytes = game_pipeline::prepare_mates(db, game_id, Instant::now() + GAME_TURN)?;
+        let bytes = game_pipeline::prepare_tactics(db, game_id, Detector::Mate,
+            crate::scanner::MATE_VERSION, Instant::now() + GAME_TURN)?;
         let batch = game_pipeline::DetectorBatch {
             job,
             detector: Detector::Mate,
@@ -1002,7 +1366,7 @@ mod tests {
         ensure!(crate::game_payload_store::admit_output(&db, id, "comparison")?);
         let first = job_store::next(&mut db, None, true)?.context("missing comparison")?;
         let report = game_feedback::prepare(&db, game_feedback::Pair { game: game.clone(), repertoire },
-            Instant::now() + CLAIM_WAIT)?;
+            REPERTOIRE_VERSION, Instant::now() + CLAIM_WAIT)?;
         assert_eq!(first.id, id);
         crate::game_payload_store::reserve_output(&db, id, "report", "1", Kind::Comparison, report.len())?;
         crate::game_payload_store::append(&mut db, "report", 0, &report)?;

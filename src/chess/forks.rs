@@ -49,7 +49,7 @@ fn threatened(board: &Chess, square: Square) -> Bitboard {
     attacks::attacks(square, piece, board.board().occupied()) & board.board().by_color(!piece.color)
 }
 
-fn material_gain(movement: Move) -> i16 {
+pub(super) fn material_gain(movement: Move) -> i16 {
     i16::from(movement.capture().map_or(0, value))
         + movement
             .promotion()
@@ -218,47 +218,18 @@ fn payoff_through(
     let mut always_clean = named_only;
     for reply in board.legal_moves() {
         ensure!(Instant::now() < deadline, "Fork payoff proof timed out");
-        let defended = board.clone().play(reply)?;
-        let mut wins = Vec::new();
-        for movement in defended.legal_moves() {
-            if movement.from() != Some(root.to())
-                || !movement.is_capture()
-                || !targets.contains(movement.to())
-                || reply.from() == Some(movement.to())
-            {
-                continue;
-            }
-            let taken = defended.clone().play(movement)?;
-            let route = vec![uci(root), uci(reply), uci(movement)];
-            let gain = material_gain(root) - material_gain(reply) + material_gain(movement);
-            if let Some(proof) =
-                verify_conversion(&taken, route, gain, material_gain(reply), false, deadline)?
-            {
-                wins.push(proof);
-            }
-        }
-        wins.sort_unstable_by(|a, b| {
-            (a.movements.len(), !a.clean, -a.gain, &a.movements).cmp(&(
-                b.movements.len(),
-                !b.clean,
-                -b.gain,
-                &b.movements,
-            ))
-        });
-        let mut wins = wins.into_iter();
-        let Some(mut best) = wins.next() else {
+        let wins = connected_payoffs(
+            board,
+            root,
+            reply,
+            material_gain(root),
+            |movement| movement.from() == Some(root.to()) && targets.contains(movement.to()),
+            deadline,
+        )?;
+        let Some(best) = preferred_payoff(wins) else {
             return Ok(None);
         };
         always_clean &= best.clean;
-        if best.movements.len() == 3 {
-            best.endings.extend(
-                wins.take_while(|other| {
-                    other.movements.len() == 3
-                        && (other.clean, other.gain) == (best.clean, best.gain)
-                })
-                .map(|other| other.movements[2].clone()),
-            );
-        }
         if hardest.as_ref().is_none_or(|previous| {
             (best.gain, best.clean, &best.movements)
                 < (previous.gain, previous.clean, &previous.movements)
@@ -272,9 +243,59 @@ fn payoff_through(
     }))
 }
 
+/// Certify wins on a motif's own targets after one legal defense. A square
+/// vacated by the original victim cannot stand in for that victim.
+pub(super) fn connected_payoffs(
+    after_root: &Chess,
+    root: Move,
+    reply: Move,
+    root_gain: i16,
+    connected: impl Fn(Move) -> bool,
+    deadline: Instant,
+) -> Result<Vec<(Move, Payoff)>> {
+    let defended = after_root.clone().play(reply)?;
+    let prior_loss = material_gain(reply);
+    let mut wins = Vec::new();
+    for movement in defended.legal_moves() {
+        ensure!(Instant::now() < deadline, "Tactic payoff proof timed out");
+        if !movement.is_capture() || reply.from() == Some(movement.to()) || !connected(movement) {
+            continue;
+        }
+        let taken = defended.clone().play(movement)?;
+        let route = vec![uci(root), uci(reply), uci(movement)];
+        let gain = root_gain - prior_loss + material_gain(movement);
+        if let Some(proof) = verify_conversion(&taken, route, gain, prior_loss, false, deadline)? {
+            wins.push((movement, proof));
+        }
+    }
+    Ok(wins)
+}
+
+pub(super) fn preferred_payoff(mut wins: Vec<(Move, Payoff)>) -> Option<Payoff> {
+    wins.sort_unstable_by(|(_, a), (_, b)| {
+        (a.movements.len(), !a.clean, -a.gain, &a.movements).cmp(&(
+            b.movements.len(),
+            !b.clean,
+            -b.gain,
+            &b.movements,
+        ))
+    });
+    let mut wins = wins.into_iter().map(|(_, payoff)| payoff);
+    let mut best = wins.next()?;
+    if best.movements.len() == 3 {
+        best.endings.extend(
+            wins.take_while(|other| {
+                other.movements.len() == 3 && (other.clean, other.gain) == (best.clean, best.gain)
+            })
+            .map(|other| other.movements[2].clone()),
+        );
+    }
+    Some(best)
+}
+
 /// Account for all immediate counterplay. If retaining the material depends
 /// on a connected retake, expose that retake as the final solver move.
-fn verify_conversion(
+pub(super) fn verify_conversion(
     board: &Chess,
     mut route: Vec<String>,
     gain: i16,
@@ -282,6 +303,10 @@ fn verify_conversion(
     engine_ranks_retakes: bool,
     deadline: Instant,
 ) -> Result<Option<Payoff>> {
+    ensure!(
+        Instant::now() < deadline,
+        "Tactic counterplay proof timed out"
+    );
     if board.is_checkmate() {
         return Ok((gain > 0).then_some(Payoff {
             movements: route,
@@ -299,7 +324,7 @@ fn verify_conversion(
     for counter in board.legal_moves() {
         ensure!(
             Instant::now() < deadline,
-            "Fork counterplay proof timed out"
+            "Tactic counterplay proof timed out"
         );
         let disputed = board.clone().play(counter)?;
         if disputed.is_game_over() {
@@ -313,6 +338,10 @@ fn verify_conversion(
         }
         let mut retakes = Vec::new();
         for retake in disputed.legal_moves() {
+            ensure!(
+                Instant::now() < deadline,
+                "Tactic counterplay proof timed out"
+            );
             if !retake.is_capture() || retake.to() != counter.to() {
                 continue;
             }
@@ -324,7 +353,7 @@ fn verify_conversion(
             let net = if retained.is_checkmate() {
                 converted_gain
             } else {
-                let (_, counter) = counterplay(&retained, retake.to());
+                let counter = counterplay(&retained, deadline)?;
                 if counter == i16::MAX {
                     continue;
                 }
@@ -373,22 +402,21 @@ fn drawn(board: &Chess) -> bool {
     board.is_insufficient_material() || board.is_stalemate()
 }
 
-fn counterplay(board: &Chess, target: Square) -> (i16, i16) {
-    let mut recapture = 0;
+fn counterplay(board: &Chess, deadline: Instant) -> Result<i16> {
     let mut counter = 0;
     for reply in board.legal_moves() {
-        let gain = material_gain(reply);
-        if reply.to() == target {
-            recapture = recapture.max(gain);
-        }
-        counter = counter.max(gain);
+        ensure!(
+            Instant::now() < deadline,
+            "Tactic counterplay proof timed out"
+        );
+        counter = counter.max(material_gain(reply));
         let mut after = board.clone();
         after.play_unchecked(reply);
         if after.is_game_over() {
             counter = i16::MAX;
         }
     }
-    (recapture, counter)
+    Ok(counter)
 }
 
 pub fn roots(board: &Chess, deadline: Instant) -> Result<Vec<ForkRoot>> {

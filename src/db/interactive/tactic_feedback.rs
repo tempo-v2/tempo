@@ -160,7 +160,7 @@ mod tests {
             "ALTER TABLE game_tactic_feedback RENAME TO feedback_fixture;
              CREATE VIEW game_tactic_feedback AS
              SELECT card,fen,best,version,played,depth,
-                    CASE WHEN EXISTS(SELECT id FROM games) THEN scores END AS scores,targets
+                    CASE WHEN EXISTS(SELECT id FROM games) THEN scores END AS scores,targets,arrows
              FROM feedback_fixture;",
         )?;
         let error = read(&mut reader, missed())
@@ -259,6 +259,14 @@ mod tests {
                 feedback["targets"],
                 if expected {
                     json!(["e5", "f5"])
+                } else {
+                    json!([])
+                }
+            );
+            assert_eq!(
+                feedback["arrows"],
+                if expected {
+                    json!([["e4", "e5"], ["e4", "f5"]])
                 } else {
                     json!([])
                 }

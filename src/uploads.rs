@@ -83,6 +83,12 @@ struct WorkerOutputs {
     comparison: Mutex<Option<WorkerOutput>>,
 }
 
+#[derive(Default)]
+struct ReclaimSignals {
+    pending: tokio::sync::Notify,
+    progress: tokio::sync::Notify,
+}
+
 impl WorkerOutputs {
     fn slot(&self, kind: Kind) -> Result<&Mutex<Option<WorkerOutput>>> {
         match kind {
@@ -98,6 +104,7 @@ impl WorkerOutputs {
 pub struct Staging {
     worker_outputs: Arc<WorkerOutputs>,
     active: Arc<Mutex<HashMap<String, Weak<()>>>>,
+    reclaim: Arc<ReclaimSignals>,
     #[cfg(test)]
     before_manual_write: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -120,6 +127,7 @@ impl Staging {
     ) -> Result<(Self, std::thread::JoinHandle<Result<()>>)> {
         let staging = Self::default();
         let leases = staging.active.clone();
+        let signals = staging.reclaim.clone();
         let runtime = tokio::runtime::Handle::current();
         let thread = std::thread::Builder::new()
             .name("tempo-games-payload-reclaim".into())
@@ -145,9 +153,12 @@ impl Staging {
                             )
                         },
                     );
-                    let wait = match result {
-                        Ok(true) => Duration::from_millis(20),
-                        Ok(false) => Duration::from_millis(250),
+                    let (wait, idle) = match result {
+                        Ok(true) => {
+                            signals.progress.notify_one();
+                            (Duration::from_millis(20), false)
+                        }
+                        Ok(false) => (Duration::from_millis(250), true),
                         Err(error) => {
                             if !*shutdown.borrow()
                                 && !error.is::<crate::writer::Unavailable>()
@@ -155,18 +166,29 @@ impl Staging {
                             {
                                 eprintln!("Games payload reclamation will retry: {error:#}");
                             }
-                            Duration::from_millis(250)
+                            (Duration::from_millis(250), false)
                         }
                     };
                     let mut stop = shutdown.clone();
                     runtime.block_on(async {
-                        let _ =
-                            tokio::time::timeout(wait, stop.wait_for(|stopping| *stopping)).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = stop.wait_for(|stopping| *stopping) => {}
+                            _ = signals.pending.notified(), if idle => {}
+                        }
                     });
                 }
                 Ok(())
             })?;
         Ok((staging, thread))
+    }
+
+    pub(crate) fn request_reclaim(&self) {
+        self.reclaim.pending.notify_one();
+    }
+
+    pub(crate) async fn reclaim_progress(&self) {
+        self.reclaim.progress.notified().await;
     }
 
     #[cfg(test)]
@@ -391,6 +413,55 @@ mod tests {
     use super::*;
     use crate::{db::Database, job_store::UploadIdentity};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn failed_unsealed_detector_releases_capacity_and_retries_through_admission() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("failed-detector.sqlite3");
+        let mut db = Database::init(&database)?;
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','done')",
+            [],
+        )?;
+        let parent = db.last_insert_rowid();
+        let failed = job_store::stage(&db, parent, "capture_new")?;
+        let sibling = job_store::stage(&db, parent, "fork_new")?;
+        assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, failed);
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+        let _runtime = runtime.enter();
+        let writer = Writer::start(db, None)?;
+        let staging = Staging::start(&database)?;
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let error = staging
+            .output_until(&writer, failed, Kind::Detector, "game", deadline(), || {
+                anyhow::bail!("detector proof reached its deadline")
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "detector proof reached its deadline");
+
+        writer.background_until(deadline(), move |db| {
+            let failed_turn = job_store::FailedTurn {
+                job_id: failed,
+                message: error.to_string(),
+            };
+            assert!(job_store::next(db, Some(&failed_turn), true)?.is_none());
+            assert!(reclaim_payload(db, &[], 0)?);
+            assert!(!game_payload_store::output_held(db, failed)?);
+            assert_eq!(job_store::next(db, None, true)?.unwrap().id, sibling);
+
+            job_store::retry(db, failed)?;
+            let views = job_store::views(db)?;
+            assert_eq!(views.iter().find(|view| view.id == failed).unwrap().status, "queued");
+            assert!(job_store::next(db, None, true)?.is_none());
+            job_store::complete(db, sibling, "archive", "", None)?;
+            assert_eq!(job_store::next(db, None, true)?.unwrap().id, failed);
+            assert!(game_payload_store::output_held(db, failed)?);
+            Ok(())
+        })?;
+        writer.close();
+        Ok(())
+    }
 
     #[test]
     fn reclaimed_output_checks_job_lifecycle_through_its_owner() -> Result<()> {

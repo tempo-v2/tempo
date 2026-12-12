@@ -22,7 +22,9 @@ const GAME_OPENING_PRIORITY_SCHEMA: i32 = 85;
 const RESPONSIVE_STUDY_SCHEMA: i32 = 86;
 const PRIORITY_GAP_SCHEMA: i32 = 87;
 const COMBINED_COVERAGE_SCHEMA: i32 = 88;
-pub(crate) const SCHEMA: i32 = 89;
+pub(crate) const PREPARED_OPENING_SCHEMA: i32 = 89;
+pub(crate) const TACTIC_DETECTOR_SCHEMA: i32 = 90;
+pub(crate) const SCHEMA: i32 = TACTIC_DETECTOR_SCHEMA;
 const PREPARED_OPENING_CONTENT: &str = include_str!("prepared_opening_content.sql");
 const COMBINED_COVERAGE: &str = include_str!("combined_coverage.sql");
 const COVERAGE_ARCHIVE_INDEX: &str = include_str!("coverage_archive_index.sql");
@@ -578,8 +580,11 @@ impl Database {
             db.execute_batch(COMBINED_COVERAGE)?;
             db.execute_batch(COVERAGE_ARCHIVE_INDEX)?;
         }
-        if version >= SCHEMA {
+        if version >= PREPARED_OPENING_SCHEMA {
             db.execute_batch(PREPARED_OPENING_CONTENT)?;
+        }
+        if version >= TACTIC_DETECTOR_SCHEMA {
+            install_tactic_detectors(&db)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -598,6 +603,14 @@ impl Database {
             version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
+        if version == PREPARED_OPENING_SCHEMA {
+            // Preserve the prepared order and the issued Study activity.
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            install_tactic_detectors(&tx)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return Ok(());
+        }
         if matches!(version, RESPONSIVE_STUDY_SCHEMA | PRIORITY_GAP_SCHEMA | COMBINED_COVERAGE_SCHEMA) {
             // This serving schema already has converted Games and validated Study order.
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -606,6 +619,7 @@ impl Database {
                 upgrade_combined_coverage(&tx)?;
             }
             upgrade_prepared_opening_content(&tx)?;
+            install_tactic_detectors(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -642,6 +656,7 @@ impl Database {
                 tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
                 upgrade_combined_coverage(&tx)?;
                 upgrade_prepared_opening_content(&tx)?;
+                install_tactic_detectors(&tx)?;
                 if matches!(version, GAME_PAYLOAD_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
                     tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
                 }
@@ -908,6 +923,7 @@ impl Database {
             tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
             upgrade_combined_coverage(&tx)?;
             upgrade_prepared_opening_content(&tx)?;
+            install_tactic_detectors(&tx)?;
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
@@ -923,7 +939,6 @@ impl Database {
         }
         if version < 2 {
             tx.execute_batch(include_str!("game_pipeline.sql"))?;
-            crate::job_store::recover_legacy(&tx)?;
         }
         if version < 3 {
             tx.execute_batch(include_str!("prepared_queue.sql"))?;
@@ -1036,6 +1051,7 @@ impl Database {
         tx.execute_batch(PRIORITY_GAP_PROJECTION)?;
         upgrade_combined_coverage(&tx)?;
         upgrade_prepared_opening_content(&tx)?;
+        install_tactic_detectors(&tx)?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
@@ -1056,6 +1072,22 @@ impl Database {
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         Ok(())
     }
+}
+
+fn install_tactic_detectors(db: &Connection) -> Result<()> {
+    // A stopped payload conversion can resume after these DDL changes commit.
+    let installed = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='line_tactic_findings')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?;
+    if !installed {
+        db.execute_batch(include_str!("tactic_scan_lanes.sql"))?;
+        db.execute_batch(include_str!("detector_output_parking.sql"))?;
+        db.execute_batch(include_str!("line_tactic_findings.sql"))?;
+        db.execute_batch(include_str!("game_tactic_feedback_arrows.sql"))?;
+    }
+    Ok(())
 }
 
 fn upgrade_fork_capture_precedence(tx: &rusqlite::Transaction<'_>) -> Result<()> {
@@ -1547,13 +1579,14 @@ mod tests {
              VALUES ('game','w','b','black',zeroblob(8),'fixture','*')",
             [],
         )?;
-        assert!(catalog::discover_game_tactic(
+        assert!(catalog::publish_game_line(
             &tx,
             "game",
             0,
             "d8d4",
             &exercise,
             "Queen fork",
+            catalog::GameLineClass::Fork,
         )?);
         let roots = r#"[{"movement":"d8h4","piece":"queen","targets":["e1","d4"]}]"#;
         tx.execute(

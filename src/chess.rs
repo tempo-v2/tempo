@@ -1,4 +1,5 @@
 pub mod forks;
+pub(crate) mod line_tactics;
 pub(crate) mod mates;
 
 use anyhow::{Context, Result, bail, ensure};

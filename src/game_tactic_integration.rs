@@ -1,0 +1,334 @@
+use crate::{
+    capture_publication::test_support::fixture_evidence,
+    chess,
+    db::{self, Database},
+    full_line, games,
+    tactic_qualification::Evidence,
+    tactic_worker_protocol::{
+        self as wire, Failure, FindingKind, Request, ScoredPosition, SubmitReply, Work,
+    },
+};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{Value, json};
+use std::{path::Path, time::Duration};
+use tokio::{
+    net::{TcpListener, UnixStream},
+    sync::oneshot,
+    time::{Instant, sleep, timeout},
+};
+
+struct Example {
+    label: &'static str,
+    fen: &'static str,
+    missed: &'static str,
+    played_san: &'static str,
+}
+
+const EXAMPLES: [Example; 4] = [
+    Example {
+        label: "Skewer",
+        fen: "4q3/8/8/4k3/8/8/8/R6K w - - 0 1",
+        missed: "a1e1",
+        played_san: "Ra2",
+    },
+    Example {
+        label: "Pin",
+        fen: "4k3/8/8/4n3/8/8/8/R6K w - - 0 1",
+        missed: "a1e1",
+        played_san: "Ra2",
+    },
+    Example {
+        label: "Discovered attack",
+        fen: "8/q7/8/8/8/3k4/N7/R1K5 w - - 0 1",
+        missed: "a2b4",
+        played_san: "Kd1",
+    },
+    Example {
+        label: "Discovered check",
+        fen: "k7/4b3/8/8/1q6/8/N7/R6K w - - 0 1",
+        missed: "a2b4",
+        played_san: "Nc3+",
+    },
+];
+
+impl Example {
+    fn pgn(&self, opponent: &str, day: &str) -> String {
+        format!(
+            "[White \"Learner\"]\n[Black \"{opponent}\"]\n[UTCDate \"{day}\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{}\"]\n\n1. {} 1/2-1/2\n\n",
+            self.fen, self.played_san
+        )
+    }
+}
+
+async fn post(request: impl Fn() -> reqwest::RequestBuilder) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let response = request().send().await?;
+        let status = response.status();
+        let body = response.bytes().await?;
+        if status.is_success() {
+            return Ok(body.to_vec());
+        }
+        if status != reqwest::StatusCode::SERVICE_UNAVAILABLE || Instant::now() >= deadline {
+            bail!("{status}: {}", String::from_utf8_lossy(&body));
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn wait_for_job(db: &Connection, parent: i64) -> Result<()> {
+    let mut jobs = Vec::new();
+    timeout(Duration::from_secs(15), async {
+        let mut status =
+            db.prepare("SELECT operation,status,error FROM jobs WHERE id=?1 OR parent_id=?1")?;
+        loop {
+            let rows = status.query_map([parent], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            jobs = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            ensure!(
+                !jobs.iter().any(|(_, status, _)| status == "failed"),
+                "Games job {parent} failed: {jobs:?}"
+            );
+            if !jobs.is_empty() && jobs.iter().all(|(_, status, _)| status == "done") {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .with_context(|| format!("Games job {parent} did not finish: {jobs:?}"))?
+}
+
+async fn deliver(path: &Path, request: &Request) -> Result<Value> {
+    timeout(Duration::from_secs(3), async {
+        let mut socket = UnixStream::connect(path).await?;
+        wire::send(&mut socket, request).await?;
+        Ok(wire::read(&mut socket).await?)
+    })
+    .await
+    .context("Tactic worker delivery timed out")?
+}
+
+async fn qualify(path: &Path, work: Work, example: &Example) -> Result<()> {
+    let evidence = fixture_evidence(&work, example.missed)?;
+    let mut followups = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let request = Request::Submit {
+            work: work.clone(),
+            evidence: serde_json::to_value(&evidence)?,
+            followups: followups.clone(),
+        };
+        let reply = deliver(path, &request).await?;
+        match serde_json::from_value(reply.clone())? {
+            SubmitReply::Ok { .. } => {
+                ensure!(
+                    deliver(path, &request).await? == reply,
+                    "Worker verdict changed on exact retry"
+                );
+                return Ok(());
+            }
+            SubmitReply::NeedForkComparison { roots } if followups.is_empty() => {
+                let Evidence::Evaluated { engine, lines, .. } = &evidence else {
+                    unreachable!()
+                };
+                let lines = lines
+                    .iter()
+                    .filter(|line| roots.contains(&line.first_move))
+                    .map(|line| wire::Root {
+                        first_move: line.first_move.clone(),
+                        score: line.score,
+                    })
+                    .collect();
+                followups.push(ScoredPosition {
+                    fen: work.fen.clone(),
+                    evidence: serde_json::to_value(Evidence::Evaluated {
+                        engine: engine.clone(),
+                        lines,
+                        depth: wire::FORK_COMPARISON_DEPTH,
+                    })?,
+                });
+            }
+            SubmitReply::QueueDeferred
+            | SubmitReply::Retry {
+                error: Failure::Busy | Failure::Timeout,
+            } if Instant::now() < deadline => sleep(Duration::from_millis(25)).await,
+            _ => bail!(
+                "Tactic qualification for {} ({:?}): {reply}",
+                example.label,
+                work.kind
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn imported_line_motifs_publish_and_issue_through_real_workers() -> Result<()> {
+    let _study_admission = db::interactive::study::CURRENT_STUDY_TEST.lock().await;
+    let folder = tempfile::Builder::new()
+        .prefix("tempo-lines-")
+        .tempdir_in("/tmp")?;
+    let database = folder.path().join("db");
+    let yesterday = chrono::Utc::now()
+        .date_naive()
+        .pred_opt()
+        .context("fixture date")?;
+    let day = yesterday.format("%Y.%m.%d").to_string();
+    let retained_pgn = EXAMPLES[0].pgn("Retained game", &day);
+    let retained = games::archive_game(
+        chess::parse_pgn(&retained_pgn, false, 1)?.remove(0)?,
+        "Learner",
+    )?;
+    let predecessor = Database::predecessor(&database, db::PREPARED_OPENING_SCHEMA)?;
+    games::accept_game(&predecessor, &retained)?;
+    let dataset = db::dataset(&predecessor)?;
+    drop(predecessor);
+    Database::migrate_games(&database)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let (stop, stopping) = oneshot::channel();
+    let server = tokio::spawn(crate::serve_on(
+        database.clone(),
+        listener,
+        None,
+        false,
+        async {
+            let _ = stopping.await;
+        },
+        crate::start_study_preparation,
+    ));
+    let run = async {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let pgn: String = EXAMPLES
+            .iter()
+            .map(|example| example.pgn(example.label, &day))
+            .collect();
+        let upload = json!({
+            "dataset": dataset,
+            "request": "4cdb93d1-ff15-4e4f-a674-67bf18bcf0f3",
+            "username": "Learner",
+            "pgn": pgn,
+        });
+        let upload_request = || http.post(format!("{origin}/api/games/uploads")).json(&upload);
+        let upload_response = post(upload_request).await?;
+        let receipt: Value = serde_json::from_slice(&upload_response)?;
+        let parent = receipt["id"].as_i64().context("upload id")?;
+        let db = Database::read(&database)?;
+        wait_for_job(&db, parent).await?;
+        ensure!(post(upload_request).await? == upload_response, "Upload receipt changed");
+
+        let findings = |is_retained| db.query_row(
+            "SELECT count(*) FROM line_tactic_findings WHERE (game_id=?1)=?2",
+            (&retained.game.id, is_retained),
+            |row| row.get::<_, usize>(0),
+        );
+        let new_findings = findings(false)?;
+        ensure!(new_findings >= EXAMPLES.len(), "New imports lost detector findings");
+        ensure!(findings(true)? == 0, "Retained game was scanned automatically");
+        let scan = async || -> Result<()> {
+            let body = post(|| http.post(format!("{origin}/api/games/jobs"))
+                .json(&json!({"provider": "archive", "operation": "scan"}))).await?;
+            let receipt: Value = serde_json::from_slice(&body)?;
+            wait_for_job(&db, receipt["id"].as_i64().context("archive scan id")?).await
+        };
+        scan().await?;
+        ensure!(findings(false)? == new_findings, "Archive scan duplicated new findings");
+        let retained_findings = findings(true)?;
+        ensure!(retained_findings > 0, "Manual scan missed the retained game");
+
+        let socket = wire::socket_path(&database);
+        let mut delivered = 0;
+        let mut line_offers = 0;
+        loop {
+            let next = deliver(&socket, &Request::Next).await?;
+            ensure!(next["status"] == "ok", "Worker offer: {next}");
+            let Some(work) = serde_json::from_value::<Option<Work>>(next["work"].clone())? else {
+                break;
+            };
+            let example = EXAMPLES.iter()
+                .find(|example| example.fen == work.fen)
+                .context("Fixture for worker offer")?;
+            delivered += 1;
+            line_offers += usize::from(matches!(work.kind, FindingKind::Line(_)));
+            ensure!(delivered <= 25, "Too many offers for five positions");
+            ensure!(work.ply == 0, "The learner has only one turn in each game");
+            qualify(&socket, work, example).await?;
+        }
+        ensure!(line_offers == new_findings + retained_findings, "Missing or repeated finding offers");
+
+        let stored = || -> Result<Vec<(String, usize, String)>> {
+            let mut query = db.prepare("SELECT game_id,game_ply,name FROM tactics ORDER BY game_id,game_ply")?;
+            let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        let lessons = stored()?;
+        ensure!(lessons.len() == EXAMPLES.len() + 1, "Expected one lesson per game: {lessons:?}");
+        ensure!(lessons.windows(2).all(|pair| pair[0].0 != pair[1].0), "Duplicate game lesson: {lessons:?}");
+        for example in &EXAMPLES {
+            let count = lessons.iter().filter(|(_, ply, label)| *ply == 0 && label == example.label).count();
+            let expected = if example.label == EXAMPLES[0].label { 2 } else { 1 };
+            ensure!(count == expected, "Unexpected {} lessons: {lessons:?}", example.label);
+        }
+        scan().await?;
+        ensure!(stored()? == lessons, "Rescan changed accepted lessons");
+        ensure!(findings(false)? == new_findings && findings(true)? == retained_findings, "Rescan changed findings");
+
+        let mut after = None;
+        for _ in 0..lessons.len() {
+            let next = json!({"dataset":dataset,"after":after});
+            let body = post(|| http.post(format!("{origin}/api/study/next?source=games")).json(&next)).await?;
+            let issued: Value = serde_json::from_slice(&body)?;
+            ensure!(issued["activity_mode"] == "full_line", "Study did not issue a full line: {issued}");
+            let attempt = issued["attempt"].as_i64().context("Study attempt")?;
+            after = Some(attempt);
+            let mut puzzle: crate::study::FullLineView = serde_json::from_value(issued["puzzle"].clone())?;
+            ensure!(puzzle.solution.is_none(), "Blind Study disclosed the solution");
+            let saved: String = db.query_row(
+                "SELECT v.moves FROM lichess_plays p JOIN lichess_versions v USING (puzzle,version) WHERE p.id=?1",
+                [puzzle.play], |row| row.get(0),
+            )?;
+            let route: Vec<String> = serde_json::from_str(&saved)?;
+            let example = EXAMPLES.iter().find(|example| example.fen == puzzle.fen).context("Issued fixture")?;
+            ensure!(route.first().is_some_and(|root| root == example.missed), "Issued root differs for {}", example.label);
+            let schedule = || db.query_row(
+                "SELECT l.stability,l.difficulty,l.last_at,l.due_at
+                 FROM learning l JOIN attempts a ON a.card_id=l.card_id WHERE a.id=?1",
+                [attempt],
+                |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
+            ).optional();
+            for (step, movement) in route.iter().enumerate().step_by(2) {
+                ensure!(puzzle.step == step as i64, "Study did not advance the issued line");
+                let command = full_line::Move {
+                    dataset: dataset.clone(),
+                    play: puzzle.play,
+                    step: puzzle.step,
+                    played: Some(movement.clone()),
+                };
+                let move_request = || http.post(format!("{origin}/api/study/puzzle-move")).json(&command);
+                let accepted = post(move_request).await?;
+                let accepted_schedule = schedule()?;
+                ensure!(post(move_request).await? == accepted, "Study receipt changed on exact retry");
+                ensure!(schedule()? == accepted_schedule, "Receipt replay changed Learning");
+                puzzle = serde_json::from_slice(&accepted)?;
+            }
+            ensure!(serde_json::to_value(&puzzle)?["result"]["rating"] == "Good", "Study did not accept the certified line");
+            ensure!(puzzle.solution.context("Disclosed Study solution")?.moves == route, "Study changed the accepted route");
+        }
+        let grades: usize = db.query_row("SELECT count(*) FROM attempts WHERE result IS NOT NULL", [], |row| row.get(0))?;
+        ensure!(grades == lessons.len(), "Expected one grade per game lesson");
+        Ok::<_, anyhow::Error>(())
+    }.await;
+    let _ = stop.send(());
+    let stopped = timeout(Duration::from_secs(10), server).await;
+    run?;
+    stopped??
+}
