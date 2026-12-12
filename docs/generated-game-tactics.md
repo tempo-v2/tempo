@@ -178,10 +178,17 @@ runner waits 500 ms before admitting another retained mate turn. Other Games
 work can run during that interval. The runner needs no Queue readiness to
 apply a seal. A refused writer turn preserves its checkpoint and bytes.
 
-Schema 94 seeds one finite Games repair from saved missed-mate occurrences.
-One turn reads up to four published or duplicate occurrences through a frozen
-high-water key and re-proves each at its archived learner ply without an
-engine. The repair writes only the Games review projection and the Runner
+Stopped schema 94 migration records the high-water key of saved published or
+duplicate mate occurrences in a dedicated marker. It leaves existing Runner
+jobs and their ready-order clock intact. Once ready, the Games worker uses
+optional writer admission to create one recovery job and retire the marker in
+the same transaction. The seed waits up to 15 ms for the optional writer slot
+and has a 10 ms transaction budget. A failed seed leaves the marker queued for
+retry, and ordinary Games claims can continue. The repair status reports
+the marker as queued independently of explicit scan status.
+
+One recovery turn re-proves up to four occurrences at their archived learner
+plies through the saved key, without an engine. The repair writes only the Games review projection and the Runner
 checkpoint, atomically and idempotently. It preserves saved Study content
 and progress. New mate acceptance saves its own review projection atomically,
 including occurrences that sort behind the recovery cursor. An invalid

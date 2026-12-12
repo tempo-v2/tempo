@@ -190,7 +190,8 @@ impl Database {
             ensure!(
                 db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
-                        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')",
+                        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')",
                     [],
                     |row| row.get::<_, bool>(0),
                 )?,
@@ -602,7 +603,7 @@ impl Database {
             install_queue_rebuild(&db)?;
         }
         if version >= MISSED_MATE_REVIEW_SCHEMA {
-            install_missed_mate_review(&db)?;
+            db.execute_batch(include_str!("missed_mate_review.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -704,6 +705,9 @@ impl Database {
                     GAME_PAYLOAD_INCOMPLETE
                 };
                 tx.pragma_update(None, "user_version", next_schema)?;
+            } else {
+                // A previous schema 94 candidate already staged the repair as a job.
+                tx.execute_batch(include_str!("missed_mate_review.sql"))?;
             }
             tx.commit()?;
             return crate::game_payload_migration::complete(&mut db, path, SCHEMA);
@@ -1133,6 +1137,15 @@ fn install_simple_game_tactics(db: &Connection) -> Result<()> {
 
 fn install_missed_mate_review(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("missed_mate_review.sql"))?;
+    db.execute(
+        "INSERT INTO mate_review_recovery_pending(singleton, game_id, ply)
+         SELECT 1, game_id, ply FROM game_mate_findings
+         WHERE outcome IN ('published','duplicate')
+           AND NOT EXISTS (SELECT 1 FROM jobs WHERE operation='mate_review_recovery')
+         ORDER BY game_id DESC, ply DESC LIMIT 1
+         ON CONFLICT(singleton) DO NOTHING",
+        [],
+    )?;
     Ok(())
 }
 
