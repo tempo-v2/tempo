@@ -73,15 +73,12 @@ export function MissedTactics({ dataset, selected, open, onDatasetChanged }) {
 
   const visible = result?.query === query ? result : null;
   const data = visible?.data;
-  const finished = progress?.scan === "scanned" && !progress.qualification_pending &&
-    (progress.recovery === null || progress.recovery === "done");
   return <section aria-label="Missed tactics from your games">
     <ScanStatus progress={progress} />
     {!visible && <p role="status">Loading missed tactics…</p>}
     {visible?.error && <p role="alert">{visible.error}{" "}
       <button onClick={() => setRetry(count => count + 1)}>Retry</button></p>}
-    {data?.rows.length === 0 && <p>{pages.length > 1 ? "No confirmed misses on this page."
-      : finished ? "No confirmed misses in the completed analysis." : "No confirmed misses available yet."}</p>}
+    {data?.rows.length === 0 && <p>No confirmed misses on this page.</p>}
     {data?.rows.length > 0 && <ul>{data.rows.map(row => <li key={row.id + ":" + row.ply}>
       <button type="button" aria-pressed={selected?.id === row.id && selected.ply === row.ply}
         onClick={() => open({ ...row, dataset })}>

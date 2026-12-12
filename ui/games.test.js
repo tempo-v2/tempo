@@ -549,3 +549,74 @@ test("mounted Games opens a confirmed tactic and replays the proved continuation
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
   }
 });
+
+test("mounted Games keeps a retained empty missed-tactics page scoped to the list after scan completion", async t => {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
+  window.matchMedia = () => ({ matches: true });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  const dataset = "profile";
+  const finding = { id: "recovered-game", ply: 0, white: "Learner", black: "Opponent",
+    played: "a1a2", movement: "a1e1", motif: "Pin", continuation: ["a1e1"] };
+  let scanComplete = false;
+  let listUnavailable = false;
+  let rows = [];
+  let listReads = 0;
+  t.mock.method(globalThis, "fetch", async path => {
+    const request = new URL(path, "http://tempo.test");
+    switch (request.pathname) {
+      case "/api/games":
+        return Response.json([], { headers: { "x-tempo-archive-basis": "fixture" } });
+      case "/api/games/jobs":
+        return Response.json([]);
+      case "/api/context":
+        return Response.json({ dataset });
+      case "/api/games/tactic-scan-status":
+        assert.equal(request.searchParams.get("dataset"), dataset);
+        return Response.json({ dataset, scan: scanComplete ? "scanned" : "scanning",
+          recovery: scanComplete ? "done" : "running", qualification_pending: !scanComplete });
+      case "/api/games/missed-tactics":
+        assert.equal(request.searchParams.get("dataset"), dataset);
+        listReads++;
+        return listUnavailable
+          ? Response.json({ code: "view_unavailable" }, { status: 503 })
+          : Response.json({ dataset, rows, more: false });
+      default:
+        assert.fail("Unexpected Games read " + path);
+    }
+  });
+  try {
+    const Games = await gamesComponent();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const advance = milliseconds => act(async () => { t.mock.timers.tick(milliseconds); });
+    await act(async () => root.render(createElement(Games, { sounds: { cancel() {}, play() {} } })));
+    const missedTactics = [...document.querySelectorAll("button")]
+      .find(button => button.textContent === "Missed tactics");
+    await act(async () => missedTactics.click());
+    const page = document.querySelector('[aria-label="Missed tactics from your games"]');
+    assert.match(page.textContent, /Scanning for tactic candidates/);
+    assert.match(page.textContent, /No confirmed misses/);
+    assert.equal(listReads, 1);
+
+    scanComplete = true;
+    listUnavailable = true;
+    await advance(5000);
+    await advance(300);
+    assert.equal(listReads, 3, "the list refresh and its retry both failed");
+    assert.match(page.textContent, /Candidate scan complete/);
+    assert.match(page.textContent, /No confirmed misses on this page\./);
+
+    listUnavailable = false;
+    rows = [finding];
+    await advance(5000);
+    assert.equal(listReads, 4);
+    assert.match(page.textContent, /Pin · Learner vs Opponent/);
+    assert.doesNotMatch(page.textContent, /No confirmed misses/);
+  } finally {
+    await act(async () => root.unmount());
+    delete globalThis.document;
+    delete globalThis.window;
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  }
+});
