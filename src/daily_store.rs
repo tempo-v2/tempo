@@ -4738,9 +4738,22 @@ mod tests {
         let held = expected.iter().min().unwrap().clone();
         expected.remove(&held);
         let basis = clock(&db)?.openings;
+        db.execute_batch(
+            "CREATE TABLE test_stale_opening_publications (version INTEGER NOT NULL);
+             CREATE TRIGGER test_audit_opening_publication AFTER UPDATE OF openings_version ON daily_day
+             WHEN NEW.openings_version != (SELECT openings FROM daily_clock WHERE singleton=1)
+             BEGIN INSERT INTO test_stale_opening_publications VALUES (NEW.openings_version); END;",
+        )?;
         let writer = Writer::start(db, None)?;
         let (stop, shutdown) = tokio::sync::watch::channel(false);
-        let expiry = Arc::new(priority::InputExpiryFixture::default());
+        let expiry = Arc::new(priority::InputExpiryFixture {
+            ordinary_publication: Some(priority::OrdinaryPublicationGate {
+                version: basis,
+                waiting: Default::default(),
+                release: Default::default(),
+            }),
+            ..priority::InputExpiryFixture::default()
+        });
         let worker = tokio::task::spawn_blocking({
             let fixture = expiry.clone();
             let writer = writer.clone();
@@ -4751,26 +4764,38 @@ mod tests {
             }
         });
         let verify = async {
+            let gate = expiry.ordinary_publication.as_ref().unwrap();
             tokio::time::timeout(Duration::from_secs(8), async {
-                while expiry.expiries.load(SeqCst) < 2 {
+                while !gate.waiting.load(SeqCst) {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            }).await.context("The opening consumer did not span multiple read expiries")?;
-            let fresh = writer.foreground(move |db| {
-                db.execute("UPDATE daily_day SET opening_extra=21 WHERE day=(SELECT current_day FROM daily_clock)", [])?;
-                queue_store::hold_card(db, &held, "opening", None)?;
-                Ok(clock(db)?.openings)
+            }).await.context("The old opening basis never reached publication")?;
+            let old_expiries = expiry.expiries.load(SeqCst);
+            ensure!(old_expiries >= 2, "The old basis did not cross multiple expiries");
+            let fresh = writer.foreground({
+                let key = key.clone();
+                move |db| {
+                    let tx = db.transaction_with_behavior(Immediate)?;
+                    ensure!(day(&tx, &key)?.context("Missing Study day")?.openings != Some(basis));
+                    tx.execute("UPDATE daily_day SET opening_extra=21 WHERE day=?1", [&key])?;
+                    queue_store::hold_card(&tx, &held, "opening", None)?;
+                    let fresh = clock(&tx)?.openings;
+                    tx.commit()?;
+                    Ok(fresh)
+                }
             }).await?;
             ensure!(basis != fresh);
+            gate.release.store(true, SeqCst);
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
                     let snapshot = read.unchecked_transaction()?;
                     let current = day(&snapshot, &key)?.context("Missing Study day")?;
-                    ensure!(current.openings != Some(basis), "An expired opening basis published");
+                    let stale: i64 = snapshot.query_row("SELECT count(*) FROM test_stale_opening_publications", [], |row| row.get(0))?;
+                    ensure!(stale == 0, "An expired opening basis published");
                     if current.openings == Some(fresh) {
                         ensure!(current.opening_head > 0);
-                        ensure!(expiry.expiries.load(SeqCst) >= 4, "Fresh basis did not cross multiple expiries");
+                        ensure!(expiry.expiries.load(SeqCst) >= old_expiries + 2, "Fresh basis did not cross multiple expiries");
                         let selected: HashSet<String> = snapshot.prepare(
                             "SELECT card_id FROM daily_new WHERE day=?1 AND generation=?2 AND committed=0",
                         )?.query_map((&key, current.opening_head), |row| row.get(0))?
