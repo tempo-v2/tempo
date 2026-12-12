@@ -1511,7 +1511,7 @@ fn openings(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings> {
 
 fn opening_rows(db: &Connection, day: &Day, clock: &Clock) -> Result<Openings<AuthoredRows>> {
     daily_plan::complete_inline(capture_opening_rows(
-        db, day, clock, async || false, &Quantum::default(),
+        db, day, clock, async || false,
     ))
 }
 
@@ -1520,11 +1520,10 @@ async fn capture_opening_rows(
     day: &Day,
     clock: &Clock,
     stopped: impl AsyncFn() -> bool,
-    quantum: &Quantum,
 ) -> Result<Openings<AuthoredRows>> {
     let mut focus = match focus::scope(db, &day.key)? {
         Some(scope) => {
-            let cards = scope.cards_resumable(db, quantum).await?;
+            let cards = scope.cards_resumable(db, &stopped).await?.ok_or(OpeningProjectionExpired)?;
             Some((scope, cards))
         }
         None => None,
@@ -7136,6 +7135,27 @@ mod tests {
             measured[0],
             measured[1]
         );
+
+        // This published route starts at e4 and sorts after the context-only
+        // routes at that prefix. Availability keeps its one-page budget.
+        save(&db, vec!["e2e4".into(), "h7h6".into()], 0, Some(&book))?;
+        assert!(matches!(unseen(), Err(error) if error.is::<catalog::RouteUnavailable>()));
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read {
+                table_name: "opening_catalog_line",
+                column_name: "drill_root" | "drill_path",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let issued = review::next_at(&mut db, Next { after: None, dataset: Some(dataset.clone()) }, now)?
+            .expect("Focus should issue the newly authored lead-in from the prepared order");
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let view = serde_json::to_value(issued)?;
+        assert_eq!(view["opening"]["index"], 0);
+        assert_eq!(introduction(&view), "e2e4");
         assert_eq!(
             serde_json::to_value(focus::current(&db, now)?)?["request"],
             request

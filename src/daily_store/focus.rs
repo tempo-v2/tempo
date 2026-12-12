@@ -275,21 +275,24 @@ pub(super) struct FocusCard {
 
 impl Scope {
     pub(super) fn cards(&self, db: &Connection) -> Result<Vec<FocusCard>> {
-        crate::daily_plan::complete_inline(self.cards_resumable(db, &super::Quantum::default()))
+        let mut capture = self.capture(db, PrefixSearch::SinglePage)?;
+        crate::daily_plan::complete_inline(capture.resume(db, self, &async || false))
+            .map(|cards| cards.expect("interactive Focus does not yield"))
     }
 
     pub(super) async fn cards_resumable(
         &self,
         db: &Connection,
-        quantum: &super::Quantum,
-    ) -> Result<Vec<FocusCard>> {
-        self.capture_cards(db)?.resume(db, self, &async || {
-            quantum.checkpoint().await;
-            false
-        }).await.map(|result| result.expect("non-expiring Focus checkpoint"))
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<Option<Vec<FocusCard>>> {
+        self.capture_cards(db)?.resume(db, self, stopped).await
     }
 
     pub(super) fn capture_cards(&self, db: &Connection) -> Result<CardsCapture> {
+        self.capture(db, PrefixSearch::Resumable(None))
+    }
+
+    fn capture(&self, db: &Connection, prefix_search: PrefixSearch) -> Result<CardsCapture> {
         let Some(line) = &self.line else {
             return Ok(CardsCapture::Repertoire {
                 after: String::new(), cards: Vec::new(), bytes: 0,
@@ -312,6 +315,7 @@ impl Scope {
         Ok(CardsCapture::Exact(Box::new(ExactCards {
             route, start_at, remaining, board, ply: 0, complete: true,
             occurrences: HashMap::new(),
+            prefix_search,
         })))
     }
 }
@@ -330,6 +334,40 @@ pub(super) struct ExactCards {
     ply: usize,
     complete: bool,
     occurrences: HashMap<String, (usize, bool)>,
+    prefix_search: PrefixSearch,
+}
+
+enum PrefixSearch {
+    SinglePage,
+    Resumable(Option<catalog::PrefixWitness>),
+}
+
+impl PrefixSearch {
+    async fn prove(
+        &mut self,
+        db: &Connection,
+        scope: &Scope,
+        root: &str,
+        prefix: &[String],
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<Option<bool>> {
+        let Self::Resumable(pending) = self else {
+            return catalog::published_authorizes_prefix(
+                db, &scope.repertoire, &scope.color, root, prefix,
+            ).map(Some);
+        };
+        if pending.is_none() {
+            *pending = catalog::PrefixWitness::new(&scope.repertoire, &scope.color, root, prefix)?;
+        }
+        let Some(witness) = pending.as_mut() else {
+            return Ok(Some(false));
+        };
+        let proved = witness.resume(db, stopped).await?;
+        if proved.is_some() {
+            *pending = None;
+        }
+        Ok(proved)
+    }
 }
 
 impl CardsCapture {
@@ -402,10 +440,16 @@ impl ExactCards {
                     let remaining = self.remaining.checked_sub(answer_bytes + card.len()).ok_or(Preparing)?;
                     if matching {
                         let teachable = self.occurrences.get(&card).is_some_and(|(_, authorized)| *authorized);
-                        let newly_authorized = !teachable && (self.ply >= self.start_at
-                            || catalog::published_authorizes_prefix(
-                                db, &scope.repertoire, &scope.color, &self.route.fen, &self.route.moves[..=self.ply],
-                            )?);
+                        let newly_authorized = if !teachable && self.ply < self.start_at {
+                            let Some(proved) = self.prefix_search.prove(
+                                db, scope, &self.route.fen, &self.route.moves[..=self.ply], stopped,
+                            ).await? else {
+                                return Ok(None);
+                            };
+                            proved
+                        } else {
+                            !teachable
+                        };
                         let occurrence = self.occurrences.entry(card).or_insert((self.ply, false));
                         if newly_authorized {
                             *occurrence = (self.ply, true);

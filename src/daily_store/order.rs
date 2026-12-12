@@ -388,7 +388,10 @@ async fn capture_focus_input(
     let selector = if scope.line.is_some() {
         #[cfg(test)]
         super::delay_focus_capture_for_test(quantum).await;
-        let cards = scope.cards_resumable(db, quantum).await?;
+        let cards = scope.cards_resumable(db, &async || {
+            quantum.checkpoint().await;
+            false
+        }).await?.expect("capture deadline is enforced by the caller");
         serde_json::to_string(
             &cards.iter().filter(|entry| entry.teachable).map(|entry| &entry.card).collect::<Vec<_>>(),
         )?

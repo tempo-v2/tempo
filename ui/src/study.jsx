@@ -15,7 +15,7 @@ import { decodePuzzle, deliverPuzzleCommand, payoffDescription, PuzzleBoard } fr
 import { hasPendingPuzzleCommand, importPuzzleCommand, nextPuzzleCommand } from "./puzzle-journal.js";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { commandAttempt, readView, readViewWithRetry, selectionAttempt, visibleRead } from "./api.js";
+import { commandAttempt, readView, retryView, selectionAttempt, visibleRead } from "./api.js";
 import {
   answerIntent, answerKey, answerPayload, hasOpeningLeave, hasPendingAnswer, hasPendingOpeningAction, importPredecessorAnswer,
   isMove, nextOpeningAction, nextSavedAnswer, openingKey, resolveAnswer,
@@ -87,9 +87,15 @@ function useStudyCounts(dataset, enabled) {
       const request = new AbortController();
       pending = request;
       dirty = false;
-      markUnconfirmed();
       try {
-        const totals = await readViewWithRetry("study/counts", request.signal);
+        const totals = await retryView(async () => {
+          try {
+            return await readView("study/counts", request.signal);
+          } catch (error) {
+            if (active && !dirty) markUnconfirmed();
+            throw error;
+          }
+        }, request.signal);
         const valid = [totals?.new, totals?.reviews, totals?.immediate, totals?.captured, totals?.games].every(validStudyCount) &&
           typeof totals.dataset === "string" && Boolean(totals.dataset) &&
           typeof totals.preparing === "boolean" && typeof totals.day === "string" &&

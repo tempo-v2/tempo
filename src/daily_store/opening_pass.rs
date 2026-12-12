@@ -1,6 +1,6 @@
 //! Queue preparation for taking eligible work along one authored route.
 use super::{Day, order::Entry};
-use crate::{chess, daily_store::Preparing};
+use crate::{catalog, chess, daily_store::Preparing};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -178,13 +178,26 @@ pub(super) async fn prepare_one(
                 if chess::color_name(board.turn()) == color
                     && chess::position_id(&board) == position
                     && answers.contains(&chess::uci(movement))
-                    && (ply >= row.start_at || focus.is_some() && crate::catalog::published_authorizes_prefix(
-                        db, &repertoire, &color, &route.fen, &route.moves[..=ply],
-                    )?)
-                    && legal_alternatives(&board, &answers, deadline, quantum).await?
                 {
-                    target = Some(ply);
-                    break;
+                    let authored = if ply >= row.start_at {
+                        true
+                    } else if focus.is_some_and(|scope| scope.line.is_some()) {
+                        let mut proof = catalog::PrefixWitness::new(
+                            &repertoire, &color, &route.fen, &route.moves[..=ply],
+                        )?.ok_or(Preparing)?;
+                        proof.resume(db, &async || {
+                            quantum.checkpoint().await;
+                            Instant::now() >= deadline
+                        }).await?.ok_or(Preparing)?
+                    } else {
+                        focus.is_some() && catalog::published_authorizes_prefix(
+                            db, &repertoire, &color, &route.fen, &route.moves[..=ply],
+                        )?
+                    };
+                    if authored && legal_alternatives(&board, &answers, deadline, quantum).await? {
+                        target = Some(ply);
+                        break;
+                    }
                 }
                 board.play_unchecked(movement);
             }
