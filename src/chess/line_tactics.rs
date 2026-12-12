@@ -87,6 +87,13 @@ struct ProvedGeometry {
     targets: Bitboard,
 }
 
+#[derive(Clone, Copy)]
+enum RequiredReply {
+    Any,
+    RevealedAttack,
+    ExposesRear(Ray),
+}
+
 fn deadline_check(deadline: Instant) -> Result<()> {
     ensure!(Instant::now() < deadline, "Line tactic proof timed out");
     Ok(())
@@ -309,14 +316,24 @@ fn prove_geometry(
     deadline: Instant,
 ) -> Result<Option<ProvedGeometry>> {
     match geometry {
-        Geometry::Ray(Ray {
-            slider,
-            front,
-            rear,
-        }) => {
+        Geometry::Ray(
+            ray @ Ray {
+                slider,
+                front,
+                rear,
+            },
+        ) => {
             let targets = Bitboard::from_square(front).with(rear);
+            let required = if after.board().role_at(rear) == Some(Role::King) {
+                if !pin_denies_escape(after, ray, deadline)? {
+                    return Ok(None);
+                }
+                RequiredReply::Any
+            } else {
+                RequiredReply::ExposesRear(ray)
+            };
             Ok(
-                payoff_through(after, root, (slider, targets), None, false, deadline)?.map(
+                payoff_through(after, root, (slider, targets), None, required, deadline)?.map(
                     |(payoff, targets)| ProvedGeometry {
                         payoff,
                         arrow: [slider, front],
@@ -383,15 +400,24 @@ fn prove_geometry(
                     check_restricted_targets(after, slider, attacker, targets, deadline)?;
                 secondary = restricted.any().then_some((attacker, restricted));
             }
-            Ok(
-                payoff_through(after, root, (slider, primary), secondary, !check, deadline)?.map(
-                    |(payoff, targets)| ProvedGeometry {
-                        payoff,
-                        arrow: [slider, target],
-                        targets,
-                    },
-                ),
-            )
+            let required = if check {
+                RequiredReply::Any
+            } else {
+                RequiredReply::RevealedAttack
+            };
+            Ok(payoff_through(
+                after,
+                root,
+                (slider, primary),
+                secondary,
+                required,
+                deadline,
+            )?
+            .map(|(payoff, targets)| ProvedGeometry {
+                payoff,
+                arrow: [slider, target],
+                targets,
+            }))
         }
     }
 }
@@ -462,6 +488,40 @@ fn recaptures_constrained_by_check(
         })
 }
 
+fn position_without_slider(board: &Chess, slider: Square) -> Option<Chess> {
+    let mut setup = board.to_setup(EnPassantMode::Always);
+    setup.board.discard_piece_at(slider);
+    setup.castling_rights.discard(slider);
+    Chess::from_setup(setup, board.castles().mode()).ok()
+}
+
+fn uses_slider_square(reply: Move, from: Square, slider: Square) -> bool {
+    reply.is_castle() || reply.to() == slider || attacks::between(from, reply.to()).contains(slider)
+}
+
+/// The exact pin must deny a move that would let its victim escape the slider.
+fn pin_denies_escape(board: &Chess, ray: Ray, deadline: Instant) -> Result<bool> {
+    let Some(without_slider) = position_without_slider(board, ray.slider) else {
+        return Ok(false);
+    };
+    let slider = board.board().piece_at(ray.slider).expect("pinning piece");
+    for reply in without_slider.legal_moves() {
+        deadline_check(deadline)?;
+        if reply.from() != Some(ray.front)
+            || uses_slider_square(reply, ray.front, ray.slider)
+            || attacks::aligned(ray.slider, ray.rear, reply.to())
+            || board.is_legal(reply)
+        {
+            continue;
+        }
+        let escaped = without_slider.clone().play(reply)?;
+        if !attacks::attacks(ray.slider, slider, escaped.board().occupied()).contains(reply.to()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// A second threat belongs to the discovery only if the opened check removes
 /// a defense. Keep the remaining checkers, and disregard moves that become
 /// physically possible only because the revealed slider's square was emptied.
@@ -472,21 +532,14 @@ fn check_restricted_targets(
     targets: Bitboard,
     deadline: Instant,
 ) -> Result<Bitboard> {
-    let mut setup = board.to_setup(EnPassantMode::Always);
-    setup.board.discard_piece_at(slider);
-    setup.castling_rights.discard(slider);
-    let Ok(without_slider) = Chess::from_setup(setup, board.castles().mode()) else {
+    let Some(without_slider) = position_without_slider(board, slider) else {
         return Ok(Bitboard::EMPTY);
     };
     let mut restricted = Bitboard::EMPTY;
     for reply in without_slider.legal_moves() {
         deadline_check(deadline)?;
         let Some(from) = reply.from() else { continue };
-        if reply.is_castle()
-            || reply.to() == slider
-            || attacks::between(from, reply.to()).contains(slider)
-            || board.is_legal(reply)
-        {
+        if uses_slider_square(reply, from, slider) || board.is_legal(reply) {
             continue;
         }
         let victim = match reply {
@@ -506,18 +559,18 @@ fn check_restricted_targets(
 }
 
 /// A legal reply must leave a certified win on one of this motif's targets.
-/// An opened non-check ray must contribute against at least one defense.
+/// Required reply evidence establishes that the named ray changes the payoff.
 fn payoff_through(
     after: &Chess,
     root: Move,
     primary: (Square, Bitboard),
     secondary: Option<(Square, Bitboard)>,
-    require_primary: bool,
+    required: RequiredReply,
     deadline: Instant,
 ) -> Result<Option<(forks::Payoff, Bitboard)>> {
     let mut hardest: Option<forks::Payoff> = None;
     let mut clean = true;
-    let mut relies_on_primary = false;
+    let mut witnessed = matches!(required, RequiredReply::Any);
     let mut won = Bitboard::EMPTY;
     let captures = |movement: Move, (attacker, targets): (Square, Bitboard)| {
         movement.from() == Some(attacker) && targets.contains(movement.to())
@@ -537,15 +590,26 @@ fn payoff_through(
             },
             deadline,
         )?;
-        let secondary_wins = secondary
-            .is_some_and(|target| wins.iter().any(|(capture, _)| captures(*capture, target)));
+        if !witnessed {
+            witnessed = match required {
+                RequiredReply::Any => true,
+                RequiredReply::RevealedAttack => secondary.is_none_or(|target| {
+                    wins.iter().all(|(capture, _)| !captures(*capture, target))
+                }),
+                RequiredReply::ExposesRear(ray) => {
+                    reply.from() == Some(ray.front)
+                        && !reply.is_castle()
+                        && wins.iter().any(|(capture, _)| capture.to() == ray.rear)
+                        && !legal_threat(&after.clone().play(reply)?, ray.slider, reply.to())
+                }
+            };
+        }
         for (capture, _) in &wins {
             won.add(capture.to());
         }
         let Some(best) = forks::preferred_payoff(wins) else {
             return Ok(None);
         };
-        relies_on_primary |= !secondary_wins;
         clean &= best.clean;
         if hardest.as_ref().is_none_or(|previous| {
             (best.gain, best.clean, &best.movements)
@@ -554,7 +618,7 @@ fn payoff_through(
             hardest = Some(best);
         }
     }
-    if require_primary && !relies_on_primary {
+    if !witnessed {
         return Ok(None);
     }
     Ok(hardest.map(|mut line| {
@@ -785,6 +849,83 @@ mod tests {
                 kind.label()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_absolute_pin_does_not_get_credit_for_a_trapped_front_piece() -> Result<()> {
+        let root = Root {
+            movement: "a7a8".to_owned(),
+            kind: Kind::Pin,
+        };
+        for fen in [
+            "1n5k/R2p4/p1p5/8/8/8/8/7K w - - 0 1",
+            "1n5k/R2p4/p1pn4/1n6/8/3PPP2/8/7K w - - 0 1",
+        ] {
+            let board = position(fen)?;
+            assert!(roots(&board, Family::Pin, deadline())?.contains(&root));
+            assert!(
+                prove(&board, &root, deadline())?.is_none(),
+                "the trapped b8 knight has no escape to deny in {fen}"
+            );
+        }
+        let unpinned = position("1n6/R2p3k/p1p5/8/8/8/8/7K w - - 0 1")?;
+        let after = unpinned
+            .clone()
+            .play(parse_move(&unpinned, &root.movement)?)?;
+        assert!(
+            after
+                .legal_moves()
+                .iter()
+                .all(|reply| reply.from() != Some(Square::B8))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn credible_front_escapes_can_leave_a_profitable_rear_capture() -> Result<()> {
+        for (kind, fen, front_escape) in [
+            (Kind::Pin, "7k/8/3r4/2n1P3/3P4/8/1BP4P/7K w - - 0 1", "c5b7"),
+            (
+                Kind::Skewer,
+                "7k/8/3n4/2r1P3/8/8/1BP4P/7K w - - 0 1",
+                "c5c6",
+            ),
+        ] {
+            let board = position(fen)?;
+            let root = Root {
+                movement: "b2a3".to_owned(),
+                kind,
+            };
+            assert!(roots(&board, kind.family(), deadline())?.contains(&root));
+            let after = board.clone().play(parse_move(&board, &root.movement)?)?;
+            let defended = after.clone().play(parse_move(&after, front_escape)?)?;
+            assert!(parse_move(&defended, "a3d6").is_ok());
+            assert!(
+                prove(&board, &root, deadline())?.is_some(),
+                "{} has a connected ray payoff",
+                kind.label()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_trapped_front_piece_does_not_establish_a_skewer_payoff() -> Result<()> {
+        let board = position("7k/8/2pn4/1brpP3/2p5/8/1BP4P/7K w - - 0 1")?;
+        let root = Root {
+            movement: "b2a3".to_owned(),
+            kind: Kind::Skewer,
+        };
+        assert!(roots(&board, Family::Skewer, deadline())?.contains(&root));
+        let after = board.clone().play(parse_move(&board, &root.movement)?)?;
+        assert!(
+            after
+                .legal_moves()
+                .iter()
+                .all(|reply| reply.from() != Some(Square::C5))
+        );
+        assert!(prove(&board, &root, deadline())?.is_none());
         Ok(())
     }
 }
