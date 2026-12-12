@@ -123,19 +123,29 @@ test("automatic tactic feedback uses saved root scores after any visible settled
     const fen = "r4rk1/pp3ppp/4pn2/2Pp2P1/N2n4/1P3P2/1P1K3P/R4B1R b - - 0 17";
     const solution = { fen, moves: ["d4f3", "d2c3", "f3g5"] };
     const cp = white => ({ kind: "centipawns", white });
-    const payload = { depth: 10, best: "d4f3", targets: ["d2", "g5"], best_score: cp(-300),
+    const payload = { depth: 10, best: "d4f3", arrows: [["f3", "d2"], ["f3", "g5"]], best_score: cp(-300),
       game: { first_move: "d4b3", score: cp(-196) },
       tried: { first_move: "d4c2", score: { kind: "mate", winner: "white", moves: 3 } } };
     const expectedShapes = [{ orig: "f3", dest: "d2", brush: "blue" }, { orig: "f3", dest: "g5", brush: "blue" }];
     assert.deepEqual(decodeTacticFeedback(payload, fen, "d4f3")?.shapes, expectedShapes);
-    assert.equal(decodeTacticFeedback({ ...payload, targets: ["d2", "h5"] }, fen, "d4f3"), null);
+    assert.equal(decodeTacticFeedback({ ...payload, arrows: [["f3", "d2"], ["f3", "h5"]] }, fen, "d4f3"), null);
+
+    const discoveredFen = "k7/8/8/3p4/8/8/N7/R6K w - - 0 1";
+    const discovered = { depth: 10, best: "a2c3", arrows: [["a1", "a8"]], best_score: cp(300),
+      game: { first_move: "h1g1", score: cp(0) } };
+    assert.deepEqual(decodeTacticFeedback(discovered, discoveredFen, "a2c3")?.shapes,
+      [{ orig: "a1", dest: "a8", brush: "blue" }]);
+    assert.deepEqual(decodeTacticFeedback(discovered, discoveredFen, "a2b4")?.shapes, []);
+    assert.equal(decodeTacticFeedback({ ...discovered, arrows: [["c3", "a8"]] }, discoveredFen, "a2c3"), null);
+    assert.equal(decodeTacticFeedback({ ...discovered, arrows: [["a1", "a8"], ["a1", "a8"]] }, discoveredFen, "a2c3"), null);
 
     const calls = [];
     t.mock.method(globalThis, "fetch", async url => {
       calls.push(url);
       if (url.includes("/8?")) return new Response(null, { status: 503 });
+      if (url.includes("/12?")) return Response.json(discovered);
       if (!url.includes("/7?")) {
-        return Response.json({ ...payload, targets: [], tried: null, game_glyphs: ["blunder"] });
+        return Response.json({ ...payload, arrows: [], tried: null, game_glyphs: ["blunder"] });
       }
       return Response.json(payload);
     });
@@ -175,6 +185,9 @@ test("automatic tactic feedback uses saved root scores after any visible settled
     assert.equal(content(), "");
     assert.deepEqual(shapes, []);
     assert.equal(calls.length, 5);
+    await render({ ...firstDecisionAgain, solution: { fen: discoveredFen, moves: ["a2c3"] } }, 12);
+    assert.deepEqual(shapes, [{ orig: "a1", dest: "a8", brush: "blue" }]);
+    assert.match(content(), /Best move · Nc3\+/);
   } finally {
     await act(async () => root.unmount());
     for (const key of ["document", "window", "IS_REACT_ACT_ENVIRONMENT"]) delete globalThis[key];
@@ -257,7 +270,7 @@ test("mounted full-line review keeps nonduplicate glyphs for the exact submitted
   const moves = ["e2e4", "e7e5", "g1f3"];
   const solution = { fen: start.fen(), moves };
   const cp = white => ({ kind: "centipawns", white });
-  const comparison = { depth: 10, best: "e2e4", targets: [], best_score: cp(300),
+  const comparison = { depth: 10, best: "e2e4", arrows: [], best_score: cp(300),
     game: { first_move: "f2f3", score: cp(200) }, game_glyphs: ["white_better"] };
   const defaultView = { dataset: "glyphs", play: 19, mode: "study", color: "white",
     puzzle: "line", fen: start.fen(), legal: [], last_move: null, result: { rating: "Again" }, solution };

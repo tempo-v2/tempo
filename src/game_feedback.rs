@@ -257,15 +257,17 @@ fn enqueue(tx: &Transaction<'_>, pair: &Pair, saved: Option<&Work>) -> Result<Op
     }
     let generation = match saved {
         Some(saved) => {
-            if !job_store::retry_comparison(tx, saved.job)? {
-                return Ok(None);
-            }
-            // A failed job can resume only while its original checkpoint is usable.
-            if saved.state == State::Failed && !tx.query_row(
+            let resumes = saved.state == State::Failed && !tx.query_row(
                 "SELECT checkpoint_damaged FROM repertoire_feedback WHERE job_id=?1",
                 [saved.job],
                 |row| row.get::<_, bool>(0),
-            )? {
+            )?;
+            // Resuming keeps the admitted revision, even when there is no seal yet.
+            let new_version = (!resumes).then_some(REPERTOIRE_VERSION);
+            if !job_store::retry_comparison(tx, saved.job, new_version)? {
+                return Ok(None);
+            }
+            if resumes {
                 return Ok(Some(saved.generation));
             }
             tx.query_row(
@@ -380,7 +382,15 @@ pub struct Report {
     decisions: Vec<RepertoireDecision>,
 }
 
-pub fn prepare(db: &Connection, pair: Pair, deadline: Instant) -> Result<Vec<u8>> {
+pub(crate) fn supports_report_version(version: i64) -> bool {
+    version == scanner::REPERTOIRE_V2
+}
+
+pub fn prepare(db: &Connection, pair: Pair, version: i64, deadline: Instant) -> Result<Vec<u8>> {
+    ensure!(
+        supports_report_version(version),
+        "unsupported repertoire comparator version"
+    );
     let snapshot = db.unchecked_transaction()?;
     let (learner_color, repertoire_revision) = scope(&snapshot, &pair)?;
     let game = games::read(&snapshot, &pair.game)?;
@@ -388,7 +398,7 @@ pub fn prepare(db: &Connection, pair: Pair, deadline: Instant) -> Result<Vec<u8>
         pair,
         learner_color,
         repertoire_revision,
-        comparator_version: REPERTOIRE_VERSION,
+        comparator_version: version,
         followed: 0,
         differed: 0,
         unassessed: 0,
@@ -462,11 +472,12 @@ impl std::fmt::Display for DamagedCheckpoint {
 
 impl std::error::Error for DamagedCheckpoint {}
 
-fn validate_report(bytes: &[u8], claim: &Claim, before: usize) -> Result<Report> {
+fn validate_report(bytes: &[u8], claim: &Claim, version: i64, before: usize) -> Result<Report> {
     ensure!(bytes.len() <= MAX_REPORT_BYTES, "invalid comparison file size");
     let report: Report = serde_json::from_slice(bytes).context("invalid saved comparison")?;
     ensure!(
-        report.comparator_version == REPERTOIRE_VERSION
+        supports_report_version(version)
+            && report.comparator_version == version
             && report.pair.game == claim.pair.game
             && report.pair.repertoire == claim.pair.repertoire
             && report.decisions.len() <= MAX_DECISIONS
@@ -495,15 +506,17 @@ impl Batch {
         db: &Connection,
         job: i64,
         claim: Claim,
+        version: i64,
         file: String,
         before: usize,
         bytes: Vec<u8>,
     ) -> Result<Self> {
-        let report = validate_report(&bytes, &claim, before).map_err(DamagedCheckpoint)?;
+        let report = validate_report(&bytes, &claim, version, before).map_err(DamagedCheckpoint)?;
         let through = (before + MAX_FINDINGS_PER_APPLY).min(report.decisions.len());
         let prefixes = games::miss_counts::prefixes(
             db,
             &claim.pair.game,
+            report.comparator_version,
             report.decisions[before..through].iter().filter_map(|d| {
                 matches!(d.outcome, RepertoireOutcome::Differed { .. }).then_some(d.ply)
             }),
@@ -529,6 +542,7 @@ pub fn apply(db: &mut Connection, batch: &Batch) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let before = tx.total_changes();
     let finished = batch.finished();
+    let version = batch.report.comparator_version;
     let generation: i64 = tx.query_row(
         "SELECT generation FROM repertoire_feedback WHERE job_id=?1",
         [batch.job],
@@ -543,7 +557,7 @@ pub fn apply(db: &mut Connection, batch: &Batch) -> Result<()> {
             file: &batch.file,
             before: batch.before,
             next: (!finished).then_some(batch.through),
-            version: REPERTOIRE_VERSION,
+            version,
         },
     )?;
     for decision in &batch.report.decisions[batch.before..batch.through] {
@@ -557,7 +571,7 @@ pub fn apply(db: &mut Connection, batch: &Batch) -> Result<()> {
                     repertoire: &batch.claim.pair.repertoire,
                     answer_version,
                     played: &decision.played.uci,
-                    detector_version: REPERTOIRE_VERSION,
+                    detector_version: version,
                 },
                 &batch.prefixes,
             )?;
@@ -572,7 +586,7 @@ pub fn apply(db: &mut Connection, batch: &Batch) -> Result<()> {
                 batch.job,
                 batch.claim.generation,
                 batch.report.repertoire_revision,
-                REPERTOIRE_VERSION,
+                version,
                 batch.bytes
             ],
         )?;

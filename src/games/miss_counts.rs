@@ -1,5 +1,5 @@
 //! Games' addressed count of archived, versioned learner departures.
-use crate::{game_ir::Mainline, scanner::REPERTOIRE_VERSION};
+use crate::{game_ir::Mainline, scanner::REPERTOIRE_V2};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,7 +36,7 @@ pub fn upgrade(db: &Connection) -> Result<()> {
         FROM mismatches m JOIN games g ON g.id=m.game_id
         WHERE m.detector_version=?1 AND m.ply>0",
     )?;
-    let mut rows = stmt.query([REPERTOIRE_VERSION])?;
+    let mut rows = stmt.query([REPERTOIRE_V2])?;
     while let Some(row) = rows.next()? {
         record(
             db,
@@ -56,8 +56,12 @@ pub type Prefixes = BTreeMap<usize, blake3::Hash>;
 pub fn prefixes(
     db: &Connection,
     game: &str,
+    version: i64,
     plies: impl IntoIterator<Item = usize>,
 ) -> Result<Prefixes> {
+    if version != REPERTOIRE_V2 {
+        return Ok(Prefixes::new());
+    }
     let wanted: BTreeSet<_> = plies.into_iter().filter(|ply| *ply > 0).collect();
     let mut found = Prefixes::new();
     let Some(&end) = wanted.last() else {
@@ -170,7 +174,7 @@ pub fn write_mismatch(db: &Connection, miss: Mismatch<'_>, prefixes: &Prefixes) 
             miss.detector_version
         ],
     )?;
-    if inserted == 1 && miss.detector_version == REPERTOIRE_VERSION {
+    if inserted == 1 && miss.detector_version == REPERTOIRE_V2 {
         apply(db, miss.ply, miss.repertoire, miss.answer_version, prefixes)?;
     }
     Ok(())

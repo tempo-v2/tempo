@@ -86,7 +86,8 @@ fn start(db: &mut Connection, pair: &Pair) -> Result<i64> {
 
 fn seal(db: &mut Connection, pair: &Pair, job: i64, file: &str) -> Result<Vec<u8>> {
     assert_eq!(job_store::next(db, None, true)?.unwrap().id, job);
-    let bytes = prepare(db, pair.clone(), deadline())?;
+    let (version, _) = job_store::detector_checkpoint(db, job)?;
+    let bytes = prepare(db, pair.clone(), version, deadline())?;
     crate::game_payload_store::stage_fixture(db, file, crate::game_payload_store::Kind::Comparison, &bytes)?;
     seal_detector(db, job, &pair.game, file)?;
     Ok(bytes)
@@ -100,7 +101,8 @@ fn make_batch(
     bytes: Vec<u8>,
 ) -> Result<Batch> {
     assert_eq!(job_store::next(db, None, true)?.unwrap().id, job);
-    Batch::decode(db, job, claim(db, job)?, file.into(), before, bytes)
+    let (version, _) = job_store::detector_checkpoint(db, job)?;
+    Batch::decode(db, job, claim(db, job)?, version, file.into(), before, bytes)
 }
 
 fn complete(db: &mut Connection, pair: &Pair) -> Result<View> {
@@ -776,6 +778,119 @@ fn damaged_partial_comparison_retries_a_fresh_generation_after_reopen() -> Resul
     shutdown.send_replace(true);
     writer.close();
     thread.join().expect("fixture writer panicked")?;
+    Ok(())
+}
+
+#[test]
+fn retained_v2_report_applies_its_saved_codec_and_drill_projection() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("retained-comparison-codec.sqlite3");
+    let mut db = Database::init(&path)?;
+    let movetext = (1..=52)
+        .map(|turn| {
+            format!(
+                "{turn}. {}",
+                if turn % 2 == 1 { "Nf3 Nf6" } else { "Ng1 Ng8" }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let pair = Pair {
+        game: game(&db, &movetext)?,
+        repertoire: opening(&db, "Repetition", "white", &["d2d4"])?,
+    };
+    let version = scanner::REPERTOIRE_V2;
+    let tx = db.transaction()?;
+    let job = job_store::enqueue_comparison(&tx, version)?.context("missing fixture job")?;
+    tx.execute(
+        "INSERT INTO repertoire_feedback(game_id,repertoire_id,job_id,generation) VALUES (?1,?2,?3,1)",
+        params![pair.game, pair.repertoire, job],
+    )?;
+    tx.commit()?;
+    let file = "retained-report-v2";
+    let bytes = seal(&mut db, &pair, job, file)?;
+    let mut wrong: Report = serde_json::from_slice(&bytes)?;
+    wrong.comparator_version = version + 1;
+    let claim = claim(&db, job)?;
+    assert!(validate_report(&serde_json::to_vec(&wrong)?, &claim, version, 0).is_err());
+    assert!(validate_report(&bytes, &claim, 1, 0).is_err());
+    let first = make_batch(&mut db, job, file, 0, bytes.clone())?;
+    assert!(!first.finished());
+    apply(&mut db, &first)?;
+    assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, job);
+    let failed = job_store::FailedTurn {
+        job_id: job,
+        message: "fixture retained failure".into(),
+    };
+    assert!(job_store::next(&mut db, Some(&failed), true)?.is_none());
+    drop(db);
+
+    let mut db = Database::open(&path)?;
+    let failed = get(&mut db, &pair)?.status;
+    assert_eq!((failed.state, failed.generation), (State::Failed, Some(1)));
+    assert_eq!(start(&mut db, &pair)?, job);
+    let retained = job_store::next(&mut db, None, true)?.context("missing retried comparison")?;
+    assert_eq!(
+        (retained.id, retained.window_offset),
+        (job, MAX_FINDINGS_PER_APPLY as u64)
+    );
+    assert_eq!(
+        job_store::detector_checkpoint(&db, job)?,
+        (version, Some((pair.game.clone(), file.into())))
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let _enter = runtime.enter();
+    let (shutdown, stop) = tokio::sync::watch::channel(false);
+    let (writer, thread) =
+        crate::writer::Writer::start_joinable(Database::open(&path)?, None, stop)?;
+    let resumed =
+        crate::jobs::run_feedback_turn_for_test(&path, &writer, &retained, deadline(), false);
+    shutdown.send_replace(true);
+    writer.close();
+    thread.join().expect("fixture writer panicked")?;
+    resumed?;
+
+    let completed = get(&mut db, &pair)?.status;
+    assert_eq!(
+        (completed.state, completed.generation),
+        (State::Complete, Some(1))
+    );
+    assert_eq!(completed.current, version == REPERTOIRE_VERSION);
+    assert_eq!(completed.completed.unwrap().comparator_version, version);
+    assert_eq!(job_store::detector_checkpoint(&db, job)?, (version, None));
+    let (offset, report): (i64, Vec<u8>) = db.query_row(
+        "SELECT j.window_offset,r.report FROM jobs j JOIN repertoire_feedback r ON r.job_id=j.id WHERE j.id=?1",
+        [job], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((offset, report), (0, bytes));
+    let occurrences: usize = db.query_row(
+        "SELECT count(*) FROM mismatches WHERE game_id=?1 AND repertoire_id=?2 AND detector_version=?3",
+        params![pair.game, pair.repertoire, version], |row| row.get(0),
+    )?;
+    assert_eq!(occurrences, 26);
+    let observe_prefixes = |db: &Connection| -> Result<usize> {
+        Ok(db.query_row(
+            "SELECT coalesce(sum(games),0) FROM drill_game_misses WHERE repertoire=?1",
+            [&pair.repertoire],
+            |row| row.get(0),
+        )?)
+    };
+    assert_eq!(observe_prefixes(&db)?, 25);
+    db.execute_batch("DROP TABLE drill_game_misses")?;
+    games::miss_counts::upgrade(&db)?;
+    assert_eq!(observe_prefixes(&db)?, 25);
+
+    assert!(crate::uploads::reclaim_payload(&mut db, &[], 0)?);
+    change_expected_move(&db, &pair.repertoire, "d2d4", "g1f3")?;
+    assert_eq!(start(&mut db, &pair)?, job);
+    assert_eq!(get(&mut db, &pair)?.status.generation, Some(2));
+    assert_eq!(
+        job_store::detector_checkpoint(&db, job)?,
+        (REPERTOIRE_VERSION, None)
+    );
     Ok(())
 }
 

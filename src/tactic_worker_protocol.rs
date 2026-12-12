@@ -49,6 +49,7 @@ pub enum FindingKind {
     #[default]
     Capture,
     Fork,
+    Line(i64),
 }
 
 impl FindingKind {

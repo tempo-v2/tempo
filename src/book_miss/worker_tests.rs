@@ -416,7 +416,7 @@ fn games_checkpoints_a_held_provider_after_the_launcher_runtime_stops() -> Resul
 
     let root = tempfile::tempdir()?;
     let database = root.path().join("games.sqlite3");
-    let db = Database::init(&database)?;
+    let mut db = Database::init(&database)?;
     let launcher = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -424,12 +424,19 @@ fn games_checkpoints_a_held_provider_after_the_launcher_runtime_stops() -> Resul
     let listener = launcher.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))?;
     let window = format!("http://{}/held", listener.local_addr()?);
     let cursor = json!({"from":0,"through":1000,"next":0,"windows":[window]});
-    db.execute(
-        "INSERT INTO jobs(provider,username,operation,status,cursor)
-         VALUES('lichess','Learner','all','queued',?1)",
-        [cursor.to_string()],
+    db.execute("INSERT INTO settings(provider,username) VALUES ('lichess','Learner')", [])?;
+    let job = crate::job_store::start(
+        &mut db,
+        crate::job_store::NewJob::Command(crate::job_store::StartJob {
+            provider: "lichess".into(),
+            operation: "all".into(),
+        }),
+        &crate::job_store::Admission::Enabled,
     )?;
-    let job = db.last_insert_rowid();
+    db.execute(
+        "UPDATE jobs SET cursor=?2 WHERE id=?1",
+        (job, cursor.to_string()),
+    )?;
     let writer = writer::Writer::start(db, None)?;
     let staging = uploads::Staging::start(&database)?;
     let (shutdown, stop) = tokio::sync::watch::channel(false);
