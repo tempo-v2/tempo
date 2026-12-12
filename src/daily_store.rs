@@ -1519,6 +1519,20 @@ async fn capture_opening_rows(
     Ok(capture_opening_input(db, day, clock, false, stopped).await?.0)
 }
 
+/// An indexed page may reach the worker quantum before it finishes. Resume
+/// from the same snapshot and cursor after yielding to the other Queue lanes.
+async fn resume_rebuild_read<T>(
+    mut read: impl FnMut() -> Result<T>,
+    stopped: &impl AsyncFn() -> bool,
+) -> Result<T> {
+    loop {
+        match read() {
+            Err(error) if interrupted(&error) => ensure!(!stopped().await, OpeningProjectionExpired),
+            result => return result,
+        }
+    }
+}
+
 async fn capture_opening_input(
     db: &Connection,
     day: &Day,
@@ -1542,6 +1556,15 @@ async fn capture_opening_input(
     }
     let authored = match &focus {
         Some((scope, _)) if scope.line.is_some() => None,
+        _ if manual_rebuild => {
+            let mut capture = PrerequisiteCapture::new(db, day, clock, None)?;
+            loop {
+                match capture.resume(db, &stopped).await {
+                    Err(error) if interrupted(&error) => ensure!(!stopped().await, OpeningProjectionExpired),
+                    result => break Some(result?.ok_or(OpeningProjectionExpired)?),
+                }
+            }
+        }
         _ => Some(capture_authored_rows(
             db,
             day,
@@ -1574,16 +1597,21 @@ async fn capture_opening_input(
     }
     for members in members.chunks(BATCH) {
         ensure!(!stopped().await, OpeningProjectionExpired);
-        input.read_member_page(db, day, members, &focused, focus.is_some(), priority, manual_rebuild, &mut bytes)?;
+        let mut read = || input.read_member_page(db, day, members, &focused, focus.is_some(), priority, manual_rebuild, &mut bytes);
+        if manual_rebuild {
+            resume_rebuild_read(read, &stopped).await?;
+        } else {
+            read()?;
+        }
     }
     let saved_order = match &mut focus {
         Some((scope, cards)) if scope.line.is_none() => {
-            let order = capture_saved_order(db, day, clock, Some(scope), CAPTURE_BYTES - bytes, &stopped).await?;
+            let order = capture_saved_order(db, day, clock, Some(scope), CAPTURE_BYTES - bytes, false, &stopped).await?;
             order_focus_cards(cards, &order, &stopped).await?;
             order
         }
         Some(_) => HashMap::new(),
-        None => capture_saved_order(db, day, clock, None, CAPTURE_BYTES - bytes, &stopped).await?,
+        None => capture_saved_order(db, day, clock, None, CAPTURE_BYTES - bytes, manual_rebuild, &stopped).await?,
     };
     input.limit = day.opening_limit.saturating_sub(charged(db, day, "opening")?);
     input.authored = authored;
@@ -1695,7 +1723,7 @@ fn saved_opening_order(
     scope: Option<&focus::Scope>,
     budget: usize,
 ) -> Result<HashMap<String, usize>> {
-    daily_plan::complete_inline(capture_saved_order(db, day, clock, scope, budget, async || false))
+    daily_plan::complete_inline(capture_saved_order(db, day, clock, scope, budget, false, async || false))
 }
 
 async fn capture_saved_order(
@@ -1704,6 +1732,7 @@ async fn capture_saved_order(
     clock: &Clock,
     scope: Option<&focus::Scope>,
     budget: usize,
+    manual_rebuild: bool,
     stopped: impl AsyncFn() -> bool,
 ) -> Result<HashMap<String, usize>> {
     let mut saved_order = HashMap::new();
@@ -1742,7 +1771,11 @@ async fn capture_saved_order(
     } else {
         loop {
             ensure!(!stopped().await, OpeningProjectionExpired);
-            let page = saved_rank_page(db, previous, &after)?;
+            let page = if manual_rebuild {
+                resume_rebuild_read(|| saved_rank_page(db, previous, &after), &stopped).await?
+            } else {
+                saved_rank_page(db, previous, &after)?
+            };
             let exhausted = page.len() < BATCH;
             for (key, ordinal) in page {
                 after = key.clone();

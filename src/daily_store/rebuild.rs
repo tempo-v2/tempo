@@ -250,7 +250,13 @@ async fn attempt(
     let input = if let Some((input, bytes)) = input {
         if let Some(basis) = &priority_basis {
             let mut scan = crate::opening_priority::PrefixScan::bounded(CAPTURE_BYTES - bytes);
-            match opening_candidate(scan.resume(&tx, basis, &stopped).await)? {
+            let captured = loop {
+                match scan.resume(&tx, basis, &stopped).await {
+                    Err(error) if interrupted(&error) && !stopped().await => continue,
+                    result => break result,
+                }
+            };
+            match opening_candidate(captured)? {
                 Some(Some(Some(prefix))) => Some((input, prefix)),
                 _ => None,
             }
@@ -418,6 +424,29 @@ fn fixture_with_slots(db: &mut Connection, now: i64, slots: usize) -> Result<(St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interrupted_rank_page_resumes_in_the_same_snapshot() -> Result<()> {
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE rank(card TEXT); INSERT INTO rank VALUES('expected')")?;
+        let tx = db.unchecked_transaction()?;
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let flag = interrupted.clone();
+        tx.progress_handler(1, Some(move || !flag.swap(true, Ordering::SeqCst)));
+        let calls = Cell::new(0);
+        let result: String = resume_rebuild_read(
+            || {
+                calls.set(calls.get() + 1);
+                Ok(tx.query_row("SELECT card FROM rank", [], |row| row.get(0))?)
+            },
+            &async || false,
+        ).await?;
+        assert!(interrupted.load(Ordering::SeqCst));
+        assert_eq!(calls.get(), 2);
+        assert_eq!(result, "expected");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn unavailable_candidate_route_still_publishes_the_ready_order() -> Result<()> {
