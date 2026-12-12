@@ -33,8 +33,11 @@ permit up to 448 MiB in total for new admissions. A parked seal delays
 new production for its own family and leaves other families eligible.
 Explicit Retry applies the retained bytes. Revisions of the pin, skewer and
 discovery detectors retain separate findings at the same occurrence. Exact
-re-delivery preserves the original verdict. Earlier sealed repertoire
-comparisons retain their revision 1 codec. Current comparisons use revision 2.
+re-delivery preserves the original verdict. Retained repertoire comparisons
+use the saved codec and offset. Revision 1 applies mismatch facts. Revision
+2 also updates Drill prefix counts and records the original report version.
+The displayed result is current only if its comparator and authored basis
+match the current ones.
 
 Qualification pulls one indexed ready head per finding lane, including a
 shared lane for the three new families. It selects by
@@ -53,8 +56,10 @@ An absolute pin can also explain a capture when it prevents a recapture.
 An absolute pin must deny an otherwise possible escape. For relative pins
 and skewers, a legal front-piece escape must expose a proved rear capture.
 A discovery requires an actual vacated ray from an unmoved bishop, rook or
-queen. A king on that opened ray makes it a discovered check. The played
-move and all legal alternatives compete in the same qualification frame.
+queen. A king on that opened ray makes it a discovered check. The check can
+preserve a capture by preventing a defender from blocking the ray, moving
+the threatened piece, or capturing the attacker. The played move and all
+legal alternatives compete in the same qualification frame.
 
 Publish a missed unique best root only when the motif explains the payoff
 against every legal defense within the existing material horizon. A later
