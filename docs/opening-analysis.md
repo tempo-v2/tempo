@@ -27,6 +27,31 @@ stops the branch and contributes to the outside total. If no unmarked coverage
 remains at a learner decision, Coverage reports the missing reply or the
 intentionally outside outcome. **Restore to coverage** removes the exact mark.
 Marks leave authored openings, Study scheduling, and Learning untouched.
+Select a repertoire and play a move in Browse to open its mark form, or open
+the form from a Priority gap board or a selected repertoire scan gap. The
+conditional scan shows its authored and studied forecast. Its mark action
+affects the combined coverage and Priority gaps. Each form reads the addressed
+Coverage handoff on demand and rechecks it while visible. The form shows same-color saved
+replies by repertoire. For an opponent move it checks the position after that
+move. For a learner move it checks the current decision. It identifies replies
+remaining at that position after the selected mark, accounting for existing
+marks on the exact lead-in, the addressed opponent move, and the saved reply.
+A transposition uses its own lead-in. For a side-wide mark or a mark with no
+verified reply remaining, **Continue to confirmation** opens the warning.
+Cancel dismisses the warning without delivering a command.
+
+This evidence describes the current publication in the mark-page snapshot.
+Catalog supplies at most one indexed, unheld published base reply per choice.
+An inherited base reply, an indexed local variant candidate, or a scope
+omitted from the picker can make the check incomplete. Catalog and Variants
+supply bounded roster lookaheads that account for retained scopes outside the
+picker's address limit. Variants supplies only the addressed candidate fact.
+Incomplete and unavailable evidence leaves a mark available with an explicit
+confirmation if no reply is verified. A protected learner decision withholds
+reply evidence. The mark command and its receipt use the existing exact edge,
+dataset, revision and owning disclosure checks. Reply evidence is advisory and
+is never an input to the writer or to receipt recovery.
+
 Mark and restore commands check the addressed dataset and exact receipt before
 fresh edge, target, and capacity checks. Coverage rejects an invalid edge,
 unavailable destination, or addition beyond 4,096 active marks with an addressed
@@ -40,6 +65,9 @@ the ranked report delivery and clears that report's disclosed rows. The panel
 keeps its current offset while replacing each response with the result checked
 against current Study disclosure. It clears the page on hide and rechecks that
 offset on return. Ranking and model availability leave the panel usable.
+Choosing Priority gaps dismisses the handoff and opens the ranked list. An
+open gap board rechecks its own address if the ranked list refresh fails.
+Accepted marks and replies each recover through their own exact journal.
 
 Coverage reads the dataset, mark revision and one page of 30 marks with one
 lookahead in the same snapshot as Study's withheld positions. An optional
@@ -60,7 +88,13 @@ or its label is unavailable. A retired target leaves the side-wide scope and
 any available alternates selectable. A retained mark with an unavailable
 label keeps its exact restore address. The read has its own
 physical admission slot, a 750-millisecond deadline, a two-million-step
-SQLite limit, and a 2 MiB response limit.
+SQLite limit, and a 2 MiB response limit. Handoffs check at most 128 scopes.
+Roster lookaheads visit up to 129 indexed base addresses and one address past
+each base's admitted variant count. The mark checks seek up to 20 distinct
+canonical lead-in and addressed opponent edges, matching up to 4,096 active
+marks total, and seek the exact edge of each published base reply. They do not
+read ranked report rows, Games, Maia, or Learning. Mark pages without a
+handoff omit the reply lookup.
 
 The application observes Queue's published-day fact, including a complete empty
 order, and attempts one optional nightly preparation per local Study day. It

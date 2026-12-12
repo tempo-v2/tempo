@@ -1,11 +1,11 @@
 //! Coverage-only decisions about exact legal edges. Study and Openings authoring
 //! have no dependency on this store.
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use pgn_reader::{
     SanPlus,
-    shakmaty::{Chess, Color, Move},
+    shakmaty::{Chess, Color, Move, Position},
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -74,7 +74,8 @@ pub(super) fn edge_targets(
     movement: &str,
 ) -> Result<Vec<String>> {
     let mut query = db.prepare_cached(
-        "SELECT target FROM coverage_exclusion WHERE (color,position,movement)=(?1,?2,?3) AND excluded=1",
+        "SELECT target FROM coverage_exclusion INDEXED BY coverage_exclusion_marked
+         WHERE (color,position,movement)=(?1,?2,?3) AND excluded=1",
     )?;
     Ok(query
         .query_map((color, position, movement), |row| row.get(0))?
@@ -306,7 +307,15 @@ fn target_name(db: &Connection, id: &str, color: &str) -> Option<String> {
     repertoire_name(db, id, color)
 }
 
-fn targets(db: &Connection, color: &str, stopped: &dyn Fn() -> bool) -> Result<Vec<Value>> {
+#[derive(Serialize)]
+struct Target {
+    id: String,
+    name: String,
+    #[serde(skip)]
+    variant: bool,
+}
+
+fn targets(db: &Connection, color: &str, stopped: &dyn Fn() -> bool) -> Result<Vec<Target>> {
     let mut choices = Vec::new();
     let mut after = String::new();
     while choices.len() < MAX_CHOICES {
@@ -316,7 +325,11 @@ fn targets(db: &Connection, color: &str, stopped: &dyn Fn() -> bool) -> Result<V
             break;
         };
         let name = repertoire_name(db, &base, color).unwrap_or_else(|| base.clone());
-        choices.push(json!({"id":base,"name":name}));
+        choices.push(Target {
+            id: base.clone(),
+            name: name.clone(),
+            variant: false,
+        });
         for (id, variant) in opening_variants::coverage_labels(
             db,
             &base,
@@ -324,7 +337,11 @@ fn targets(db: &Connection, color: &str, stopped: &dyn Fn() -> bool) -> Result<V
             MAX_CHOICES - choices.len(),
             MAX_TARGET_BYTES,
         )? {
-            choices.push(json!({"id":id,"name":format!("{name} · {variant}")}));
+            choices.push(Target {
+                id,
+                name: format!("{name} · {variant}"),
+                variant: true,
+            });
         }
         after = base;
     }
@@ -332,12 +349,117 @@ fn targets(db: &Connection, color: &str, stopped: &dyn Fn() -> bool) -> Result<V
 }
 
 #[derive(Serialize)]
+struct Reply {
+    target: String,
+    san: String,
+    outside: bool,
+    affected: bool,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Responses {
+    Ready { replies: Vec<Reply>, complete: bool },
+    Withheld,
+    Unavailable,
+}
+
+/// Advisory evidence at one learner decision. This read never resolves a whole
+/// variant, and uncertain inheritance cannot turn into an absence claim.
+fn responses(
+    db: &Connection,
+    mark: &Mark,
+    board: &Chess,
+    movement: Move,
+    choices: &[Target],
+    withheld: &[String],
+    stopped: &dyn Fn() -> bool,
+) -> Result<Responses> {
+    let opponent_move = chess::color_name(board.turn()) != mark.color;
+    let mut decision = board.clone();
+    if opponent_move {
+        decision.play_unchecked(movement);
+    }
+    let position = chess::position_id(&decision);
+    if withheld.contains(&position) {
+        return Ok(Responses::Withheld);
+    }
+    let edge = (chess::position_id(board), chess::uci(movement));
+    let mut prefix = HashSet::new();
+    chess::visit_route(&mark.route, |_, board, movement| {
+        prefix.insert((chess::position_id(board), chess::uci(movement)));
+        Ok(())
+    })?;
+    let affects_route = opponent_move || prefix.contains(&edge);
+    if opponent_move {
+        prefix.insert(edge.clone());
+    }
+    let mut marked = HashSet::new();
+    for (position, movement) in prefix {
+        ensure!(!stopped(), optional_read::Unavailable);
+        marked.extend(edge_targets(db, &mark.color, &position, &movement)?);
+    }
+
+    let mut replies = Vec::new();
+    let mut complete = choices.len() < MAX_CHOICES;
+    let mut bases = 0;
+    // The picker places each base immediately before its linked variants.
+    for group in choices.chunk_by(|_, next| next.variant) {
+        ensure!(!stopped(), optional_read::Unavailable);
+        let (target, variants) = group
+            .split_first()
+            .expect("a base starts each choice group");
+        bases += 1;
+        let reply = catalog::coverage_reply_move(db, &target.id, &mark.color, &position)?;
+        if complete {
+            complete = !opening_variants::has_unlisted_coverage_variant(
+                db,
+                &target.id,
+                &mark.color,
+                variants.len(),
+            )?;
+        }
+        if complete {
+            for variant in variants {
+                ensure!(!stopped(), optional_read::Unavailable);
+                if reply.is_some()
+                    || opening_variants::has_local_coverage_address(db, &variant.id, &position)?
+                {
+                    complete = false;
+                    break;
+                }
+            }
+        }
+        let Some(reply) = reply else {
+            continue;
+        };
+        let legal = chess::parse_move(&decision, &reply)?;
+        let outside = marked.contains("")
+            || marked.contains(&target.id)
+            || covers_edge(db, &mark.color, &position, &target.id, &reply)?;
+        replies.push(Reply {
+            target: target.id.clone(),
+            san: SanPlus::from_move(decision.clone(), legal).to_string(),
+            outside,
+            affected: affects_route || reply == edge.1,
+        });
+    }
+    if complete {
+        ensure!(!stopped(), optional_read::Unavailable);
+        complete = !catalog::has_unlisted_coverage_repertoire(db, &mark.color, bases)?;
+    }
+    Ok(Responses::Ready { replies, complete })
+}
+
+#[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Handoff {
     Ready {
         san: String,
+        label: String,
         target_available: bool,
-        targets: Vec<Value>,
+        targets: Vec<Target>,
+        responses: Responses,
     },
     Withheld,
     Unavailable,
@@ -365,12 +487,24 @@ fn handoff(
         Err(_) => return Ok(Handoff::Unavailable),
     };
     let target_available = check_target(db, &mark).is_ok();
-    let targets = targets(db, &mark.color, stopped).unwrap_or_default();
+    let (targets, responses) = match targets(db, &mark.color, stopped) {
+        Ok(targets) => {
+            let responses = responses(db, &mark, &board, movement, &targets, withheld, stopped)
+                .unwrap_or(Responses::Unavailable);
+            (targets, responses)
+        }
+        Err(_) => (Vec::new(), Responses::Unavailable),
+    };
     ensure!(!stopped(), optional_read::Unavailable);
+    let number = board.fullmoves();
+    let separator = if board.turn() == Color::White { "." } else { "…" };
+    let san = SanPlus::from_move(board, movement).to_string();
     Ok(Handoff::Ready {
-        san: SanPlus::from_move(board, movement).to_string(),
+        label: format!("{number}{separator}{san}"),
+        san,
         target_available,
         targets,
+        responses,
     })
 }
 
@@ -597,6 +731,414 @@ mod tests {
         drop(report_reader);
         server.abort();
         run
+    }
+
+    #[test]
+    fn handoff_checks_published_replies_at_the_disclosed_learner_decision() -> Result<()> {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("mark-responses.sqlite");
+        let mut db = Database::init(&path)?;
+        let database = db::dataset(&db)?;
+        let book = |name: &str, color: &str, pgn: &str, start_at| {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: name.into(), color: color.into(), start_at,
+                route: chess::parse_gap_pgn(pgn)?.main,
+            }, None)
+        };
+        let slav = book("Slav", "black", "1. d4 d5 2. c4 c6", 1)?;
+        let sicilian = book("Sicilian", "black", "1. e4 c5", 1)?;
+        // A real saved reply to c4 for the other learner color is irrelevant.
+        book("English", "white", "1. c4 e5 2. Nc3", 0)?;
+        let route = chess::Route { fen: super::super::STARTING_FEN.into(), moves: Vec::new() };
+        let request = |movement: &str, scope: &str| Query {
+            dataset: database.clone(), offset: 0,
+            handoff: Some(json!({"color":"black","target":scope,"movement":movement,"route":route}).to_string()),
+        };
+        // The real projection may use only the addressed coverage, catalog and
+        // variant capabilities. Preparation on a fresh connection observes every read.
+        let denied = Arc::new(AtomicUsize::new(0));
+        let observed = denied.clone();
+        let mut reader = Database::open(&path)?;
+        reader.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name, .. } if matches!(table_name,
+                "metadata" | "coverage_exclusion" | "coverage_exclusion_revision" | "repertoire_choices"
+                | "opening_variant" | "opening_variant_position" | "opening_variant_line"
+                | "active_opening_position" | "opening_catalog_head" | "opening_catalog_reply" | "cards"
+            ) => Authorization::Allow,
+            AuthAction::Select | AuthAction::Function { .. } | AuthAction::Transaction { .. } => Authorization::Allow,
+            _ => { observed.fetch_add(1, Ordering::Relaxed); Authorization::Deny }
+        }));
+        let e4 = page(&mut reader, request("e2e4", &slav), |_| Ok(vec![]), &|| false)?;
+        assert_eq!(e4["handoff"]["label"], "1.e4");
+        let covered = json!({"status":"ready","complete":true,"replies":[
+            {"target":sicilian,"san":"c5","outside":false,"affected":true}
+        ]});
+        assert_eq!(e4["handoff"]["responses"], covered);
+        let c4 = page(&mut reader, request("c2c4", &slav), |_| Ok(vec![]), &|| false)?;
+        assert_eq!(c4["handoff"]["responses"], json!({"status":"ready","complete":true,"replies":[]}));
+
+        let play = chess::parse_gap_pgn("1. e4")?.main;
+        let protected = page(&mut reader, request("e2e4", &slav), |_| {
+            let route = chess::parse_gap_pgn("1. e4")?.main;
+            Ok(vec![chess::position_id(&chess::board_at(&route, 1)?)])
+        }, &|| false)?;
+        assert_eq!(protected["handoff"]["responses"], json!({"status":"withheld"}));
+        assert_eq!(protected["handoff"]["label"], "1.e4");
+
+        let mut mark = Command {
+            dataset: database.clone(), command: "00000000-0000-0000-0000-000000000001".into(),
+            revision: 0, excluded: true, mark: Mark {
+                color: "black".into(), movement: "e2e4".into(), target: slav.clone(), route: route.clone(),
+            },
+        };
+        change(&mut db, &mark, |_| Ok(vec![]))?;
+        let scoped = page(&mut reader, request("e2e4", &slav), |_| Ok(vec![]), &|| false)?;
+        assert_eq!(scoped["handoff"]["responses"], covered, "a Slav mark leaves the Sicilian reply available");
+
+        mark.revision = 1;
+        mark.command = "00000000-0000-0000-0000-000000000002".into();
+        mark.mark.movement = "c7c5".into();
+        mark.mark.target = sicilian.clone();
+        mark.mark.route = play;
+        change(&mut db, &mark, |_| Ok(vec![]))?;
+        let excluded = page(&mut reader, request("e2e4", &slav), |_| Ok(vec![]), &|| false)?;
+        assert_eq!(excluded["handoff"]["responses"]["replies"][0]["outside"], true);
+
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('linked',?1,'black','Linked')", [&sicilian])?;
+        let incomplete = page(&mut reader, request("e2e4", &slav), |_| Ok(vec![]), &|| false)?;
+        assert_eq!(incomplete["handoff"]["responses"]["complete"], false);
+        let absent = page(&mut reader, request("c2c4", &slav), |_| Ok(vec![]), &|| false)?;
+        assert_eq!(absent["handoff"]["responses"]["complete"], true);
+        assert_eq!(reader.total_changes(), 0);
+        assert_eq!(denied.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    fn read_bounded_handoff(path: &std::path::Path, dataset: &str, mark: &Mark) -> Result<Value> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let mut reader = Database::open(path)?;
+        let denied = Arc::new(AtomicUsize::new(0));
+        let observed = denied.clone();
+        reader.authorizer(Some(
+            move |context: rusqlite::hooks::AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "opening_variant_line",
+                    column_name: "variant" | "id" | "archived",
+                    ..
+                }
+                | AuthAction::Select
+                | AuthAction::Function { .. }
+                | AuthAction::Transaction { .. } => Authorization::Allow,
+                AuthAction::Read { table_name, .. }
+                    if matches!(
+                        table_name,
+                        "metadata"
+                            | "coverage_exclusion"
+                            | "coverage_exclusion_revision"
+                            | "repertoire_choices"
+                            | "opening_variant"
+                            | "opening_variant_position"
+                            | "active_opening_position"
+                            | "opening_catalog_head"
+                            | "opening_catalog_reply"
+                            | "cards"
+                    ) =>
+                {
+                    Authorization::Allow
+                }
+                _ => {
+                    observed.fetch_add(1, Ordering::Relaxed);
+                    Authorization::Deny
+                }
+            },
+        ));
+        const STEPS: usize = 12_000;
+        let steps = Arc::new(AtomicUsize::new(0));
+        let elapsed = steps.clone();
+        reader.progress_handler(
+            100,
+            Some(move || elapsed.fetch_add(100, Ordering::Relaxed) + 100 >= STEPS),
+        );
+        let view = page(
+            &mut reader,
+            Query {
+                dataset: dataset.into(),
+                offset: 0,
+                handoff: Some(serde_json::to_string(mark)?),
+            },
+            |_| Ok(vec![]),
+            &|| false,
+        )?;
+        assert!(steps.load(Ordering::Relaxed) < STEPS);
+        assert_eq!(reader.total_changes(), 0);
+        assert_eq!(denied.load(Ordering::Relaxed), 0);
+        Ok(view["handoff"].clone())
+    }
+
+    #[test]
+    fn handoff_respects_earlier_marks_on_the_exact_route() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("earlier-marks.sqlite");
+        let mut db = Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let save = |name: &str, pgn: &str| {
+            catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: name.into(),
+                    color: "black".into(),
+                    start_at: 1,
+                    route: chess::parse_gap_pgn(pgn)?.main,
+                },
+                None,
+            )
+        };
+        let sicilian = save("Sicilian", "1. e4 c5 2. Nf3 d6")?;
+        let alternate = save("Alternate Sicilian", "1. Nf3 c5 2. e4 Nc6")?;
+        let addressed = |pgn: &str, movement: &str| -> Result<Mark> {
+            Ok(Mark {
+                color: "black".into(),
+                target: alternate.clone(),
+                movement: movement.into(),
+                route: chess::parse_gap_pgn(pgn)?.main,
+            })
+        };
+        let exact = addressed("1. e4 c5", "g1f3")?;
+        let transposed = addressed("1. Nf3 c5", "e2e4")?;
+        let exact_reply = addressed("1. e4 c5 2. Nf3", "b8c6")?;
+        let mut live = read_bounded_handoff(&path, &dataset, &exact)?["responses"].clone();
+        assert_eq!(live["complete"], true);
+        assert_eq!(
+            read_bounded_handoff(&path, &dataset, &transposed)?["responses"],
+            live
+        );
+        let mut mark = Command {
+            dataset: dataset.clone(),
+            command: "00000000-0000-0000-0000-000000000001".into(),
+            revision: 0,
+            excluded: true,
+            mark: Mark {
+                color: "black".into(),
+                movement: "e2e4".into(),
+                target: sicilian.clone(),
+                route: chess::Route {
+                    fen: exact.route.fen.clone(),
+                    moves: vec![],
+                },
+            },
+        };
+        change(&mut db, &mark, |_| Ok(vec![]))?;
+        mark.revision = 1;
+        mark.command = "00000000-0000-0000-0000-000000000002".into();
+        mark.mark.target.clear();
+        mark.mark.movement = "d2d4".into(); // A global mark on a different root move.
+        change(&mut db, &mark, |_| Ok(vec![]))?;
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?1)
+             INSERT INTO coverage_exclusion
+             SELECT 'black', printf('off-route-%d',i),'e2e4','',?2,1,1 FROM n",
+            (MAX_MARKS - 2, serde_json::to_string(&mark.mark.route)?),
+        )?;
+
+        assert_eq!(
+            read_bounded_handoff(&path, &dataset, &transposed)?["responses"],
+            live
+        );
+        let saved = live["replies"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|reply| reply["target"] == sicilian)
+            .unwrap();
+        assert_eq!(saved["san"], "d6");
+        assert_eq!(saved["outside"], false);
+        saved["outside"] = json!(true);
+        assert_eq!(
+            read_bounded_handoff(&path, &dataset, &exact)?["responses"],
+            live
+        );
+        live["replies"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|reply| reply["target"] == sicilian)
+            .unwrap()["affected"] = json!(false);
+        assert_eq!(
+            read_bounded_handoff(&path, &dataset, &exact_reply)?["responses"],
+            live
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_predicts_marks_on_repeated_learner_edges() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("repeated-learner-edge.sqlite");
+        let mut db = Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let italian = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Italian".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4")?.main,
+            },
+            None,
+        )?;
+        let lead_in = chess::parse_gap_pgn("1. Nf3 Nf6 2. Ng1 Ng8")?.main;
+        for (revision, movement, affected) in [(0, "b1c3", false), (1, "g1f3", true)] {
+            let command = Command {
+                dataset: dataset.clone(),
+                command: format!("00000000-0000-0000-0000-{:012}", revision + 1),
+                revision,
+                excluded: true,
+                mark: Mark {
+                    color: "white".into(),
+                    movement: movement.into(),
+                    target: italian.clone(),
+                    route: lead_in.clone(),
+                },
+            };
+            let before = read_bounded_handoff(&path, &dataset, &command.mark)?;
+            assert_eq!(
+                before["responses"],
+                json!({"status":"ready","complete":true,"replies":[
+                    {"target":italian,"san":"e4","outside":false,"affected":affected}
+                ]}),
+                "preview for {movement}"
+            );
+            let receipt = change(&mut db, &command, |_| Ok(vec![]))?;
+            assert_eq!(receipt["revision"], revision + 1);
+            let after = read_bounded_handoff(&path, &dataset, &command.mark)?;
+            assert_eq!(
+                after["responses"]["replies"][0]["outside"],
+                before["responses"]["replies"][0]["affected"],
+                "saved scope matches preview for {movement}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_reports_incomplete_for_unpickable_retained_scopes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("retained-scopes.sqlite");
+        let db = Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let slav = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Slav".into(),
+                color: "black".into(),
+                start_at: 1,
+                route: chess::parse_gap_pgn("1. d4 d5 2. c4 c6")?.main,
+            },
+            None,
+        )?;
+        let white = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Italian".into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4")?.main,
+            },
+            None,
+        )?;
+        let limit = "é".repeat(MAX_TARGET_BYTES / 2);
+        db.execute("INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES(?1,'black','At limit')", [&limit])?;
+        db.execute(
+            "INSERT INTO opening_variant(id,base,color,name) VALUES(?1,?2,'white','At limit')",
+            (&limit, &white),
+        )?;
+        let c4 = Mark {
+            color: "black".into(),
+            movement: "c2c4".into(),
+            target: slav,
+            route: chess::Route {
+                fen: super::super::STARTING_FEN.into(),
+                moves: vec![],
+            },
+        };
+        let nf6 = Mark {
+            color: "white".into(),
+            movement: "g8f6".into(),
+            target: white.clone(),
+            route: chess::parse_gap_pgn("1. e4 e5 2. Bc4")?.main,
+        };
+        let black_before = read_bounded_handoff(&path, &dataset, &c4)?;
+        let white_before = read_bounded_handoff(&path, &dataset, &nf6)?;
+        let absent = json!({"status":"ready","complete":true,"replies":[]});
+        for view in [&black_before, &white_before] {
+            assert!(
+                view["targets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|target| target["id"] == limit)
+            );
+        }
+        assert_eq!(black_before["responses"], absent);
+        assert_eq!(white_before["responses"], absent);
+
+        // The address exceeds the mark limit in bytes even though it has fewer characters.
+        let long = "é".repeat(MAX_TARGET_BYTES / 2 + 1);
+        let reply = chess::parse_gap_pgn("1. c4 e5")?.main;
+        catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Retained Black".into(),
+                color: "black".into(),
+                start_at: 1,
+                route: reply.clone(),
+            },
+            Some(&long),
+        )?;
+        assert_eq!(
+            catalog::coverage_reply_move(
+                &db,
+                &long,
+                "black",
+                &chess::position_id(&chess::board_at(&reply, 1)?)
+            )?,
+            Some("e7e5".into())
+        );
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES(?1,?2,'white','Retained White')", (&long, &white))?;
+        let reply = chess::parse_gap_pgn("1. e4 e5 2. Bc4 Nf6 3. d3")?.main;
+        let position = chess::position_id(&chess::board_at(&reply, 4)?);
+        let (line, _) = opening_variants::prepare_line(
+            &db,
+            &white,
+            "white",
+            &long,
+            opening_variants::Line {
+                route: reply,
+                start_at: 2,
+                replaces: true,
+            },
+            &|| false,
+        )?;
+        opening_variants::insert_line(&db, &long, &line)?;
+        assert!(opening_variants::has_local_coverage_address(
+            &db, &long, &position
+        )?);
+        let black = read_bounded_handoff(&path, &dataset, &c4)?;
+        let white = read_bounded_handoff(&path, &dataset, &nf6)?;
+        let incomplete = json!({"status":"ready","complete":false,"replies":[]});
+        assert_eq!(black["targets"], black_before["targets"]);
+        assert_eq!(white["targets"], white_before["targets"]);
+        assert_eq!(
+            [&black["responses"], &white["responses"]],
+            [&incomplete, &incomplete]
+        );
+        Ok(())
     }
 
     #[test]

@@ -14,6 +14,8 @@ import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 
 import { predecessor, storageFor, stored, journalChanged, acknowledgementKey, claimCommand, settleCommand } from "./gap_journal.js";
 
+const standardStart = new Chess().fen();
+
 function restore(storage, dataset) {
   const scoped = stored(storage);
   const { book, line, through, variant, variantDataset, report, index } = stored(predecessor) ?? {};
@@ -221,24 +223,25 @@ function useVariantDraft({ dataset, receipt, save }) {
   return { input: value?.dataset === dataset ? value : null, update, read, submit };
 }
 
-export function Gaps({ start, onDurableDenial }) {
+export function Gaps({ start, onDurableDenial, onOutside, suspended }) {
   const onVariantSaved = useRef(null);
   const variantSave = useVariantSave(() => onVariantSaved.current?.());
   const gapDraft = useVariantDraft(variantSave);
   const overrideDraft = useVariantDraft(variantSave);
+  if (suspended) return null;
   if (!variantSave.dataset) return <section><h2>Repertoire gaps</h2>
     {variantSave.contextError ? <><p role="alert">{variantSave.contextError}</p>
       <button type="button" onClick={variantSave.retryContext}>Retry Coverage context</button></>
       : <p role="status">Loading Coverage for the current profile…</p>}
   </section>;
   return <DatasetGaps key={variantSave.dataset} variantSave={variantSave} onVariantSaved={onVariantSaved}
-    onDurableDenial={onDurableDenial}
+    onDurableDenial={onDurableDenial} onOutside={onOutside}
     gapDraft={gapDraft} overrideDraft={overrideDraft}
     start={start?.dataset === variantSave.dataset ? start : null} />;
 }
 
 function DatasetGaps({
-  variantSave, onVariantSaved, onDurableDenial, start, gapDraft, overrideDraft,
+  variantSave, onVariantSaved, onDurableDenial, onOutside, start, gapDraft, overrideDraft,
 }) {
   const dataset = variantSave.dataset;
   const storage = storageFor(dataset);
@@ -1099,6 +1102,15 @@ function DatasetGaps({
   const gapInput = sameAddress(gapDraft.input?.address, gapAddress) ? gapDraft.input : null;
   const variantDraftDirty = Boolean(gapInput?.pgn.trim());
   const boardDraftDirty = variantDraftDirty || Boolean(draft.pgn?.trim());
+  const markBoard = onOutside && gap && report.scan.route?.fen === standardStart ? gapPosition(report, gap) : null;
+  const markMove = markBoard?.history({ verbose: true }).at(-1);
+  const markAction = markMove && markBoard.moveNumber() <= 10 && <button type="button" onClick={() => {
+    const { repertoire, variant, color, route } = report.scan;
+    onOutside({ dataset, outside: {
+      color, target: variant ?? repertoire, name: report.variant_name ?? reportBook?.example_line,
+      route: { fen: route.fen, moves: [...route.moves, ...gap.moves].slice(0, -1) }, movement: markMove.lan,
+    } });
+  }}>Review marking {markMove.san} outside repertoire</button>;
   const throughMove = <label>Through my move <input disabled={locked} type="number" min="1" max="100"
     value={draft.through ?? 10} onChange={event => update({ through: event.target.value })} /></label>;
   return <section><h2>Repertoire gaps</h2>
@@ -1167,6 +1179,7 @@ function DatasetGaps({
     {pendingSave && (!report || !gap) && <button disabled={busy} onClick={() => save(pendingSave)}>Retry same save</button>}
     {report && <><h3>{report.variant_name ?? reportBook?.example_line ?? "Repertoire"} · {report.scan.color}</h3>
       <p>From {notation(position(report.scan.route))||"the starting position"} through your move {report.scan.through} · {report.model}</p>
+      <p>Outside-repertoire marks apply to Priority gaps. This scan shows the forecast for the selected repertoire.</p>
       <p>Authored {range(report.authored,report.unresolved)}
         {coverageChange?.report === report.id && ` (from ${percent(coverageChange.previous)} before save)`} {!report.scan.variant && <>· Personally studied {currentSummary?.unavailable ? <button onClick={() => setSummaryRetry(n => n + 1)}>Retry summary</button> : currentSummary ? range(currentSummary.studied,report.unresolved) : "Loading…"}</>}</p>
       <p>{report.total === 1 ? "1 gap to cover" : `${report.total} gaps to cover`} · Ended early {percent(report.ended)} · Unresolved {percent(report.unresolved)} (conflicting replies {percent(report.conflict)})</p>
@@ -1177,6 +1190,7 @@ function DatasetGaps({
       {gap && report.scan.variant && <section>
         <h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3>
         <p>{lead(report,gap).text}</p>
+        {markAction}
         <a href={lead(report,gap).url} target="_blank" rel="noreferrer">Open line in Lichess</a>
         {selectedId === report.scan.variant && book?.id === report.scan.repertoire && book?.color === report.scan.color
           ? <VariantEditor key={currentEvidence} gap={{report:report.id,gap:gapIndex}}
@@ -1189,6 +1203,7 @@ function DatasetGaps({
           : <p role="status">Select this variant to edit the gap.</p>}
       </section>}
       {gap && !report.scan.variant && <section><h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3><p>{lead(report,gap).text}</p>
+        {markAction}
         {!saved && <GapReview
           key={currentEvidence}
           report={report.id} index={gapIndex} fen={gap.fen} color={report.scan.color}

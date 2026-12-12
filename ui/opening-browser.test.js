@@ -335,7 +335,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
           const [start] = coverageStarts;
           assert.deepEqual(start, { dataset, book: { id: savedBook.id, color: savedBook.color },
             route: { fen: new Chess().fen(), moves } });
-          await act(async () => click("Mark d5 outside repertoire"));
+          await act(async () => click("Review marking 2… d5 outside repertoire"));
           assert.deepEqual(coverageStarts[1], { dataset, outside: {
             color: savedBook.color, target: savedBook.id, name: savedBook.example_line,
             route: { fen: new Chess().fen(), moves: moves.slice(0, -1) }, movement: moves.at(-1),
@@ -352,6 +352,11 @@ test("mounted Openings plays while profile confirmation is pending and restores 
             .filter(element => element.textContent.startsWith("Add played line"));
           assert.equal(playedLineActions.length, Number(addPlayedLine));
           if (addPlayedLine) {
+            await act(async () => click("Review marking 6. Nc3 outside repertoire"));
+            assert.deepEqual(coverageStarts[0], { dataset, outside: {
+              color: savedBook.color, target: savedBook.id, name: savedBook.example_line,
+              route: { fen: new Chess().fen(), moves: moves.slice(0, -1) }, movement: moves.at(-1),
+            } });
             await act(async () => click("1. e4"));
             await act(async () => click("Add played line through 6. Nc3"));
             assert.deepEqual(drafts[0].moves, caroMoves);

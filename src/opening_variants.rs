@@ -128,6 +128,18 @@ pub(crate) fn coverage_labels(
         .collect::<rusqlite::Result<_>>()?)
 }
 
+/// A variant omitted by the picker may still own or inherit a saved reply.
+pub(crate) fn has_unlisted_coverage_variant(
+    db: &Connection,
+    base: &str,
+    color: &str,
+    admitted: usize,
+) -> Result<bool> {
+    Ok(db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM opening_variant WHERE base=?1 AND color=?2 LIMIT 1 OFFSET ?3)",
+    )?.query_row((base, color, admitted), |row| row.get(0))?)
+}
+
 #[derive(Clone)]
 pub struct Reply {
     pub fen: String,

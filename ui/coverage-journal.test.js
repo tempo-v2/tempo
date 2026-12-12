@@ -726,6 +726,30 @@ test("mounted Coverage waits for automatic review of the displayed gap before re
   }
 });
 
+test("a scanned gap can hand its exact arrival off for marking while reply analysis is unavailable", async t => {
+  const draft = JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: "1. e4 e5 2. Nf3" });
+  const values = new Map([[draftKey, draft]]);
+  const view = await coverageView(values);
+  const handoffs = [];
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition], 1));
+    if (path === "/api/coverage/gaps/review") return review("unavailable");
+    return coverageRead(path);
+  });
+  try {
+    await view.render({ onOutside: start => handoffs.push(start) });
+    await view.click("Review moves");
+    assert.match(view.document.body.textContent, /Move review is temporarily unavailable/);
+    await view.click("Review marking e5 outside repertoire");
+    assert.deepEqual(handoffs, [{ dataset: "B", outside: {
+      color: "white", target: "italian", name: "Italian", movement: "e7e5", route: { fen: route.fen, moves: ["e2e4"] },
+    } }]);
+    assert.equal(values.get(draftKey), draft);
+  } finally {
+    await view.unmount();
+  }
+});
+
 for (const scenario of [
   "withheld review clears the cached preview",
   "withheld review cancels the active preview",
