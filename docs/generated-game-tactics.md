@@ -77,6 +77,15 @@ frames and exact receipts. When a retained job changes published content or
 availability, it still uses the existing Queue offer interval. A retained
 submission can replay its accepted result without consulting Queue.
 
+When Queue definitively defers a predecessor submission, the companion parks
+one exact frame in memory and offers shared work through a read-only offer on
+the same private socket. There is one additional current frame and one
+physical tactic engine slot. Each frame stays within 64 KiB. A parked
+predecessor becomes eligible after 250 ms and gets first service at the next
+turn boundary. Each turn has a 30-second deadline. An ambiguous Submit reply
+uses a two-second retry interval for its own frame. Idle shared discovery
+polls again after five seconds while predecessor retries continue.
+
 ## Pins, skewers and discoveries
 
 Chess recognizes newly created pins and skewers against legal front targets.

@@ -228,7 +228,7 @@ pub fn next(db: &Connection, now: i64) -> Result<Option<Work>> {
 
 pub(crate) fn worker_offer(db: &Connection, now: i64) -> Result<Value> {
     let Some(candidate) = next_candidate(db, now)? else {
-        return simplest::offer(db, now);
+        return worker_shared_offer(db, now);
     };
     let evidence = answer_recheck::saved_evidence(db, &candidate)?;
     let mut reply = json!({"status":"ok", "work":candidate.work});
@@ -236,6 +236,10 @@ pub(crate) fn worker_offer(db: &Connection, now: i64) -> Result<Value> {
         reply["evidence"] = serde_json::to_value(evidence)?;
     }
     Ok(reply)
+}
+
+pub(crate) fn worker_shared_offer(db: &Connection, now: i64) -> Result<Value> {
+    simplest::offer(db, now)
 }
 
 fn next_candidate(db: &Connection, now: i64) -> Result<Option<Candidate>> {
@@ -1967,6 +1971,125 @@ mod tests {
             }
         })
         .await?
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tactic_socket_reviews_shared_games_while_predecessor_remains_deferred() -> Result<()>
+    {
+        use crate::{tactic_worker_protocol as wire, tactic_worker_socket, writer::Writer};
+        use tokio::net::UnixStream;
+
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let path = directory.path().join("db");
+        let predecessor = Database::predecessor(&path, 91)?;
+        existing(&predecessor, Some(FEN))?;
+        drop(predecessor);
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+
+        let fen = "4k3/2q5/1B2n3/7r/6N1/8/8/4R1K1 w - - 0 1";
+        let pgn = format!(
+            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Kf1 1/2-1/2"
+        );
+        let archived = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
+            panic!("fixture game is new");
+        };
+        let board = chess::position(fen)?;
+        let chosen = "b6c7";
+        let tx = db.transaction()?;
+        simplest::record(
+            &tx,
+            1,
+            &game,
+            &crate::scanner::SimpleFinding {
+                ply: 0,
+                position: chess::position_id(&board),
+                fen: fen.into(),
+                played: "g1f1".into(),
+                legal: chess::legal(&board),
+                captures: vec![chosen.into()],
+                forks: vec![],
+                lines: vec![],
+            },
+            false,
+        )?;
+        tx.commit()?;
+
+        let now = chrono::Utc::now().timestamp();
+        let writer = Writer::start(db, None)?;
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let _handoff = tactic_worker_socket::start(&path, writer.clone(), stop)?;
+        let mut reader = Database::open(&path)?;
+        let request = |message| {
+            let path = wire::socket_path(&path);
+            async move {
+                let mut stream = UnixStream::connect(path).await?;
+                wire::send(&mut stream, &message).await?;
+                Ok::<Value, anyhow::Error>(wire::read(&mut stream).await?)
+            }
+        };
+        let legacy: Work =
+            serde_json::from_value(request(wire::Request::Next).await?["work"].clone())?;
+        assert_eq!(legacy.game, "game");
+        let evidence = serde_json::to_value(fixture_evidence(&legacy, B)?)?;
+        let submit = || {
+            request(wire::Request::Submit {
+                work: legacy.clone(),
+                evidence: evidence.clone(),
+                followups: vec![],
+            })
+        };
+        let deferred = json!({"status":"queue_deferred"});
+        assert!(matches!(
+            queue_store::maintenance_order(&reader, now)?,
+            queue_store::MaintenanceOrder::Preparing
+        ));
+        assert_eq!(submit().await?, deferred);
+
+        let score_count = chess::legal(&board).len();
+        for cursor in 0..=score_count {
+            let offer = request(wire::Request::NextShared).await?;
+            let work: Work = serde_json::from_value(offer["work"].clone())?;
+            assert!(matches!(work.kind, FindingKind::Simple { cursor: at, .. } if at == cursor));
+            assert_eq!(work.game, game);
+            let evidence = if let Some(root) = offer["root"].as_str() {
+                json!({
+                    "status":"evaluated", "engine":"fixture", "depth":work.depth,
+                    "lines":[{"first_move":root, "score":{"kind":"centipawns",
+                        "white":if root == chosen { 400 } else { 0 }}}],
+                })
+            } else {
+                offer["evidence"].clone()
+            };
+            let reply = request(wire::Request::Submit {work, evidence, followups: vec![]}).await?;
+            assert_eq!(reply["status"], "ok", "{reply}");
+        }
+        assert_eq!(submit().await?, deferred);
+        let dataset = db::dataset(&reader)?;
+        let page = games::missed_tactics::browse(
+            &mut reader,
+            serde_json::from_value(json!({"dataset":dataset}))?,
+        )?;
+        let page = serde_json::to_value(page)?;
+        assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(page["rows"][0]["movement"], chosen);
+
+        writer
+            .foreground(move |db| {
+                while !queue_store::seed_batch(db)? {}
+                crate::daily_store::prepare_test_day(db, now)
+            })
+            .await?;
+        let accepted = after_queue_offer(submit).await?;
+        assert_eq!(accepted["status"], "ok", "{accepted}");
+        let before = reader.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
+        assert_eq!(submit().await?, accepted);
+        assert_eq!(
+            reader.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?,
+            before
+        );
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

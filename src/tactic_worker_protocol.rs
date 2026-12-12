@@ -75,6 +75,7 @@ pub struct Work {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Next,
+    NextShared,
     Status,
     GlyphStatus,
     GlyphNext,
