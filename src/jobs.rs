@@ -1812,11 +1812,13 @@ mod tests {
         assert_eq!(error.to_string(), "Retained mate archived move is illegal");
         assert!(!turn_can_resume(&error));
         assert_eq!(job_store::mate_recovery_window(&db, job.id)?, checkpoint);
-        settle_archive_turn(&writer, Instant::now() + CLAIM_WAIT, ArchiveSettlement::Failed(FailedTurn {
+        writer.close();
+        let tx = db.transaction()?;
+        job_store::fail_turn(&tx, &FailedTurn {
             job_id: job.id,
             message: error.to_string(),
-        }))?;
-        writer.close();
+        })?;
+        tx.commit()?;
 
         let (status, cursor, through, found): (String, Option<String>, String, i64) = db.query_row(
             "SELECT status,cursor,payload,found FROM jobs WHERE id=?1",
