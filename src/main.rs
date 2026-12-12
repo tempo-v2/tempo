@@ -1107,6 +1107,13 @@ async fn missed_tactics(
     api.browse(query).await
 }
 
+async fn tactic_scan_status(
+    State(api): State<application::TacticScanStatus>,
+    Query(query): Query<game_pipeline::TacticStatusQuery>,
+) -> ViewResult {
+    api.read(query).await
+}
+
 async fn better_captures(
     State(api): State<application::BetterCaptures>,
     UrlPath(id): UrlPath<String>,
@@ -2472,6 +2479,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/games", get(archives))
         .route("/api/games/forks", get(fork_review))
         .route("/api/games/missed-tactics", get(missed_tactics))
+        .route("/api/games/tactic-scan-status", get(tactic_scan_status))
         .route(
             "/api/games/archive/{id}/notes/{ply}",
             get(read_game_note)

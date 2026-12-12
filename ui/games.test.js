@@ -505,6 +505,10 @@ test("mounted Games opens a confirmed tactic and replays the proved continuation
         return Response.json({ code: "view_unavailable" }, { status: 503 });
       case "/api/context":
         return Response.json({ dataset: game.dataset });
+      case "/api/games/tactic-scan-status":
+        assert.equal(request.searchParams.get("dataset"), game.dataset);
+        return Response.json({ dataset: game.dataset, recovery: "running", scan: "previous",
+          qualification_pending: true });
       case "/api/games/missed-tactics":
         assert.equal(request.searchParams.get("dataset"), game.dataset);
         return Response.json({ dataset: game.dataset, rows: [finding], more: false });
@@ -526,6 +530,9 @@ test("mounted Games opens a confirmed tactic and replays the proved continuation
     await act(async () => root.render(createElement(Games, { sounds: { cancel() {}, play() {} } })));
     assert.ok(!reads.includes("/api/games/missed-tactics"));
     await click("Missed tactics");
+    assert.match(document.body.textContent, /previous archive scan used older tactic detectors/);
+    assert.match(document.body.textContent, /awaiting engine qualification/);
+    assert.match(document.body.textContent, /Restoring saved missed mates/);
     await click("Pin · Learner vs Opponent");
     const panel = document.querySelector('[aria-label="Review missed tactic"]');
     assert.match(panel.textContent, /Re1 Kf7 Rxe5/);

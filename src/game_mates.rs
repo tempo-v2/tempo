@@ -153,6 +153,35 @@ pub(crate) fn settle_material_audit(
     Ok(settled == 1)
 }
 
+pub(super) fn retained_misses(
+    db: &Connection,
+    after: &(String, usize),
+    through: &(String, usize),
+) -> Result<Vec<(String, usize, String, u8)>> {
+    let mut statement = db.prepare(
+        "SELECT game_id,ply,position_id,distance FROM game_mate_findings
+         WHERE outcome IN ('published','duplicate')
+           AND (game_id,ply)>(?1,?2) AND (game_id,ply)<=(?3,?4)
+         ORDER BY game_id,ply LIMIT 4",
+    )?;
+    Ok(statement.query_map(
+        (&after.0, after.1, &through.0, through.1),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(super) fn publish_missed_review(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -> Result<usize> {
+    if !finding.covered && !finding.proof.accepts(&finding.played)
+    {
+        let route = finding.proof.routes.first().ok_or_else(|| anyhow::anyhow!("Mate finding has no route"))?;
+        return crate::games::missed_tactics::publish(tx, crate::games::missed_tactics::Finding {
+            game, ply: finding.ply, played: &finding.played, continuation: route,
+            motif: if finding.proof.distance == 1 { "Mate in 1" } else { "Mate in 2" },
+        }, None);
+    }
+    Ok(0)
+}
+
 pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -> Result<usize> {
     let already_saved = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM game_mate_findings WHERE game_id=?1 AND ply=?2)",
@@ -166,14 +195,8 @@ pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -
             && matches!(finding.proof.distance, 1 | 2),
         "Invalid archived mate finding"
     );
-    if crate::db::Database::version(tx)? >= crate::db::SIMPLE_GAME_TACTICS_SCHEMA
-        && !finding.covered && !finding.proof.accepts(&finding.played)
-    {
-        let route = finding.proof.routes.first().ok_or_else(|| anyhow::anyhow!("Mate finding has no route"))?;
-        crate::games::missed_tactics::publish(tx, crate::games::missed_tactics::Finding {
-            game, ply: finding.ply, played: &finding.played, continuation: route,
-            motif: if finding.proof.distance == 1 { "Mate in 1" } else { "Mate in 2" },
-        }, None)?;
+    if crate::db::Database::version(tx)? >= crate::db::SIMPLE_GAME_TACTICS_SCHEMA {
+        publish_missed_review(tx, game, finding)?;
     }
     if already_saved {
         return Ok(0);

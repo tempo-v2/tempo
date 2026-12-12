@@ -442,7 +442,7 @@ pub fn views(db: &Connection) -> Result<Vec<JobView>> {
             ) UNION SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_active_user
                 WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
-                   AND operation NOT IN ('mate_audit','mate_backfill') AND status IN ('queued','running')
+                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery' AND status IN ('queued','running')
                 LIMIT 4
             )
          )
@@ -472,7 +472,7 @@ fn user_job_capacity_available(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM jobs INDEXED BY jobs_active_user
          WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
-                   AND operation NOT IN ('mate_audit','mate_backfill') AND status IN ('queued','running')
+                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery' AND status IN ('queued','running')
          LIMIT 1 OFFSET 3)",
         [],
         |r| r.get::<_, bool>(0).map(|full| !full),
@@ -494,7 +494,7 @@ fn active_user_job(
         .query_row(
             "SELECT id FROM jobs INDEXED BY jobs_active_user
              WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
-                   AND operation NOT IN ('mate_audit','mate_backfill') AND status IN ('queued','running')
+                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery' AND status IN ('queued','running')
                AND provider=?1 AND operation=?2 AND username=?3
              ORDER BY status,id LIMIT 1",
             params![provider, operation, username],
@@ -624,7 +624,7 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let user_batch = tx
         .query_row(
-            "SELECT parent_id IS NULL AND operation NOT IN ('publish','compare_game','mate_audit','mate_backfill')
+            "SELECT parent_id IS NULL AND operation NOT IN ('publish','compare_game','mate_audit','mate_backfill','mate_review_recovery')
              FROM jobs WHERE id=?1 AND deferred_intake IS NULL",
             [id],
             |r| r.get::<_, bool>(0),
@@ -799,7 +799,7 @@ pub(crate) fn claim(
         "SELECT ready_order,id FROM jobs INDEXED BY jobs_ready_order
          WHERE status='queued' AND deferred_intake IS NULL
            AND (?1 OR operation NOT IN ('mate_audit','mate_backfill'))
-           AND (?2 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_audit','mate_backfill','compare_game'))))
+           AND (?2 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_audit','mate_backfill','compare_game','mate_review_recovery'))))
          ORDER BY ready_order,id LIMIT 1",
         params![allow_mate_maintenance, allow_archive_scan],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
@@ -833,7 +833,7 @@ pub(crate) fn claim(
         }
         Some(tx.query_row(
             "SELECT id,provider,username,operation,window_offset,window_rejected,replay_upload,
-                    provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_audit','mate_backfill','compare_game'))
+                    provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_audit','mate_backfill','compare_game','mate_review_recovery'))
              FROM jobs WHERE id=?1",
             [id],
             |r| Ok(Job {
@@ -1823,4 +1823,77 @@ mod tests {
         assert_eq!((&*jobs[0].operation, &*jobs[0].status), ("new", "queued"));
         Ok(())
     }
+}
+
+pub(crate) fn mate_recovery_window(db: &Connection, job: i64) -> Result<(Option<String>, String)> {
+    Ok(db.query_row(
+        "SELECT cursor,payload FROM jobs WHERE id=?1 AND operation='mate_review_recovery' AND status='running'",
+        [job], |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
+pub(crate) fn check_mate_recovery(tx: &Transaction<'_>, job: i64, cursor: Option<&str>) -> Result<()> {
+    let active: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM jobs WHERE id=?1 AND status='running'
+         AND operation='mate_review_recovery' AND cursor IS ?2)",
+        (job, cursor), |row| row.get(0),
+    )?;
+    ensure!(active, "Mate review recovery checkpoint changed");
+    Ok(())
+}
+
+pub(crate) fn advance_mate_recovery(tx: &Transaction<'_>, job: i64, cursor: &str, restored: usize) -> Result<()> {
+    tx.execute("UPDATE jobs SET found=found+?2 WHERE id=?1", (job, restored))?;
+    yield_turn(tx, job, Some(cursor), 0)
+}
+
+#[derive(Serialize)]
+pub(crate) struct TacticScanProgress {
+    pub recovery: Option<String>,
+    pub scan: &'static str,
+}
+
+pub(crate) fn tactic_scan_progress(db: &Connection) -> Result<TacticScanProgress> {
+    let recovery = db.query_row(
+        "SELECT status FROM jobs WHERE operation='mate_review_recovery'", [], |row| row.get(0),
+    ).optional()?;
+    let latest: Option<(i64, String, Option<String>)> = db.query_row(
+        "SELECT id,status,archive_scan_plan FROM jobs
+         WHERE provider='archive' AND operation='scan' AND parent_id IS NULL
+         ORDER BY id DESC LIMIT 1",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    let Some((job, parent, saved)) = latest else {
+        return Ok(TacticScanProgress { recovery, scan: "missing" });
+    };
+    let current = [Detector::Mate, Detector::Simple].map(|detector|
+        (scan_operation(detector, true), detector.current_version()));
+    let scan = if let Some(saved) = saved {
+        let lanes: Vec<(String, i64)> = serde_json::from_str(&saved)?;
+        if !current.iter().all(|(operation, revision)|
+            lanes.iter().any(|lane| lane.0 == *operation && lane.1 == *revision)) {
+            "previous"
+        } else if parent == "failed" {
+            "failed"
+        } else {
+            "scanning"
+        }
+    } else {
+        let mut states = Vec::with_capacity(current.len());
+        for (operation, revision) in current {
+            let status: Option<String> = db.query_row(
+                "SELECT status FROM jobs
+                 WHERE parent_id=?1 AND operation=?2 AND detector_version=?3 AND archive_scan_child=1",
+                (job, operation, revision), |row| row.get(0),
+            ).optional()?;
+            states.push(status);
+        }
+        match states.as_slice() {
+            [Some(mate), Some(material)] if mate == "failed" || material == "failed" => "failed",
+            [Some(mate), Some(material)] if mate == "done" && material == "done" => "scanned",
+            [Some(_), Some(_)] => "scanning",
+            _ => "previous",
+        }
+    };
+    Ok(TacticScanProgress { recovery, scan })
 }

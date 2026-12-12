@@ -1442,3 +1442,14 @@ mod tests {
 #[cfg(test)]
 #[path = "retained_mate_tests.rs"]
 mod retained_mate_tests;
+
+/// Games review finishes when the verdict is saved. Study work can continue afterward.
+pub(crate) fn review_pending(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready
+          WHERE outcome IS NULL AND review_saved=0 AND cursor=0)
+         OR EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation
+          WHERE outcome IS NULL AND review_saved=0 AND cursor>0)",
+        [], |row| row.get(0),
+    )?)
+}

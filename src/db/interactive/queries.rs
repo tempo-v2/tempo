@@ -303,6 +303,13 @@ query!(
     games::missed_tactics::browse
 );
 query!(
+    tactic_scan_status,
+    crate::game_pipeline::TacticStatusQuery,
+    crate::game_pipeline::TacticStatus,
+    TacticScanStatus,
+    crate::game_pipeline::tactic_scan_status
+);
+query!(
     better_captures,
     (String, games::better_captures::Query),
     games::better_captures::Review,

@@ -126,6 +126,44 @@ fn collect_tactics(
     Ok(bytes)
 }
 
+/// Finite recovery of a Games display projection from an already accepted mate.
+pub(super) struct MateReviewRecovery {
+    before: Option<String>,
+    findings: Vec<(String, scanner::MateFinding)>,
+}
+
+pub(super) fn prepare_mate_review_recovery(
+    db: &Connection,
+    job: i64,
+    deadline: Instant,
+) -> Result<MateReviewRecovery> {
+    let (before, through) = job_store::mate_recovery_window(db, job)?;
+    let after = before.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
+    let through = serde_json::from_str(&through)?;
+    let mut findings = Vec::new();
+    for (game, ply, position, distance) in game_mates::retained_misses(db, &after, &through)? {
+        let (mainline, learner) = games::book_game(db, &game)?;
+        let finding = scanner::reprove_retained_mate(&mainline, learner, ply, &position, distance, deadline)?;
+        findings.push((game, finding));
+    }
+    Ok(MateReviewRecovery { before, findings })
+}
+
+impl MateReviewRecovery {
+    pub(super) fn apply(self, tx: &rusqlite::Transaction<'_>, job: i64) -> Result<()> {
+        job_store::check_mate_recovery(tx, job, self.before.as_deref())?;
+        let Some((game, finding)) = self.findings.last() else {
+            return job_store::complete_in(tx, job, "archive", "", None);
+        };
+        let mut restored = 0;
+        for (game, finding) in &self.findings {
+            restored += game_mates::publish_missed_review(tx, game, finding)?;
+        }
+        let next = serde_json::to_string(&(game, finding.ply))?;
+        job_store::advance_mate_recovery(tx, job, &next, restored)
+    }
+}
+
 pub fn seal_detector(db: &mut Connection, job: i64, game: &str, file: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
     job_store::seal_detector(&tx, job, game, file)?;
@@ -1664,4 +1702,29 @@ pub(crate) mod tests {
         )?);
         Ok(())
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TacticStatusQuery {
+    dataset: String,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct TacticStatus {
+    dataset: String,
+    #[serde(flatten)]
+    progress: job_store::TacticScanProgress,
+    qualification_pending: bool,
+}
+
+pub(crate) fn tactic_scan_status(db: &mut Connection, query: TacticStatusQuery) -> Result<TacticStatus> {
+    let snapshot = db.transaction()?;
+    let dataset = crate::db::dataset(&snapshot)?;
+    ensure!(dataset == query.dataset, games::DatasetChanged);
+    Ok(TacticStatus {
+        dataset,
+        progress: job_store::tactic_scan_progress(&snapshot)?,
+        qualification_pending: capture_publication::simplest::review_pending(&snapshot)?,
+    })
 }
