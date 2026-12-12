@@ -42,7 +42,7 @@ pub struct CaptureFinding {
     pub captures: Vec<String>,
 }
 
-pub(crate) const CAPTURE_VERSION: i64 = 1;
+pub(crate) const CAPTURE_V1: i64 = 1;
 pub(crate) const MATE_VERSION: i64 = 1;
 
 pub(crate) struct VersionedCapture<'a> {
@@ -149,7 +149,7 @@ pub(crate) const TACTIC_DETECTORS: &[TacticDetector] = &[
         detector: Detector::Capture,
         key: "capture",
         operations: ["capture_new", "capture_all"],
-        programs: &[(CAPTURE_VERSION, scan_captures)],
+        programs: &[(CAPTURE_V1, scan_captures)],
     },
     TacticDetector {
         detector: Detector::Fork,

@@ -218,7 +218,7 @@ pub(crate) fn apply_detector_in(
                     *ply,
                     capture.as_ref().map(|finding| scanner::VersionedCapture {
                         // The v1 mate seal embeds a v1 capture observation.
-                        version: scanner::CAPTURE_VERSION,
+                        version: scanner::CAPTURE_V1,
                         finding,
                     }),
                 )?;
@@ -448,7 +448,7 @@ pub(crate) mod tests {
         let detector = producer.id;
         let deadline = || Instant::now() + std::time::Duration::from_secs(5);
         let bytes = prepare_tactics(
-            &db, &game, Detector::Capture, scanner::CAPTURE_VERSION, deadline(),
+            &db, &game, Detector::Capture, scanner::CAPTURE_V1, deadline(),
         )?;
         assert!(!bytes.is_empty());
         let file = "retained";
@@ -464,7 +464,7 @@ pub(crate) mod tests {
         let mut batch = DetectorBatch {
             job: detector,
             detector: Detector::Capture,
-            version: scanner::CAPTURE_VERSION,
+            version: scanner::CAPTURE_V1,
             game: game.clone(),
             file: Some(file.into()),
             before: 0,
@@ -584,7 +584,7 @@ pub(crate) mod tests {
         db.execute("INSERT INTO game_output_lease (job,kind) VALUES (?1,'detector')", [job])?;
         let deadline = || Instant::now() + std::time::Duration::from_secs(5);
         let bytes = prepare_tactics(
-            &db, &game, Detector::Capture, scanner::CAPTURE_VERSION, deadline(),
+            &db, &game, Detector::Capture, scanner::CAPTURE_V1, deadline(),
         )?;
         let cut = 1 + bytes.iter().position(|byte| *byte == b'\n').unwrap();
         assert!(cut < bytes.len());
@@ -596,7 +596,7 @@ pub(crate) mod tests {
             panic!("capture seal");
         };
         let tx = db.transaction()?;
-        games::record_capture(&tx, &game, scanner::CAPTURE_VERSION, &first)?;
+        games::record_capture(&tx, &game, scanner::CAPTURE_V1, &first)?;
         tx.execute(
             "UPDATE jobs SET status='failed',error='retained failure',window_offset=?2,found=1 WHERE id=?1",
             params![job,cut],
@@ -613,7 +613,7 @@ pub(crate) mod tests {
         let resumed = job_store::next(&mut db, None, true)?.unwrap();
         assert_eq!((resumed.id, resumed.window_offset), (job, cut as u64));
         let (revision, seal) = job_store::detector_checkpoint(&db, job)?;
-        assert_eq!(revision, scanner::CAPTURE_VERSION);
+        assert_eq!(revision, scanner::CAPTURE_V1);
         assert_eq!(seal, Some((game.clone(), file.into())));
         let mut tail = Vec::new();
         let mut input = game_payload_store::open(&db, file, deadline())?;
@@ -752,7 +752,7 @@ pub(crate) mod tests {
             db,
             game,
             Detector::Capture,
-            scanner::CAPTURE_VERSION,
+            scanner::CAPTURE_V1,
             crate::capture_publication::test_support::test_deadline(),
         )?;
         db.execute(
@@ -1531,7 +1531,7 @@ pub(crate) mod tests {
             &db,
             &game.game.id,
             Detector::Capture,
-            scanner::CAPTURE_VERSION,
+            scanner::CAPTURE_V1,
             Instant::now() + std::time::Duration::from_secs(5),
         )?;
         let findings = serde_json::Deserializer::from_slice(&bytes)

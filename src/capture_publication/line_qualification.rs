@@ -20,7 +20,7 @@ pub(crate) fn record(
         "INSERT INTO line_tactic_findings
            (game_id,ply,detector,detector_version,position_id,played_move,fen,roots)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-         ON CONFLICT(game_id,ply,detector) DO NOTHING",
+         ON CONFLICT(game_id,ply,detector,detector_version) DO NOTHING",
         params![
             game,
             finding.ply,
@@ -174,6 +174,64 @@ mod tests {
         full_line::PublishedExercise,
         games, study_store,
     };
+
+    #[test]
+    fn line_finding_intake_preserves_distinct_revisions_and_exact_replay() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("line-revisions.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let fen = "k7/4b3/8/8/1q6/8/N7/R6K w - - 0 1";
+        let pgn = format!(
+            "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Nc3+ 1/2-1/2"
+        );
+        let archived = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
+            panic!("fixture game should be new");
+        };
+        let board = chess::position(fen)?;
+        let roots = line_tactics::roots(
+            &board,
+            line_tactics::Family::Discovery,
+            super::super::test_support::test_deadline(),
+        )?;
+        let finding = |movement| LineFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            played: "a2c3".into(),
+            fen: fen.into(),
+            roots: vec![roots.iter().find(|root| root.movement == movement).unwrap().clone()],
+        };
+        let first = finding("a2b4");
+        let second = finding("a2c3");
+        let tx = db.transaction()?;
+        assert_eq!(record(&tx, "discovery", 1, &game, &first)?, 1);
+        let first_id = tx.last_insert_rowid();
+        let first_work = candidate(&tx, first_id)?.unwrap().work;
+        settle(&tx, first_id, "kept", "{}", None, false)?;
+        assert_eq!(record(&tx, "discovery", 2, &game, &second)?, 1);
+        let second_id = tx.last_insert_rowid();
+        let second_work = candidate(&tx, second_id)?.unwrap().work;
+        assert_ne!(first_work.token, second_work.token);
+        tx.commit()?;
+        drop(db);
+
+        let mut db = db::Database::open(&path)?;
+        let tx = db.transaction()?;
+        let before = tx.total_changes();
+        assert_eq!(record(&tx, "discovery", 1, &game, &first)?, 0);
+        assert_eq!(record(&tx, "discovery", 2, &game, &second)?, 0);
+        assert_eq!(tx.total_changes(), before);
+        let saved_first = candidate(&tx, first_id)?.unwrap();
+        let saved_second = candidate(&tx, second_id)?.unwrap();
+        assert_eq!(saved_first.work.token, first_work.token);
+        assert_eq!(saved_second.work.token, second_work.token);
+        assert_eq!(saved_first.roots, ["a2b4"]);
+        assert_eq!(saved_second.roots, ["a2c3"]);
+        assert_eq!(saved_first.result.as_deref(), Some("kept"));
+        assert!(saved_second.result.is_none());
+        tx.commit()?;
+        Ok(())
+    }
 
     #[test]
     fn qualified_fork_replaces_only_the_current_motif_in_either_order() -> Result<()> {

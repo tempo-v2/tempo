@@ -15,7 +15,7 @@ CREATE TABLE line_tactic_findings (
     retry_at INTEGER NOT NULL DEFAULT 0,
     failures INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
-    UNIQUE(game_id,ply,detector)
+    UNIQUE(game_id,ply,detector,detector_version)
 ) STRICT;
 
 CREATE INDEX line_tactic_findings_ready

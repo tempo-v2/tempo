@@ -4342,7 +4342,7 @@ mod tests {
         games::record_capture(
             db,
             "game",
-            crate::scanner::CAPTURE_VERSION,
+            crate::scanner::CAPTURE_V1,
             &crate::scanner::CaptureFinding {
                 ply: 54,
                 position: chess::position_id(&board),
