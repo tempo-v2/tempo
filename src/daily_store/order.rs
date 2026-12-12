@@ -621,9 +621,13 @@ fn capture_opening_prefix(
         return Vec::new();
     }
     quantum.limit_sql(db, limit, stop);
-    let prefix = compatible_opening_prefix(db, day, focus, remaining).unwrap_or_default();
+    let expired = || Instant::now() >= limit || stop.is_some_and(|stop| *stop.borrow());
+    let prefix = compatible_opening_prefix(db, day, focus, remaining, &expired);
     quantum.limit_sql(db, deadline, stop);
-    prefix
+    if expired() {
+        return Vec::new();
+    }
+    prefix.unwrap_or_default()
 }
 
 /// Keep up to three exact members of an issued pass at the head of a refill.
@@ -633,7 +637,9 @@ fn compatible_opening_prefix(
     day: &Day,
     focus: Option<&super::focus::Scope>,
     remaining: &mut usize,
+    expired: &impl Fn() -> bool,
 ) -> Result<Vec<(Entry, opening_pass::Member)>> {
+    ensure!(!expired(), Preparing);
     let current: Option<(i64, i64, i64, String, usize)> = db.query_row(
         "SELECT s.head,s.cursor,s.size,p.plan,p.cursor
          FROM queue_opening_pass p CROSS JOIN study_order_state s
@@ -643,9 +649,12 @@ fn compatible_opening_prefix(
         [&day.key],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     ).optional()?;
+    ensure!(!expired(), Preparing);
     let Some((generation, cursor, size, raw, next)) = current else { return Ok(Vec::new()) };
     let Ok(plan) = serde_json::from_str::<opening_pass::Pass>(&raw) else { return Ok(Vec::new()) };
+    ensure!(!expired(), Preparing);
     let active_focus = if focus.is_some() { super::focus::active_request(db, &day.key)? } else { None };
+    ensure!(!expired(), Preparing);
     if plan.focus != active_focus {
         return Ok(Vec::new());
     }
@@ -653,11 +662,15 @@ fn compatible_opening_prefix(
     for (ordinal, member) in (cursor..size).zip(plan.members.into_iter().skip(next))
         .take(opening_pass::MAX_GROUP_MEMBERS - 1)
     {
+        ensure!(!expired(), Preparing);
         let Some(mut entry) = read_entry(db, generation, ordinal)? else { break };
+        ensure!(!expired(), Preparing);
         if !member.matches(&entry) || !member.remains_ready(db, day, plan.focus.as_deref())? {
             break;
         }
+        ensure!(!expired(), Preparing);
         let Ok((prepared, _)) = opening_content(db, &entry, false) else { break };
+        ensure!(!expired(), Preparing);
         if prepared.is_empty() {
             break;
         }
@@ -667,6 +680,7 @@ fn compatible_opening_prefix(
         entry.opening_prepared = Some(prepared);
         prefix.push((entry, member));
     }
+    ensure!(!expired(), Preparing);
     Ok(prefix)
 }
 
@@ -1055,7 +1069,15 @@ impl Input {
                     if let Ok(Some(group)) = opening_pass::connect(
                         &entry.card, &ready, &witnesses, alternates, limit, grouping, quantum,
                     ).await
-                        && let Some(rows) = self.take_group(group, &entry, &witnesses, before, selected)
+                        && let Some(rows) = self.take_group(
+                            group, &entry, &witnesses, before, selected, async || {
+                                if Instant::now() >= grouping {
+                                    return None;
+                                }
+                                quantum.checkpoint().await;
+                                (Instant::now() < grouping).then_some(())
+                            },
+                        ).await
                     {
                         for row in &rows {
                             witnesses.remove(&row.card);
@@ -1070,6 +1092,7 @@ impl Input {
                     self.lanes_ready = false;
                     continue;
                 };
+                quantum.checkpoint().await;
                 match witness.into_single(entry.balance, selected).encode() {
                     Ok((pass, prepared)) => {
                         entry.opening_pass = Some(pass);
@@ -1090,19 +1113,21 @@ impl Input {
         (entries, false, unavailable)
     }
 
-    fn take_group(
+    async fn take_group(
         &mut self,
         mut group: opening_pass::Payload,
         anchor: &Entry,
         witnesses: &HashMap<String, opening_pass::Witness>,
         (mut balance, mut reviews, mut introductions): (i64, i64, i64),
         selected: i64,
+        mut within_budget: impl AsyncFnMut() -> Option<()>,
     ) -> Option<Vec<Entry>> {
         // Construct the entire group and its separately prepared first move
         // before changing the inventory. A bounded failure leaves the anchor.
         let mut rows = Vec::with_capacity(group.pass.members.len());
         let mut fallback_overhead = 0;
         for (index, member) in group.pass.members.iter().enumerate() {
+            within_budget().await?;
             let lane = if member.introduction { &self.intro[0] } else { &self.review[0] };
             let mut row = if member.card == anchor.card {
                 anchor.clone()
@@ -1118,10 +1143,13 @@ impl Input {
             reviews -= i64::from(!member.introduction);
             introductions -= i64::from(member.introduction);
             group.pass.balances[index] = row.balance;
+            within_budget().await?;
             let witness = witnesses.get(&member.card)?.clone().into_single(row.balance, selected + index as i64);
             let encoded = witness.encode().ok()?;
+            within_budget().await?;
             if index == 0 {
                 let fallback = serde_json::to_string(&encoded).ok()?;
+                within_budget().await?;
                 fallback_overhead = fallback.len().saturating_sub(encoded.0.len() + encoded.1.len());
                 row.opening_singleton = Some(fallback);
             } else {
@@ -1131,7 +1159,9 @@ impl Input {
             }
             rows.push(row);
         }
+        within_budget().await?;
         let (pass, prepared) = group.encode().ok()?;
+        within_budget().await?;
         let first = rows.first_mut()?;
         // The compiler already metered the singleton. Account for the new
         // group payload and the wrapper around that original offer.
@@ -1141,6 +1171,7 @@ impl Input {
         }
         first.opening_pass = Some(pass);
         first.opening_prepared = Some(prepared);
+        within_budget().await?;
         for member in group.pass.members.iter().filter(|member| member.card != anchor.card) {
             let lane = if member.introduction { &mut self.intro[0] } else { &mut self.review[0] };
             let index = lane.iter().position(|entry| member.matches(entry))
@@ -1723,6 +1754,109 @@ pub(super) fn peek_test(db: &Connection, now: i64) -> Result<Option<(String, Str
 mod tests {
     use super::*;
     use crate::db::Database;
+
+    fn prepare_two_due_opening_moves(db: &mut Connection, now: i64) -> Result<()> {
+        crate::catalog::save_opening(
+            db,
+            &crate::catalog::OpeningInput {
+                name: "Two due moves".into(),
+                color: "white".into(),
+                route: crate::chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,?1+(answers<>json_array('e2e4'))
+             FROM active_cards WHERE kind='opening'",
+            [now - 172_800],
+        )?;
+        while !queue_store::seed_batch(db)? {}
+        super::super::prepare_test_day(db, now)
+    }
+
+    #[test]
+    fn expired_group_encoding_leaves_the_ordinary_inventory() -> Result<()> {
+        use std::cell::Cell;
+
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("group-expiry.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        prepare_two_due_opening_moves(&mut db, now)?;
+        let mut input = capture(&db, &day_at(now)?, None)?.context("daily inventory")?;
+        let before = (input.balance, input.reviews, input.introductions);
+        let selected = input.selected;
+        let first = input.choose(selected).context("ordinary anchor")?;
+        let quantum = super::super::Quantum::default();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut witnesses = HashMap::new();
+        for entry in std::iter::once(&first).chain(&input.review[0]) {
+            let witness = daily_plan::complete_inline(opening_pass::prepare_one(
+                &db, &input.day, None, entry, &mut input.remaining, deadline, &quantum,
+            ))?.context("independently prepared opening")?;
+            witnesses.insert(entry.card.clone(), witness);
+        }
+        let ready = witnesses.keys().map(String::as_str).collect();
+        let group = daily_plan::complete_inline(opening_pass::connect(
+            &first.card, &ready, &witnesses, &[], 4, deadline, &quantum,
+        ))?.context("feasible opening group")?;
+        assert_eq!(group.pass.members.len(), 2);
+        let second = input.review[0].front().context("pending companion")?.card.clone();
+        let inventory = (input.balance, input.reviews, input.introductions, input.remaining);
+        let checks = Cell::new(0);
+        let result = daily_plan::complete_inline(input.take_group(
+            group, &first, &witnesses, before, selected, async || {
+                checks.set(checks.get() + 1);
+                // Expire at the final checkpoint, after encoding both
+                // members and the group payload, before taking the rows.
+                (checks.get() < 10).then_some(())
+            },
+        ));
+        assert!(result.is_none());
+        assert_eq!(checks.get(), 10, "expired after staging the complete group");
+        assert_eq!((input.balance, input.reviews, input.introductions, input.remaining), inventory);
+        assert_eq!(input.choose(selected + 1).context("ready companion")?.card, second);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_refill_copy_discards_the_optional_prefix() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("refill-expiry.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        prepare_two_due_opening_moves(&mut db, now)?;
+        crate::review::next_at(&mut db, crate::study::Next { after: None, dataset: None }, now)?
+            .context("issued opening pass")?;
+        let day = day(&db, &day_at(now)?)?.context("current day")?;
+        let mut remaining = super::super::CAPTURE_BYTES;
+        assert_eq!(
+            compatible_opening_prefix(&db, &day, None, &mut remaining, &|| false)?.len(),
+            1,
+        );
+
+        let copying = Arc::new(AtomicBool::new(false));
+        let observed = copying.clone();
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(move |event: AuthContext<'_>| {
+            if matches!(event.action, AuthAction::Read {
+                table_name: "study_order_entry", column_name: "opening_prepared",
+            }) {
+                observed.store(true, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }));
+        let mut remaining = super::super::CAPTURE_BYTES;
+        let prefix = compatible_opening_prefix(&db, &day, None, &mut remaining, &|| {
+            copying.load(Ordering::Relaxed)
+        });
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert!(copying.load(Ordering::Relaxed), "reached the prepared member read");
+        assert!(matches!(prefix, Err(error) if error.is::<Preparing>()));
+        Ok(())
+    }
 
     #[test]
     fn addressed_witness_search_reaches_a_valid_route_after_the_first_page() -> Result<()> {
