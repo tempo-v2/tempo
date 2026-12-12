@@ -54,9 +54,24 @@ struct GameDay<'a> {
     authoring: i64,
 }
 
-struct Prepared {
+#[derive(Clone, PartialEq, Eq)]
+struct ScanBasis {
+    day: String,
     head: i64,
     revision: i64,
+    authoring: i64,
+    selected: i64,
+    checkpoint: Option<(i64, Option<i64>)>,
+}
+
+pub(super) struct ScanContinuation {
+    basis: ScanBasis,
+    after: i64,
+    waiting_work: Option<i64>,
+}
+
+struct Prepared {
+    basis: ScanBasis,
     entry: Option<Entry>,
     resume: Option<i64>,
     waiting_work: Option<i64>,
@@ -104,7 +119,12 @@ async fn capture(
         [day],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
     ).optional()?;
-    let (after, waiting) = checkpoint.unwrap_or_default();
+    let basis = ScanBasis { day: day.to_owned(), head, revision, authoring: day_state.authoring, selected, checkpoint };
+    let (after, waiting) = quantum.game_scan.borrow().as_ref()
+        .filter(|saved| saved.basis == basis)
+        .map(|saved| (saved.after, saved.waiting_work))
+        .or(checkpoint)
+        .unwrap_or_default();
     let waiting = active_waiter(db, waiting)?;
     let mut remaining = CAPTURE_BYTES;
     let scan = Scan { waiting_work: waiting, ..Scan::default() };
@@ -115,7 +135,7 @@ async fn capture(
     let next_checkpoint = scan.resume.or_else(|| scan.waiting_work.map(|_| 0))
         .map(|after| (after, scan.waiting_work));
     Ok(Some(Prepared {
-        head, revision, entry, resume: scan.resume, waiting_work: scan.waiting_work,
+        basis, entry, resume: scan.resume, waiting_work: scan.waiting_work,
         checkpoint_changed: checkpoint != next_checkpoint,
     }))
 }
@@ -130,7 +150,7 @@ impl Prepared {
             "SELECT EXISTS(SELECT 1 FROM study_order_state s
              WHERE day=?1 AND head=?2 AND basis=?3 AND revision=?3
                AND NOT EXISTS(SELECT 1 FROM study_order_entry WHERE generation=s.head AND ordinal=?4))",
-            (day, self.head, self.revision, GAME_ORDINAL),
+            (day, self.basis.head, self.basis.revision, GAME_ORDINAL),
             |r| r.get(0),
         )?;
         if !current {
@@ -142,7 +162,7 @@ impl Prepared {
         let Some(entry) = &self.entry else {
             return Ok(false);
         };
-        order::insert_entry(db, self.head, GAME_ORDINAL, entry)?;
+        order::insert_entry(db, self.basis.head, GAME_ORDINAL, entry)?;
         Ok(true)
     }
 }
@@ -164,12 +184,20 @@ pub(super) async fn turn(
     snapshot.commit()?;
     ensure!(!*stop.borrow(), crate::writer::Unavailable);
     let Some(prepared) = prepared else {
+        quantum.game_scan.replace(None);
         return Ok(Outcome::Recheck);
     };
     let no_offer = prepared.resume.is_none() && prepared.entry.is_none();
     if !prepared.needs_publish() {
+        quantum.game_scan.replace(None);
         return Ok(if no_offer { Outcome::NoOffer } else { Outcome::Recheck });
     }
+    // Only resume past rows already checked without an offer. A failed
+    // offer publication leaves that candidate available on the next turn.
+    let continuation = prepared.resume.filter(|&after| after > 0 && prepared.entry.is_none())
+        .map(|after| ScanContinuation {
+            basis: prepared.basis.clone(), after, waiting_work: prepared.waiting_work,
+        });
     let publish = move |db: &mut Connection| {
         if super::day_at(chrono::Utc::now().timestamp())? != day {
             return Ok(false);
@@ -180,12 +208,23 @@ pub(super) async fn turn(
     };
     #[cfg(test)]
     let publish = super::tests::guard_scheduler_write(publish);
-    if writer.optional_until(deadline, publish).await? {
-        Ok(Outcome::Offered)
-    } else if no_offer {
-        Ok(Outcome::NoOffer)
-    } else {
-        Ok(Outcome::Recheck)
+    match writer.optional_until(deadline, publish).await {
+        Ok(offered) => {
+            quantum.game_scan.replace(None);
+            Ok(if offered {
+                Outcome::Offered
+            } else if no_offer {
+                Outcome::NoOffer
+            } else {
+                Outcome::Recheck
+            })
+        }
+        Err(error) => {
+            if !*stop.borrow() && let Some(continuation) = continuation {
+                quantum.game_scan.replace(Some(continuation));
+            }
+            Err(error)
+        }
     }
 }
 

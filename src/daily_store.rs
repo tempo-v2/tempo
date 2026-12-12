@@ -106,6 +106,7 @@ struct Quantum {
     sql_end: Arc<Mutex<Option<Instant>>>,
     empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
     correction_cursor: Cell<game_openings::correction_count::Cursor>,
+    game_scan: RefCell<Option<game_openings::ScanContinuation>>,
     game_prefixes: game_openings::PrefixCache,
     correction_prefixes: game_openings::PrefixCache,
     #[cfg(test)]
@@ -8443,6 +8444,96 @@ mod tests {
             charged(&db, &day(&db, &day_at(now)?)?.unwrap(), "tactic")?,
             2
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn game_offer_scan_continues_after_optional_checkpoint_writer_expires() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("game-checkpoint-expiry.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let day = day_at(now)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0", [])?;
+        let root = chess::position_id(&chess::position("")?);
+        let mut first_goal = 0;
+        for (name, san, movement) in [("First", "e4", "e2e4"), ("Later", "d4", "d2d4")] {
+            let line = catalog::save_opening(&db, &catalog::OpeningInput {
+                name: name.into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn(&format!("1. {san} *"))?.main,
+                start_at: 0,
+            }, None)?;
+            let card = db.query_row(
+                "SELECT id FROM active_cards WHERE answers=json_array(?1)",
+                [movement], |row| row.get::<_, String>(0),
+            )?;
+            let epoch = crate::opening_catalog::reply_epoch(&db, &card)?.context("active opening reply")?;
+            let route = crate::opening_catalog::MissRoute {
+                line,
+                root: root.clone(),
+                moves: vec![movement.into()],
+            };
+            let (goal, _) = game_openings::accept(&db, &card, epoch, &route)?;
+            if first_goal == 0 {
+                first_goal = goal;
+                for index in 0..11 {
+                    game_openings::accept(&db, &card, epoch, &crate::opening_catalog::MissRoute {
+                        line: format!("retired-fixture-{index}"),
+                        ..route.clone()
+                    })?;
+                }
+            }
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_required_test_day(&mut db, now)?;
+        let writer = Writer::start(Database::open(&path)?, None)?;
+        let (_running, stop) = tokio::sync::watch::channel(false);
+        let quantum = Quantum::default();
+        let (occupied, started) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let busy = writer.clone();
+        let holder = tokio::spawn(async move {
+            busy.foreground(move |_| {
+                let _ = occupied.send(());
+                blocked.recv_timeout(Duration::from_secs(3))?;
+                Ok(())
+            }).await
+        });
+        started.await?;
+        let previous = game_openings::EXPIRE_GOAL.with(|goal| goal.replace(first_goal));
+        let later: Result<serde_json::Value> = async {
+            let missed = game_openings::turn(&path, &writer, &stop, day.clone(), &quantum).await;
+            release.send(())?;
+            holder.await??;
+            assert!(matches!(missed, Err(error) if error.is::<crate::writer::Unavailable>()));
+            assert_eq!(db.query_row("SELECT count(*) FROM study_order_game_scan", [], |row| row.get::<_, usize>(0))?, 0);
+
+            assert!(matches!(
+                game_openings::turn(&path, &writer, &stop, day.clone(), &quantum).await?,
+                game_openings::Outcome::Offered,
+            ), "the next available writer turn must reach the later goal");
+            let view = review::next_at(&mut db, Next { after: None, dataset: None }, now)?
+                .context("the later Game offer")?;
+            Ok(serde_json::to_value(view)?)
+        }.await;
+        game_openings::EXPIRE_GOAL.with(|goal| goal.set(previous));
+
+        let later = later?;
+        assert_eq!(later["opening"]["guide"], "d2d4");
+        review::opening_command_at(&mut db, serde_json::from_value(json!({
+            "dataset": later["dataset"],
+            "run": later["opening"]["run"],
+            "revision": later["opening"]["revision"],
+            "action": {"kind":"leave"}
+        }))?, now)?;
+        assert!(matches!(
+            game_openings::turn(&path, &writer, &stop, day, &quantum).await?,
+            game_openings::Outcome::Offered,
+        ));
+        let view = review::next_at(&mut db, Next { after: None, dataset: None }, now)?
+            .context("the first Game goal after the scan wraps")?;
+        assert_eq!(serde_json::to_value(view)?["opening"]["guide"], "e2e4");
         Ok(())
     }
 
