@@ -194,6 +194,18 @@ pub(super) async fn turn(
     }
 }
 
+fn opening_candidate<T>(result: Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(candidate) => Ok(Some(candidate)),
+        Err(error) if interrupted(&error) || error.is::<Preparing>()
+            || error.is::<OpeningProjectionExpired>() => {
+            eprintln!("Queue rebuild kept its previous opening slots: {error:#}");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn attempt(
     path: &Path,
     db: &Connection,
@@ -216,11 +228,8 @@ async fn attempt(
     }
     let slots = lane_size(&tx, &day, "opening")?.0;
     let focused = focus::scope(&tx, &day.key)?.is_some();
-    if !focused && day.opening_limit > 0 && !day.opening_paused && !day.openings_ready(&clock) {
-        return Ok(false);
-    }
     let replace = slots > 0 && !focused && !day.opening_paused && day.openings_ready(&clock)
-        && !order::has_continuing_pass(&tx, &day, capture_deadline)?;
+        && opening_candidate(order::has_continuing_pass(&tx, &day, capture_deadline))? == Some(false);
     let priority_basis = if replace && clock.priority != 0 {
         crate::opening_priority::Basis::current(&tx)?
     } else {
@@ -233,31 +242,36 @@ async fn attempt(
     };
     // Keep the published slots when a changed commitment invalidates the
     // priority proof before the ordinary worker reconstructs its frontier.
-    let (input, prefix) = if replace && (clock.priority == 0 || priority_revision.is_some()) {
-        let (input, bytes) = capture_opening_input(&tx, &day, &clock, true, &stopped).await?;
+    let input = if replace && (clock.priority == 0 || priority_revision.is_some()) {
+        opening_candidate(capture_opening_input(&tx, &day, &clock, true, &stopped).await)?
+    } else {
+        None
+    };
+    let input = if let Some((input, bytes)) = input {
         if let Some(basis) = &priority_basis {
             let mut scan = crate::opening_priority::PrefixScan::bounded(CAPTURE_BYTES - bytes);
-            match scan.resume(&tx, basis, &stopped).await {
-                Ok(Some(Some(prefix))) => (Some(input), prefix),
-                Ok(_) => (None, Vec::new()),
-                Err(error) if error.is::<Preparing>() => (None, Vec::new()),
-                Err(error) => return Err(error),
+            match opening_candidate(scan.resume(&tx, basis, &stopped).await)? {
+                Some(Some(Some(prefix))) => Some((input, prefix)),
+                _ => None,
             }
         } else {
-            (Some(input), Vec::new())
+            Some((input, Vec::new()))
         }
     } else {
-        (None, Vec::new())
+        None
     };
     tx.commit()?;
 
-    let mut draft = if let Some(input) = input {
-        let mut input = input.compile_resumable(&stopped, || preparation.stopped(capture_deadline)).await?;
-        let ordered = input.saved_order_resumable(&stopped).await.ok_or(Preparing)?;
-        input.limit = input.limit.min(usize::try_from(slots)?);
-        let draft = input.draft_resumable(clock.openings, &ordered, input.source(&day), &prefix, &stopped)
-            .await.ok_or(Preparing)?;
-        (i64::try_from(draft.selected.len())? == slots).then_some(draft)
+    let mut draft = if let Some((input, prefix)) = input {
+        let result = async {
+            let mut input = input.compile_resumable(&stopped, || preparation.stopped(capture_deadline)).await?;
+            let ordered = input.saved_order_resumable(&stopped).await.ok_or(Preparing)?;
+            input.limit = input.limit.min(usize::try_from(slots)?);
+            let draft = input.draft_resumable(clock.openings, &ordered, input.source(&day), &prefix, &stopped)
+                .await.ok_or(Preparing)?;
+            Ok((i64::try_from(draft.selected.len())? == slots).then_some(draft))
+        }.await;
+        opening_candidate(result)?.flatten()
     } else {
         None
     };
@@ -404,6 +418,36 @@ fn fixture_with_slots(db: &mut Connection, now: i64, slots: usize) -> Result<(St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unavailable_candidate_route_still_publishes_the_ready_order() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("rebuild-unavailable-opening.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        let (previous, higher) = fixture(&mut db, now)?;
+        let line: String = db.query_row(
+            "SELECT id FROM active_opening_routes WHERE repertoire_id=(
+                SELECT repertoire_id FROM active_cards WHERE id=?1)",
+            [higher],
+            |row| row.get(0),
+        )?;
+        crate::opening_catalog::set_test_canonical_route(&db, &line, None)?;
+        let before = order::published_order(&db, &key)?.context("previous order")?.generation;
+        let request = "cccccccccccccccccccccccccccccccc";
+        let command = Command { dataset: db::dataset(&db)?, day: key.clone(), request: request.into() };
+        submit(&mut db, command, true)?;
+        let writer = Writer::start(db, None)?;
+        let (_live, stop) = tokio::sync::watch::channel(false);
+        let read = Database::read(&path)?;
+        assert!(turn(&path, &read, Preparation::Required(&writer, &stop), now, &Quantum::default()).await?);
+        let after = order::published_order(&read, &key)?.context("rebuilt order")?.generation;
+        assert!(before != after);
+        assert_eq!(order::head(&read, &key)?.context("existing opening moved forward")?.card, previous);
+        assert_eq!(addressed(&read, request)?.unwrap().state, "rebuilt");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn manual_refresh_holds_membership_during_priority_frontier_recovery() -> Result<()> {
