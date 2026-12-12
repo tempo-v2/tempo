@@ -105,6 +105,10 @@ struct Quantum {
     end: Cell<Option<Instant>>,
     sql_end: Arc<Mutex<Option<Instant>>>,
     empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
+    correction_cursor: Cell<game_openings::correction_count::Cursor>,
+    game_scan: RefCell<Option<game_openings::ScanContinuation>>,
+    game_prefixes: game_openings::PrefixCache,
+    correction_prefixes: game_openings::PrefixCache,
     #[cfg(test)]
     delayed: Cell<bool>,
 }
@@ -2454,6 +2458,7 @@ enum Lane {
     TacticAddNew,
     Order,
     GameOpening,
+    OpeningCorrectionCount,
     Cleanup,
 }
 
@@ -2514,6 +2519,12 @@ async fn turn_controlled(
             1
         }));
         return Ok(outcome == game_openings::Outcome::Offered);
+    }
+    if matches!(lane, Lane::OpeningCorrectionCount) {
+        let Preparation::Required(writer, stop) = preparation else {
+            anyhow::bail!("Opening correction counts require the local Queue worker");
+        };
+        return game_openings::correction_count::turn(path, writer, stop, &quantum.correction_cursor, quantum).await;
     }
     let deadline = Instant::now() + Duration::from_secs(60);
     let read_budget = READ_BUDGET;
@@ -2732,6 +2743,7 @@ pub fn run(
         Lane::TacticAddNew,
         Lane::Order,
         Lane::GameOpening,
+        Lane::OpeningCorrectionCount,
         Lane::Cleanup,
     ]
     .map(|lane| {
@@ -2772,6 +2784,8 @@ pub fn run(
                                 *retry = Instant::now() + Duration::from_secs(15);
                             } else if matches!(lane, Lane::GameOpening) {
                                 *retry = Instant::now() + game_retry.get();
+                            } else if matches!(lane, Lane::OpeningCorrectionCount) {
+                                *retry = Instant::now() + Duration::from_secs(1);
                             }
                         }
                         Err(error) if *shutdown.borrow() => {
@@ -2959,6 +2973,20 @@ mod tests {
         writer: bool,
         table: &str,
     ) -> &'static [&'static str] {
+        if lane == Lane::OpeningCorrectionCount {
+            return match (writer, table) {
+                (_, "daily_clock") => &["authoring", "singleton"],
+                (false, "opening_priority") => &["id", "target", "reply_epoch", "game_generation", "game_prefix", "game_line", "state"],
+                (true, "opening_priority") => &["id", "game_line", "state"],
+                (false, "opening_correction_route") => &["", "goal", "authoring", "replies", "retry_after"],
+                (true, "opening_correction_route") => &["goal"],
+                (false, "opening_catalog_line" | "active_opening_position" | "active_opening_routes" |
+                    "opening_catalog_head" | "opening_catalog_reply" | "openings" |
+                    "active_cards" | "cards" | "catalog_visible_cards" | "candidates") =>
+                    allowed_worker_read_columns(Lane::GameOpening, false, table),
+                _ => &[],
+            };
+        }
         match (lane, writer, table) {
             (Lane::AddNew | Lane::TacticAddNew, true, "study_add_new") => &["outcome", "request"],
             (Lane::AddNew | Lane::TacticAddNew, false, "study_add_new") => &["ROWID", "day", "expires", "kind", "opening_focus", "outcome", "quantity", "request"],
@@ -3251,6 +3279,20 @@ mod tests {
                 table_name,
                 column_name,
             } => {
+                if lane == Lane::OpeningCorrectionCount && !writer {
+                    // SQLite prepares every column in Catalog's visibility
+                    // views. Only allow that expansion through the exact
+                    // view chain, and permit only route facts at the surface.
+                    let visible = event.accessor == Some("catalog_visible_cards");
+                    match table_name {
+                        "catalog_visible_cards" => return event.accessor == Some("active_cards")
+                            && allowed_worker_read_columns(lane, writer, table_name).contains(&column_name),
+                        "opening_catalog_reply" if matches!(column_name, "title" | "context") => return visible,
+                        "cards" if matches!(column_name, "title" | "title_after_answer" | "context" |
+                            "played_move" | "source_game_id" | "source_ply" | "capture_order") => return visible,
+                        _ => {}
+                    }
+                }
                 if (lane, writer, table_name, column_name) == (Lane::AddNew, false, "opening_catalog_head", "study_label") {
                     // SQLite expands the reply epoch view's unused label.
                     // The priority query itself is authorized only for card and epoch.
@@ -3284,8 +3326,8 @@ mod tests {
                 // its replacement together with the order.
                 let published_content = matches!(
                     (lane, writer, column_name),
-                    (Lane::Openings | Lane::AddNew | Lane::Order | Lane::Due | Lane::GameOpening, false, "answers")
-                        | (Lane::Order | Lane::Due | Lane::GameOpening, false, "fen")
+                    (Lane::Openings | Lane::AddNew | Lane::Order | Lane::Due | Lane::GameOpening | Lane::OpeningCorrectionCount, false, "answers")
+                        | (Lane::Order | Lane::Due | Lane::GameOpening | Lane::OpeningCorrectionCount, false, "fen")
                 );
                 (!restricted_card_read
                     || published_content
@@ -3324,6 +3366,7 @@ mod tests {
                 (Lane::Order, true) => matches!(name, "study_order_entry" | "study_order_route_defer" | "study_order_witness_progress"),
                 (Lane::Tactics, true) => matches!(name, "daily_new" | "daily_new_size"),
                 (Lane::GameOpening, true) => matches!(name, "study_order_entry" | "study_order_game_scan"),
+                (Lane::OpeningCorrectionCount, true) => name == "opening_correction_route",
                 _ => false,
             },
             AuthAction::Delete { table_name: name } => match (lane, writer) {
@@ -3332,6 +3375,7 @@ mod tests {
                 (Lane::Order, true) => matches!(name, "study_order_entry" | "study_order_witness_progress"),
                 (Lane::Tactics, true) => matches!(name, "daily_new"),
                 (Lane::GameOpening, true) => name == "study_order_game_scan",
+                (Lane::OpeningCorrectionCount, true) => name == "opening_correction_route",
                 _ => false,
             },
             AuthAction::Function {
@@ -3343,13 +3387,14 @@ mod tests {
                 (Lane::Openings | Lane::AddNew, false) => matches!(name, "coalesce" | "octet_length"),
                 (Lane::Openings, true) => matches!(name, "coalesce"),
                 (Lane::Order, false) => matches!(name, "coalesce" | "octet_length"),
-                (Lane::GameOpening, false) => matches!(name, "coalesce" | "count" | "max" | "octet_length"),
+                (Lane::OpeningCorrectionCount, true) => matches!(name, "json_valid" | "octet_length"),
+                (Lane::GameOpening | Lane::OpeningCorrectionCount, false) => matches!(name, "coalesce" | "count" | "max" | "octet_length"),
                 (Lane::Order, true) => matches!(name, "count"),
                 (Lane::Tactics | Lane::AddNew | Lane::TacticAddNew, true) => matches!(name, "coalesce"),
                 _ => false,
             },
             AuthAction::Pragma { pragma_name: "busy_timeout", .. } =>
-                matches!((lane, writer), (Lane::GameOpening, true)),
+                matches!((lane, writer), (Lane::GameOpening | Lane::OpeningCorrectionCount, true)),
             AuthAction::Select | AuthAction::Transaction { .. } => true,
             _ => false,
         }
@@ -8402,6 +8447,96 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn game_offer_scan_continues_after_optional_checkpoint_writer_expires() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("game-checkpoint-expiry.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let day = day_at(now)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0", [])?;
+        let root = chess::position_id(&chess::position("")?);
+        let mut first_goal = 0;
+        for (name, san, movement) in [("First", "e4", "e2e4"), ("Later", "d4", "d2d4")] {
+            let line = catalog::save_opening(&db, &catalog::OpeningInput {
+                name: name.into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn(&format!("1. {san} *"))?.main,
+                start_at: 0,
+            }, None)?;
+            let card = db.query_row(
+                "SELECT id FROM active_cards WHERE answers=json_array(?1)",
+                [movement], |row| row.get::<_, String>(0),
+            )?;
+            let epoch = crate::opening_catalog::reply_epoch(&db, &card)?.context("active opening reply")?;
+            let route = crate::opening_catalog::MissRoute {
+                line,
+                root: root.clone(),
+                moves: vec![movement.into()],
+            };
+            let (goal, _) = game_openings::accept(&db, &card, epoch, &route)?;
+            if first_goal == 0 {
+                first_goal = goal;
+                for index in 0..11 {
+                    game_openings::accept(&db, &card, epoch, &crate::opening_catalog::MissRoute {
+                        line: format!("retired-fixture-{index}"),
+                        ..route.clone()
+                    })?;
+                }
+            }
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_required_test_day(&mut db, now)?;
+        let writer = Writer::start(Database::open(&path)?, None)?;
+        let (_running, stop) = tokio::sync::watch::channel(false);
+        let quantum = Quantum::default();
+        let (occupied, started) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let busy = writer.clone();
+        let holder = tokio::spawn(async move {
+            busy.foreground(move |_| {
+                let _ = occupied.send(());
+                blocked.recv_timeout(Duration::from_secs(3))?;
+                Ok(())
+            }).await
+        });
+        started.await?;
+        let previous = game_openings::EXPIRE_GOAL.with(|goal| goal.replace(first_goal));
+        let later: Result<serde_json::Value> = async {
+            let missed = game_openings::turn(&path, &writer, &stop, day.clone(), &quantum).await;
+            release.send(())?;
+            holder.await??;
+            assert!(matches!(missed, Err(error) if error.is::<crate::writer::Unavailable>()));
+            assert_eq!(db.query_row("SELECT count(*) FROM study_order_game_scan", [], |row| row.get::<_, usize>(0))?, 0);
+
+            assert!(matches!(
+                game_openings::turn(&path, &writer, &stop, day.clone(), &quantum).await?,
+                game_openings::Outcome::Offered,
+            ), "the next available writer turn must reach the later goal");
+            let view = review::next_at(&mut db, Next { after: None, dataset: None }, now)?
+                .context("the later Game offer")?;
+            Ok(serde_json::to_value(view)?)
+        }.await;
+        game_openings::EXPIRE_GOAL.with(|goal| goal.set(previous));
+
+        let later = later?;
+        assert_eq!(later["opening"]["guide"], "d2d4");
+        review::opening_command_at(&mut db, serde_json::from_value(json!({
+            "dataset": later["dataset"],
+            "run": later["opening"]["run"],
+            "revision": later["opening"]["revision"],
+            "action": {"kind":"leave"}
+        }))?, now)?;
+        assert!(matches!(
+            game_openings::turn(&path, &writer, &stop, day, &quantum).await?,
+            game_openings::Outcome::Offered,
+        ));
+        let view = review::next_at(&mut db, Next { after: None, dataset: None }, now)?
+            .context("the first Game goal after the scan wraps")?;
+        assert_eq!(serde_json::to_value(view)?["opening"]["guide"], "e2e4");
+        Ok(())
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn game_offer_worker_publishes_under_its_own_sql_capability() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -8421,9 +8556,38 @@ mod tests {
             route: chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main,
             start_at: 2,
         }, Some(&base))?;
+        use pgn_reader::shakmaty::Position;
+        let mut board = chess::position("")?;
+        board.play_unchecked(chess::parse_move(&board, "e2e4")?);
+        let lead_ins = board.legal_moves().into_iter().flat_map(|opponent| {
+            let mut position = board.clone();
+            position.play_unchecked(opponent);
+            position.play_unchecked(chess::parse_move(&position, "g1f3").expect("safe learner route"));
+            position.legal_moves().into_iter().map(move |reply| {
+                ["e2e4".into(), chess::uci(opponent), "g1f3".into(), chess::uci(reply)].to_vec()
+            })
+        });
+        for moves in lead_ins.take(129) {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: "Additional authored continuation".into(),
+                color: "white".into(),
+                route: chess::Route { fen: String::new(), moves },
+                start_at: 2,
+            }, Some(&base))?;
+        }
+        let root: String = db.query_row(
+            "SELECT drill_root FROM opening_catalog_line WHERE line=?1",
+            [&line], |row| row.get(0),
+        )?;
+        assert!(matches!(
+            catalog::published_authorizes_prefix(&db, &base, "white", &root, &["e2e4".into()]),
+            Err(error) if error.is::<catalog::RouteUnavailable>()
+        ), "the first prefix page cannot confirm the authorizing line");
+
         let card = db.query_row(
-            "SELECT id FROM active_cards WHERE answers=json_array('g1f3')",
-            [], |row| row.get::<_, String>(0),
+            "SELECT c.id FROM active_cards c JOIN opening_reply_line r ON r.card=c.id
+             WHERE r.line=?1 AND c.answers=json_array('g1f3')",
+            [&line], |row| row.get::<_, String>(0),
         )?;
         let epoch = crate::opening_catalog::reply_epoch(&db, &card)?.context("Current reply")?;
         while !queue_store::seed_batch(&mut db)? {}
@@ -8466,6 +8630,63 @@ mod tests {
                 "an exhausted Game scan with no checkpoint change must skip the writer");
         }
 
+        let deferred_fixture = directory.path().join("deferred-prefix.sqlite3");
+        db.execute("VACUUM INTO ?1", [deferred_fixture.to_str().context("disposable path")?])?;
+        let mut deferred = Database::init(&deferred_fixture)?;
+        let (deep, _) = game_openings::accept(&deferred, &card, epoch, &route)?;
+        let direct_line = catalog::save_opening(&deferred, &catalog::OpeningInput {
+            name: "Direct correction".into(),
+            color: "white".into(),
+            route: chess::parse_gap_pgn("1. d4 *")?.main,
+            start_at: 0,
+        }, None)?;
+        let direct_card: String = deferred.query_row(
+            "SELECT id FROM active_cards WHERE answers=json_array('d2d4')",
+            [], |row| row.get(0),
+        )?;
+        let direct_epoch = crate::opening_catalog::reply_epoch(&deferred, &direct_card)?.context("Direct reply")?;
+        let (direct, _) = game_openings::accept(&deferred, &direct_card, direct_epoch, &crate::opening_catalog::MissRoute {
+            line: direct_line,
+            root: route.root.clone(),
+            moves: vec!["d2d4".into()],
+        })?;
+        while !queue_store::seed_batch(&mut deferred)? {}
+        prepare_required_test_day(&mut deferred, now)?;
+        use game_openings::correction_count::{self, Availability};
+        let prior_expiry = game_openings::EXPIRE_GOAL.with(|expired| expired.replace(deep));
+        let expired_first: Result<()> = (|| {
+            for _ in 0..2 {
+                deferred.execute("DELETE FROM opening_correction_route WHERE goal=?1", [direct])?;
+                correction_count::prepare_test_with(&mut deferred, &Quantum::default())?;
+                assert_eq!(correction_count::read(&deferred, now)?.availability, Availability::Limited { at_least: 1 },
+                    "a whole-goal timeout cannot hide a later eligible correction");
+                deferred.execute("UPDATE opening_correction_route SET retry_after=1 WHERE goal=?1", [deep])?;
+            }
+            Ok(())
+        })();
+        game_openings::EXPIRE_GOAL.with(|expired| expired.set(prior_expiry));
+        expired_first?;
+        deferred.execute("DELETE FROM opening_correction_route", [])?;
+
+        let original_pages = game_openings::PREFIX_TEST_PAGES.with(|limit| limit.replace(1));
+        let quantum = Quantum::default();
+        let slow_first: Result<()> = (|| {
+            for _ in 0..2 {
+                correction_count::prepare_test_with(&mut deferred, &quantum)?;
+                assert_eq!(correction_count::read(&deferred, now)?.availability, Availability::Limited { at_least: 1 });
+            }
+            game_openings::prepare_test(&mut deferred, now)?;
+            let view = review::next_at(&mut deferred, Next { after: None, dataset: None }, now)?
+                .context("The ready correction after the deferred one")?;
+            assert_eq!(serde_json::to_value(view)?["opening"]["guide"], "d2d4");
+            deferred.execute("UPDATE opening_correction_route SET retry_after=1 WHERE goal=?1", [deep])?;
+            correction_count::prepare_test_with(&mut deferred, &quantum)?;
+            assert_eq!(correction_count::read(&deferred, now)?.availability, Availability::Exact { count: 2 });
+            Ok(())
+        })();
+        game_openings::PREFIX_TEST_PAGES.with(|limit| limit.set(original_pages));
+        slow_first?;
+
         let current_card = card.clone();
         writer.foreground(move |connection| game_openings::accept(connection, &current_card, epoch, &route)).await?;
         let guard = WorkerSqlGuard::default();
@@ -8489,6 +8710,36 @@ mod tests {
             assert!(observed.accessed.contains(&(Lane::GameOpening, false)));
             assert!(observed.accessed.contains(&(Lane::GameOpening, true)));
         }
+        let corrections_guard = WorkerSqlGuard::default();
+        let observed = corrections_guard.clone();
+        let corrections_writer = writer.clone();
+        let corrections_path = path.clone();
+        let corrected = tokio::task::spawn_blocking(move || {
+            SCHEDULER_SQL_GUARD.with(|current| current.replace(Some(observed)));
+            let _lane = guard_scheduler_lane(Lane::OpeningCorrectionCount);
+            let result = turn(&corrections_path, &corrections_writer, now, Lane::OpeningCorrectionCount, &mut None);
+            SCHEDULER_SQL_GUARD.with(|current| current.replace(None));
+            result
+        }).await?;
+        assert!(corrected.with_context(|| {
+            format!("Correction count projection SQL denials: {:?}", corrections_guard.0.lock().unwrap().denied)
+        })?);
+        assert_worker_guard(&corrections_guard);
+        assert_eq!(
+            game_openings::correction_count::read(&db, now)?.availability,
+            game_openings::correction_count::Availability::Exact { count: 1 },
+        );
+
+        let unauthorized = Database::read(&path)?;
+        install_worker_guard(&unauthorized, Lane::OpeningCorrectionCount, WorkerSqlGuard::default(), false);
+        for query in [
+            "SELECT title,context FROM opening_catalog_reply",
+            "SELECT title,context,source_game_id FROM catalog_visible_cards",
+            "SELECT source_game_id FROM cards",
+        ] {
+            assert!(unauthorized.prepare(query).is_err(), "the correction worker cannot read display or Game metadata");
+        }
+
         db.flush_prepared_statement_cache();
         db.authorizer(Some(|event: AuthContext<'_>| match event.action {
             AuthAction::Select | AuthAction::Transaction { .. } => Authorization::Allow,

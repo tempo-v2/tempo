@@ -409,6 +409,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       case "/api/study/next":
         nextRequests.push(JSON.parse(options.body));
         return Response.json({ ...card, attempt: 22 });
+      case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
       case "/api/study/counts": return Response.json({ dataset, day, reviews: 1, new: 0, captured: 1, games: 1, immediate: 2, preparing: false, opening_order: "standard" });
       case "/api/study/card-action": {
         const command = JSON.parse(options.body);

@@ -1390,6 +1390,12 @@ async fn game_departure(
         api.read(step).await.into_response(),
     )
 }
+async fn opening_correction_count(
+    State(api): State<application::OpeningCorrectionCount>,
+) -> impl IntoResponse {
+    api.read().await
+}
+
 async fn study_counts(State(api): State<application::StudyCounts>) -> impl IntoResponse {
     api.study_counts().await
 }
@@ -2273,6 +2279,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/study/tactic-title", get(tactic_title))
         .route("/api/study/game-departure", get(game_departure))
         .route("/api/study/counts", get(study_counts))
+        .route("/api/study/opening-corrections", get(opening_correction_count))
         .route(
             "/api/study/add-new",
             post(add_study_new).layer(DefaultBodyLimit::max(1024)),
@@ -4657,6 +4664,10 @@ mod preview_tests {
                     assert_eq!(overflow.status(), StatusCode::SERVICE_UNAVAILABLE);
                     assert!(overflow.headers()["x-tempo-read-diagnostic"].to_str()?.contains("reason=queue_full"));
 
+                    let correction_count = get("study/opening-corrections").await?;
+                    assert_eq!(correction_count.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(correction_count.json::<Value>().await?["code"], "view_unavailable");
+
                     let (study, context) = tokio::join!(get("study"), get("context"));
                     assert_eq!(study?.error_for_status()?.json::<Value>().await?, Value::Null);
                     assert_eq!(context?.error_for_status()?.json::<Value>().await?, json!({"dataset":dataset}));
@@ -4667,6 +4678,11 @@ mod preview_tests {
                     for delivery in queued {
                         delivery.await??.error_for_status()?;
                     }
+
+                    let correction_count = get("study/opening-corrections")
+                        .await?.error_for_status()?.json::<Value>().await?;
+                    assert_eq!(correction_count["state"], "exact");
+                    assert_eq!(correction_count["count"], 0);
 
                     Database::open(&database)?.execute("DELETE FROM metadata", [])?;
                     let response = http.get(format!("{origin}/api/context")).send().await?;
@@ -5050,6 +5066,7 @@ mod preview_tests {
             for path in [
                 "context",
                 "study",
+                "study/opening-corrections",
                 "openings/repertoires",
                 "tactics",
                 "games",

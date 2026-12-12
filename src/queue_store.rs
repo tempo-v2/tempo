@@ -1044,6 +1044,13 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<serde_json::Value>> {
     daily_store::counts(db, now)
 }
 
+pub(crate) fn opening_correction_count(
+    db: &Connection,
+    now: i64,
+) -> Result<daily_store::game_openings::correction_count::Summary> {
+    daily_store::game_openings::correction_count::read(db, now)
+}
+
 /// Maximum Queue row effects of cancelling one addressed target, capped by
 /// the caller's remaining transaction budget.
 pub fn cancellation_write_cost(db: &Connection, card: &str, budget: usize) -> Result<usize> {

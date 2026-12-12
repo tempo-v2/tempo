@@ -234,6 +234,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           switch (url.pathname) {
             case "/api/context": return Response.json({ dataset });
             case "/api/study": return Response.json(current);
+            case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
             case "/api/study/counts":
               return Response.json({ dataset, day, reviews: 1, new: 1, captured: 0, games: 0, immediate: 0, preparing: false });
             case "/api/study/opening-label": return Response.json(label);
@@ -464,6 +465,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
         assert.ok(!options?.method || options.method === "GET", "the count indicator issues no command");
         switch (new URL(path, "http://tempo.test").pathname) {
           case "/api/study": return Response.json(card);
+          case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
           case "/api/study/counts": return immediate === null
             ? Response.json({}, { status: 503 })
             : Response.json({ dataset, day, reviews: 1, new: 0, captured, games, immediate, preparing: false });
@@ -521,6 +523,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
         case "/api/study": return Response.json(replacement
           ? { ...accepted, dataset: "replacement", attempt: 21, result: null }
           : holdFocusRetry ? { ...accepted, result: { ...accepted.result, rating: "Again" } } : accepted);
+        case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
         case "/api/study/counts":
           return Response.json({ dataset, day, reviews: 1, new: 0, captured: 0, games: 0, immediate: 0, preparing: deliveries <= preparingDeliveries });
         case "/api/study/card-notes": return Response.json(null);

@@ -7,6 +7,7 @@ import {
   settledOpeningLeave,
 } from "./opening_line.jsx";
 import { StudyAddNew } from "./study_add_new.jsx";
+import { openingCorrectionLabel, useOpeningCorrectionCount } from "./study_opening_corrections.js";
 import { ExerciseLayout, useDesktopBoard } from "./exercise_layout.jsx";
 import { ActionMenuButton, ActionMenuSlot, FloatingActionMenu } from "./floating_actions.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
@@ -80,10 +81,12 @@ function formatStudyCount(value) {
 
 function useStudyCounts(dataset, enabled) {
   const [snapshot, setSnapshot] = useState(null);
+  const [readState, setReadState] = useState("updating");
   const invalidate = useRef(null);
   useEffect(() => {
     if (!enabled) {
       setSnapshot(null);
+      setReadState("updating");
       return;
     }
     let active = true;
@@ -99,13 +102,17 @@ function useStudyCounts(dataset, enabled) {
           try {
             return await readView("study/counts", request.signal);
           } catch (error) {
-            if (active && !dirty) markUnconfirmed();
+            if (active && !dirty) {
+              markUnconfirmed();
+              setReadState("updating");
+            }
             throw error;
           }
         }, request.signal);
         if (active && !dirty && totals === null) {
           // Queue has no row for the current Study day yet.
           setSnapshot(null);
+          setReadState("empty");
           return;
         }
         const valid = [...studyCountFields, "immediate"].every(field => validStudyCount(totals?.[field])) &&
@@ -114,6 +121,7 @@ function useStudyCounts(dataset, enabled) {
           /^\d{4}-\d{2}-\d{2}$/.test(totals.day) &&
           (totals.order_has_work == null || typeof totals.order_has_work === "boolean");
         if (active && !dirty && valid) {
+          setReadState("ready");
           setSnapshot(previous => {
             const sameDay = previous?.latest.dataset === totals.dataset &&
               previous.latest.day === totals.day;
@@ -125,9 +133,13 @@ function useStudyCounts(dataset, enabled) {
           });
         } else if (active && !dirty) {
           markUnconfirmed();
+          setReadState("unavailable");
         }
       } catch {
-        if (active && !dirty) markUnconfirmed();
+        if (active && !dirty) {
+          markUnconfirmed();
+          setReadState("unavailable");
+        }
       } finally {
         pending = null;
         if (dirty) refresh();
@@ -137,6 +149,7 @@ function useStudyCounts(dataset, enabled) {
       setSnapshot(previous => previous?.fresh ? { ...previous, fresh: false } : previous);
     }
     invalidate.current = () => {
+      setReadState("updating");
       markUnconfirmed();
       dirty = true;
       refresh();
@@ -164,7 +177,7 @@ function useStudyCounts(dataset, enabled) {
     };
   }, [enabled]);
   const matching = enabled && snapshot?.latest.dataset === dataset ? snapshot : null;
-  return [matching, invalidate];
+  return [matching, invalidate, readState];
 }
 
 function playableMoves(fen, incompleteReply) {
@@ -366,21 +379,26 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const recoveryRequested = useRef(false);
   const confirmedHandoff = useRef(null);
   const attemptedHandoff = useRef(null);
-  const [counts, invalidateCounts] = useStudyCounts(recoveryDataset, !tacticBacklog && !staleDataset);
+  const [counts, invalidateCounts, countsReadState] = useStudyCounts(recoveryDataset, !tacticBacklog && !staleDataset);
   const partialFields = counts ? studyCountFields.filter(field => isPartialStudyCount(counts.latest[field])) : [];
   const displayCounts = counts && Object.fromEntries(studyCountFields.map(field => {
     const current = counts.latest[field];
     if (!isPartialStudyCount(current)) return [field, current];
     return [field, counts.confirmed[field] ?? (current.at_least > 0 ? current : null)];
   }));
-  const showingLastCounts = counts && (!counts.fresh ||
-    partialFields.some(field => counts.confirmed[field] !== undefined));
   const freshCounts = counts?.fresh ? counts.latest : null;
   const [observedFocus, setObservedFocus] = useState(null);
   const focusBasis = useRef(null);
   const focusContextBasis = useRef(null);
   const focus = !staleDataset && recoveryDataset && observedFocus?.dataset === recoveryDataset &&
     (!card || card.dataset === recoveryDataset) ? observedFocus : null;
+  const generalSummary = !tacticBacklog && !staleDataset && !focus;
+  const [corrections, invalidateCorrections] = useOpeningCorrectionCount(
+    recoveryDataset, counts?.latest.day, generalSummary);
+  function refreshStudySummaries() {
+    invalidateCounts.current?.();
+    invalidateCorrections.current?.();
+  }
   function rememberFocus(value) {
     focusBasis.current = value;
     setObservedFocus(value);
@@ -664,7 +682,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         ? previous : { dataset, attempt, position: positionIdentity(fen) });
     }
     setLoaded(true);
-    invalidateCounts.current?.();
+    refreshStudySummaries();
   }
   async function adoptView(view, resolvedDecision) {
     if (!mounted.current) return;
@@ -841,7 +859,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     retry.current = async () => {
       const view = await replay();
       if (!mounted.current) return;
-      invalidateCounts.current?.();
+      refreshStudySummaries();
       if (active.activity_mode === "opening_line" && view === null) {
         setQueuedNext({ leave: openingIntent });
         return;
@@ -987,7 +1005,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             if (parked.has(key)) continue;
             const replay = async () => {
               await deliver(entry);
-              if (mounted.current && recoveryBasis.current === dataset) invalidateCounts.current?.();
+              if (mounted.current && recoveryBasis.current === dataset) refreshStudySummaries();
             };
             try { await replay(); }
             catch {
@@ -1155,6 +1173,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     const view = await openingActionDelivery(intent, active, invalidateDataset)();
     if (!mounted.current) return;
     if (view === null) {
+      invalidateCorrections.current?.();
       setQueuedNext({ leave: intent });
     } else if (view === undefined || view === settledOpeningLeave) {
       retry.current = () => refreshOpening(studyDecision(active));
@@ -1312,12 +1331,19 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         onClick={() => { recoveryCursors.current.retryRequested = true; void recoverOtherCommands(); }}>Retry saved command</button>
     </div>}
   </>;
+  const countsUpdating = countsReadState === "updating" ||
+    countsReadState === "ready" && (!counts?.fresh || partialFields.length > 0);
+  const nextPreparing = nextUnavailable && error.code === "study_preparing" && retryDelay !== undefined;
+  const summaryStatus = nextPreparing ? "Preparing the next card…"
+    : generalSummary && (countsUpdating || corrections.state === "updating") ? "Updating counts…"
+      : generalSummary && countsReadState === "unavailable" ? (displayCounts ? "Showing last reported counts" : "Counts unavailable")
+        : null;
   const heading = <>
     <div className="study-title-row">
       {tacticBacklog ? <h2>{tacticBacklog.label}</h2> : <h1>Study</h1>}
       {!tacticBacklog && <div className="study-queue-summary">
-        {!focus && <span>
-          {displayCounts ? <>
+        {!focus && <div className="study-counts">
+          {displayCounts && <div>
             <span>{formatStudyCount(displayCounts.new)} new</span>
             {" · "}
             <span>{formatStudyCount(displayCounts.reviews)} {displayCounts.reviews === 1 ? "review" : "reviews"}</span>
@@ -1325,11 +1351,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             <span>{formatStudyCount(displayCounts.captured)} captured {displayCounts.captured === 1 ? "puzzle" : "puzzles"}</span>
             {" · "}
             <span>{formatStudyCount(displayCounts.games)} game {displayCounts.games === 1 ? "puzzle" : "puzzles"}</span>
-            {(showingLastCounts || partialFields.length > 0) && <>{" · "}<span role="status">
-              {showingLastCounts ? "Last reported counts — updating…" : "Updating…"}
-            </span></>}
-          </> : <span role="status">Updating counts…</span>}
-        </span>}
+          </div>}
+          {generalSummary && <div className="study-opening-corrections">{openingCorrectionLabel(corrections)}
+            {nextPreparing && corrections.state === "updating" && corrections.confirmed !== undefined && " (updating)"}
+          </div>}
+          {summaryStatus && <div className="study-count-status">{summaryStatus}</div>}
+        </div>}
         {!focus && !editedReturn.current && <StudyAddNew key={recoveryDataset} day={counts?.latest.day} dataset={recoveryDataset}
           ready={!staleDataset && Boolean(freshCounts)}
           canSubmit={() => matchesStudyDataset(recoveryDataset) && !covered.current}
@@ -1338,6 +1365,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           onClick={() => onMarkedCards(recoveryDataset)}>Marked cards</ActionMenuButton>}
       </div>}
     </div>
+    {(focus || tacticBacklog) && nextPreparing &&
+      <div className="study-count-status">{summaryStatus}</div>}
     {tacticBacklog && resuming && card && <p>Continuing your active Study card before the backlog.</p>}
     {!opening && savedCommandRecovery}
     {noteButton && !showingTacticResult && <div className="controls">{noteButton}</div>}
@@ -1365,7 +1394,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       ? <div role="alert">Study can’t load another card right now.{" "}
         <button disabled={pending} onClick={() => run(retry.current)}>Retry next card</button>
       </div>
-      : <div role="status">Preparing the next card…</div>
+      : null
     : <div className="error" role="alert">{error.message}{" "}
       <button disabled={pending} onClick={() => run(retry.current)}>{error.studyNext ? "Retry next card" : "Retry"}</button>
     </div>);

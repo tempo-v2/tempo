@@ -56,6 +56,7 @@ case "${1:-develop}" in
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
     check_boundary daily_store::tests::first_game_tactic_answer_keeps_its_prepared_successor
+    check_boundary daily_store::tests::game_offer_scan_continues_after_optional_checkpoint_writer_expires
     check_boundary daily_store::tests::game_offer_worker_publishes_under_its_own_sql_capability
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation
     check_boundary daily_store::tests::regular_daily_work_precedes_large_captured_and_game_backlogs
@@ -79,6 +80,8 @@ case "${1:-develop}" in
     check_boundary daily_store::order::tests::expired_refill_copy_discards_the_optional_prefix
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_single_opening
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_grouped_opening
+    check_boundary book_miss::tests::game_correction_count_is_owned_by_the_goal_through_migration_and_receipt_replay
+    check_boundary book_miss::tests::game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart
     check_boundary daily_store::tests::study_counts_follow_accepted_grades_during_order_rebuild
     check_boundary daily_store::tests::saturated_pending_counts_report_lower_bounds_without_scanning_the_suffix
     check_boundary daily_store::order::tests::bounded_window_refills_without_returning_false_empty
@@ -216,6 +219,7 @@ case "${1:-develop}" in
     check_boundary book_miss::tests::stale_game_offer_for_different_card_keeps_ordinary_opening_continuation
     check_boundary book_miss::tests::malformed_game_route_leaves_a_later_goal_issuable
     check_boundary book_miss::tests::paginated_game_priority_leaves_regular_opening_available
+    check_boundary book_miss::tests::ready_game_timeout_allows_later_goal_and_revisits_deferred_goal
     check_boundary book_miss::tests::yielded_game_timeout_keeps_a_ready_game_offer
     check_boundary book_miss::tests::ordinary_teach_keeps_bounded_work_with_historical_priority_receipts
     check_boundary book_miss::tests::ordinary_active_lease_wakes_waiting_game_priority_on_release

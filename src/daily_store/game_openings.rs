@@ -1,4 +1,5 @@
 //! Queue's durable obligations for verified Game opening departures.
+pub(crate) mod correction_count;
 use super::{
     Preparing, Quantum,
     focus::Scope,
@@ -13,11 +14,13 @@ use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::{cell::RefCell, collections::BTreeMap, time::{Duration, Instant}};
 
 const PAGE: usize = 12;
 const MAX_PREFIX_BYTES: usize = 16 * 1024;
 const TURN_BUDGET: Duration = Duration::from_millis(500);
+const WRITE_BUDGET: Duration = Duration::from_millis(25);
+const CAPTURE_BUDGET: Duration = TURN_BUDGET.saturating_sub(WRITE_BUDGET.saturating_mul(2));
 const CAPTURE_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn accept(
@@ -48,11 +51,27 @@ struct GameDay<'a> {
     key: &'a str,
     due_head: Option<i64>,
     opening_paused: bool,
+    authoring: i64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ScanBasis {
+    day: String,
+    head: i64,
+    revision: i64,
+    authoring: i64,
+    selected: i64,
+    checkpoint: Option<(i64, Option<i64>)>,
+}
+
+pub(super) struct ScanContinuation {
+    basis: ScanBasis,
+    after: i64,
+    waiting_work: Option<i64>,
 }
 
 struct Prepared {
-    head: i64,
-    revision: i64,
+    basis: ScanBasis,
     entry: Option<Entry>,
     resume: Option<i64>,
     waiting_work: Option<i64>,
@@ -86,10 +105,10 @@ async fn capture(
         return Ok(None);
     }
     let Some(day_state) = db.query_row(
-        "SELECT d.due_head,s.paused FROM daily_day d
-         CROSS JOIN new_opening_settings s WHERE d.day=?1",
+        "SELECT d.due_head,s.paused,c.authoring FROM daily_day d
+         CROSS JOIN new_opening_settings s CROSS JOIN daily_clock c WHERE d.day=?1 AND c.singleton=1",
         [day],
-        |row| Ok(GameDay { key: day, due_head: row.get(0)?, opening_paused: row.get(1)? }),
+        |row| Ok(GameDay { key: day, due_head: row.get(0)?, opening_paused: row.get(1)?, authoring: row.get(2)? }),
     ).optional()? else {
         return Ok(None);
     };
@@ -100,7 +119,12 @@ async fn capture(
         [day],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)),
     ).optional()?;
-    let (after, waiting) = checkpoint.unwrap_or_default();
+    let basis = ScanBasis { day: day.to_owned(), head, revision, authoring: day_state.authoring, selected, checkpoint };
+    let (after, waiting) = quantum.game_scan.borrow().as_ref()
+        .filter(|saved| saved.basis == basis)
+        .map(|saved| (saved.after, saved.waiting_work))
+        .or(checkpoint)
+        .unwrap_or_default();
     let waiting = active_waiter(db, waiting)?;
     let mut remaining = CAPTURE_BYTES;
     let scan = Scan { waiting_work: waiting, ..Scan::default() };
@@ -111,7 +135,7 @@ async fn capture(
     let next_checkpoint = scan.resume.or_else(|| scan.waiting_work.map(|_| 0))
         .map(|after| (after, scan.waiting_work));
     Ok(Some(Prepared {
-        head, revision, entry, resume: scan.resume, waiting_work: scan.waiting_work,
+        basis, entry, resume: scan.resume, waiting_work: scan.waiting_work,
         checkpoint_changed: checkpoint != next_checkpoint,
     }))
 }
@@ -126,7 +150,7 @@ impl Prepared {
             "SELECT EXISTS(SELECT 1 FROM study_order_state s
              WHERE day=?1 AND head=?2 AND basis=?3 AND revision=?3
                AND NOT EXISTS(SELECT 1 FROM study_order_entry WHERE generation=s.head AND ordinal=?4))",
-            (day, self.head, self.revision, GAME_ORDINAL),
+            (day, self.basis.head, self.basis.revision, GAME_ORDINAL),
             |r| r.get(0),
         )?;
         if !current {
@@ -138,7 +162,7 @@ impl Prepared {
         let Some(entry) = &self.entry else {
             return Ok(false);
         };
-        order::insert_entry(db, self.head, GAME_ORDINAL, entry)?;
+        order::insert_entry(db, self.basis.head, GAME_ORDINAL, entry)?;
         Ok(true)
     }
 }
@@ -150,35 +174,57 @@ pub(super) async fn turn(
     day: String,
     quantum: &Quantum,
 ) -> Result<Outcome> {
-    let deadline = Instant::now() + TURN_BUDGET;
-    let db = super::capture_before(path, deadline, Some(stop))?;
-    quantum.limit_sql(&db, deadline, Some(stop));
+    let start = Instant::now();
+    let deadline = start + TURN_BUDGET;
+    let capture_deadline = start + CAPTURE_BUDGET;
+    let db = super::capture_before(path, capture_deadline, Some(stop))?;
+    quantum.limit_sql(&db, capture_deadline, Some(stop));
     let snapshot = db.unchecked_transaction()?;
-    let prepared = capture(&snapshot, &day, deadline, quantum).await?;
+    let prepared = capture(&snapshot, &day, capture_deadline, quantum).await?;
     snapshot.commit()?;
+    ensure!(!*stop.borrow(), crate::writer::Unavailable);
     let Some(prepared) = prepared else {
+        quantum.game_scan.replace(None);
         return Ok(Outcome::Recheck);
     };
     let no_offer = prepared.resume.is_none() && prepared.entry.is_none();
     if !prepared.needs_publish() {
+        quantum.game_scan.replace(None);
         return Ok(if no_offer { Outcome::NoOffer } else { Outcome::Recheck });
     }
+    // Only resume past rows already checked without an offer. A failed
+    // offer publication leaves that candidate available on the next turn.
+    let continuation = prepared.resume.filter(|&after| after > 0 && prepared.entry.is_none())
+        .map(|after| ScanContinuation {
+            basis: prepared.basis.clone(), after, waiting_work: prepared.waiting_work,
+        });
     let publish = move |db: &mut Connection| {
         if super::day_at(chrono::Utc::now().timestamp())? != day {
             return Ok(false);
         }
-        crate::writer::bounded_transaction(db, deadline.min(Instant::now() + Duration::from_millis(25)), |tx| {
+        crate::writer::bounded_transaction(db, deadline.min(Instant::now() + WRITE_BUDGET), |tx| {
             prepared.publish(tx, &day)
         })
     };
     #[cfg(test)]
     let publish = super::tests::guard_scheduler_write(publish);
-    if writer.optional_until(deadline, publish).await? {
-        Ok(Outcome::Offered)
-    } else if no_offer {
-        Ok(Outcome::NoOffer)
-    } else {
-        Ok(Outcome::Recheck)
+    match writer.optional_until(deadline, publish).await {
+        Ok(offered) => {
+            quantum.game_scan.replace(None);
+            Ok(if offered {
+                Outcome::Offered
+            } else if no_offer {
+                Outcome::NoOffer
+            } else {
+                Outcome::Recheck
+            })
+        }
+        Err(error) => {
+            if !*stop.borrow() && let Some(continuation) = continuation {
+                quantum.game_scan.replace(Some(continuation));
+            }
+            Err(error)
+        }
     }
 }
 
@@ -186,7 +232,7 @@ pub(super) async fn turn(
 pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
     let day = super::day_at(now)?;
     let prepared = crate::daily_plan::complete_inline(capture(
-        db, &day, Instant::now() + TURN_BUDGET, &Quantum::default(),
+        db, &day, Instant::now() + CAPTURE_BUDGET, &Quantum::default(),
     ))?;
     if let Some(prepared) = prepared.filter(Prepared::needs_publish) {
         let tx = db.transaction()?;
@@ -275,11 +321,10 @@ async fn prepare(
                 }
                 Ok(Some(Offer::AfterLease(work))) => scan.waiting_work = Some(work),
                 Ok(None) => {}
-                Err(error) if error.is::<catalog::RouteUnavailable>() => {}
-                Err(error) if resumable(&error) => {
-                    scan.resume = Some(checked);
-                    break;
-                }
+                Err(error) if error.is::<catalog::RouteUnavailable>() || error.is::<PrefixDeferred>() => {}
+                // This goal was tried. The bounded scan can continue after
+                // it now and will revisit it when the checkpoint wraps.
+                Err(error) if resumable(&error) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -321,12 +366,58 @@ async fn prepare(
             }
             Ok(Some((Offer::AfterLease(work), _))) => scan.waiting_work = Some(work),
             Ok(None) => {}
-            Err(error) if error.is::<catalog::RouteUnavailable>() => {}
+            Err(error) if error.is::<catalog::RouteUnavailable>() || error.is::<PrefixDeferred>() => {}
             Err(error) if resumable(&error) => scan.resume = Some(0),
             Err(error) => return Err(error),
         }
     }
     Ok(scan)
+}
+
+#[derive(Debug)]
+struct PrefixDeferred;
+
+impl std::fmt::Display for PrefixDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The exact opening prefix needs more preparation")
+    }
+}
+
+impl std::error::Error for PrefixDeferred {}
+
+// A lane can revisit later goals while retaining the exact Catalog cursor
+// for a long proof. Retain only facts from the same authoring revision.
+#[derive(Default)]
+pub(super) struct PrefixCache(RefCell<BTreeMap<i64, CachedPrefix>>);
+
+struct CachedPrefix {
+    authoring: i64,
+    touched: Instant,
+    progress: PrefixProgress,
+}
+
+#[derive(Default)]
+struct PrefixProgress {
+    settled: BTreeMap<usize, bool>,
+    pending: Option<(usize, catalog::PrefixWitness)>,
+}
+
+impl PrefixCache {
+    fn take(&self, goal: i64, authoring: i64) -> PrefixProgress {
+        let mut cached = self.0.borrow_mut();
+        cached.retain(|_, value| value.authoring == authoring && value.touched.elapsed() < Duration::from_secs(600));
+        cached.remove(&goal).map_or_else(PrefixProgress::default, |value| value.progress)
+    }
+
+    fn retain(&self, goal: i64, authoring: i64, progress: PrefixProgress) {
+        if progress.pending.is_none() {
+            return;
+        }
+        let mut cached = self.0.borrow_mut();
+        if cached.len() < 32 {
+            cached.insert(goal, CachedPrefix { authoring, touched: Instant::now(), progress });
+        }
+    }
 }
 
 pub(super) fn resumable(error: &anyhow::Error) -> bool {
@@ -345,6 +436,7 @@ pub(super) fn pending(db: &Connection) -> Result<bool> {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static PREFIX_TEST_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(16) };
     pub(crate) static EXPIRE_GOAL: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
 }
 
@@ -406,29 +498,29 @@ enum Offer {
     AfterLease(i64),
 }
 
+struct PublishedRoute {
+    target: catalog::MissTarget,
+    line: String,
+    start_at: usize,
+    version: String,
+    route: chess::Route,
+    board: pgn_reader::shakmaty::Chess,
+}
+
 impl Goal {
-    async fn offer(
-        self,
+    fn published_route(
+        &self,
         db: &Connection,
-        day: &GameDay<'_>,
         scope: Option<&Scope>,
         remaining: &mut usize,
-        deadline: Instant,
-        quantum: &Quantum,
-    ) -> Result<Option<Offer>> {
-        #[cfg(test)]
-        ensure!(!EXPIRE_GOAL.with(|goal| goal.get() == self.id), Preparing);
+    ) -> Result<Option<PublishedRoute>> {
         let Some(target) = catalog::active_miss_target(db, &self.target)? else {
             return Ok(None);
         };
         if opening_catalog::reply_epoch(db, &self.target)? != Some(self.epoch)
             || scope.is_some_and(|scope| {
-                scope.repertoire != target.repertoire_id
-                    || scope.color != target.color
-                    || scope
-                        .line
-                        .as_ref()
-                        .is_some_and(|line| *line != self.route.line)
+                scope.repertoire != target.repertoire_id || scope.color != target.color
+                    || scope.line.as_ref().is_some_and(|line| *line != self.route.line)
             })
         {
             return Ok(None);
@@ -447,13 +539,13 @@ impl Goal {
         let Some(line) = lines.routes.into_iter().next() else {
             return Ok(None);
         };
-        let Some(raw) = line.route else {
+        let Some(raw) = line.route.as_ref() else {
             return Ok(None);
         };
-        let Ok(mut route) = serde_json::from_str::<chess::Route>(&raw) else {
+        let Ok(route) = serde_json::from_str::<chess::Route>(raw) else {
             return Ok(None);
         };
-        let Ok(mut board) = chess::position(&route.fen) else {
+        let Ok(board) = chess::position(&route.fen) else {
             return Ok(None);
         };
         if chess::position_id(&board) != self.route.root
@@ -461,10 +553,115 @@ impl Goal {
         {
             return Ok(None);
         }
+        Ok(Some(PublishedRoute {
+            target, version: chess::id(&[raw]), line: line.line,
+            start_at: line.start_at, route, board,
+        }))
+    }
+
+    async fn authorized_reply(
+        &self,
+        db: &Connection,
+        authored: &PublishedRoute,
+        position: &str,
+        ply: usize,
+        movement: &str,
+        remaining: &mut usize,
+        progress: &mut PrefixProgress,
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<Option<String>> {
+        let target = &authored.target;
+        let Some(card) = daily_reads::route_reply(
+            db, &target.repertoire_id, &target.color, position, movement, remaining,
+        )? else {
+            return Ok(None);
+        };
+        if ply >= authored.start_at {
+            return Ok(Some(card));
+        }
+        if let Some(authorized) = progress.settled.get(&ply) {
+            return Ok(authorized.then_some(card));
+        }
+        let mut witness = match progress.pending.take() {
+            Some((pending_ply, witness)) if pending_ply == ply => witness,
+            _ => catalog::PrefixWitness::new(
+                &target.repertoire_id, &target.color, &authored.route.fen, &authored.route.moves[..=ply],
+            )?.ok_or(Preparing)?,
+        };
+        // A prefix proof has its own slice so an expensive route cannot
+        // consume the entire Game turn or hide later routes.
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let pages = std::cell::Cell::new(0);
+        #[cfg(test)]
+        let page_limit = PREFIX_TEST_PAGES.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let page_limit = 16;
+        let proof = witness.resume(db, &async || {
+            let visited = pages.get();
+            pages.set(visited + 1);
+            visited >= page_limit || Instant::now() >= deadline || stopped().await
+        }).await;
+        match proof {
+            Ok(Some(authorized)) => {
+                progress.settled.insert(ply, authorized);
+                Ok(authorized.then_some(card))
+            }
+            Ok(None) => {
+                progress.pending = Some((ply, witness));
+                Err(PrefixDeferred.into())
+            }
+            Err(error) if super::interrupted(&error) => {
+                progress.pending = Some((ply, witness));
+                Err(PrefixDeferred.into())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn offer(
+        self,
+        db: &Connection,
+        day: &GameDay<'_>,
+        scope: Option<&Scope>,
+        remaining: &mut usize,
+        deadline: Instant,
+        quantum: &Quantum,
+    ) -> Result<Option<Offer>> {
+        let mut progress = quantum.game_prefixes.take(self.id, day.authoring);
+        let offered = self.offer_with_prefix(db, day, scope, remaining, deadline, quantum, &mut progress).await;
+        if offered.is_err() {
+            quantum.game_prefixes.retain(self.id, day.authoring, progress);
+        }
+        offered
+    }
+
+    async fn offer_with_prefix(
+        &self,
+        db: &Connection,
+        day: &GameDay<'_>,
+        scope: Option<&Scope>,
+        remaining: &mut usize,
+        deadline: Instant,
+        quantum: &Quantum,
+        progress: &mut PrefixProgress,
+    ) -> Result<Option<Offer>> {
+        #[cfg(test)]
+        ensure!(!EXPIRE_GOAL.with(|goal| goal.get() == self.id), Preparing);
+        let Some(authored) =
+            self.published_route(db, scope, remaining)?
+        else {
+            return Ok(None);
+        };
+        let target = &authored.target;
+        let mut board = authored.board.clone();
         let focus = if scope.is_some() {
             super::focus::active_request(db, day.key)?
         } else {
             None
+        };
+        let stopped = async || {
+            quantum.checkpoint().await;
+            Instant::now() >= deadline
         };
         let last = self.route.moves.len() - 1;
         for (ply, movement) in self.route.moves.iter().enumerate() {
@@ -473,96 +670,82 @@ impl Goal {
             if chess::color_name(board.turn()) == target.color {
                 let position = chess::position_id(&board);
                 let terminal = ply == last;
-                let reply = daily_reads::route_reply(
-                    db,
-                    &target.repertoire_id,
-                    &target.color,
-                    &position,
-                    movement,
-                    remaining,
-                )?;
+                let reply = self.authorized_reply(
+                    db, &authored, &position, ply, movement, remaining, progress, &stopped,
+                ).await?;
                 if let Some(card) = reply {
-                    let authorized = ply >= line.start_at
-                        || catalog::published_authorizes_prefix(
-                            db,
-                            &target.repertoire_id,
-                            &target.color,
-                            &route.fen,
-                            &route.moves[..=ply],
-                        )?;
-                    if terminal && (card != self.target || !authorized) {
+                    if terminal && card != self.target {
                         return Ok(None);
                     }
-                    if authorized {
-                        let work = Work {
-                            goal: self.id,
-                            generation: self.generation,
-                        };
-                        if let Some(candidate) = candidate(db, day, &card, ply, terminal, work)? {
-                            match candidate {
-                                Candidate::Held => return Ok(None),
-                                Candidate::AfterLease(work) => {
-                                    return Ok(Some(Offer::AfterLease(work)));
+                    let work = Work {
+                        goal: self.id,
+                        generation: self.generation,
+                    };
+                    if let Some(candidate) = candidate(db, day, &card, ply, terminal, work)? {
+                        match candidate {
+                            Candidate::Held => return Ok(None),
+                            Candidate::AfterLease(work) => {
+                                return Ok(Some(Offer::AfterLease(work)));
+                            }
+                            Candidate::Ready(member) => {
+                                if member.introduction && day.opening_paused {
+                                    return Ok(None);
                                 }
-                                Candidate::Ready(member) => {
-                                    if member.introduction && day.opening_paused {
-                                        return Ok(None);
-                                    }
-                                    if !daily_reads::issued_position_available(
-                                        db,
-                                        &card,
-                                        &position,
-                                        &target.color,
-                                    )? {
-                                        return Ok(None);
-                                    }
-                                    route.moves.truncate(ply + 1);
-                                    let prepared = match study_content::prepare(
-                                        db, &target.repertoire_id, &target.color, &route, remaining, async || {
-                                            quantum.checkpoint().await;
-                                            ensure!(Instant::now() < deadline, Preparing);
-                                            Ok(())
-                                        },
-                                    ).await {
-                                        Ok(prepared) if prepared.contains(ply, &card) => prepared,
-                                        Ok(_) => return Ok(None),
-                                        Err(error) if error.is::<catalog::RouteUnavailable>() => return Ok(None),
-                                        Err(error) => return Err(error),
-                                    };
-                                    let payload = Payload {
-                                        pass: Pass {
-                                            line: line.line,
-                                            version: chess::id(&[&raw]),
-                                            route,
-                                            members: vec![member.clone()],
-                                            balances: vec![None],
-                                            prepared_digest: None,
-                                            focus,
-                                            exhausted_focus_repeat: false,
-                                        },
-                                        prepared,
-                                    };
-                                    let (opening_pass, opening_prepared) = payload.encode()?;
-                                    let entry = Entry {
-                                        card: member.card.clone(),
-                                        kind: "opening".into(),
-                                        availability: member.availability,
-                                        schedule: member.schedule,
-                                        affects_kind_order: false,
-                                        balance: None,
-                                        pending_after: member.pending_after,
-                                        pending_accepted_at: member.pending_accepted_at,
-                                        obligation: member.obligation,
-                                        generation: 0,
-                                        ordinal: 0,
-                                        opening_pass: Some(opening_pass),
-                                        opening_prepared: Some(opening_prepared),
-                                        opening_singleton: None,
-                                    };
-                                    let bytes = entry.opening_pass.as_ref().map_or(0, String::len);
-                                    *remaining = remaining.checked_sub(bytes).ok_or(Preparing)?;
-                                    return Ok(Some(Offer::Ready(entry)));
+                                if !daily_reads::issued_position_available(
+                                    db,
+                                    &card,
+                                    &position,
+                                    &target.color,
+                                )? {
+                                    return Ok(None);
                                 }
+                                let mut route = authored.route;
+                                route.moves.truncate(ply + 1);
+                                let prepared = match study_content::prepare(
+                                    db, &target.repertoire_id, &target.color, &route, remaining, async || {
+                                        quantum.checkpoint().await;
+                                        ensure!(Instant::now() < deadline, Preparing);
+                                        Ok(())
+                                    },
+                                ).await {
+                                    Ok(prepared) if prepared.contains(ply, &card) => prepared,
+                                    Ok(_) => return Ok(None),
+                                    Err(error) if error.is::<catalog::RouteUnavailable>() => return Ok(None),
+                                    Err(error) => return Err(error),
+                                };
+                                let payload = Payload {
+                                    pass: Pass {
+                                        line: authored.line,
+                                        version: authored.version,
+                                        route,
+                                        members: vec![member.clone()],
+                                        balances: vec![None],
+                                        prepared_digest: None,
+                                        focus,
+                                        exhausted_focus_repeat: false,
+                                    },
+                                    prepared,
+                                };
+                                let (opening_pass, opening_prepared) = payload.encode()?;
+                                let entry = Entry {
+                                    card: member.card.clone(),
+                                    kind: "opening".into(),
+                                    availability: member.availability,
+                                    schedule: member.schedule,
+                                    affects_kind_order: false,
+                                    balance: None,
+                                    pending_after: member.pending_after,
+                                    pending_accepted_at: member.pending_accepted_at,
+                                    obligation: member.obligation,
+                                    generation: 0,
+                                    ordinal: 0,
+                                    opening_pass: Some(opening_pass),
+                                    opening_prepared: Some(opening_prepared),
+                                    opening_singleton: None,
+                                };
+                                let bytes = entry.opening_pass.as_ref().map_or(0, String::len);
+                                *remaining = remaining.checked_sub(bytes).ok_or(Preparing)?;
+                                return Ok(Some(Offer::Ready(entry)));
                             }
                         }
                     }
