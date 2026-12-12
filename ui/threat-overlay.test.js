@@ -50,7 +50,7 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     requests.push({ fen, signal: request.signal });
     if (fen === first.fen()) return ready("d8h4", "Qh4#", cp(-194), { kind: "mate", winner: "black", moves: 1 });
     if (fen === second.fen()) return new Promise(resolve => {
-      completeSecond = () => resolve(ready("a2a3", "a3", cp(-50), cp(100)));
+      completeSecond = () => resolve(ready("a2a3", "a3", cp(-50), cp(175)));
     });
     if (fen === third.fen()) return ready("c6d4", "Nd4", cp(100), cp(-50));
     assert.equal(fen, quiet.fen());
@@ -110,6 +110,10 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     await frame();
     assert.equal(Number(threat("line").getAttribute("x1")), -file);
     assert.equal(requests.length, 1);
+    await render(first, "loading");
+    await settle();
+    assert.equal(requests.length, 1, "an ordinary retry during the same visit leaves the threat alone");
+    assert.equal(width("line"), 20);
 
     await render(second, "empty");
     await settle();
@@ -125,11 +129,19 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     assert.deepEqual(requests.map(entry => entry.fen), [first.fen(), second.fen(), third.fen()]);
     assert.equal(width("line"), 14);
 
+    await render(second, "empty");
+    await settle();
+    assert.equal(requests.at(-1).fen, second.fen());
+    await act(async () => completeSecond());
+    await frame();
+    assert.equal(width("line"), 17);
+    assert.match(section("line").querySelector('[role="status"]').textContent, /White threat · a3/);
+
     await act(async () => toggle("comparison").click());
     await settle();
     await frame();
     assert.equal(width("comparison"), 8);
-    assert.equal(width("line"), 14);
+    assert.equal(width("line"), 17);
     await key(board("line"), "x", { repeat: true });
     assert.equal(toggle("line").getAttribute("aria-pressed"), "true");
     await key(board("line"));

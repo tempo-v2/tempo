@@ -59,11 +59,10 @@ export function useThreatOverlay({ fen, turn, scope, active, stockfishPending, s
   const enabled = shown && toggle.scope === scope && toggle.enabled;
   const key = JSON.stringify([scope, fen]);
   const visible = enabled && documentVisible;
-  // Once this position can dispatch, a later retry of ordinary engine
-  // evidence has no effect on its threat.
+  // Keep readiness across ordinary engine retries for this visit.
   const canRead = visible && (!stockfishPending || readyPosition === key);
-  if (canRead && readyPosition !== key) setReadyPosition(key);
-  else if (!visible && readyPosition !== null) setReadyPosition(null);
+  const nextReadyPosition = canRead ? key : null;
+  if (readyPosition !== nextReadyPosition) setReadyPosition(nextReadyPosition);
   const { value, retry } = useAnalysisSource(key, canRead, async signal =>
     threatResult(await analysisRead("analysis/threat", { fen }, 5500, signal)));
 
