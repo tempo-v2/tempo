@@ -130,6 +130,7 @@ test("mounted Opening study settles the original start before starting a differe
           case "/api/context": return Response.json({ dataset: contextDataset ?? dataset });
           case "/api/settings/opening-playback": return Response.json({ delay_ms: 100 });
           case "/api/study": return Response.json(activeStudy ? current : null);
+          case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
           case "/api/study/counts": {
             const fromDataset = scenario.foreignFocus ? countsDataset : dataset;
             countsReads.push(fromDataset);

@@ -31,6 +31,7 @@ impl std::error::Error for Unavailable {}
 #[derive(Clone, Copy, Debug)]
 pub enum Reader {
     Counts,
+    OpeningCorrectionCount,
     GamesStatus,
     Repertoires,
     GamesArchive,
@@ -216,6 +217,7 @@ impl Reader {
         matches!(
             self,
             Self::Counts
+                | Self::OpeningCorrectionCount
                 | Self::OpeningLabel
                 | Self::OpeningPlaybackSettings
                 | Self::GamesStatus

@@ -60,7 +60,7 @@ test("Study shows provisional counts without granting them queue or command auth
   Object.assign(globalThis, globals);
   const main = document.querySelector("main");
   const root = createRoot(main);
-  let pendingCounts;
+  let pendingCounts, pendingCorrections;
   try {
     const module = { exports: {} };
     new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
@@ -81,6 +81,8 @@ test("Study shows provisional counts without granting them queue or command auth
     const reads = [];
     const unexpected = [];
     let answer = Promise.withResolvers();
+    let correctionCount = { dataset, day, state: "exact", count: 0 };
+    let correctionUnavailable = false;
     let additionAttempts = 0;
     t.mock.method(globalThis, "fetch", async (path, options) => {
       const endpoint = new URL(path, "http://tempo.test").pathname;
@@ -96,6 +98,12 @@ test("Study shows provisional counts without granting them queue or command auth
           const fetched = totals;
           if (pendingCounts) await pendingCounts.promise;
           return countsUnavailable
+            ? Response.json({ code: "view_unavailable" }, { status: 503 }) : Response.json(fetched);
+        }
+        case "/api/study/opening-corrections": {
+          const fetched = correctionCount;
+          if (pendingCorrections) await pendingCorrections.promise;
+          return correctionUnavailable
             ? Response.json({ code: "view_unavailable" }, { status: 503 }) : Response.json(fetched);
         }
         case "/api/study/opening-focus": return Response.json({ focus: null });
@@ -138,7 +146,7 @@ test("Study shows provisional counts without granting them queue or command auth
 
     totals = { ...totals, new: { at_least: 0 }, games: { at_least: 0 }, immediate: { at_least: 6 } };
     await refresh();
-    assert.match(summary(), /20 new · 374 reviews · 6 captured puzzles · 650 game puzzles · Last reported counts — updating…/);
+    assert.match(summary(), /20 new · 374 reviews · 6 captured puzzles · 650 game puzzles.*Updating counts…/);
     assert.equal(button("Reveal answer").disabled, false, "provisional counts do not gate the issued card");
 
     totals = { ...totals, new: 19, reviews: 373, captured: 5, games: 650, immediate: 655, preparing: false };
@@ -146,6 +154,18 @@ test("Study shows provisional counts without granting them queue or command auth
     assert.match(summary(), /19 new · 373 reviews · 5 captured puzzles · 650 game puzzles/);
     assert.doesNotMatch(summary(), /[Uu]pdating|Last reported/);
 
+    assert.match(summary(), /0 opening corrections from games/);
+    const activeBoard = main.querySelector(".study-board");
+    correctionCount = { dataset, day, state: "exact", count: 1 };
+    await refresh();
+    assert.match(summary(), /1 opening correction from games/);
+    correctionCount = { dataset, day, state: "updating" };
+    await refresh();
+    assert.match(summary(), /1 opening correction from games.*Updating counts…/);
+    assert.equal(main.querySelector(".study-board"), activeBoard);
+    assert.equal(button("Reveal answer").disabled, false);
+    correctionCount = { dataset, day, state: "exact", count: 0 };
+    await refresh();
     const confirmed = summary();
     const countReads = () => reads.filter(endpoint => endpoint === "/api/study/counts").length;
     const beforeRefresh = countReads();
@@ -168,7 +188,7 @@ test("Study shows provisional counts without granting them queue or command auth
       document.hidden = true;
       document.dispatchEvent(new window.Event("visibilitychange"));
     });
-    assert.match(summary(), /Last reported counts — updating…/);
+    assert.match(summary(), /Updating counts…/);
     assert.equal(button("Add cards").disabled, true, "leaving Study invalidates add admission");
     pendingCounts = Promise.withResolvers();
     await act(async () => {
@@ -181,10 +201,25 @@ test("Study shows provisional counts without granting them queue or command auth
     assert.equal(button("Add cards").disabled, false);
     assert.deepEqual(commands, []);
 
+    pendingCorrections = Promise.withResolvers();
+    correctionUnavailable = true;
+    await refresh();
+    assert.equal(button("Reveal answer").disabled, false);
+    const delayedCorrections = pendingCorrections;
+    pendingCorrections = null;
+    await act(async () => delayedCorrections.resolve());
+    await act(async () => new Promise(resolve => setTimeout(resolve, 350)));
+    assert.match(summary(), /Opening corrections from games unavailable/);
+    assert.doesNotMatch(summary(), /0 opening corrections/);
+    assert.equal(main.querySelector(".study-board"), activeBoard);
+    correctionUnavailable = false;
+    await refresh();
+    assert.match(summary(), /0 opening corrections from games/);
+
     countsUnavailable = true;
     await refresh();
     assert.match(summary(), /19 new · 373 reviews · 5 captured puzzles · 650 game puzzles/);
-    assert.match(summary(), /Last reported counts — updating…/);
+    assert.match(summary(), /Updating counts…/);
     assert.equal(button("Add cards").disabled, true, "stale display counts cannot authorize an addition");
     assert.equal(button("Reveal answer").disabled, false);
     await act(async () => new Promise(resolve => setTimeout(resolve, 350)));
@@ -194,7 +229,7 @@ test("Study shows provisional counts without granting them queue or command auth
     totals = { ...totals, games: undefined };
     await refresh();
     assert.match(summary(), /5 captured puzzles · 650 game puzzles/);
-    assert.match(summary(), /Last reported counts — updating…/);
+    assert.match(summary(), /Showing last reported counts/);
     assert.equal(button("Add cards").disabled, true, "an incomplete split cannot authorize an addition");
 
     totals = null;
@@ -232,7 +267,7 @@ test("Study shows provisional counts without granting them queue or command auth
     totals = { ...totals, day: "2026-12-09", new: { at_least: 0 }, reviews: { at_least: 0 },
       captured: { at_least: 0 }, games: { at_least: 0 }, immediate: { at_least: 0 } };
     await refresh();
-    assert.match(summary(), /— new · — reviews · — captured puzzles · — game puzzles · Updating…/);
+    assert.match(summary(), /— new · — reviews · — captured puzzles · — game puzzles.*Updating counts…/);
     assert.match(main.textContent, /Study can’t load another card right now/);
     assert.doesNotMatch(main.textContent, /No study cards are ready now|Preparing today’s study cards/);
     assert.equal(commands.length, 1, "incomplete lower bounds cannot drive another selection");
@@ -332,6 +367,8 @@ test("Study shows provisional counts without granting them queue or command auth
       const beforeAcceptance = countReads();
       totals = { ...completeTotals, new: 999 };
       pendingCounts = Promise.withResolvers();
+      pendingCorrections = Promise.withResolvers();
+      correctionUnavailable = true;
       await refresh();
       totals = { ...completeTotals, new: { at_least: 0 }, reviews: 372, preparing: true };
       await act(async () => answer.resolve(Response.json({
@@ -366,6 +403,13 @@ test("Study shows provisional counts without granting them queue or command auth
       assert.deepEqual(commands, [{
         path: "/api/study/next", body: { after: prompt.attempt, dataset },
       }], "dismissing the menu resumes the original continuation");
+      assert.ok(pendingCorrections, "Answer and Next completed with the correction read still held");
+      const held = pendingCorrections;
+      pendingCorrections = null;
+      await act(async () => held.resolve());
+      await act(async () => new Promise(resolve => setTimeout(resolve, 350)));
+      assert.match(summary(), /Opening corrections from games unavailable/);
+      correctionUnavailable = false;
     });
 
     await t.test("a rejected dataset cannot keep or redisplay its last counts", async () => {
@@ -389,6 +433,7 @@ test("Study shows provisional counts without granting them queue or command auth
     assert.deepEqual(unexpected, []);
   } finally {
     pendingCounts?.resolve();
+    pendingCorrections?.resolve();
     await act(async () => root.unmount());
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete globalThis[key];

@@ -1390,6 +1390,12 @@ async fn game_departure(
         api.read(step).await.into_response(),
     )
 }
+async fn opening_correction_count(
+    State(api): State<application::OpeningCorrectionCount>,
+) -> impl IntoResponse {
+    api.read().await
+}
+
 async fn study_counts(State(api): State<application::StudyCounts>) -> impl IntoResponse {
     api.study_counts().await
 }
@@ -2273,6 +2279,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/study/tactic-title", get(tactic_title))
         .route("/api/study/game-departure", get(game_departure))
         .route("/api/study/counts", get(study_counts))
+        .route("/api/study/opening-corrections", get(opening_correction_count))
         .route(
             "/api/study/add-new",
             post(add_study_new).layer(DefaultBodyLimit::max(1024)),
@@ -4641,7 +4648,7 @@ mod preview_tests {
 
                     let queued: Vec<_> = [
                         "openings/repertoires", "tactics/capture-context", "games", "tactics/packs",
-                        "games/jobs", "settings/new-openings", "study/counts", "settings",
+                        "games/jobs", "settings/new-openings", "study/counts", "study/opening-corrections", "settings",
                     ].into_iter().map(|path| tokio::spawn(get(path))).collect();
                     tokio::time::timeout(Duration::from_millis(500), async {
                         while !Reader::primary_queue_full() {
@@ -5050,6 +5057,7 @@ mod preview_tests {
             for path in [
                 "context",
                 "study",
+                "study/opening-corrections",
                 "openings/repertoires",
                 "tactics",
                 "games",

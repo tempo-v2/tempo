@@ -1,4 +1,5 @@
 //! Queue's durable obligations for verified Game opening departures.
+pub(crate) mod correction_count;
 use super::{
     Preparing, Quantum,
     focus::Scope,
@@ -406,29 +407,29 @@ enum Offer {
     AfterLease(i64),
 }
 
+struct PublishedRoute {
+    target: catalog::MissTarget,
+    line: String,
+    start_at: usize,
+    version: String,
+    route: chess::Route,
+    board: pgn_reader::shakmaty::Chess,
+}
+
 impl Goal {
-    async fn offer(
-        self,
+    fn published_route(
+        &self,
         db: &Connection,
-        day: &GameDay<'_>,
         scope: Option<&Scope>,
         remaining: &mut usize,
-        deadline: Instant,
-        quantum: &Quantum,
-    ) -> Result<Option<Offer>> {
-        #[cfg(test)]
-        ensure!(!EXPIRE_GOAL.with(|goal| goal.get() == self.id), Preparing);
+    ) -> Result<Option<PublishedRoute>> {
         let Some(target) = catalog::active_miss_target(db, &self.target)? else {
             return Ok(None);
         };
         if opening_catalog::reply_epoch(db, &self.target)? != Some(self.epoch)
             || scope.is_some_and(|scope| {
-                scope.repertoire != target.repertoire_id
-                    || scope.color != target.color
-                    || scope
-                        .line
-                        .as_ref()
-                        .is_some_and(|line| *line != self.route.line)
+                scope.repertoire != target.repertoire_id || scope.color != target.color
+                    || scope.line.as_ref().is_some_and(|line| *line != self.route.line)
             })
         {
             return Ok(None);
@@ -447,13 +448,13 @@ impl Goal {
         let Some(line) = lines.routes.into_iter().next() else {
             return Ok(None);
         };
-        let Some(raw) = line.route else {
+        let Some(raw) = line.route.as_ref() else {
             return Ok(None);
         };
-        let Ok(mut route) = serde_json::from_str::<chess::Route>(&raw) else {
+        let Ok(route) = serde_json::from_str::<chess::Route>(raw) else {
             return Ok(None);
         };
-        let Ok(mut board) = chess::position(&route.fen) else {
+        let Ok(board) = chess::position(&route.fen) else {
             return Ok(None);
         };
         if chess::position_id(&board) != self.route.root
@@ -461,6 +462,53 @@ impl Goal {
         {
             return Ok(None);
         }
+        Ok(Some(PublishedRoute {
+            target, version: chess::id(&[raw]), line: line.line,
+            start_at: line.start_at, route, board,
+        }))
+    }
+
+    fn authorized_reply(
+        &self,
+        db: &Connection,
+        authored: &PublishedRoute,
+        position: &str,
+        ply: usize,
+        movement: &str,
+        remaining: &mut usize,
+    ) -> Result<Option<String>> {
+        let target = &authored.target;
+        let Some(card) = daily_reads::route_reply(
+            db, &target.repertoire_id, &target.color, position, movement, remaining,
+        )? else {
+            return Ok(None);
+        };
+        let authorized = ply >= authored.start_at
+            || catalog::published_authorizes_prefix(
+                db, &target.repertoire_id, &target.color, &authored.route.fen,
+                &authored.route.moves[..=ply],
+            )?;
+        Ok(authorized.then_some(card))
+    }
+
+    async fn offer(
+        self,
+        db: &Connection,
+        day: &GameDay<'_>,
+        scope: Option<&Scope>,
+        remaining: &mut usize,
+        deadline: Instant,
+        quantum: &Quantum,
+    ) -> Result<Option<Offer>> {
+        #[cfg(test)]
+        ensure!(!EXPIRE_GOAL.with(|goal| goal.get() == self.id), Preparing);
+        let Some(authored) =
+            self.published_route(db, scope, remaining)?
+        else {
+            return Ok(None);
+        };
+        let target = &authored.target;
+        let mut board = authored.board.clone();
         let focus = if scope.is_some() {
             super::focus::active_request(db, day.key)?
         } else {
@@ -473,96 +521,80 @@ impl Goal {
             if chess::color_name(board.turn()) == target.color {
                 let position = chess::position_id(&board);
                 let terminal = ply == last;
-                let reply = daily_reads::route_reply(
-                    db,
-                    &target.repertoire_id,
-                    &target.color,
-                    &position,
-                    movement,
-                    remaining,
-                )?;
+                let reply = self.authorized_reply(db, &authored, &position, ply, movement, remaining)?;
                 if let Some(card) = reply {
-                    let authorized = ply >= line.start_at
-                        || catalog::published_authorizes_prefix(
-                            db,
-                            &target.repertoire_id,
-                            &target.color,
-                            &route.fen,
-                            &route.moves[..=ply],
-                        )?;
-                    if terminal && (card != self.target || !authorized) {
+                    if terminal && card != self.target {
                         return Ok(None);
                     }
-                    if authorized {
-                        let work = Work {
-                            goal: self.id,
-                            generation: self.generation,
-                        };
-                        if let Some(candidate) = candidate(db, day, &card, ply, terminal, work)? {
-                            match candidate {
-                                Candidate::Held => return Ok(None),
-                                Candidate::AfterLease(work) => {
-                                    return Ok(Some(Offer::AfterLease(work)));
+                    let work = Work {
+                        goal: self.id,
+                        generation: self.generation,
+                    };
+                    if let Some(candidate) = candidate(db, day, &card, ply, terminal, work)? {
+                        match candidate {
+                            Candidate::Held => return Ok(None),
+                            Candidate::AfterLease(work) => {
+                                return Ok(Some(Offer::AfterLease(work)));
+                            }
+                            Candidate::Ready(member) => {
+                                if member.introduction && day.opening_paused {
+                                    return Ok(None);
                                 }
-                                Candidate::Ready(member) => {
-                                    if member.introduction && day.opening_paused {
-                                        return Ok(None);
-                                    }
-                                    if !daily_reads::issued_position_available(
-                                        db,
-                                        &card,
-                                        &position,
-                                        &target.color,
-                                    )? {
-                                        return Ok(None);
-                                    }
-                                    route.moves.truncate(ply + 1);
-                                    let prepared = match study_content::prepare(
-                                        db, &target.repertoire_id, &target.color, &route, remaining, async || {
-                                            quantum.checkpoint().await;
-                                            ensure!(Instant::now() < deadline, Preparing);
-                                            Ok(())
-                                        },
-                                    ).await {
-                                        Ok(prepared) if prepared.contains(ply, &card) => prepared,
-                                        Ok(_) => return Ok(None),
-                                        Err(error) if error.is::<catalog::RouteUnavailable>() => return Ok(None),
-                                        Err(error) => return Err(error),
-                                    };
-                                    let payload = Payload {
-                                        pass: Pass {
-                                            line: line.line,
-                                            version: chess::id(&[&raw]),
-                                            route,
-                                            members: vec![member.clone()],
-                                            balances: vec![None],
-                                            prepared_digest: None,
-                                            focus,
-                                            exhausted_focus_repeat: false,
-                                        },
-                                        prepared,
-                                    };
-                                    let (opening_pass, opening_prepared) = payload.encode()?;
-                                    let entry = Entry {
-                                        card: member.card.clone(),
-                                        kind: "opening".into(),
-                                        availability: member.availability,
-                                        schedule: member.schedule,
-                                        affects_kind_order: false,
-                                        balance: None,
-                                        pending_after: member.pending_after,
-                                        pending_accepted_at: member.pending_accepted_at,
-                                        obligation: member.obligation,
-                                        generation: 0,
-                                        ordinal: 0,
-                                        opening_pass: Some(opening_pass),
-                                        opening_prepared: Some(opening_prepared),
-                                        opening_singleton: None,
-                                    };
-                                    let bytes = entry.opening_pass.as_ref().map_or(0, String::len);
-                                    *remaining = remaining.checked_sub(bytes).ok_or(Preparing)?;
-                                    return Ok(Some(Offer::Ready(entry)));
+                                if !daily_reads::issued_position_available(
+                                    db,
+                                    &card,
+                                    &position,
+                                    &target.color,
+                                )? {
+                                    return Ok(None);
                                 }
+                                let mut route = authored.route;
+                                route.moves.truncate(ply + 1);
+                                let prepared = match study_content::prepare(
+                                    db, &target.repertoire_id, &target.color, &route, remaining, async || {
+                                        quantum.checkpoint().await;
+                                        ensure!(Instant::now() < deadline, Preparing);
+                                        Ok(())
+                                    },
+                                ).await {
+                                    Ok(prepared) if prepared.contains(ply, &card) => prepared,
+                                    Ok(_) => return Ok(None),
+                                    Err(error) if error.is::<catalog::RouteUnavailable>() => return Ok(None),
+                                    Err(error) => return Err(error),
+                                };
+                                let payload = Payload {
+                                    pass: Pass {
+                                        line: authored.line,
+                                        version: authored.version,
+                                        route,
+                                        members: vec![member.clone()],
+                                        balances: vec![None],
+                                        prepared_digest: None,
+                                        focus,
+                                        exhausted_focus_repeat: false,
+                                    },
+                                    prepared,
+                                };
+                                let (opening_pass, opening_prepared) = payload.encode()?;
+                                let entry = Entry {
+                                    card: member.card.clone(),
+                                    kind: "opening".into(),
+                                    availability: member.availability,
+                                    schedule: member.schedule,
+                                    affects_kind_order: false,
+                                    balance: None,
+                                    pending_after: member.pending_after,
+                                    pending_accepted_at: member.pending_accepted_at,
+                                    obligation: member.obligation,
+                                    generation: 0,
+                                    ordinal: 0,
+                                    opening_pass: Some(opening_pass),
+                                    opening_prepared: Some(opening_prepared),
+                                    opening_singleton: None,
+                                };
+                                let bytes = entry.opening_pass.as_ref().map_or(0, String::len);
+                                *remaining = remaining.checked_sub(bytes).ok_or(Preparing)?;
+                                return Ok(Some(Offer::Ready(entry)));
                             }
                         }
                     }

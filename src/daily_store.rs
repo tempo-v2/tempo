@@ -105,6 +105,7 @@ struct Quantum {
     end: Cell<Option<Instant>>,
     sql_end: Arc<Mutex<Option<Instant>>>,
     empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
+    correction_cursor: Cell<game_openings::correction_count::Cursor>,
     #[cfg(test)]
     delayed: Cell<bool>,
 }
@@ -2454,6 +2455,7 @@ enum Lane {
     TacticAddNew,
     Order,
     GameOpening,
+    OpeningCorrectionCount,
     Cleanup,
 }
 
@@ -2514,6 +2516,12 @@ async fn turn_controlled(
             1
         }));
         return Ok(outcome == game_openings::Outcome::Offered);
+    }
+    if matches!(lane, Lane::OpeningCorrectionCount) {
+        let Preparation::Required(writer, stop) = preparation else {
+            anyhow::bail!("Opening correction counts require the local Queue worker");
+        };
+        return game_openings::correction_count::turn(path, writer, stop, &quantum.correction_cursor, quantum).await;
     }
     let deadline = Instant::now() + Duration::from_secs(60);
     let read_budget = READ_BUDGET;
@@ -2732,6 +2740,7 @@ pub fn run(
         Lane::TacticAddNew,
         Lane::Order,
         Lane::GameOpening,
+        Lane::OpeningCorrectionCount,
         Lane::Cleanup,
     ]
     .map(|lane| {
@@ -2772,6 +2781,8 @@ pub fn run(
                                 *retry = Instant::now() + Duration::from_secs(15);
                             } else if matches!(lane, Lane::GameOpening) {
                                 *retry = Instant::now() + game_retry.get();
+                            } else if matches!(lane, Lane::OpeningCorrectionCount) {
+                                *retry = Instant::now() + Duration::from_secs(1);
                             }
                         }
                         Err(error) if *shutdown.borrow() => {
@@ -2959,6 +2970,20 @@ mod tests {
         writer: bool,
         table: &str,
     ) -> &'static [&'static str] {
+        if lane == Lane::OpeningCorrectionCount {
+            return match (writer, table) {
+                (_, "daily_clock") => &["authoring", "singleton"],
+                (false, "opening_priority") => &["id", "target", "reply_epoch", "game_generation", "game_prefix", "game_line", "state"],
+                (true, "opening_priority") => &["id", "game_line", "state"],
+                (false, "opening_correction_route") => &["", "goal", "authoring", "replies"],
+                (true, "opening_correction_route") => &["goal"],
+                (false, "opening_catalog_line" | "active_opening_position" | "active_opening_routes" |
+                    "opening_catalog_head" | "opening_catalog_reply" | "openings" |
+                    "active_cards" | "cards" | "catalog_visible_cards" | "candidates") =>
+                    allowed_worker_read_columns(Lane::GameOpening, false, table),
+                _ => &[],
+            };
+        }
         match (lane, writer, table) {
             (Lane::AddNew | Lane::TacticAddNew, true, "study_add_new") => &["outcome", "request"],
             (Lane::AddNew | Lane::TacticAddNew, false, "study_add_new") => &["ROWID", "day", "expires", "kind", "opening_focus", "outcome", "quantity", "request"],
@@ -3284,8 +3309,8 @@ mod tests {
                 // its replacement together with the order.
                 let published_content = matches!(
                     (lane, writer, column_name),
-                    (Lane::Openings | Lane::AddNew | Lane::Order | Lane::Due | Lane::GameOpening, false, "answers")
-                        | (Lane::Order | Lane::Due | Lane::GameOpening, false, "fen")
+                    (Lane::Openings | Lane::AddNew | Lane::Order | Lane::Due | Lane::GameOpening | Lane::OpeningCorrectionCount, false, "answers")
+                        | (Lane::Order | Lane::Due | Lane::GameOpening | Lane::OpeningCorrectionCount, false, "fen")
                 );
                 (!restricted_card_read
                     || published_content
@@ -3324,6 +3349,7 @@ mod tests {
                 (Lane::Order, true) => matches!(name, "study_order_entry" | "study_order_route_defer" | "study_order_witness_progress"),
                 (Lane::Tactics, true) => matches!(name, "daily_new" | "daily_new_size"),
                 (Lane::GameOpening, true) => matches!(name, "study_order_entry" | "study_order_game_scan"),
+                (Lane::OpeningCorrectionCount, true) => name == "opening_correction_route",
                 _ => false,
             },
             AuthAction::Delete { table_name: name } => match (lane, writer) {
@@ -3332,6 +3358,7 @@ mod tests {
                 (Lane::Order, true) => matches!(name, "study_order_entry" | "study_order_witness_progress"),
                 (Lane::Tactics, true) => matches!(name, "daily_new"),
                 (Lane::GameOpening, true) => name == "study_order_game_scan",
+                (Lane::OpeningCorrectionCount, true) => name == "opening_correction_route",
                 _ => false,
             },
             AuthAction::Function {
@@ -3343,13 +3370,14 @@ mod tests {
                 (Lane::Openings | Lane::AddNew, false) => matches!(name, "coalesce" | "octet_length"),
                 (Lane::Openings, true) => matches!(name, "coalesce"),
                 (Lane::Order, false) => matches!(name, "coalesce" | "octet_length"),
-                (Lane::GameOpening, false) => matches!(name, "coalesce" | "count" | "max" | "octet_length"),
+                (Lane::OpeningCorrectionCount, true) => matches!(name, "json_valid" | "octet_length"),
+                (Lane::GameOpening | Lane::OpeningCorrectionCount, false) => matches!(name, "coalesce" | "count" | "max" | "octet_length"),
                 (Lane::Order, true) => matches!(name, "count"),
                 (Lane::Tactics | Lane::AddNew | Lane::TacticAddNew, true) => matches!(name, "coalesce"),
                 _ => false,
             },
             AuthAction::Pragma { pragma_name: "busy_timeout", .. } =>
-                matches!((lane, writer), (Lane::GameOpening, true)),
+                matches!((lane, writer), (Lane::GameOpening | Lane::OpeningCorrectionCount, true)),
             AuthAction::Select | AuthAction::Transaction { .. } => true,
             _ => false,
         }
@@ -8489,6 +8517,26 @@ mod tests {
             assert!(observed.accessed.contains(&(Lane::GameOpening, false)));
             assert!(observed.accessed.contains(&(Lane::GameOpening, true)));
         }
+        let corrections_guard = WorkerSqlGuard::default();
+        let observed = corrections_guard.clone();
+        let corrections_writer = writer.clone();
+        let corrections_path = path.clone();
+        let corrected = tokio::task::spawn_blocking(move || {
+            SCHEDULER_SQL_GUARD.with(|current| current.replace(Some(observed)));
+            let _lane = guard_scheduler_lane(Lane::OpeningCorrectionCount);
+            let result = turn(&corrections_path, &corrections_writer, now, Lane::OpeningCorrectionCount, &mut None);
+            SCHEDULER_SQL_GUARD.with(|current| current.replace(None));
+            result
+        }).await?;
+        assert!(corrected.with_context(|| {
+            format!("Correction count projection SQL denials: {:?}", corrections_guard.0.lock().unwrap().denied)
+        })?);
+        assert_worker_guard(&corrections_guard);
+        assert_eq!(
+            game_openings::correction_count::read(&db, now)?.availability,
+            game_openings::correction_count::Availability::Exact { count: 1 },
+        );
+
         db.flush_prepared_statement_cache();
         db.authorizer(Some(|event: AuthContext<'_>| match event.action {
             AuthAction::Select | AuthAction::Transaction { .. } => Authorization::Allow,

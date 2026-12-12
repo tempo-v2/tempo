@@ -182,6 +182,19 @@ pub(crate) fn counts(database: PathBuf) -> Query<(), Option<Value>> {
     }
 }
 
+pub(crate) fn opening_correction_count(
+    database: PathBuf,
+) -> Query<(), daily_store::game_openings::correction_count::Summary> {
+    Query {
+        database,
+        slot: optional_read::Reader::OpeningCorrectionCount,
+        read: |db, ()| {
+            let snapshot = db.transaction()?;
+            crate::queue_store::opening_correction_count(&snapshot, chrono::Utc::now().timestamp())
+        },
+    }
+}
+
 pub(crate) fn addition_status(
     database: PathBuf,
 ) -> Query<(String, String, daily_store::add_new::PreparationAvailability), daily_store::add_new::Reply> {

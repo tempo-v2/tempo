@@ -79,6 +79,8 @@ case "${1:-develop}" in
     check_boundary daily_store::order::tests::expired_refill_copy_discards_the_optional_prefix
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_single_opening
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_grouped_opening
+    check_boundary book_miss::tests::game_correction_count_is_owned_by_the_goal_through_migration_and_receipt_replay
+    check_boundary book_miss::tests::game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart
     check_boundary daily_store::tests::study_counts_follow_accepted_grades_during_order_rebuild
     check_boundary daily_store::tests::saturated_pending_counts_report_lower_bounds_without_scanning_the_suffix
     check_boundary daily_store::order::tests::bounded_window_refills_without_returning_false_empty

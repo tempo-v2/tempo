@@ -96,6 +96,7 @@ test("mounted Study pauses required reads and bounds retries for Current and Con
           assert.deepEqual(JSON.parse(options.body), { after: null, dataset: prompt.dataset });
           nextCommands += 1;
           return Response.json(prompt);
+        case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
         case "/api/study/counts": return unavailable();
         case "/api/study/card-notes": return Response.json(null);
         default: assert.fail("Unexpected request during retained Study resume " + path);

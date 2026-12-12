@@ -1108,6 +1108,115 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn game_correction_count_is_owned_by_the_goal_through_migration_and_receipt_replay() -> Result<()> {
+        use crate::daily_store::{self, game_openings::correction_count::{self, Availability}};
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("correction-count.sqlite3");
+        let mut db = db::Database::predecessor(&path, crate::db::TACTIC_DETECTOR_SCHEMA)?;
+        let now = Utc::now().timestamp();
+        let day = daily_store::day_at(now)?;
+        let cards = study_fixture(&mut db, now, 0)?;
+        imported_game(&db, now, "Bb5")?;
+        recover_forward(&path)?;
+        let receipts = db.query_row("SELECT receipt FROM opening_miss_receipts", [], |r| r.get::<_, String>(0))?;
+        drop(db);
+        db::Database::migrate_games(&path)?;
+        let mut db = db::Database::init(&path)?;
+        assert_eq!(db.query_row("SELECT receipt FROM opening_miss_receipts", [], |r| r.get::<_, String>(0))?, receipts);
+
+        let read = || -> Result<Availability> {
+            let mut db = db::Database::read(&path)?;
+            db.authorizer(Some(|event: AuthContext<'_>| {
+                let allowed = match event.action {
+                    AuthAction::Read { table_name, column_name, .. } => match table_name {
+                        "daily_clock" => matches!(column_name, "authoring" | "singleton"),
+                        "metadata" => column_name == "dataset",
+                        "new_opening_settings" => column_name == "paused",
+                        "opening_priority" => matches!(column_name, "id" | "state" | "target" | "game_line" | "game_generation"),
+                        "opening_correction_route" => matches!(column_name, "goal" | "authoring" | "replies"),
+                        "opening_game_lease" => matches!(column_name, "singleton" | "goal" | "generation" | "work"),
+                        "queue_issued" => column_name == "work" ||
+                            column_name.is_empty() && event.database_name.is_none(),
+                        "prepared_queue" => matches!(column_name, "card_id" | "kind" | "active" | "due_at"),
+                        "study_card_holds" => matches!(column_name, "card" | "until_day"),
+                        _ => false,
+                    },
+                    AuthAction::Select | AuthAction::Transaction { .. } => true,
+                    _ => false,
+                };
+                if allowed {
+                    Authorization::Allow
+                } else {
+                    eprintln!("Unexpected opening correction count capability: {event:?}");
+                    Authorization::Deny
+                }
+            }));
+            let tx = db.transaction()?;
+            Ok(crate::queue_store::opening_correction_count(&tx, now)?.availability)
+        };
+
+        assert_eq!(read()?, Availability::Updating);
+        correction_count::prepare_test(&mut db)?;
+        assert_eq!(read()?, Availability::Exact { count: 1 }, "no order has been prepared");
+        assert_eq!(db.query_row("SELECT count(*) FROM study_order_entry", [], |r| r.get::<_, usize>(0))?, 0);
+        db.execute(
+            "WITH RECURSIVE shadow(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM shadow WHERE n<10000)
+             INSERT INTO study_order_entry(generation,ordinal,card,kind,availability,schedule,opening_prepared)
+             SELECT -999,n,?1,'opening',1,1,'{}' FROM shadow",
+            [&cards[2]],
+        )?;
+        assert_eq!(read()?, Availability::Exact { count: 1 }, "unrelated order growth and poisoned payloads are invisible");
+        db.execute("DELETE FROM study_order_entry WHERE generation=-999", [])?;
+        db.execute("UPDATE new_opening_settings SET paused=1", [])?;
+        assert_eq!(read()?, Availability::Exact { count: 0 });
+        db.execute("UPDATE new_opening_settings SET paused=0", [])?;
+        db.execute("INSERT INTO study_card_holds VALUES(?1,?2)", (&cards[0], "9999-12-31"))?;
+        assert_eq!(read()?, Availability::Exact { count: 0 }, "a held required parent blocks the goal");
+        db.execute("DELETE FROM study_card_holds WHERE card=?1", [&cards[0]])?;
+        assert_eq!(read()?, Availability::Exact { count: 1 });
+
+        db.execute("UPDATE opening_catalog_reply SET quarantined=1 WHERE card=?1", [&cards[2]])?;
+        assert_eq!(read()?, Availability::Updating);
+        correction_count::prepare_test(&mut db)?;
+        assert_eq!(read()?, Availability::Exact { count: 0 });
+        db.execute("UPDATE opening_catalog_reply SET quarantined=0 WHERE card=?1", [&cards[2]])?;
+        assert_eq!(read()?, Availability::Updating);
+        correction_count::prepare_test(&mut db)?;
+        assert_eq!(read()?, Availability::Exact { count: 1 });
+
+        daily_store::prepare_test_day(&mut db, now)?;
+        let first = next_opening(&mut db, now)?;
+        assert_eq!(first["opening"]["guide"], "e2e4");
+        study_command(&mut db, now, &first, json!({"kind":"leave"}))?;
+        assert_eq!(read()?, Availability::Exact { count: 1 }, "yielded work still counts");
+        for (index, movement) in ["e2e4", "g1f3", "f1c4"].into_iter().enumerate() {
+            daily_store::prepare_test_day(&mut db, now)?;
+            let mut view = next_opening(&mut db, now)?;
+            for parent in ["e2e4", "g1f3"].into_iter().take(index) {
+                view = play_parent(&mut db, now, &view, parent, "replay")?;
+            }
+            assert_eq!(view["opening"]["guide"], movement);
+            assert_eq!(read()?, Availability::Exact { count: 1 });
+            let action = json!({"kind":"play","movement":movement});
+            let accepted = study_command(&mut db, now, &view, action.clone())?;
+            let expected = Availability::Exact { count: usize::from(index < 2) };
+            assert_eq!(read()?, expected);
+            let writes = db.total_changes();
+            assert_eq!(study_command(&mut db, now, &view, action)?, accepted);
+            assert_eq!(db.total_changes(), writes);
+            assert_eq!(read()?, expected);
+            study_command(&mut db, now, &accepted, json!({"kind":"leave"}))?;
+        }
+        assert_eq!(daily_store::counts(&db, now)?.unwrap()["new"], 0);
+        assert_eq!(db.query_row(
+            "SELECT opening_charged FROM daily_day WHERE day=?1", [&day], |r| r.get::<_, i64>(0),
+        )?, 0);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn imported_game_teaches_all_unseen_parents_outside_the_regular_allowance() -> Result<()> {
         for (allowance, spent) in [(0, 0), (20, 20), (20, 0)] {
             let directory = tempfile::tempdir()?;
@@ -1193,6 +1302,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart() -> Result<()> {
+        use crate::daily_store::game_openings::correction_count::{self, Availability};
         use crate::learning::{self, Rating};
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("again.sqlite3");
@@ -1218,6 +1328,8 @@ mod tests {
         assert_eq!(crate::daily_store::counts(&db, now)?.unwrap()["new"], 1);
         imported_game(&db, now, "Bb5")?;
         recover_forward(&path)?;
+        correction_count::prepare_test(&mut db)?;
+        assert_eq!(correction_count::read(&db, now)?.availability, Availability::Exact { count: 1 });
         let after_game = serde_json::to_value(crate::opening_learning_store::memory(&db, &cards[2])?)?;
         assert!(after_game["due_at"].as_i64().unwrap() < now + 864000);
         crate::daily_store::prepare_test_day(&mut db, now)?;
@@ -1230,6 +1342,7 @@ mod tests {
         assert_eq!(view["opening"]["role"], "scheduled");
         let accepted = study_command(&mut db, now, &view, json!({"kind":"play","movement":"f1c4"}))?;
         assert_eq!(accepted["opening"]["feedback"]["rating"], "Good");
+        assert_eq!(correction_count::read(&db, now)?.availability, Availability::Exact { count: 1 });
         assert_eq!(
             db.query_row("SELECT state,game_generation FROM opening_priority WHERE target=?1", [&cards[2]],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?,

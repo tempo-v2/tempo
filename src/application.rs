@@ -1750,6 +1750,20 @@ impl StudyCounts {
     }
 }
 
+store_capability!(
+    OpeningCorrectionCount,
+    study_storage::Query<(), daily_store::game_openings::correction_count::Summary>,
+    study_storage::opening_correction_count,
+    database
+);
+
+impl OpeningCorrectionCount {
+    pub(super) async fn read(&self) -> axum::response::Response {
+        let response = self.0.execute(()).await.map(json_view).map_err(ApiError).into_response();
+        ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
+    }
+}
+
 pub(super) struct AddStudyNew {
     command: study_storage::AddNew,
     preparation: Option<tokio::sync::watch::Receiver<()>>,

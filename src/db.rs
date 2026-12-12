@@ -24,7 +24,9 @@ const PRIORITY_GAP_SCHEMA: i32 = 87;
 const COMBINED_COVERAGE_SCHEMA: i32 = 88;
 pub(crate) const PREPARED_OPENING_SCHEMA: i32 = 89;
 pub(crate) const TACTIC_DETECTOR_SCHEMA: i32 = 90;
-pub(crate) const SCHEMA: i32 = TACTIC_DETECTOR_SCHEMA;
+const OPENING_CORRECTION_SCHEMA: i32 = 91;
+pub(crate) const SCHEMA: i32 = OPENING_CORRECTION_SCHEMA;
+const OPENING_CORRECTION_COUNT: &str = include_str!("opening_correction_count.sql");
 const PREPARED_OPENING_CONTENT: &str = include_str!("prepared_opening_content.sql");
 const COMBINED_COVERAGE: &str = include_str!("combined_coverage.sql");
 const COVERAGE_ARCHIVE_INDEX: &str = include_str!("coverage_archive_index.sql");
@@ -586,6 +588,9 @@ impl Database {
         if version >= TACTIC_DETECTOR_SCHEMA {
             install_tactic_detectors(&db)?;
         }
+        if version >= OPENING_CORRECTION_SCHEMA {
+            db.execute_batch(OPENING_CORRECTION_COUNT)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -603,10 +608,11 @@ impl Database {
             version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if version == PREPARED_OPENING_SCHEMA {
+        if matches!(version, PREPARED_OPENING_SCHEMA | TACTIC_DETECTOR_SCHEMA) {
             // Preserve the prepared order and the issued Study activity.
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             install_tactic_detectors(&tx)?;
+            tx.execute_batch(OPENING_CORRECTION_COUNT)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -620,6 +626,7 @@ impl Database {
             }
             upgrade_prepared_opening_content(&tx)?;
             install_tactic_detectors(&tx)?;
+            tx.execute_batch(OPENING_CORRECTION_COUNT)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -657,6 +664,7 @@ impl Database {
                 upgrade_combined_coverage(&tx)?;
                 upgrade_prepared_opening_content(&tx)?;
                 install_tactic_detectors(&tx)?;
+                tx.execute_batch(OPENING_CORRECTION_COUNT)?;
                 if matches!(version, GAME_PAYLOAD_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
                     tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
                 }
@@ -924,6 +932,7 @@ impl Database {
             upgrade_combined_coverage(&tx)?;
             upgrade_prepared_opening_content(&tx)?;
             install_tactic_detectors(&tx)?;
+            tx.execute_batch(OPENING_CORRECTION_COUNT)?;
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
@@ -1052,6 +1061,7 @@ impl Database {
         upgrade_combined_coverage(&tx)?;
         upgrade_prepared_opening_content(&tx)?;
         install_tactic_detectors(&tx)?;
+        tx.execute_batch(OPENING_CORRECTION_COUNT)?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
