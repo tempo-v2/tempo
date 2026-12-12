@@ -110,7 +110,31 @@ The default reply uses the closest saved position across active same-color reper
 
 Openings Browse, saved-line replay, game replay and the opening editor use the same board timeline and sources. The user can step through a published route, try moves in memory and return to the original route. Only the owning editor can stage or save a reply. Study supplies the authorized published card address and handles return after a save. Analysis receives an authorized route and never supplies a Study move, assessment or Queue input.
 
-Arrow keys step through the move list and a read-only replay board. Shift with either arrow steps through an interactive board, where the unmodified arrows still move the keyboard focus between squares. A board with no disclosed timeline does not register a replay action.
+Tempo UI owns board shortcuts. Left and Right seek one ply in the active
+viewer's disclosed timeline. Shift with either arrow seeks its beginning or
+end. Home and End do the same with board or move-control focus. F flips the
+active board. These keys work on focused editable and read-only boards. Piece
+placement uses pointer input or a viewer's existing notation field.
+
+The dispatcher reads the key, focus, board visibility, and the current
+viewer's optional cursor, range and entry points. Focus in the board or its
+move controls identifies that viewer. From the page background exactly one
+board must be visible within the viewport and its scroll containers in the
+current dialog or page. Focused scroll regions, unrelated controls and text
+entry retain their keys.
+Modal coverage, promotion and live move settlement hold shortcut dispatch.
+Each event calls at most one existing seek or flip action. Reaching an endpoint
+again has no effect and holding F cannot toggle repeatedly. The dispatcher
+holds only mounted registrations, performs no fetch or persistence, and
+releases its registrations on unmount.
+
+A seek changes the existing viewer cursor and triggers the same position
+presentation and addressed analysis reads as the move buttons. A flip changes
+orientation for the current view. Openings Browse uses the same session
+orientation as its Flip board button. An active Study or Drill board supplies
+orientation only, and a finished puzzle supplies its issued solution range
+only while solution review is open. The first position in that range is the
+issued solver root, which can differ from the normal starting position.
 
 ## Position evidence and comparison
 

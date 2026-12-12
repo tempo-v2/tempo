@@ -1077,7 +1077,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           event.code !== "Space" || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
       const target = event.target;
       if (target instanceof HTMLElement && target !== button &&
-          (target.isContentEditable || target.closest("button, a[href], input, select, textarea, summary, [role=button]"))) return;
+          (target.isContentEditable || target.closest("button, a[href], input, select, textarea, summary, [role=button], [data-board-playable]"))) return;
       event.preventDefault();
       if (!event.repeat) button.click();
     }
