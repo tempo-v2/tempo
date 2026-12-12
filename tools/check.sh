@@ -244,6 +244,7 @@ case "${1:-develop}" in
     check_boundary uploads::tests::failed_unsealed_detector_releases_capacity_and_retries_through_admission
     check_boundary game_pipeline::tests::schema_88_failed_detector_recovers_the_exact_remaining_sealed_bytes
     check_boundary jobs::tests::archive_rotates_detector_capacity_after_each_game
+    check_boundary book_recovery_tests::games_checkpoints_a_held_provider_after_the_launcher_runtime_stops
     check_boundary game_pipeline::tests::archive_upload_rolls_back_game_and_job_fanout_when_checkpoint_fails
     check_boundary game_pipeline::tests::pipeline_composition_uses_only_transaction_controls_and_owned_operations
     check_boundary jobs::reads::tests::worker_read_adapter_only_uses_owner_sql_capabilities
