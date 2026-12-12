@@ -1251,13 +1251,14 @@ impl WitnessRecovery {
 }
 
 fn needs_plan(db: &Connection, key: &str) -> Result<bool> {
-    Ok(db.query_row(
+    Ok(db.prepare_cached(
         "SELECT head IS NULL OR day IS NOT ?1 OR basis IS NOT revision OR grouped_ready=0
              OR authored_prefix_ready=0
              OR EXISTS(SELECT 1 FROM study_order_witness_progress w WHERE w.singleton=1 AND w.generation=head)
              OR (complete=0 AND ((cursor>0 AND size-cursor<=?2)
                  OR (size=0 AND opening_unavailable=1)))
          FROM study_order_state WHERE singleton=1",
+    )?.query_row(
         (key, REFILL_THRESHOLD),
         |row| row.get(0),
     )?)

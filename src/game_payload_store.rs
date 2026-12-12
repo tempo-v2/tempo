@@ -272,9 +272,15 @@ pub(crate) fn size_output_reservation(db: &Connection, id: &str, size: usize) ->
 }
 
 pub(crate) fn append(db: &mut Connection, id: &str, offset: usize, bytes: &[u8]) -> Result<()> {
+    let tx = db.transaction()?;
+    append_in(&tx, id, offset, bytes)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn append_in(tx: &Transaction<'_>, id: &str, offset: usize, bytes: &[u8]) -> Result<()> {
     ensure!(offset.is_multiple_of(CHUNK) && !bytes.is_empty() && bytes.len() <= CHUNK);
     let digest: [u8; 32] = Sha256::digest(bytes).into();
-    let tx = db.transaction()?;
     ensure!(
         tx.execute(
             "UPDATE game_payload SET written=written+?3
@@ -287,7 +293,6 @@ pub(crate) fn append(db: &mut Connection, id: &str, offset: usize, bytes: &[u8])
         "INSERT INTO game_payload_chunk(payload,ordinal,bytes,sha256) VALUES (?1,?2,?3,?4)",
         params![id, offset / CHUNK, bytes, &digest[..]],
     )?;
-    tx.commit()?;
     Ok(())
 }
 

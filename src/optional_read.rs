@@ -3,7 +3,9 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, ErrorCode};
 use serde::Serialize;
 use std::{
+    cell::RefCell,
     io::{self, Write},
+    os::unix::fs::MetadataExt,
     path::PathBuf,
     sync::{
         Arc, LazyLock,
@@ -136,6 +138,34 @@ static OPTIONAL_READS: LazyLock<ReadExecutor> =
     LazyLock::new(|| ReadExecutor::new("tempo-read-optional", 2, 0));
 static COMMAND_READS: LazyLock<ReadExecutor> =
     LazyLock::new(|| ReadExecutor::new("tempo-read-command", 2, 0));
+
+// Each bounded executor thread can retain one idle read-only handle. A
+// request takes ownership until SQLite has physically finished its work.
+struct IdleStudyReader {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    connection: Connection,
+}
+
+thread_local! {
+    static IDLE_STUDY_READER: RefCell<Option<IdleStudyReader>> = const { RefCell::new(None) };
+}
+
+fn acquire_study_reader(path: PathBuf) -> Result<IdleStudyReader> {
+    let identity = std::fs::metadata(&path)?;
+    if let Some(reader) = IDLE_STUDY_READER.take()
+        && reader.path == path && reader.device == identity.dev() && reader.inode == identity.ino()
+    {
+        return Ok(reader);
+    }
+    Ok(IdleStudyReader {
+        connection: Database::read_with_busy_timeout(&path, Duration::ZERO)?,
+        path,
+        device: identity.dev(),
+        inode: identity.ino(),
+    })
+}
 
 pub(crate) async fn drain() {
     // HTTP delivery and background admission have already stopped.
@@ -481,6 +511,7 @@ impl Admission {
     ) -> Result<U> {
         let reader = self.reader;
         let executor = reader.executor();
+        let reuse = matches!(reader, Reader::CurrentStudy | Reader::ApplicationContext | Reader::Counts | Reader::OpeningCorrectionCount);
         let (route, worker) = self.claim_worker(executor).await?;
         let trace = self.trace.clone();
         if let Some(trace) = &trace {
@@ -494,20 +525,26 @@ impl Admission {
                 if let Some(trace) = &trace {
                     trace.stage(2);
                 }
-                let mut db = Database::read_with_busy_timeout(&database, Duration::ZERO).map_err(
-                    |error| {
-                        if let Some(trace) = &trace {
-                            trace.sqlite(&error);
-                        }
-                        Unavailable
-                    },
-                )?;
+                let on_open_error = |error: anyhow::Error| {
+                    if let Some(trace) = &trace {
+                        trace.sqlite(&error);
+                    }
+                    Unavailable
+                };
+                let mut cached = None;
+                let mut fresh;
+                let db = if reuse {
+                    &mut cached.insert(acquire_study_reader(database).map_err(on_open_error)?).connection
+                } else {
+                    fresh = Database::read_with_busy_timeout(&database, Duration::ZERO).map_err(on_open_error)?;
+                    &mut fresh
+                };
                 if let Some(trace) = &trace {
                     trace.stage(3);
                 }
-                limit_query_traced(&db, deadline, sql_steps, cancelled.clone(), trace.clone());
+                limit_query_traced(db, deadline, sql_steps, cancelled.clone(), trace.clone());
                 let stopped = || Instant::now() >= deadline || cancelled.load(Ordering::Relaxed);
-                let value = work(&mut db, &stopped).map_err(|error| {
+                let value = work(db, &stopped).map_err(|error| {
                     if let Some(trace) = &trace {
                         trace.sqlite(&error);
                     }
@@ -523,7 +560,12 @@ impl Admission {
                     } else {
                         error
                     }
-                })?;
+                });
+                db.progress_handler(0, None::<fn() -> bool>);
+                if value.is_ok() && db.is_autocommit() && let Some(cached) = cached {
+                    IDLE_STUDY_READER.set(Some(cached));
+                }
+                let value = value?;
                 ensure!(!stopped(), Unavailable);
                 if let Some(trace) = &trace {
                     trace.stage(4);
@@ -697,6 +739,33 @@ fn limit_query_traced(
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn study_reader_reuses_idle_handles_and_releases_snapshots() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("study.sqlite3");
+        let db = Database::init(&path)?;
+        db.execute_batch("CREATE TABLE read_probe(value INTEGER); INSERT INTO read_probe VALUES(1);")?;
+
+        let mut reused = false;
+        for value in 2..=10 {
+            db.execute("UPDATE read_probe SET value=?1", [value])?;
+            let (cache_size, observed) = read_value(Reader::CurrentStudy, path.clone(), |read, _| {
+                let size: i64 = read.pragma_query_value(None, "cache_size", |row| row.get(0))?;
+                read.pragma_update(None, "cache_size", -1337)?;
+                let tx = read.transaction()?;
+                Ok((size, tx.query_row("SELECT value FROM read_probe", [], |row| row.get::<_, i64>(0))?))
+            }).await?;
+            reused |= cache_size == -1337;
+            assert_eq!(observed, value);
+        }
+        assert!(reused, "the real Study executor must reuse an idle SQLite reader");
+        db.execute("UPDATE read_probe SET value=11", [])?;
+        assert_eq!(read_value(Reader::CurrentStudy, path, |read, _| {
+            Ok(read.query_row("SELECT value FROM read_probe", [], |row| row.get::<_, i64>(0))?)
+        }).await?, 11);
+        Ok(())
+    }
 
     #[test]
     fn statement_work_accumulates_across_queries() -> Result<()> {

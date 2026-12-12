@@ -1,11 +1,11 @@
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior, hooks::Action};
 use std::{
     collections::VecDeque,
     fs::File,
     sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicU8, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -17,6 +17,8 @@ const REQUIRED_RESERVED: usize = 1;
 const GENERAL_WAITING: usize = WAITING - STUDY_RESERVED - REQUIRED_RESERVED;
 const WAIT_LIMIT: Duration = Duration::from_secs(2);
 const FOREGROUND_TURNS: usize = 4;
+const ARCHIVE_ADMISSION_WAIT: Duration = Duration::from_millis(15);
+const ARCHIVE_APPLY_BUDGET: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
 pub struct Unavailable;
@@ -66,7 +68,9 @@ pub(crate) fn bounded_transaction<T>(
                 Ok(outcome)
             }
             Err(error) => {
-                tx.rollback()?;
+                if !tx.is_autocommit() {
+                    tx.rollback()?;
+                }
                 Err(error.context(BeforeCommitRollback))
             }
         }
@@ -198,11 +202,34 @@ impl Drop for WriterCompletion {
     }
 }
 
+type PreparationChange = fn(Action, &str, &str) -> bool;
+
+#[derive(Default)]
+struct PreparationWake {
+    thread: Mutex<Option<std::thread::Thread>>,
+    matches: OnceLock<PreparationChange>,
+    change_pending: AtomicBool,
+}
+
+impl PreparationWake {
+    fn unpark(&self) {
+        if let Some(thread) = self.thread.lock().unwrap().as_ref() {
+            thread.unpark();
+        }
+    }
+
+    fn changed(&self) {
+        if !self.change_pending.swap(true, Ordering::Release) {
+            self.unpark();
+        }
+    }
+}
+
 struct Clients {
     mailbox: Arc<Mailbox>,
     stopping: watch::Receiver<bool>,
     completion: watch::Receiver<Option<WriterExit>>,
-    study_preparation: Arc<Mutex<Option<std::thread::Thread>>>,
+    study_preparation: Arc<PreparationWake>,
 }
 
 impl Clients {
@@ -250,6 +277,8 @@ impl Writer {
         let worker = mailbox.clone();
         let client_stopping = stopping.clone();
         let (completed, completion) = watch::channel(None);
+        let preparation = Arc::new(PreparationWake::default());
+        let wake = preparation.clone();
         let thread = std::thread::Builder::new()
             .name("tempo-writer".into())
             .spawn(move || {
@@ -258,6 +287,8 @@ impl Writer {
                 let mut db = db;
                 let (lock, ready) = &*worker;
                 let mut shutdown_failure = None;
+                let mut observing_preparation = false;
+                let preparation_write = Arc::new(AtomicBool::new(false));
                 loop {
                     let proposal = {
                         let mut state = ready
@@ -323,6 +354,24 @@ impl Writer {
                             .is_ok();
                     drop(shutdown);
                     let failure = (proposal.apply)(&mut db, claimed, &stopping);
+                    if !observing_preparation && let Some(&matches) = wake.matches.get() {
+                        let touched = preparation_write.clone();
+                        db.update_hook(Some(move |action, schema: &str, table: &str, _| {
+                            if matches(action, schema, table) {
+                                touched.store(true, Ordering::Relaxed);
+                            }
+                        }));
+                        observing_preparation = true;
+                        // The first read and installation may straddle this turn.
+                        preparation_write.store(true, Ordering::Relaxed);
+                    }
+                    // Notify after SQLite leaves the transaction. The recipient
+                    // checks its committed basis before acting on the hint.
+                    if observing_preparation && db.is_autocommit()
+                        && preparation_write.swap(false, Ordering::Relaxed)
+                    {
+                        wake.changed();
+                    }
                     if shutdown_failure.is_none() {
                         shutdown_failure = failure;
                     }
@@ -339,7 +388,7 @@ impl Writer {
                 mailbox,
                 stopping: client_stopping,
                 completion,
-                study_preparation: Arc::new(Mutex::new(None)),
+                study_preparation: preparation,
             })),
             thread,
         ))
@@ -408,16 +457,19 @@ impl Writer {
             Some(shutdown.clone()),
             move |db| {
                 let result = apply(db);
-                if let Some(thread) = preparation.lock().unwrap().as_ref() {
-                    thread.unpark();
-                }
+                preparation.unpark();
                 result
             },
         )?.wait_until_shutdown(shutdown).await
     }
 
-    pub(crate) fn register_study_preparation(&self) {
-        *self.0.study_preparation.lock().unwrap() = Some(std::thread::current());
+    pub(crate) fn register_study_preparation(&self, matches: PreparationChange) {
+        *self.0.study_preparation.thread.lock().unwrap() = Some(std::thread::current());
+        self.0.study_preparation.matches.get_or_init(|| matches);
+    }
+
+    pub(crate) fn take_preparation_change(&self) -> bool {
+        self.0.study_preparation.change_pending.swap(false, Ordering::Acquire)
     }
 
     fn submit_in<T: Send + 'static>(
@@ -496,6 +548,20 @@ impl Writer {
             Some(stop) => runtime.block_on(admission.wait_until_shutdown(stop.clone())),
             None => runtime.block_on(admission.wait()),
         }
+    }
+
+    /// Pace one addressed archive write behind both ordinary queues.
+    pub(crate) fn archive_write<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        apply: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let stop = self.stopping();
+        let admission_deadline = deadline.min(Instant::now() + ARCHIVE_ADMISSION_WAIT);
+        self.forecast(admission_deadline, Some(&stop), move |db| {
+            let apply_deadline = deadline.min(Instant::now() + ARCHIVE_APPLY_BUDGET);
+            bounded_transaction(db, apply_deadline, apply)
+        })
     }
 
     pub(crate) async fn optional_until<T: Send + 'static>(

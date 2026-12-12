@@ -28,22 +28,37 @@ use reads::JobReads;
 const GAME_TURN: Duration = Duration::from_secs(60);
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
 const DAILY_SYNC_POLL: Duration = Duration::from_secs(60);
+const ARCHIVE_TURN_INTERVAL: Duration = Duration::from_millis(100);
+const ARCHIVE_APPLY_FINDINGS: usize = 4;
+
 /// The optional Catalog batch can invalidate Queue's required order. Sample its
 /// owner within the very transaction that would apply the sealed checkpoint.
-fn apply_mate_maintenance(
-    db: &mut Connection,
+fn apply_mate_maintenance_in(
+    tx: &rusqlite::Transaction<'_>,
     batch: &game_pipeline::DetectorBatch,
     mut pacing: PublicationPacing,
     now: Instant,
     study_time: i64,
 ) -> Result<PublicationPacing> {
-    let tx = db.transaction_with_behavior(Immediate)?;
-    let ready = queue_store::maintenance_order(&tx, study_time)?;
+    let ready = queue_store::maintenance_order(tx, study_time)?;
     if pacing.admit(now, ready) {
-        game_pipeline::apply_detector_in(&tx, batch)?;
+        game_pipeline::apply_detector_in(tx, batch)?;
     } else {
-        job_store::yield_turn(&tx, batch.job, None, 0)?;
+        job_store::yield_turn(tx, batch.job, None, 0)?;
     }
+    Ok(pacing)
+}
+
+#[cfg(test)]
+fn apply_mate_maintenance(
+    db: &mut Connection,
+    batch: &game_pipeline::DetectorBatch,
+    pacing: PublicationPacing,
+    now: Instant,
+    study_time: i64,
+) -> Result<PublicationPacing> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    let pacing = apply_mate_maintenance_in(&tx, batch, pacing, now, study_time)?;
     tx.commit()?;
     Ok(pacing)
 }
@@ -55,6 +70,49 @@ fn daily_sync_day(now: NaiveDateTime) -> NaiveDate {
     } else {
         now.date()
     }
+}
+
+#[derive(Clone)]
+enum ArchiveSettlement {
+    Retry(i64),
+    Failed(FailedTurn),
+}
+
+fn settle_archive_turn(writer: &Writer, deadline: Instant, settlement: ArchiveSettlement) -> Result<()> {
+    writer.archive_write(deadline, move |tx| match settlement {
+        ArchiveSettlement::Retry(job) => job_store::yield_turn(tx, job, None, 0),
+        ArchiveSettlement::Failed(failed) => job_store::fail_turn(tx, &failed),
+    })
+}
+
+fn claim_worker_turn(
+    writer: &Writer,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    staging: &Staging,
+    prior: Option<FailedTurn>,
+    allow_mate_maintenance: bool,
+    archive_settlement: &mut Option<ArchiveSettlement>,
+    next_archive_turn: &mut Instant,
+) -> Result<Option<Job>> {
+    // The optional writer gives admitted foreground and required work priority.
+    // Try one settlement at its own deadline even when the Games queue has work.
+    if Instant::now() >= *next_archive_turn
+        && let Some(settlement) = archive_settlement.clone()
+    {
+        match settle_archive_turn(writer, Instant::now() + CLAIM_WAIT, settlement) {
+            Ok(()) => {
+                *archive_settlement = None;
+                staging.request_reclaim();
+            }
+            Err(error) if turn_can_resume(&error) => {}
+            Err(error) => eprintln!("Could not settle archive turn: {error:#}"),
+        }
+        *next_archive_turn = Instant::now() + ARCHIVE_TURN_INTERVAL;
+    }
+    let allow_archive_scan = archive_settlement.is_none() && Instant::now() >= *next_archive_turn;
+    writer.recovery_until(Instant::now() + CLAIM_WAIT, shutdown, move |db| {
+        job_store::claim(db, prior.as_ref(), allow_mate_maintenance, allow_archive_scan)
+    })
 }
 
 pub fn worker(
@@ -95,8 +153,10 @@ pub fn worker(
     ready.send_replace(true);
     let mut failed: Option<FailedTurn> = None;
     let mut deferred = None;
+    let mut archive_settlement = None;
     let mut mate_maintenance = PublicationPacing::default();
     let mut next_sync_check = Instant::now();
+    let mut next_archive_turn = Instant::now();
     while !*shutdown.borrow() {
         if let Some(job) = deferred {
             match yield_turn(&writer, Instant::now() + CLAIM_WAIT, job, None, 0) {
@@ -123,12 +183,16 @@ pub fn worker(
                 eprintln!("Could not schedule game sync: {error:#}");
             }
         }
-        let prior = failed.clone();
         let allow_mate_maintenance = mate_maintenance.wait(Instant::now()).is_none();
-        let admission_deadline = Instant::now() + CLAIM_WAIT;
-        match writer.recovery_until(admission_deadline, &shutdown, move |db| {
-            job_store::next(db, prior.as_ref(), allow_mate_maintenance)
-        }) {
+        match claim_worker_turn(
+            &writer,
+            &shutdown,
+            &staging,
+            failed.clone(),
+            allow_mate_maintenance,
+            &mut archive_settlement,
+            &mut next_archive_turn,
+        ) {
             Ok(Some(job)) => {
                 let deadline = Instant::now() + GAME_TURN;
                 let result = db.within_turn(deadline, || {
@@ -142,20 +206,28 @@ pub fn worker(
                         &mut mate_maintenance,
                     )
                 });
+                let archive_maintenance = job.archive_maintenance;
+                if archive_maintenance {
+                    next_archive_turn = Instant::now() + ARCHIVE_TURN_INTERVAL;
+                }
                 let result = match result {
                     Err(error) if turn_can_resume(&error) => {
                         if *shutdown.borrow() {
                             return Ok(());
                         }
-                        deferred = Some(job.id);
+                        if archive_maintenance {
+                            archive_settlement = Some(ArchiveSettlement::Retry(job.id));
+                        } else {
+                            deferred = Some(job.id);
+                            sleep(Duration::from_millis(100));
+                        }
                         failed = None;
-                        sleep(Duration::from_millis(100));
                         continue;
                     }
                     Err(error) if error.is::<providers::Stopping>() => return Ok(()),
                     result => result,
                 };
-                failed = result.err().map(|error| {
+                let failure = result.err().map(|error| {
                     staging.forget_worker_output(job.id);
                     eprintln!(
                         "Games job {} failed at its last checkpoint: {error:#}",
@@ -166,6 +238,12 @@ pub fn worker(
                         message: error.to_string(),
                     }
                 });
+                if archive_maintenance {
+                    archive_settlement = failure.map(ArchiveSettlement::Failed);
+                    failed = None;
+                } else {
+                    failed = failure;
+                }
             }
             Ok(None) => {
                 if failed.take().is_some() {
@@ -174,6 +252,8 @@ pub fn worker(
                 let wait = mate_maintenance.wait(Instant::now());
                 if wait.is_some() || allow_mate_maintenance {
                     let wait = wait.unwrap_or(Duration::from_secs(1));
+                    let until_archive = next_archive_turn.saturating_duration_since(Instant::now());
+                    let wait = if until_archive.is_zero() { wait } else { wait.min(until_archive) };
                     let mut stop = shutdown.clone();
                     tokio::runtime::Handle::current().block_on(async {
                         tokio::select! {
@@ -233,6 +313,8 @@ fn detector_turn(
     mate_maintenance: &mut PublicationPacing,
 ) -> Result<bool> {
     let id = job.id;
+    let mate_maintenance_job = matches!(job.operation.as_str(), "mate_audit" | "mate_backfill");
+    let paced_writer = whole_archive || mate_maintenance_job;
     let (version, sealed) = db.detector_checkpoint(id)?;
     let cursor = if whole_archive {
         let cursor = ArchiveCheckpoint::decode(db.cursor(id)?.as_deref())?;
@@ -248,24 +330,12 @@ fn detector_turn(
                 } else {
                     legacy.into_ordinal(db)?
                 };
-                yield_turn(
-                    writer,
-                    deadline,
-                    id,
-                    Some(serde_json::to_string(&saved)?),
-                    0,
-                )?;
+                yield_archive_turn(writer, deadline, id, Some(serde_json::to_string(&saved)?))?;
                 return Ok(true);
             }
             legacy @ ArchiveCheckpoint::Legacy { .. } if sealed.is_none() => {
                 let saved = legacy.into_ordinal(db)?;
-                yield_turn(
-                    writer,
-                    deadline,
-                    id,
-                    Some(serde_json::to_string(&saved)?),
-                    0,
-                )?;
+                yield_archive_turn(writer, deadline, id, Some(serde_json::to_string(&saved)?))?;
                 return Ok(true);
             }
             cursor => cursor,
@@ -279,7 +349,11 @@ fn detector_turn(
             db,
             &file,
             job.window_offset,
-            game_pipeline::max_findings_per_apply(detector),
+            if paced_writer {
+                ARCHIVE_APPLY_FINDINGS.min(game_pipeline::max_findings_per_apply(detector))
+            } else {
+                game_pipeline::max_findings_per_apply(detector)
+            },
             deadline,
         )?;
         let cursor = cursor
@@ -314,14 +388,13 @@ fn detector_turn(
                 .transpose()?,
         };
         let released = batch.finished;
-        if matches!(job.operation.as_str(), "mate_audit" | "mate_backfill")
-            && !batch.findings.is_empty()
-        {
+        if mate_maintenance_job && !batch.findings.is_empty() {
             let pacing = *mate_maintenance;
-            *mate_maintenance = writer.background_until(deadline, move |db| {
-
-                apply_mate_maintenance(db, &batch, pacing, Instant::now(), Utc::now().timestamp())
+            *mate_maintenance = writer.archive_write(deadline, move |tx| {
+                apply_mate_maintenance_in(tx, &batch, pacing, Instant::now(), Utc::now().timestamp())
             })?;
+        } else if paced_writer {
+            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch))?;
         } else {
             writer.background_until(deadline, move |db| {
 
@@ -342,7 +415,7 @@ fn detector_turn(
             ArchiveStep::SkipTo(ordinal) => {
                 v2.after_ordinal = ordinal;
                 let saved = serde_json::to_string(&ArchiveCheckpoint::Ordinal { v2 })?;
-                yield_turn(writer, deadline, id, Some(saved), 0)?;
+                yield_archive_turn(writer, deadline, id, Some(saved))?;
                 return Ok(true);
             }
             ArchiveStep::Complete => (None, None),
@@ -369,14 +442,23 @@ fn detector_turn(
         .map(serde_json::to_string)
         .transpose()?;
     if detector == Detector::Repertoire {
-        writer.background_until(deadline, move |db| {
-            game_pipeline::feed_feedback(db, id, &game, next_cursor.as_deref())
-        })?;
+        if paced_writer {
+            writer.archive_write(deadline, move |tx| {
+                game_pipeline::feed_feedback_in(tx, id, &game, next_cursor.as_deref())
+            })?;
+        } else {
+            writer.background_until(deadline, move |db| {
+                game_pipeline::feed_feedback(db, id, &game, next_cursor.as_deref())
+            })?;
+        }
         return Ok(true);
     }
-    let file = staging.output_until(writer, id, Kind::Detector, &game, deadline, || {
-        db.tactic_plan(&game, detector, version, deadline)
-    })?;
+    let produce = || db.tactic_plan(&game, detector, version, deadline);
+    let file = if paced_writer {
+        staging.paced_output_until(writer, id, Kind::Detector, &game, deadline, produce)?
+    } else {
+        staging.output_until(writer, id, Kind::Detector, &game, deadline, produce)?
+    };
     let Some(file) = file else {
         let batch = game_pipeline::DetectorBatch {
             job: id,
@@ -391,15 +473,19 @@ fn detector_turn(
             finished: true,
             cursor: next_cursor,
         };
-        writer.background_until(deadline, move |db| {
-            game_pipeline::apply_detector(db, &batch)
-        })?;
+        if paced_writer {
+            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch))?;
+        } else {
+            writer.background_until(deadline, move |db| game_pipeline::apply_detector(db, &batch))?;
+        }
         staging.request_reclaim();
         return Ok(true);
     };
-    writer.background_until(deadline, move |db| {
-        game_pipeline::seal_detector(db, id, &game, &file)
-    })?;
+    if paced_writer {
+        writer.archive_write(deadline, move |tx| job_store::seal_detector(tx, id, &game, &file))?;
+    } else {
+        writer.background_until(deadline, move |db| game_pipeline::seal_detector(db, id, &game, &file))?;
+    }
     Ok(true)
 }
 
@@ -420,12 +506,10 @@ fn feedback_turn(
     let Some((game, file)) = sealed else {
         let game = claim.pair.game.clone();
         let basis = claim.generation.to_string();
-        let file = staging.output_until(writer, id, Kind::Comparison, &basis, deadline, || {
+        let file = staging.paced_output_until(writer, id, Kind::Comparison, &basis, deadline, || {
             db.feedback_plan(claim.pair, version, deadline)
         })?.context("comparison produced an empty report")?;
-        return writer.background_until(deadline, move |db| {
-            game_pipeline::seal_detector(db, id, &game, &file)
-        });
+        return writer.archive_write(deadline, move |tx| job_store::seal_detector(tx, id, &game, &file));
     };
     ensure!(game == claim.pair.game, "sealed comparison game changed");
     let generation = claim.generation;
@@ -456,9 +540,8 @@ fn feedback_turn(
             || error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
                 matches!(cause.kind(), ErrorKind::NotFound | ErrorKind::InvalidData)
             }) => {
-            writer.background_until(deadline, move |db| {
-
-                game_feedback::fail_damaged_checkpoint(db, id, generation, &file)
+            writer.archive_write(deadline, move |tx| {
+                game_feedback::fail_damaged_checkpoint(tx, id, generation, &file)
             })?;
             return Err(
                 error.context("Could not read the saved comparison. Retry to recompute it.")
@@ -466,10 +549,7 @@ fn feedback_turn(
         }
         Err(error) => return Err(error),
     };
-    writer.background_until(deadline, move |db| {
-
-        game_feedback::apply(db, &batch)
-    })
+    writer.archive_write(deadline, move |tx| game_feedback::apply_in(tx, &batch))
 }
 
 #[cfg(test)]
@@ -570,9 +650,7 @@ fn run(
         ("archive", "scan") => {
             let cursor = ArchiveCheckpoint::decode(db.cursor(id)?.as_deref())?.into_ordinal(db)?;
             let saved = serde_json::to_string(&cursor)?;
-            return writer.background_until(deadline, move |db| {
-                game_pipeline::start_scan(db, id, &saved)
-            });
+            return writer.archive_write(deadline, move |tx| job_store::start_archive_scan(tx, id, &saved));
         }
         ("archive", "compare_game") => return feedback_turn(db, writer, staging, job, deadline),
         ("archive", operation) if job_store::scan_detector(operation).is_some() => {
@@ -605,10 +683,24 @@ fn run(
     }
     let provider = job.provider.clone();
     let username = job.username.to_ascii_lowercase();
-    writer.background_until(deadline, move |db| {
+    if job.archive_maintenance {
+        writer.archive_write(deadline, move |tx| {
+            job_store::complete_in(tx, id, &provider, &username, None)
+        })
+    } else {
+        writer.background_until(deadline, move |db| {
+            job_store::complete(db, id, &provider, &username, None)
+        })
+    }
+}
 
-        job_store::complete(db, id, &provider, &username, None)
-    })
+fn yield_archive_turn(
+    writer: &Writer,
+    deadline: Instant,
+    id: i64,
+    cursor: Option<String>,
+) -> Result<()> {
+    writer.archive_write(deadline, move |tx| job_store::yield_turn(tx, id, cursor.as_deref(), 0))
 }
 
 fn yield_turn(
@@ -1143,7 +1235,7 @@ mod tests {
             })?;
             let failure = run(&read, &writer, &feed, &staging, &job, deadline(), &mut pacing)
                 .expect_err("The plan and the child inserts must commit together");
-            assert!(failure.to_string().contains("archive expansion fixture"));
+            assert!(format!("{failure:#}").contains("archive expansion fixture"));
             assert!(lanes(retained)?.is_empty());
             writer.background_until(deadline(), |db| {
                 db.execute_batch("DROP TRIGGER stop_archive_expansion")?;
@@ -1172,6 +1264,282 @@ mod tests {
         })();
         writer.close();
         verify
+    }
+
+    #[test]
+    fn archive_comparison_waits_behind_foreground_with_its_checkpoint_intact() -> Result<()> {
+        use crate::{Database, catalog, chess, games};
+        use std::sync::mpsc;
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("archive-comparison.sqlite3");
+        let mut db = Database::init(&database)?;
+        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n\n\
+                   1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6 4. Ng1 Ng8 5. Nf3 Nf6 6. Ng1 Ng8 1/2-1/2";
+        let candidate = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(game) = games::accept_game(&db, &candidate)? else {
+            bail!("fixture game was not accepted");
+        };
+        let repertoire = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Archive comparison".into(), color: "white".into(), start_at: 0,
+            route: chess::parse_gap_pgn("1. d4 d5 *")?.main,
+        }, None)?;
+        let parent = job_store::start(
+            &mut db,
+            NewJob::Command(StartJob { provider: "archive".into(), operation: "scan".into() }),
+            &Admission::Enabled,
+        )?;
+        // Keep the admitted archive plan addressed to the single comparator.
+        db.execute("UPDATE jobs SET archive_scan_plan=?2 WHERE id=?1",
+            (parent, serde_json::to_string(&[("compare_all", REPERTOIRE_VERSION)])?))?;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let _enter = runtime.enter();
+        let writer = Writer::start(Database::open(&database)?, None)?;
+        let feed = Feed::new(writer.stopping())?;
+        let staging = Staging::start(&database)?;
+        let read = JobReads::open(&database)?;
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let run_job = |job: &Job| {
+            let deadline = deadline();
+            read.within_turn(deadline, || {
+                run(&read, &writer, &feed, &staging, job, deadline, &mut PublicationPacing::default())
+            })
+        };
+
+        let scan = job_store::next(&mut db, None, true)?.context("missing scan")?;
+        assert_eq!(scan.id, parent);
+        run_job(&scan)?;
+        let feeder = job_store::next(&mut db, None, true)?.context("missing archive feeder")?;
+        assert_eq!(feeder.operation, "compare_all");
+        run_job(&feeder)?;
+        let comparison: i64 = db.query_row(
+            "SELECT job_id FROM repertoire_feedback WHERE game_id=?1 AND repertoire_id=?2",
+            (&game, &repertoire), |row| row.get(0),
+        )?;
+        let request = game_feedback::Request {
+            dataset: crate::db::dataset(&db)?,
+            revision: catalog::authored_reply_revision(&db, &repertoire)?,
+            generation: Some(1),
+        };
+        let before_request = db.total_changes();
+        game_feedback::request(&mut db, game_feedback::Pair { game: game.clone(), repertoire }, request, &Admission::Enabled)?;
+        assert_eq!(db.total_changes(), before_request, "explicit request joins the accepted pair");
+        assert!(job_store::claim(&mut db, None, true, false)?.is_none());
+
+        let mut comparison_turn = || -> Result<Job> {
+            let job = job_store::next(&mut db, None, true)?.context("missing comparison turn")?;
+            if job.id == comparison {
+                return Ok(job);
+            }
+            assert_eq!(job.id, feeder.id);
+            run_job(&job)?;
+            let job = job_store::next(&mut db, None, true)?.context("missing comparison behind feeder")?;
+            assert_eq!(job.id, comparison);
+            Ok(job)
+        };
+        let refuse_while_foreground_runs = |job: &Job| -> Result<()> {
+            let (entered, started) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            let blocking = writer.submit(false, move |_| {
+                entered.send(())?;
+                gate.recv_timeout(Duration::from_secs(2))?;
+                Ok(())
+            })?;
+            started.recv_timeout(Duration::from_secs(1))
+                .context("foreground hold never entered the writer")?;
+            let foreground = writer.submit(false, move |db| {
+                Ok(db.query_row("SELECT window_offset FROM jobs WHERE id=?1", [comparison], |r| r.get::<_, u64>(0))?)
+            })?;
+            let attempted = run_job(job);
+            let _ = release.send(());
+            let error = attempted.expect_err("archive comparison waited past its optional admission window");
+            assert!(turn_can_resume(&error));
+            runtime.block_on(blocking.wait())
+                .context("paced turn did not return before the writer hold expired")?;
+            assert_eq!(runtime.block_on(foreground.wait())?, job.window_offset);
+            Ok(())
+        };
+
+        let fresh = comparison_turn()?;
+        assert!(read.output_basis(comparison)?.is_none());
+        refuse_while_foreground_runs(&fresh)?;
+        assert!(read.output_basis(comparison)?.is_none());
+        yield_turn(&writer, deadline(), comparison, None, 0)?;
+
+        // Model a turn that reserved output and decoded its immutable report,
+        // then lost writer admission before its reservation could be sized.
+        let reserved = comparison_turn()?;
+        let claim = read.feedback_claim(comparison)?;
+        let (version, original) = read.detector_checkpoint(comparison)?;
+        assert!(original.is_none());
+        let report = read.feedback_plan(claim.pair, version, deadline())?;
+        let payload = "one-pending-comparison";
+        writer.background_until(deadline(), move |db| {
+            crate::game_payload_store::reserve_output(db, comparison, payload, "1", Kind::Comparison, Kind::Comparison.limit())
+        })?;
+        staging.hold_worker_output_for_test(Kind::Comparison, comparison, payload.into(), report)?;
+        refuse_while_foreground_runs(&reserved)?;
+        let payload_state = |db: &Connection| -> Result<(String, usize, usize, i64)> {
+            Ok(db.query_row(
+                "SELECT id,size,written,state FROM game_payload WHERE output_job=?1",
+                [comparison],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        };
+        assert_eq!(payload_state(&Database::read(&database)?)?, (payload.into(), Kind::Comparison.limit(), 0, 0));
+        assert_eq!(read.detector_checkpoint(comparison)?, (version, None));
+        yield_turn(&writer, deadline(), comparison, None, 0)?;
+        run_job(&comparison_turn()?)?;
+        assert_eq!(read.detector_checkpoint(comparison)?, (version, Some((game, payload.into()))));
+
+        run_job(&comparison_turn()?)?; // Accepted first bounded apply.
+        let interrupted = comparison_turn()?;
+        let seal = read.detector_checkpoint(comparison)?;
+        let before = interrupted.window_offset;
+        assert!(before > 0 && seal.1.is_some());
+        refuse_while_foreground_runs(&interrupted)?;
+        assert_eq!(read.detector_checkpoint(comparison)?, seal);
+
+        yield_turn(&writer, deadline(), comparison, None, 0)?;
+        let resumed = comparison_turn()?;
+        assert_eq!(resumed.window_offset, before);
+        run_job(&resumed)?;
+        assert_eq!(db.query_row(
+            "SELECT generation,completed_generation FROM repertoire_feedback WHERE job_id=?1",
+            [comparison], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        )?, (1, 1));
+        writer.close();
+        Ok(())
+    }
+
+    #[test]
+    fn retained_archive_cursor_and_completion_yield_to_the_foreground_writer() -> Result<()> {
+        use crate::{Database, chess, games};
+        use std::sync::mpsc;
+
+        for frozen in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let database = directory.path().join("archive-cursor.sqlite3");
+            let mut db = Database::init(&database)?;
+            let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+            let candidate = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+            let games::Acceptance::Added(game) = games::accept_game(&db, &candidate)? else {
+                bail!("fixture game was not accepted");
+            };
+            let through = games::archive_end(&db)?;
+            let prior = if frozen {
+                serde_json::to_string(&ArchiveCheckpoint::Legacy { through, after: game.clone() })?
+            } else {
+                game.clone()
+            };
+            db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('archive','','scan','running')", [])?;
+            let parent = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO jobs(provider,username,operation,status,parent_id,archive_scan_child,cursor)
+                 VALUES ('archive','','capture_all','queued',?1,1,?2)",
+                (parent, &prior),
+            )?;
+            let child = db.last_insert_rowid();
+            let snapshot = |db: &Connection| -> Result<(String, String, u64, String)> {
+                Ok(db.query_row(
+                    "SELECT c.status,c.cursor,c.window_offset,p.status
+                     FROM jobs c JOIN jobs p ON p.id=c.parent_id WHERE c.id=?1",
+                    [child], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+                )?)
+            };
+
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+            let _enter = runtime.enter();
+            let writer = Writer::start(Database::open(&database)?, None)?;
+            let feed = Feed::new(writer.stopping())?;
+            let staging = Staging::default();
+            let read = JobReads::open(&database)?;
+            let deadline = || Instant::now() + Duration::from_secs(5);
+            let run_job = |job: &Job| {
+                let deadline = deadline();
+                read.within_turn(deadline, || {
+                    run(&read, &writer, &feed, &staging, job, deadline, &mut PublicationPacing::default())
+                })
+            };
+
+            for stage in ["legacy conversion", "ordinal skip", "completion"] {
+                let job = job_store::next(&mut db, None, true)?.context("missing archive child")?;
+                assert_eq!(job.id, child);
+                let before = snapshot(&db)?;
+                assert_eq!(before.3, "running");
+                let (entered, started) = mpsc::channel();
+                let (release, gate) = mpsc::channel();
+                let foreground = writer.submit(false, move |_| {
+                    entered.send(())?;
+                    gate.recv_timeout(Duration::from_secs(2))?;
+                    Ok(())
+                })?;
+                started.recv_timeout(Duration::from_secs(1)).with_context(|| format!("{stage}: foreground did not enter writer"))?;
+                let attempt = run_job(&job);
+                let requeue = settle_archive_turn(&writer, deadline(), ArchiveSettlement::Retry(child));
+                let _ = release.send(());
+                assert!(turn_can_resume(&attempt.expect_err(stage)));
+                assert!(turn_can_resume(&requeue.expect_err("requeue used ordinary writer admission")));
+                runtime.block_on(foreground.wait()).with_context(|| format!("{stage}: backfill did not yield before the hold expired"))?;
+                assert_eq!(snapshot(&db)?, before);
+
+                if stage == "legacy conversion" {
+                    db.execute(
+                        "INSERT INTO jobs(provider,username,operation,status)
+                         VALUES ('lichess','first','new','queued'), ('lichess','second','new','queued')",
+                        [],
+                    )?;
+                    let last_ordinary = db.last_insert_rowid();
+                    writer.background_until(deadline(), move |db| {
+                        db.execute_batch(&format!(
+                            "CREATE TEMP TRIGGER refuse_archive_settlement BEFORE UPDATE OF status ON jobs
+                             WHEN OLD.id={child} AND NEW.status='queued'
+                             BEGIN SELECT RAISE(ABORT, 'defer archive settlement'); END;"
+                        ))?;
+                        Ok(())
+                    })?;
+                    let mut pending = Some(ArchiveSettlement::Retry(child));
+                    let mut due = Instant::now();
+                    let stop = writer.stopping();
+                    let first = claim_worker_turn(
+                        &writer, &stop, &staging, None, true, &mut pending, &mut due,
+                    )?.context("archive settlement blocked the first ordinary claim")?;
+                    assert_eq!(first.id, last_ordinary - 1);
+                    assert!(pending.is_some());
+                    assert_eq!(snapshot(&db)?, before);
+                    writer.background_until(deadline(), |db| {
+                        db.execute_batch("DROP TRIGGER refuse_archive_settlement")?;
+                        Ok(())
+                    })?;
+                    due = Instant::now();
+                    let second = claim_worker_turn(
+                        &writer, &stop, &staging, None, true, &mut pending, &mut due,
+                    )?.context("archive settlement blocked the second ordinary claim")?;
+                    assert_eq!(second.id, last_ordinary);
+                    assert!(pending.is_none(), "archive settlement waited for an empty ordinary queue");
+                    assert_eq!(snapshot(&db)?, ("queued".into(), before.1.clone(), before.2, before.3.clone()));
+                } else {
+                    settle_archive_turn(&writer, deadline(), ArchiveSettlement::Retry(child))?;
+                }
+                let resumed = job_store::next(&mut db, None, true)?.context("missing retained archive child")?;
+                assert_eq!(resumed.id, child);
+                run_job(&resumed)?;
+                let (status, cursor, offset, parent_status) = snapshot(&db)?;
+                let ArchiveCheckpoint::Ordinal { v2 } = ArchiveCheckpoint::decode(Some(&cursor))? else {
+                    bail!("{stage}: no ordinal checkpoint after retry");
+                };
+                assert_eq!(v2.through, through);
+                assert_eq!(v2.legacy_after_id.as_deref(), Some(game.as_str()));
+                assert_eq!(v2.after_ordinal, if stage == "legacy conversion" { 0 } else { through });
+                assert_eq!(offset, 0);
+                let terminal = stage == "completion";
+                assert_eq!(status, if terminal { "done" } else { "queued" });
+                assert_eq!(parent_status, if terminal { "done" } else { "running" });
+            }
+            writer.close();
+        }
+        Ok(())
     }
 
     #[test]
@@ -1283,6 +1651,81 @@ mod tests {
         crate::game_payload_store::stage_fixture(db, "mates", Kind::Detector, &bytes)?;
         game_pipeline::seal_detector(db, job, game_id, "mates")?;
         Ok(batch)
+    }
+
+    #[test]
+    fn retained_mate_backfill_waits_for_the_writer_and_prepared_study() -> Result<()> {
+        use crate::{Database, daily_store, games, queue_store::MaintenanceOrder};
+        use std::sync::mpsc;
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("mate-backfill.sqlite3");
+        let mut db = Database::init(&database)?;
+        let batch = sealed_maintenance_batch(&mut db)?;
+        let cursor = serde_json::to_string(&ArchiveCheckpoint::Ordinal {
+            v2: ArchiveCursor { through: games::archive_end(&db)?, after_ordinal: 0, legacy_after_id: None },
+        })?;
+        db.execute("UPDATE jobs SET operation='mate_backfill',cursor=?2 WHERE id=?1", (batch.job, &cursor))?;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let _enter = runtime.enter();
+        let writer = Writer::start(Database::open(&database)?, None)?;
+        let staging = Staging::default();
+        let read = JobReads::open(&database)?;
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let run_job = |job: &Job, pacing: &mut PublicationPacing| {
+            let deadline = deadline();
+            read.within_turn(deadline, || {
+                detector_turn(&read, &writer, &staging, job, Detector::Mate, true, deadline, pacing)
+            })
+        };
+        let checkpoint = |db: &Connection| -> Result<(String, Option<String>, u64, String)> {
+            Ok(db.query_row(
+                "SELECT status,game_payload_id,window_offset,cursor FROM jobs WHERE id=?1",
+                [batch.job], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        };
+        let job = job_store::next(&mut db, None, true)?.context("missing retained mate backfill")?;
+        assert_eq!(job.id, batch.job);
+        assert!(job.archive_maintenance);
+        let claimed = checkpoint(&db)?;
+
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let foreground = writer.submit(false, move |_| {
+            entered.send(())?;
+            gate.recv_timeout(Duration::from_secs(2))?;
+            Ok(())
+        })?;
+        started.recv_timeout(Duration::from_secs(1)).context("foreground did not enter the writer")?;
+        let mut pacing = PublicationPacing::default();
+        let attempt = run_job(&job, &mut pacing);
+        let _ = release.send(());
+        let rejected = attempt.expect_err("mate backfill waited on the foreground writer");
+        assert!(turn_can_resume(&rejected));
+        runtime.block_on(foreground.wait()).context("backfill did not yield before the writer hold expired")?;
+        assert_eq!(checkpoint(&db)?, claimed);
+        assert!(pacing.wait(Instant::now()).is_none());
+
+        yield_turn(&writer, deadline(), job.id, None, 0)?;
+        let retry = job_store::next(&mut db, None, true)?.context("missing deferred backfill")?;
+        assert!(matches!(queue_store::maintenance_order(&db, Utc::now().timestamp())?, MaintenanceOrder::Preparing));
+        assert!(run_job(&retry, &mut pacing)?);
+        let (status, seal, after, saved_cursor) = checkpoint(&db)?;
+        assert_eq!((status.as_str(), seal, after, saved_cursor), ("queued", claimed.1, claimed.2, claimed.3));
+
+        let study_time = Utc::now().timestamp();
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, study_time)?;
+        assert!(matches!(queue_store::maintenance_order(&db, study_time)?, MaintenanceOrder::NoTacticOffer));
+        let retry = job_store::next(&mut db, None, true)?.context("missing backfill after Study preparation")?;
+        assert!(run_job(&retry, &mut pacing)?);
+        let (_, seal, _, saved_cursor) = checkpoint(&db)?;
+        assert!(seal.is_none());
+        assert_ne!(saved_cursor, cursor);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_mate_cards", [], |row| row.get::<_, i64>(0))?, 1);
+        writer.close();
+        Ok(())
     }
 
     #[test]

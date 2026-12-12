@@ -252,8 +252,8 @@ pub(super) async fn turn(
              ORDER BY day,expires,rowid LIMIT 1",
     };
     let Some(request) = tx
+        .prepare_cached(inbox)?
         .query_row(
-            inbox,
             (&today, kind.name()),
             |row| {
                 Ok(Pending {
