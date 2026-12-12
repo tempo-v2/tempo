@@ -793,7 +793,7 @@ pub(crate) fn claim(
         "SELECT ready_order,id FROM jobs INDEXED BY jobs_ready_order
          WHERE status='queued' AND deferred_intake IS NULL
            AND (?1 OR operation NOT IN ('mate_audit','mate_backfill'))
-           AND (?2 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_backfill'))))
+           AND (?2 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_backfill','compare_game'))))
          ORDER BY ready_order,id LIMIT 1",
         params![allow_mate_maintenance, allow_archive_scan],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
@@ -827,7 +827,7 @@ pub(crate) fn claim(
         }
         Some(tx.query_row(
             "SELECT id,provider,username,operation,window_offset,window_rejected,replay_upload,
-                    provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_backfill'))
+                    provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_backfill','compare_game'))
              FROM jobs WHERE id=?1",
             [id],
             |r| Ok(Job {

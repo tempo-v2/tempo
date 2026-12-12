@@ -470,9 +470,7 @@ fn feedback_turn(
         let file = staging.output_until(writer, id, Kind::Comparison, &basis, deadline, || {
             db.feedback_plan(claim.pair, version, deadline)
         })?.context("comparison produced an empty report")?;
-        return writer.background_until(deadline, move |db| {
-            game_pipeline::seal_detector(db, id, &game, &file)
-        });
+        return archive_write(writer, deadline, move |tx| job_store::seal_detector(tx, id, &game, &file));
     };
     ensure!(game == claim.pair.game, "sealed comparison game changed");
     let generation = claim.generation;
@@ -503,9 +501,8 @@ fn feedback_turn(
             || error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
                 matches!(cause.kind(), ErrorKind::NotFound | ErrorKind::InvalidData)
             }) => {
-            writer.background_until(deadline, move |db| {
-
-                game_feedback::fail_damaged_checkpoint(db, id, generation, &file)
+            archive_write(writer, deadline, move |tx| {
+                game_feedback::fail_damaged_checkpoint(tx, id, generation, &file)
             })?;
             return Err(
                 error.context("Could not read the saved comparison. Retry to recompute it.")
@@ -513,10 +510,7 @@ fn feedback_turn(
         }
         Err(error) => return Err(error),
     };
-    writer.background_until(deadline, move |db| {
-
-        game_feedback::apply(db, &batch)
-    })
+    archive_write(writer, deadline, move |tx| game_feedback::apply_in(tx, &batch))
 }
 
 #[cfg(test)]
@@ -1188,7 +1182,7 @@ mod tests {
             })?;
             let failure = run(&read, &writer, &feed, &staging, &job, deadline(), &mut pacing)
                 .expect_err("The plan and the child inserts must commit together");
-            assert!(failure.to_string().contains("archive expansion fixture"));
+            assert!(format!("{failure:#}").contains("archive expansion fixture"));
             assert!(lanes(retained)?.is_empty());
             writer.background_until(deadline(), |db| {
                 db.execute_batch("DROP TRIGGER stop_archive_expansion")?;
@@ -1217,6 +1211,116 @@ mod tests {
         })();
         writer.close();
         verify
+    }
+
+    #[test]
+    fn archive_comparison_waits_behind_foreground_with_its_checkpoint_intact() -> Result<()> {
+        use crate::{Database, catalog, chess, games};
+        use std::sync::mpsc;
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("archive-comparison.sqlite3");
+        let mut db = Database::init(&database)?;
+        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n\n\
+                   1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6 4. Ng1 Ng8 5. Nf3 Nf6 6. Ng1 Ng8 1/2-1/2";
+        let candidate = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(game) = games::accept_game(&db, &candidate)? else {
+            bail!("fixture game was not accepted");
+        };
+        let repertoire = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Archive comparison".into(), color: "white".into(), start_at: 0,
+            route: chess::parse_gap_pgn("1. d4 d5 *")?.main,
+        }, None)?;
+        let parent = job_store::start(
+            &mut db,
+            NewJob::Command(StartJob { provider: "archive".into(), operation: "scan".into() }),
+            &Admission::Enabled,
+        )?;
+        // Keep the admitted archive plan addressed to the single comparator.
+        db.execute("UPDATE jobs SET archive_scan_plan=?2 WHERE id=?1",
+            (parent, serde_json::to_string(&[("compare_all", REPERTOIRE_VERSION)])?))?;
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let _enter = runtime.enter();
+        let writer = Writer::start(Database::open(&database)?, None)?;
+        let feed = Feed::new(writer.stopping())?;
+        let staging = Staging::start(&database)?;
+        let read = JobReads::open(&database)?;
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let run_job = |job: &Job| {
+            let deadline = deadline();
+            read.within_turn(deadline, || {
+                run(&read, &writer, &feed, &staging, job, deadline, &mut PublicationPacing::default())
+            })
+        };
+
+        let scan = job_store::next(&mut db, None, true)?.context("missing scan")?;
+        assert_eq!(scan.id, parent);
+        run_job(&scan)?;
+        let feeder = job_store::next(&mut db, None, true)?.context("missing archive feeder")?;
+        assert_eq!(feeder.operation, "compare_all");
+        run_job(&feeder)?;
+        let comparison: i64 = db.query_row(
+            "SELECT job_id FROM repertoire_feedback WHERE game_id=?1 AND repertoire_id=?2",
+            (&game, &repertoire), |row| row.get(0),
+        )?;
+        let request = game_feedback::Request {
+            dataset: crate::db::dataset(&db)?,
+            revision: catalog::authored_reply_revision(&db, &repertoire)?,
+            generation: Some(1),
+        };
+        let before_request = db.total_changes();
+        game_feedback::request(&mut db, Pair { game: game.clone(), repertoire }, request, &Admission::Enabled)?;
+        assert_eq!(db.total_changes(), before_request, "explicit request joins the accepted pair");
+        assert!(job_store::claim(&mut db, None, true, false)?.is_none());
+
+        let mut comparison_turn = || -> Result<Job> {
+            let job = job_store::next(&mut db, None, true)?.context("missing comparison turn")?;
+            if job.id == comparison {
+                return Ok(job);
+            }
+            assert_eq!(job.id, feeder.id);
+            run_job(&job)?;
+            let job = job_store::next(&mut db, None, true)?.context("missing comparison behind feeder")?;
+            assert_eq!(job.id, comparison);
+            Ok(job)
+        };
+        run_job(&comparison_turn()?)?; // Seal the comparison.
+        run_job(&comparison_turn()?)?; // Accepted first bounded apply.
+        let interrupted = comparison_turn()?;
+        let seal = read.detector_checkpoint(comparison)?;
+        let before = interrupted.window_offset;
+        assert!(before > 0 && seal.1.is_some());
+
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let blocking = writer.submit(false, move |_| {
+            entered.send(())?;
+            gate.recv_timeout(Duration::from_secs(2))?;
+            Ok(())
+        })?;
+        started.recv_timeout(Duration::from_secs(1))?;
+        let foreground = writer.submit(false, move |db| {
+            Ok(db.query_row("SELECT window_offset FROM jobs WHERE id=?1", [comparison], |r| r.get::<_, u64>(0))?)
+        })?;
+        let attempted = run_job(&interrupted);
+        let _ = release.send(());
+        let error = attempted.expect_err("archive comparison waited past its optional admission window");
+        assert!(turn_can_resume(&error));
+        runtime.block_on(blocking.wait())?;
+        assert_eq!(runtime.block_on(foreground.wait())?, before);
+        assert_eq!(read.detector_checkpoint(comparison)?, seal);
+
+        yield_turn(&writer, deadline(), comparison, None, 0)?;
+        let resumed = comparison_turn()?;
+        assert_eq!(resumed.window_offset, before);
+        run_job(&resumed)?;
+        assert_eq!(db.query_row(
+            "SELECT generation,completed_generation FROM repertoire_feedback WHERE job_id=?1",
+            [comparison], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        )?, (1, 1));
+        writer.close();
+        Ok(())
     }
 
     #[test]

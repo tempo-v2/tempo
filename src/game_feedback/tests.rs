@@ -105,13 +105,29 @@ fn make_batch(
     Batch::decode(db, job, claim(db, job)?, version, file.into(), before, bytes)
 }
 
+fn finish_batches(
+    db: &mut Connection,
+    job: i64,
+    file: &str,
+    mut before: usize,
+    bytes: &[u8],
+) -> Result<Batch> {
+    loop {
+        let batch = make_batch(db, job, file, before, bytes.to_vec())?;
+        apply(db, &batch)?;
+        if batch.finished() {
+            return Ok(batch);
+        }
+        before = batch.through;
+    }
+}
+
 fn complete(db: &mut Connection, pair: &Pair) -> Result<View> {
     let job = start(db, pair)?;
     let file = format!("fixture-{job}");
     let bytes = seal(db, pair, job, &file)?;
-    let batch = make_batch(db, job, &file, 0, bytes)?;
+    let batch = finish_batches(db, job, &file, 0, &bytes)?;
     assert!(batch.finished());
-    apply(db, &batch)?;
     assert!(apply(db, &batch).is_err());
     get(db, pair)
 }
@@ -626,12 +642,11 @@ fn bounded_apply_restarts_without_publishing_a_partial_report() -> Result<()> {
         db.query_row("SELECT window_offset FROM jobs WHERE id=?1", [job], |row| {
             row.get::<_, usize>(0)
         })?,
-        MAX_FINDINGS_PER_APPLY
+        COMPARISON_APPLY_DECISIONS
     );
-    let last = make_batch(&mut db, job, "bounded", MAX_FINDINGS_PER_APPLY, bytes)?;
+    let last = finish_batches(&mut db, job, "bounded", COMPARISON_APPLY_DECISIONS, &bytes)?;
     assert!(apply(&mut db, &batch).is_err());
     assert!(last.finished());
-    apply(&mut db, &last)?;
     assert!(apply(&mut db, &last).is_err());
     let finished = get(&mut db, &pair)?;
     assert_eq!(finished.status.completed.as_ref().unwrap().generation, 1);
@@ -652,8 +667,7 @@ fn bounded_apply_restarts_without_publishing_a_partial_report() -> Result<()> {
     let first = make_batch(&mut db, job, "revised", 0, revised.clone())?;
     assert!(!first.finished());
     apply(&mut db, &first)?;
-    let last = make_batch(&mut db, job, "revised", MAX_FINDINGS_PER_APPLY, revised)?;
-    apply(&mut db, &last)?;
+    finish_batches(&mut db, job, "revised", COMPARISON_APPLY_DECISIONS, &revised)?;
     let refreshed = get(&mut db, &pair)?;
     assert!(refreshed.status.current);
     assert_eq!(refreshed.status.completed.unwrap().generation, 2);
@@ -688,7 +702,7 @@ fn damaged_partial_comparison_retries_a_fresh_generation_after_reopen() -> Resul
         assert_eq!(work.id, job);
         crate::jobs::run_feedback_turn_for_test(&path, &writer, &work, deadline(), false)
     };
-    for _ in 0..3 {
+    for _ in 0..(1 + 52_usize.div_ceil(COMPARISON_APPLY_DECISIONS)) {
         run(&mut db)?;
     }
     let initial = get(&mut db, &pair)?;
@@ -708,7 +722,7 @@ fn damaged_partial_comparison_retries_a_fresh_generation_after_reopen() -> Resul
         "SELECT game_payload_id,window_offset FROM jobs WHERE id=?1", [job],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    assert_eq!(offset, MAX_FINDINGS_PER_APPLY);
+    assert_eq!(offset, COMPARISON_APPLY_DECISIONS);
     let observations = |db: &Connection| db.query_row(
         "SELECT count(*) FROM mismatches WHERE game_id=?1 AND repertoire_id=?2",
         (&pair.game, &pair.repertoire), |row| row.get::<_, usize>(0),
@@ -767,7 +781,7 @@ fn damaged_partial_comparison_retries_a_fresh_generation_after_reopen() -> Resul
     })?;
     assert_eq!(replay.generation, Some(3));
     assert_eq!(db.total_changes(), writes);
-    for _ in 0..3 {
+    for _ in 0..(1 + 52_usize.div_ceil(COMPARISON_APPLY_DECISIONS)) {
         run(&mut db)?;
     }
     let replacement = get(&mut db, &pair)?;
@@ -814,9 +828,13 @@ fn retained_v2_report_applies_its_saved_codec_and_drill_projection() -> Result<(
     let claim = claim(&db, job)?;
     assert!(validate_report(&serde_json::to_vec(&wrong)?, &claim, version, 0).is_err());
     assert!(validate_report(&bytes, &claim, 1, 0).is_err());
-    let first = make_batch(&mut db, job, file, 0, bytes.clone())?;
-    assert!(!first.finished());
-    apply(&mut db, &first)?;
+    // Keep a predecessor-sized 40-decision offset on the original V2 seal.
+    const PREDECESSOR_OFFSET: usize = 40;
+    for before in (0..PREDECESSOR_OFFSET).step_by(COMPARISON_APPLY_DECISIONS) {
+        let prefix = make_batch(&mut db, job, file, before, bytes.clone())?;
+        assert!(!prefix.finished());
+        apply(&mut db, &prefix)?;
+    }
     assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, job);
     let failed = job_store::FailedTurn {
         job_id: job,
@@ -832,7 +850,7 @@ fn retained_v2_report_applies_its_saved_codec_and_drill_projection() -> Result<(
     let retained = job_store::next(&mut db, None, true)?.context("missing retried comparison")?;
     assert_eq!(
         (retained.id, retained.window_offset),
-        (job, MAX_FINDINGS_PER_APPLY as u64)
+        (job, PREDECESSOR_OFFSET as u64)
     );
     assert_eq!(
         job_store::detector_checkpoint(&db, job)?,
@@ -846,8 +864,14 @@ fn retained_v2_report_applies_its_saved_codec_and_drill_projection() -> Result<(
     let (shutdown, stop) = tokio::sync::watch::channel(false);
     let (writer, thread) =
         crate::writer::Writer::start_joinable(Database::open(&path)?, None, stop)?;
-    let resumed =
-        crate::jobs::run_feedback_turn_for_test(&path, &writer, &retained, deadline(), false);
+    let resumed = (|| -> Result<()> {
+        crate::jobs::run_feedback_turn_for_test(&path, &writer, &retained, deadline(), false)?;
+        for _ in 1..(52 - PREDECESSOR_OFFSET).div_ceil(COMPARISON_APPLY_DECISIONS) {
+            let work = job_store::next(&mut db, None, true)?.context("missing retained comparison turn")?;
+            crate::jobs::run_feedback_turn_for_test(&path, &writer, &work, deadline(), false)?;
+        }
+        Ok(())
+    })();
     shutdown.send_replace(true);
     writer.close();
     thread.join().expect("fixture writer panicked")?;
