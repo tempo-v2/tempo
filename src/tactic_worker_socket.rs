@@ -441,6 +441,250 @@ fn dispatch(
 mod tests {
     use super::*;
 
+    #[test]
+    fn duplicate_game_line_verdict_settles_without_queue_reads() -> Result<()> {
+        use crate::{
+            capture_publication::test_support::{fixture_evidence, test_deadline},
+            chess::{self, line_tactics},
+            games,
+            scanner::LineFinding,
+        };
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("game-line.sqlite3");
+        let mut db = Database::init(&path)?;
+        let fen = "4k3/8/8/4n3/8/8/8/R6K w - - 0 1";
+        let pgn = format!(
+            "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Ra2 1/2-1/2"
+        );
+        let archived =
+            games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
+            panic!("fixture game should be new");
+        };
+        let board = chess::position(fen)?;
+        let finding = LineFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            played: "a1a2".into(),
+            fen: fen.into(),
+            roots: line_tactics::roots(&board, line_tactics::Family::Pin, test_deadline())?,
+        };
+        let admit = |db: &mut rusqlite::Connection, version| -> Result<_> {
+            let tx = db.transaction()?;
+            assert_eq!(
+                capture_publication::record_line(&tx, "pin", version, &game, &finding)?,
+                1
+            );
+            tx.commit()?;
+            let work = capture_publication::next(db, 0)?.context("addressed pin finding")?;
+            let evidence = fixture_evidence(&work, "a1e1")?;
+            let prepared = capture_publication::prepare_submission(
+                db,
+                &work,
+                &evidence,
+                &[],
+                test_deadline(),
+            )?;
+            assert!(matches!(prepared, Some(PreparedMaterial::Lesson { .. })));
+            Ok((work, evidence, prepared))
+        };
+        let pacing = Mutex::default();
+        let current = |db: &rusqlite::Connection| -> Result<(String, String, u16)> {
+            Ok(db.query_row(
+                "SELECT card,version,preference FROM game_line_tactic_publication",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        };
+
+        let (work, evidence, prepared) = admit(&mut db, 1)?;
+        assert!(matches!(
+            queue_store::maintenance_order(&db, chrono::Utc::now().timestamp())?,
+            queue_store::MaintenanceOrder::Preparing
+        ));
+        let error = apply_submission(
+            &mut db,
+            &work,
+            &evidence,
+            prepared.as_ref(),
+            test_deadline(),
+            &pacing,
+        )
+        .expect_err("a new lesson must wait for a prepared Queue");
+        assert!(error.is::<QueueDeferred>(), "{error:#}");
+        assert_eq!(
+            capture_publication::next(&db, 0)?.unwrap().token,
+            work.token
+        );
+
+        while !queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        assert_eq!(
+            apply_submission(
+                &mut db,
+                &work,
+                &evidence,
+                prepared.as_ref(),
+                test_deadline(),
+                &pacing
+            )?,
+            "published"
+        );
+        let publication = current(&db)?;
+        db.execute(
+            "UPDATE prepared_queue_state SET ready=0 WHERE singleton=1",
+            [],
+        )?;
+        let (work, evidence, prepared) = admit(&mut db, 2)?;
+        assert!(matches!(
+            queue_store::maintenance_order(&db, chrono::Utc::now().timestamp())?,
+            queue_store::MaintenanceOrder::Preparing
+        ));
+        let set_rank = |db: &rusqlite::Connection, rank| -> Result<()> {
+            assert_eq!(
+                db.execute(
+                    "UPDATE game_line_tactic_publication SET preference=?1 WHERE card=?2",
+                    rusqlite::params![rank, publication.0],
+                )?,
+                1
+            );
+            Ok(())
+        };
+        set_rank(&db, line_tactics::Kind::DiscoveredAttack.route_preference())?;
+        let before = db.total_changes();
+        let error = apply_submission(
+            &mut db,
+            &work,
+            &evidence,
+            prepared.as_ref(),
+            test_deadline(),
+            &pacing,
+        )
+        .expect_err("a preferred replacement must wait for a prepared Queue");
+        assert!(error.is::<QueueDeferred>(), "{error:#}");
+        assert_eq!(db.total_changes(), before);
+        assert_eq!(
+            capture_publication::next(&db, 0)?.unwrap().token,
+            work.token
+        );
+        set_rank(&db, publication.2)?;
+        assert_eq!(current(&db)?, publication);
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context: AuthContext<'_>| {
+            // Only the addressed finding, proof precedence, and Catalog claim
+            // can participate. Queue state and all Catalog writes are denied.
+            let allowed = match context.action {
+                AuthAction::Select
+                | AuthAction::Function { .. }
+                | AuthAction::Transaction { .. }
+                | AuthAction::Savepoint { .. }
+                | AuthAction::Pragma {
+                    pragma_name: "busy_timeout" | "user_version",
+                    ..
+                }
+                | AuthAction::Update {
+                    table_name: "line_tactic_findings",
+                    column_name:
+                        "outcome" | "evidence" | "last_error" | "verified_move" | "learner_mate",
+                } => true,
+                AuthAction::Read {
+                    table_name,
+                    column_name,
+                } => {
+                    let columns: &[&str] = match table_name {
+                        "metadata" => &["dataset"],
+                        "line_tactic_findings" => &[
+                            "id",
+                            "game_id",
+                            "ply",
+                            "detector",
+                            "detector_version",
+                            "position_id",
+                            "played_move",
+                            "fen",
+                            "roots",
+                            "outcome",
+                            "learner_mate",
+                        ],
+                        "game_mate_findings" => &["game_id", "ply"],
+                        "game_mate_audit" => &["card", "outcome"],
+                        "tactics" => &["id", "game_id", "game_ply", "retired", "route"],
+                        "game_line_tactic_publication" => &["card", "version", "preference"],
+                        "lichess_cards" => &["card", "version"],
+                        "capture_answer_recheck" => &["game_id", "ply", "outcome"],
+                        "fork_findings" => &[
+                            "game_id",
+                            "ply",
+                            "learner_mate",
+                            "detector_version",
+                            "fen",
+                            "position_id",
+                            "played_move",
+                            "roots",
+                            "outcome",
+                        ],
+                        "fork_payoff_recheck" => &["game_id", "ply", "learner_mate"],
+                        "capture_qualification" => &[
+                            "game_id",
+                            "ply",
+                            "detector_version",
+                            "policy_version",
+                            "outcome",
+                        ],
+                        "missed_captures" => &[
+                            "game_id",
+                            "ply",
+                            "detector_version",
+                            "fen",
+                            "position_id",
+                            "played_move",
+                            "captures",
+                        ],
+                        "archived_capture_positions" => {
+                            &["game_id", "ply", "detector_version", "fen"]
+                        }
+                        _ => &[],
+                    };
+                    columns.contains(&column_name)
+                }
+                _ => false,
+            };
+            if allowed {
+                Authorization::Allow
+            } else {
+                Authorization::Deny
+            }
+        }));
+        let before = db.total_changes();
+        assert_eq!(
+            apply_submission(
+                &mut db,
+                &work,
+                &evidence,
+                prepared.as_ref(),
+                test_deadline(),
+                &pacing
+            )?,
+            "kept"
+        );
+        assert_eq!(db.total_changes() - before, 1);
+        assert_eq!(
+            apply_submission(&mut db, &work, &evidence, None, test_deadline(), &pacing)?,
+            "kept"
+        );
+        assert_eq!(db.total_changes() - before, 1);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(current(&db)?, publication);
+        let verdicts: Vec<(i64, String)> = db
+            .prepare("SELECT detector_version,outcome FROM line_tactic_findings ORDER BY detector_version")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(verdicts, [(1, "published".into()), (2, "kept".into())]);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn tactic_socket_unopenable_preparation_is_a_definite_rejection() -> Result<()> {
         let dir = tempfile::tempdir_in("/tmp")?;

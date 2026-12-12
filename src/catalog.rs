@@ -2701,6 +2701,102 @@ pub(crate) fn can_publish_game_line(db: &Connection, game: &str, ply: usize) -> 
     Ok(!occupied_game_tactic(db, game, ply)? || lower_priority_game_line(db, game, ply)?.is_some())
 }
 
+pub(crate) struct GameLinePublication<'turn, 'db> {
+    db: &'turn rusqlite::Transaction<'db>,
+    game: &'turn str,
+    ply: usize,
+    played: &'turn str,
+    exercise: &'turn crate::full_line::PublishedExercise,
+    label: &'turn str,
+    class: GameLineClass,
+    replace: Option<String>,
+}
+
+/// Decide whether the addressed lesson changes the catalog. The resulting
+/// publication holds the same writer transaction until it is applied.
+pub(crate) fn plan_game_line_publication<'turn, 'db>(
+    db: &'turn rusqlite::Transaction<'db>,
+    game: &'turn str,
+    ply: usize,
+    played: &'turn str,
+    exercise: &'turn crate::full_line::PublishedExercise,
+    label: &'turn str,
+    class: GameLineClass,
+) -> Result<Option<GameLinePublication<'turn, 'db>>> {
+    let replace = if let Some((card, existing, previous_preference)) =
+        lower_priority_game_line(db, game, ply)?
+    {
+        let route = exercise.route();
+        if let GameLineClass::Motif(preference) = class
+            && (route.moves.len(), &route.moves, preference)
+                >= (existing.moves.len(), &existing.moves, previous_preference)
+        {
+            return Ok(None);
+        }
+        Some(card)
+    } else {
+        if occupied_game_tactic(db, game, ply)? {
+            return Ok(None);
+        }
+        None
+    };
+    Ok(Some(GameLinePublication {
+        db,
+        game,
+        ply,
+        played,
+        exercise,
+        label,
+        class,
+        replace,
+    }))
+}
+
+impl GameLinePublication<'_, '_> {
+    pub(crate) fn apply(self) -> Result<()> {
+        let Self {
+            db,
+            game,
+            ply,
+            played,
+            exercise,
+            label,
+            class,
+            replace,
+        } = self;
+        let route = exercise.route();
+        let id = if let Some(card) = replace {
+            archive_game_tactic_content(db, &card)?;
+            revise_game_line(db, &card, exercise, &route.moves[..1], label)?;
+            card
+        } else {
+            let plan = prepare_tactic(TacticInput {
+                name: label,
+                route,
+                answers: &route.moves[..1],
+                source: Some((game, ply, played)),
+            })?;
+            let id = apply_tactic(db, &plan)?;
+            db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1", [&id])?;
+            db.execute("UPDATE cards SET title_after_answer=1 WHERE id=?1", [&id])?;
+            crate::full_line_store::bind_existing_card(db, exercise, &id)?;
+            id
+        };
+        match class {
+            GameLineClass::Fork => clear_game_line_claim(db, &id)?,
+            GameLineClass::Motif(preference) => {
+                db.execute(
+                    "INSERT INTO game_line_tactic_publication(card,version,preference) VALUES (?1,?2,?3)
+                     ON CONFLICT(card) DO UPDATE SET version=excluded.version,preference=excluded.preference",
+                    params![id, exercise.version(), preference],
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn publish_game_line(
     db: &rusqlite::Transaction<'_>,
     game: &str,
@@ -2710,43 +2806,12 @@ pub(crate) fn publish_game_line(
     label: &str,
     class: GameLineClass,
 ) -> Result<bool> {
-    let route = exercise.route();
-    let id = if let Some((card, existing, previous_preference)) = lower_priority_game_line(db, game, ply)? {
-        if let GameLineClass::Motif(preference) = class
-            && (route.moves.len(), &route.moves, preference)
-                >= (existing.moves.len(), &existing.moves, previous_preference)
-        {
-            return Ok(false);
-        }
-        archive_game_tactic_content(db, &card)?;
-        revise_game_line(db, &card, exercise, &route.moves[..1], label)?;
-        card
-    } else {
-        if occupied_game_tactic(db, game, ply)? {
-            return Ok(false);
-        }
-        let plan = prepare_tactic(TacticInput {
-            name: label,
-            route,
-            answers: &route.moves[..1],
-            source: Some((game, ply, played)),
-        })?;
-        let id = apply_tactic(db, &plan)?;
-        db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1", [&id])?;
-        db.execute("UPDATE cards SET title_after_answer=1 WHERE id=?1", [&id])?;
-        crate::full_line_store::bind_existing_card(db, exercise, &id)?;
-        id
+    let Some(publication) =
+        plan_game_line_publication(db, game, ply, played, exercise, label, class)?
+    else {
+        return Ok(false);
     };
-    match class {
-        GameLineClass::Fork => clear_game_line_claim(db, &id)?,
-        GameLineClass::Motif(preference) => {
-            db.execute(
-                "INSERT INTO game_line_tactic_publication(card,version,preference) VALUES (?1,?2,?3)
-                 ON CONFLICT(card) DO UPDATE SET version=excluded.version,preference=excluded.preference",
-                params![id, exercise.version(), preference],
-            )?;
-        }
-    }
+    publication.apply()?;
     Ok(true)
 }
 

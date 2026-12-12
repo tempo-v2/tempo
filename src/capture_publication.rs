@@ -1031,26 +1031,49 @@ fn apply_line_lesson(
     prepared: Option<&PreparedMaterial>,
     permit: PublicationPermit,
 ) -> Result<&'static str> {
-    if !catalog::can_publish_game_line(tx, &work.game, work.ply)? {
-        return Ok("kept");
-    }
     let (solution, label, class, feedback) = match prepared {
-        Some(PreparedMaterial::Unproved | PreparedMaterial::HangingPieceTakesPrecedence) => return Ok("kept"),
-        Some(PreparedMaterial::Lesson { solution, label, class, feedback }) => (solution, label, *class, feedback),
+        Some(PreparedMaterial::Unproved | PreparedMaterial::HangingPieceTakesPrecedence) => {
+            return Ok("kept");
+        }
+        Some(PreparedMaterial::Lesson {
+            solution,
+            label,
+            class,
+            feedback,
+        }) => (solution, label, *class, feedback),
+        _ if !catalog::can_publish_game_line(tx, &work.game, work.ply)? => return Ok("kept"),
         _ => return Err(StaleWork.into()),
     };
-    permit.require()?;
-    if !catalog::publish_game_line(tx, &work.game, work.ply, played, solution, label, class)? {
+    let Some(publication) = catalog::plan_game_line_publication(
+        tx, &work.game, work.ply, played, solution, label, class,
+    )?
+    else {
         return Ok("kept");
-    }
+    };
+    permit.require()?;
+    publication.apply()?;
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
     let best = &solution.route().moves[0];
     match feedback {
         LessonFeedback::ForkTargets(targets) => game_tactic_feedback::publish(
-            tx, &card, &work.fen, best, solution.version(), played, evidence, targets,
+            tx,
+            &card,
+            &work.fen,
+            best,
+            solution.version(),
+            played,
+            evidence,
+            targets,
         )?,
         LessonFeedback::Arrows(arrows) => game_tactic_feedback::publish_with_arrows(
-            tx, &card, &work.fen, best, solution.version(), played, evidence, arrows,
+            tx,
+            &card,
+            &work.fen,
+            best,
+            solution.version(),
+            played,
+            evidence,
+            arrows,
         )?,
     }
     Ok("published")
