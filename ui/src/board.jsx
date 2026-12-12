@@ -295,7 +295,7 @@ export function MoveSteps({ ply, end, seek, shortcutScope }) {
   </div>;
 }
 
-export function Replay({ route, color, ply, onPly, sounds, controlsTarget, renderPositionControls, children, threatScope }) {
+export function Replay({ route, color, ply, onPly, sounds, controlsTarget, renderPositionControls, children, threatScope, stockfishPending }) {
   const shortcutScope = useId();
   const forward = useRef(null);
   useLayoutEffect(() => sounds.cancel, [sounds]);
@@ -333,7 +333,7 @@ export function Replay({ route, color, ply, onPly, sounds, controlsTarget, rende
     {children}
     {renderPositionControls?.(game)}
   </>;
-  return <AnalysisBoard game={game} orientation={color} identity="replay" threatScope={threatScope}
+  return <AnalysisBoard game={game} orientation={color} identity="replay" threatScope={threatScope} stockfishPending={stockfishPending}
     flipIdentity={route} shortcutScope={shortcutScope} timeline={{ seek, ply, end: timeline.length }}>
     {controlsTarget ? createPortal(controls, controlsTarget) : controls}
   </AnalysisBoard>;

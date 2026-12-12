@@ -16,7 +16,7 @@ function evaluation(score) {
   return null;
 }
 
-export function PositionEngineReview({ board, played, onUse, onUseLine, intent }) {
+export function PositionEngineReview({ board, played, onUse, onUseLine, intent, onIntentSettled }) {
   const panel = useRef(null);
   const review = useRef(null);
   const [result, setResult] = useState(null);
@@ -28,20 +28,28 @@ export function PositionEngineReview({ board, played, onUse, onUseLine, intent }
   useEffect(() => {
     function onHide() {
       if (!document.hidden || !review.current) return;
-      review.current.abort();
+      review.current.request.abort();
       setResult(null);
     }
     document.addEventListener("visibilitychange", onHide);
     return () => {
-      review.current?.abort();
+      review.current?.request.abort();
       document.removeEventListener("visibilitychange", onHide);
     };
   }, []);
 
-  async function requestAnalysis(load, ms) {
-    if (review.current || document.hidden) return;
+  async function requestAnalysis(load, ms, requested = null) {
+    if (document.hidden) {
+      if (requested) onIntentSettled?.(requested);
+      return;
+    }
+    if (review.current) {
+      if (requested) review.current.intent = requested;
+      return;
+    }
     const request = new AbortController();
-    review.current = request;
+    const delivery = { request, intent: requested };
+    review.current = delivery;
     setResult({ status: "loading" });
     try {
       const signal = AbortSignal.any([request.signal, AbortSignal.timeout(ms)]);
@@ -51,6 +59,7 @@ export function PositionEngineReview({ board, played, onUse, onUseLine, intent }
       if (!request.signal.aborted) setResult({ status: "unavailable" });
     } finally {
       review.current = null;
+      if (delivery.intent) onIntentSettled?.(delivery.intent);
     }
   }
 
@@ -92,7 +101,7 @@ export function PositionEngineReview({ board, played, onUse, onUseLine, intent }
 
   const startRequestedAnalysis = useEffectEvent(() => {
     panel.current?.scrollIntoView?.({ block: "nearest" });
-    void requestAnalysis(analyze, 5500);
+    void requestAnalysis(analyze, 5500, intent);
   });
   useEffect(() => {
     if (intent) startRequestedAnalysis();
