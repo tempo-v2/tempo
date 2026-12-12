@@ -72,6 +72,19 @@ fn daily_sync_day(now: NaiveDateTime) -> NaiveDate {
     }
 }
 
+#[derive(Clone)]
+enum ArchiveSettlement {
+    Retry(i64),
+    Failed(FailedTurn),
+}
+
+fn settle_archive_turn(writer: &Writer, deadline: Instant, settlement: ArchiveSettlement) -> Result<()> {
+    writer.archive_write(deadline, move |tx| match settlement {
+        ArchiveSettlement::Retry(job) => job_store::yield_turn(tx, job, None, 0),
+        ArchiveSettlement::Failed(failed) => job_store::fail_turn(tx, &failed),
+    })
+}
+
 pub fn worker(
     path: &Path,
     writer: Writer,
@@ -110,6 +123,7 @@ pub fn worker(
     ready.send_replace(true);
     let mut failed: Option<FailedTurn> = None;
     let mut deferred = None;
+    let mut archive_settlement = None;
     let mut mate_maintenance = PublicationPacing::default();
     let mut next_sync_check = Instant::now();
     let mut next_archive_turn = Instant::now();
@@ -142,7 +156,7 @@ pub fn worker(
         let prior = failed.clone();
         let allow_mate_maintenance = mate_maintenance.wait(Instant::now()).is_none();
         let admission_deadline = Instant::now() + CLAIM_WAIT;
-        let allow_archive_scan = Instant::now() >= next_archive_turn;
+        let allow_archive_scan = archive_settlement.is_none() && Instant::now() >= next_archive_turn;
         match writer.recovery_until(admission_deadline, &shutdown, move |db| {
             job_store::claim(db, prior.as_ref(), allow_mate_maintenance, allow_archive_scan)
         }) {
@@ -168,17 +182,19 @@ pub fn worker(
                         if *shutdown.borrow() {
                             return Ok(());
                         }
-                        deferred = Some(job.id);
-                        failed = None;
-                        if !archive_maintenance {
+                        if archive_maintenance {
+                            archive_settlement = Some(ArchiveSettlement::Retry(job.id));
+                        } else {
+                            deferred = Some(job.id);
                             sleep(Duration::from_millis(100));
                         }
+                        failed = None;
                         continue;
                     }
                     Err(error) if error.is::<providers::Stopping>() => return Ok(()),
                     result => result,
                 };
-                failed = result.err().map(|error| {
+                let failure = result.err().map(|error| {
                     staging.forget_worker_output(job.id);
                     eprintln!(
                         "Games job {} failed at its last checkpoint: {error:#}",
@@ -189,10 +205,31 @@ pub fn worker(
                         message: error.to_string(),
                     }
                 });
+                if archive_maintenance {
+                    archive_settlement = failure.map(ArchiveSettlement::Failed);
+                    failed = None;
+                } else {
+                    failed = failure;
+                }
             }
             Ok(None) => {
                 if failed.take().is_some() {
                     staging.request_reclaim();
+                }
+                // A stalled archive settlement must not occupy the ordinary
+                // requeue path or prevent claims for unrelated Games jobs.
+                if Instant::now() >= next_archive_turn
+                    && let Some(settlement) = archive_settlement.clone()
+                {
+                    match settle_archive_turn(&writer, Instant::now() + CLAIM_WAIT, settlement) {
+                        Ok(()) => {
+                            archive_settlement = None;
+                            staging.request_reclaim();
+                        }
+                        Err(error) if turn_can_resume(&error) => {}
+                        Err(error) => eprintln!("Could not settle archive turn: {error:#}"),
+                    }
+                    next_archive_turn = Instant::now() + ARCHIVE_TURN_INTERVAL;
                 }
                 let wait = mate_maintenance.wait(Instant::now());
                 if wait.is_some() || allow_mate_maintenance {
@@ -631,7 +668,7 @@ fn run(
     }
     let provider = job.provider.clone();
     let username = job.username.to_ascii_lowercase();
-    if job.archive_maintenance || job.operation == "mate_audit" {
+    if job.archive_maintenance {
         writer.archive_write(deadline, move |tx| {
             job_store::complete_in(tx, id, &provider, &username, None)
         })
@@ -1425,13 +1462,21 @@ mod tests {
                 })?;
                 started.recv_timeout(Duration::from_secs(1)).with_context(|| format!("{stage}: foreground did not enter writer"))?;
                 let attempt = run_job(&job);
+                let requeue = settle_archive_turn(&writer, deadline(), ArchiveSettlement::Retry(child));
                 let _ = release.send(());
-                let refused = attempt.expect_err(stage);
-                assert!(turn_can_resume(&refused));
+                assert!(turn_can_resume(&attempt.expect_err(stage)));
+                assert!(turn_can_resume(&requeue.expect_err("requeue used ordinary writer admission")));
                 runtime.block_on(foreground.wait()).with_context(|| format!("{stage}: backfill did not yield before the hold expired"))?;
                 assert_eq!(snapshot(&db)?, before);
 
-                yield_archive_turn(&writer, deadline(), child, None)?;
+                if stage == "legacy conversion" {
+                    db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('lichess','other','new','queued')", [])?;
+                    let ordinary = db.last_insert_rowid();
+                    let claimed = job_store::claim(&mut db, None, true, false)?.context("archive settlement blocked the ordinary claim")?;
+                    assert_eq!(claimed.id, ordinary);
+                    job_store::complete(&mut db, ordinary, "lichess", "other", None)?;
+                }
+                settle_archive_turn(&writer, deadline(), ArchiveSettlement::Retry(child))?;
                 let resumed = job_store::next(&mut db, None, true)?.context("missing retained archive child")?;
                 assert_eq!(resumed.id, child);
                 run_job(&resumed)?;

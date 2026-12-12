@@ -748,7 +748,7 @@ fn next_deferred_detector(
             "SELECT ready_order,id FROM jobs INDEXED BY jobs_deferred_detector_order
              WHERE tactic_detector=?1 AND status='queued' AND deferred_intake='detector'
                AND (?2 OR operation NOT IN ('mate_audit','mate_backfill'))
-               AND (?3 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation='mate_backfill')))
+               AND (?3 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation IN ('mate_audit','mate_backfill'))))
              ORDER BY ready_order,id LIMIT 1",
             params![detector.key, allow_mate_maintenance, allow_archive_scan],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
@@ -761,6 +761,18 @@ fn next_deferred_detector(
         }
     }
     Ok(ready)
+}
+
+pub(crate) fn fail_turn(tx: &Transaction<'_>, failed: &FailedTurn) -> Result<()> {
+    if tx.execute(
+        "UPDATE jobs SET status='failed',error=?2 WHERE id=?1 AND status='running'",
+        params![failed.job_id, failed.message],
+    )? == 1
+    {
+        settle_failed_detector_output(tx, failed.job_id)?;
+        refresh_scan_parent(tx, failed.job_id)?;
+    }
+    Ok(())
 }
 
 /// Record a failed turn with the next claim. A refused admission leaves both untouched.
@@ -780,20 +792,14 @@ pub(crate) fn claim(
     allow_archive_scan: bool,
 ) -> Result<Option<Job>> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(failed) = failed
-        && tx.execute(
-            "UPDATE jobs SET status='failed',error=?2 WHERE id=?1 AND status='running'",
-            params![failed.job_id, failed.message],
-        )? == 1
-    {
-        settle_failed_detector_output(&tx, failed.job_id)?;
-        refresh_scan_parent(&tx, failed.job_id)?;
+    if let Some(failed) = failed {
+        fail_turn(&tx, failed)?;
     }
     let ready = tx.query_row(
         "SELECT ready_order,id FROM jobs INDEXED BY jobs_ready_order
          WHERE status='queued' AND deferred_intake IS NULL
            AND (?1 OR operation NOT IN ('mate_audit','mate_backfill'))
-           AND (?2 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_backfill','compare_game'))))
+           AND (?2 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_audit','mate_backfill','compare_game'))))
          ORDER BY ready_order,id LIMIT 1",
         params![allow_mate_maintenance, allow_archive_scan],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
@@ -827,7 +833,7 @@ pub(crate) fn claim(
         }
         Some(tx.query_row(
             "SELECT id,provider,username,operation,window_offset,window_rejected,replay_upload,
-                    provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_backfill','compare_game'))
+                    provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_audit','mate_backfill','compare_game'))
              FROM jobs WHERE id=?1",
             [id],
             |r| Ok(Job {
