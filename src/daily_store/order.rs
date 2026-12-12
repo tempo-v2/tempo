@@ -1040,11 +1040,15 @@ impl Input {
                 let limit = self.pending.front().map_or(limit, |pending| {
                     limit.min(pending.after.saturating_sub(selected).max(0) as usize)
                 });
-                if self.lanes_ready && limit > 1 && entry.pending_after.is_none()
-                    && Instant::now() < grouping
+                if limit > 1 && entry.pending_after.is_none() && Instant::now() < grouping
                 {
+                    let anchor = &witnesses[&entry.card].member;
                     let ready: HashSet<_> = self.review[0].iter().chain(&self.intro[0])
-                        .filter(|candidate| witnesses[&candidate.card].member.pending_after.is_none())
+                        .filter(|candidate| {
+                            let member = &witnesses[&candidate.card].member;
+                            member.pending_after.is_none()
+                                && (self.lanes_ready || member.introduction == anchor.introduction)
+                        })
                         .map(|candidate| candidate.card.as_str())
                         .chain(std::iter::once(entry.card.as_str())).collect();
                     if let Ok(Some(group)) = opening_pass::connect(
@@ -1103,9 +1107,11 @@ impl Input {
             } else {
                 lane.iter().find(|entry| member.matches(entry))?.clone()
             };
-            if self.focus.is_none() {
+            if self.lanes_ready && self.focus.is_none() {
                 balance = daily_plan::opening_pass_balance(balance, reviews, introductions, member.introduction);
                 row.balance = Some(balance);
+            } else {
+                row.balance = None;
             }
             reviews -= i64::from(!member.introduction);
             introductions -= i64::from(member.introduction);
@@ -1423,7 +1429,17 @@ pub(super) async fn prepare(
 
 #[cfg(test)]
 pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
-    crate::db::install_prepared_opening_content(db)?;
+    // Some predecessor fixtures use the current worker to create an issued
+    // exercise before restoring the previous table shape for migration.
+    match db.prepare("SELECT opening_prepared FROM study_order_entry LIMIT 0") {
+        Ok(_) => {}
+        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+            if message.starts_with("no such column: opening_prepared") =>
+        {
+            crate::db::install_prepared_opening_content(db)?;
+        }
+        Err(error) => return Err(error.into()),
+    }
     let key = day_at(now)?;
     let Some((generation, revision)) = reserve(db, &key, false, false)? else {
         return Ok(());
