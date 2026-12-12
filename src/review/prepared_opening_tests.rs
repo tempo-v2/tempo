@@ -320,3 +320,59 @@ fn compatible_queue_refill_keeps_issued_pass_successor() -> Result<()> {
     assert_eq!(fixture.charged()?, 1);
     Ok(())
 }
+
+#[test]
+fn schema_88_opening_pass_migrates_with_its_active_run_and_receipt() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    fixture.db.execute(
+        "UPDATE learning SET due_at=?1 WHERE card_id IN ('tactic',?2)",
+        (fixture.now + 86_400, &fixture.ng5),
+    )?;
+    daily_store::prepare_test_day(&mut fixture.db, fixture.now)?;
+    assert_eq!(fixture.order()?, [fixture.c3.as_str(), fixture.b4.as_str()]);
+    let first = fixture.next()?;
+    let run = first["opening"]["run"].clone();
+    let c3 = fixture.reach_c3(first)?;
+    let receipt = fixture.play(&c3, "scheduled", "c2c3")?;
+    assert_eq!(receipt["view"]["opening"]["phase"], "accepted");
+    let retained = fixture.next()?;
+    let old_generation: i64 = fixture.db.query_row(
+        "SELECT head FROM study_order_state WHERE singleton=1 AND basis=revision",
+        [],
+        |row| row.get(0),
+    )?;
+
+    // The issued exercise and receipt have the predecessor wire and storage
+    // shape. Strip the three new projection columns to exercise migration.
+    let path = fixture._directory.path().join("italian-pass.sqlite3");
+    fixture.db.execute_batch(
+        "ALTER TABLE study_order_entry DROP COLUMN opening_singleton;
+         ALTER TABLE study_order_entry DROP COLUMN opening_prepared;
+         ALTER TABLE queue_opening_pass DROP COLUMN opening_prepared;
+         PRAGMA user_version=88;",
+    )?;
+    drop(fixture.db);
+    db::Database::migrate_games(&path)?;
+    fixture.db = db::Database::init(&path)?;
+    assert!(
+        matches!(daily_store::order::head(&fixture.db, &fixture.day), Err(err) if err.is::<Preparing>())
+    );
+    let writes = fixture.db.total_changes();
+    assert_eq!(fixture.next()?, retained);
+    assert_eq!(fixture.play(&c3, "scheduled", "c2c3")?, receipt);
+    assert_eq!(fixture.db.total_changes(), writes);
+    assert_eq!(fixture.charged()?, 0);
+
+    daily_store::prepare_test_day(&mut fixture.db, fixture.now)?;
+    let head =
+        daily_store::order::head(&fixture.db, &fixture.day)?.context("rebuilt opening head")?;
+    assert_ne!(head.generation, old_generation);
+    assert_eq!(head.card, fixture.b4);
+    let d4 = fixture.command(&receipt["view"], json!({"kind":"advance"}))?["view"].clone();
+    let d4_receipt = fixture.play(&d4, "recall", "d2d4")?;
+    let b4 = fixture.command(&d4_receipt["view"], json!({"kind":"advance"}))?["view"].clone();
+    assert_eq!(b4["opening"]["run"], run);
+    assert_eq!(b4["opening"]["guide"], "b2b4");
+    assert_eq!(fixture.charged()?, 1);
+    Ok(())
+}

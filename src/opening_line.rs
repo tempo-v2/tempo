@@ -8,6 +8,7 @@ use crate::{
     chess, db,
     learning::{self, Rating},
     opening_catalog::study_content::{self, MAX_TARGETS, Prepared},
+    opening_learning_store,
     opening_session::{self as session, Action, Phase, Role},
     study::{self, Activity, AnswerAction, Conflict, OpeningFeedback, OpeningLineView, Review},
 };
@@ -16,7 +17,6 @@ use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension, types::ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
 
 const MAX_CONTEXT_BYTES: usize = 32768;
 const MAX_EXERCISE_BYTES: usize = study_content::MAX_BYTES;
@@ -258,20 +258,6 @@ fn scheduled_label(
     Ok(label)
 }
 
-fn introduced_for(db: &Connection, template: &Prepared) -> Result<HashSet<String>> {
-    let cards: Vec<_> = template
-        .steps
-        .iter()
-        .filter_map(|step| step.reply.as_ref().map(|reply| &reply.card))
-        .collect();
-    let mut stmt = db.prepare_cached(
-        "SELECT l.card_id FROM json_each(?1) addressed
-         CROSS JOIN learning l ON l.card_id=addressed.value",
-    )?;
-    let rows = stmt.query_map([serde_json::to_string(&cards)?], |row| row.get(0))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
 fn hydrate(
     db: &Connection,
     card: &str,
@@ -297,7 +283,10 @@ fn hydrate(
             .ok_or(ContextUnavailable)?;
         label = scheduled_label(db, &template, reply)?;
     }
-    let introductions = introduced_for(db, &template)?;
+    let cards: Vec<_> = template.steps.iter()
+        .filter_map(|step| step.reply.as_ref().map(|reply| reply.card.as_str()))
+        .collect();
+    let introductions = opening_learning_store::introduced(db, &cards)?;
     let mut targets = targets.into_iter().peekable();
     let mut steps = Vec::with_capacity(template.steps.len());
     let mut content = Vec::with_capacity(template.steps.len());

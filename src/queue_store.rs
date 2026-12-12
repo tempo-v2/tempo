@@ -818,7 +818,10 @@ fn pass_member_current(
     }
     let current = match &member.game {
         Some(work) => daily_store::game_openings::current(db, day, member, work)?,
-        None => opening_pass::member_current(db, day, member, focus)?,
+        None => match opening_pass::member_current(db, day, member, focus) {
+            Err(error) if error.is::<Preparing>() => false,
+            result => result?,
+        },
     };
     Ok(current && opening_current(db, &member.card)?)
 }

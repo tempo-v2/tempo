@@ -64,6 +64,7 @@ case "${1:-develop}" in
     check_boundary review::prepared_opening_tests::transposed_saved_continuation_keeps_the_ordinary_queue_order
     check_boundary review::prepared_opening_tests::prepared_next_needs_neither_route_membership_nor_per_ply_catalog_reads
     check_boundary review::prepared_opening_tests::compatible_queue_refill_keeps_issued_pass_successor
+    check_boundary review::prepared_opening_tests::schema_88_opening_pass_migrates_with_its_active_run_and_receipt
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_single_opening
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_grouped_opening
     check_boundary daily_store::tests::saturated_pending_counts_report_lower_bounds_without_scanning_the_suffix

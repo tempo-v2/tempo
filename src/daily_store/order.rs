@@ -33,6 +33,7 @@ const FOCUS_WITNESS_BUDGET: Duration = Duration::from_millis(500);
 pub(crate) const GAME_ORDINAL: i64 = -1;
 const ORDER_FINISH_BUDGET: Duration = Duration::from_millis(100);
 const OPENING_GROUP_BUDGET: Duration = Duration::from_millis(250);
+const OPENING_REFILL_BUDGET: Duration = Duration::from_millis(25);
 
 /// Identity of one ready prepared order. Consumers may compare it for equality.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -519,7 +520,9 @@ async fn capture_resumable(
             Some(input) => (Some(input.scope), input.ready, input.intro, input.pending, input.route_deferred),
             None => (None, false, VecDeque::new(), VecDeque::new(), false),
         };
-        let retained = compatible_opening_prefix(db, &day, scope.as_ref(), &mut remaining)?;
+        let retained = capture_opening_prefix(
+            db, &day, scope.as_ref(), &mut remaining, capture_deadline, stop, quantum,
+        );
         return Ok(Some(Input {
             revision,
             key: key.to_owned(),
@@ -576,7 +579,9 @@ async fn capture_resumable(
             VecDeque::new()
         },
     ];
-    let retained = compatible_opening_prefix(db, &day, None, &mut remaining)?;
+    let retained = capture_opening_prefix(
+        db, &day, None, &mut remaining, capture_deadline, stop, quantum,
+    );
     Ok(Some(Input {
         revision,
         key: key.to_owned(),
@@ -600,6 +605,26 @@ async fn capture_resumable(
         day,
         remaining,
     }))
+}
+
+fn capture_opening_prefix(
+    db: &Connection,
+    day: &Day,
+    focus: Option<&super::focus::Scope>,
+    remaining: &mut usize,
+    deadline: Instant,
+    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    quantum: &super::Quantum,
+) -> Vec<(Entry, opening_pass::Member)> {
+    let now = Instant::now();
+    let limit = (now + OPENING_REFILL_BUDGET).min(deadline.checked_sub(ORDER_FINISH_BUDGET).unwrap_or(now));
+    if limit <= now {
+        return Vec::new();
+    }
+    quantum.limit_sql(db, limit, stop);
+    let prefix = compatible_opening_prefix(db, day, focus, remaining).unwrap_or_default();
+    quantum.limit_sql(db, deadline, stop);
+    prefix
 }
 
 /// Keep up to three exact members of an issued pass at the head of a refill.
