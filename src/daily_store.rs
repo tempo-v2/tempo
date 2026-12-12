@@ -2975,7 +2975,7 @@ mod tests {
                 (_, "daily_clock") => &["authoring", "singleton"],
                 (false, "opening_priority") => &["id", "target", "reply_epoch", "game_generation", "game_prefix", "game_line", "state"],
                 (true, "opening_priority") => &["id", "game_line", "state"],
-                (false, "opening_correction_route") => &["", "goal", "authoring", "replies"],
+                (false, "opening_correction_route") => &["", "goal", "authoring", "replies", "retry_after"],
                 (true, "opening_correction_route") => &["goal"],
                 (false, "opening_catalog_line" | "active_opening_position" | "active_opening_routes" |
                     "opening_catalog_head" | "opening_catalog_reply" | "openings" |
@@ -3276,11 +3276,19 @@ mod tests {
                 table_name,
                 column_name,
             } => {
-                if lane == Lane::OpeningCorrectionCount
-                    && table_name == "opening_catalog_reply"
-                    && matches!(column_name, "title" | "context")
-                {
-                    return !writer && event.accessor == Some("catalog_visible_cards");
+                if lane == Lane::OpeningCorrectionCount && !writer {
+                    // SQLite prepares every column in Catalog's visibility
+                    // views. Only allow that expansion through the exact
+                    // view chain, and permit only route facts at the surface.
+                    let visible = event.accessor == Some("catalog_visible_cards");
+                    match table_name {
+                        "catalog_visible_cards" => return event.accessor == Some("active_cards")
+                            && allowed_worker_read_columns(lane, writer, table_name).contains(&column_name),
+                        "opening_catalog_reply" if matches!(column_name, "title" | "context") => return visible,
+                        "cards" if matches!(column_name, "title" | "title_after_answer" | "context" |
+                            "played_move" | "source_game_id" | "source_ply" | "capture_order") => return visible,
+                        _ => {}
+                    }
                 }
                 if (lane, writer, table_name, column_name) == (Lane::AddNew, false, "opening_catalog_head", "study_label") {
                     // SQLite expands the reply epoch view's unused label.
@@ -8529,6 +8537,50 @@ mod tests {
                 "an exhausted Game scan with no checkpoint change must skip the writer");
         }
 
+        let deferred_fixture = directory.path().join("deferred-prefix.sqlite3");
+        db.execute("VACUUM INTO ?1", [deferred_fixture.to_str().context("disposable path")?])?;
+        let mut deferred = Database::init(&deferred_fixture)?;
+        let (deep, _) = game_openings::accept(&deferred, &card, epoch, &route)?;
+        let direct_line = catalog::save_opening(&deferred, &catalog::OpeningInput {
+            name: "Direct correction".into(),
+            color: "white".into(),
+            route: chess::parse_gap_pgn("1. d4 *")?.main,
+            start_at: 0,
+        }, None)?;
+        let direct_card: String = deferred.query_row(
+            "SELECT id FROM active_cards WHERE answers=json_array('d2d4')",
+            [], |row| row.get(0),
+        )?;
+        let direct_epoch = crate::opening_catalog::reply_epoch(&deferred, &direct_card)?.context("Direct reply")?;
+        game_openings::accept(&deferred, &direct_card, direct_epoch, &crate::opening_catalog::MissRoute {
+            line: direct_line,
+            root: route.root.clone(),
+            moves: vec!["d2d4".into()],
+        })?;
+        while !queue_store::seed_batch(&mut deferred)? {}
+        prepare_required_test_day(&mut deferred, now)?;
+        let original_pages = game_openings::PREFIX_TEST_PAGES.with(|limit| limit.replace(1));
+        let slow_first: Result<()> = (|| {
+            use game_openings::correction_count::{self, Availability};
+            for _ in 0..2 {
+                correction_count::prepare_test(&mut deferred)?;
+                assert_eq!(correction_count::read(&deferred, now)?.availability, Availability::Limited { at_least: 1 });
+            }
+            game_openings::prepare_test(&mut deferred, now)?;
+            let view = review::next_at(&mut deferred, Next { after: None, dataset: None }, now)?
+                .context("The ready correction after the deferred one")?;
+            assert_eq!(serde_json::to_value(view)?["opening"]["guide"], "d2d4");
+            Ok(())
+        })();
+        game_openings::PREFIX_TEST_PAGES.with(|limit| limit.set(original_pages));
+        slow_first?;
+        deferred.execute("UPDATE opening_correction_route SET retry_after=1 WHERE goal=?1", [deep])?;
+        game_openings::correction_count::prepare_test(&mut deferred)?;
+        assert_eq!(
+            game_openings::correction_count::read(&deferred, now)?.availability,
+            game_openings::correction_count::Availability::Exact { count: 2 },
+        );
+
         let current_card = card.clone();
         writer.foreground(move |connection| game_openings::accept(connection, &current_card, epoch, &route)).await?;
         let guard = WorkerSqlGuard::default();
@@ -8574,7 +8626,13 @@ mod tests {
 
         let unauthorized = Database::read(&path)?;
         install_worker_guard(&unauthorized, Lane::OpeningCorrectionCount, WorkerSqlGuard::default(), false);
-        assert!(unauthorized.prepare("SELECT title,context FROM opening_catalog_reply").is_err());
+        for query in [
+            "SELECT title,context FROM opening_catalog_reply",
+            "SELECT title,context,source_game_id FROM catalog_visible_cards",
+            "SELECT source_game_id FROM cards",
+        ] {
+            assert!(unauthorized.prepare(query).is_err(), "the correction worker cannot read display or Game metadata");
+        }
 
         db.flush_prepared_statement_cache();
         db.authorizer(Some(|event: AuthContext<'_>| match event.action {

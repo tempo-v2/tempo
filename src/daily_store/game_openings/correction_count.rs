@@ -1,6 +1,7 @@
 //! Queue's optional count of unfinished Game corrections in general Study.
-use super::{Goal, PAGE, Preparing, Quantum, catalog, chess, daily_reads, read_goal, resumable};
+use super::{Goal, PAGE, PrefixDeferred, Preparing, Quantum, catalog, chess, daily_reads, read_goal, resumable};
 use anyhow::{Result, ensure};
+use chrono::Utc;
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,8 @@ const BYTES: usize = 1024 * 1024;
 const WITNESS_BYTES: usize = 65536;
 const TURN: Duration = Duration::from_millis(500);
 const WRITE: Duration = Duration::from_millis(25);
+const RETRY_SECONDS: i64 = 60;
+const DEFERRED: &str = "null";
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -98,7 +101,10 @@ pub(crate) fn read(db: &Connection, now: i64) -> Result<Summary> {
             break;
         };
         remaining_bytes -= raw.len();
-        let replies: Vec<ReplyAddress> = serde_json::from_str(&raw)?;
+        let Some(replies): Option<Vec<ReplyAddress>> = serde_json::from_str(&raw)? else {
+            limited = true;
+            continue;
+        };
         let target = row.get_ref(1)?.as_str()?;
         ensure!(replies.last().is_some_and(|reply| reply.card == target) && replies.len() <= chess::MAX_PLIES / 2 + 1);
         let Some(left) = remaining_addresses.checked_sub(replies.len()) else {
@@ -152,12 +158,14 @@ pub(in crate::daily_store) struct Cursor {
     authoring: Option<i64>,
     after: i64,
     reclaim_after: i64,
+    retry_at: i64,
 }
 
 struct Page {
     cursor: Cursor,
     routes: Vec<(i64, Option<String>)>,
     reclaim: Vec<i64>,
+    now: i64,
 }
 
 impl Page {
@@ -187,12 +195,13 @@ impl Page {
             return Ok(false);
         }
         let mut put = db.prepare_cached(
-            "INSERT OR REPLACE INTO opening_correction_route(goal,authoring,replies)
-             SELECT ?1,?2,?3 WHERE EXISTS(
+            "INSERT OR REPLACE INTO opening_correction_route(goal,authoring,replies,retry_after)
+             SELECT ?1,?2,?3,?4 WHERE EXISTS(
                  SELECT 1 FROM opening_priority WHERE id=?1 AND game_line IS NOT NULL AND state='preparing')",
         )?;
         for (goal, replies) in &self.routes {
-            put.execute((goal, self.cursor.authoring, replies))?;
+            let retry_after = if replies.as_deref() == Some(DEFERRED) { self.now + RETRY_SECONDS } else { 0 };
+            put.execute((goal, self.cursor.authoring, replies, retry_after))?;
         }
         let mut delete = db.prepare_cached(
             "DELETE FROM opening_correction_route WHERE goal=?1 AND NOT EXISTS(
@@ -206,28 +215,40 @@ impl Page {
 }
 
 async fn capture(db: &Connection, mut cursor: Cursor, deadline: Instant, quantum: &Quantum) -> Result<Page> {
+    let now = Utc::now().timestamp();
     let revision = authoring(db)?;
     if cursor.authoring != Some(revision) {
         cursor.authoring = Some(revision);
         cursor.after = 0;
+        cursor.retry_at = now + RETRY_SECONDS;
     }
-    let mut page = Page { cursor, routes: Vec::new(), reclaim: Vec::new() };
+    let mut page = Page { cursor, routes: Vec::new(), reclaim: Vec::new(), now };
     page.capture_reclaim(db)?;
     let mut goals = db.prepare(
         "SELECT g.id,g.target,g.reply_epoch,g.game_generation,
                 CASE WHEN r.goal IS NULL THEN g.game_prefix END,r.goal IS NOT NULL
          FROM opening_priority g INDEXED BY opening_game_priority_sequence
-         LEFT JOIN opening_correction_route r ON r.goal=g.id AND r.authoring=?1
+         LEFT JOIN opening_correction_route r
+           ON r.goal=g.id AND r.authoring=?1 AND (r.retry_after=0 OR r.retry_after>?4)
          WHERE g.game_line IS NOT NULL AND g.state='preparing' AND g.id>?2
          ORDER BY g.id LIMIT ?3",
     )?;
-    let mut rows = goals.query((revision, cursor.after, PAGE))?;
+    let mut rows = goals.query((revision, cursor.after, PAGE, now))?;
     let mut remaining = BYTES;
+    let mut checked = 0;
     loop {
         quantum.checkpoint().await;
         let row = match rows.next() {
             Ok(Some(row)) => row,
-            Ok(None) => break,
+            Ok(None) => {
+                // Retry deferred proofs at the end of a traversal. New goals
+                // later in the index always get their turn before a restart.
+                if checked < PAGE && now >= cursor.retry_at {
+                    page.cursor.after = 0;
+                    page.cursor.retry_at = now + RETRY_SECONDS;
+                }
+                break;
+            }
             Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) => break,
             Err(error) => return Err(error.into()),
         };
@@ -235,6 +256,7 @@ async fn capture(db: &Connection, mut cursor: Cursor, deadline: Instant, quantum
             break;
         }
         let id = row.get(0)?;
+        checked += 1;
         if !row.get::<_, bool>(5)? {
             let facts = async {
                 let Some(goal) = read_goal(row, &mut remaining)? else {
@@ -245,6 +267,7 @@ async fn capture(db: &Connection, mut cursor: Cursor, deadline: Instant, quantum
             let replies = match facts.await {
                 Ok(replies) => replies,
                 Err(error) if error.is::<catalog::RouteUnavailable>() => None,
+                Err(error) if error.is::<PrefixDeferred>() => Some(DEFERRED.to_owned()),
                 Err(error) if resumable(&error) => break,
                 Err(error) => return Err(error),
             };

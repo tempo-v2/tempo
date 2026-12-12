@@ -276,7 +276,7 @@ async fn prepare(
                 }
                 Ok(Some(Offer::AfterLease(work))) => scan.waiting_work = Some(work),
                 Ok(None) => {}
-                Err(error) if error.is::<catalog::RouteUnavailable>() => {}
+                Err(error) if error.is::<catalog::RouteUnavailable>() || error.is::<PrefixDeferred>() => {}
                 Err(error) if resumable(&error) => {
                     scan.resume = Some(checked);
                     break;
@@ -322,13 +322,24 @@ async fn prepare(
             }
             Ok(Some((Offer::AfterLease(work), _))) => scan.waiting_work = Some(work),
             Ok(None) => {}
-            Err(error) if error.is::<catalog::RouteUnavailable>() => {}
+            Err(error) if error.is::<catalog::RouteUnavailable>() || error.is::<PrefixDeferred>() => {}
             Err(error) if resumable(&error) => scan.resume = Some(0),
             Err(error) => return Err(error),
         }
     }
     Ok(scan)
 }
+
+#[derive(Debug)]
+struct PrefixDeferred;
+
+impl std::fmt::Display for PrefixDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The exact opening prefix needs more preparation")
+    }
+}
+
+impl std::error::Error for PrefixDeferred {}
 
 pub(super) fn resumable(error: &anyhow::Error) -> bool {
     error.is::<Preparing>()
@@ -346,6 +357,7 @@ pub(super) fn pending(db: &Connection) -> Result<bool> {
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static PREFIX_TEST_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(16) };
     pub(crate) static EXPIRE_GOAL: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
 }
 
@@ -492,8 +504,25 @@ impl Goal {
         )? else {
             return Ok(None);
         };
-        let authorized = witness.resume(db, stopped).await?.ok_or(Preparing)?;
-        Ok(authorized.then_some(card))
+        // A prefix proof has its own slice so an expensive route cannot
+        // consume the entire Game turn or hide later routes.
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let pages = std::cell::Cell::new(0);
+        #[cfg(test)]
+        let page_limit = PREFIX_TEST_PAGES.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let page_limit = 16;
+        let proof = witness.resume(db, &async || {
+            let visited = pages.get();
+            pages.set(visited + 1);
+            visited >= page_limit || Instant::now() >= deadline || stopped().await
+        }).await;
+        match proof {
+            Ok(Some(authorized)) => Ok(authorized.then_some(card)),
+            Ok(None) => Err(PrefixDeferred.into()),
+            Err(error) if super::interrupted(&error) => Err(PrefixDeferred.into()),
+            Err(error) => Err(error),
+        }
     }
 
     async fn offer(
