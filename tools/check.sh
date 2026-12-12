@@ -107,6 +107,8 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two
     check_boundary game_pipeline::tests::sealed_fork_resumes_with_its_saved_revision
     check_boundary game_pipeline::tests::a_substituted_detector_uses_the_same_seal_and_material_intake
+    check_boundary capture_publication::simplest::tests::direct_capture_at_thirty_beats_the_higher_scored_fork
+    check_boundary capture_publication::simplest::tests::review_commits_before_study_pacing_and_is_independent_of_legacy_payloads
     check_boundary game_tactic_integration::imported_line_motifs_publish_and_issue_through_real_workers
     check_boundary capture_publication::line_qualification::tests::qualified_fork_replaces_only_the_current_motif_in_either_order
     check_boundary capture_publication::line_qualification::tests::line_finding_intake_preserves_distinct_revisions_and_exact_replay

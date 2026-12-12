@@ -80,6 +80,7 @@ async fn turn(
     pending: &mut Option<Message>,
 ) -> Result<Turn> {
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut offered_root = None;
     let (work, mut root, mut followups, mut next_fen) = match pending.as_ref() {
         Some(Message::Submit {
             work,
@@ -103,6 +104,9 @@ async fn turn(
             } else if admission.available_permits() == 0 {
                 return Ok(Turn::Idle);
             } else {
+                offered_root = reply["root"].as_str().map(str::to_owned);
+                ensure!(offered_root.is_some() || !matches!(work.kind, wire::FindingKind::Simple { .. }),
+                    "Missing restricted tactic root");
                 let fen = work.fen.clone();
                 (work, None, Vec::new(), Some(fen))
             }
@@ -118,9 +122,17 @@ async fn turn(
             let Ok(permit) = admission.try_acquire() else {
                 break Failure::Busy;
             };
-            let (depth, coverage) = match comparison.take() {
-                Some(moves) => (wire::FORK_COMPARISON_DEPTH, Coverage::Moves { moves }),
-                None => (work.depth, Coverage::All {}),
+            let (depth, coverage) = if let Some(movement) = offered_root.take() {
+                (work.depth, Coverage::Moves { moves: vec![movement] })
+            } else if let Some(moves) = comparison.take() {
+                (wire::FORK_COMPARISON_DEPTH, Coverage::Moves { moves })
+            } else {
+                let depth = if matches!(work.kind, wire::FindingKind::Simple { .. }) {
+                    wire::TACTIC_QUALIFICATION_DEPTH
+                } else {
+                    work.depth
+                };
+                (depth, Coverage::All {})
             };
             let search = evaluate_roots(engine, &fen, depth, coverage).await;
             drop(permit);
@@ -151,6 +163,10 @@ async fn turn(
             return Ok(Turn::Replay);
         };
         if matches!(reply, wire::SubmitReply::QueueDeferred) {
+            if matches!(work.kind, wire::FindingKind::Simple { .. }) {
+                *pending = None;
+                break Failure::Busy;
+            }
             return Ok(Turn::QueueDeferred);
         }
         *pending = None;

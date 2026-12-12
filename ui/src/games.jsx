@@ -10,6 +10,7 @@ import { More } from "./library.jsx";
 import { emptyArchive, observeGameArchive } from "./game_archive.js";
 import { decodeGameJobs } from "./game_job_status.js";
 import { ForkReview, forkLabel } from "./fork_review.jsx";
+import { MissedTactics } from "./missed_tactics.jsx";
 import { PositionEngineReview } from "./position_engine_review.jsx";
 import { PositionNote } from "./position_note.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
@@ -20,6 +21,7 @@ function jobLabel(job) {
   switch (job.operation) {
     case "compare_new": return "Compare repertoires";
     case "fork_new": return "Scan for forks";
+    case "simple_tactics_new": return "Scan for tactics";
     case "mate_new": return "Scan for mates";
     case "mate_audit": return "Review existing game puzzles";
     case "mate_backfill": return "Scan archive for mates";
@@ -69,8 +71,8 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const [context, setContext] = useState(null);
   const [contextRetry, setContextRetry] = useState(0);
   const dataset = context?.dataset;
-  const [fork, setFork] = useState(null);
-  const visibleGame = game && (mode === "games" ? !fork : dataset && fork?.dataset === dataset);
+  const [example, setExample] = useState(null);
+  const visibleGame = game && (mode === "games" ? !example : dataset && example?.dataset === dataset);
   const [{ ply, variation }, setReplayPosition] = useState({ ply: 0, variation: null });
   const [analysisIntent, setAnalysisIntent] = useState(null);
   const setPly = (ply) => {
@@ -97,7 +99,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const cancelReplay = useRef(null);
   const boardHeading = useRef(null);
   const forkReviewPanel = useRef(null);
-  const reviewingFork = Boolean(visibleGame && fork);
+  const reviewingFork = Boolean(visibleGame && example);
   useLayoutEffect(() => {
     if (reviewingFork) forkReviewPanel.current?.focus({ preventScroll: true });
   }, [game, reviewingFork]);
@@ -134,8 +136,15 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           throw new Error("The game replay reply was incomplete.");
         }
         const targetPly = Math.min(selection.ply ?? 0, result.route.moves.length);
+        if (selection.continuation) {
+          if (result.route.moves[targetPly] !== selection.played) {
+            throw new Error("The tactic no longer matches this game.");
+          }
+          const root = position(result.route, targetPly);
+          for (const movement of selection.continuation) play(root, movement);
+        }
         setGame(result);
-        setFork(selection.movement ? selection : null);
+        setExample(selection.movement ? selection : null);
         if (selection.movement && !desktop) {
           requestAnimationFrame(() => boardHeading.current?.scrollIntoView({ block: "start" }));
         }
@@ -199,7 +208,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     return () => cancelReplay.current?.();
   }, [jump]);
   useEffect(() => {
-    if (mode !== "forks" || viewingAnalysis) return;
+    if (mode === "games" || viewingAnalysis) return;
     return visibleRead(async signal => {
       try {
         const next = await readViewWithRetry("context", signal);
@@ -211,7 +220,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     }, 5000);
   }, [mode, contextRetry, viewingAnalysis]);
   useEffect(() => {
-    if (mode === "forks") clearReplay();
+    if (mode !== "games") clearReplay();
   }, [dataset]);
   function reviewPosition(target) {
     setAnalysisIntent(null);
@@ -222,9 +231,9 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     reviewPosition(target);
     setAnalysisIntent({ game, ply: target });
   }
-  function showVariation(kind, ply, movement) {
+  function showVariation(kind, ply, movement, continuation) {
     setAnalysisIntent(null);
-    setReplayPosition({ ply: ply + 1, variation: { kind, ply, movement } });
+    setReplayPosition({ ply: ply + 1, variation: { kind, ply, movement, continuation } });
     if (!desktop) boardHeading.current?.scrollIntoView({ block: "nearest" });
   }
   function draftOpening(at, destination, uncoveredReply) {
@@ -355,7 +364,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     cancelReplay.current?.();
     setReplayFailure(null);
     setGame(null);
-    setFork(null);
+    setExample(null);
     setReplayPosition({ ply: 0, variation: null });
   }
   function invalidateForkDataset() {
@@ -372,16 +381,21 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   }
   const scan = jobs.find(entry => entry.operation === "scan");
   const notePly = variation?.ply ?? ply;
-  const forkPly = fork?.ply;
-  const forkMove = fork?.movement;
+  const examplePly = example?.ply;
+  const exampleMove = example?.movement;
   const reviewRoute = useMemo(() => variation && game ? {
-    fen: game.route.fen, moves: [...game.route.moves.slice(0, variation.ply), variation.movement],
+    fen: game.route.fen, moves: [...game.route.moves.slice(0, variation.ply), ...(variation.continuation ?? [variation.movement])],
   } : game?.route, [variation, game]);
-  const forkSan = useMemo(() => forkMove && game
-    ? play(position(game.route, forkPly), forkMove).san : "", [forkMove, forkPly, game]);
-  const playedSan = useMemo(() => forkPly !== undefined && game
-    ? play(position(game.route, forkPly), game.route.moves[forkPly]).san : "", [forkPly, game]);
-  const showEngineReview = visibleGame && !fork && !variation && ply < game.route.moves.length;
+  const exampleSan = useMemo(() => exampleMove && game
+    ? play(position(game.route, examplePly), exampleMove).san : "", [exampleMove, examplePly, game]);
+  const playedSan = useMemo(() => examplePly !== undefined && game
+    ? play(position(game.route, examplePly), game.route.moves[examplePly]).san : "", [examplePly, game]);
+  const tacticLine = useMemo(() => {
+    if (!game || !example?.continuation) return null;
+    const board = position(game.route, example.ply);
+    return example.continuation.map(movement => play(board, movement).san).join(" ");
+  }, [example, game]);
+  const showEngineReview = visibleGame && !example && !variation && ply < game.route.moves.length;
   const requestedAnalysis = showEngineReview && analysisIntent?.game === game && analysisIntent.ply === ply
     ? analysisIntent : null;
   if (viewingAnalysis && visibleGame) return <AnalyzeLine
@@ -420,22 +434,22 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Game details">
         {desktop && visibleGame && <h2>{game.white} vs {game.black}</h2>}
-        {visibleGame && fork && <section aria-label="Review fork" tabIndex={-1} ref={forkReviewPanel}>
-          <h3>{forkLabel(fork.piece)}</h3>
-          <p>Verified fork move · {forkSan}</p>
+        {visibleGame && example && <section aria-label={example.motif ? "Review missed tactic" : "Review fork"} tabIndex={-1} ref={forkReviewPanel}>
+          <h3>{example.motif ?? forkLabel(example.piece)}</h3>
+          <p>{tacticLine ?? (`Verified fork move · ${exampleSan}`)}</p>
           <div className="controls">
-            <button onClick={() => reviewPosition(fork.ply)}>Before the fork</button>
-            <button aria-pressed={!variation && ply > fork.ply}
-              onClick={() => reviewPosition(fork.ply + 1)}>Played continuation · {playedSan}</button>
+            <button onClick={() => reviewPosition(example.ply)}>{example.motif ? "Before your move" : "Before the fork"}</button>
+            <button aria-pressed={!variation && ply > example.ply}
+              onClick={() => reviewPosition(example.ply + 1)}>Played continuation · {playedSan}</button>
             <button aria-pressed={Boolean(variation)} onClick={() =>
-              showVariation("fork", fork.ply, fork.movement)}>Correct fork · {forkSan}</button>
+              showVariation(example.motif ? "tactic" : "fork", example.ply, example.movement, example.continuation)}>{example.motif ? "Show tactic" : "Correct fork"} · {exampleSan}</button>
           </div>
         </section>}
         {visibleGame && <div ref={setControlsTarget} />}
-        {visibleGame && !fork && <BetterCaptures key={JSON.stringify([game.dataset, game.id])}
+        {visibleGame && !example && <BetterCaptures key={JSON.stringify([game.dataset, game.id])}
           game={game} variation={variation} onReview={reviewPosition}
           onShow={(ply, movement) => showVariation("capture", ply, movement)} onReset={closeCaptureVariation} />}
-        {visibleGame && !fork && !variation && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
+        {visibleGame && !example && !variation && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
           retained={repertoireChoice?.value} onSelect={confirmRepertoire} onAddLine={draftOpening} onAnalyze={analyzeMove} />}
         <h2>Game archive</h2>
         {replayFailure && <p className="error" role="alert">{replayFailure.message}{" "}
@@ -443,14 +457,17 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
         <div className="controls" aria-label="Archive motif">
           <button aria-pressed={mode === "games"} onClick={() => chooseArchive("games")}>All games</button>
           <button aria-pressed={mode === "forks"} onClick={() => chooseArchive("forks")}>Forks</button>
+          <button aria-pressed={mode === "missed"} onClick={() => chooseArchive("missed")}>Missed tactics</button>
           <button disabled={jobPending} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
         </div>
         {scan && <p role="status">{scan.status === "done" ? `Archive scan complete · ${scan.added} games scanned`
           : scan.status === "failed" ? "Archive scan failed. See Recent jobs."
           : "Scanning archive…"}</p>}
         {mode === "forks" && dataset && <ForkReview key={dataset} dataset={dataset}
-          selected={fork} open={openReplay} onFilter={clearReplay} onDatasetChanged={invalidateForkDataset} />}
-        {mode === "forks" && !dataset && (context?.error
+          selected={example} open={openReplay} onFilter={clearReplay} onDatasetChanged={invalidateForkDataset} />}
+        {mode === "missed" && dataset && <MissedTactics key={dataset} dataset={dataset}
+          selected={example} open={openReplay} onDatasetChanged={invalidateForkDataset} />}
+        {mode !== "games" && !dataset && (context?.error
           ? <p role="alert">{context.error}{" "}<button onClick={() => {
             setContext(null); setContextRetry(n => n + 1);
           }}>Retry</button></p>
@@ -469,7 +486,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
                     setReplayFailure(null);
                     setAnalysisIntent(null);
                     setGame(row);
-                    setFork(null);
+                    setExample(null);
                     setReplayPosition({ ply: 0, variation: null });
                     if (!desktop) window.scrollTo(0, 0);
                   }}>{gameLabel(row)}</button>,

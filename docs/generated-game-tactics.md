@@ -1,55 +1,79 @@
 # Generated game tactics
 
-Games supplies the canonical archived mainline and learner side. The Runner
-admits independent jobs from the build-time registry for captures, forks,
-short mates, skewers, pins and discoveries. Every program receives the same
-bounded legal learner decisions, deadline and observation sink. Chess owns the
-legal candidates and proofs. Each observation carries its exact archived
-position and played move. The Runner owns versions, seals, checkpoints and
-retry. The Tactics intake receives addressed evidence and owns qualification
-and publication. Capture findings retain their identities. The fork detector visits
-knights, rooks, pawns, bishops, queens and kings in that order. It tests legal
-roots where the moved piece threatens two occupied enemy squares and at least
-one threat is new. Direct checks can supply one threat. Every legal reply
-must allow the same piece a profitable capture of a remaining target in the
-pair, even after an immediate legal recapture. The exchange from the
-original position must also gain material. Promotions use the resulting
-piece. Castling and longer combinations fall outside direct-fork detection.
+Games → Missed tactics lists confirmed misses from imported games. Select a
+finding to open the replay before your move. The played continuation and
+proved tactic use the same replay controls. Scan archive submits an explicit
+background scan of older games. The archive job reports detector progress.
+Stockfish qualification continues independently after a detector records candidates.
 
-The Runner seals one game of up to 1,024 plies per preparation turn under the
-60-second deadline and 32 MiB output limit. It applies at most 40 material
-findings or four mate observations and 128 trigger-inclusive rows per turn.
-A new explicit archive scan saves up to 16 detector revisions when accepted.
-Its first turn installs those lanes under the frozen ordinal cutoff. Imports
-enqueue scans through the existing Games intake. Schema 90 preserves the
-predecessor lane set for already accepted scans. Older games get the new
-detectors through a newly accepted explicit archive scan.
-Existing scan jobs keep their exact detector revisions and checkpoints. A
-sealed result is validated against its recorded revision. The current
-default is used only when admitting new work. A failed unsealed turn releases
-its production lease after physical reclamation. A failed complete seal is
-parked at its original payload and byte offset. One 32 MiB producer and at
-most one parked 32 MiB seal per registered tactic family are allowed. The
-256 MiB active Games staging pool and the separate 192 MiB parking pool
-permit up to 448 MiB in total for new admissions. A parked seal delays
-new production for its own family and leaves other families eligible.
-Explicit Retry applies the retained bytes. Revisions of the pin, skewer and
-discovery detectors retain separate findings at the same occurrence. Exact
-re-delivery preserves the original verdict. Retained repertoire comparisons
-use the saved codec and offset. Revision 1 applies mismatch facts. Revision
-2 also updates Drill prefix counts and records the original report version.
-The displayed result is current only if its comparator and authored basis
-match the current ones.
+## Qualification
 
-Qualification pulls one indexed ready head per finding lane, including a
-shared lane for the three new families. It selects by
-retry timestamp, game and ply, and resolves ties in favor of captures.
-The private worker continues to supply one depth-10 evaluation of all legal
-roots with its existing physical slot, deadline and message bounds. Work
-tokens bind the dataset, occurrence, finding version, policy, and sealed facts.
-The original capture tokens retain their representation. The finite same-piece recheck uses a separate address. Qualification records
-the same verdict on exact replay. Failed engine work retries independently.
-Study receives only published catalog exercises and their issued answers.
+Chess receives one legal learner decision and supplies legal candidate moves
+and connected material proofs. The runner accepts one versioned candidate set
+per game and ply, with safe captures, forks, pins, skewers, discovered attacks
+and discovered checks. The existing short-mate scan owns mate publication.
+A proved short mate, or a winning mate score, suppresses a material verdict.
+
+The worker scores one legal root per turn at depth 14, with one engine slot
+and the existing five-second engine deadline. The private handoff retains its
+64 KiB frame and its two-second server deadline. Each accepted turn advances
+an addressed SQLite cursor by one root. Ready fresh games and partially scored
+positions receive bounded priority over untouched archive work. The handoff uses the dataset,
+game, ply, position, played move, detector revision, score cursor and engine
+generation. An exact retry has zero new effects. A change of engine identity
+starts a new score generation. Partial, failed and outdated results cannot
+confirm a finding. Scores are from independently restricted searches at the
+same depth and can differ from one MultiPV search.
+
+The best score is the maximum across the complete legal root set from the
+learner's perspective. If the played move is within 30 CP of the best, there
+is no miss. Among proved moves within 30 CP, a safe immediate capture wins.
+Other motifs rank by the longest shortest conversion among legal defenses,
+then engine score and canonical move order. The optional teaching continuation
+may require separate fork payoff evidence. Accepted follow-up scores are saved
+before paced publication so a deferred Study offer does not rerun the engine. Games receives the accepted finding
+before that work or Queue pacing can affect Study publication.
+
+Study uses the existing unique-root rule and the same-piece decisive capture
+exception. One occurrence owns one material lesson version. Publication
+preserves prior issued versions, receipts and Learning, and uses the existing
+90-day eligibility window. Games browsing reads only dataset identity,
+addressed archive headers and saved display facts. It admits one physical read
+with the usual optional-read deadline and steps budget, with 25 findings per page.
+The list reloads only while mounted and visible, and closes obsolete requests
+on a dataset, view or page change.
+
+## Scans and retained work
+
+Games supplies one learner decision from the canonical archive. The Runner
+admits a shared material scan and a separate short-mate scan through the
+build-time registry. Each program receives the same bounded legal decisions,
+deadline and observation sink. A scan turn seals one game of up to 1,024 plies
+under the 60-second deadline and 32 MiB output limit. Apply processes at most
+40 material or four mate observations and 128 trigger-inclusive writes.
+
+An explicit archive scan saves up to 16 detector revisions at acceptance.
+Its first turn installs the saved lanes at the frozen archive cutoff. New
+imports register the current lanes. Schema 92 preserves already accepted
+detector versions, seals and byte offsets. Previously accepted independent
+capture, fork, pin, skewer and discovery jobs settle the evidence they accepted.
+When the shared verdict already owns the occurrence, a predecessor receipt
+cannot overwrite its effects. Migration queues no new archive scan.
+
+A failed unsealed turn releases its production lease after physical reclaim.
+A failed complete seal parks its original bytes and offset. The 256 MiB active
+Games staging pool and the separate 192 MiB parking pool remain bounded.
+Each family can park one 32 MiB seal. A parked seal delays new production for
+that family. Other families keep running. Explicit Retry applies the saved
+bytes. Retained repertoire comparisons use their saved codec and offset.
+Revision 1 applies mismatch facts. Revision 2 also updates Drill prefix
+counts and records the original report version. The displayed comparison is
+current while both the comparator and authored basis match.
+
+Retained material jobs keep their original depth-10 qualification, comparison
+frames and exact receipts. When a retained job changes published content or
+availability, it still uses the existing Queue offer interval. A retained
+submission can replay its accepted result without consulting Queue.
 
 ## Pins, skewers and discoveries
 
@@ -60,61 +84,26 @@ and skewers, a legal front-piece escape must expose a proved rear capture.
 A discovery requires an actual vacated ray from an unmoved bishop, rook or
 queen. A king on that opened ray makes it a discovered check. The check can
 preserve a capture by preventing a defender from blocking the ray, moving
-the threatened piece, or capturing the attacker. The played move and all
-legal alternatives compete in the same qualification frame.
+the threatened piece, or capturing the attacker. The candidate must explain the material gain.
 
-Publish a missed unique best root only when the motif explains the payoff
-against every legal defense within the existing material horizon. A later
-motif conversion must itself gain material after counterplay. An earlier
-capture can contribute to the full line's gain. A capture that exploits a
-pin or discovered check must retain more material because the claimed
-constraint prevents a legal recapture. If an
-immediate clean capture could take the same material, compare it and the
-candidate in the same depth-14 frame and prefer the capture within 30
-centipawns. Ambiguous, played and unproved results retain their Games
-finding. Incomplete or expired evidence follows the existing retry rules.
+A later motif conversion must itself gain material after counterplay. A
+capture that exploits a pin or discovered check must retain more material
+because the constraint prevents a legal recapture. If that causal proof
+explains the safety of the selected immediate capture, Game Review names the
+pin or discovery.
 
-New motif claims rank below short mates, hanging pieces and forks at the
-same occurrence. Among qualified new motifs use the shortest proved route
-and UCI order for ties. Identical routes prefer skewer, pin, discovered
-check, then discovered attack. A preferred published result revises
-the same card through an immutable content version. The active attempt,
-accepted grade and receipts retain their original versions. The normal
-game backlog applies its existing recency and allowance rules. The
-optional post-answer comparison stores explicit verified arrow origins
-and destinations with that version.
-
-Tactics publishes at most one exercise per game and ply. Fork discovery
-can replace a current lower-priority motif claim and preserves other occupied
-occurrences, including retired cards. Capture qualification can revise material content, and a proved short mate
-can replace either material lesson at that occurrence. Study issues a fork
-exercise only when the saved evaluation and Chess verification produce a
-connected material-winning route against every legal defense. A connected
-material-winning capture may also deliver mate. A fresh finding publishes no
-Study exercise if the learner already played a supported solution or the proof
-completed without a payoff. Games retains the verified finding in either
-case. Publication and the verdict commit together through the application
-writer. Study presents a qualified fork with its uniquely best first move and one connected payoff route.
-Chess proves the payoff against every legal defense and preserves certified
-finishes for the shown defense. The SAN solution and payoff feedback appear
-after the terminal result. Blind exercises keep the payoff and its category
-concealed.
-
-Material submissions that change published content or its Study availability
-use the same Queue offer interval as automatic mate publication. Catalog
-determines the actual change inside the same writer transaction. An equally
-or lower ranked lesson can settle its evidence while the order is preparing.
-A deferred submission records no verdict, failure or retry delay. The worker
-retries the same evidence after 250 ms. Busy or lost deliveries keep the
-ordinary exact retry interval. An existing committed verdict can replay
-without consulting Queue or taking a write lock.
+A direct fork requires two legal threats, at least one of them new. Each
+legal defense must leave a profitable connected capture of a threatened
+piece, including immediate counterplay. A direct check can supply one
+threat. Promotions use the resulting piece. Castling and longer combinations
+fall outside direct-fork detection.
 
 ## One missed-capture lesson
 
 A missed-capture card teaches one material gain. When the best root is a clean
 detector capture, it can share the lesson with other clean ways to take the
 same piece. Each accepted move must score at least +300 centipawns for the
-mover in the complete depth-10 frame. The group must include all moves within
+mover in the complete depth-14 frame. Retained capture jobs use their saved depth-10 policy. The group must include all moves within
 30 centipawns of the best move, and the move played in the game must miss the
 group. A proved learner mate still takes precedence. The ordinary unique-best
 rule governs cases outside this exception.
@@ -145,9 +134,7 @@ another game can supply the M1 inside an M2 from a different game.
 Study receives one versioned line per shortest root and a general checkmate
 finish rule. The displayed defense is deterministic. Every legal mate at
 the final step succeeds. A shorter proved mate or any learner mate in the
-complete Stockfish material evidence takes precedence over hanging pieces
-and forks. When a qualified material root fits both motifs, hanging piece
-takes precedence. Publication changes the current Catalog content within
+complete Stockfish material evidence takes precedence over material motifs. Publication changes the current Catalog content within
 the addressed occurrence and leaves issued versions and scheduling intact.
 
 Schema 63 temporarily holds retained game-derived cards and schedules a
@@ -158,7 +145,7 @@ also fits a hanging capture and the Capture scan has yet to reach it, the
 audit submits that archived decision through the normal Capture intake.
 Capture acceptance settles the same audit with its saved verdict. This
 retained-card audit can use the accepted fork scores if the capture verdict
-does not qualify a hanging capture. Fresh hanging captures require qualifying
+does not qualify a hanging capture. Capture eligibility for this predecessor audit requires qualifying
 Capture evidence. A saved learner mate still takes precedence. Game-tactic detector
 lanes use the existing runner. Mate preparation uses one game, 60 seconds,
 1,024 plies and 32 MiB. Apply takes at most four findings and 128
@@ -180,9 +167,9 @@ Games jobs can still run, and empty scan turns advance without this check.
 ## Review a missed tactic in Study
 
 The publisher saves one addressed immutable feedback record with the catalog
-publication. It contains the legal root scores from the original depth-10
-evaluation, the move played in the game, and the verified target pair for a
-fork. The published position, preferred move and issued answer version identify a same-piece capture comparison. Earlier singleton captures retain their original feedback address. An issued full-line version identifies the fork solution and targets.
+publication. It contains the legal root scores from the accepted depth-14
+evaluation, or recorded depth-10 predecessor evidence, plus the played move
+and the verified targets or arrows. The published position, preferred move and issued answer version identify a same-piece capture comparison. Earlier singleton captures retain their original feedback address. An issued full-line version identifies the fork solution and targets.
 
 The browser may request `GET /api/study/tactic-feedback/{attempt}?dataset=…`
 for a visible, settled `Again` at the first decision. It keys the result by
@@ -255,8 +242,8 @@ best move or with the same forced-mate winner makes the finding ambiguous.
 An immediate capture has the same standing as every other legal move. If a
 unique best root is a capture outside the proposed forks and differs from
 the played move, qualification owns a separate replay fact. The writer
-stores that fact with the addressed fork verdict. Study capture eligibility
-still uses the capture lane's own qualification and publication.
+stores that fact with the addressed review. Study capture eligibility uses
+the selected material verdict and the capture answer rules.
 
 Schema 51 recovers these facts under the stopped migration lock from
 retained completed fork verdicts. The same position identity, played-move,

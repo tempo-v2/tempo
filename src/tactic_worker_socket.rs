@@ -302,10 +302,21 @@ fn apply_submission(
     deadline: Instant,
     pacing: &Mutex<PublicationPacing>,
 ) -> Result<String> {
+    apply_with_pacing(db, deadline, pacing, |tx, permit| {
+        capture_publication::publish(tx, work, evidence, prepared, permit)
+    })
+}
+
+fn apply_with_pacing(
+    db: &mut rusqlite::Connection,
+    deadline: Instant,
+    pacing: &Mutex<PublicationPacing>,
+    apply: impl Fn(&rusqlite::Transaction<'_>, PublicationPermit) -> Result<String>,
+) -> Result<String> {
     bounded_transaction(db, deadline, |tx| {
         let before = tx.total_changes();
         tx.execute_batch("SAVEPOINT tactic_pacing")?;
-        let outcome = match capture_publication::publish(tx, work, evidence, prepared, PublicationPermit::Probe) {
+        let outcome = match apply(tx, PublicationPermit::Probe) {
             Ok(outcome) => {
                 tx.execute_batch("RELEASE tactic_pacing")?;
                 Ok(outcome)
@@ -319,7 +330,7 @@ fn apply_submission(
                 ensure!(Instant::now() < deadline, Unavailable);
                 let ready = queue_store::maintenance_order(tx, chrono::Utc::now().timestamp())?;
                 ensure!(pacing.lock().unwrap().admit(Instant::now(), ready), QueueDeferred);
-                capture_publication::publish(tx, work, evidence, prepared, PublicationPermit::Granted)
+                apply(tx, PublicationPermit::Granted)
             }
             Err(error) => Err(error),
         }?;
@@ -330,6 +341,42 @@ fn apply_submission(
         );
         Ok(outcome)
     })
+}
+
+fn submit_simple(
+    work: Work, evidence: &Evidence, followups: &[wire::ScoredPosition], database: &Path,
+    writer: &Writer, pacing: Arc<Mutex<PublicationPacing>>, now: i64, deadline: Instant,
+) -> Result<Value> {
+    use capture_publication::simplest::{self, Prepared};
+    let preparation = (|| {
+        let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
+        db.progress_handler(100, Some(move || Instant::now() >= deadline));
+        let snapshot = db.unchecked_transaction()?;
+        simplest::prepare(&snapshot, &work, evidence, followups, deadline)
+    })();
+    let prepared = match preparation {
+        Ok(Prepared::Replay(outcome)) => return committed_submit(outcome),
+        Ok(Prepared::NeedPosition(fen)) => {
+            return Ok(serde_json::to_value(wire::SubmitReply::NeedPosition { fen })?);
+        }
+        Ok(prepared) => prepared,
+        Err(error) => return uncommitted_submit(error, deadline),
+    };
+    let admission = writer.submit_before(true, deadline, None, move |db| {
+        apply_with_pacing(db, deadline, &pacing, |tx, permit| {
+            simplest::apply(tx, &work, &prepared, permit, now)
+        })
+    })?;
+    let outcome = match tokio::runtime::Handle::current().block_on(admission.wait()) {
+        Err(error) if error.is::<QueueDeferred>() => {
+            return Ok(serde_json::to_value(wire::SubmitReply::QueueDeferred)?);
+        }
+        Err(error) if error.is::<BeforeCommitRollback>() || error.is::<capture_publication::StaleWork>() => {
+            return uncommitted_submit(error, deadline);
+        }
+        result => result?,
+    };
+    committed_submit(outcome)
 }
 
 fn dispatch(
@@ -388,6 +435,9 @@ fn dispatch(
             let Ok(evidence) = serde_json::from_value(evidence) else {
                 return Ok(serde_json::to_value(wire::SubmitReply::InvalidEvidence)?);
             };
+            if matches!(work.kind, wire::FindingKind::Simple { .. }) {
+                return submit_simple(work, &evidence, &followups, database, writer, pacing, now, deadline);
+            }
             let preparation = (|| {
                 let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
                 db.progress_handler(100, Some(move || Instant::now() >= deadline));
@@ -429,6 +479,11 @@ fn dispatch(
         }
         Request::Retry { work, error } => {
             let admission = writer.submit_before(true, deadline, None, move |db| {
+                if matches!(work.kind, wire::FindingKind::Simple { .. }) {
+                    return bounded_transaction(db, deadline, |tx| {
+                        capture_publication::simplest::retry(tx, &work, error, now)
+                    });
+                }
                 capture_publication::retry(db, &work, error, now, deadline)
             })?;
             tokio::runtime::Handle::current().block_on(admission.wait())?;
@@ -453,7 +508,7 @@ mod tests {
 
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("game-line.sqlite3");
-        let mut db = Database::init(&path)?;
+        let mut db = Database::predecessor(&path, crate::db::TACTIC_DETECTOR_SCHEMA)?;
         let fen = "4k3/8/8/4n3/8/8/8/R6K w - - 0 1";
         let pgn = format!(
             "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Ra2 1/2-1/2"

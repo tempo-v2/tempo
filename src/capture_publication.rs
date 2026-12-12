@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 #[path = "capture_answer_recheck.rs"]
 mod answer_recheck;
 mod line_qualification;
+pub(crate) mod simplest;
 pub(crate) use line_qualification::record as record_line;
 
 #[derive(Debug)]
@@ -83,7 +84,7 @@ fn table(kind: FindingKind) -> &'static str {
     match kind {
         FindingKind::Capture => "capture_qualification",
         FindingKind::Fork => "fork_findings",
-        FindingKind::Line(_) => unreachable!("Line findings have their own address"),
+        FindingKind::Simple { .. } | FindingKind::Line(_) => unreachable!("Line findings have their own address"),
     }
 }
 
@@ -116,7 +117,7 @@ fn candidate_at(
         FindingKind::Fork =>
             "SELECT detector_version,1,fen,position_id,played_move,roots,outcome
              FROM fork_findings WHERE game_id=?1 AND ply=?2",
-        FindingKind::Line(_) => unreachable!(),
+        FindingKind::Simple { .. } | FindingKind::Line(_) => unreachable!(),
     };
     let row = db
         .query_row(sql, params![game, ply], |r| {
@@ -193,7 +194,7 @@ fn candidate_at(
             }
             (chess::id(&identity), roots, forks)
         }
-        FindingKind::Line(_) => unreachable!(),
+        FindingKind::Simple { .. } | FindingKind::Line(_) => unreachable!(),
     };
     Ok(Some(Candidate {
         work: Work {
@@ -227,7 +228,7 @@ pub fn next(db: &Connection, now: i64) -> Result<Option<Work>> {
 
 pub(crate) fn worker_offer(db: &Connection, now: i64) -> Result<Value> {
     let Some(candidate) = next_candidate(db, now)? else {
-        return Ok(json!({"status":"ok", "work":null}));
+        return simplest::offer(db, now);
     };
     let evidence = answer_recheck::saved_evidence(db, &candidate)?;
     let mut reply = json!({"status":"ok", "work":candidate.work});
@@ -484,6 +485,11 @@ pub(crate) fn prepare_submission(
     let candidate = addressed(db, work)?;
     if let Some(outcome) = candidate.result {
         return Ok(Some(PreparedMaterial::Committed(outcome)));
+    }
+    if simplest::owns_publication(db, &work.game, work.ply)? {
+        let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
+        tactic_qualification::qualify(&board, &candidate.roots, evidence).map_err(InvalidEvidence)?;
+        return Ok(None);
     }
     if candidate.capture_answer_recheck {
         ensure!(
@@ -849,6 +855,10 @@ pub(crate) fn publish(
     if let Some(result) = candidate.result {
         return Ok(result);
     }
+    if simplest::owns_publication(tx, &work.game, work.ply)? {
+        settle_replaced_material(tx, &candidate, evidence)?;
+        return Ok("kept".to_owned());
+    }
     if candidate.capture_answer_recheck {
         let Some(PreparedMaterial::CaptureAnswerRecheck(decision)) = prepared else {
             return Err(StaleWork.into());
@@ -879,6 +889,7 @@ pub(crate) fn publish(
                     fork_reports_mate(tx, &work.game, work.ply)? || opposite_reports_mate(FindingKind::Fork)?
                 }
                 FindingKind::Fork => opposite_reports_mate(FindingKind::Capture)?,
+                FindingKind::Simple { .. } => unreachable!("separate simple tactic submission"),
                 FindingKind::Line(_) => fork_reports_mate(tx, &work.game, work.ply)?
                     || opposite_reports_mate(FindingKind::Capture)?
                     || opposite_reports_mate(FindingKind::Fork)?,
@@ -954,6 +965,7 @@ pub(crate) fn publish(
                 },
                 false,
             ),
+            FindingKind::Simple { .. } => unreachable!("separate simple tactic submission"),
             FindingKind::Capture => {
                 let result = apply_capture(tx, work, &candidate, decision, capture_answers)?;
                 if let Some(answers) = capture_answers {
@@ -1007,13 +1019,15 @@ pub(crate) fn publish(
                 learner_mate
             ],
         )?;
-        if let Some(movement) = verified_move {
-            let root = candidate.forks.iter().find(|root| root.movement == movement)
-                .context("Verified fork does not identify a detector root")?;
-            games::publish_fork_review(tx, &work.game, work.ply, root.piece, movement)?;
-        }
-        if let Some(movement) = better_capture(&board, &candidate.played, decision)? {
-            games::publish_better_capture(tx, &work.game, work.ply, movement)?;
+        if !simplest::owns_review(tx, &work.game, work.ply)? {
+            if let Some(movement) = verified_move {
+                let root = candidate.forks.iter().find(|root| root.movement == movement)
+                    .context("Verified fork does not identify a detector root")?;
+                games::publish_fork_review(tx, &work.game, work.ply, root.piece, movement)?;
+            }
+            if let Some(movement) = better_capture(&board, &candidate.played, decision)? {
+                games::publish_better_capture(tx, &work.game, work.ply, movement)?;
+            }
         }
     }
     ensure!(
@@ -1021,6 +1035,25 @@ pub(crate) fn publish(
         "Tactic qualification exceeds its transaction row budget"
     );
     Ok(outcome.to_owned())
+}
+
+fn settle_replaced_material(tx: &Transaction<'_>, candidate: &Candidate, evidence: &Evidence) -> Result<()> {
+    let work = &candidate.work;
+    if let FindingKind::Line(id) = work.kind {
+        return line_qualification::settle(tx, id, "kept", &serde_json::to_string(evidence)?, None, false);
+    }
+    let table = if candidate.capture_answer_recheck {
+        "capture_answer_recheck"
+    } else if candidate.recheck {
+        "fork_payoff_recheck"
+    } else {
+        table(work.kind)
+    };
+    tx.execute(
+        &format!("UPDATE {table} SET outcome='kept',last_error=NULL WHERE game_id=?1 AND ply=?2 AND outcome IS NULL"),
+        params![work.game, work.ply],
+    )?;
+    Ok(())
 }
 
 fn apply_line_lesson(
@@ -1360,7 +1393,7 @@ fn saved_frame(db: &Connection, finding: &Candidate) -> Result<Option<Evidence>>
             "SELECT evidence FROM fork_findings WHERE game_id=?1 AND ply=?2
              AND outcome IS NOT NULL AND octet_length(evidence)<=65536"
         }
-        FindingKind::Line(_) => return Ok(None),
+        FindingKind::Line(_) | FindingKind::Simple { .. } => return Ok(None),
     };
     let Some(encoded) = db
         .query_row(sql, params![finding.work.game, finding.work.ply], |row| {

@@ -1165,7 +1165,7 @@ mod tests {
             })?;
             assert_eq!(next.id, fresh);
             run(&read, &writer, &feed, &staging, &next, deadline(), &mut pacing)?;
-            let expected = prior.into_iter().chain([("skewer_all", 1), ("pin_all", 1), ("discovery_all", 1)])
+            let expected = [("compare_all", 2), ("mate_all", 1), ("simple_tactics_all", 1)].into_iter()
                 .map(|(operation, version)| (operation.to_owned(), version)).collect::<Vec<_>>();
             assert_eq!(lanes(fresh)?, expected);
             Ok(())
@@ -1183,7 +1183,7 @@ mod tests {
         for (first, second, sealed) in [(material, opening, true), (opening, material, false)] {
             let directory = tempfile::tempdir()?;
             let database = directory.path().join("rotation.sqlite3");
-            let mut db = crate::Database::init(&database)?;
+            let mut db = crate::Database::predecessor(&database, crate::db::TACTIC_DETECTOR_SCHEMA)?;
             for pgn in [first, second] {
                 let game = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
                 assert!(matches!(games::accept_game(&db, &game)?, games::Acceptance::Added(_)));

@@ -72,7 +72,7 @@ backup to preview catalog impact. `watch` waits for new work and for deferred
 retries, making it suitable for a separately managed LaunchAgent. One worker
 per database owns one slot for generated tactics and optional analysis and a
 reserved slot for authored puzzle verification. If the companion is stopped,
-Games import and Study continue and new capture candidates remain pending.
+Games import and Study continue and new material candidates remain pending.
 
 The owner-only `engine` and `verify` sockets each permit two concurrent
 handshakes or requests and one physical engine admission. The verification
@@ -90,8 +90,10 @@ opposite-turn positions with one principal variation at depth 10. It clears the
 search state between positions and returns the two best roots and their
 White-relative scores. Both searches share the original five-second deadline.
 
-Tempo compares every legal root at depth 10. The best move must be a detector
-candidate and have no equivalent alternative within 30 centipawns, inclusive.
-Moves preserving the same forced mate count as equivalent across mate distances.
-Existing capture cards remain available until checked. Rejected cards leave the
-active catalog and queue while their saved reviews remain available for replay.
+Tempo verifies new material findings with one depth-14 search per legal
+root. The server saves completed roots before offering more work. Each
+search runs on the admitted slot under its five-second deadline. A game
+review finding requires complete evidence and a proved tactic within 30 CP
+of the best root. Graded publication still uses the unique-answer rule and
+the same-piece capture exception. Retained worker addresses keep their
+original depth-10 rules and saved receipts.

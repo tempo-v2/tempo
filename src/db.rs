@@ -24,8 +24,9 @@ const PRIORITY_GAP_SCHEMA: i32 = 87;
 const COMBINED_COVERAGE_SCHEMA: i32 = 88;
 pub(crate) const PREPARED_OPENING_SCHEMA: i32 = 89;
 pub(crate) const TACTIC_DETECTOR_SCHEMA: i32 = 90;
-const OPENING_CORRECTION_SCHEMA: i32 = 91;
-pub(crate) const SCHEMA: i32 = OPENING_CORRECTION_SCHEMA;
+pub(crate) const OPENING_CORRECTION_SCHEMA: i32 = 91;
+pub(crate) const SIMPLE_GAME_TACTICS_SCHEMA: i32 = 92;
+pub(crate) const SCHEMA: i32 = SIMPLE_GAME_TACTICS_SCHEMA;
 const OPENING_CORRECTION_COUNT: &str = include_str!("opening_correction_count.sql");
 const PREPARED_OPENING_CONTENT: &str = include_str!("prepared_opening_content.sql");
 const COMBINED_COVERAGE: &str = include_str!("combined_coverage.sql");
@@ -591,6 +592,9 @@ impl Database {
         if version >= OPENING_CORRECTION_SCHEMA {
             db.execute_batch(OPENING_CORRECTION_COUNT)?;
         }
+        if version >= SIMPLE_GAME_TACTICS_SCHEMA {
+            install_simple_game_tactics(&db)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -608,11 +612,12 @@ impl Database {
             version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if matches!(version, PREPARED_OPENING_SCHEMA | TACTIC_DETECTOR_SCHEMA) {
+        if matches!(version, PREPARED_OPENING_SCHEMA | TACTIC_DETECTOR_SCHEMA | OPENING_CORRECTION_SCHEMA) {
             // Preserve the prepared order and the issued Study activity.
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             install_tactic_detectors(&tx)?;
             tx.execute_batch(OPENING_CORRECTION_COUNT)?;
+            install_simple_game_tactics(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -627,6 +632,7 @@ impl Database {
             upgrade_prepared_opening_content(&tx)?;
             install_tactic_detectors(&tx)?;
             tx.execute_batch(OPENING_CORRECTION_COUNT)?;
+            install_simple_game_tactics(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -665,6 +671,7 @@ impl Database {
                 upgrade_prepared_opening_content(&tx)?;
                 install_tactic_detectors(&tx)?;
                 tx.execute_batch(OPENING_CORRECTION_COUNT)?;
+                install_simple_game_tactics(&tx)?;
                 if matches!(version, GAME_PAYLOAD_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
                     tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
                 }
@@ -933,6 +940,7 @@ impl Database {
             upgrade_prepared_opening_content(&tx)?;
             install_tactic_detectors(&tx)?;
             tx.execute_batch(OPENING_CORRECTION_COUNT)?;
+            install_simple_game_tactics(&tx)?;
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
@@ -1062,6 +1070,7 @@ impl Database {
         upgrade_prepared_opening_content(&tx)?;
         install_tactic_detectors(&tx)?;
         tx.execute_batch(OPENING_CORRECTION_COUNT)?;
+        install_simple_game_tactics(&tx)?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
@@ -1082,6 +1091,17 @@ impl Database {
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
         Ok(())
     }
+}
+
+fn install_simple_game_tactics(db: &Connection) -> Result<()> {
+    let installed = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='simple_game_tactic_work')",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    if !installed {
+        db.execute_batch(include_str!("simple_game_tactics.sql"))?;
+    }
+    Ok(())
 }
 
 fn install_tactic_detectors(db: &Connection) -> Result<()> {

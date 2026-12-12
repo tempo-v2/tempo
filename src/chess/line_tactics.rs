@@ -137,11 +137,11 @@ pub(crate) fn prove(board: &Chess, root: &Root, deadline: Instant) -> Result<Opt
         };
         if selected.as_ref().is_none_or(|previous| {
             (
-                proof.payoff.movements.len(),
+                proof.payoff.forced_plies,
                 &proof.payoff.movements,
                 proof.arrow,
             ) < (
-                previous.payoff.movements.len(),
+                previous.payoff.forced_plies,
                 &previous.payoff.movements,
                 previous.arrow,
             )
@@ -576,6 +576,7 @@ fn payoff_through(
     deadline: Instant,
 ) -> Result<Option<(forks::Payoff, Bitboard)>> {
     let mut hardest: Option<forks::Payoff> = None;
+    let mut forced_plies = 0;
     let mut clean = true;
     let mut witnessed = matches!(required, RequiredReply::Any);
     let mut won = Bitboard::EMPTY;
@@ -618,6 +619,7 @@ fn payoff_through(
             return Ok(None);
         };
         clean &= best.clean;
+        forced_plies = forced_plies.max(best.forced_plies);
         if hardest.as_ref().is_none_or(|previous| {
             (best.gain, best.clean, &best.movements)
                 < (previous.gain, previous.clean, &previous.movements)
@@ -630,6 +632,7 @@ fn payoff_through(
     }
     Ok(hardest.map(|mut line| {
         line.clean = clean;
+        line.forced_plies = forced_plies;
         (line, won)
     }))
 }

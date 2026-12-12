@@ -150,9 +150,6 @@ pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -
         params![game, finding.ply],
         |row| row.get::<_, bool>(0),
     )?;
-    if already_saved {
-        return Ok(0);
-    }
     let board = chess::position(&finding.fen)?;
     ensure!(
         chess::position_id(&board) == finding.position
@@ -160,6 +157,18 @@ pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -
             && matches!(finding.proof.distance, 1 | 2),
         "Invalid archived mate finding"
     );
+    if crate::db::Database::version(tx)? >= crate::db::SIMPLE_GAME_TACTICS_SCHEMA
+        && !finding.covered && !finding.proof.accepts(&finding.played)
+    {
+        let route = finding.proof.routes.first().ok_or_else(|| anyhow::anyhow!("Mate finding has no route"))?;
+        crate::games::missed_tactics::publish(tx, crate::games::missed_tactics::Finding {
+            game, ply: finding.ply, played: &finding.played, continuation: route,
+            motif: if finding.proof.distance == 1 { "Mate in 1" } else { "Mate in 2" },
+        }, None)?;
+    }
+    if already_saved {
+        return Ok(0);
+    }
     let existing = catalog_card(tx, game, finding.ply)?;
     let mut card = None;
     let outcome = if finding.proof.accepts(&finding.played) {
@@ -207,7 +216,7 @@ pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -
             "Mate in 2"
         };
         let answers: Vec<_> = routes.iter().map(|route| route[0].clone()).collect();
-        catalog::publish_game_mate(
+        catalog::publish_game_discovery(
             tx,
             game,
             finding.ply,
