@@ -630,6 +630,12 @@ fn capture_opening_prefix(
     prefix.unwrap_or_default()
 }
 
+pub(super) fn has_continuing_pass(db: &Connection, day: &Day, deadline: Instant) -> Result<bool> {
+    let deadline = deadline.min(Instant::now() + OPENING_REFILL_BUDGET);
+    let mut remaining = super::CAPTURE_BYTES;
+    Ok(!compatible_opening_prefix(db, day, None, &mut remaining, &|| Instant::now() >= deadline)?.is_empty())
+}
+
 /// Keep up to three exact members of an issued pass at the head of a refill.
 /// Its Queue cursor is independent of the Study run and the captured rank.
 fn compatible_opening_prefix(
@@ -1264,6 +1270,27 @@ fn reserve(
     replace_lane: bool,
     forecast: bool,
 ) -> Result<Option<(i64, i64)>> {
+    reserve_stage(db, key, replace_lane, if forecast { Stage::Forecast } else { Stage::Required })
+}
+
+#[derive(Clone, Copy)]
+enum Stage { Required, Forecast, Rebuild }
+
+fn reserve_stage(
+    db: &Connection,
+    key: &str,
+    force: bool,
+    stage: Stage,
+) -> Result<Option<(i64, i64)>> {
+    if matches!(stage, Stage::Rebuild) {
+        return Ok(db.query_row(
+            "UPDATE study_order_state SET generation=generation+1,captured_revision=revision,rebuild_stage=generation+1
+             WHERE singleton=1 AND (SELECT current_day FROM daily_clock)=?1
+             RETURNING generation,revision",
+            [key], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?);
+    }
+    let forecast = matches!(stage, Stage::Forecast);
     Ok(db
         .query_row(
             "UPDATE study_order_state
@@ -1278,7 +1305,7 @@ fn reserve(
               OR (complete=0 AND ((cursor>0 AND size-cursor<=?4)
                   OR (size=0 AND opening_unavailable=1))))
          RETURNING generation,revision",
-            (key, replace_lane, forecast, REFILL_THRESHOLD),
+            (key, force, forecast, REFILL_THRESHOLD),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?)
@@ -1334,13 +1361,30 @@ fn publish(
     complete: bool,
     opening_unavailable: bool,
 ) -> Result<bool> {
+    publish_with_stage(
+        db, generation, revision, selected, key, size, complete, opening_unavailable, false,
+    )
+}
+
+fn publish_with_stage(
+    db: &Connection,
+    generation: i64,
+    revision: i64,
+    selected: i64,
+    key: &str,
+    size: usize,
+    complete: bool,
+    opening_unavailable: bool,
+    manual: bool,
+) -> Result<bool> {
+    let claim = if manual { "rebuild_stage IS ?1" } else { "(required_stage IS ?1 OR forecast_stage IS ?1)" };
     Ok(db.execute(
-        "UPDATE study_order_state SET head=?1,basis=?2,day=?3,cursor=0,size=?4,complete=?5,
+        &format!("UPDATE study_order_state SET head=?1,basis=?2,day=?3,cursor=0,size=?4,complete=?5,
              opening_unavailable=?7,grouped_ready=1,authored_prefix_ready=1
-         WHERE singleton=1 AND (required_stage IS ?1 OR forecast_stage IS ?1) AND revision=?2
+         WHERE singleton=1 AND {claim} AND revision=?2
          AND (SELECT current_day FROM daily_clock)=?3
          AND (SELECT selected FROM queue_state WHERE singleton=1)=?6
-         AND (SELECT count(*) FROM study_order_entry WHERE generation=?1)=?4",
+         AND (SELECT count(*) FROM study_order_entry WHERE generation=?1)=?4"),
         params![
             generation,
             revision,
@@ -1361,6 +1405,7 @@ pub(super) fn prune(db: &Connection) -> Result<()> {
              AND generation IS NOT (SELECT head FROM study_order_state)
              AND generation IS NOT (SELECT required_stage FROM study_order_state)
              AND generation IS NOT (SELECT forecast_stage FROM study_order_state)
+             AND generation IS NOT (SELECT rebuild_stage FROM study_order_state)
            ORDER BY generation,ordinal LIMIT ?1)",
         [WINDOW],
     )?;
@@ -1647,6 +1692,7 @@ pub(super) struct StagedOrder {
     complete: bool,
     opening_unavailable: bool,
     witnesses: WitnessRecovery,
+    manual: bool,
 }
 
 impl StagedOrder {
@@ -1657,50 +1703,52 @@ impl StagedOrder {
         opening_head: i64,
         deadline: Instant,
     ) -> Result<Option<Self>> {
-        crate::daily_plan::complete_inline(Self::stage_openings(path, preparation, key, opening_head, deadline))
+        crate::daily_plan::complete_inline(Self::stage_replacement(path, preparation, key, Some(opening_head), deadline, &super::Quantum::default(), false))
     }
 
-    async fn stage_openings(
+    pub(super) async fn stage_replacement(
         path: &std::path::Path,
         preparation: Preparation<'_>,
         key: &str,
-        opening_head: i64,
+        opening_head: Option<i64>,
         deadline: Instant,
+        quantum: &super::Quantum,
+        manual: bool,
     ) -> Result<Option<Self>> {
-        let quantum = super::Quantum::default();
         let capture_deadline = deadline.min(Instant::now() + super::READ_BUDGET);
         ensure!(Instant::now() < capture_deadline, Preparing);
-        let forecast = matches!(preparation, Preparation::Forecast(..));
+        let stage_kind = if manual { Stage::Rebuild } else if matches!(preparation, Preparation::Forecast(..)) { Stage::Forecast } else { Stage::Required };
         let reserve_key = key.to_owned();
-        let Some((generation, revision)) = preparation.write(capture_deadline, move |db| {
-            reserve(db, &reserve_key, true, forecast)
-        })? else { return Ok(None) };
+        let Some((generation, revision)) = super::stage_write(preparation, manual, capture_deadline, move |db| {
+            reserve_stage(db, &reserve_key, true, stage_kind)
+        }).await? else { return Ok(None) };
         let db = super::capture_before(path, capture_deadline, preparation.shutdown())?;
         let tx = db.unchecked_transaction()?;
         let input = capture_resumable(
-            &tx, key, Some(LaneReplacement::Opening(opening_head)),
-            capture_deadline, preparation.shutdown(), &quantum,
+            &tx, key, opening_head.map(LaneReplacement::Opening),
+            capture_deadline, preparation.shutdown(), quantum,
         ).await?;
         let Some(mut input) = input.filter(|input| input.revision == revision) else {
             return Ok(None);
         };
         let (entries, complete, opening_unavailable) =
-            input.build_ready(&tx, capture_deadline, preparation.shutdown(), &quantum).await;
+            input.build_ready(&tx, capture_deadline, preparation.shutdown(), quantum).await;
         let witnesses = WitnessRecovery::capture(&tx, &mut input)?;
         tx.commit()?;
         ensure!(Instant::now() < capture_deadline, Preparing);
         let size = entries.len();
         let selected = input.selected;
-        preparation.write(deadline, move |db| stage(db, generation, &entries))?;
-        Ok(Some(Self { revision, selected, generation, size, complete, opening_unavailable, witnesses }))
+        super::stage_write(preparation, manual, deadline, move |db| stage(db, generation, &entries)).await?;
+        Ok(Some(Self { revision, selected, generation, size, complete, opening_unavailable, witnesses, manual }))
     }
 
     pub(super) fn current(&self, db: &Connection, key: &str) -> Result<bool> {
+        let claim = if self.manual { "rebuild_stage IS ?1" } else { "(required_stage IS ?1 OR forecast_stage IS ?1)" };
         Ok(db.query_row(
-            "SELECT (required_stage IS ?1 OR forecast_stage IS ?1) AND revision=?2 AND
+            &format!("SELECT {claim} AND revision=?2 AND
                 (SELECT selected FROM queue_state WHERE singleton=1)=?3 AND
                 (SELECT current_day FROM daily_clock)=?4
-             FROM study_order_state WHERE singleton=1",
+             FROM study_order_state WHERE singleton=1"),
             (self.generation, self.revision, self.selected, key),
             |r| r.get(0),
         )?)
@@ -1713,7 +1761,7 @@ impl StagedOrder {
             |r| r.get(0),
         )?;
         ensure!(
-            publish(
+            publish_with_stage(
                 db,
                 self.generation,
                 revision,
@@ -1722,6 +1770,7 @@ impl StagedOrder {
                 self.size,
                 self.complete,
                 self.opening_unavailable,
+                self.manual,
             )?,
             Preparing
         );

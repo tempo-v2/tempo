@@ -655,3 +655,8 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
     gap: 1.5rem;
   }
 }
+
+
+.queue-rebuild { margin-top: 1rem; }
+.progress-bar { display: grid; gap: 0.35rem; margin-top: 0.75rem; }
+.progress-bar progress { width: 100%; accent-color: var(--accent); }

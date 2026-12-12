@@ -7,6 +7,7 @@ pub(crate) mod forecast;
 pub(crate) mod opening_pass;
 pub(crate) mod order;
 mod priority;
+pub(crate) mod rebuild;
 use crate::{
     daily_forecast::{self, Request, Response, Score},
     daily_openings::{self, ForecastReply, OpeningProjectionExpired, Projection, Reply, SavedLine},
@@ -1519,6 +1520,30 @@ async fn capture_opening_rows(
     clock: &Clock,
     stopped: impl AsyncFn() -> bool,
 ) -> Result<Openings<AuthoredRows>> {
+    Ok(capture_opening_input(db, day, clock, false, stopped).await?.0)
+}
+
+/// An indexed page may reach the worker quantum before it finishes. Resume
+/// from the same snapshot and cursor after yielding to the other Queue lanes.
+async fn resume_rebuild_read<T>(
+    mut read: impl FnMut() -> Result<T>,
+    stopped: &impl AsyncFn() -> bool,
+) -> Result<T> {
+    loop {
+        match read() {
+            Err(error) if interrupted(&error) => ensure!(!stopped().await, OpeningProjectionExpired),
+            result => return result,
+        }
+    }
+}
+
+async fn capture_opening_input(
+    db: &Connection,
+    day: &Day,
+    clock: &Clock,
+    manual_rebuild: bool,
+    stopped: impl AsyncFn() -> bool,
+) -> Result<(Openings<AuthoredRows>, usize)> {
     let mut focus = match focus::scope(db, &day.key)? {
         Some(scope) => {
             let cards = scope.cards_resumable(db, &stopped).await?.ok_or(OpeningProjectionExpired)?;
@@ -1535,6 +1560,15 @@ async fn capture_opening_rows(
     }
     let authored = match &focus {
         Some((scope, _)) if scope.line.is_some() => None,
+        _ if manual_rebuild => {
+            let mut capture = PrerequisiteCapture::new(db, day, clock, None)?;
+            loop {
+                match capture.resume(db, &stopped).await {
+                    Err(error) if interrupted(&error) => ensure!(!stopped().await, OpeningProjectionExpired),
+                    result => break Some(result?.ok_or(OpeningProjectionExpired)?),
+                }
+            }
+        }
         _ => Some(capture_authored_rows(
             db,
             day,
@@ -1567,22 +1601,28 @@ async fn capture_opening_rows(
     }
     for members in members.chunks(BATCH) {
         ensure!(!stopped().await, OpeningProjectionExpired);
-        input.read_member_page(db, day, members, &focused, focus.is_some(), priority, &mut bytes)?;
+        let mut read = || input.read_member_page(db, day, members, &focused, focus.is_some(), priority, manual_rebuild, &mut bytes);
+        if manual_rebuild {
+            resume_rebuild_read(read, &stopped).await?;
+        } else {
+            read()?;
+        }
     }
     let saved_order = match &mut focus {
         Some((scope, cards)) if scope.line.is_none() => {
-            let order = capture_saved_order(db, day, clock, Some(scope), CAPTURE_BYTES - bytes, &stopped).await?;
+            let order = capture_saved_order(db, day, clock, Some(scope), CAPTURE_BYTES - bytes, false, &stopped).await?;
             order_focus_cards(cards, &order, &stopped).await?;
             order
         }
         Some(_) => HashMap::new(),
-        None => capture_saved_order(db, day, clock, None, CAPTURE_BYTES, &stopped).await?,
+        None => capture_saved_order(db, day, clock, None, CAPTURE_BYTES - bytes, manual_rebuild, &stopped).await?,
     };
     input.limit = day.opening_limit.saturating_sub(charged(db, day, "opening")?);
     input.authored = authored;
     input.focus = focus;
+    bytes += saved_order.keys().map(|key| key.len() + size_of::<(String, usize)>()).sum::<usize>();
     input.saved_order = saved_order;
-    Ok(input)
+    Ok((input, bytes))
 }
 
 impl Openings<AuthoredRows> {
@@ -1610,6 +1650,7 @@ impl Openings<AuthoredRows> {
         focused: &HashSet<&str>,
         scoped: bool,
         priority: bool,
+        manual_rebuild: bool,
         bytes: &mut usize,
     ) -> Result<()> {
         let mut stmt = db.prepare_cached("SELECT p.card_id,p.availability_version,p.schedule_version,
@@ -1629,7 +1670,7 @@ impl Openings<AuthoredRows> {
             ))
         })?.collect::<rusqlite::Result<Vec<_>>>()?;
         for (card, availability, schedule, learned, reserved, committed, active, eligible) in rows {
-            if scoped {
+            if scoped || manual_rebuild {
                 *bytes += 3 * (card.len() + size_of::<(String, i64)>());
                 ensure!(*bytes <= CAPTURE_BYTES, Preparing);
             }
@@ -1641,10 +1682,7 @@ impl Openings<AuthoredRows> {
             }
             if priority {
                 *bytes += 3 * (card.len() + size_of::<String>() + size_of::<i64>());
-                ensure!(
-                    *bytes <= CAPTURE_BYTES,
-                    "Daily opening priority snapshot exceeds its byte budget"
-                );
+                ensure!(*bytes <= CAPTURE_BYTES, Preparing);
                 self.lifecycles.insert(card.clone(), availability);
                 if !learned && schedule > day.high_water {
                     self.schedule_held.insert(card.clone());
@@ -1652,7 +1690,7 @@ impl Openings<AuthoredRows> {
             }
             if eligible && schedule <= day.high_water && !learned && !reserved && !committed && !active
             {
-                if availability <= day.high_water || focused.contains(card.as_str()) {
+                if availability <= day.high_water || focused.contains(card.as_str()) || manual_rebuild {
                     self.available.insert(card.clone(), availability);
                 }
                 if priority {
@@ -1689,7 +1727,7 @@ fn saved_opening_order(
     scope: Option<&focus::Scope>,
     budget: usize,
 ) -> Result<HashMap<String, usize>> {
-    daily_plan::complete_inline(capture_saved_order(db, day, clock, scope, budget, async || false))
+    daily_plan::complete_inline(capture_saved_order(db, day, clock, scope, budget, false, async || false))
 }
 
 async fn capture_saved_order(
@@ -1698,6 +1736,7 @@ async fn capture_saved_order(
     clock: &Clock,
     scope: Option<&focus::Scope>,
     budget: usize,
+    manual_rebuild: bool,
     stopped: impl AsyncFn() -> bool,
 ) -> Result<HashMap<String, usize>> {
     let mut saved_order = HashMap::new();
@@ -1736,7 +1775,11 @@ async fn capture_saved_order(
     } else {
         loop {
             ensure!(!stopped().await, OpeningProjectionExpired);
-            let page = saved_rank_page(db, previous, &after)?;
+            let page = if manual_rebuild {
+                resume_rebuild_read(|| saved_rank_page(db, previous, &after), &stopped).await?
+            } else {
+                saved_rank_page(db, previous, &after)?
+            };
             let exhausted = page.len() < BATCH;
             for (key, ordinal) in page {
                 after = key.clone();
@@ -2511,6 +2554,7 @@ enum Lane {
     AddNew,
     TacticAddNew,
     Order,
+    Rebuild,
     GameOpening,
     OpeningCorrectionCount,
     Cleanup,
@@ -2598,6 +2642,9 @@ async fn turn_controlled(
         Lane::AddNew => return add_new::turn(&read, preparation, now, add_new::Kind::Opening, quantum).await,
         Lane::TacticAddNew => return add_new::turn(&read, preparation, now, add_new::Kind::Tactic, quantum).await,
         _ => {}
+    }
+    if matches!(lane, Lane::Rebuild) {
+        return rebuild::turn(path, &read, preparation, now, quantum).await;
     }
     if matches!(lane, Lane::Order) {
         return order::prepare(&read, preparation, &key, read_deadline, deadline, quantum).await;
@@ -2736,6 +2783,7 @@ async fn reclaim_preparation(
 ) {
     let stage_day = day.clone();
     let deferred_day = day.clone();
+    let stage_day_for_rebuild = day.clone();
     let observe = |outcome: Result<()>| {
         if let Err(error) = outcome
             && !error.is::<crate::writer::Unavailable>()
@@ -2755,6 +2803,7 @@ async fn reclaim_preparation(
     observe(preparation.write_resumable(deadline(), move |db| prune_new_stages(db, &stage_day, now)).await);
     observe(preparation.write_resumable(deadline(), |db| order::prune(db)).await);
     observe(preparation.write_resumable(deadline(), move |db| order::prune_deferred(db, &deferred_day)).await);
+    observe(preparation.write_resumable(deadline(), move |db| rebuild::prune(db, &stage_day_for_rebuild)).await);
 }
 
 fn interrupted(error: &anyhow::Error) -> bool {
@@ -2802,6 +2851,7 @@ pub fn run(
         Lane::AddNew,
         Lane::TacticAddNew,
         Lane::Order,
+        Lane::Rebuild,
         Lane::GameOpening,
         Lane::OpeningCorrectionCount,
         Lane::Cleanup,
@@ -2855,6 +2905,8 @@ pub fn run(
                                 *retry = Instant::now() + Duration::from_secs(15);
                             } else if matches!(lane, Lane::GameOpening) {
                                 *retry = Instant::now() + game_retry.get();
+                            } else if matches!(lane, Lane::Rebuild) {
+                                *retry = Instant::now() + Duration::from_millis(250);
                             } else if matches!(lane, Lane::OpeningCorrectionCount) {
                                 *retry = Instant::now() + quantum.correction_cursor.get()
                                     .retry_delay(Utc::now().timestamp());
@@ -3204,7 +3256,7 @@ mod tests {
             (Lane::Due, true, "daily_due_size") => &["day", "generation", "remaining"],
             (Lane::Due, true, "queue_state") => &["selected", "singleton"],
             (Lane::Due, true, "study_order_entry") => &["generation"],
-            (Lane::Due, true, "study_order_state") => &["authored_prefix_ready", "basis", "captured_revision", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "required_stage", "revision", "singleton", "size"],
+            (Lane::Due, true, "study_order_state") => &["authored_prefix_ready", "basis", "captured_revision", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "rebuild_stage", "required_stage", "revision", "singleton", "size"],
             (Lane::Due, true, "study_order_witness_progress") => &["generation", "singleton"],
             (Lane::Openings, false, "active_cards") => &["id"],
             (Lane::Openings, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
@@ -3285,7 +3337,7 @@ mod tests {
             (Lane::Order, true, "queue_issued") => &["work"],
             (Lane::Order, true, "queue_state") => &["selected", "singleton"],
             (Lane::Order, true, "study_order_entry") => &["generation", "ordinal"],
-            (Lane::Order, true, "study_order_state") => &["authored_prefix_ready", "basis", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "required_stage", "revision", "singleton", "size"],
+            (Lane::Order, true, "study_order_state") => &["authored_prefix_ready", "basis", "captured_revision", "complete", "cursor", "day", "forecast_stage", "generation", "grouped_ready", "head", "opening_unavailable", "rebuild_stage", "required_stage", "revision", "singleton", "size"],
             (Lane::Order, true, "study_order_witness_progress") => &["generation", "singleton"],
             (Lane::Tactics, false, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "openings", "priority", "sequence", "tactics"],
             (Lane::Tactics, false, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_charged", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_charged", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
@@ -3353,6 +3405,43 @@ mod tests {
     fn worker_sql_allowed(lane: Lane, writer: bool, event: AuthContext<'_>) -> bool {
         if !matches!(event.database_name, None | Some("main")) {
             return false;
+        }
+        if lane == Lane::Rebuild {
+            // The manual rebuild combines the existing authored opening input
+            // with the prepared-order operations and never changes allowance.
+            return match event.action {
+                AuthAction::Read { table_name: "queue_rebuild", column_name } =>
+                    matches!(column_name, "request" | "day" | "expires" | "state"),
+                AuthAction::Update { table_name: "queue_rebuild", column_name: "state" }
+                | AuthAction::Update { table_name: "study_order_state", column_name: "rebuild_stage" } => writer,
+                AuthAction::Read { table_name: "daily_opening_order", column_name } if !writer =>
+                    matches!(column_name, "day" | "card_id" | "ordinal"),
+                AuthAction::Read { table_name: "opening_priority_projection", column_name } =>
+                    matches!(column_name, "allowance" | "commitments" | "day" | "openings" | "paused" | "prefix" | "prefix_generation" | "priority" | "revision"),
+                AuthAction::Read { table_name: "daily_new_prefix", column_name } if !writer =>
+                    matches!(column_name, "generation" | "ordinal" | "payload"),
+                AuthAction::Read { table_name: "daily_day", column_name: "order_profile" } if !writer => true,
+                AuthAction::Read { table_name: "daily_new_stage", column_name } if writer =>
+                    matches!(column_name, "day" | "kind" | "generation" | "expires"),
+                // Basis::current fences the published priority proof after a reset.
+                AuthAction::Read { table_name: "daily_clock", column_name: "introduction_reset" } => true,
+                AuthAction::Read { table_name: "daily_clock", column_name: "new_generation" } if writer => true,
+                AuthAction::Read { table_name: "daily_new_size", column_name } =>
+                    matches!(column_name, "day" | "kind" | "generation" | "ready" | "total"),
+                AuthAction::Update { table_name: "daily_day", column_name: "opening_charged" | "tactic_charged" } =>
+                    writer && event.accessor == Some("daily_new_insert"),
+                AuthAction::Update { table_name: "daily_clock", column_name: "new_generation" }
+                | AuthAction::Update { table_name: "daily_new_stage", column_name: "expires" } => writer,
+                AuthAction::Insert { table_name: "daily_new_stage" | "daily_new_parent" } => writer,
+                _ if writer => {
+                    worker_sql_allowed(Lane::Order, true, event)
+                        || worker_sql_allowed(Lane::Openings, true, event)
+                        || matches!(event.action, AuthAction::Read { .. })
+                           && worker_sql_allowed(Lane::Order, false, event)
+                }
+                _ => worker_sql_allowed(Lane::Order, false, event)
+                    || worker_sql_allowed(Lane::Openings, false, event),
+            };
         }
         match event.action {
             AuthAction::Read {
@@ -3563,6 +3652,61 @@ mod tests {
             observed.denied
         );
         result
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn manual_rebuild_reorders_new_members_without_study_capabilities() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("rebuild.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let (_, higher) = rebuild::fixture(&mut db, now)?;
+        db.execute("UPDATE daily_clock SET priority=1", [])?;
+        let basis = crate::opening_priority::Basis::current(&db)?.context("priority basis")?;
+        let prefix = serde_json::to_string(&[crate::opening_priority::Proof {
+            card: higher.clone(),
+            parents: Vec::new(),
+        }])?;
+        crate::opening_priority::publish_prefix(&db, &basis, &prefix, 0, 1)?;
+        let dataset = db::dataset(&db)?;
+        let before = counts(&db, now)?.context("counts before rebuild")?;
+        let request = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let command = serde_json::from_value(json!({"dataset":dataset,"day":day_at(now)?,"request":request}))?;
+        rebuild::submit(&mut db, command, true)?;
+        let writer = Writer::start(db, None)?;
+        let guard = WorkerSqlGuard::default();
+        let changed = guarded_worker_turn(&path, &writer, now, Lane::Rebuild, &mut None, &guard).await?;
+        assert!(changed);
+        assert_worker_guard(&guard);
+        fn assert_private_goal_reads_denied(db: &Connection) {
+            for column in ["game_line", "summary", "completion_cards"] {
+                let sql = format!("SELECT {column} FROM opening_priority");
+                let denied = db.prepare(&sql).err().and_then(|error| error.sqlite_error_code());
+                assert_eq!(denied, Some(rusqlite::ErrorCode::AuthorizationForStatementDenied), "{sql}");
+            }
+        }
+
+        writer.foreground(move |db| {
+            install_worker_guard(db, Lane::Rebuild, WorkerSqlGuard::default(), true);
+            assert_private_goal_reads_denied(db);
+            let denied = db.execute("UPDATE daily_day SET opening_charged=opening_charged", []);
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            db.flush_prepared_statement_cache();
+            assert_eq!(denied.unwrap_err().sqlite_error_code(), Some(rusqlite::ErrorCode::AuthorizationForStatementDenied));
+            Ok(())
+        }).await?;
+        let after = Database::read(&path)?;
+        install_worker_guard(&after, Lane::Rebuild, WorkerSqlGuard::default(), false);
+        assert_private_goal_reads_denied(&after);
+        after.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        after.flush_prepared_statement_cache();
+        let after_counts = counts(&after, now)?.context("counts after rebuild")?;
+        for key in ["new", "reviews", "captured", "games", "immediate"] {
+            assert_eq!(before[key], after_counts[key], "{key}");
+        }
+        assert_eq!(order::head(&after, &day_at(now)?)?.unwrap().card, higher);
+        assert_eq!(after.query_row("SELECT state FROM queue_rebuild WHERE request=?1", [request], |row| row.get::<_, String>(0))?, "rebuilt");
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

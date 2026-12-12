@@ -3,6 +3,7 @@ import { commandAttempt, readViewWithRetry, visibleRead } from "./api.js";
 import { pieceGlideRange } from "./piece_glide.js";
 import { openingPause } from "./opening_playback.js";
 import { useNotifications } from "./notifications.jsx";
+import { QueueRebuild } from "./queue_rebuild.jsx";
 
 const labels = { chesscom: "Chess.com", lichess: "Lichess" };
 
@@ -369,6 +370,7 @@ function DailyQueueSettings() {
       <small>Limits and order apply to the next study day. Pausing takes effect immediately for uncommitted new openings.</small>
       <button className="primary" disabled={saving}>Save daily queue settings</button>
     </form>}
+    <QueueRebuild />
     {readError && <p className="error" role="alert">{readError}{" "}
       <button onClick={() => retryRead((n) => n + 1)}>Retry daily queue settings</button></p>}
     {error && <p className="error" role="alert">{error}</p>}

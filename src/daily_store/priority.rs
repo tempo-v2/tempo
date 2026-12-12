@@ -791,7 +791,7 @@ impl InitialInput {
                 };
                 let page: Vec<_> = page.iter().collect();
                 let focused = focused.iter().map(String::as_str).collect();
-                input.read_member_page(db, day, &page, &focused, scoped, self.priority, &mut bytes)?;
+                input.read_member_page(db, day, &page, &focused, scoped, self.priority, false, &mut bytes)?;
                 self.bytes = bytes;
                 self.member = end;
             }

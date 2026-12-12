@@ -90,6 +90,32 @@ impl AddNew {
     }
 }
 
+pub(crate) struct RebuildQueue(Writer);
+
+impl RebuildQueue {
+    pub(crate) fn new(writer: Writer) -> Self {
+        Self(writer)
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        input: daily_store::rebuild::Command,
+        preparation: impl FnOnce() -> bool + Send + 'static,
+    ) -> anyhow::Result<daily_store::rebuild::Status> {
+        self.0.foreground(move |db| daily_store::rebuild::submit(db, input, preparation())).await
+    }
+}
+
+pub(crate) fn rebuild_status(
+    database: PathBuf,
+) -> Query<daily_store::rebuild::Query, daily_store::rebuild::Status> {
+    Query {
+        database,
+        slot: optional_read::Reader::QueueRebuildStatus,
+        read: daily_store::rebuild::status,
+    }
+}
+
 pub(crate) fn current(database: PathBuf) -> Query<(), Option<Review>> {
     Query {
         database,

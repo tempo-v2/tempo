@@ -385,9 +385,19 @@ pub(crate) struct PrefixScan {
     after_comma: bool,
     closed: bool,
     entries: Vec<Proof>,
+    capture_limit: Option<usize>,
+    decoded_bytes: usize,
 }
 
 impl PrefixScan {
+    pub(crate) fn bounded(capture_limit: usize) -> Self {
+        Self { capture_limit: Some(capture_limit), ..Self::default() }
+    }
+
+    fn within_budget(&self, payload: usize, decoded: usize) -> bool {
+        self.capture_limit.is_none_or(|limit| payload.saturating_add(decoded) <= limit)
+    }
+
     pub(crate) async fn resume(
         &mut self,
         db: &Connection,
@@ -405,6 +415,7 @@ impl PrefixScan {
             self.head = Some(generation);
             self.ordinal = -1;
             if generation == 0 {
+                ensure!(self.within_budget(inline.len(), 0), crate::daily_store::Preparing);
                 self.payload = inline.into_bytes();
             }
         }
@@ -424,8 +435,10 @@ impl PrefixScan {
                     self.head = Some(0);
                     break;
                 };
+                let captured = self.payload.len() + chunk.len();
+                ensure!(self.within_budget(captured, 0), crate::daily_store::Preparing);
                 ensure!(
-                    self.payload.len() + chunk.len() <= 32 * 1024 * 1024,
+                    captured <= 32 * 1024 * 1024,
                     "Opening priority prefix exceeds its byte budget"
                 );
                 self.payload.extend(chunk);
@@ -467,6 +480,11 @@ impl PrefixScan {
             let entry = items.next().transpose()?
                 .ok_or_else(|| anyhow::anyhow!("Missing opening priority proof"))?;
             self.decode += items.byte_offset();
+            if self.capture_limit.is_some() {
+                self.decoded_bytes += size_of::<Proof>() + entry.card.len()
+                    + entry.parents.iter().map(|parent| size_of::<String>() + parent.len()).sum::<usize>();
+                ensure!(self.within_budget(self.payload.len(), self.decoded_bytes), crate::daily_store::Preparing);
+            }
             self.entries.push(entry);
             self.after_comma = false;
         }
@@ -772,4 +790,55 @@ pub fn publish_updates(db: &Connection, basis: &Basis, entries: &[Update]) -> Re
         q.execute(params![entry.id, entry.state, text, entry.completion_cards])?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daily_store::Preparing;
+
+    #[tokio::test]
+    async fn bounded_priority_prefix_signals_combined_capture_budget() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&files.path().join("bounded-prefix.sqlite3"))?;
+        crate::daily_store::prepare_required_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        let basis = Basis::current(&db)?.expect("prepared day");
+        db.execute(
+            "INSERT INTO daily_new_stage(generation,day,kind) VALUES(1,?1,'opening')",
+            [&basis.day],
+        )?;
+        let expected = vec![Proof {
+            card: "reply".into(),
+            parents: vec!["parent".into()],
+        }];
+        let encoded = serde_json::to_vec(&expected)?;
+        for (ordinal, chunk) in encoded.chunks(7).enumerate() {
+            db.execute("INSERT INTO daily_new_prefix VALUES(1,?1,?2)", (ordinal, chunk))?;
+        }
+        publish_prefix(&db, &basis, "[]", 1, 1)?;
+
+        // At this allowance the payload fits, but retaining the decoded proof
+        // along with the payload exceeds the caller's remaining capture budget.
+        let error = PrefixScan::bounded(encoded.len())
+            .resume(&db, &basis, &async || false).await.unwrap_err();
+        assert!(error.is::<Preparing>());
+        let prefix = PrefixScan::bounded(1024).resume(&db, &basis, &async || false).await?;
+        assert_eq!(prefix, Some(Some(expected)));
+
+        // Resume from a full buffer. This chunk exceeds both limits, so the
+        // bounded caller must receive Preparing rather than the legacy error.
+        let max = 32 * 1024 * 1024;
+        let mut full = PrefixScan {
+            head: Some(1),
+            ordinal: -1,
+            payload: vec![0; max],
+            ..PrefixScan::bounded(max)
+        };
+        let error = full.resume(&db, &basis, &async || false).await.unwrap_err();
+        assert!(error.is::<Preparing>());
+        full.capture_limit = None;
+        let error = full.resume(&db, &basis, &async || false).await.unwrap_err();
+        assert_eq!(error.to_string(), "Opening priority prefix exceeds its byte budget");
+        Ok(())
+    }
 }

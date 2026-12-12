@@ -26,7 +26,9 @@ pub(crate) const PREPARED_OPENING_SCHEMA: i32 = 89;
 pub(crate) const TACTIC_DETECTOR_SCHEMA: i32 = 90;
 pub(crate) const OPENING_CORRECTION_SCHEMA: i32 = 91;
 pub(crate) const SIMPLE_GAME_TACTICS_SCHEMA: i32 = 92;
-pub(crate) const SCHEMA: i32 = SIMPLE_GAME_TACTICS_SCHEMA;
+const QUEUE_REBUILD_SCHEMA: i32 = 93;
+pub(crate) const SCHEMA: i32 = QUEUE_REBUILD_SCHEMA;
+const QUEUE_REBUILD: &str = include_str!("queue_rebuild.sql");
 const OPENING_CORRECTION_COUNT: &str = include_str!("opening_correction_count.sql");
 const PREPARED_OPENING_CONTENT: &str = include_str!("prepared_opening_content.sql");
 const COMBINED_COVERAGE: &str = include_str!("combined_coverage.sql");
@@ -595,6 +597,9 @@ impl Database {
         if version >= SIMPLE_GAME_TACTICS_SCHEMA {
             install_simple_game_tactics(&db)?;
         }
+        if version >= QUEUE_REBUILD_SCHEMA {
+            install_queue_rebuild(&db)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -612,12 +617,20 @@ impl Database {
             version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
+        if version == SIMPLE_GAME_TACTICS_SCHEMA {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            install_queue_rebuild(&tx)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return Ok(());
+        }
         if matches!(version, PREPARED_OPENING_SCHEMA | TACTIC_DETECTOR_SCHEMA | OPENING_CORRECTION_SCHEMA) {
             // Preserve the prepared order and the issued Study activity.
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             install_tactic_detectors(&tx)?;
             tx.execute_batch(OPENING_CORRECTION_COUNT)?;
             install_simple_game_tactics(&tx)?;
+            install_queue_rebuild(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -633,6 +646,7 @@ impl Database {
             install_tactic_detectors(&tx)?;
             tx.execute_batch(OPENING_CORRECTION_COUNT)?;
             install_simple_game_tactics(&tx)?;
+            install_queue_rebuild(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -672,6 +686,7 @@ impl Database {
                 install_tactic_detectors(&tx)?;
                 tx.execute_batch(OPENING_CORRECTION_COUNT)?;
                 install_simple_game_tactics(&tx)?;
+                install_queue_rebuild(&tx)?;
                 if matches!(version, GAME_PAYLOAD_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
                     tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
                 }
@@ -941,6 +956,7 @@ impl Database {
             install_tactic_detectors(&tx)?;
             tx.execute_batch(OPENING_CORRECTION_COUNT)?;
             install_simple_game_tactics(&tx)?;
+            install_queue_rebuild(&tx)?;
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
@@ -1071,6 +1087,7 @@ impl Database {
         install_tactic_detectors(&tx)?;
         tx.execute_batch(OPENING_CORRECTION_COUNT)?;
         install_simple_game_tactics(&tx)?;
+        install_queue_rebuild(&tx)?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
@@ -1100,6 +1117,19 @@ fn install_simple_game_tactics(db: &Connection) -> Result<()> {
     )?;
     if !installed {
         db.execute_batch(include_str!("simple_game_tactics.sql"))?;
+    }
+    Ok(())
+}
+
+fn install_queue_rebuild(db: &Connection) -> Result<()> {
+    let installed: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('study_order_state') WHERE name='rebuild_stage')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !installed {
+        db.execute_batch("ALTER TABLE study_order_state ADD COLUMN rebuild_stage INTEGER")?;
+        db.execute_batch(QUEUE_REBUILD)?;
     }
     Ok(())
 }

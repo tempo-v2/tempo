@@ -1772,6 +1772,45 @@ impl OpeningCorrectionCount {
     }
 }
 
+pub(super) struct RebuildQueue {
+    command: study_storage::RebuildQueue,
+    preparation: Option<tokio::sync::watch::Receiver<()>>,
+}
+
+impl FromRef<App> for RebuildQueue {
+    fn from_ref(app: &App) -> Self {
+        Self {
+            command: study_storage::RebuildQueue::new(app.writer.clone()),
+            preparation: app.study_preparation(),
+        }
+    }
+}
+
+impl RebuildQueue {
+    pub(super) async fn start(&self, input: daily_store::rebuild::Command) -> ApiResult {
+        let preparation = self.preparation.clone();
+        let reply = self.command
+            .execute(input, move || preparation_availability(&preparation).is_ready())
+            .await
+            .map_err(addition_error)?;
+        command_json(reply)
+    }
+}
+
+store_capability!(
+    QueueRebuildStatus,
+    study_storage::Query<daily_store::rebuild::Query, daily_store::rebuild::Status>,
+    study_storage::rebuild_status,
+    database
+);
+
+impl QueueRebuildStatus {
+    pub(super) async fn read(&self, input: daily_store::rebuild::Query) -> axum::response::Response {
+        let response = self.0.execute(input).await.map(json_view).map_err(ApiError).into_response();
+        ([(axum::http::header::CACHE_CONTROL, "no-store")], response).into_response()
+    }
+}
+
 pub(super) struct AddStudyNew {
     command: study_storage::AddNew,
     preparation: Option<tokio::sync::watch::Receiver<()>>,
