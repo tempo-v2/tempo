@@ -1,9 +1,9 @@
 //! HTTP extraction for optional analysis and its explicit authoring commands.
-use super::{ApiError, ApiResult, ViewResult, application};
+use super::{ApiError, ApiResult, ViewResult, application, threat_analysis};
 use anyhow::Result;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{FromRequest, Path, Request, State},
     http::header::CACHE_CONTROL,
     response::{IntoResponse, Response},
 };
@@ -125,6 +125,26 @@ pub(super) async fn browse_engine_moves(
     Json(request): Json<crate::opening_engine::BrowseRequest>,
 ) -> ViewResult {
     app.call(request).await
+}
+
+static THREAT_RECEIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+pub(super) async fn analyze_threat(
+    State(app): State<application::AnalyzeThreat>,
+    request: Request,
+) -> Response {
+    use std::time::Duration;
+    use tokio::time::{Instant, timeout_at};
+
+    let deadline = Instant::now() + Duration::from_millis(u64::from(crate::tactic_worker_protocol::THREAT_MAX_MILLIS));
+    let Ok(_permit) = THREAT_RECEIVE.try_acquire() else {
+        return Json(threat_analysis::Reply::Busy).into_response();
+    };
+    match timeout_at(deadline, Json::<threat_analysis::Request>::from_request(request, &())).await {
+        Ok(Ok(Json(input))) => app.call(input, deadline).await.into_response(),
+        Ok(Err(rejection)) => rejection.into_response(),
+        Err(_) => Json(threat_analysis::Reply::Unavailable).into_response(),
+    }
 }
 
 pub(super) async fn browse_similar_moves(

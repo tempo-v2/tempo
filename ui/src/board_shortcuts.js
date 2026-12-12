@@ -61,15 +61,22 @@ function handleKey(document, boards, event) {
   const direction = key === "ArrowLeft" ? -1 : key === "ArrowRight" ? 1 : 0;
   const endpoint = key === "Home" ? -1 : key === "End" ? 1 : 0;
   const flip = !shiftKey && (key === "f" || key === "F");
-  if ((!direction && !flip && (!endpoint || shiftKey)) || target.closest?.(ownKeys)) return;
+  const threat = !shiftKey && (key === "x" || key === "X");
+  if ((!direction && !flip && !threat && (!endpoint || shiftKey)) || target.closest?.(ownKeys)) return;
   const scope = target.closest?.(boardScope);
   const background = target === document.body || target === document.documentElement || target.matches?.(dialogScope);
-  if (!scope && (endpoint || !background)) return;
+  if (!scope && (endpoint || threat || !background)) return;
   const commands = targetBoard(document, boards, target, scope)?.commands.current;
   if (!commands || commands.blocked) return;
   if (flip) {
     event.preventDefault();
     if (!event.repeat) commands.flip();
+    return;
+  }
+  if (threat) {
+    if (!commands.threat) return;
+    event.preventDefault();
+    if (!event.repeat) commands.threat();
     return;
   }
   const { timeline } = commands;

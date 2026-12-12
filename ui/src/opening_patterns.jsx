@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { ChessBoard } from "./board.jsx";
+import { AnalysisBoard } from "./board.jsx";
 import { api, readView, visibleRead } from "./api.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 import { TempoDataTable } from "./tempo_data_table.jsx";
@@ -118,7 +118,7 @@ function Examples({ row, scope, days, provider, book, onReplay, onDraft, onDatas
         study: { label: "Study", render: move => row.kind === "miss" && view.study_state === "ready" ? move.study : "—" },
       }} />}
     {example?.fen && <div className="pattern-board" aria-label="Example position">
-      <ChessBoard game={new Chess(example.fen)} orientation={book.color} identity={row.id} />
+      <AnalysisBoard game={new Chess(example.fen)} orientation={book.color} identity={row.id} />
     </div>}
     {view?.examples.length > 0 && <TempoDataTable label="Examples" rows={view.examples}
       rowKey={exampleIdentity} maxRows={pageSize} columnOrder={["source", "day", "move", "actions"]}

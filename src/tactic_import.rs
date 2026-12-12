@@ -862,7 +862,7 @@ impl Parsed {
 
     pub async fn check(
         &self,
-        endpoint: Option<&opening_engine::Endpoint>,
+        endpoint: Option<&opening_engine::VerificationEndpoint>,
         deadline: Instant,
     ) -> Result<Verification, Rejection> {
         self.check_with_engine(
@@ -1111,7 +1111,7 @@ pub async fn audit_route(
         .zip(&mut evidence)
     {
         let Some(start) = start else { break };
-        let reply = opening_engine::quick_roots(endpoint, start.route.fen.clone(), deadline).await;
+        let reply = opening_engine::audit_roots(endpoint, start.route.fen.clone(), deadline).await;
         let outcome = match &reply {
             wire::QuickRootsReply::Busy {} => "busy",
             wire::QuickRootsReply::TimedOut {} => "timeout",

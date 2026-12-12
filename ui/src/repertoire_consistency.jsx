@@ -2,7 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api, commandAttempt, readView, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
-import { ChessBoard } from "./board.jsx";
+import { AnalysisBoard } from "./board.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { ReplacementImpact } from "./replacement_impact.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
@@ -148,7 +148,7 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
         const board = evidence?.boards?.[index];
         return <article key={pair.address.positions[index]}>
           <h4>Position {index + 1} · Saved reply {reply.san}</h4>
-          <ChessBoard game={new Chess(reply.fen)} orientation={color}
+          <AnalysisBoard game={new Chess(reply.fen)} orientation={color}
             identity={activeKey + "/" + index} locked />
           <p>{routes?.lines[index] ?? (routes?.limited ? "Saved route search limit reached"
             : routes || routesError ? "Saved route unavailable" : "Loading saved route…")}</p>

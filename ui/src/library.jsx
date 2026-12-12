@@ -12,7 +12,7 @@ import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo
 import { Chess } from "chess.js";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
-import { ChessBoard, Replay, play, position } from "./board.jsx";
+import { AnalysisBoard, Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { isContinuationDraft, retainContinuation, settleLineSave, settleReplacement, startLineSave } from "./opening_continuation.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
@@ -1154,6 +1154,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
           <h2 tabIndex={-1} ref={replayHeading}>{opening.name}</h2>
         </>}
           <Replay sounds={sounds} route={opening.route} color={opening.color} ply={ply} onPly={setPly}
+            threatScope={JSON.stringify([opening.dataset, opening.id])}
             controlsTarget={controlsTarget}>
             <div className="controls">
               {onStudyOpening && <button disabled={!canUseLibrary} onClick={() => studyLine(opening)}>Study line</button>}
@@ -1168,7 +1169,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
               </>}
             </div>
           </Replay>
-        </> : drafting && <ChessBoard game={game} legal={legal} orientation={color} identity="opening-editor"
+        </> : drafting && <AnalysisBoard game={game} legal={legal} orientation={color} identity="opening-editor"
+          threatScope={continuationId ?? "draft"}
           onRejectedMove={() => sounds.play("illegal")}
           locked={Boolean(continuation && (busy || holdDraft))}
           onMove={appendMove} />}
@@ -1317,6 +1319,7 @@ function TacticLibrary({ openGame, sounds, captured }) {
       <div>{problem && <>
         {!desktop && <h2>{problem.name}</h2>}
         <Replay sounds={sounds} route={problem.route} color={position(problem.route, 0).turn() === "w" ? "white" : "black"} ply={ply} onPly={setPly}
+          threatScope={problem.id}
           controlsTarget={controlsTarget}>
           {problem.source_url && <a href={problem.source_url} target="_blank" rel="noreferrer">
             {problem.source_url.startsWith("https://lichess.org/") ? "Open on Lichess" : "Open on Chess.com"}

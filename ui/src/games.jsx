@@ -381,6 +381,9 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     ? play(position(game.route, forkPly), forkMove).san : "", [forkMove, forkPly, game]);
   const playedSan = useMemo(() => forkPly !== undefined && game
     ? play(position(game.route, forkPly), game.route.moves[forkPly]).san : "", [forkPly, game]);
+  const showEngineReview = visibleGame && !fork && !variation && ply < game.route.moves.length;
+  const requestedAnalysis = showEngineReview && analysisIntent?.game === game && analysisIntent.ply === ply
+    ? analysisIntent : null;
   if (viewingAnalysis && visibleGame) return <AnalyzeLine
     line={workspace.line} startPly={workspace.ply} sounds={sounds} backLabel="Back to game"
     onBack={() => setWorkspace(null)} />;
@@ -392,10 +395,11 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
       <div>{visibleGame && <>
         {!desktop && <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>}
         <Replay sounds={sounds} route={reviewRoute} color={game.learner_color} ply={ply} onPly={setPly}
-          controlsTarget={controlsTarget} renderPositionControls={board => !fork && !variation && ply < game.route.moves.length &&
+          threatScope={JSON.stringify([game.dataset, game.id])} stockfishPending={Boolean(requestedAnalysis)}
+          controlsTarget={controlsTarget} renderPositionControls={board => showEngineReview &&
             <PositionEngineReview key={JSON.stringify([game.dataset, game.id, ply, board.fen()])}
-              board={board} played={game.route.moves[ply]}
-              intent={analysisIntent?.game === game && analysisIntent.ply === ply ? analysisIntent : null} />}>
+              board={board} played={game.route.moves[ply]} intent={requestedAnalysis}
+              onIntentSettled={settled => setAnalysisIntent(current => current === settled ? null : current)} />}>
           <div className="controls">
             <button disabled={Boolean(variation)} onClick={() => draftOpening(ply)}>Add line from board position</button>
             {notePly < game.route.moves.length && <button type="button"

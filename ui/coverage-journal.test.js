@@ -7,6 +7,7 @@ import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { installBoardGeometry, pressBoardKey } from "./board-fixture.js";
 
 async function coverageView(values, { app = false } = {}) {
   const directory = fileURLToPath(new URL(app ? "./src/" : ".", import.meta.url));
@@ -678,6 +679,51 @@ const review = (status, fields = {}) => Response.json({ report: "test-report", g
 const visiblePreview = () => Response.json({
   command: "preview", new_replies: 1, responses: [], conflicts: [],
   staged: [{ position: "position", old: "Nc3", new: "Nf3", valid: true }],
+});
+
+test("mounted Coverage waits for automatic review of the displayed gap before requesting its threat", async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0 })]]);
+  const view = await coverageView(values);
+  const { document, window, click } = view;
+  t.after(installBoardGeometry(window));
+  const previousScroll = window.HTMLElement.prototype.scrollIntoView;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  t.after(() => {
+    if (previousScroll) window.HTMLElement.prototype.scrollIntoView = previousScroll;
+    else delete window.HTMLElement.prototype.scrollIntoView;
+  });
+  const ordinary = Promise.withResolvers();
+  const reviews = [];
+  const threats = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition], 1));
+    if (path === "/api/coverage/gaps/review") {
+      reviews.push(JSON.parse(request.body));
+      return ordinary.promise;
+    }
+    if (path === "/api/analysis/threat") {
+      threats.push(JSON.parse(request.body));
+      return Response.json({ status: "unavailable" });
+    }
+    return coverageRead(path);
+  });
+  const waitForDebounce = () => act(() => new Promise(resolve => setTimeout(resolve, 150)));
+  try {
+    await view.render();
+    await click("Work on next gap");
+    assert.deepEqual(reviews, [{ report: "test-report", gap: 0 }]);
+    const board = document.querySelector('[aria-label="Review gap"] .board-display');
+    assert.equal(board.dataset.fen, gapPosition.fen);
+    await act(async () => pressBoardKey(window, board, "x"));
+    assert.equal(document.querySelector("[data-threat-toggle]").getAttribute("aria-pressed"), "true");
+    await waitForDebounce();
+    assert.deepEqual(threats, [], "the automatic gap review still owns this position's search");
+    await act(async () => ordinary.resolve(review("unavailable")));
+    await waitForDebounce();
+    assert.deepEqual(threats, [{ fen: gapPosition.fen }]);
+  } finally {
+    await view.unmount();
+  }
 });
 
 for (const scenario of [

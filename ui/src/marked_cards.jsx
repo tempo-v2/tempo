@@ -1,6 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { TempoDataTable } from "./tempo_data_table.jsx";
-import { ChessBoard, position } from "./board.jsx";
+import { AnalysisBoard, ChessBoard, position } from "./board.jsx";
 import { readView, visibleRead } from "./api.js";
 import { pendingCardAction } from "./answer-journal.js";
 import { usePendingLineEdit } from "./edit_opening.jsx";
@@ -8,16 +8,18 @@ import { authorizeCardEditor, cardAction, cardActionRejected, deliverCardAction 
 
 const maxCardMarkings = 32;
 
-export function AnnotationBoard({ route, color, ply, onPly, shapes, editing = false, onDrawingChange }) {
+export function AnnotationBoard({ route, color, ply, onPly, shapes, editing = false, onDrawingChange, review = false }) {
   const shortcutScope = useId();
   const game = position(route, ply);
   const displayedShapes = shapes.filter(shape => shape.ply === ply).map(shape => ({
     orig: shape.orig, ...(shape.dest ? { dest: shape.dest } : {}), brush: "blue",
   }));
+  const Board = review ? AnalysisBoard : ChessBoard;
   return <div className="card-annotation-board">
-    <ChessBoard game={game} identity={JSON.stringify([route.fen, route.moves, ply])}
+    <Board game={game} identity={JSON.stringify([route.fen, route.moves, ply])}
       orientation={color ?? (position(route, 0).turn() === "w" ? "white" : "black")} legal={[]} locked
       flipIdentity={route} shortcutScope={shortcutScope} timeline={{ ply, end: route.moves.length, seek: onPly }}
+      threatScope={JSON.stringify([route.fen, route.moves])}
       shapes={editing ? undefined : displayedShapes} drawnShapes={editing ? displayedShapes : undefined}
       onDrawingChange={onDrawingChange} />
     <div className="controls" data-board-shortcuts={shortcutScope}>
@@ -91,7 +93,7 @@ function NoteEditor({ detail, submit, disabled }) {
   }
   return <div className="card-annotation-editor">
     <div>
-      <AnnotationBoard route={detail.route} ply={ply} onPly={setPly} shapes={notes.shapes} editing
+      <AnnotationBoard route={detail.route} ply={ply} onPly={setPly} shapes={notes.shapes} editing review
         onDrawingChange={disabled ? undefined : draw} />
       <p>Right-click a square to highlight it. Right-drag to draw an arrow. Repeat to remove a marking.</p>
       {notes.shapes.length === maxCardMarkings && <p role="status">This card has 32 markings. Remove one to add another.</p>}

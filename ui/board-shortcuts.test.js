@@ -153,7 +153,7 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
       return h(WorkspaceBoard, {
         identity: "editor", orientation: "black", game: new Chess(positions[ply - 1] ?? fen),
         history, ply, seek, onMove: () => assert.fail("A shortcut submitted a move"),
-        analysis: { data: { legal: new Map([["g8f6", {}]]) }, arrows: [] },
+        analysis: { data: { legal: new Map([["g8f6", {}]]), sources: { stockfish: { value: { kind: "empty" } } } }, arrows: [] },
       }, h("a", { href: "/analysis" }, "External analysis"));
     }
     const board = () => document.querySelector("main .board-display");
@@ -184,7 +184,8 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
 
     const requests = [];
     t.mock.method(globalThis, "fetch", async (path, options) => {
-      requests.push({ path, method: options?.method });
+      requests.push({ path, method: options?.method, body: options?.body });
+      if (path === "/api/analysis/threat") return Response.json({ status: "unavailable" });
       return Response.json({ move: [], played: [] });
     });
     const puzzle = { dataset: "test", play: 19, step: 0, mode: "study", color: "black",
@@ -192,6 +193,7 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
     await render(h(PuzzleBoard, { view: puzzle, sounds, scope: "study" }));
     assert.equal(await key(board(), "ArrowRight", { shiftKey: true }), false);
     assert.equal(await key(board(), "Enter"), false);
+    assert.equal(await key(board(), "x"), false);
     assert.deepEqual(requests, []);
     const settled = { ...puzzle, result: { rating: "Again" }, legal: [], solution: route };
     await render(h(PuzzleBoard, { view: settled, sounds, scope: "study" }));
@@ -204,6 +206,13 @@ test("mounted board shortcuts use the visible viewer and its existing move actio
     assert.equal(board().dataset.fen, positions[2]);
     assert.ok(requests.every(({ path, method }) => path.includes("move-glyphs/") &&
       !path.includes("step=null") && method !== "POST"));
+    assert.equal(await key(board(), "x"), true);
+    await act(() => new Promise(resolve => setTimeout(resolve, 150)));
+    assert.deepEqual(requests.filter(({ method }) => method === "POST"), [
+      { path: "/api/analysis/threat", method: "POST", body: JSON.stringify({ fen: positions[2] }) },
+    ]);
+    await click("Close review");
+    assert.equal(await key(board(), "x"), false);
 
     await render(null);
     assert.equal(await key(document.body, "f"), false);

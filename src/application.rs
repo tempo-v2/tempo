@@ -32,6 +32,7 @@ pub(super) struct Runtime {
     explorer: Option<crate::explorer_provider::Endpoint>,
     pub(super) drill: crate::drill::Service,
     opening_engine: Option<opening_engine::Endpoint>,
+    tactic_verification: Option<opening_engine::VerificationEndpoint>,
     shutdown: tokio::sync::watch::Sender<bool>,
     study_preparation: Option<tokio::sync::watch::Receiver<()>>,
     writer: writer::Writer,
@@ -59,6 +60,7 @@ impl Runtime {
             explorer: None,
             database,
             opening_engine: None,
+            tactic_verification: None,
             shutdown: tokio::sync::watch::channel(false).0,
             study_preparation: None,
             writer,
@@ -122,6 +124,10 @@ impl Runtime {
             Ok(handoff) => {
                 self.opening_engine =
                     Some(opening_engine::Endpoint::new(&self.database, handoff.owner));
+                self.tactic_verification = Some(opening_engine::VerificationEndpoint::new(
+                    &self.database,
+                    handoff.owner,
+                ));
                 Some(handoff)
             }
             Err(error) => {
@@ -176,6 +182,7 @@ impl Runtime {
     #[cfg(test)]
     pub(super) fn with_test_engine(mut self, owner: u32) -> Self {
         self.opening_engine = Some(opening_engine::Endpoint::new(&self.database, owner));
+        self.tactic_verification = Some(opening_engine::VerificationEndpoint::new(&self.database, owner));
         self
     }
 
@@ -716,7 +723,7 @@ pub(super) async fn prepare_tactic<T: Send + 'static>(
 
 pub(super) struct SaveTactic {
     save: Command<tactic_import::Prepared, Value>,
-    engine: Option<opening_engine::Endpoint>,
+    engine: Option<opening_engine::VerificationEndpoint>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -724,7 +731,7 @@ impl FromRef<App> for SaveTactic {
     fn from_ref(app: &App) -> Self {
         Self {
             save: commands::save_tactic(app.writer.clone()),
-            engine: app.opening_engine.clone(),
+            engine: app.tactic_verification.clone(),
             shutdown: app.shutdown.subscribe(),
         }
     }
@@ -791,7 +798,7 @@ impl CaptureReceipt {
 pub(super) struct SavePgnCapture {
     save: Command<commands::Capture, Value>,
     receipts: commands::CaptureReceipts,
-    engine: Option<opening_engine::Endpoint>,
+    engine: Option<opening_engine::VerificationEndpoint>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -800,7 +807,7 @@ impl FromRef<App> for SavePgnCapture {
         Self {
             save: commands::capture(app.writer.clone()),
             receipts: commands::CaptureReceipts::new(app.database.clone()),
-            engine: app.opening_engine.clone(),
+            engine: app.tactic_verification.clone(),
             shutdown: app.shutdown.subscribe(),
         }
     }
@@ -861,7 +868,7 @@ pub(super) struct ReplacePersonalTactic {
         card_actions::Receipt,
     >,
     database: PathBuf,
-    engine: Option<opening_engine::Endpoint>,
+    engine: Option<opening_engine::VerificationEndpoint>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -870,7 +877,7 @@ impl FromRef<App> for ReplacePersonalTactic {
         Self {
             save: study_storage::replace_tactic(app.writer.clone()),
             database: app.database.clone(),
-            engine: app.opening_engine.clone(),
+            engine: app.tactic_verification.clone(),
             shutdown: app.shutdown.subscribe(),
         }
     }
@@ -2086,6 +2093,7 @@ impl SaveGap {
 }
 owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> crate::ViewResult);
 owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest) -> ViewResult);
+owned_operation!(AnalyzeThreat { opening_engine: Option<opening_engine::Endpoint> }, crate::threat_analysis::analyze, (request: crate::threat_analysis::Request, deadline: tokio::time::Instant) -> ViewResult);
 pub(super) struct BrowseSimilarMoves(PathBuf);
 
 impl FromRef<App> for BrowseSimilarMoves {

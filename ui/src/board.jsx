@@ -6,6 +6,7 @@ import { Chess } from "chess.js";
 import { PieceGlideContext } from "./piece_glide.js";
 import { moveCue } from "./sounds.js";
 import { useBoardShortcuts } from "./board_shortcuts.js";
+import { useThreatOverlay } from "./threat_overlay.jsx";
 
 const promotions = {
   q: { role: "queen", label: "Queen" },
@@ -161,7 +162,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
 
 export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes,
   drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs, badges,
-  boardKey, flipIdentity = identity, onFlip, timeline, shortcutScope, shortcutsBlocked = false }) {
+  boardKey, flipIdentity = identity, onFlip, onToggleThreat, timeline, shortcutScope, shortcutsBlocked = false }) {
   const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
   const [flippedBoard, setFlippedBoard] = useState(null);
@@ -191,6 +192,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   useBoardShortcuts(shortcutScope ?? internalScope, shell, {
     timeline,
     flip: onFlip ?? (() => setFlippedBoard(value => value ? null : { identity: flipIdentity })),
+    threat: onToggleThreat,
     blocked: shortcutsBlocked || Boolean(choices) || retainMoveOnLock,
   });
   useLayoutEffect(() => {
@@ -258,9 +260,26 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
         if (matching.length > 1) setPromotion({ key, choices: matching });
       } : undefined} />
     <span id={internalScope} hidden>F flips the board. {timeline?.end > 0 &&
-      "Left and Right step through moves. Shift plus Left or Right, Home, or End jumps to the first or last position."}</span>
+      "Left and Right step through moves. Shift plus Left or Right, Home, or End jumps to the first or last position."}
+      {onToggleThreat && " X shows or hides the opposing threat."}</span>
     {promotionControls}
   </div>;
+}
+
+export function AnalysisBoard({ children, className, shortcutScope, threatScope, threatActive = true, stockfishPending, ...board }) {
+  const internalScope = useId();
+  const scope = shortcutScope ?? internalScope;
+  const threat = useThreatOverlay({
+    fen: board.game.fen(), turn: board.game.turn(), scope: threatScope ?? board.identity,
+    active: threatActive, stockfishPending, shortcutScope: scope,
+  });
+  const shapes = threat.shape ? [...(board.shapes ?? []), threat.shape] : board.shapes;
+  const content = <>
+    <ChessBoard {...board} shapes={shapes} shortcutScope={scope} onToggleThreat={threat.toggle} />
+    {threat.control}
+    {children}
+  </>;
+  return className ? <div className={className}>{content}</div> : content;
 }
 
 export function MoveSteps({ ply, end, seek, shortcutScope }) {
@@ -276,7 +295,7 @@ export function MoveSteps({ ply, end, seek, shortcutScope }) {
   </div>;
 }
 
-export function Replay({ route, color, ply, onPly, sounds, controlsTarget, renderPositionControls, children }) {
+export function Replay({ route, color, ply, onPly, sounds, controlsTarget, renderPositionControls, children, threatScope, stockfishPending }) {
   const shortcutScope = useId();
   const forward = useRef(null);
   useLayoutEffect(() => sounds.cancel, [sounds]);
@@ -304,8 +323,6 @@ export function Replay({ route, color, ply, onPly, sounds, controlsTarget, rende
     }
     onPly(next);
   }
-  const board = <ChessBoard game={game} orientation={color} identity="replay"
-    flipIdentity={route} shortcutScope={shortcutScope} timeline={{ seek, ply, end: timeline.length }} />;
   const controls = <>
     <MoveSteps ply={ply} end={timeline.length} seek={seek} shortcutScope={shortcutScope} />
     <span>Position {ply} of {route.moves.length}</span>
@@ -316,5 +333,8 @@ export function Replay({ route, color, ply, onPly, sounds, controlsTarget, rende
     {children}
     {renderPositionControls?.(game)}
   </>;
-  return <>{board}{controlsTarget ? createPortal(controls, controlsTarget) : controls}</>;
+  return <AnalysisBoard game={game} orientation={color} identity="replay" threatScope={threatScope} stockfishPending={stockfishPending}
+    flipIdentity={route} shortcutScope={shortcutScope} timeline={{ seek, ply, end: timeline.length }}>
+    {controlsTarget ? createPortal(controls, controlsTarget) : controls}
+  </AnalysisBoard>;
 }

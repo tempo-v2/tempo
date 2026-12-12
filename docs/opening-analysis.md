@@ -123,8 +123,8 @@ board must be visible within the viewport and its scroll containers in the
 current dialog or page. Focused scroll regions, unrelated controls and text
 entry retain their keys.
 Modal coverage, promotion and live move settlement hold shortcut dispatch.
-Each event calls at most one existing seek or flip action. Reaching an endpoint
-again has no effect and holding F cannot toggle repeatedly. The dispatcher
+Each event calls at most one board action. Reaching an endpoint again has no
+effect. Holding F or X cannot toggle repeatedly. The dispatcher
 holds only mounted registrations, performs no fetch or persistence, and
 releases its registrations on unmount.
 
@@ -135,6 +135,21 @@ orientation as its Flip board button. An active Study or Drill board supplies
 orientation only, and a finished puzzle supplies its issued solution range
 only while solution review is open. The first position in that range is the
 issued solver root, which can differ from the normal starting position.
+
+## Opposing threats
+
+Press **X** with focus on an analysis or review board or its move navigation.
+The **Threat (X)** button also works by touch. Open **Review solution** to use
+it on a completed puzzle. The outlined red arrow shows
+Stockfish's best move for the side that is waiting, as if that side could
+move immediately. The arrow is thin when the evaluation barely changes and
+thicker when giving that side the move improves its position. Check and
+terminal positions have no threat arrow. Each board starts with threats off.
+
+The threat request uses only the displayed position and the existing
+Stockfish analysis companion. Position changes cancel obsolete deliveries.
+Turning threats off or hiding the board ends its outstanding read. Board
+orientation and other move arrows are independent of the threat search.
 
 ## Position evidence and comparison
 

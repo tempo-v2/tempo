@@ -7,7 +7,7 @@ import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ActionMenuButton } from "./floating_actions.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
 import { commandAttempt } from "./api.js";
-import { MoveSteps, ChessBoard, play, position } from "./board.jsx";
+import { MoveSteps, AnalysisBoard, play, position } from "./board.jsx";
 import { isMove, SavedStudyDecision } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
 import { nextPuzzleCommand, preparePuzzleCommandImport, resolvePuzzleCommand, savedPuzzleStart, savePuzzleCommand } from "./puzzle-journal.js";
@@ -311,7 +311,8 @@ export function PuzzleBoard({
     failed ? presentation.game : new Chess(view.fen);
   const reviewMove = reviewPly > 0 ? play(shownGame, view.solution.moves[reviewPly - 1]) : null;
   const shownMove = reviewing ? reviewMove && [reviewMove.from, reviewMove.to] : failed ? presentation.lastMove : lastMove;
-  const board = <ChessBoard game={shownGame} orientation={view.color}
+  const board = <AnalysisBoard game={shownGame} orientation={view.color}
+    threatActive={reviewing} threatScope={reviewing ? decision : flipIdentity}
     badges={showAnnotations ? boardGlyphs(shownMove, shownGame, annotations?.move) : null}
     legal={view.legal} identity={`${flipIdentity}/${view.step}`} flipIdentity={flipIdentity} shortcutScope={shortcutScope}
     timeline={reviewing ? { ply: reviewPly, end: view.solution.moves.length, seek } : undefined}
