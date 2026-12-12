@@ -876,6 +876,18 @@ pub fn complete(
     checkpoint: Option<(i64, usize)>,
 ) -> Result<()> {
     let tx = db.transaction()?;
+    complete_in(&tx, id, provider, username, checkpoint)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn complete_in(
+    tx: &Transaction<'_>,
+    id: i64,
+    provider: &str,
+    username: &str,
+    checkpoint: Option<(i64, usize)>,
+) -> Result<()> {
     if let Some((through, _)) = checkpoint {
         tx.execute("INSERT INTO provider_checkpoint VALUES (?1,?2,?3)
             ON CONFLICT(provider,username) DO UPDATE SET through_at=max(through_at,excluded.through_at)",
@@ -887,8 +899,7 @@ pub fn complete(
           replay_upload=0,window_offset=0,window_rejected=0 WHERE id=?1",
         params![id, checkpoint.map_or(0, |(_, rejected)| rejected)],
     )?;
-    refresh_scan_parent(&tx, id)?;
-    tx.commit()?;
+    refresh_scan_parent(tx, id)?;
     Ok(())
 }
 

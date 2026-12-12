@@ -278,24 +278,12 @@ fn detector_turn(
                 } else {
                     legacy.into_ordinal(db)?
                 };
-                yield_turn(
-                    writer,
-                    deadline,
-                    id,
-                    Some(serde_json::to_string(&saved)?),
-                    0,
-                )?;
+                yield_archive_turn(writer, deadline, id, Some(serde_json::to_string(&saved)?))?;
                 return Ok(true);
             }
             legacy @ ArchiveCheckpoint::Legacy { .. } if sealed.is_none() => {
                 let saved = legacy.into_ordinal(db)?;
-                yield_turn(
-                    writer,
-                    deadline,
-                    id,
-                    Some(serde_json::to_string(&saved)?),
-                    0,
-                )?;
+                yield_archive_turn(writer, deadline, id, Some(serde_json::to_string(&saved)?))?;
                 return Ok(true);
             }
             cursor => cursor,
@@ -375,7 +363,7 @@ fn detector_turn(
             ArchiveStep::SkipTo(ordinal) => {
                 v2.after_ordinal = ordinal;
                 let saved = serde_json::to_string(&ArchiveCheckpoint::Ordinal { v2 })?;
-                yield_turn(writer, deadline, id, Some(saved), 0)?;
+                yield_archive_turn(writer, deadline, id, Some(saved))?;
                 return Ok(true);
             }
             ArchiveStep::Complete => (None, None),
@@ -643,10 +631,24 @@ fn run(
     }
     let provider = job.provider.clone();
     let username = job.username.to_ascii_lowercase();
-    writer.background_until(deadline, move |db| {
+    if job.archive_maintenance || job.operation == "mate_audit" {
+        writer.archive_write(deadline, move |tx| {
+            job_store::complete_in(tx, id, &provider, &username, None)
+        })
+    } else {
+        writer.background_until(deadline, move |db| {
+            job_store::complete(db, id, &provider, &username, None)
+        })
+    }
+}
 
-        job_store::complete(db, id, &provider, &username, None)
-    })
+fn yield_archive_turn(
+    writer: &Writer,
+    deadline: Instant,
+    id: i64,
+    cursor: Option<String>,
+) -> Result<()> {
+    writer.archive_write(deadline, move |tx| job_store::yield_turn(tx, id, cursor.as_deref(), 0))
 }
 
 fn yield_turn(
@@ -1356,6 +1358,97 @@ mod tests {
             [comparison], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
         )?, (1, 1));
         writer.close();
+        Ok(())
+    }
+
+    #[test]
+    fn retained_archive_cursor_and_completion_yield_to_the_foreground_writer() -> Result<()> {
+        use crate::{Database, chess, games};
+        use std::sync::mpsc;
+
+        for frozen in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let database = directory.path().join("archive-cursor.sqlite3");
+            let mut db = Database::init(&database)?;
+            let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+            let candidate = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+            let games::Acceptance::Added(game) = games::accept_game(&db, &candidate)? else {
+                bail!("fixture game was not accepted");
+            };
+            let through = games::archive_end(&db)?;
+            let prior = if frozen {
+                serde_json::to_string(&ArchiveCheckpoint::Legacy { through, after: game.clone() })?
+            } else {
+                game.clone()
+            };
+            db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('archive','','scan','running')", [])?;
+            let parent = db.last_insert_rowid();
+            db.execute(
+                "INSERT INTO jobs(provider,username,operation,status,parent_id,archive_scan_child,cursor)
+                 VALUES ('archive','','capture_all','queued',?1,1,?2)",
+                (parent, &prior),
+            )?;
+            let child = db.last_insert_rowid();
+            let snapshot = |db: &Connection| -> Result<(String, String, u64, String)> {
+                Ok(db.query_row(
+                    "SELECT c.status,c.cursor,c.window_offset,p.status
+                     FROM jobs c JOIN jobs p ON p.id=c.parent_id WHERE c.id=?1",
+                    [child], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+                )?)
+            };
+
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+            let _enter = runtime.enter();
+            let writer = Writer::start(Database::open(&database)?, None)?;
+            let feed = Feed::new(writer.stopping())?;
+            let staging = Staging::default();
+            let read = JobReads::open(&database)?;
+            let deadline = || Instant::now() + Duration::from_secs(5);
+            let run_job = |job: &Job| {
+                let deadline = deadline();
+                read.within_turn(deadline, || {
+                    run(&read, &writer, &feed, &staging, job, deadline, &mut PublicationPacing::default())
+                })
+            };
+
+            for stage in ["legacy conversion", "ordinal skip", "completion"] {
+                let job = job_store::next(&mut db, None, true)?.context("missing archive child")?;
+                assert_eq!(job.id, child);
+                let before = snapshot(&db)?;
+                assert_eq!(before.3, "running");
+                let (entered, started) = mpsc::channel();
+                let (release, gate) = mpsc::channel();
+                let foreground = writer.submit(false, move |_| {
+                    entered.send(())?;
+                    gate.recv_timeout(Duration::from_secs(2))?;
+                    Ok(())
+                })?;
+                started.recv_timeout(Duration::from_secs(1)).with_context(|| format!("{stage}: foreground did not enter writer"))?;
+                let attempt = run_job(&job);
+                let _ = release.send(());
+                let refused = attempt.expect_err(stage);
+                assert!(turn_can_resume(&refused));
+                runtime.block_on(foreground.wait()).with_context(|| format!("{stage}: backfill did not yield before the hold expired"))?;
+                assert_eq!(snapshot(&db)?, before);
+
+                yield_archive_turn(&writer, deadline(), child, None)?;
+                let resumed = job_store::next(&mut db, None, true)?.context("missing retained archive child")?;
+                assert_eq!(resumed.id, child);
+                run_job(&resumed)?;
+                let (status, cursor, offset, parent_status) = snapshot(&db)?;
+                let ArchiveCheckpoint::Ordinal { v2 } = ArchiveCheckpoint::decode(Some(&cursor))? else {
+                    bail!("{stage}: no ordinal checkpoint after retry");
+                };
+                assert_eq!(v2.through, through);
+                assert_eq!(v2.legacy_after_id.as_deref(), Some(game.as_str()));
+                assert_eq!(v2.after_ordinal, if stage == "legacy conversion" { 0 } else { through });
+                assert_eq!(offset, 0);
+                let terminal = stage == "completion";
+                assert_eq!(status, if terminal { "done" } else { "queued" });
+                assert_eq!(parent_status, if terminal { "done" } else { "running" });
+            }
+            writer.close();
+        }
         Ok(())
     }
 
