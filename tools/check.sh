@@ -244,6 +244,9 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::failed_sealed_detector_preserves_retry_and_admits_siblings
     check_boundary uploads::tests::failed_unsealed_detector_releases_capacity_and_retries_through_admission
     check_boundary game_pipeline::tests::schema_88_failed_detector_recovers_the_exact_remaining_sealed_bytes
+    check_boundary jobs::tests::retained_v1_comparison_retry_applies_only_the_saved_mismatch_suffix
+    check_boundary job_store::tests::legacy_unscanned_games_migrate_and_resume_through_the_current_worker
+    check_boundary job_store::tests::queued_turns_migrate_and_rotate_in_durable_order
     check_boundary jobs::tests::archive_rotates_detector_capacity_after_each_game
     check_boundary book_recovery_tests::games_checkpoints_a_held_provider_after_the_launcher_runtime_stops
     check_boundary game_pipeline::tests::archive_upload_rolls_back_game_and_job_fanout_when_checkpoint_fails

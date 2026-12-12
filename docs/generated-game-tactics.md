@@ -31,9 +31,10 @@ most one parked 32 MiB seal per registered tactic family are allowed. The
 256 MiB active Games staging pool and the separate 192 MiB parking pool
 permit up to 448 MiB in total for new admissions. A parked seal delays
 new production for its own family and leaves other families eligible.
-Explicit Retry applies the retained bytes. New detector revisions retain
-separate findings at the same occurrence and exact re-delivery preserves
-the original verdict.
+Explicit Retry applies the retained bytes. Revisions of the pin, skewer and
+discovery detectors retain separate findings at the same occurrence. Exact
+re-delivery preserves the original verdict. Earlier sealed repertoire
+comparisons retain their revision 1 codec. Current comparisons use revision 2.
 
 Qualification pulls one indexed ready head per finding lane, including a
 shared lane for the three new families. It selects by
@@ -68,7 +69,8 @@ finding. Incomplete or expired evidence follows the existing retry rules.
 
 New motif claims rank below short mates, hanging pieces and forks at the
 same occurrence. Among qualified new motifs use the shortest proved route
-and UCI order for ties. A higher-ranked or shorter published result revises
+and UCI order for ties. Identical routes prefer skewer, pin, discovered
+check, then discovered attack. A preferred published result revises
 the same card through an immutable content version. The active attempt,
 accepted grade and receipts retain their original versions. The normal
 game backlog applies its existing recency and allowance rules. The
