@@ -1,0 +1,322 @@
+use super::*;
+use anyhow::Context;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use serde_json::{Value, json};
+
+struct Italian {
+    _directory: tempfile::TempDir,
+    db: Connection,
+    now: i64,
+    day: String,
+    c3: String,
+    b4: String,
+    ng5: String,
+}
+
+impl Italian {
+    fn new(transposed: bool, b4_review: bool) -> Result<Self> {
+        let directory = tempfile::tempdir()?;
+        let mut db = db::Database::init(&directory.path().join("italian-pass.sqlite3"))?;
+        let short = chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 *")?.main;
+        let continuation = chess::parse_gap_pgn(if transposed {
+            "1. Nf3 Nc6 2. e4 e5 3. Bc4 Bc5 4. c3 Nf6 5. d4 exd4 6. b4 *"
+        } else {
+            "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 Nf6 5. d4 exd4 6. b4 *"
+        })?
+        .main;
+        assert_eq!(short.fen, continuation.fen);
+        assert_eq!(
+            chess::position_id(&chess::board_at(&short, 6)?),
+            chess::position_id(&chess::board_at(&continuation, 6)?),
+        );
+        assert_eq!(continuation.moves.starts_with(&short.moves), !transposed);
+        let save = |name: &str, route, start_at, parent| {
+            crate::catalog::save_opening(
+                &db,
+                &crate::catalog::OpeningInput {
+                    name: name.into(),
+                    color: "white".into(),
+                    route,
+                    start_at,
+                },
+                parent,
+            )
+        };
+        let short_line = save("Italian", short, 0, None)?;
+        save(
+            "Two Knights",
+            chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. Ng5 *")?.main,
+            0,
+            Some(&short_line),
+        )?;
+        let continuation_line = save("Italian continuation", continuation, 8, Some(&short_line))?;
+        let card = |movement: &str| -> Result<String> {
+            Ok(db.query_row(
+                "SELECT id FROM active_cards WHERE kind='opening' AND answers=json_array(?1)",
+                [movement],
+                |row| row.get(0),
+            )?)
+        };
+        let (c3, b4, ng5) = (card("c2c3")?, card("b2b4")?, card("f3g5")?);
+        let memberships = |card: &str| -> Result<Vec<String>> {
+            let mut query = db.prepare(
+                "SELECT line FROM opening_reply_line r JOIN active_opening_routes o ON o.id=r.line WHERE card=?1 ORDER BY line",
+            )?;
+            let lines = query.query_map([card], |row| row.get(0))?;
+            Ok(lines.collect::<rusqlite::Result<_>>()?)
+        };
+        assert_eq!(memberships(&c3)?, [short_line]);
+        assert_eq!(memberships(&b4)?, [continuation_line]);
+
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('tactic','tactic','Daily tactic','white',?1,'daily-tactic',json_array('e2e4'))",
+            [chess::fen(&chess::position("")?)],
+        )?;
+        let now = Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO learning
+             SELECT id,5,3,?1,CASE WHEN id IN (?3,?4,?5,'tactic') THEN ?1 ELSE ?2 END
+             FROM active_cards WHERE id<>?5 OR ?6",
+            (now - 86_400, now + 86_400, &c3, &ng5, &b4, b4_review),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let day = daily_store::day_at(now)?;
+        db.execute(
+            "UPDATE daily_due SET ordinal=ordinal+100 WHERE kind='opening'",
+            [],
+        )?;
+        db.execute("UPDATE daily_due SET ordinal=0 WHERE card_id=?1", [&c3])?;
+        db.execute("UPDATE daily_due SET ordinal=1 WHERE card_id=?1", [&ng5])?;
+        db.execute("UPDATE daily_due SET ordinal=2 WHERE card_id=?1", [&b4])?;
+        db.execute(
+            "UPDATE daily_day SET mix_balance=-2000000 WHERE day=?1",
+            [&day],
+        )?;
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        daily_store::order::prepare_test(&mut db, now)?;
+        Ok(Self {
+            _directory: directory,
+            db,
+            now,
+            day,
+            c3,
+            b4,
+            ng5,
+        })
+    }
+
+    fn order(&self) -> Result<Vec<String>> {
+        let mut query = self.db.prepare(
+            "SELECT e.card FROM study_order_state s JOIN study_order_entry e ON e.generation=s.head
+             ORDER BY e.ordinal",
+        )?;
+        Ok(query
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn charged(&self) -> Result<i64> {
+        Ok(self.db.query_row(
+            "SELECT opening_charged FROM daily_day WHERE day=?1",
+            [&self.day],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn next(&mut self) -> Result<Value> {
+        let view = next_at(
+            &mut self.db,
+            Next {
+                after: None,
+                dataset: None,
+            },
+            self.now,
+        )?
+        .context("expected prepared Study work")?;
+        Ok(serde_json::to_value(view)?)
+    }
+
+    fn command(&mut self, view: &Value, action: Value) -> Result<Value> {
+        opening_command_at(
+            &mut self.db,
+            serde_json::from_value(json!({
+                "dataset": view["dataset"],
+                "run": view["opening"]["run"],
+                "revision": view["opening"]["revision"],
+                "action": action,
+            }))?,
+            self.now,
+        )
+    }
+
+    fn play(&mut self, view: &Value, role: &str, movement: &str) -> Result<Value> {
+        assert_eq!(view["opening"]["role"], role, "{view}");
+        self.command(view, json!({"kind":"play", "movement":movement}))
+    }
+
+    fn reach_c3(&mut self, mut view: Value) -> Result<Value> {
+        for movement in ["e2e4", "g1f3", "f1c4"] {
+            let accepted = self.play(&view, "recall", movement)?;
+            assert!(accepted["view"]["opening"]["feedback"]["rating"].is_null());
+            view = self.command(&accepted["view"], json!({"kind":"advance"}))?["view"].clone();
+        }
+        Ok(view)
+    }
+}
+
+#[test]
+fn prepared_pass_connects_due_and_new_before_the_intervening_tactic() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    assert_eq!(
+        fixture.order()?,
+        [
+            fixture.c3.as_str(),
+            fixture.b4.as_str(),
+            "tactic",
+            fixture.ng5.as_str()
+        ],
+        "the background order must group the independently authored occurrences",
+    );
+    let first = fixture.next()?;
+    let run = first["opening"]["run"].clone();
+    assert_eq!(fixture.charged()?, 0);
+    let c3 = fixture.reach_c3(first)?;
+    let accepted = fixture.play(&c3, "scheduled", "c2c3")?;
+    assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+    assert_eq!(fixture.charged()?, 0);
+    let d4 = fixture.command(&accepted["view"], json!({"kind":"advance"}))?["view"].clone();
+    assert_eq!(d4["opening"]["run"], run);
+    let accepted = fixture.play(&d4, "recall", "d2d4")?;
+    assert!(accepted["view"]["opening"]["feedback"]["rating"].is_null());
+    assert_eq!(fixture.charged()?, 0);
+    let b4 = fixture.command(&accepted["view"], json!({"kind":"advance"}))?["view"].clone();
+    assert_eq!(b4["opening"]["run"], run);
+    assert_eq!(b4["opening"]["guide"], "b2b4");
+    assert_eq!(fixture.charged()?, 1);
+    let accepted = fixture.play(&b4, "teach", "b2b4")?;
+    assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+    assert_eq!(accepted["view"]["opening"]["phase"], "complete");
+    let writes = fixture.db.total_changes();
+    assert_eq!(fixture.play(&b4, "teach", "b2b4")?, accepted);
+    assert_eq!(fixture.db.total_changes(), writes);
+    assert_eq!(fixture.charged()?, 1);
+    let grades = {
+        let mut query = fixture
+            .db
+            .prepare("SELECT card_id FROM attempts WHERE result IS NOT NULL ORDER BY id")?;
+        query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    assert_eq!(grades, [fixture.c3.clone(), fixture.b4.clone()]);
+    assert!(fixture.command(&accepted["view"], json!({"kind":"leave"}))?["view"].is_null());
+    let tactic = fixture.next()?;
+    assert_eq!(tactic["kind"], "tactic");
+    assert_eq!(
+        study_store::test_attempt_card(&fixture.db, tactic["attempt"].as_i64().unwrap())?,
+        "tactic"
+    );
+    Ok(())
+}
+
+#[test]
+fn transposed_saved_continuation_keeps_the_ordinary_queue_order() -> Result<()> {
+    // A due b4 is ready in both cases. Only the exact prefix can join the pass.
+    let exact = Italian::new(false, true)?;
+    assert_eq!(
+        exact.order()?,
+        [
+            exact.c3.as_str(),
+            exact.b4.as_str(),
+            "tactic",
+            exact.ng5.as_str()
+        ],
+    );
+    let mut fixture = Italian::new(true, true)?;
+    assert_eq!(
+        fixture.order()?,
+        [
+            fixture.c3.as_str(),
+            "tactic",
+            fixture.ng5.as_str(),
+            fixture.b4.as_str()
+        ],
+    );
+    let first = fixture.next()?;
+    let c3 = fixture.reach_c3(first)?;
+    let accepted = fixture.play(&c3, "scheduled", "c2c3")?;
+    assert_eq!(accepted["view"]["opening"]["phase"], "complete");
+    assert_eq!(fixture.charged()?, 0);
+    assert!(fixture.command(&accepted["view"], json!({"kind":"leave"}))?["view"].is_null());
+    assert_eq!(fixture.next()?["kind"], "tactic");
+    Ok(())
+}
+
+#[test]
+fn prepared_next_needs_neither_route_membership_nor_per_ply_catalog_reads() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    fixture.db.flush_prepared_statement_cache();
+    fixture
+        .db
+        .authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "opening_reply_line",
+                ..
+            } => Authorization::Deny,
+            AuthAction::Read { .. } if context.accessor == Some("active_opening_position") => {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+    let issued = fixture.next();
+    fixture
+        .db
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    let issued = issued?;
+    assert_eq!(issued["opening"]["role"], "recall");
+    assert_eq!(fixture.charged()?, 0);
+    Ok(())
+}
+
+#[test]
+fn compatible_queue_refill_keeps_issued_pass_successor() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    let first = fixture.next()?;
+    let run = first["opening"]["run"].clone();
+    let c3 = fixture.reach_c3(first)?;
+    let c3_receipt = fixture.play(&c3, "scheduled", "c2c3")?;
+    assert_eq!(c3_receipt["view"]["opening"]["phase"], "accepted");
+
+    // An unexhausted window below the refill watermark uses the ordinary
+    // preparation path while this pass still owns its next addressed member.
+    let head = |db: &Connection| -> Result<(i64, String)> {
+        Ok(db.query_row(
+            "SELECT s.head,e.card FROM study_order_state s JOIN study_order_entry e
+             ON (e.generation,e.ordinal)=(s.head,s.cursor) AND s.basis=s.revision",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    };
+    let (before, card) = head(&fixture.db)?;
+    assert_eq!(card, fixture.b4);
+    fixture
+        .db
+        .execute("UPDATE study_order_state SET complete=0", [])?;
+    daily_store::order::prepare_test(&mut fixture.db, fixture.now)?;
+    let (after, card) = head(&fixture.db)?;
+    assert_ne!(after, before);
+    assert_eq!(card, fixture.b4);
+
+    let writes = fixture.db.total_changes();
+    assert_eq!(fixture.play(&c3, "scheduled", "c2c3")?, c3_receipt);
+    assert_eq!(fixture.db.total_changes(), writes);
+    let d4 = fixture.command(&c3_receipt["view"], json!({"kind":"advance"}))?["view"].clone();
+    let d4_receipt = fixture.play(&d4, "recall", "d2d4")?;
+    let b4 = fixture.command(&d4_receipt["view"], json!({"kind":"advance"}))?["view"].clone();
+    assert_eq!(b4["opening"]["run"], run);
+    assert_eq!(b4["opening"]["guide"], "b2b4");
+    assert_eq!(fixture.charged()?, 1);
+    Ok(())
+}

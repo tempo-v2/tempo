@@ -1,5 +1,5 @@
 //! Queue's bounded published order. Only the background builder reads lane policy.
-use super::{Day, Preparation, Preparing, day, day_at, ready_work};
+use super::{Day, Preparation, Preparing, day, day_at, opening_pass, ready_work};
 use crate::{
     daily_plan::{self, Group},
     queue_store,
@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::poll_fn,
     task::Poll,
     time::{Duration, Instant},
@@ -32,6 +32,7 @@ pub(super) struct EmptyOrderRetry {
 const FOCUS_WITNESS_BUDGET: Duration = Duration::from_millis(500);
 pub(crate) const GAME_ORDINAL: i64 = -1;
 const ORDER_FINISH_BUDGET: Duration = Duration::from_millis(100);
+const OPENING_GROUP_BUDGET: Duration = Duration::from_millis(250);
 
 /// Identity of one ready prepared order. Consumers may compare it for equality.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,6 +83,8 @@ pub(crate) struct Entry {
     pub generation: i64,
     pub ordinal: i64,
     pub opening_pass: Option<String>,
+    pub opening_prepared: Option<String>,
+    pub opening_singleton: Option<String>,
 }
 
 pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
@@ -111,8 +114,23 @@ fn read_entry(db: &Connection, generation: i64, ordinal: i64) -> Result<Option<E
          FROM study_order_entry WHERE generation=?1 AND ordinal=?2",
         (generation,ordinal), |r| Ok(Entry { card:r.get(0)?, kind:r.get(1)?, availability:r.get(2)?,
             schedule:r.get(3)?, balance:r.get(4)?, pending_after:r.get(5)?, pending_accepted_at:r.get(6)?,
-            obligation:r.get(7)?, generation, ordinal, opening_pass:r.get(8)?, affects_kind_order:r.get(9)? }),
+            obligation:r.get(7)?, generation, ordinal, opening_pass:r.get(8)?, affects_kind_order:r.get(9)?,
+            opening_prepared: None, opening_singleton: None }),
     ).optional()?)
+}
+
+pub(crate) fn opening_content(
+    db: &Connection, entry: &Entry, singleton: bool,
+) -> Result<(String, Option<String>)> {
+    let sql = if singleton {
+        "SELECT opening_prepared,opening_singleton FROM study_order_entry WHERE (generation,ordinal)=(?1,?2)"
+    } else {
+        "SELECT opening_prepared,NULL FROM study_order_entry WHERE (generation,ordinal)=(?1,?2)"
+    };
+    db.query_row(sql, (entry.generation, entry.ordinal), |row| {
+        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
+    }).optional()?.and_then(|(prepared, single)| prepared.map(|prepared| (prepared, single)))
+        .ok_or_else(|| Preparing.into())
 }
 
 pub(crate) fn discard_game_entry(db: &Connection, entry: &Entry) -> Result<()> {
@@ -246,6 +264,7 @@ struct Input {
     intro: [VecDeque<Entry>; 2],
     immediate: VecDeque<Entry>,
     pending: VecDeque<Pending>,
+    retained: Vec<(Entry, opening_pass::Member)>,
     day: Day,
     remaining: usize,
 }
@@ -264,6 +283,8 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         generation: 0,
         ordinal: 0,
         opening_pass: None,
+        opening_prepared: None,
+        opening_singleton: None,
     })
 }
 
@@ -498,6 +519,7 @@ async fn capture_resumable(
             Some(input) => (Some(input.scope), input.ready, input.intro, input.pending, input.route_deferred),
             None => (None, false, VecDeque::new(), VecDeque::new(), false),
         };
+        let retained = compatible_opening_prefix(db, &day, scope.as_ref(), &mut remaining)?;
         return Ok(Some(Input {
             revision,
             key: key.to_owned(),
@@ -517,6 +539,7 @@ async fn capture_resumable(
             intro: [intro, VecDeque::new()],
             immediate: VecDeque::new(),
             pending,
+            retained,
             day,
             remaining,
         }));
@@ -553,6 +576,7 @@ async fn capture_resumable(
             VecDeque::new()
         },
     ];
+    let retained = compatible_opening_prefix(db, &day, None, &mut remaining)?;
     Ok(Some(Input {
         revision,
         key: key.to_owned(),
@@ -572,9 +596,51 @@ async fn capture_resumable(
         intro,
         immediate,
         pending,
+        retained,
         day,
         remaining,
     }))
+}
+
+/// Keep up to three exact members of an issued pass at the head of a refill.
+/// Its Queue cursor is independent of the Study run and the captured rank.
+fn compatible_opening_prefix(
+    db: &Connection,
+    day: &Day,
+    focus: Option<&super::focus::Scope>,
+    remaining: &mut usize,
+) -> Result<Vec<(Entry, opening_pass::Member)>> {
+    let current: Option<(i64, i64, i64, String, usize)> = db.query_row(
+        "SELECT s.head,s.cursor,s.size,p.plan,p.cursor
+         FROM queue_opening_pass p CROSS JOIN study_order_state s
+         WHERE p.singleton=1 AND p.day=?1 AND p.opening_prepared IS NOT NULL
+           AND s.singleton=1 AND s.day=?1 AND s.basis=s.revision
+           AND s.grouped_ready=1 AND s.authored_prefix_ready=1 AND s.cursor<s.size",
+        [&day.key],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    ).optional()?;
+    let Some((generation, cursor, size, raw, next)) = current else { return Ok(Vec::new()) };
+    let Ok(plan) = serde_json::from_str::<opening_pass::Pass>(&raw) else { return Ok(Vec::new()) };
+    let active_focus = if focus.is_some() { super::focus::active_request(db, &day.key)? } else { None };
+    if plan.focus != active_focus {
+        return Ok(Vec::new());
+    }
+    let mut prefix = Vec::new();
+    for (ordinal, member) in (cursor..size).zip(plan.members.into_iter().skip(next))
+        .take(opening_pass::MAX_GROUP_MEMBERS - 1)
+    {
+        let Some(mut entry) = read_entry(db, generation, ordinal)? else { break };
+        if !member.matches(&entry) || !member.remains_ready(db, day, plan.focus.as_deref())? {
+            break;
+        }
+        let Ok((prepared, _)) = opening_content(db, &entry, false) else { break };
+        let bytes = prepared.len() + entry.opening_pass.as_ref().map_or(0, String::len) + entry.card.len();
+        let Some(left) = remaining.checked_sub(bytes) else { break };
+        *remaining = left;
+        entry.opening_prepared = Some(prepared);
+        prefix.push((entry, member));
+    }
+    Ok(prefix)
 }
 
 async fn read_immediate(
@@ -808,6 +874,10 @@ impl Input {
             .min(self.focus_deadline.unwrap_or(deadline));
         quantum.limit_sql(db, group_deadline, stop);
         let stopped = || Instant::now() >= group_deadline || stop.is_some_and(|stop| *stop.borrow());
+        if let Some(pending) = self.pending.front() {
+            self.retained.truncate(pending.after.saturating_sub(self.selected).max(0) as usize);
+        }
+        let retained: HashSet<_> = self.retained.iter().map(|(entry, _)| entry.card.as_str()).collect();
         let mut witnesses = HashMap::new();
         let mut unavailable = self.route_deferred;
         let mut logged = false;
@@ -815,7 +885,7 @@ impl Input {
         let candidates = self.pending.iter().map(|pending| &pending.entry)
             .chain(self.review[0].iter())
             .chain(self.intro[0].iter())
-            .filter(|entry| entry.kind == "opening");
+            .filter(|entry| entry.kind == "opening" && !retained.contains(entry.card.as_str()));
         for entry in candidates {
             if witnesses.contains_key(&entry.card) || unwitnessed.contains(&entry.card) {
                 continue;
@@ -869,14 +939,18 @@ impl Input {
                 self.transient_witness_failure = true;
             }
         }
-        quantum.limit_sql(db, deadline, stop);
-
         self.review[0].retain(|entry| {
+            if retained.contains(entry.card.as_str()) {
+                return false;
+            }
             let keep = witnesses.contains_key(&entry.card);
             unavailable |= !keep;
             keep
         });
         self.intro[0].retain(|entry| {
+            if retained.contains(entry.card.as_str()) {
+                return false;
+            }
             let keep = witnesses.contains_key(&entry.card);
             unavailable |= !keep;
             keep
@@ -887,17 +961,162 @@ impl Input {
             keep
         });
         self.lanes_ready &= !unavailable;
-        let (mut entries, complete) = self.build();
-        let attached = super::opening_pass::attach(
-            &mut entries, witnesses, self.selected, &mut self.remaining,
-        );
-        if attached.is_err() {
-            entries.retain(|entry| entry.kind != "opening" || entry.opening_pass.is_some());
-            return (entries, false, true);
-        }
-        (entries, complete, unavailable)
+        let grouping = (Instant::now() + OPENING_GROUP_BUDGET).min(group_deadline);
+        let alternate_deadline = grouping.min(Instant::now() + OPENING_GROUP_BUDGET / 2);
+        quantum.limit_sql(db, alternate_deadline, stop);
+        let alternates = if self.lanes_ready && self.focus.as_ref().is_none_or(|scope| scope.line.is_none()) {
+            opening_pass::alternate_routes(
+                db,
+                self.review[0].iter().chain(&self.intro[0]).map(|entry| entry.card.as_str()),
+                &witnesses, &mut self.remaining, alternate_deadline, quantum,
+            ).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        quantum.limit_sql(db, grouping, stop);
+        let (entries, complete, failed) =
+            self.build_prepared(db, witnesses, &alternates, grouping, quantum).await;
+        quantum.limit_sql(db, deadline, stop);
+        (entries, complete, unavailable || failed)
     }
 
+    async fn build_prepared(
+        &mut self,
+        db: &Connection,
+        mut witnesses: HashMap<String, opening_pass::Witness>,
+        alternates: &[opening_pass::RouteContent],
+        grouping: Instant,
+        quantum: &super::Quantum,
+    ) -> (Vec<Entry>, bool, bool) {
+        let mut entries = Vec::with_capacity(WINDOW);
+        let mut unavailable = false;
+        for (mut entry, member) in std::mem::take(&mut self.retained) {
+            if self.lanes_ready && self.focus.is_none() {
+                self.balance = daily_plan::opening_pass_balance(
+                    self.balance, self.reviews, self.introductions, member.introduction,
+                );
+                entry.balance = Some(self.balance);
+            } else {
+                entry.balance = None;
+            }
+            self.last = Some("opening".to_owned());
+            self.reviews -= i64::from(!member.introduction);
+            self.introductions -= i64::from(member.introduction);
+            entries.push(entry);
+        }
+        while entries.len() < WINDOW {
+            let selected = self.selected + entries.len() as i64;
+            let before = (self.balance, self.reviews, self.introductions);
+            let Some(mut entry) = self.choose(selected) else {
+                return (entries, self.lanes_ready && !unavailable, unavailable);
+            };
+            if entry.kind == "opening" {
+                let limit = (WINDOW - entries.len()).min(opening_pass::MAX_GROUP_MEMBERS);
+                let limit = self.pending.front().map_or(limit, |pending| {
+                    limit.min(pending.after.saturating_sub(selected).max(0) as usize)
+                });
+                if self.lanes_ready && limit > 1 && entry.pending_after.is_none()
+                    && Instant::now() < grouping
+                {
+                    let ready: HashSet<_> = self.review[0].iter().chain(&self.intro[0])
+                        .filter(|candidate| witnesses[&candidate.card].member.pending_after.is_none())
+                        .map(|candidate| candidate.card.as_str())
+                        .chain(std::iter::once(entry.card.as_str())).collect();
+                    if let Ok(Some(group)) = opening_pass::connect(
+                        db, &entry.card, &ready, &witnesses, alternates, limit, grouping, quantum,
+                    ).await
+                        && let Some(rows) = self.take_group(group, &entry, &witnesses, before, selected)
+                    {
+                        for row in &rows {
+                            witnesses.remove(&row.card);
+                        }
+                        entries.extend(rows);
+                        self.last = Some("opening".to_owned());
+                        continue;
+                    }
+                }
+                let Some(witness) = witnesses.remove(&entry.card) else {
+                    unavailable = true;
+                    self.lanes_ready = false;
+                    continue;
+                };
+                match witness.into_single(entry.balance, selected).encode() {
+                    Ok((pass, prepared)) => {
+                        entry.opening_pass = Some(pass);
+                        entry.opening_prepared = Some(prepared);
+                    }
+                    Err(_) => {
+                        unavailable = true;
+                        self.lanes_ready = false;
+                        continue;
+                    }
+                }
+            }
+            if entry.affects_kind_order {
+                self.last = Some(entry.kind.clone());
+            }
+            entries.push(entry);
+        }
+        (entries, false, unavailable)
+    }
+
+    fn take_group(
+        &mut self,
+        mut group: opening_pass::Payload,
+        anchor: &Entry,
+        witnesses: &HashMap<String, opening_pass::Witness>,
+        (mut balance, mut reviews, mut introductions): (i64, i64, i64),
+        selected: i64,
+    ) -> Option<Vec<Entry>> {
+        // Construct the entire group and its separately prepared first move
+        // before changing the inventory. A bounded failure leaves the anchor.
+        let mut rows = Vec::with_capacity(group.pass.members.len());
+        for (index, member) in group.pass.members.iter().enumerate() {
+            let lane = if member.introduction { &self.intro[0] } else { &self.review[0] };
+            let mut row = if member.card == anchor.card {
+                anchor.clone()
+            } else {
+                lane.iter().find(|entry| member.matches(entry))?.clone()
+            };
+            if self.focus.is_none() {
+                balance = daily_plan::opening_pass_balance(balance, reviews, introductions, member.introduction);
+                row.balance = Some(balance);
+            }
+            reviews -= i64::from(!member.introduction);
+            introductions -= i64::from(member.introduction);
+            group.pass.balances[index] = row.balance;
+            let witness = witnesses.get(&member.card)?.clone().into_single(row.balance, selected + index as i64);
+            if index == 0 {
+                row.opening_singleton = Some(serde_json::to_string(&witness).ok()?);
+            } else {
+                let (pass, prepared) = witness.encode().ok()?;
+                row.opening_pass = Some(pass);
+                row.opening_prepared = Some(prepared);
+            }
+            rows.push(row);
+        }
+        let (pass, prepared) = group.encode().ok()?;
+        let first = rows.first_mut()?;
+        // The compiler already metered the singleton. Account for the new
+        // group payload and the wrapper around that original offer.
+        let remaining = self.remaining.checked_sub(pass.len() + prepared.len() + 64)?;
+        if first.opening_singleton.as_ref()?.len() > 1_310_720 {
+            return None;
+        }
+        first.opening_pass = Some(pass);
+        first.opening_prepared = Some(prepared);
+        for member in group.pass.members.iter().filter(|member| member.card != anchor.card) {
+            let lane = if member.introduction { &mut self.intro[0] } else { &mut self.review[0] };
+            let index = lane.iter().position(|entry| member.matches(entry))
+                .expect("group members were looked up before consuming any lane entry");
+            lane.remove(index);
+        }
+        (self.balance, self.reviews, self.introductions, self.remaining) =
+            (balance, reviews, introductions, remaining);
+        Some(rows)
+    }
+
+    #[cfg(test)]
     fn build(&mut self) -> (Vec<Entry>, bool) {
         let mut entries = Vec::with_capacity(WINDOW);
         while entries.len() < WINDOW {
@@ -1014,7 +1233,9 @@ fn insert_entries(tx: &Connection, generation: i64, entries: &[Entry]) -> Result
 
 pub(super) fn insert_entry(tx: &Connection, generation: i64, ordinal: i64, entry: &Entry) -> Result<()> {
     let mut insert = tx.prepare_cached(
-        "INSERT INTO study_order_entry VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+        "INSERT INTO study_order_entry(generation,ordinal,card,kind,availability,schedule,balance,pending_after,
+            pending_accepted_at,obligation,opening_pass,affects_kind_order,opening_prepared,opening_singleton)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
     )?;
     insert.execute(params![
             generation,
@@ -1028,7 +1249,9 @@ pub(super) fn insert_entry(tx: &Connection, generation: i64, ordinal: i64, entry
             entry.pending_accepted_at,
             entry.obligation,
             entry.opening_pass,
-            entry.affects_kind_order
+            entry.affects_kind_order,
+            entry.opening_prepared,
+            entry.opening_singleton,
     ])?;
     Ok(())
 }
@@ -1175,6 +1398,7 @@ pub(super) async fn prepare(
 
 #[cfg(test)]
 pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
+    crate::db::install_prepared_opening_content(db)?;
     let key = day_at(now)?;
     let Some((generation, revision)) = reserve(db, &key, false, false)? else {
         return Ok(());
@@ -1951,6 +2175,8 @@ mod tests {
             generation: 0,
             ordinal: 0,
             opening_pass: Some(opening_pass.clone()),
+            opening_prepared: None,
+            opening_singleton: None,
         }).collect();
         let publication = DuePublication {
             basis, key, revision, selected, captured_size: 0, entries,

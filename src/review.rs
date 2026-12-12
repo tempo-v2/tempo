@@ -369,8 +369,8 @@ fn next_with_source(
                 let content = opening_line::PassContent {
                     line: pass.line,
                     version: pass.version,
-                    route: pass.route,
                     targets: pass.targets,
+                    prepared: pass.prepared,
                 };
                 match opening_line::start_pass(&tx, &target.card, target.work, now, Some(content)) {
                     Ok(view) => Some(view),
@@ -408,6 +408,10 @@ fn next_with_source(
         return Ok(view);
     }
 }
+
+#[cfg(test)]
+#[path = "review/prepared_opening_tests.rs"]
+mod prepared_opening_tests;
 
 #[cfg(test)]
 mod tests {

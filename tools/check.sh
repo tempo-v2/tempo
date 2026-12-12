@@ -60,6 +60,10 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::unavailable_opening_work_leaves_personal_backlogs_available
     check_boundary preview_tests::study_next_serves_personal_tactics_when_opening_witness_is_unavailable
     check_boundary review::tests::unavailable_group_member_keeps_the_first_opening_issuable
+    check_boundary review::prepared_opening_tests::prepared_pass_connects_due_and_new_before_the_intervening_tactic
+    check_boundary review::prepared_opening_tests::transposed_saved_continuation_keeps_the_ordinary_queue_order
+    check_boundary review::prepared_opening_tests::prepared_next_needs_neither_route_membership_nor_per_ply_catalog_reads
+    check_boundary review::prepared_opening_tests::compatible_queue_refill_keeps_issued_pass_successor
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_single_opening
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_grouped_opening
     check_boundary daily_store::tests::saturated_pending_counts_report_lower_bounds_without_scanning_the_suffix

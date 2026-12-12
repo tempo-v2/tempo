@@ -1,7 +1,7 @@
 //! Openings prepares authored branch evidence independently of Study and Queue.
 use crate::{catalog, chess, db, opening_variants, writer::Writer};
 use anyhow::{Result, ensure};
-use pgn_reader::shakmaty::{Chess, Position};
+use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -17,14 +17,6 @@ const MAX_SNAPSHOT_BYTES: usize = 16 * 1024;
 const WRITE_CHUNK: usize = 128;
 const DEADLINE: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(5);
-
-pub(crate) fn root(board: &Chess) -> String {
-    chess::id(&["opening-study-prefix-v1", &chess::position_id(board)])
-}
-
-pub(crate) fn extend(prefix: &str, movement: &str) -> String {
-    chess::id(&["opening-study-prefix-move-v1", prefix, movement])
-}
 
 type IssuedRetries = BTreeMap<usize, Vec<String>>;
 
@@ -130,7 +122,7 @@ fn build(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<BTreeSet<Witness
             |owner: &str, route: chess::Route, start_at: usize, only_anchor: bool| -> Result<()> {
                 budget.plies(route.moves.len())?;
                 let mut board = chess::position(&route.fen)?;
-                let mut prefix = root(&board);
+                let mut prefix = chess::opening_prefix_root(&board);
                 for (ply, raw) in route.moves.iter().enumerate() {
                     ensure!(!stopped(), "Opening branch preparation expired");
                     let movement = chess::parse_move(&board, raw)?;
@@ -172,7 +164,7 @@ fn build(db: &Connection, stopped: &dyn Fn() -> bool) -> Result<BTreeSet<Witness
                             );
                         }
                     }
-                    prefix = extend(&prefix, &canonical);
+                    prefix = chess::extend_opening_prefix(&prefix, &canonical);
                     board.play_unchecked(movement);
                 }
                 Ok(())

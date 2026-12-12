@@ -43,7 +43,7 @@ impl Fixture {
                 SELECT DISTINCT repertoire_id AS repertoire,color,0 AS generation FROM cards;
             CREATE VIEW opening_catalog_reply AS
                 SELECT repertoire_id AS repertoire,color,0 AS generation,id AS card,epoch,
-                    published_context AS context FROM cards;
+                    position_id AS position,1-active AS quarantined,published_context AS context FROM cards;
             CREATE VIEW current_opening_catalog_reply AS
                 SELECT id AS card,epoch,study_label FROM active_cards WHERE kind='opening';
             CREATE VIEW active_opening_position AS
@@ -1264,8 +1264,8 @@ async fn authoring_disclosure_reads_only_addressed_opening_facts() -> Result<()>
         Some(PassContent {
             line,
             version: chess::id(&[&encoded]),
-            route: serde_json::from_str(&encoded)?,
             targets: vec![(4, first.clone()), (6, last)],
+            prepared: study_content::prepare_test(&tx, &repertoire, "white", &route)?,
         }),
     )?)?;
     tx.commit()?;

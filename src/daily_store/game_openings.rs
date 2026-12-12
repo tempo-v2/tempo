@@ -2,12 +2,12 @@
 use super::{
     Preparing, Quantum,
     focus::Scope,
-    opening_pass::{Member, Pass},
+    opening_pass::{Member, Pass, Payload},
     order::{self, Entry, GAME_ORDINAL},
 };
 use crate::{
     catalog, chess,
-    opening_catalog::{self, MissRoute, daily_reads},
+    opening_catalog::{self, MissRoute, daily_reads, study_content},
 };
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::Position;
@@ -440,6 +440,7 @@ impl Goal {
             &target.color,
             Some(&self.route.line),
             "",
+            1,
             remaining,
         )?;
         ensure!(!lines.budget_exhausted, Preparing);
@@ -516,6 +517,31 @@ impl Goal {
                                         return Ok(None);
                                     }
                                     route.moves.truncate(ply + 1);
+                                    let prepared = match study_content::prepare(
+                                        db, &target.repertoire_id, &target.color, &route, remaining, async || {
+                                            quantum.checkpoint().await;
+                                            ensure!(Instant::now() < deadline, Preparing);
+                                            Ok(())
+                                        },
+                                    ).await {
+                                        Ok(prepared) if prepared.contains(ply, &card) => prepared,
+                                        Ok(_) => return Ok(None),
+                                        Err(error) if error.is::<catalog::RouteUnavailable>() => return Ok(None),
+                                        Err(error) => return Err(error),
+                                    };
+                                    let payload = Payload {
+                                        pass: Pass {
+                                            line: line.line,
+                                            version: chess::id(&[&raw]),
+                                            route,
+                                            members: vec![member.clone()],
+                                            balances: vec![None],
+                                            focus,
+                                            exhausted_focus_repeat: false,
+                                        },
+                                        prepared,
+                                    };
+                                    let (opening_pass, opening_prepared) = payload.encode()?;
                                     let entry = Entry {
                                         card: member.card.clone(),
                                         kind: "opening".into(),
@@ -528,15 +554,9 @@ impl Goal {
                                         obligation: member.obligation,
                                         generation: 0,
                                         ordinal: 0,
-                                        opening_pass: Some(serde_json::to_string(&Pass {
-                                            line: line.line,
-                                            version: chess::id(&[&raw]),
-                                            route,
-                                            members: vec![member],
-                                            balances: vec![None],
-                                            focus,
-                                            exhausted_focus_repeat: false,
-                                        })?),
+                                        opening_pass: Some(opening_pass),
+                                        opening_prepared: Some(opening_prepared),
+                                        opening_singleton: None,
                                     };
                                     let bytes = entry.opening_pass.as_ref().map_or(0, String::len);
                                     *remaining = remaining.checked_sub(bytes).ok_or(Preparing)?;
