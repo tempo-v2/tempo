@@ -60,6 +60,7 @@ fn archive_game(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn start_scan(db: &mut Connection, job: i64, cursor: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
     job_store::start_archive_scan(&tx, job, cursor)?;
@@ -292,7 +293,18 @@ pub fn feed_feedback(
     archive_next: Option<&str>,
 ) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    let mut cursor = feedback_cursor(&tx, job)?.unwrap_or_else(|| FeedbackCursor {
+    feed_feedback_in(&tx, job, game, archive_next)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn feed_feedback_in(
+    tx: &rusqlite::Transaction<'_>,
+    job: i64,
+    game: &str,
+    archive_next: Option<&str>,
+) -> Result<()> {
+    let mut cursor = feedback_cursor(tx, job)?.unwrap_or_else(|| FeedbackCursor {
         game: game.to_owned(),
         after: String::new(),
         waiting: None,
@@ -303,19 +315,19 @@ pub fn feed_feedback(
             game: game.to_owned(),
             repertoire: waiting.repertoire.clone(),
         };
-        if game_feedback::feed_settled(&tx, &pair, waiting.generation)? {
+        if game_feedback::feed_settled(tx, &pair, waiting.generation)? {
             cursor.after = pair.repertoire;
             cursor.waiting = None;
-            save_feedback_cursor(&tx, job, Some(&cursor))?;
+            save_feedback_cursor(tx, job, Some(&cursor))?;
         }
     } else if let Some(repertoire) =
-        catalog::next_repertoire(&tx, &games::learner_color(&tx, game)?, &cursor.after)?
+        catalog::next_repertoire(tx, &games::learner_color(tx, game)?, &cursor.after)?
     {
         let pair = Pair {
             game: game.to_owned(),
             repertoire,
         };
-        match game_feedback::feed(&tx, &pair)? {
+        match game_feedback::feed(tx, &pair)? {
             Admission::Current => cursor.after = pair.repertoire,
             Admission::Wait(generation) => {
                 cursor.waiting = Some(FeedbackWait {
@@ -325,16 +337,14 @@ pub fn feed_feedback(
             }
             Admission::Full => (),
         }
-        save_feedback_cursor(&tx, job, Some(&cursor))?;
+        save_feedback_cursor(tx, job, Some(&cursor))?;
     } else {
-        job_store::complete_scan_game(&tx, job, game, archive_next.is_some())?;
-        save_feedback_cursor(&tx, job, None)?;
-        job_store::yield_turn(&tx, job, archive_next, 0)?;
-        tx.commit()?;
+        job_store::complete_scan_game(tx, job, game, archive_next.is_some())?;
+        save_feedback_cursor(tx, job, None)?;
+        job_store::yield_turn(tx, job, archive_next, 0)?;
         return Ok(());
     }
-    job_store::yield_turn(&tx, job, None, 0)?;
-    tx.commit()?;
+    job_store::yield_turn(tx, job, None, 0)?;
     Ok(())
 }
 

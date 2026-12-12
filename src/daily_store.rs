@@ -106,6 +106,7 @@ struct Quantum {
     sql_end: Arc<Mutex<Option<Instant>>>,
     empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
     correction_cursor: Cell<game_openings::correction_count::Cursor>,
+    idle_reader: RefCell<Option<Connection>>,
     game_scan: RefCell<Option<game_openings::ScanContinuation>>,
     game_prefixes: game_openings::PrefixCache,
     correction_prefixes: game_openings::PrefixCache,
@@ -252,12 +253,14 @@ impl Day {
 
 fn day(db: &Connection, key: &str) -> Result<Option<Day>> {
     Ok(db
-        .query_row(
+        .prepare_cached(
             "SELECT cutoff,high_water,daily_day.opening_limit+opening_extra,daily_day.tactic_limit+tactic_extra,
                 mode,due_head,due_coverage,openings_version,tactics_version,opening_order,
                 fresh_order,commitments,mix_balance,opening_new_head,tactic_new_head,paused,tactic_first_grades,
                 intake_state<>'regular'
          FROM daily_day CROSS JOIN new_opening_settings WHERE day=?1",
+        )?
+        .query_row(
             [key],
             |r| {
                 Ok(Day {
@@ -297,8 +300,9 @@ struct Clock {
     current_day: Option<String>,
 }
 fn clock(db: &Connection) -> Result<Clock> {
-    Ok(db.query_row(
+    Ok(db.prepare_cached(
         "SELECT openings,tactics,coverage,last_order_day,current_day,authoring,priority,sequence FROM daily_clock",
+    )?.query_row(
         [],
         |r| {
             Ok(Clock {
@@ -2267,6 +2271,56 @@ async fn stage_if_needed(
     Ok(())
 }
 
+/// Idle turns share a reader. An active capture owns its connection through
+/// any yield and never lends an open snapshot to another lane.
+struct PreparationReader<'a> {
+    db: Option<Connection>,
+    idle: Option<&'a RefCell<Option<Connection>>>,
+}
+
+impl std::ops::Deref for PreparationReader<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.db.as_ref().expect("reader is held until drop")
+    }
+}
+
+impl Drop for PreparationReader<'_> {
+    fn drop(&mut self) {
+        if let Some(idle) = self.idle
+            && let Some(db) = self.db.take()
+            && db.is_autocommit()
+        {
+            db.progress_handler(0, None::<fn() -> bool>);
+            idle.replace(Some(db));
+        }
+    }
+}
+
+fn preparation_read<'a>(
+    path: &Path,
+    deadline: Instant,
+    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    quantum: &'a Quantum,
+) -> Result<PreparationReader<'a>> {
+    ensure!(
+        Instant::now() < deadline && !stop.is_some_and(|stop| *stop.borrow()),
+        crate::writer::Unavailable
+    );
+    let idle = Some(&quantum.idle_reader);
+    // SQLite authorizes when a statement is prepared. Keep real guard runs
+    // on fresh connections with the exact lane's authorizer.
+    #[cfg(test)]
+    let idle = idle.filter(|_| !tests::has_worker_read_guard());
+    let db = match idle.and_then(RefCell::take) {
+        Some(db) => db,
+        None => capture_before(path, deadline, stop)?,
+    };
+    quantum.limit_sql(&db, deadline, stop);
+    Ok(PreparationReader { db: Some(db), idle })
+}
+
 fn capture_before(
     path: &Path,
     limit: Instant,
@@ -2539,8 +2593,7 @@ async fn turn_controlled(
         reclaim_preparation(preparation, key, now, old_day_after).await;
         return Ok(false);
     }
-    let read = capture_before(path, read_deadline, preparation.shutdown())?;
-    quantum.limit_sql(&read, read_deadline, preparation.shutdown());
+    let read = preparation_read(path, read_deadline, preparation.shutdown(), quantum)?;
     match lane {
         Lane::AddNew => return add_new::turn(&read, preparation, now, add_new::Kind::Opening, quantum).await,
         Lane::TacticAddNew => return add_new::turn(&read, preparation, now, add_new::Kind::Tactic, quantum).await,
@@ -2949,6 +3002,10 @@ mod tests {
                 apply(db)
             }
         }
+    }
+
+    pub(super) fn has_worker_read_guard() -> bool {
+        WORKER_READ_GUARD.with(|current| current.borrow().is_some())
     }
 
     pub(super) fn install_worker_read_guard(db: &Connection) {

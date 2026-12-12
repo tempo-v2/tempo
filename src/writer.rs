@@ -66,7 +66,9 @@ pub(crate) fn bounded_transaction<T>(
                 Ok(outcome)
             }
             Err(error) => {
-                tx.rollback()?;
+                if !tx.is_autocommit() {
+                    tx.rollback()?;
+                }
                 Err(error.context(BeforeCommitRollback))
             }
         }

@@ -28,6 +28,23 @@ use reads::JobReads;
 const GAME_TURN: Duration = Duration::from_secs(60);
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
 const DAILY_SYNC_POLL: Duration = Duration::from_secs(60);
+const ARCHIVE_TURN_INTERVAL: Duration = Duration::from_millis(100);
+const ARCHIVE_ADMISSION_WAIT: Duration = Duration::from_millis(15);
+const ARCHIVE_APPLY_BUDGET: Duration = Duration::from_millis(10);
+const ARCHIVE_APPLY_FINDINGS: usize = 4;
+
+fn archive_write<T: Send + 'static>(
+    writer: &Writer,
+    deadline: Instant,
+    apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let stop = writer.stopping();
+    writer.forecast(deadline.min(Instant::now() + ARCHIVE_ADMISSION_WAIT), Some(&stop), move |db| {
+        let apply_deadline = deadline.min(Instant::now() + ARCHIVE_APPLY_BUDGET);
+        crate::writer::bounded_transaction(db, apply_deadline, apply)
+    })
+}
+
 /// The optional Catalog batch can invalidate Queue's required order. Sample its
 /// owner within the very transaction that would apply the sealed checkpoint.
 fn apply_mate_maintenance(
@@ -97,6 +114,7 @@ pub fn worker(
     let mut deferred = None;
     let mut mate_maintenance = PublicationPacing::default();
     let mut next_sync_check = Instant::now();
+    let mut next_archive_turn = Instant::now();
     while !*shutdown.borrow() {
         if let Some(job) = deferred {
             match yield_turn(&writer, Instant::now() + CLAIM_WAIT, job, None, 0) {
@@ -126,8 +144,9 @@ pub fn worker(
         let prior = failed.clone();
         let allow_mate_maintenance = mate_maintenance.wait(Instant::now()).is_none();
         let admission_deadline = Instant::now() + CLAIM_WAIT;
+        let allow_archive_scan = Instant::now() >= next_archive_turn;
         match writer.recovery_until(admission_deadline, &shutdown, move |db| {
-            job_store::next(db, prior.as_ref(), allow_mate_maintenance)
+            job_store::claim(db, prior.as_ref(), allow_mate_maintenance, allow_archive_scan)
         }) {
             Ok(Some(job)) => {
                 let deadline = Instant::now() + GAME_TURN;
@@ -142,6 +161,10 @@ pub fn worker(
                         &mut mate_maintenance,
                     )
                 });
+                let archive_maintenance = job.archive_maintenance;
+                if archive_maintenance {
+                    next_archive_turn = Instant::now() + ARCHIVE_TURN_INTERVAL;
+                }
                 let result = match result {
                     Err(error) if turn_can_resume(&error) => {
                         if *shutdown.borrow() {
@@ -149,7 +172,9 @@ pub fn worker(
                         }
                         deferred = Some(job.id);
                         failed = None;
-                        sleep(Duration::from_millis(100));
+                        if !archive_maintenance {
+                            sleep(Duration::from_millis(100));
+                        }
                         continue;
                     }
                     Err(error) if error.is::<providers::Stopping>() => return Ok(()),
@@ -174,6 +199,11 @@ pub fn worker(
                 let wait = mate_maintenance.wait(Instant::now());
                 if wait.is_some() || allow_mate_maintenance {
                     let wait = wait.unwrap_or(Duration::from_secs(1));
+                    let wait = if allow_archive_scan {
+                        wait
+                    } else {
+                        wait.min(next_archive_turn.saturating_duration_since(Instant::now()))
+                    };
                     let mut stop = shutdown.clone();
                     tokio::runtime::Handle::current().block_on(async {
                         tokio::select! {
@@ -233,6 +263,7 @@ fn detector_turn(
     mate_maintenance: &mut PublicationPacing,
 ) -> Result<bool> {
     let id = job.id;
+    let archive_apply_is_optional = whole_archive && job.operation != "mate_backfill";
     let (version, sealed) = db.detector_checkpoint(id)?;
     let cursor = if whole_archive {
         let cursor = ArchiveCheckpoint::decode(db.cursor(id)?.as_deref())?;
@@ -279,7 +310,11 @@ fn detector_turn(
             db,
             &file,
             job.window_offset,
-            game_pipeline::max_findings_per_apply(detector),
+            if archive_apply_is_optional {
+                ARCHIVE_APPLY_FINDINGS.min(game_pipeline::max_findings_per_apply(detector))
+            } else {
+                game_pipeline::max_findings_per_apply(detector)
+            },
             deadline,
         )?;
         let cursor = cursor
@@ -322,6 +357,8 @@ fn detector_turn(
 
                 apply_mate_maintenance(db, &batch, pacing, Instant::now(), Utc::now().timestamp())
             })?;
+        } else if archive_apply_is_optional {
+            archive_write(writer, deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch))?;
         } else {
             writer.background_until(deadline, move |db| {
 
@@ -369,9 +406,15 @@ fn detector_turn(
         .map(serde_json::to_string)
         .transpose()?;
     if detector == Detector::Repertoire {
-        writer.background_until(deadline, move |db| {
-            game_pipeline::feed_feedback(db, id, &game, next_cursor.as_deref())
-        })?;
+        if archive_apply_is_optional {
+            archive_write(writer, deadline, move |tx| {
+                game_pipeline::feed_feedback_in(tx, id, &game, next_cursor.as_deref())
+            })?;
+        } else {
+            writer.background_until(deadline, move |db| {
+                game_pipeline::feed_feedback(db, id, &game, next_cursor.as_deref())
+            })?;
+        }
         return Ok(true);
     }
     let file = staging.output_until(writer, id, Kind::Detector, &game, deadline, || {
@@ -391,15 +434,19 @@ fn detector_turn(
             finished: true,
             cursor: next_cursor,
         };
-        writer.background_until(deadline, move |db| {
-            game_pipeline::apply_detector(db, &batch)
-        })?;
+        if archive_apply_is_optional {
+            archive_write(writer, deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch))?;
+        } else {
+            writer.background_until(deadline, move |db| game_pipeline::apply_detector(db, &batch))?;
+        }
         staging.request_reclaim();
         return Ok(true);
     };
-    writer.background_until(deadline, move |db| {
-        game_pipeline::seal_detector(db, id, &game, &file)
-    })?;
+    if archive_apply_is_optional {
+        archive_write(writer, deadline, move |tx| job_store::seal_detector(tx, id, &game, &file))?;
+    } else {
+        writer.background_until(deadline, move |db| game_pipeline::seal_detector(db, id, &game, &file))?;
+    }
     Ok(true)
 }
 
@@ -570,9 +617,7 @@ fn run(
         ("archive", "scan") => {
             let cursor = ArchiveCheckpoint::decode(db.cursor(id)?.as_deref())?.into_ordinal(db)?;
             let saved = serde_json::to_string(&cursor)?;
-            return writer.background_until(deadline, move |db| {
-                game_pipeline::start_scan(db, id, &saved)
-            });
+            return archive_write(writer, deadline, move |tx| job_store::start_archive_scan(tx, id, &saved));
         }
         ("archive", "compare_game") => return feedback_turn(db, writer, staging, job, deadline),
         ("archive", operation) if job_store::scan_detector(operation).is_some() => {

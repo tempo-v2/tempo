@@ -46,7 +46,7 @@ struct ReplyAddress {
 }
 
 fn authoring(db: &Connection) -> Result<i64> {
-    Ok(db.query_row("SELECT authoring FROM daily_clock WHERE singleton=1", [], |row| row.get(0))?)
+    Ok(db.prepare_cached("SELECT authoring FROM daily_clock WHERE singleton=1")?.query_row([], |row| row.get(0))?)
 }
 
 pub(crate) fn read(db: &Connection, now: i64) -> Result<Summary> {
@@ -359,10 +359,20 @@ pub(in crate::daily_store) async fn turn(
     let start = Instant::now();
     let deadline = start + TURN;
     let capture_deadline = start + CAPTURE;
-    let db = super::super::capture_before(path, capture_deadline, Some(stop))?;
-    quantum.limit_sql(&db, capture_deadline, Some(stop));
+    let db = super::super::preparation_read(path, capture_deadline, Some(stop), quantum)?;
+    let current = cursor.get();
+    if current.authoring == Some(authoring(&db)?)
+        && Utc::now().timestamp() < current.retry_at
+        && !db.prepare_cached(
+            "SELECT 1 FROM opening_priority INDEXED BY opening_game_priority_sequence
+             WHERE game_line IS NOT NULL AND state='preparing' AND id>?1 ORDER BY id LIMIT 1",
+        )?.exists([current.after])?
+    {
+        return Ok(false);
+    }
     let snapshot = db.unchecked_transaction()?;
-    let page = capture(&snapshot, cursor.get(), capture_deadline, Some(stop), quantum).await?;
+    let page = capture(&snapshot, current, capture_deadline, Some(stop), quantum).await?;
+    // Release the read snapshot before submitting optional publication.
     snapshot.commit()?;
     ensure!(!*stop.borrow(), crate::writer::Unavailable);
     let next = page.cursor;
