@@ -91,6 +91,28 @@ pub fn fen(board: &Chess) -> String {
     Fen::from_position(board, EnPassantMode::Legal).to_string()
 }
 
+pub enum PassUnavailable {
+    Terminal,
+    InCheck,
+    Invalid,
+}
+
+pub fn position_after_pass(board: &Chess) -> Result<Chess, PassUnavailable> {
+    if board.is_game_over() {
+        return Err(PassUnavailable::Terminal);
+    }
+    if board.is_check() {
+        return Err(PassUnavailable::InCheck);
+    }
+    // Swapping turns clears en passant. The hypothetical pass changes no
+    // pieces, castling rights, or move counters.
+    let other = board.clone().swap_turn().map_err(|_| PassUnavailable::Invalid)?;
+    if other.is_game_over() {
+        return Err(PassUnavailable::Terminal);
+    }
+    Ok(other)
+}
+
 /// Compare a legal reply capture with the position before the move it answers.
 /// The move offered the victim if it moved that piece or opened the attack.
 pub(crate) fn offers_capture(before: &Chess, played: Move, reply: Move) -> bool {
@@ -133,6 +155,14 @@ pub(crate) fn position_key(fen: &str) -> &str {
 
 pub fn position_id(board: &Chess) -> String {
     id(&["standard-position-v1", position_key(&fen(board))])
+}
+
+pub(crate) fn opening_prefix_root(board: &Chess) -> String {
+    id(&["opening-study-prefix-v1", &position_id(board)])
+}
+
+pub(crate) fn extend_opening_prefix(prefix: &str, movement: &str) -> String {
+    id(&["opening-study-prefix-move-v1", prefix, movement])
 }
 
 pub fn uci(m: Move) -> String {

@@ -186,6 +186,10 @@ pub fn engine_path(database: &Path) -> PathBuf {
     socket_path(database).with_file_name("engine")
 }
 
+pub fn verification_path(database: &Path) -> PathBuf {
+    socket_path(database).with_file_name("verify")
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
@@ -231,6 +235,10 @@ pub enum EngineMode {
         second_fen: String,
         remaining_ms: u16,
     },
+    ThreatPair {
+        second_fen: String,
+        remaining_ms: u16,
+    },
 }
 impl EngineMode {
     fn is_default(&self) -> bool {
@@ -241,6 +249,16 @@ impl EngineMode {
 pub const LINE_REVIEW_DEPTH: u8 = 8;
 pub const REPLY_COMPARISON_DEPTH: u8 = 8;
 pub const REPLY_COMPARISON_PLIES: usize = 5;
+pub const THREAT_DEPTH: u8 = 10;
+pub const THREAT_MAX_MILLIS: u16 = 5000;
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ThreatPairReply {
+    Evaluated { roots: [Root; 2] },
+    Busy,
+    Unavailable,
+}
 
 #[derive(Deserialize, Serialize)]
 pub struct ReplyLine {

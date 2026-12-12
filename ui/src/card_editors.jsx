@@ -96,7 +96,7 @@ export function PersonalTacticEditor({ target, onBack, onSaved }) {
   }
   return <section aria-label="Edit personal puzzle">
     <h1>Edit puzzle</h1>
-    {detail && <AnnotationBoard route={detail.route} ply={ply} onPly={setPly} shapes={[]} />}
+    {detail && <AnnotationBoard route={detail.route} ply={ply} onPly={setPly} shapes={[]} review />}
     {issue && <p role="alert">{issue.message} {issue.code === "card_answer_hidden"
       ? <button disabled={pending} onClick={unlock}>End exercise and open editor</button>
       : !detail && <button onClick={() => { setIssue(null); setReload(value => value + 1); }}>Retry load</button>}</p>}

@@ -1,0 +1,658 @@
+use super::*;
+use anyhow::Context;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+use serde_json::{Value, json};
+
+struct Italian {
+    _directory: tempfile::TempDir,
+    db: Connection,
+    now: i64,
+    day: String,
+    c3: String,
+    b4: String,
+    ng5: String,
+}
+
+impl Italian {
+    fn new(transposed: bool, b4_review: bool) -> Result<Self> {
+        let directory = tempfile::tempdir()?;
+        let mut db = db::Database::init(&directory.path().join("italian-pass.sqlite3"))?;
+        let short = chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 *")?.main;
+        let continuation = chess::parse_gap_pgn(if transposed {
+            "1. Nf3 Nc6 2. e4 e5 3. Bc4 Bc5 4. c3 Nf6 5. d4 exd4 6. b4 *"
+        } else {
+            "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 Nf6 5. d4 exd4 6. b4 *"
+        })?
+        .main;
+        assert_eq!(short.fen, continuation.fen);
+        assert_eq!(
+            chess::position_id(&chess::board_at(&short, 6)?),
+            chess::position_id(&chess::board_at(&continuation, 6)?),
+        );
+        assert_eq!(continuation.moves.starts_with(&short.moves), !transposed);
+        let save = |name: &str, route, start_at, parent| {
+            crate::catalog::save_opening(
+                &db,
+                &crate::catalog::OpeningInput {
+                    name: name.into(),
+                    color: "white".into(),
+                    route,
+                    start_at,
+                },
+                parent,
+            )
+        };
+        let short_line = save("Italian", short, 0, None)?;
+        save(
+            "Two Knights",
+            chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. Ng5 *")?.main,
+            0,
+            Some(&short_line),
+        )?;
+        let continuation_line = save("Italian continuation", continuation, 8, Some(&short_line))?;
+        let card = |movement: &str| -> Result<String> {
+            Ok(db.query_row(
+                "SELECT id FROM active_cards WHERE kind='opening' AND answers=json_array(?1)",
+                [movement],
+                |row| row.get(0),
+            )?)
+        };
+        let (c3, b4, ng5) = (card("c2c3")?, card("b2b4")?, card("f3g5")?);
+        let memberships = |card: &str| -> Result<Vec<String>> {
+            let mut query = db.prepare(
+                "SELECT line FROM opening_reply_line r JOIN active_opening_routes o ON o.id=r.line WHERE card=?1 ORDER BY line",
+            )?;
+            let lines = query.query_map([card], |row| row.get(0))?;
+            Ok(lines.collect::<rusqlite::Result<_>>()?)
+        };
+        assert_eq!(memberships(&c3)?, [short_line]);
+        assert_eq!(memberships(&b4)?, [continuation_line]);
+
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('tactic','tactic','Daily tactic','white',?1,'daily-tactic',json_array('e2e4'))",
+            [chess::fen(&chess::position("")?)],
+        )?;
+        let now = Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO learning
+             SELECT id,5,3,?1,CASE WHEN id IN (?3,?4,?5,'tactic') THEN ?1 ELSE ?2 END
+             FROM active_cards WHERE id<>?5 OR ?6",
+            (now - 86_400, now + 86_400, &c3, &ng5, &b4, b4_review),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let day = daily_store::day_at(now)?;
+        db.execute(
+            "UPDATE daily_due SET ordinal=ordinal+100 WHERE kind='opening'",
+            [],
+        )?;
+        db.execute("UPDATE daily_due SET ordinal=0 WHERE card_id=?1", [&c3])?;
+        db.execute("UPDATE daily_due SET ordinal=1 WHERE card_id=?1", [&ng5])?;
+        db.execute("UPDATE daily_due SET ordinal=2 WHERE card_id=?1", [&b4])?;
+        db.execute(
+            "UPDATE daily_day SET mix_balance=-2000000 WHERE day=?1",
+            [&day],
+        )?;
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        daily_store::order::prepare_test(&mut db, now)?;
+        Ok(Self {
+            _directory: directory,
+            db,
+            now,
+            day,
+            c3,
+            b4,
+            ng5,
+        })
+    }
+
+    fn order(&self) -> Result<Vec<String>> {
+        let mut query = self.db.prepare(
+            "SELECT e.card FROM study_order_state s JOIN study_order_entry e ON e.generation=s.head
+             ORDER BY e.ordinal",
+        )?;
+        Ok(query
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn charged(&self) -> Result<i64> {
+        Ok(self.db.query_row(
+            "SELECT opening_charged FROM daily_day WHERE day=?1",
+            [&self.day],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn next(&mut self) -> Result<Value> {
+        let view = next_at(
+            &mut self.db,
+            Next {
+                after: None,
+                dataset: None,
+            },
+            self.now,
+        )?
+        .context("expected prepared Study work")?;
+        Ok(serde_json::to_value(view)?)
+    }
+
+    fn command(&mut self, view: &Value, action: Value) -> Result<Value> {
+        opening_command_at(
+            &mut self.db,
+            serde_json::from_value(json!({
+                "dataset": view["dataset"],
+                "run": view["opening"]["run"],
+                "revision": view["opening"]["revision"],
+                "action": action,
+            }))?,
+            self.now,
+        )
+    }
+
+    fn play(&mut self, view: &Value, role: &str, movement: &str) -> Result<Value> {
+        assert_eq!(view["opening"]["role"], role, "{view}");
+        self.command(view, json!({"kind":"play", "movement":movement}))
+    }
+
+    fn reach_c3(&mut self, mut view: Value) -> Result<Value> {
+        for movement in ["e2e4", "g1f3", "f1c4"] {
+            let accepted = self.play(&view, "recall", movement)?;
+            assert!(accepted["view"]["opening"]["feedback"]["rating"].is_null());
+            view = self.command(&accepted["view"], json!({"kind":"advance"}))?["view"].clone();
+        }
+        Ok(view)
+    }
+}
+
+#[test]
+fn prepared_pass_connects_due_and_new_before_the_intervening_tactic() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    assert_eq!(
+        fixture.order()?,
+        [
+            fixture.c3.as_str(),
+            fixture.b4.as_str(),
+            "tactic",
+            fixture.ng5.as_str()
+        ],
+        "the background order must group the independently authored occurrences",
+    );
+    let first = fixture.next()?;
+    let run = first["opening"]["run"].clone();
+    assert_eq!(fixture.charged()?, 0);
+    let c3 = fixture.reach_c3(first)?;
+    let accepted = fixture.play(&c3, "scheduled", "c2c3")?;
+    assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+    assert_eq!(fixture.charged()?, 0);
+    let d4 = fixture.command(&accepted["view"], json!({"kind":"advance"}))?["view"].clone();
+    assert_eq!(d4["opening"]["run"], run);
+    let accepted = fixture.play(&d4, "recall", "d2d4")?;
+    assert!(accepted["view"]["opening"]["feedback"]["rating"].is_null());
+    assert_eq!(fixture.charged()?, 0);
+    let b4 = fixture.command(&accepted["view"], json!({"kind":"advance"}))?["view"].clone();
+    assert_eq!(b4["opening"]["run"], run);
+    assert_eq!(b4["opening"]["guide"], "b2b4");
+    assert_eq!(fixture.charged()?, 1);
+    let accepted = fixture.play(&b4, "teach", "b2b4")?;
+    assert_eq!(accepted["view"]["opening"]["feedback"]["rating"], "Good");
+    assert_eq!(accepted["view"]["opening"]["phase"], "complete");
+    let writes = fixture.db.total_changes();
+    assert_eq!(fixture.play(&b4, "teach", "b2b4")?, accepted);
+    assert_eq!(fixture.db.total_changes(), writes);
+    assert_eq!(fixture.charged()?, 1);
+    let grades = {
+        let mut query = fixture
+            .db
+            .prepare("SELECT card_id FROM attempts WHERE result IS NOT NULL ORDER BY id")?;
+        query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    assert_eq!(grades, [fixture.c3.clone(), fixture.b4.clone()]);
+    assert!(fixture.command(&accepted["view"], json!({"kind":"leave"}))?["view"].is_null());
+    let tactic = fixture.next()?;
+    assert_eq!(tactic["kind"], "tactic");
+    assert_eq!(
+        study_store::test_attempt_card(&fixture.db, tactic["attempt"].as_i64().unwrap())?,
+        "tactic"
+    );
+    Ok(())
+}
+
+#[test]
+fn transposed_saved_continuation_keeps_the_ordinary_queue_order() -> Result<()> {
+    // A due b4 is ready in both cases. Only the exact prefix can join the pass.
+    let mut exact = Italian::new(false, true)?;
+    exact.db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+    exact.db.flush_prepared_statement_cache();
+    let prefix_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = prefix_reads.clone();
+    exact.db.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name: "opening_catalog_line",
+            column_name: "drill_path" | "drill_root",
+        } => {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
+    }));
+    let prepared = daily_store::order::prepare_test(&mut exact.db, exact.now);
+    exact.db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    prepared?;
+    assert_eq!(prefix_reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert_eq!(
+        exact.order()?,
+        [
+            exact.c3.as_str(),
+            exact.b4.as_str(),
+            "tactic",
+            exact.ng5.as_str()
+        ],
+    );
+    let mut fixture = Italian::new(true, true)?;
+    assert_eq!(
+        fixture.order()?,
+        [
+            fixture.c3.as_str(),
+            "tactic",
+            fixture.ng5.as_str(),
+            fixture.b4.as_str()
+        ],
+    );
+    let first = fixture.next()?;
+    let c3 = fixture.reach_c3(first)?;
+    let accepted = fixture.play(&c3, "scheduled", "c2c3")?;
+    assert_eq!(accepted["view"]["opening"]["phase"], "complete");
+    assert_eq!(fixture.charged()?, 0);
+    assert!(fixture.command(&accepted["view"], json!({"kind":"leave"}))?["view"].is_null());
+    assert_eq!(fixture.next()?["kind"], "tactic");
+    Ok(())
+}
+
+#[test]
+fn prepared_next_needs_neither_route_membership_nor_per_ply_catalog_reads() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    fixture.db.flush_prepared_statement_cache();
+    fixture
+        .db
+        .authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "opening_reply_line",
+                ..
+            } => Authorization::Deny,
+            AuthAction::Read { .. } if context.accessor == Some("active_opening_position") => {
+                Authorization::Deny
+            }
+            AuthAction::Read {
+                table_name: "openings" | "opening_catalog_line" | "opening_catalog_head"
+                    | "opening_catalog_reply",
+                ..
+            } if context.accessor.is_none() => Authorization::Deny,
+            AuthAction::Read { table_name: "cards", column_name: "answers" }
+                if context.accessor.is_none() => Authorization::Deny,
+            AuthAction::Read { table_name: "learning", column_name } if column_name != "card_id" => {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+    // Prove the guard also catches a direct replacement for the retired
+    // per-position Catalog lookup.
+    let direct = fixture.db.query_row(
+        "SELECT c.answers FROM opening_catalog_reply m JOIN cards c ON c.id=m.card
+         WHERE m.position=(SELECT position_id FROM cards WHERE id=?1)",
+        [&fixture.c3],
+        |row| row.get::<_, String>(0),
+    );
+    assert!(matches!(direct, Err(error)
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::AuthorizationForStatementDenied)));
+    let issued = fixture.next();
+    fixture
+        .db
+        .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    let issued = issued?;
+    assert_eq!(issued["opening"]["role"], "recall");
+    assert_eq!(fixture.charged()?, 0);
+    Ok(())
+}
+
+#[test]
+fn compatible_queue_refill_keeps_issued_pass_successor() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    let first = fixture.next()?;
+    let run = first["opening"]["run"].clone();
+    let c3 = fixture.reach_c3(first)?;
+    let c3_receipt = fixture.play(&c3, "scheduled", "c2c3")?;
+    assert_eq!(c3_receipt["view"]["opening"]["phase"], "accepted");
+
+    // An unexhausted window below the refill watermark uses the ordinary
+    // preparation path while this pass still owns its next addressed member.
+    let head = |db: &Connection| -> Result<(i64, String)> {
+        Ok(db.query_row(
+            "SELECT s.head,e.card FROM study_order_state s JOIN study_order_entry e
+             ON (e.generation,e.ordinal)=(s.head,s.cursor) AND s.basis=s.revision",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    };
+    let (before, card) = head(&fixture.db)?;
+    assert_eq!(card, fixture.b4);
+    fixture
+        .db
+        .execute("UPDATE study_order_state SET complete=0", [])?;
+    daily_store::order::prepare_test(&mut fixture.db, fixture.now)?;
+    let (after, card) = head(&fixture.db)?;
+    assert_ne!(after, before);
+    assert_eq!(card, fixture.b4);
+
+    let writes = fixture.db.total_changes();
+    assert_eq!(fixture.play(&c3, "scheduled", "c2c3")?, c3_receipt);
+    assert_eq!(fixture.db.total_changes(), writes);
+    let d4 = fixture.command(&c3_receipt["view"], json!({"kind":"advance"}))?["view"].clone();
+    let d4_receipt = fixture.play(&d4, "recall", "d2d4")?;
+    let b4 = fixture.command(&d4_receipt["view"], json!({"kind":"advance"}))?["view"].clone();
+    assert_eq!(b4["opening"]["run"], run);
+    assert_eq!(b4["opening"]["guide"], "b2b4");
+    assert_eq!(fixture.charged()?, 1);
+    Ok(())
+}
+
+#[test]
+fn schema_88_opening_pass_migrates_with_its_active_run_and_receipt() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    fixture.db.execute(
+        "UPDATE learning SET due_at=?1 WHERE card_id IN ('tactic',?2)",
+        (fixture.now + 86_400, &fixture.ng5),
+    )?;
+    daily_store::prepare_test_day(&mut fixture.db, fixture.now)?;
+    assert_eq!(fixture.order()?, [fixture.c3.as_str(), fixture.b4.as_str()]);
+    let first = fixture.next()?;
+    let run = first["opening"]["run"].clone();
+    let c3 = fixture.reach_c3(first)?;
+    let receipt = fixture.play(&c3, "scheduled", "c2c3")?;
+    assert_eq!(receipt["view"]["opening"]["phase"], "accepted");
+    let retained = fixture.next()?;
+    let old_generation: i64 = fixture.db.query_row(
+        "SELECT head FROM study_order_state WHERE singleton=1 AND basis=revision",
+        [],
+        |row| row.get(0),
+    )?;
+
+    // The issued exercise and receipt have the predecessor wire and storage
+    // shape. Strip the three new projection columns to exercise migration.
+    let path = fixture._directory.path().join("italian-pass.sqlite3");
+    fixture.db.execute_batch(
+        "ALTER TABLE study_order_entry DROP COLUMN opening_singleton;
+         ALTER TABLE study_order_entry DROP COLUMN opening_prepared;
+         ALTER TABLE queue_opening_pass DROP COLUMN opening_prepared;
+         PRAGMA user_version=88;",
+    )?;
+    drop(fixture.db);
+    db::Database::migrate_games(&path)?;
+    fixture.db = db::Database::init(&path)?;
+    assert!(
+        matches!(daily_store::order::head(&fixture.db, &fixture.day), Err(err) if err.is::<Preparing>())
+    );
+    let writes = fixture.db.total_changes();
+    assert_eq!(fixture.next()?, retained);
+    assert_eq!(fixture.play(&c3, "scheduled", "c2c3")?, receipt);
+    assert_eq!(fixture.db.total_changes(), writes);
+    assert_eq!(fixture.charged()?, 0);
+
+    daily_store::prepare_test_day(&mut fixture.db, fixture.now)?;
+    let head =
+        daily_store::order::head(&fixture.db, &fixture.day)?.context("rebuilt opening head")?;
+    assert_ne!(head.generation, old_generation);
+    assert_eq!(head.card, fixture.b4);
+    let d4 = fixture.command(&receipt["view"], json!({"kind":"advance"}))?["view"].clone();
+    let d4_receipt = fixture.play(&d4, "recall", "d2d4")?;
+    let b4 = fixture.command(&d4_receipt["view"], json!({"kind":"advance"}))?["view"].clone();
+    assert_eq!(b4["opening"]["run"], run);
+    assert_eq!(b4["opening"]["guide"], "b2b4");
+    assert_eq!(fixture.charged()?, 1);
+    Ok(())
+}
+
+#[test]
+fn malformed_prepared_opening_recovers_without_charging_unissued_work() -> Result<()> {
+    for valid_singleton in [true, false] {
+        let mut fixture = Italian::new(false, false)?;
+        let poisoned = fixture.db.execute(
+            "UPDATE study_order_entry SET opening_prepared='{}',
+                opening_singleton=CASE WHEN ?1 THEN opening_singleton ELSE '{}' END
+             WHERE (generation,ordinal)=(SELECT head,cursor FROM study_order_state)
+                AND opening_singleton IS NOT NULL",
+            [valid_singleton],
+        )?;
+        assert_eq!(poisoned, 1);
+        if valid_singleton {
+            let opening = fixture.next()?;
+            assert_eq!(opening["opening"]["prompts"], 4);
+        } else {
+            assert!(matches!(fixture.next(), Err(error) if error.is::<Preparing>()));
+            let (fenced, cursor, leases): (bool, i64, i64) = fixture.db.query_row(
+                "SELECT basis IS NULL,cursor,(SELECT count(*) FROM queue_issued) FROM study_order_state",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!((fenced, cursor, leases), (true, 0, 0));
+            let writes = fixture.db.total_changes();
+            assert!(matches!(fixture.next(), Err(error) if error.is::<Preparing>()));
+            assert_eq!(fixture.db.total_changes(), writes);
+            assert_eq!(fixture.charged()?, 0);
+            daily_store::order::prepare_test(&mut fixture.db, fixture.now)?;
+            assert_eq!(fixture.next()?["opening"]["prompts"], 6);
+        }
+        assert_eq!(fixture.charged()?, 0);
+        let (count, card): (i64, String) = fixture.db.query_row(
+            "SELECT count(*),min(card_id) FROM queue_issued",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((count, card), (1, fixture.c3));
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_prepared_game_offer_yields_to_the_ordinary_tactic() -> Result<()> {
+    use crate::{
+        daily_store::{game_openings, order},
+        opening_catalog,
+    };
+
+    let mut fixture = Italian::new(false, false)?;
+    fixture
+        .db
+        .execute("UPDATE queue_state SET last_kind='opening'", [])?;
+    fixture
+        .db
+        .execute("UPDATE study_order_state SET basis=NULL", [])?;
+    order::prepare_test(&mut fixture.db, fixture.now)?;
+    let ordinary = order::head(&fixture.db, &fixture.day)?.context("ordinary tactic head")?;
+    assert_eq!(ordinary.card, "tactic");
+
+    let (line, route): (String, String) = fixture.db.query_row(
+        "SELECT o.id,o.route FROM opening_reply_line r JOIN active_opening_routes o ON o.id=r.line
+         WHERE r.card=?1",
+        [&fixture.ng5],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let route: chess::Route = serde_json::from_str(&route)?;
+    let goal = opening_catalog::MissRoute {
+        line,
+        root: chess::position_id(&chess::board_at(&route, 0)?),
+        moves: route.moves,
+    };
+    let epoch =
+        opening_catalog::reply_epoch(&fixture.db, &fixture.ng5)?.context("game reply epoch")?;
+    let (goal, created) = game_openings::accept(&fixture.db, &fixture.ng5, epoch, &goal)?;
+    assert!(created);
+    game_openings::prepare_test(&mut fixture.db, fixture.now)?;
+    let game = order::head(&fixture.db, &fixture.day)?.context("Game opening head")?;
+    assert_eq!(
+        (game.generation, game.ordinal),
+        (ordinary.generation, order::GAME_ORDINAL)
+    );
+    fixture.db.execute(
+        "UPDATE study_order_entry SET opening_prepared='{}' WHERE (generation,ordinal)=(?1,?2)",
+        (game.generation, game.ordinal),
+    )?;
+
+    let tactic = fixture.next()?;
+    assert_eq!(tactic["kind"], "tactic");
+    assert_eq!(
+        study_store::test_attempt_card(&fixture.db, tactic["attempt"].as_i64().unwrap())?,
+        "tactic"
+    );
+    let (attempts, game_offer, game_lease, goal_retained): (i64, bool, bool, bool) =
+        fixture.db.query_row(
+            "SELECT (SELECT count(*) FROM attempts),
+            EXISTS(SELECT 1 FROM study_order_entry WHERE (generation,ordinal)=(?1,?2)),
+            EXISTS(SELECT 1 FROM opening_game_lease),
+            EXISTS(SELECT 1 FROM opening_game_goals WHERE id=?3)",
+            (game.generation, game.ordinal, goal),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    assert_eq!(
+        (attempts, game_offer, game_lease, goal_retained),
+        (1, false, false, true)
+    );
+    assert_eq!(fixture.charged()?, 0);
+    Ok(())
+}
+
+#[test]
+fn malformed_queue_only_opening_lease_returns_to_pending() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    let tx = fixture.db.transaction()?;
+    let lease = queue_store::select(&tx, fixture.now)?.context("Queue-only opening lease")?;
+    assert_eq!(lease.card, fixture.c3);
+    tx.commit()?;
+    fixture.db.execute(
+        "UPDATE queue_opening_pass SET opening_prepared='{}' WHERE work=?1",
+        [lease.work],
+    )?;
+    assert!(matches!(fixture.next(), Err(error) if error.is::<Preparing>()));
+    let (pending, attempts, leases, selected): (bool, i64, i64, i64) = fixture.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_pending WHERE card_id=?1),
+            (SELECT count(*) FROM attempts),(SELECT count(*) FROM queue_issued),
+            (SELECT selected FROM queue_state)",
+        [&fixture.c3],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    assert_eq!((pending, attempts, leases, selected), (true, 0, 0, 1));
+    assert_eq!(fixture.charged()?, 0);
+    Ok(())
+}
+
+#[test]
+fn malformed_retained_queue_pass_preserves_the_active_study_receipt() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    let first = fixture.next()?;
+    let c3 = fixture.reach_c3(first)?;
+    let receipt = fixture.play(&c3, "scheduled", "c2c3")?;
+    let retained = fixture.next()?;
+    fixture.db.execute(
+        "UPDATE queue_opening_pass SET plan='{}',opening_prepared='{}' WHERE singleton=1",
+        [],
+    )?;
+    let writes = fixture.db.total_changes();
+    assert_eq!(fixture.next()?, retained);
+    assert_eq!(fixture.play(&c3, "scheduled", "c2c3")?, receipt);
+    assert_eq!(fixture.db.total_changes(), writes);
+
+    let d4 = fixture.command(&receipt["view"], json!({"kind":"advance"}))?["view"].clone();
+    let d4_receipt = fixture.play(&d4, "recall", "d2d4")?;
+    let ended = fixture.command(&d4_receipt["view"], json!({"kind":"advance"}))?;
+    assert_eq!(ended["view"]["opening"]["phase"], "changed");
+    assert_eq!(fixture.charged()?, 0);
+    assert_eq!(fixture.play(&c3, "scheduled", "c2c3")?, receipt);
+    Ok(())
+}
+
+#[test]
+fn stale_queue_only_opening_lease_recovers_the_exact_work() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    let tx = fixture.db.transaction()?;
+    let lease = queue_store::select(&tx, fixture.now)?.context("Queue-only opening lease")?;
+    assert_eq!(lease.card, fixture.c3);
+    assert_eq!(lease.opening_pass.as_ref().unwrap().targets.len(), 2);
+    let availability: i64 = tx.query_row(
+        "SELECT availability FROM queue_issued WHERE work=?1",
+        [lease.work],
+        |row| row.get(0),
+    )?;
+    tx.commit()?;
+    let head = daily_store::order::head(&fixture.db, &fixture.day)?
+        .context("later prepared member")?;
+    assert_eq!(head.card, fixture.b4);
+    fixture.db.execute(
+        "UPDATE queue_opening_pass SET plan=json_set(plan,'$.version','old-route-version')
+         WHERE work=?1",
+        [lease.work],
+    )?;
+
+    assert!(matches!(fixture.next(), Err(error) if error.is::<Preparing>()));
+    let pending: (i64, i64) = fixture.db.query_row(
+        "SELECT availability,available_after FROM queue_pending WHERE card_id=?1",
+        [&fixture.c3],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(pending, (availability, 2));
+    let (attempts, leases, passes, selected): (i64, i64, i64, i64) = fixture.db.query_row(
+        "SELECT (SELECT count(*) FROM attempts),(SELECT count(*) FROM queue_issued),
+            (SELECT count(*) FROM queue_opening_pass),(SELECT selected FROM queue_state)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    assert_eq!((attempts, leases, passes, selected), (0, 0, 0, 1));
+    assert_eq!(fixture.charged()?, 0);
+    let writes = fixture.db.total_changes();
+    assert!(matches!(fixture.next(), Err(error) if error.is::<Preparing>()));
+    assert_eq!(fixture.db.total_changes(), writes);
+    daily_store::order::prepare_test(&mut fixture.db, fixture.now)?;
+    assert_eq!(fixture.next()?["kind"], "tactic");
+    Ok(())
+}
+
+#[test]
+fn tampered_prepared_board_recovers_before_opening_issuance() -> Result<()> {
+    // Both poisoned positions are contextual rather than scheduled targets.
+    for (step, fallback) in [(0, true), (4, false)] {
+        let mut fixture = Italian::new(false, false)?;
+        let path = format!("$.steps[{step}].fen");
+        let altered = fixture.db.execute(
+            "UPDATE study_order_entry SET opening_prepared=json_set(opening_prepared,?1,'invalid'),
+                opening_singleton=CASE WHEN ?2 THEN opening_singleton END
+             WHERE (generation,ordinal)=(SELECT head,cursor FROM study_order_state)
+               AND opening_singleton IS NOT NULL
+               AND json_type(opening_prepared,?1)='text'",
+            (&path, fallback),
+        )?;
+        assert_eq!(altered, 1);
+        if fallback {
+            let first = fixture.next()?;
+            assert_eq!(first["opening"]["prompts"], 4);
+            let c3 = fixture.reach_c3(first)?;
+            let receipt = fixture.play(&c3, "scheduled", "c2c3")?;
+            assert_eq!(receipt["view"]["opening"]["phase"], "complete");
+        } else {
+            assert!(matches!(fixture.next(), Err(error) if error.is::<Preparing>()));
+            let (fenced, cursor, attempts, leases): (bool, i64, i64, i64) =
+                fixture.db.query_row(
+                    "SELECT basis IS NULL,cursor,(SELECT count(*) FROM attempts),
+                        (SELECT count(*) FROM queue_issued) FROM study_order_state",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+            assert_eq!((fenced, cursor, attempts, leases), (true, 0, 0, 0));
+            assert_eq!(fixture.charged()?, 0);
+            daily_store::order::prepare_test(&mut fixture.db, fixture.now)?;
+            assert_eq!(fixture.next()?["opening"]["prompts"], 6);
+        }
+        assert_eq!(fixture.charged()?, 0);
+    }
+    Ok(())
+}

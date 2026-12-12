@@ -5,6 +5,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
 const PAGE: usize = 16;
+pub(crate) const STUDY_ROUTE_PAGE: usize = 32;
 
 pub(crate) fn scopes_after(
     db: &Connection,
@@ -74,9 +75,10 @@ pub(crate) fn study_routes(
     color: &str,
     exact: Option<&str>,
     after: &str,
+    limit: usize,
     remaining: &mut usize,
 ) -> Result<StudyRoutes> {
-    const PROBES: usize = 32;
+    let limit = limit.min(STUDY_ROUTE_PAGE);
     let sql = if exact.is_some() {
         "SELECT id,CASE WHEN octet_length(route)<=?4 THEN route END,start_at
          FROM active_opening_routes WHERE (repertoire_id,color,id)=(?2,?3,?1)"
@@ -90,7 +92,7 @@ pub(crate) fn study_routes(
     let mut rows = if let Some(line) = exact {
         stmt.query((line, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES))?
     } else {
-        stmt.query((card, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES, after, PROBES))?
+        stmt.query((card, repertoire, color, MAX_PUBLISHED_ROUTE_BYTES, after, limit))?
     };
     let mut routes = Vec::new();
     while let Some(row) = rows.next()? {
@@ -107,7 +109,7 @@ pub(crate) fn study_routes(
             start_at: row.get(2)?,
         });
     }
-    let next = (exact.is_none() && routes.len() == PROBES)
+    let next = (exact.is_none() && limit != 0 && routes.len() == limit)
         .then(|| routes.last().expect("full witness page").line.clone());
     Ok(StudyRoutes { routes, budget_exhausted: false, next })
 }

@@ -141,17 +141,18 @@ pub struct Selected {
 pub struct OpeningRoute {
     pub line: String,
     pub version: String,
-    pub route: crate::chess::Route,
     pub targets: Vec<(usize, String)>,
+    pub(crate) prepared: crate::opening_catalog::study_content::Prepared,
 }
 
-impl From<opening_pass::Pass> for OpeningRoute {
-    fn from(pass: opening_pass::Pass) -> Self {
+impl From<opening_pass::Payload> for OpeningRoute {
+    fn from(payload: opening_pass::Payload) -> Self {
+        let opening_pass::Payload { pass, prepared } = payload;
         Self {
             line: pass.line,
             version: pass.version,
-            route: pass.route,
             targets: pass.members.into_iter().map(|m| (m.ply, m.card)).collect(),
+            prepared,
         }
     }
 }
@@ -333,6 +334,18 @@ pub(crate) fn hold_card(
     Ok(())
 }
 
+fn decoded_opening_payload(plan: &str, prepared: &str) -> Option<opening_pass::Payload> {
+    let payload = opening_pass::Payload::decode(plan, prepared)?;
+    prepared_first(&payload)?;
+    Some(payload)
+}
+
+fn prepared_first(payload: &opening_pass::Payload) -> Option<&opening_pass::Member> {
+    let first = payload.pass.members.first()?;
+    (first.ply < payload.pass.route.moves.len() && payload.prepared.contains(first.ply, &first.card))
+        .then_some(first)
+}
+
 fn current(db: &Connection) -> Result<Option<Selected>> {
     let mut selected = db.query_row(
         "SELECT q.work,q.card_id,q.kind FROM queue_issued q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
@@ -347,16 +360,16 @@ fn current(db: &Connection) -> Result<Option<Selected>> {
         }
         let plan = db
             .query_row(
-                "SELECT plan FROM queue_opening_pass WHERE singleton=1 AND work=?1 AND cursor=1",
+                "SELECT plan,opening_prepared FROM queue_opening_pass WHERE singleton=1 AND work=?1 AND cursor=1",
                 [work.work],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
             )
             .optional()?;
-        work.opening_pass = plan
-            .as_deref()
-            .map(serde_json::from_str::<opening_pass::Pass>)
-            .transpose()?
-            .map(Into::into);
+        if let Some((plan, Some(prepared))) = plan {
+            work.opening_pass = decoded_opening_payload(&plan, &prepared)
+                .filter(|payload| payload.pass.members[0].card == work.card)
+                .map(Into::into);
+        }
     }
     Ok(selected)
 }
@@ -458,14 +471,28 @@ fn resumable_selection(db: &Connection, now: i64) -> Result<Option<Selected>> {
     if lease.kind != "opening" || lease.opening_pass.is_some() {
         return Ok(Some(lease));
     }
-    finish(db, lease.work, false, now)?;
-    db.execute("DELETE FROM queue_opening_pass WHERE singleton=1 AND work=?1", [lease.work])?;
+    recover_opening_lease(db, lease.work, now)?;
+    Err(RecoveredQueueSelection.into())
+}
+
+/// Retire the still-issued opening lease after the application has rolled back
+/// the failed Study issuance. A lease created inside the rollback is absent.
+pub(crate) fn recover_opening_lease(db: &Connection, work: i64, now: i64) -> Result<bool> {
+    let issued = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_issued WHERE work=?1 AND kind='opening')",
+        [work], |row| row.get::<_, bool>(0),
+    )?;
+    if !issued {
+        return Ok(false);
+    }
+    finish(db, work, false, now)?;
+    db.execute("DELETE FROM queue_opening_pass WHERE singleton=1 AND work=?1", [work])?;
     db.execute(
         "UPDATE study_order_state SET revision=revision+1
          WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
         [],
     )?;
-    Err(RecoveredQueueSelection.into())
+    Ok(true)
 }
 
 pub(crate) use daily_store::order::DeferredHead;
@@ -497,18 +524,19 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
     if let Some(mut lease) = resumable_selection(db, now)? {
         if let Some(card) = singleton {
             anyhow::ensure!(lease.kind == "opening" && lease.card == card, Preparing);
-            let bytes: String = db.query_row(
-                "SELECT plan FROM queue_opening_pass WHERE singleton=1 AND work=?1 AND cursor=1",
+            let (plan, prepared): (String, String) = db.query_row(
+                "SELECT plan,opening_prepared FROM queue_opening_pass WHERE singleton=1 AND work=?1 AND cursor=1",
                 [lease.work],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let mut pass: opening_pass::Pass = serde_json::from_str(&bytes)?;
-            pass.retain_first(card)?;
+            let mut payload = decoded_opening_payload(&plan, &prepared).ok_or(Preparing)?;
+            payload.retain_first(card)?;
+            let (plan, prepared) = payload.encode()?;
             db.execute(
-                "UPDATE queue_opening_pass SET plan=?2 WHERE singleton=1 AND work=?1 AND cursor=1",
-                (lease.work, serde_json::to_string(&pass)?),
+                "UPDATE queue_opening_pass SET plan=?2,opening_prepared=?3 WHERE singleton=1 AND work=?1 AND cursor=1",
+                (lease.work, plan, prepared),
             )?;
-            lease.opening_pass = Some(pass.into());
+            lease.opening_pass = Some(payload.into());
         }
         return Ok(Some(lease));
     }
@@ -533,31 +561,67 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
             if let Some(card) = singleton {
                 anyhow::ensure!(entry.kind == "opening" && entry.card == card, Preparing);
             }
-            if let Some(data) = &entry.opening_pass {
-                let mut pass: opening_pass::Pass = match serde_json::from_str(data) {
-                    Ok(pass) => pass,
-                    Err(_) if entry.ordinal == daily_store::order::GAME_ORDINAL => {
+            let game = entry.ordinal == daily_store::order::GAME_ORDINAL;
+            if entry.kind == "opening" {
+                let data = entry.opening_pass.as_deref().unwrap_or_default();
+                let (prepared, fallback) = match daily_store::order::opening_content(db, &entry, singleton.is_some()) {
+                    Ok(content) => content,
+                    Err(error) if error.is::<Preparing>() && game => {
                         daily_store::order::discard_game_entry(db, &entry)?;
                         continue;
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) if error.is::<Preparing>() => {
+                        rejected_head = Some(entry);
+                        return Err(error);
+                    }
+                    Err(error) => return Err(error),
                 };
-                if entry.ordinal == daily_store::order::GAME_ORDINAL
-                    && !pass.members.first().is_some_and(|member| {
-                        member.game.is_some() && member.matches(&entry)
-                    })
-                {
-                    daily_store::order::discard_game_entry(db, &entry)?;
-                    continue;
+                let mut payload = decoded_opening_payload(data, &prepared).filter(|payload| {
+                    let first = &payload.pass.members[0];
+                    first.matches(&entry) && first.game.is_some() == game
+                        && (!game || payload.pass.members.len() == 1)
+                });
+                let mut trimmed = None;
+                if !game && (singleton.is_some() || payload.is_none()) {
+                    let fallback = if singleton.is_some() {
+                        fallback
+                    } else {
+                        daily_store::order::opening_content(db, &entry, true)?.1
+                    };
+                    let single = fallback.as_deref()
+                        .and_then(|raw| {
+                            let (plan, prepared): (String, String) = serde_json::from_str(raw).ok()?;
+                            decoded_opening_payload(&plan, &prepared)
+                        })
+                        .filter(|payload| {
+                            payload.pass.members.len() == 1
+                                && prepared_first(payload).is_some_and(|first| {
+                                    first.game.is_none() && first.matches(&entry)
+                                })
+                        });
+                    if single.is_some() {
+                        payload = single;
+                    }
+                    let encoded = payload.as_mut().and_then(|payload| {
+                        payload.retain_first(&entry.card).ok()?;
+                        payload.encode().ok()
+                    });
+                    if encoded.is_none() {
+                        payload = None;
+                    }
+                    trimmed = encoded;
                 }
-                let single_data = if singleton.is_some() {
-                    anyhow::ensure!(pass.members.first().is_some_and(|member| member.matches(&entry)), Preparing);
-                    pass.retain_first(&entry.card)?;
-                    Some(serde_json::to_string(&pass)?)
-                } else {
-                    None
+                let Some(payload) = payload else {
+                    if game {
+                        daily_store::order::discard_game_entry(db, &entry)?;
+                        continue;
+                    }
+                    rejected_head = Some(entry);
+                    return Err(Preparing.into());
                 };
-                let data = single_data.as_deref().unwrap_or(data);
+                let (data, prepared) = trimmed.as_ref()
+                    .map_or((data, prepared.as_str()), |(plan, content)| (plan.as_str(), content.as_str()));
+                let pass = &payload.pass;
                 let single = pass.members.len() == 1 && pass.focus.is_none()
                     && pass.members[0].game.is_none();
                 let selected = if single {
@@ -579,7 +643,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                     }
                 };
                 let Some(mut selected) = selected else {
-                    if entry.ordinal == daily_store::order::GAME_ORDINAL {
+                    if game {
                         daily_store::order::discard_game_entry(db, &entry)?;
                         continue;
                     }
@@ -587,24 +651,21 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                     return Err(Preparing.into());
                 };
                 db.execute(
-                    "INSERT INTO queue_opening_pass VALUES(1,?1,?2,?3,1)
+                    "INSERT INTO queue_opening_pass(singleton,day,work,plan,cursor,opening_prepared)
+                     VALUES(1,?1,?2,?3,1,?4)
                      ON CONFLICT(singleton) DO UPDATE SET day=excluded.day,work=excluded.work,
-                       plan=excluded.plan,cursor=excluded.cursor",
-                    (&key, selected.work, data),
+                       plan=excluded.plan,cursor=excluded.cursor,opening_prepared=excluded.opening_prepared",
+                    (&key, selected.work, data, prepared),
                 )?;
                 if !single {
                     daily_store::order::advance(db, &key, &entry)?;
                 }
-                selected.opening_pass = Some(pass.into());
+                selected.opening_pass = Some(payload.into());
                 return Ok(Some(selected));
             }
-            if entry.ordinal == daily_store::order::GAME_ORDINAL {
+            if game {
                 daily_store::order::discard_game_entry(db, &entry)?;
                 continue;
-            }
-            if entry.kind == "opening" {
-                rejected_head = Some(entry);
-                return Err(Preparing.into());
             }
             daily_store::commit_slot(db, &entry.card, now)?;
             let selected = issue(db, &entry, now, None, false)?;
@@ -708,6 +769,8 @@ pub(crate) fn select_tactic(
                 generation: 0,
                 ordinal: 0,
                 opening_pass: None,
+                opening_prepared: None,
+                opening_singleton: None,
             })
         };
         let candidate = match source {
@@ -791,7 +854,10 @@ fn pass_member_current(
     }
     let current = match &member.game {
         Some(work) => daily_store::game_openings::current(db, day, member, work)?,
-        None => opening_pass::member_current(db, day, member, focus)?,
+        None => match opening_pass::member_current(db, day, member, focus) {
+            Err(error) if error.is::<Preparing>() => false,
+            result => result?,
+        },
     };
     Ok(current && opening_current(db, &member.card)?)
 }
@@ -820,6 +886,8 @@ fn issue_pass_member(
         generation: 0,
         ordinal: 0,
         opening_pass: None,
+        opening_prepared: None,
+        opening_singleton: None,
     };
     if member.game.is_none() || !member.introduction {
         daily_store::commit_slot(db, &member.card, now)?;
@@ -836,11 +904,20 @@ fn game_offer_current(
     day: &str,
     entry: &daily_store::order::Entry,
 ) -> Result<bool> {
-    let Some(pass) = entry.opening_pass.as_deref()
-        .and_then(|data| serde_json::from_str::<opening_pass::Pass>(data).ok())
-    else {
+    let Some(data) = entry.opening_pass.as_deref() else {
         return Ok(false);
     };
+    let (prepared, _) = match daily_store::order::opening_content(db, entry, false) {
+        Ok(content) => content,
+        Err(error) if error.is::<Preparing>() => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let Some(opening_pass::Payload { pass, .. }) = decoded_opening_payload(data, &prepared) else {
+        return Ok(false);
+    };
+    if pass.members.len() != 1 {
+        return Ok(false);
+    }
     let Some(member) = pass.members.first()
         .filter(|member| member.game.is_some() && member.matches(entry))
     else {
@@ -876,7 +953,9 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     else {
         return Ok(None);
     };
-    let plan: opening_pass::Pass = serde_json::from_str(&plan)?;
+    let Ok(plan) = serde_json::from_str::<opening_pass::Pass>(&plan) else {
+        return Ok(None);
+    };
     let Some(member) = plan
         .members
         .get(cursor)

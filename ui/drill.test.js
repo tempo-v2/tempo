@@ -7,6 +7,7 @@ import { Chess } from "chess.js";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { installBoardGeometry, pressBoardKey } from "./board-fixture.js";
 
 async function withDrill({ repertoirePage, filterReply, reply, props, boardGlobals }, exercise) {
   const { outputFiles: [bundle] } = await build({
@@ -89,9 +90,20 @@ test("mounted Drill keeps the learner glide when a fast reply advances playback"
         playback: { before, moves: ["e2e4", "e7e5"], reset: false } });
     },
   }, async ({ document, calls, click, button, render }) => {
+    const window = document.defaultView;
+    t.after(installBoardGeometry(window));
     const board = () => document.querySelector('[aria-label="Interactive chessboard"]');
     const fen = () => board().getAttribute("data-fen");
     assert.equal(fen(), before);
+    await act(async () => {
+      pressBoardKey(window, board(), "ArrowRight");
+      pressBoardKey(window, board(), "ArrowLeft", { shiftKey: true });
+      pressBoardKey(window, board(), "Enter");
+      pressBoardKey(window, board(), "f");
+    });
+    assert.equal(board().dataset.orientation, "black");
+    assert.equal(fen(), before);
+    assert.equal(calls.length, 1, "board shortcuts do not submit Drill commands");
     await click(button("Play shown move"));
     assert.equal(fen(), preview, "the learner move previews immediately");
     await tick(1);

@@ -70,17 +70,25 @@ Run the server before starting the worker. `drain` processes currently ready
 work and prints the resulting counts. Run it against a disposable served
 backup to preview catalog impact. `watch` waits for new work and for deferred
 retries, making it suitable for a separately managed LaunchAgent. One worker
-per database takes one engine request at a time. If the companion is stopped,
+per database owns one slot for generated tactics and optional analysis and a
+reserved slot for authored puzzle verification. If the companion is stopped,
 Games import and Study continue and new capture candidates remain pending.
 
-The engine socket permits two concurrent handshakes or requests and one
-physical engine admission. Discovering available generated work uses the
-server's read-only endpoint before acquiring that admission. Overload can
+The owner-only `engine` and `verify` sockets each permit two concurrent
+handshakes or requests and one physical engine admission. The verification
+socket accepts only the quick evidence required by authored intake. Optional
+audits use the analysis socket. Discovering generated work uses the server's
+read-only endpoint before acquiring the optional admission. Overload can
 reject a socket before reading its request. The accept loop uses one inline
 response with a 25 ms delivery deadline. It writes the typed Busy frame and
 closes the write side within that budget, or drops the socket on transport
 failure. The client recognizes a complete Busy frame even when the early
 close races its request write.
+
+The threat operation on the analysis socket evaluates the current and
+opposite-turn positions with one principal variation at depth 10. It clears the
+search state between positions and returns the two best roots and their
+White-relative scores. Both searches share the original five-second deadline.
 
 Tempo compares every legal root at depth 10. The best move must be a detector
 candidate and have no equivalent alternative within 30 centipawns, inclusive.

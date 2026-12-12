@@ -42,6 +42,7 @@ mod opening_disclosure;
 mod opening_catalog;
 mod opening_edit;
 mod opening_engine;
+mod threat_analysis;
 mod opening_line;
 mod opening_learning_store;
 mod opening_maia;
@@ -2433,6 +2434,10 @@ fn browser_routes(app: &App) -> Router<App> {
             post(http_analysis::browse_engine_moves).layer(DefaultBodyLimit::max(2048)),
         )
         .route(
+            "/api/analysis/threat",
+            post(http_analysis::analyze_threat).layer(DefaultBodyLimit::max(2048)),
+        )
+        .route(
             "/api/openings/pgn",
             post(preview_opening).layer(DefaultBodyLimit::max(PGN_BODY_LIMIT)),
         )
@@ -2541,7 +2546,9 @@ async fn import_tactic_file(path: &Path, input: String) -> Result<String> {
     })
     .await
     .map_err(|error| error.0)?;
-    let endpoint = tactic_engine_endpoint(path);
+    let endpoint = tactic_worker_protocol::private_directory_owner(path)
+        .ok()
+        .map(|owner| opening_engine::VerificationEndpoint::new(path, owner));
     let decision = parsed
         .check(endpoint.as_ref(), verification_deadline)
         .await?;
@@ -5167,6 +5174,7 @@ mod preview_tests {
     /// Exercise typed companion requests at the HTTP boundary with controlled scores.
     async fn fixture_engine(
         path: &Path,
+        socket: PathBuf,
     ) -> Result<(
         u32,
         Arc<std::sync::atomic::AtomicU8>,
@@ -5179,9 +5187,8 @@ mod preview_tests {
         };
         use tactic_worker_protocol as wire;
         use tokio::io::{AsyncBufReadExt, BufReader};
-        let socket = wire::engine_path(path);
         let parent = socket.parent().context("socket parent")?;
-        std::fs::create_dir(parent)?;
+        std::fs::create_dir_all(parent)?;
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
         let owner = std::fs::metadata(path)?.uid();
         let listener = tokio::net::UnixListener::bind(socket)?;
@@ -5271,6 +5278,75 @@ mod preview_tests {
         Ok((owner, behavior, calls, server))
     }
 
+    #[tokio::test]
+    async fn capture_verification_is_independent_of_a_held_browser_engine() -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+        use tactic_worker_protocol as wire;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        async fn submit<S>(mut router: S, path: &str, input: Value) -> Result<(StatusCode, Value)>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            let request = Request::post(path)
+                .header("host", "127.0.0.1:0")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&input)?))?;
+            let response = router.call(request).await?;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024).await?;
+            Ok((status, serde_json::from_slice(&bytes)?))
+        }
+
+        let _preview = TACTIC_PREVIEW_TEST.lock().await;
+        let directory = tempfile::Builder::new().prefix("tv").tempdir_in("/tmp")?;
+        let database = directory.path().join("fixture.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let (owner, _, calls, engine) =
+            fixture_engine(&database, wire::verification_path(&database)).await?;
+        let browser = tokio::net::UnixListener::bind(wire::engine_path(&database))?;
+        let app = Arc::new(
+            Runtime::new(database.clone(), writer::Writer::start(db, None)?, None)
+                .with_test_engine(owner),
+        );
+        let router = router(Path::new("."), 0, app);
+        let post = |path: &'static str, input| submit(router.clone(), path, input);
+        let browse = tokio::spawn(post(
+            "/api/openings/engine-moves",
+            json!({"fen": chess::fen(&chess::position("")?)}),
+        ));
+        let (mut held, _) = tokio::time::timeout(Duration::from_secs(2), browser.accept()).await??;
+        let mut frame = String::new();
+        tokio::time::timeout(Duration::from_secs(2), BufReader::new(&mut held).read_line(&mut frame))
+            .await
+            .context("The optional engine request never arrived")??;
+        assert!(!frame.is_empty());
+        let command = json!({
+            "dataset":dataset,
+            "request":"00000000-0000-4000-8000-000000000001",
+            "input":{"pgn":"1. e4 e5 2. Nf3 *","first_move_is_setup":false},
+        });
+        let (status, accepted) = post("/api/tactics/capture", command.clone()).await?;
+        assert_eq!(status, StatusCode::OK, "{accepted}");
+        assert!(accepted["id"].is_string());
+        assert_eq!(calls.load(SeqCst), 1);
+
+        let read = Database::read(&database)?;
+        let version = || read.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
+        let before = version()?;
+        engine.abort();
+        let (status, replay) = post("/api/tactics/capture", command).await?;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay, accepted);
+        assert_eq!(calls.load(SeqCst), 1);
+        assert_eq!(version()?, before);
+        assert!(!browse.is_finished());
+        drop(held);
+        browse.await??;
+        Ok(())
+    }
+
     fn deny_import_provenance(
         context: rusqlite::hooks::AuthContext<'_>,
     ) -> rusqlite::hooks::Authorization {
@@ -5309,7 +5385,8 @@ mod preview_tests {
         let database = directory.path().join("fixture.sqlite3");
         let db = Database::init(&database)?;
         let dataset = db::dataset(&db)?;
-        let (owner, behavior, calls, engine) = fixture_engine(&database).await?;
+        let (owner, behavior, calls, engine) =
+            fixture_engine(&database, tactic_worker_protocol::verification_path(&database)).await?;
         let app = Arc::new(
             Runtime::new(database.clone(), writer::Writer::start(db, None)?, None)
                 .with_test_engine(owner),
@@ -5399,7 +5476,8 @@ mod preview_tests {
         let database = directory.path().join("fixture.sqlite3");
         let mut db = Database::init(&database)?;
         queue_store::seed_batch(&mut db)?;
-        let (owner, engine_behavior, engine_calls, engine) = fixture_engine(&database).await?;
+        let (owner, engine_behavior, engine_calls, engine) =
+            fixture_engine(&database, tactic_worker_protocol::verification_path(&database)).await?;
         let app = Arc::new(
             Runtime::new(
                 database.clone(),
@@ -5848,7 +5926,9 @@ mod preview_tests {
             clock_conflict.json::<Value>().await?["code"],
             "capture_identity_conflict"
         );
-        engine_behavior.store(5, SeqCst);
+        let (_, audit_behavior, _, audit_engine) =
+            fixture_engine(&database, tactic_worker_protocol::engine_path(&database)).await?;
+        audit_behavior.store(5, SeqCst);
         let audit = tactic_import::audit_route(
             &chess::Route {
                 fen: "6k1/6p1/5P1p/8/5K2/3Q3P/1rp4n/8 w - - 0 1".into(),
@@ -5861,6 +5941,8 @@ mod preview_tests {
         assert_eq!(audit["verdict"], "unavailable");
         assert!(audit["evidence"][0].is_object(), "{audit}");
         assert!(audit["evidence"][1].is_null(), "{audit}");
+        audit_engine.abort();
+        engine_behavior.store(5, SeqCst);
 
         let mut confirmed = command.clone();
         confirmed["request"] = json!("00000000-0000-4000-8000-000000000015");

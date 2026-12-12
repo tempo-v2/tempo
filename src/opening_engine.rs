@@ -6,6 +6,7 @@ use pgn_reader::shakmaty::{Chess, Color, Position};
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -39,19 +40,23 @@ pub fn rank_roots(board: &Chess, mut lines: Vec<wire::Root>) -> Result<Vec<wire:
     Ok(lines)
 }
 
-static SLOT: Semaphore = Semaphore::const_new(1);
-
 #[derive(Clone)]
 pub struct Endpoint {
     path: PathBuf,
     owner: u32,
+    admission: Arc<Semaphore>,
 }
 
 impl Endpoint {
     pub fn new(database: &Path, owner: u32) -> Self {
+        Self::at(wire::engine_path(database), owner)
+    }
+
+    fn at(path: PathBuf, owner: u32) -> Self {
         Self {
-            path: wire::engine_path(database),
+            path,
             owner,
+            admission: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -64,6 +69,15 @@ impl Endpoint {
             ));
         }
         Ok(stream)
+    }
+}
+
+#[derive(Clone)]
+pub struct VerificationEndpoint(Endpoint);
+
+impl VerificationEndpoint {
+    pub fn new(database: &Path, owner: u32) -> Self {
+        Self(Endpoint::at(wire::verification_path(database), owner))
     }
 }
 
@@ -165,6 +179,22 @@ pub async fn compare_replies(
 
 /// Request scoped quick evidence using the caller's original operation deadline.
 pub async fn quick_roots(
+    endpoint: Option<&VerificationEndpoint>,
+    fen: String,
+    deadline: Instant,
+) -> wire::QuickRootsReply {
+    quick_roots_on(endpoint.map(|verification| &verification.0), fen, deadline).await
+}
+
+pub async fn audit_roots(
+    endpoint: Option<&Endpoint>,
+    fen: String,
+    deadline: Instant,
+) -> wire::QuickRootsReply {
+    quick_roots_on(endpoint, fen, deadline).await
+}
+
+async fn quick_roots_on(
     endpoint: Option<&Endpoint>,
     fen: String,
     deadline: Instant,
@@ -182,12 +212,12 @@ pub async fn quick_roots(
 }
 
 pub async fn quick_root_pair(
-    endpoint: Option<&Endpoint>,
+    endpoint: Option<&VerificationEndpoint>,
     [fen, second_fen]: [String; 2],
     deadline: Instant,
 ) -> Result<[wire::QuickRootsReply; 2], wire::QuickRootsReply> {
     let reply = forward(
-        endpoint,
+        endpoint.map(|verification| &verification.0),
         wire::EngineRequest {
             fen,
             mode: wire::EngineMode::QuickRootPair {
@@ -204,6 +234,26 @@ pub async fn quick_root_pair(
     }
 }
 
+pub async fn threat_pair(
+    endpoint: Option<&Endpoint>,
+    [fen, second_fen]: [String; 2],
+    deadline: Instant,
+) -> wire::ThreatPairReply {
+    forward(
+        endpoint,
+        wire::EngineRequest {
+            fen,
+            mode: wire::EngineMode::ThreatPair { second_fen, remaining_ms: 0 },
+        },
+        deadline,
+    )
+    .await
+    .unwrap_or_else(|failure| match failure {
+        wire::QuickRootsReply::Busy {} => wire::ThreatPairReply::Busy,
+        _ => wire::ThreatPairReply::Unavailable,
+    })
+}
+
 async fn forward<T: serde::de::DeserializeOwned>(
     endpoint: Option<&Endpoint>,
     mut request: wire::EngineRequest,
@@ -212,16 +262,24 @@ async fn forward<T: serde::de::DeserializeOwned>(
     use wire::QuickRootsReply::{Busy, Invalid, TimedOut, Unavailable};
 
     let endpoint = endpoint.ok_or(Unavailable {})?;
-    let _permit = SLOT.try_acquire().map_err(|_| Busy {})?;
+    let _permit = endpoint.admission.try_acquire().map_err(|_| Busy {})?;
     timeout_at(deadline, async {
         let mut stream = endpoint.connect().await.map_err(|_| Unavailable {})?;
-        if let wire::EngineMode::QuickRoots { remaining_ms }
-        | wire::EngineMode::QuickRootPair { remaining_ms, .. } = &mut request.mode
-        {
+        let budget = match &mut request.mode {
+            wire::EngineMode::QuickRoots { remaining_ms }
+            | wire::EngineMode::QuickRootPair { remaining_ms, .. } => {
+                Some((remaining_ms, wire::QUICK_MAX_MILLIS))
+            }
+            wire::EngineMode::ThreatPair { remaining_ms, .. } => {
+                Some((remaining_ms, wire::THREAT_MAX_MILLIS))
+            }
+            _ => None,
+        };
+        if let Some((remaining_ms, limit)) = budget {
             *remaining_ms = deadline
                 .saturating_duration_since(Instant::now())
                 .as_millis()
-                .min(u128::from(wire::QUICK_MAX_MILLIS)) as u16;
+                .min(u128::from(limit)) as u16;
             if *remaining_ms == 0 {
                 return Err(TimedOut {});
             }

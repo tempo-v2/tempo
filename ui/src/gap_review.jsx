@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { api } from "./api.js";
-import { ChessBoard } from "./board.jsx";
+import { AnalysisBoard } from "./board.jsx";
 
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
@@ -104,6 +104,7 @@ export function GapReview({ report, index, fen, color, start, staged, canReview,
   const choices = review?.status === "ranked" ? review.choices : [];
   const selected = choices.find(row => row.first_move === (selection ?? staged)) ?? choices[0];
   const savedFen = example ? selected?.example?.fen : null;
+  const displayedFen = savedFen ?? fen;
   const arrow = selected?.first_move;
   const shapes = arrow ? [{ orig: arrow.slice(0, 2), dest: arrow.slice(2, 4), brush: "green" }] : [];
   const stale = ["covered", "stale", "conflict"].includes(review?.status);
@@ -111,7 +112,8 @@ export function GapReview({ report, index, fen, color, start, staged, canReview,
 
   return <section aria-label="Review gap">
     <div className="similar-moves-board">
-      <ChessBoard game={new Chess(savedFen ?? fen)} orientation={color}
+      <AnalysisBoard game={new Chess(displayedFen)} orientation={color} threatScope={report}
+        stockfishPending={loading && displayedFen === fen}
         identity={savedFen ? "saved-gap-example" : "coverage-gap"} shapes={shapes} />
     </div>
     {loading && <p role="status">Reviewing moves…</p>}

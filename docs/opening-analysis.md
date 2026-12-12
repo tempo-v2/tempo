@@ -27,6 +27,31 @@ stops the branch and contributes to the outside total. If no unmarked coverage
 remains at a learner decision, Coverage reports the missing reply or the
 intentionally outside outcome. **Restore to coverage** removes the exact mark.
 Marks leave authored openings, Study scheduling, and Learning untouched.
+Select a repertoire and play a move in Browse to open its mark form, or open
+the form from a Priority gap board or a selected repertoire scan gap. The
+conditional scan shows its authored and studied forecast. Its mark action
+affects the combined coverage and Priority gaps. Each form reads the addressed
+Coverage handoff on demand and rechecks it while visible. The form shows same-color saved
+replies by repertoire. For an opponent move it checks the position after that
+move. For a learner move it checks the current decision. It identifies replies
+remaining at that position after the selected mark, accounting for existing
+marks on the exact lead-in, the addressed opponent move, and the saved reply.
+A transposition uses its own lead-in. For a side-wide mark or a mark with no
+verified reply remaining, **Continue to confirmation** opens the warning.
+Cancel dismisses the warning without delivering a command.
+
+This evidence describes the current publication in the mark-page snapshot.
+Catalog supplies at most one indexed, unheld published base reply per choice.
+An inherited base reply, an indexed local variant candidate, or a scope
+omitted from the picker can make the check incomplete. Catalog and Variants
+supply bounded roster lookaheads that account for retained scopes outside the
+picker's address limit. Variants supplies only the addressed candidate fact.
+Incomplete and unavailable evidence leaves a mark available with an explicit
+confirmation if no reply is verified. A protected learner decision withholds
+reply evidence. The mark command and its receipt use the existing exact edge,
+dataset, revision and owning disclosure checks. Reply evidence is advisory and
+is never an input to the writer or to receipt recovery.
+
 Mark and restore commands check the addressed dataset and exact receipt before
 fresh edge, target, and capacity checks. Coverage rejects an invalid edge,
 unavailable destination, or addition beyond 4,096 active marks with an addressed
@@ -40,6 +65,9 @@ the ranked report delivery and clears that report's disclosed rows. The panel
 keeps its current offset while replacing each response with the result checked
 against current Study disclosure. It clears the page on hide and rechecks that
 offset on return. Ranking and model availability leave the panel usable.
+Choosing Priority gaps dismisses the handoff and opens the ranked list. An
+open gap board rechecks its own address if the ranked list refresh fails.
+Accepted marks and replies each recover through their own exact journal.
 
 Coverage reads the dataset, mark revision and one page of 30 marks with one
 lookahead in the same snapshot as Study's withheld positions. An optional
@@ -60,7 +88,13 @@ or its label is unavailable. A retired target leaves the side-wide scope and
 any available alternates selectable. A retained mark with an unavailable
 label keeps its exact restore address. The read has its own
 physical admission slot, a 750-millisecond deadline, a two-million-step
-SQLite limit, and a 2 MiB response limit.
+SQLite limit, and a 2 MiB response limit. Handoffs check at most 128 scopes.
+Roster lookaheads visit up to 129 indexed base addresses and one address past
+each base's admitted variant count. The mark checks seek up to 20 distinct
+canonical lead-in and addressed opponent edges, matching up to 4,096 active
+marks total, and seek the exact edge of each published base reply. They do not
+read ranked report rows, Games, Maia, or Learning. Mark pages without a
+handoff omit the reply lookup.
 
 The application observes Queue's published-day fact, including a complete empty
 order, and attempts one optional nightly preparation per local Study day. It
@@ -110,7 +144,46 @@ The default reply uses the closest saved position across active same-color reper
 
 Openings Browse, saved-line replay, game replay and the opening editor use the same board timeline and sources. The user can step through a published route, try moves in memory and return to the original route. Only the owning editor can stage or save a reply. Study supplies the authorized published card address and handles return after a save. Analysis receives an authorized route and never supplies a Study move, assessment or Queue input.
 
-Arrow keys step through the move list and a read-only replay board. Shift with either arrow steps through an interactive board, where the unmodified arrows still move the keyboard focus between squares. A board with no disclosed timeline does not register a replay action.
+Tempo UI owns board shortcuts. Left and Right seek one ply in the active
+viewer's disclosed timeline. Shift with either arrow seeks its beginning or
+end. Home and End do the same with board or move-control focus. F flips the
+active board. These keys work on focused editable and read-only boards. Piece
+placement uses pointer input or a viewer's existing notation field.
+
+The dispatcher reads the key, focus, board visibility, and the current
+viewer's optional cursor, range and entry points. Focus in the board or its
+move controls identifies that viewer. From the page background exactly one
+board must be visible within the viewport and its scroll containers in the
+current dialog or page. Focused scroll regions, unrelated controls and text
+entry retain their keys.
+Modal coverage, promotion and live move settlement hold shortcut dispatch.
+Each event calls at most one board action. Reaching an endpoint again has no
+effect. Holding F or X cannot toggle repeatedly. The dispatcher
+holds only mounted registrations, performs no fetch or persistence, and
+releases its registrations on unmount.
+
+A seek changes the existing viewer cursor and triggers the same position
+presentation and addressed analysis reads as the move buttons. A flip changes
+orientation for the current view. Openings Browse uses the same session
+orientation as its Flip board button. An active Study or Drill board supplies
+orientation only, and a finished puzzle supplies its issued solution range
+only while solution review is open. The first position in that range is the
+issued solver root, which can differ from the normal starting position.
+
+## Opposing threats
+
+Press **X** with focus on an analysis or review board or its move navigation.
+The **Threat (X)** button also works by touch. Open **Review solution** to use
+it on a completed puzzle. The outlined red arrow shows
+Stockfish's best move for the side that is waiting, as if that side could
+move immediately. The arrow is thin when the evaluation barely changes and
+thicker when giving that side the move improves its position. Check and
+terminal positions have no threat arrow. Each board starts with threats off.
+
+The threat request uses only the displayed position and the existing
+Stockfish analysis companion. Position changes cancel obsolete deliveries.
+Turning threats off or hiding the board ends its outstanding read. Board
+orientation and other move arrows are independent of the threat search.
 
 ## Position evidence and comparison
 

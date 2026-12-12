@@ -29,9 +29,10 @@ impl Group {
     }
 }
 
+const MIX_UNIT: i64 = 1_000_000;
+
 /// Return the preferred group and the balance to save if its head is taken.
 pub fn mix(day: &str, balance: i64, reviews: i64, introductions: i64) -> (Group, i64) {
-    const UNIT: i64 = 1_000_000;
     if introductions == 0 {
         return (Group::Review, 0);
     }
@@ -49,7 +50,7 @@ pub fn mix(day: &str, balance: i64, reviews: i64, introductions: i64) -> (Group,
     let threshold = 350_000 + i64::from(sample % 300_001);
     let next = review_balance(balance, reviews, introductions);
     if next >= threshold {
-        (Group::Introduction, next - UNIT)
+        (Group::Introduction, next - MIX_UNIT)
     } else {
         (Group::Review, next)
     }
@@ -61,7 +62,15 @@ pub fn review_balance(balance: i64, reviews: i64, introductions: i64) -> i64 {
         return balance;
     }
     let total = reviews + introductions;
-    balance + (1_000_000 * introductions + total / 2) / total
+    balance + (MIX_UNIT * introductions + total / 2) / total
+}
+
+/// A member moved into an opening pass spends credit only for an introduction.
+pub(super) fn opening_pass_balance(balance: i64, reviews: i64, introductions: i64, new: bool) -> i64 {
+    if reviews == 0 || introductions == 0 {
+        return 0;
+    }
+    review_balance(balance, reviews, introductions) - i64::from(new) * MIX_UNIT
 }
 
 /// Openings supplies alternative prerequisite routes. A standalone exercise has
