@@ -4,6 +4,8 @@ Every selected opening target enters one contextual exercise. Queue returns an
 opaque completion ticket, compiled authored positions and moves, the route
 version and its ordered target addresses. The application uses the same Study
 issuance path for ordinary work, Focus, retries, and Game opening work.
+Queue checks the prepared content against its published digest before issuing
+the lease. A corrupt group can yield its already prepared first target.
 
 ## User behavior
 

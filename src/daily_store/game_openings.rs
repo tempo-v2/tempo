@@ -536,6 +536,7 @@ impl Goal {
                                             route,
                                             members: vec![member.clone()],
                                             balances: vec![None],
+                                            prepared_digest: None,
                                             focus,
                                             exhausted_focus_repeat: false,
                                         },

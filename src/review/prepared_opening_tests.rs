@@ -616,3 +616,43 @@ fn stale_queue_only_opening_lease_recovers_the_exact_work() -> Result<()> {
     assert_eq!(fixture.next()?["kind"], "tactic");
     Ok(())
 }
+
+#[test]
+fn tampered_prepared_board_recovers_before_opening_issuance() -> Result<()> {
+    // Both poisoned positions are contextual rather than scheduled targets.
+    for (step, fallback) in [(0, true), (4, false)] {
+        let mut fixture = Italian::new(false, false)?;
+        let path = format!("$.steps[{step}].fen");
+        let altered = fixture.db.execute(
+            "UPDATE study_order_entry SET opening_prepared=json_set(opening_prepared,?1,'invalid'),
+                opening_singleton=CASE WHEN ?2 THEN opening_singleton END
+             WHERE (generation,ordinal)=(SELECT head,cursor FROM study_order_state)
+               AND opening_singleton IS NOT NULL
+               AND json_type(opening_prepared,?1)='text'",
+            (&path, fallback),
+        )?;
+        assert_eq!(altered, 1);
+        if fallback {
+            let first = fixture.next()?;
+            assert_eq!(first["opening"]["prompts"], 4);
+            let c3 = fixture.reach_c3(first)?;
+            let receipt = fixture.play(&c3, "scheduled", "c2c3")?;
+            assert_eq!(receipt["view"]["opening"]["phase"], "complete");
+        } else {
+            assert!(matches!(fixture.next(), Err(error) if error.is::<Preparing>()));
+            let (fenced, cursor, attempts, leases): (bool, i64, i64, i64) =
+                fixture.db.query_row(
+                    "SELECT basis IS NULL,cursor,(SELECT count(*) FROM attempts),
+                        (SELECT count(*) FROM queue_issued) FROM study_order_state",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )?;
+            assert_eq!((fenced, cursor, attempts, leases), (true, 0, 0, 0));
+            assert_eq!(fixture.charged()?, 0);
+            daily_store::order::prepare_test(&mut fixture.db, fixture.now)?;
+            assert_eq!(fixture.next()?["opening"]["prompts"], 6);
+        }
+        assert_eq!(fixture.charged()?, 0);
+    }
+    Ok(())
+}

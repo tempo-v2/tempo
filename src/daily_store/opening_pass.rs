@@ -22,13 +22,15 @@ const ALTERNATE_ROUTES: usize = 32;
 // JSON array of every distinct legal UCI move fits within this limit.
 pub(super) const MAX_ANSWER_BYTES: usize = 16 * 1024;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Pass {
     pub line: String,
     pub version: String,
     pub route: chess::Route,
     pub members: Vec<Member>,
     pub balances: Vec<Option<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -45,7 +47,6 @@ impl Pass {
     }
 }
 
-#[derive(Serialize, Deserialize)]
 pub(crate) struct Payload {
     pub pass: Pass,
     pub prepared: study_content::Prepared,
@@ -58,10 +59,21 @@ impl Payload {
     }
 
     pub(crate) fn encode(&self) -> Result<(String, String)> {
-        let pass = serde_json::to_string(&self.pass)?;
         let prepared = serde_json::to_string(&self.prepared)?;
-        ensure!(pass.len() <= MAX_PASS_BYTES && prepared.len() <= 1_048_576, Preparing);
-        Ok((pass, prepared))
+        let mut pass = self.pass.clone();
+        pass.prepared_digest = Some(chess::id(&["prepared-opening-content", &prepared]));
+        let plan = serde_json::to_string(&pass)?;
+        ensure!(plan.len() <= MAX_PASS_BYTES && prepared.len() <= study_content::MAX_BYTES, Preparing);
+        Ok((plan, prepared))
+    }
+
+    pub(crate) fn decode(plan: &str, prepared: &str) -> Option<Self> {
+        let pass: Pass = serde_json::from_str(plan).ok()?;
+        let digest = chess::id(&["prepared-opening-content", prepared]);
+        if pass.prepared_digest.as_deref() != Some(digest.as_str()) {
+            return None;
+        }
+        Some(Self { pass, prepared: serde_json::from_str(prepared).ok()? })
     }
 }
 
@@ -102,6 +114,7 @@ impl Witness {
                 route,
                 members: vec![self.member],
                 balances: vec![balance],
+                prepared_digest: None,
                 focus: self.focus,
                 exhausted_focus_repeat,
             },
@@ -509,6 +522,7 @@ pub(super) async fn connect(
             route,
             balances: vec![None; members.len()],
             members,
+            prepared_digest: None,
             focus: anchor_witness.focus.clone(),
             exhausted_focus_repeat: false,
         },

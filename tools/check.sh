@@ -70,6 +70,7 @@ case "${1:-develop}" in
     check_boundary review::prepared_opening_tests::malformed_queue_only_opening_lease_returns_to_pending
     check_boundary review::prepared_opening_tests::malformed_retained_queue_pass_preserves_the_active_study_receipt
     check_boundary review::prepared_opening_tests::stale_queue_only_opening_lease_recovers_the_exact_work
+    check_boundary review::prepared_opening_tests::tampered_prepared_board_recovers_before_opening_issuance
     check_boundary daily_store::opening_pass::tests::ready_group_keeps_late_anchor_on_shortest_prefix
     check_boundary daily_store::opening_pass::tests::alternate_routes_stop_after_first_unadmitted_probe
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_single_opening

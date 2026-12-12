@@ -129,9 +129,8 @@ pub(crate) fn opening_content(
         "SELECT opening_prepared,NULL FROM study_order_entry WHERE (generation,ordinal)=(?1,?2)"
     };
     db.query_row(sql, (entry.generation, entry.ordinal), |row| {
-        Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?))
-    }).optional()?.and_then(|(prepared, single)| prepared.map(|prepared| (prepared, single)))
-        .ok_or_else(|| Preparing.into())
+        Ok((row.get::<_, Option<String>>(0)?.unwrap_or_default(), row.get::<_, Option<String>>(1)?))
+    }).optional()?.ok_or_else(|| Preparing.into())
 }
 
 pub(crate) fn discard_game_entry(db: &Connection, entry: &Entry) -> Result<()> {
@@ -659,6 +658,9 @@ fn compatible_opening_prefix(
             break;
         }
         let Ok((prepared, _)) = opening_content(db, &entry, false) else { break };
+        if prepared.is_empty() {
+            break;
+        }
         let bytes = prepared.len() + entry.opening_pass.as_ref().map_or(0, String::len) + entry.card.len();
         let Some(left) = remaining.checked_sub(bytes) else { break };
         *remaining = left;
@@ -1099,6 +1101,7 @@ impl Input {
         // Construct the entire group and its separately prepared first move
         // before changing the inventory. A bounded failure leaves the anchor.
         let mut rows = Vec::with_capacity(group.pass.members.len());
+        let mut fallback_overhead = 0;
         for (index, member) in group.pass.members.iter().enumerate() {
             let lane = if member.introduction { &self.intro[0] } else { &self.review[0] };
             let mut row = if member.card == anchor.card {
@@ -1116,10 +1119,13 @@ impl Input {
             introductions -= i64::from(member.introduction);
             group.pass.balances[index] = row.balance;
             let witness = witnesses.get(&member.card)?.clone().into_single(row.balance, selected + index as i64);
+            let encoded = witness.encode().ok()?;
             if index == 0 {
-                row.opening_singleton = Some(serde_json::to_string(&witness).ok()?);
+                let fallback = serde_json::to_string(&encoded).ok()?;
+                fallback_overhead = fallback.len().saturating_sub(encoded.0.len() + encoded.1.len());
+                row.opening_singleton = Some(fallback);
             } else {
-                let (pass, prepared) = witness.encode().ok()?;
+                let (pass, prepared) = encoded;
                 row.opening_pass = Some(pass);
                 row.opening_prepared = Some(prepared);
             }
@@ -1129,7 +1135,7 @@ impl Input {
         let first = rows.first_mut()?;
         // The compiler already metered the singleton. Account for the new
         // group payload and the wrapper around that original offer.
-        let remaining = self.remaining.checked_sub(pass.len() + prepared.len() + 64)?;
+        let remaining = self.remaining.checked_sub(pass.len() + prepared.len() + fallback_overhead)?;
         if first.opening_singleton.as_ref()?.len() > 1_310_720 {
             return None;
         }

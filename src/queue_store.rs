@@ -335,10 +335,7 @@ pub(crate) fn hold_card(
 }
 
 fn decoded_opening_payload(plan: &str, prepared: &str) -> Option<opening_pass::Payload> {
-    let payload = opening_pass::Payload {
-        pass: serde_json::from_str(plan).ok()?,
-        prepared: serde_json::from_str(prepared).ok()?,
-    };
+    let payload = opening_pass::Payload::decode(plan, prepared)?;
     prepared_first(&payload)?;
     Some(payload)
 }
@@ -532,10 +529,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 [lease.work],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            let mut payload = opening_pass::Payload {
-                pass: serde_json::from_str(&plan)?,
-                prepared: serde_json::from_str(&prepared)?,
-            };
+            let mut payload = decoded_opening_payload(&plan, &prepared).ok_or(Preparing)?;
             payload.retain_first(card)?;
             let (plan, prepared) = payload.encode()?;
             db.execute(
@@ -595,7 +589,10 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                         daily_store::order::opening_content(db, &entry, true)?.1
                     };
                     let single = fallback.as_deref()
-                        .and_then(|raw| serde_json::from_str::<opening_pass::Payload>(raw).ok())
+                        .and_then(|raw| {
+                            let (plan, prepared): (String, String) = serde_json::from_str(raw).ok()?;
+                            decoded_opening_payload(&plan, &prepared)
+                        })
                         .filter(|payload| {
                             payload.pass.members.len() == 1
                                 && prepared_first(payload).is_some_and(|first| {
