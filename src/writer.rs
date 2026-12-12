@@ -5,7 +5,7 @@ use std::{
     fs::File,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -200,11 +200,32 @@ impl Drop for WriterCompletion {
     }
 }
 
+#[derive(Default)]
+struct PreparationWake {
+    thread: Mutex<Option<std::thread::Thread>>,
+    registered: AtomicBool,
+    corrections_pending: AtomicBool,
+}
+
+impl PreparationWake {
+    fn unpark(&self) {
+        if let Some(thread) = self.thread.lock().unwrap().as_ref() {
+            thread.unpark();
+        }
+    }
+
+    fn corrections_changed(&self) {
+        if !self.corrections_pending.swap(true, Ordering::Release) {
+            self.unpark();
+        }
+    }
+}
+
 struct Clients {
     mailbox: Arc<Mailbox>,
     stopping: watch::Receiver<bool>,
     completion: watch::Receiver<Option<WriterExit>>,
-    study_preparation: Arc<Mutex<Option<std::thread::Thread>>>,
+    study_preparation: Arc<PreparationWake>,
 }
 
 impl Clients {
@@ -252,6 +273,8 @@ impl Writer {
         let worker = mailbox.clone();
         let client_stopping = stopping.clone();
         let (completed, completion) = watch::channel(None);
+        let preparation = Arc::new(PreparationWake::default());
+        let wake = preparation.clone();
         let thread = std::thread::Builder::new()
             .name("tempo-writer".into())
             .spawn(move || {
@@ -260,6 +283,8 @@ impl Writer {
                 let mut db = db;
                 let (lock, ready) = &*worker;
                 let mut shutdown_failure = None;
+                let mut observing_corrections = false;
+                let correction_write = Arc::new(AtomicBool::new(false));
                 loop {
                     let proposal = {
                         let mut state = ready
@@ -325,6 +350,29 @@ impl Writer {
                             .is_ok();
                     drop(shutdown);
                     let failure = (proposal.apply)(&mut db, claimed, &stopping);
+                    if !observing_corrections && wake.registered.load(Ordering::Acquire) {
+                        let touched = correction_write.clone();
+                        use rusqlite::hooks::Action;
+                        db.update_hook(Some(move |action, schema: &str, table: &str, _| {
+                            if schema == "main" && matches!((action, table),
+                                (Action::SQLITE_INSERT, "opening_priority") |
+                                (Action::SQLITE_UPDATE, "daily_clock"))
+                            {
+                                touched.store(true, Ordering::Relaxed);
+                            }
+                        }));
+                        observing_corrections = true;
+                        // The first read and installation may straddle this turn.
+                        correction_write.store(true, Ordering::Relaxed);
+                    }
+                    // This is a hint after SQLite leaves the transaction. A
+                    // rollback or a different clock column can set the hint;
+                    // Queue examines only its committed basis before capture.
+                    if observing_corrections && db.is_autocommit()
+                        && correction_write.swap(false, Ordering::Relaxed)
+                    {
+                        wake.corrections_changed();
+                    }
                     if shutdown_failure.is_none() {
                         shutdown_failure = failure;
                     }
@@ -341,7 +389,7 @@ impl Writer {
                 mailbox,
                 stopping: client_stopping,
                 completion,
-                study_preparation: Arc::new(Mutex::new(None)),
+                study_preparation: preparation,
             })),
             thread,
         ))
@@ -410,16 +458,19 @@ impl Writer {
             Some(shutdown.clone()),
             move |db| {
                 let result = apply(db);
-                if let Some(thread) = preparation.lock().unwrap().as_ref() {
-                    thread.unpark();
-                }
+                preparation.unpark();
                 result
             },
         )?.wait_until_shutdown(shutdown).await
     }
 
     pub(crate) fn register_study_preparation(&self) {
-        *self.0.study_preparation.lock().unwrap() = Some(std::thread::current());
+        *self.0.study_preparation.thread.lock().unwrap() = Some(std::thread::current());
+        self.0.study_preparation.registered.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_correction_wake(&self) -> bool {
+        self.0.study_preparation.corrections_pending.swap(false, Ordering::Acquire)
     }
 
     fn submit_in<T: Send + 'static>(

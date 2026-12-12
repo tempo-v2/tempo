@@ -164,6 +164,17 @@ pub(in crate::daily_store) struct Cursor {
     after: i64,
     reclaim_after: i64,
     retry_at: i64,
+    more: bool,
+}
+
+impl Cursor {
+    pub(in crate::daily_store) fn retry_delay(self, now: i64) -> Duration {
+        if self.more || self.reclaim_after != 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(self.retry_at.saturating_sub(now).clamp(0, RETRY_SECONDS) as u64)
+        }
+    }
 }
 
 struct Page {
@@ -234,6 +245,7 @@ async fn capture(
         cursor.retry_at = now + RETRY_SECONDS;
     }
     let mut page = Page { cursor, routes: Vec::new(), reclaim: Vec::new(), now };
+    page.cursor.more = true;
     page.capture_reclaim(db)?;
     let mut goals = db.prepare(
         "SELECT g.id,g.target,g.reply_epoch,g.game_generation,
@@ -258,7 +270,8 @@ async fn capture(
             Ok(None) => {
                 // Retry deferred proofs at the end of a traversal. New goals
                 // later in the index always get their turn before a restart.
-                if checked < PAGE && now >= cursor.retry_at {
+                page.cursor.more = checked == PAGE || now >= cursor.retry_at;
+                if now >= cursor.retry_at && checked < PAGE {
                     page.cursor.after = 0;
                     page.cursor.retry_at = now + RETRY_SECONDS;
                 }
@@ -361,7 +374,8 @@ pub(in crate::daily_store) async fn turn(
     let capture_deadline = start + CAPTURE;
     let db = super::super::preparation_read(path, capture_deadline, Some(stop), quantum)?;
     let current = cursor.get();
-    if current.authoring == Some(authoring(&db)?)
+    if !current.more && current.reclaim_after == 0
+        && current.authoring == Some(authoring(&db)?)
         && Utc::now().timestamp() < current.retry_at
         && !db.prepare_cached(
             "SELECT 1 FROM opening_priority INDEXED BY opening_game_priority_sequence
