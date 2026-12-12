@@ -184,7 +184,8 @@ mod tests {
         let pgn = format!(
             "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Nc3+ 1/2-1/2"
         );
-        let archived = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        let archived =
+            games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
         let games::Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
             panic!("fixture game should be new");
         };
@@ -199,7 +200,13 @@ mod tests {
             position: chess::position_id(&board),
             played: "a2c3".into(),
             fen: fen.into(),
-            roots: vec![roots.iter().find(|root| root.movement == movement).unwrap().clone()],
+            roots: vec![
+                roots
+                    .iter()
+                    .find(|root| root.movement == movement)
+                    .unwrap()
+                    .clone(),
+            ],
         };
         let first = finding("a2b4");
         let second = finding("a2c3");
@@ -230,6 +237,82 @@ mod tests {
         assert_eq!(saved_first.result.as_deref(), Some("kept"));
         assert!(saved_second.result.is_none());
         tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn qualification_retains_incidental_alignment_without_publishing_a_pin() -> Result<()> {
+        use super::super::{
+            next, submit,
+            test_support::{fixture_evidence, test_deadline},
+        };
+        use crate::games;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("pin-attribution.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let cases = [
+            (
+                "1n5k/R2p4/p1pn4/1n6/8/3PPP2/8/7K w - - 0 1",
+                "Kh2",
+                "h1h2",
+                "a7a8",
+                "kept",
+            ),
+            (
+                "4k3/8/8/4n3/8/8/8/R6K w - - 0 1",
+                "Ra2",
+                "a1a2",
+                "a1e1",
+                "published",
+            ),
+        ];
+        for (fen, san, played, best, expected) in cases {
+            let pgn = format!(
+                "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. {san} 1/2-1/2"
+            );
+            let archived =
+                games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+            let games::Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
+                panic!("fixture game should be new");
+            };
+            let board = chess::position(fen)?;
+            let roots = line_tactics::roots(&board, line_tactics::Family::Pin, test_deadline())?;
+            assert!(roots.iter().any(|root| root.movement == best));
+            let finding = LineFinding {
+                ply: 0,
+                position: chess::position_id(&board),
+                played: played.into(),
+                fen: fen.into(),
+                roots,
+            };
+            let tx = db.transaction()?;
+            assert_eq!(record(&tx, "pin", 1, &game, &finding)?, 1);
+            tx.commit()?;
+            let work = next(&db, 0)?.expect("addressed pin finding");
+            let evidence = fixture_evidence(&work, best)?;
+            let outcome = submit(&mut db, &work, &evidence, test_deadline())?;
+            assert_eq!(outcome, expected, "{fen}");
+            let changes = db.total_changes();
+            assert_eq!(
+                submit(&mut db, &work, &evidence, test_deadline())?,
+                expected
+            );
+            assert_eq!(db.total_changes(), changes);
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM line_tactic_findings", [], |row| row
+                .get::<_, usize>(
+                0
+            ))?,
+            2
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM tactics WHERE name='Pin'", [], |row| {
+                row.get::<_, usize>(0)
+            })?,
+            1
+        );
         Ok(())
     }
 

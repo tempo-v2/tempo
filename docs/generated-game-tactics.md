@@ -49,6 +49,8 @@ Study receives only published catalog exercises and their issued answers.
 
 Chess recognizes newly created pins and skewers against legal front targets.
 An absolute pin can also explain a capture when it prevents a recapture.
+An absolute pin must deny an otherwise possible escape. For relative pins
+and skewers, a legal front-piece escape must expose a proved rear capture.
 A discovery requires an actual vacated ray from an unmoved bishop, rook or
 queen. A king on that opened ray makes it a discovered check. The played
 move and all legal alternatives compete in the same qualification frame.
