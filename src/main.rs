@@ -4648,7 +4648,7 @@ mod preview_tests {
 
                     let queued: Vec<_> = [
                         "openings/repertoires", "tactics/capture-context", "games", "tactics/packs",
-                        "games/jobs", "settings/new-openings", "study/counts", "study/opening-corrections", "settings",
+                        "games/jobs", "settings/new-openings", "study/counts", "settings",
                     ].into_iter().map(|path| tokio::spawn(get(path))).collect();
                     tokio::time::timeout(Duration::from_millis(500), async {
                         while !Reader::primary_queue_full() {
@@ -4664,6 +4664,10 @@ mod preview_tests {
                     assert_eq!(overflow.status(), StatusCode::SERVICE_UNAVAILABLE);
                     assert!(overflow.headers()["x-tempo-read-diagnostic"].to_str()?.contains("reason=queue_full"));
 
+                    let correction_count = get("study/opening-corrections").await?;
+                    assert_eq!(correction_count.status(), StatusCode::SERVICE_UNAVAILABLE);
+                    assert_eq!(correction_count.json::<Value>().await?["code"], "view_unavailable");
+
                     let (study, context) = tokio::join!(get("study"), get("context"));
                     assert_eq!(study?.error_for_status()?.json::<Value>().await?, Value::Null);
                     assert_eq!(context?.error_for_status()?.json::<Value>().await?, json!({"dataset":dataset}));
@@ -4674,6 +4678,11 @@ mod preview_tests {
                     for delivery in queued {
                         delivery.await??.error_for_status()?;
                     }
+
+                    let correction_count = get("study/opening-corrections")
+                        .await?.error_for_status()?.json::<Value>().await?;
+                    assert_eq!(correction_count["state"], "exact");
+                    assert_eq!(correction_count["count"], 0);
 
                     Database::open(&database)?.execute("DELETE FROM metadata", [])?;
                     let response = http.get(format!("{origin}/api/context")).send().await?;
