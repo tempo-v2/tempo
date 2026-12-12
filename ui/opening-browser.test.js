@@ -9,10 +9,73 @@ import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { retainContinuation, settleLineSave } from "./src/opening_continuation.js";
-import { installBoardGeometry, playBoardMove } from "./board-fixture.js";
+import { installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixture.js";
 
 const caroMoves = ["e2e4", "c7c6", "d2d4", "d7d5", "e4d5", "c6d5", "g1f3", "b8c6", "c2c4", "g8f6", "b1c3"];
 const caroSan = ["1. e4", "1… c6", "2. d4", "2… d5", "3. exd5", "3… cxd5", "4. Nf3", "4… Nc6", "5. c4", "5… Nf6", "6. Nc3"];
+
+test("mounted Similar Moves waits for the engine delivery for its displayed board", async t => {
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: fileURLToPath(new URL(".", import.meta.url)), entryPoints: ["src/similar_moves.jsx"],
+    bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], write: false,
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { SimilarMoves } = module.exports;
+  const { window, document } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
+  window.matchMedia = () => ({ matches: true });
+  const globals = {
+    window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+    ResizeObserver: class { observe() {} disconnect() {} },
+  };
+  const original = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) {
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  }
+  const root = createRoot(document.querySelector("main"));
+  const game = new Chess();
+  game.move("e4");
+  game.move("e5");
+  const fen = game.fen();
+  const engine = Promise.withResolvers();
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    const input = JSON.parse(request.body);
+    requests.push({ path, input });
+    if (path === "/api/openings/similar-moves") return Response.json({
+      status: "ranked", coverage: { kind: "gap" }, moves: [{ first_move: "g1f3", san: "Nf3", distance: 2 }],
+    });
+    if (path === "/api/openings/engine-moves") return engine.promise;
+    assert.equal(path, "/api/analysis/threat");
+    return Response.json({ status: "unavailable" });
+  });
+  const threatRequests = () => requests.filter(request => request.path === "/api/analysis/threat").map(request => request.input);
+  const waitForDebounce = () => act(() => new Promise(resolve => setTimeout(resolve, 150)));
+  try {
+    await act(async () => root.render(createElement(SimilarMoves, {
+      dataset: "profile", game, repertoire: { id: "italian", color: "white" }, onUse: assert.fail,
+    })));
+    await act(async () => document.querySelector("button").click());
+    const board = document.querySelector(".board-display");
+    assert.equal(board.dataset.fen, fen);
+    assert.deepEqual(requests.map(request => request.path), ["/api/openings/similar-moves", "/api/openings/engine-moves"]);
+    await act(async () => pressBoardKey(window, board, "x"));
+    assert.equal(document.querySelector("[data-threat-toggle]").getAttribute("aria-pressed"), "true");
+    await waitForDebounce();
+    assert.deepEqual(threatRequests(), [], "the held Stockfish request owns this position's search");
+    await act(async () => engine.resolve(Response.json({ status: "unavailable" })));
+    await waitForDebounce();
+    assert.deepEqual(threatRequests(), [{ fen }]);
+  } finally {
+    await act(async () => root.unmount());
+    for (const [key, descriptor] of Object.entries(original)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});
 
 test("mounted Openings plays while profile confirmation is pending and restores only an idle matching board", async t => {
   const dir = fileURLToPath(new URL(".", import.meta.url));

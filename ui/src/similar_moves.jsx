@@ -79,7 +79,8 @@ export function SimilarMoves({ dataset, game, repertoire, onUse }) {
     {similarity?.status === "ranked" && !moves.length && <p>No legal saved replies match this position.</p>}
     {moves.length > 0 && <>
       <div className="similar-moves-board">
-        <AnalysisBoard game={game} orientation={repertoire.color} identity="similar-moves" shapes={arrow} />
+        <AnalysisBoard game={game} orientation={repertoire.color} identity="similar-moves" shapes={arrow}
+          stockfishPending={searching && engine === null} />
       </div>
       <TempoDataTable label="Familiar moves" rows={moves} rowKey={row => row.first_move} maxRows={20}
         sortable columnOrder={["move", "distance"]} columns={{
