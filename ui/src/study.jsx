@@ -70,7 +70,11 @@ function validStudyCount(value) {
     (Number.isSafeInteger(value?.at_least) && value.at_least >= 0);
 }
 
+const studyCountFields = ["new", "reviews", "captured", "games"];
+const isPartialStudyCount = value => typeof value !== "number" && value.at_least < 10_000;
+
 function formatStudyCount(value) {
+  if (value == null) return "—";
   return typeof value === "number" ? String(value) : `${value.at_least.toLocaleString("en-US")}+`;
 }
 
@@ -96,12 +100,21 @@ function useStudyCounts(dataset, enabled) {
             throw error;
           }
         }, request.signal);
-        const valid = [totals?.new, totals?.reviews, totals?.immediate, totals?.captured, totals?.games].every(validStudyCount) &&
+        const valid = [...studyCountFields, "immediate"].every(field => validStudyCount(totals?.[field])) &&
           typeof totals.dataset === "string" && Boolean(totals.dataset) &&
           typeof totals.preparing === "boolean" && typeof totals.day === "string" &&
-          /^\d{4}-\d{2}-\d{2}$/.test(totals.day);
+          /^\d{4}-\d{2}-\d{2}$/.test(totals.day) &&
+          (totals.order_has_work == null || typeof totals.order_has_work === "boolean");
         if (active && !dirty && valid) {
-          setSnapshot({ latest: totals, fresh: true });
+          setSnapshot(previous => {
+            const sameDay = previous?.latest.dataset === totals.dataset &&
+              previous.latest.day === totals.day;
+            const confirmed = sameDay ? { ...previous.confirmed } : {};
+            for (const field of studyCountFields) {
+              if (!isPartialStudyCount(totals[field])) confirmed[field] = totals[field];
+            }
+            return { latest: totals, confirmed, fresh: true };
+          });
         } else if (active && !dirty) {
           markUnconfirmed();
         }
@@ -142,7 +155,7 @@ function useStudyCounts(dataset, enabled) {
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [enabled]);
-  const matching = !dataset || snapshot?.latest.dataset === dataset ? snapshot : null;
+  const matching = snapshot?.latest.dataset === dataset ? snapshot : null;
   return [matching, invalidate];
 }
 
@@ -346,10 +359,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const confirmedHandoff = useRef(null);
   const attemptedHandoff = useRef(null);
   const [counts, invalidateCounts] = useStudyCounts(recoveryDataset, !tacticBacklog);
-  const displayCounts = counts?.latest;
-  const provisionalCounts = displayCounts && [
-    displayCounts.new, displayCounts.reviews, displayCounts.captured, displayCounts.games,
-  ].some(count => typeof count !== "number");
+  const partialFields = counts ? studyCountFields.filter(field => isPartialStudyCount(counts.latest[field])) : [];
+  const displayCounts = counts && Object.fromEntries(studyCountFields.map(field => {
+    const current = counts.latest[field];
+    if (!isPartialStudyCount(current)) return [field, current];
+    return [field, counts.confirmed[field] ?? (current.at_least > 0 ? current : null)];
+  }));
+  const showingLastCounts = counts && (!counts.fresh ||
+    partialFields.some(field => counts.confirmed[field] !== undefined));
   const freshCounts = counts?.fresh ? counts.latest : null;
   const [observedFocus, setObservedFocus] = useState(null);
   const focusBasis = useRef(null);
@@ -477,8 +494,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (empty?.dataset !== freshCounts.dataset) return empty;
       const dayAdvanced = empty.day && freshCounts.day > empty.day;
       const sameDay = !empty.day || freshCounts.day === empty.day;
-      const readyWork = sameDay && !freshCounts.preparing &&
-        (freshCounts.new !== 0 || freshCounts.reviews !== 0 || freshCounts.immediate !== 0);
+      const readyWork = sameDay && freshCounts.order_has_work === true;
       if (dayAdvanced || readyWork) return null;
       return empty.day ? empty : { ...empty, day: freshCounts.day };
     });
@@ -817,6 +833,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     retry.current = async () => {
       const view = await replay();
       if (!mounted.current) return;
+      invalidateCounts.current?.();
       if (active.activity_mode === "opening_line" && view === null) {
         setQueuedNext({ leave: openingIntent });
         return;
@@ -960,12 +977,16 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             if (applies(entry)) continue;
             const key = JSON.stringify([kind, keyFor(entry)]);
             if (parked.has(key)) continue;
-            try { await deliver(entry); }
+            const replay = async () => {
+              await deliver(entry);
+              if (mounted.current && recoveryBasis.current === dataset) invalidateCounts.current?.();
+            };
+            try { await replay(); }
             catch {
               parked.set(key, {
                 kind,
                 applies: () => applies(entry),
-                deliver: () => deliver(entry),
+                deliver: replay,
                 pending: () => pending(entry),
               });
               if (cursors.reconciliation) cursors.reconciliation.remaining += 1;
@@ -1296,8 +1317,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
             <span>{formatStudyCount(displayCounts.captured)} captured {displayCounts.captured === 1 ? "puzzle" : "puzzles"}</span>
             {" · "}
             <span>{formatStudyCount(displayCounts.games)} game {displayCounts.games === 1 ? "puzzle" : "puzzles"}</span>
-            {(!counts.fresh || provisionalCounts || (displayCounts.preparing && !card)) && <>{" · "}<span role="status">
-              {counts.fresh ? "Updating…" : "Last reported counts — updating…"}
+            {(showingLastCounts || partialFields.length > 0) && <>{" · "}<span role="status">
+              {showingLastCounts ? "Last reported counts — updating…" : "Updating…"}
             </span></>}
           </> : <span role="status">Updating counts…</span>}
         </span>}

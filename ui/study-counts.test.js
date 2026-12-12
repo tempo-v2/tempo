@@ -90,10 +90,12 @@ test("Study shows provisional counts without granting them queue or command auth
         case "/api/context": return Response.json({ dataset });
         case "/api/study/next": return nextUnavailable
           ? Response.json({ code: "study_unavailable" }, { status: 503 }) : Response.json(null);
-        case "/api/study/counts":
+        case "/api/study/counts": {
+          const fetched = totals;
           if (pendingCounts) await pendingCounts.promise;
           return countsUnavailable
-            ? Response.json({ code: "view_unavailable" }, { status: 503 }) : Response.json(totals);
+            ? Response.json({ code: "view_unavailable" }, { status: 503 }) : Response.json(fetched);
+        }
         case "/api/study/opening-focus": return Response.json({ focus: null });
         case "/api/study/card-notes": return Response.json(null);
         case "/api/study/tactic-feedback/19":
@@ -132,9 +134,9 @@ test("Study shows provisional counts without granting them queue or command auth
       "a fresh preparing response retains Add more's existing admission behavior");
     assert.deepEqual(commands, [], "displaying provisional counts does not select or grade work");
 
-    totals = { ...totals, games: { at_least: 0 }, immediate: { at_least: 6 } };
+    totals = { ...totals, new: { at_least: 0 }, games: { at_least: 0 }, immediate: { at_least: 6 } };
     await refresh();
-    assert.match(summary(), /0\+ game puzzles · Updating…/);
+    assert.match(summary(), /20 new · 374 reviews · 6 captured puzzles · 650 game puzzles · Last reported counts — updating…/);
     assert.equal(button("Reveal answer").disabled, false, "provisional counts do not gate the issued card");
 
     totals = { ...totals, new: 19, reviews: 373, captured: 5, games: 650, immediate: 655, preparing: false };
@@ -146,8 +148,9 @@ test("Study shows provisional counts without granting them queue or command auth
     const countReads = () => reads.filter(endpoint => endpoint === "/api/study/counts").length;
     const beforeRefresh = countReads();
     const releaseCounts = () => act(async () => {
-      pendingCounts.resolve();
+      const finished = pendingCounts;
       pendingCounts = null;
+      finished.resolve();
     });
     pendingCounts = Promise.withResolvers();
     await refresh();
@@ -203,22 +206,34 @@ test("Study shows provisional counts without granting them queue or command auth
     await act(async () => root.render(null));
     current = null;
     nextUnavailable = true;
-    totals = { dataset, day, new: 0, reviews: 0, captured: 0, games: 0, immediate: 0, preparing: true };
+    totals = { dataset, day, new: 0, reviews: 0, captured: 0, games: 0, immediate: 0, preparing: true, order_has_work: null };
     await mount();
-    assert.match(summary(), /0 new · 0 reviews · 0 captured puzzles · 0 game puzzles · Updating…/);
+    assert.match(summary(), /0 new · 0 reviews · 0 captured puzzles · 0 game puzzles/);
     assert.match(main.textContent, /Study can’t load another card right now/);
     assert.doesNotMatch(main.textContent, /No study cards are ready now|Preparing today’s study cards/);
     assert.deepEqual(commands, [{ path: "/api/study/next", body: { after: null, dataset } }]);
     await refresh();
     assert.equal(commands.length, 1, "provisional zero counts cannot drive another selection");
 
-    totals = { ...totals, new: { at_least: 0 }, reviews: { at_least: 0 },
+    totals = { ...totals, day: "2026-12-09", new: { at_least: 0 }, reviews: { at_least: 0 },
       captured: { at_least: 0 }, games: { at_least: 0 }, immediate: { at_least: 0 } };
     await refresh();
-    assert.match(summary(), /0\+ new · 0\+ reviews · 0\+ captured puzzles · 0\+ game puzzles · Updating…/);
+    assert.match(summary(), /— new · — reviews · — captured puzzles · — game puzzles · Updating…/);
     assert.match(main.textContent, /Study can’t load another card right now/);
     assert.doesNotMatch(main.textContent, /No study cards are ready now|Preparing today’s study cards/);
     assert.equal(commands.length, 1, "incomplete lower bounds cannot drive another selection");
+
+    await act(async () => root.render(null));
+    commands.length = 0;
+    nextUnavailable = false;
+    totals = { dataset, day, new: 0, reviews: 0, captured: 0, games: 0, immediate: 0, preparing: false, order_has_work: false };
+    await mount();
+    assert.match(main.textContent, /No study cards are ready now/);
+    totals = { ...totals, preparing: true, order_has_work: true };
+    await refresh();
+    assert.match(main.textContent, /Check whether study cards are ready/);
+    assert.match(summary(), /0 new · 0 reviews/);
+    assert.equal(commands.length, 1, "a published Game-only offer invalidates the empty message without making a command");
 
     await t.test("phone Study moves controls without changing accepted commands or recovery", async () => {
       await act(async () => root.render(null));
@@ -298,9 +313,24 @@ test("Study shows provisional counts without granting them queue or command auth
       assert.equal(reveal.disabled, true);
       await click(reveal);
       assert.equal(commands.length, 3);
+      // The visible read began before the accepted answer. Its reply may
+      // arrive first, but the answer must fence it and request a newer view.
+      const beforeAcceptance = countReads();
+      totals = { ...completeTotals, new: 999 };
+      pendingCounts = Promise.withResolvers();
+      await refresh();
+      totals = { ...completeTotals, new: { at_least: 0 }, reviews: 372, preparing: true };
       await act(async () => answer.resolve(Response.json({
         answers: ["e2e4"], display_move: "e2e4", rating: "Again", feedback_title: "Tactic",
       })));
+      assert.match(summary(), /19 new · 373 reviews/);
+      await releaseCounts();
+      assert.equal(countReads(), beforeAcceptance + 2);
+      assert.match(summary(), /19 new · 372 reviews/);
+      assert.doesNotMatch(summary(), /999 new|0 new/);
+      totals = { ...completeTotals, new: 0, reviews: 372 };
+      await refresh();
+      assert.match(summary(), /0 new · 372 reviews/);
       assert.equal(currentTrigger.getAttribute("aria-expanded"), "false");
       assert.equal(reveal.isConnected, false);
       assert.ok(inline("Next card"));

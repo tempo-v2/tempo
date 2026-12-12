@@ -118,9 +118,11 @@ work is unavailable, ready reviews precede ready introductions. When there is
 no ready daily work, Study offers unlearned captured puzzles and then unlearned
 game puzzles. Captured puzzles include Puzzle Rush and other manual captures.
 Learned puzzles remain in the normal scheduled-review group.
-The summary shows separate new, review, captured-puzzle and game-puzzle counts.
-Reported counts remain visible while refreshing. Counts and Study continuation
-have separate readiness.
+The summary shows remaining daily introductions, scheduled reviews and repeats,
+and separate captured-puzzle and game-puzzle counts. Quota-exempt Game opening
+introductions stay available outside the daily new count. Confirmed counts for
+the same dataset and day remain visible while incomplete totals update. Counts
+and Study continuation have separate readiness.
 
 A separate process estimates opening encounters with the same provisioned
 Maia runtime as Coverage. For a local checkout, run it alongside the serving

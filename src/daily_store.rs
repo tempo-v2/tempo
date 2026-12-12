@@ -676,8 +676,11 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
         return Ok(None);
     };
     let clock = clock(db)?;
-    let openings = day.openings_ready(&clock) && taking_new(db)?;
+    let opening_enabled = day.opening_limit != 0 && taking_new(db)?;
+    let openings = opening_enabled && day.openings_ready(&clock);
     let tactics = day.tactics == Some(clock.tactics);
+    let new_incomplete = (opening_enabled && !openings) || (day.tactic_limit != 0 && !tactics);
+    let due_head = day.due_head.filter(|_| day.due_coverage == Some(clock.coverage));
     let mut new = 0;
     if openings {
         new += lane_size(db, &day, "opening")?.0;
@@ -691,7 +694,7 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
          SELECT coalesce(sum(NOT EXISTS(
              SELECT 1 FROM study_card_holds h WHERE h.card=candidates.card_id
                AND (h.until_day IS NULL OR h.until_day>?1))),0),count(*) FROM candidates",
-        (&day.key, day.due_head),
+        (&day.key, due_head),
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let (committed_new, committed_due, committed_captured, committed_games, incomplete_pending): (i64, u32, u32, u32, bool) = db.query_row(
@@ -710,38 +713,13 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
            AND NOT EXISTS(SELECT 1 FROM daily_due d
              WHERE d.day=?1 AND d.generation=?2 AND d.card_id=c.card_id)
-           AND NOT (?3 AND p.due_at IS NULL
-             AND EXISTS(SELECT 1 FROM queue_issued q CROSS JOIN opening_game_lease g ON g.work=q.work
-                        WHERE q.card_id=c.card_id AND g.introduction=1)
-             AND EXISTS(SELECT 1 FROM daily_new n
-                        WHERE (n.day,n.generation,n.card_id)=(?1,?4,p.card_id) AND n.committed=0))",
-        (&day.key, day.due_head, openings, day.opening_head),
+           AND NOT (p.due_at IS NULL AND EXISTS(
+               SELECT 1 FROM queue_issued q CROSS JOIN opening_game_lease g ON g.work=q.work
+               WHERE q.card_id=c.card_id AND g.introduction=1))",
+        (&day.key, due_head),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
-    // Count the addressed Game offer when the regular summary has not
-    // already counted that card. An empty Study tab uses the same read-back.
-    let game_offer: Option<bool> = db.query_row(
-        "SELECT p.due_at IS NULL FROM study_order_state s
-         CROSS JOIN study_order_entry e ON (e.generation,e.ordinal)=(s.head,-1)
-         CROSS JOIN prepared_queue p ON p.card_id=e.card
-         WHERE s.singleton=1 AND s.day=?1 AND s.basis=s.revision
-           AND e.kind='opening'
-           AND CASE WHEN octet_length(e.opening_pass)<=262144 AND json_valid(e.opening_pass)
-                    THEN json_type(e.opening_pass,'$.members[0].game')='object' END
-           AND NOT EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=p.card_id)
-           AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)
-           AND NOT EXISTS(SELECT 1 FROM daily_due d WHERE (d.day,d.generation,d.card_id)=(?1,?2,p.card_id))
-           AND NOT (?3 AND EXISTS(SELECT 1 FROM daily_new n
-               WHERE (n.day,n.generation,n.card_id)=(?1,?4,p.card_id) AND n.committed=0))",
-        (&day.key, day.due_head, openings, day.opening_head),
-        |r| r.get(0),
-    ).optional()?;
-    match game_offer {
-        Some(true) => new += 1,
-        Some(false) => reviews += 1,
-        None => {}
-    }
-    let incomplete_due = due_window == 10001 && reviews != due_window;
+    let incomplete_due = due_head.is_none() || (due_window == 10001 && reviews != due_window);
     let (captured, games): (u32, u32) = db.query_row(
         "SELECT (SELECT count(*) FROM (
            SELECT 1 FROM prepared_queue INDEXED BY prepared_immediate_tactic
@@ -769,18 +747,30 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
             json!(count)
         }
     };
-    let new = capped(u32::try_from(new)?, incomplete_pending);
+    let new = capped(u32::try_from(new)?, new_incomplete || incomplete_pending);
     let reviews = capped(reviews, incomplete_due || incomplete_pending);
     let captured = captured + committed_captured;
     let games = games + committed_games;
     let immediate = capped(captured + games, incomplete_pending);
     let captured = capped(captured, incomplete_pending);
     let games = capped(games, incomplete_pending);
-    let order_ready = order::published_order(db, &day.key)?
-        .is_some_and(|order| (order.remaining || order.complete) && !order.unavailable_openings);
+    // Empty Study uses order availability separately from the header totals.
+    let order = order::published_order(db, &day.key)?;
+    let order_has_work = order.as_ref().and_then(|order| {
+        if order.remaining {
+            Some(true)
+        } else if order.complete && !order.unavailable_openings {
+            Some(false)
+        } else {
+            None
+        }
+    });
+    let order_ready = order.is_some_and(|order| (order.remaining || order.complete) && !order.unavailable_openings);
     Ok(Some(
         json!({"day":day.key,"dataset":db::dataset(db)?,"new":new,"reviews":reviews,
-        "immediate":immediate,"captured":captured,"games":games,"opening_order":day.source,"preparing":incomplete_due || incomplete_pending || !order_ready || !all_lanes_ready(db,&day,&clock)?}),
+        "immediate":immediate,"captured":captured,"games":games,"opening_order":day.source,
+        "order_has_work":order_has_work,
+        "preparing":new_incomplete || incomplete_due || incomplete_pending || !order_ready || !all_lanes_ready(db,&day,&clock)?}),
     ))
 }
 
@@ -7683,6 +7673,70 @@ mod tests {
     }
 
     #[test]
+    fn study_counts_follow_accepted_grades_during_order_rebuild() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("study-summary.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        tactic(&db, "new-tactic", None)?;
+        tactic(&db, "due-tactic", Some(now - 60))?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let read = |db: &mut Connection| review::counts(db)?.context("Today's Study counts");
+        let dataset = crate::db::dataset(&db)?;
+        let next = |after| Next { after, dataset: Some(dataset.clone()) };
+        let snapshot = read(&mut db)?;
+        assert_eq!(snapshot["new"], 1);
+        assert_eq!(snapshot["reviews"], 1);
+        let mut after = None;
+        for _ in 0..2 {
+            let issued = review::next_at(&mut db, next(after), now)?.context("Daily work")?;
+            let card = crate::study_store::test_attempt_card(&db, issued.attempt)?;
+            let input = || AnswerIntentV1 {
+                attempt: issued.attempt,
+                dataset: issued.dataset.clone(),
+                action: if card == "due-tactic" {
+                    AnswerAction::Reveal
+                } else {
+                    AnswerAction::Play("e2e4".to_owned())
+                },
+            };
+            if card == "new-tactic" {
+                // Membership and the plan can become unavailable after Next.
+                db.execute("UPDATE daily_day SET tactics_version=NULL WHERE day=?1", [&key])?;
+                assert_eq!(read(&mut db)?["new"], json!({"at_least":1}));
+            }
+            let accepted = serde_json::to_value(review::answer(&mut db, input())?)?;
+            let totals = read(&mut db)?;
+            let writes = db.total_changes();
+            assert_eq!(serde_json::to_value(review::answer(&mut db, input())?)?, accepted);
+            assert_eq!(read(&mut db)?, totals);
+            assert_eq!(db.total_changes(), writes);
+            assert_eq!(totals["reviews"], 1, "Again keeps its committed repeat");
+            if card == "new-tactic" {
+                assert_eq!(totals["new"], json!({"at_least":0}));
+            }
+            after = Some(issued.attempt);
+            prepare_test_day(&mut db, now)?;
+        }
+        assert!(crate::db::prior_review(&db, "new-tactic")?.is_some());
+        let totals = read(&mut db)?;
+        assert_eq!(totals["new"], 0);
+        assert_eq!(totals["reviews"], 1);
+        let repeat = review::next_at(&mut db, next(after), now)?.context("Committed repeat")?;
+        assert_eq!(crate::study_store::test_attempt_card(&db, repeat.attempt)?, "due-tactic");
+        review::answer(&mut db, AnswerIntentV1 {
+            attempt: repeat.attempt,
+            dataset: repeat.dataset,
+            action: AnswerAction::Play("e2e4".to_owned()),
+        })?;
+        assert_eq!(read(&mut db)?["reviews"], 0);
+        db.execute("UPDATE daily_day SET due_head=NULL WHERE day=?1", [&key])?;
+        assert_eq!(read(&mut db)?["reviews"], json!({"at_least":0}));
+        Ok(())
+    }
+
+    #[test]
     fn saturated_pending_counts_report_lower_bounds_without_scanning_the_suffix() -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
@@ -8374,6 +8428,9 @@ mod tests {
         let epoch = crate::opening_catalog::reply_epoch(&db, &card)?.context("Current reply")?;
         while !queue_store::seed_batch(&mut db)? {}
         prepare_required_test_day(&mut db, now)?;
+        let prior_counts = review::counts(&mut db)?.context("Study header before the offer")?;
+        assert_eq!(prior_counts["new"], 0);
+        assert_eq!(prior_counts["order_has_work"], false);
         let route = crate::opening_catalog::MissRoute {
             line,
             root: chess::position_id(&chess::position("")?),
@@ -8432,9 +8489,40 @@ mod tests {
             assert!(observed.accessed.contains(&(Lane::GameOpening, false)));
             assert!(observed.accessed.contains(&(Lane::GameOpening, true)));
         }
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Select | AuthAction::Transaction { .. } => Authorization::Allow,
+            AuthAction::Function { function_name: "count" | "sum" | "coalesce" } => Authorization::Allow,
+            AuthAction::Read { table_name: "study_order_entry", column_name: "generation" | "ordinal" } =>
+                Authorization::Allow,
+            AuthAction::Read { table_name: "pending", column_name: "" } if event.database_name.is_none() =>
+                Authorization::Allow,
+            AuthAction::Read {
+                table_name: "metadata" | "daily_day" | "daily_clock" | "daily_due" |
+                    "daily_new_size" | "daily_new_unlock" | "new_opening_settings" | "study_card_holds" |
+                    "study_order_state" | "queue_pending" | "queue_issued" | "opening_game_lease" |
+                    "prepared_queue" | "active_cards",
+                ..
+            } => Authorization::Allow,
+            AuthAction::Read { .. } if matches!(event.accessor, Some("active_cards" | "catalog_visible_cards")) =>
+                Authorization::Allow,
+            _ => {
+                eprintln!("Unexpected Study count capability: {event:?}");
+                Authorization::Deny
+            }
+        }));
+        let writes = db.total_changes();
+        let offered = review::counts(&mut db)?.context("Study header with the offer")?;
+        assert_eq!(offered["order_has_work"], true);
+        for field in ["new", "reviews", "captured", "games", "immediate"] {
+            assert_eq!(offered[field], prior_counts[field]);
+        }
+        assert_eq!(db.total_changes(), writes);
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         let next = review::next_at(&mut db, Next { after: None, dataset: None }, now)?
             .context("Published Game prompt")?;
         assert_eq!(serde_json::to_value(next)?["opening"]["guide"], "e2e4");
+        assert_eq!(review::counts(&mut db)?.unwrap()["new"], 0, "issuing a free introduction keeps the daily count");
 
         let forbidden = WorkerSqlGuard::default();
         install_worker_guard(&db, Lane::GameOpening, forbidden.clone(), false);
