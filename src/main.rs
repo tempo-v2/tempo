@@ -1100,6 +1100,13 @@ async fn fork_review(
     api.browse(filter).await
 }
 
+async fn missed_tactics(
+    State(api): State<application::MissedTactics>,
+    Query(query): Query<games::missed_tactics::Query>,
+) -> ViewResult {
+    api.browse(query).await
+}
+
 async fn better_captures(
     State(api): State<application::BetterCaptures>,
     UrlPath(id): UrlPath<String>,
@@ -2450,6 +2457,7 @@ fn browser_routes(app: &App) -> Router<App> {
         )
         .route("/api/games", get(archives))
         .route("/api/games/forks", get(fork_review))
+        .route("/api/games/missed-tactics", get(missed_tactics))
         .route(
             "/api/games/archive/{id}/notes/{ply}",
             get(read_game_note)

@@ -268,6 +268,9 @@ pub(crate) fn apply_detector_in(
             Observation::Capture(capture) => {
                 found += games::record_capture(tx, &batch.game, batch.version, capture)?;
             }
+            Observation::Simple(finding) => {
+                found += capture_publication::simplest::record(tx, batch.version, &batch.game, finding, checkpoint.archive)?;
+            }
             Observation::Material(finding) => {
                 let detector = batch.detector.tactic().expect("validated material detector");
                 found += capture_publication::record_line(
@@ -397,7 +400,7 @@ pub(crate) mod tests {
     fn archive_parent_retries_admitted_lane_and_waits_for_deferred_siblings() -> Result<()> {
         use crate::job_store::{Admission, NewJob, StartJob};
         let directory = tempfile::tempdir()?;
-        let mut db = crate::db::Database::init(&directory.path().join("archive-parent.sqlite3"))?;
+        let mut db = crate::db::Database::predecessor(&directory.path().join("archive-parent.sqlite3"), crate::db::TACTIC_DETECTOR_SCHEMA)?;
         let parent = job_store::start(
             &mut db,
             NewJob::Command(StartJob { provider: "archive".into(), operation: "scan".into() }),
@@ -437,7 +440,7 @@ pub(crate) mod tests {
 
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("failed-seal.sqlite3");
-        let mut db = crate::db::Database::init(&path)?;
+        let mut db = crate::db::Database::predecessor(&path, crate::db::TACTIC_DETECTOR_SCHEMA)?;
         db.execute(
             "INSERT INTO jobs(provider,username,operation,status)
              VALUES ('pgn','Learner','upload','running')",
@@ -682,8 +685,10 @@ pub(crate) mod tests {
              WHEN NEW.operation='upload'
                   AND NEW.added=1
                   AND (SELECT count(*) FROM games)=1
-                  AND (SELECT count(*) FROM jobs WHERE parent_id=NEW.id)=7
-                  AND (SELECT count(*) FROM job_games)=8
+                  AND (SELECT group_concat(operation, ',') FROM (
+                      SELECT operation FROM jobs WHERE parent_id=NEW.id ORDER BY operation
+                  ))='compare_new,mate_new,simple_tactics_new'
+                  AND (SELECT count(*) FROM job_games)=4
              BEGIN SELECT RAISE(ABORT, 'checkpoint fixture'); END;",
         )?;
         let offset = text.len() as u64;
@@ -695,7 +700,7 @@ pub(crate) mod tests {
 
         db.execute_batch("DROP TRIGGER reject_upload_checkpoint;")?;
         archive_upload(&mut db, &game, job, offset)?;
-        let accepted = (1, 8, 7, 1, 0, Some(offset.to_string()));
+        let accepted = (1, 4, 3, 1, 0, Some(offset.to_string()));
         assert_eq!(counts(&db)?, accepted);
         db.execute("UPDATE jobs SET status='running' WHERE id=?1", [job])?;
         archive_upload(&mut db, &game, job, offset)?;

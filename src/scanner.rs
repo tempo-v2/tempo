@@ -31,6 +31,7 @@ pub enum Observation {
     },
     Capture(CaptureFinding),
     Material(LineFinding),
+    Simple(SimpleFinding),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,6 +58,18 @@ pub(crate) struct LineFinding {
     pub fen: String,
     pub played: String,
     pub roots: Vec<line_tactics::Root>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct SimpleFinding {
+    pub ply: usize,
+    pub position: String,
+    pub fen: String,
+    pub played: String,
+    pub legal: Vec<String>,
+    pub captures: Vec<String>,
+    pub forks: Vec<chess::forks::ForkRoot>,
+    pub lines: Vec<line_tactics::Root>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -128,6 +141,7 @@ pub enum Detector {
     Fork,
     Mate,
     Line(Family),
+    Simple,
 }
 
 type Emit<'a> = &'a mut dyn FnMut(Observation) -> Result<()>;
@@ -138,6 +152,24 @@ pub(crate) struct TacticDetector {
     pub key: &'static str,
     pub operations: [&'static str; 2],
     pub programs: &'static [(i64, TacticProgram)],
+    pub admission: Admission,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Admission {
+    Current,
+    Predecessor,
+    Simplest,
+}
+
+pub(crate) fn admitted_tactics(unified: bool) -> impl Iterator<Item = Detector> {
+    TACTIC_DETECTORS.iter().filter_map(move |item| {
+        match item.admission {
+            Admission::Current => true,
+            Admission::Predecessor => !unified,
+            Admission::Simplest => unified,
+        }.then_some(item.detector)
+    })
 }
 
 impl TacticDetector {
@@ -150,24 +182,28 @@ pub(crate) const TACTIC_DETECTORS: &[TacticDetector] = &[
     TacticDetector {
         detector: Detector::Capture,
         key: "capture",
+        admission: Admission::Predecessor,
         operations: ["capture_new", "capture_all"],
         programs: &[(CAPTURE_V1, scan_captures)],
     },
     TacticDetector {
         detector: Detector::Fork,
         key: "fork",
+        admission: Admission::Predecessor,
         operations: ["fork_new", "fork_all"],
         programs: &[(1, scan_forks)],
     },
     TacticDetector {
         detector: Detector::Mate,
         key: "mate",
+        admission: Admission::Current,
         operations: ["mate_new", "mate_all"],
         programs: &[(MATE_VERSION, scan_mates)],
     },
     TacticDetector {
         detector: Detector::Line(Family::Skewer),
         key: "skewer",
+        admission: Admission::Predecessor,
         operations: ["skewer_new", "skewer_all"],
         programs: &[(1, |decisions, deadline, emit| {
             scan_lines(decisions, Family::Skewer, deadline, emit)
@@ -176,6 +212,7 @@ pub(crate) const TACTIC_DETECTORS: &[TacticDetector] = &[
     TacticDetector {
         detector: Detector::Line(Family::Pin),
         key: "pin",
+        admission: Admission::Predecessor,
         operations: ["pin_new", "pin_all"],
         programs: &[(1, |decisions, deadline, emit| {
             scan_lines(decisions, Family::Pin, deadline, emit)
@@ -184,10 +221,18 @@ pub(crate) const TACTIC_DETECTORS: &[TacticDetector] = &[
     TacticDetector {
         detector: Detector::Line(Family::Discovery),
         key: "discovery",
+        admission: Admission::Predecessor,
         operations: ["discovery_new", "discovery_all"],
         programs: &[(1, |decisions, deadline, emit| {
             scan_lines(decisions, Family::Discovery, deadline, emit)
         })],
+    },
+    TacticDetector {
+        detector: Detector::Simple,
+        key: "simple_tactics",
+        admission: Admission::Simplest,
+        operations: ["simple_tactics_new", "simple_tactics_all"],
+        programs: &[(1, scan_simple)],
     },
 ];
 
@@ -221,6 +266,7 @@ impl Detector {
         tactic_program(self, version).is_ok()
             && match (self, observation) {
                 (Self::Capture, Observation::Capture(_))
+                | (Self::Simple, Observation::Simple(_))
                 | (Self::Fork, Observation::Fork { .. })
                 | (Self::Mate, Observation::Mate(_) | Observation::NoShortMate { .. }) => true,
                 (Self::Line(family), Observation::Material(finding)) => {
@@ -360,6 +406,37 @@ fn scan_lines(decisions: &[Decision], family: Family, deadline: Instant, emit: E
             played: decision.uci.clone(),
             roots,
         })))
+    })
+}
+
+fn scan_simple(decisions: &[Decision], deadline: Instant, emit: Emit<'_>) -> Result<()> {
+    for_positions(decisions, deadline, emit, |decision| {
+        let board = &decision.board;
+        let captures = board.legal_moves().into_iter()
+            .filter(|&movement| {
+                chess::clean_piece_capture(board, movement)
+                    && !board.clone().play(movement).expect("legal capture").is_stalemate()
+            })
+            .map(chess::uci).collect::<Vec<_>>();
+        let forks = chess::forks::roots(board, deadline)?;
+        let mut lines = Vec::new();
+        for family in [Family::Pin, Family::Skewer, Family::Discovery] {
+            lines.extend(line_tactics::roots(board, family, deadline)?);
+        }
+        Ok((!captures.is_empty() || !forks.is_empty() || !lines.is_empty()).then(|| {
+            let mut legal = chess::legal(board);
+            legal.sort_unstable();
+            Observation::Simple(SimpleFinding {
+                legal,
+                ply: decision.ply,
+                position: decision.position.clone(),
+                fen: chess::fen(board),
+                played: decision.uci.clone(),
+                captures,
+                forks,
+                lines,
+            })
+        }))
     })
 }
 

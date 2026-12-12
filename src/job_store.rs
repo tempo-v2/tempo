@@ -533,7 +533,7 @@ pub fn start(db: &mut Connection, input: NewJob, admission: &Admission) -> Resul
     admission.check()?;
     let id = enqueue_import(&tx, &provider, &username, &operation, None)?;
     if provider == "archive" && operation == "scan" {
-        let lanes = scan_detectors()
+        let lanes = scan_detectors(&tx)?
             .map(|detector| (scan_operation(detector, true), detector.current_version()))
             .collect::<Vec<_>>();
         ensure!(lanes.len() <= MAX_ARCHIVE_SCAN_LANES, "Too many archive scan detectors");
@@ -1192,7 +1192,7 @@ pub(crate) fn record_archive_result(
             params![added, !added, job],
         )?;
         if added {
-            for detector in scan_detectors() {
+            for detector in scan_detectors(tx)? {
                 enqueue(tx, job, scan_operation(detector, false), game_id)?;
             }
         }
@@ -1225,8 +1225,9 @@ pub(crate) fn start_archive_scan(tx: &Transaction<'_>, job: i64, cursor: &str) -
     Ok(())
 }
 
-fn scan_detectors() -> impl Iterator<Item = Detector> {
-    std::iter::once(Detector::Repertoire).chain(TACTIC_DETECTORS.iter().map(|item| item.detector))
+fn scan_detectors(db: &Connection) -> Result<impl Iterator<Item = Detector>> {
+    let simple = crate::db::Database::version(db)? >= crate::db::SIMPLE_GAME_TACTICS_SCHEMA;
+    Ok(std::iter::once(Detector::Repertoire).chain(crate::scanner::admitted_tactics(simple)))
 }
 
 pub(crate) fn seal_detector(tx: &Transaction<'_>, job: i64, game: &str, file: &str) -> Result<()> {

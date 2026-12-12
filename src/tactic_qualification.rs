@@ -3,8 +3,8 @@ use crate::chess;
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Chess, Color, Position};
 
-pub const DEPTH: u8 = 10;
-const EQUIVALENT_CP: i64 = 30;
+pub const DEPTH: u8 = crate::tactic_worker_protocol::TACTIC_QUALIFICATION_DEPTH;
+pub(crate) const EQUIVALENT_CP: i64 = 30;
 const DECISIVE_CAPTURE_CP: i64 = 300;
 
 pub use crate::tactic_evidence::Evidence;
@@ -49,7 +49,17 @@ pub(crate) fn qualify_capture<'a>(
     played: &str,
     evidence: &'a Evidence,
 ) -> Result<(Decision<'a>, Option<Vec<String>>)> {
-    let lines = qualification_frame(board, candidates, evidence)?;
+    qualify_capture_at_depth(board, candidates, played, evidence, DEPTH)
+}
+
+pub(crate) fn qualify_capture_at_depth<'a>(
+    board: &Chess,
+    candidates: &[String],
+    played: &str,
+    evidence: &'a Evidence,
+    depth: u8,
+) -> Result<(Decision<'a>, Option<Vec<String>>)> {
+    let lines = qualification_frame_at_depth(board, candidates, evidence, depth)?;
     let ordinary = unique_decision(candidates, lines);
     let best = &lines[0];
     let decisive = |score| match score {
@@ -90,8 +100,17 @@ fn qualification_frame<'a>(
     candidates: &[String],
     evidence: &'a Evidence,
 ) -> Result<&'a [Root]> {
+    qualification_frame_at_depth(board, candidates, evidence, DEPTH)
+}
+
+fn qualification_frame_at_depth<'a>(
+    board: &Chess,
+    candidates: &[String],
+    evidence: &'a Evidence,
+    depth: u8,
+) -> Result<&'a [Root]> {
     let legal = chess::legal(board);
-    let lines = validated_roots(board, &legal, DEPTH, evidence)?;
+    let lines = validated_roots(board, &legal, depth, evidence)?;
     ensure!(
         !candidates.is_empty() && candidates.iter().all(|root| legal.contains(root)),
         "Invalid tactic candidate set"

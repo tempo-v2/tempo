@@ -296,6 +296,13 @@ query!(
     games::fork_review::browse
 );
 query!(
+    missed_tactics,
+    games::missed_tactics::Query,
+    games::missed_tactics::Page,
+    MissedTactics,
+    games::missed_tactics::browse
+);
+query!(
     better_captures,
     (String, games::better_captures::Query),
     games::better_captures::Review,

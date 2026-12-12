@@ -13,10 +13,13 @@ case "${1:-develop}" in
     output=$(mktemp)
     trap 'rm -f "$output"' EXIT
     check_boundary() {
-      time cargo test --locked --bin tempo "$1" -- --exact > "$output" || { cat "$output"; exit 1; }
+      test_name=$1
+      shift
+      if [ "$#" -eq 0 ]; then set -- --bin tempo; fi
+      time cargo test --locked "$@" "$test_name" -- --exact > "$output" || { cat "$output"; exit 1; }
       cat "$output"
-      if ! grep -Fxq "test $1 ... ok" "$output"; then
-        printf 'Expected exact test to pass: %s\n' "$1" >&2
+      if ! grep -Fxq "test $test_name ... ok" "$output"; then
+        printf 'Expected exact test to pass: %s\n' "$test_name" >&2
         exit 1
       fi
     }
@@ -113,7 +116,15 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two
     check_boundary game_pipeline::tests::sealed_fork_resumes_with_its_saved_revision
     check_boundary game_pipeline::tests::a_substituted_detector_uses_the_same_seal_and_material_intake
+    check_boundary capture_publication::simplest::tests::direct_capture_at_thirty_beats_the_higher_scored_fork
+    check_boundary capture_publication::simplest::tests::review_commits_before_study_pacing_and_is_independent_of_legacy_payloads
+    check_boundary capture_publication::simplest::tests::ready_archive_continuation_gets_a_turn_after_eight_fresh_commits
+    check_boundary capture_publication::simplest::tests::deferred_study_and_game_review_get_turns_across_both_origins
+    check_boundary capture_publication::tests::tactic_socket_reviews_shared_games_while_predecessor_remains_deferred
+    check_boundary tests::queue_deferred_predecessor_yields_to_shared_work_and_replays_exactly -p tempo-stockfish-analysis --bin tempo-tactic-worker
+    check_boundary capture_publication::simplest::retained_mate_tests::retained_mate_receipt_fences_review_and_catalog_in_both_orders
     check_boundary game_tactic_integration::imported_line_motifs_publish_and_issue_through_real_workers
+    check_boundary game_tactic_integration::archive_rescan_keeps_issued_capture_feedback_and_settles_the_new_verdict
     check_boundary capture_publication::line_qualification::tests::qualified_fork_replaces_only_the_current_motif_in_either_order
     check_boundary capture_publication::line_qualification::tests::line_finding_intake_preserves_distinct_revisions_and_exact_replay
     check_boundary capture_publication::line_qualification::tests::qualification_retains_incidental_alignment_without_publishing_a_pin

@@ -1,0 +1,204 @@
+//! Exercise the predecessor receipt and the shared publication writer in both orders.
+use super::*;
+use crate::{
+    capture_publication::{
+        self,
+        test_support::{fixture_evidence, test_deadline},
+    },
+    scanner::CaptureFinding,
+};
+
+const FEN: &str = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
+const PLAYED: &str = "e8e6";
+const CAPTURE: &str = "d8d4";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AcceptanceOrder {
+    BeforeMigration,
+    BeforeReviewCommit,
+    BeforeLessonCommit,
+    AfterLessonCommit,
+}
+
+fn open_fixture(path: &std::path::Path) -> Result<(Connection, String, Work, Evidence)> {
+    let mut db = db::Database::predecessor(path, db::OPENING_CORRECTION_SCHEMA)?;
+    let pgn = format!(
+        "[White \"Opponent\"]\n[Black \"Learner\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"{FEN}\"]\n\n15... Re6 1/2-1/2"
+    );
+    let archived = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+    let games::Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
+        anyhow::bail!("fixture must archive a new game");
+    };
+    let board = chess::position(FEN)?;
+    assert!(chess::mates::prove(&board, test_deadline())?.is_none());
+    games::record_capture(
+        &db,
+        &game,
+        1,
+        &CaptureFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            fen: FEN.into(),
+            played: PLAYED.into(),
+            captures: vec![CAPTURE.into()],
+        },
+    )?;
+    let tx = db.transaction()?;
+    assert!(matches!(
+        catalog::qualify_game_tactic(&tx, &game, 0, FEN, PLAYED, Some(&[CAPTURE.into()]))?,
+        catalog::GameTacticQualification::Published
+    ));
+    tx.execute(
+        "UPDATE capture_qualification SET outcome='narrowed',evidence='null' WHERE game_id=?1",
+        [&game],
+    )?;
+    tx.execute(
+        "INSERT INTO capture_answer_recheck(game_id,ply) VALUES(?1,0)",
+        [&game],
+    )?;
+    tx.commit()?;
+    let legacy = capture_publication::next(&db, 0)?.context("predecessor work")?;
+    let mut evidence = fixture_evidence(&legacy, CAPTURE)?;
+    let Evidence::Evaluated { lines, .. } = &mut evidence else {
+        unreachable!()
+    };
+    assert_eq!(lines[0].first_move, CAPTURE);
+    lines[0].score = Score::Mate {
+        winner: Side::Black,
+        moves: 4,
+    };
+    Ok((db, game, legacy, evidence))
+}
+
+fn finish_root_scores(db: &mut Connection, game: &str) -> Result<Work> {
+    let board = chess::position(FEN)?;
+    let tx = db.transaction()?;
+    record(
+        &tx,
+        1,
+        game,
+        &SimpleFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            fen: FEN.into(),
+            played: PLAYED.into(),
+            legal: chess::legal(&board),
+            captures: vec![CAPTURE.into()],
+            forks: Vec::new(),
+            lines: Vec::new(),
+        },
+        true,
+    )?;
+    tx.commit()?;
+    loop {
+        let next = offer(db, 0)?;
+        let work: Work = serde_json::from_value(next["work"].clone())?;
+        let Some(movement) = next["root"].as_str() else {
+            return Ok(work);
+        };
+        let evidence = Evidence::Evaluated {
+            depth: DEPTH,
+            engine: "deep-fixture".to_owned(),
+            lines: vec![Root {
+                first_move: movement.to_owned(),
+                score: Score::Centipawns {
+                    white: if movement == CAPTURE { -400 } else { 0 },
+                },
+            }],
+        };
+        let prepared = prepare(db, &work, &evidence, &[], test_deadline())?;
+        assert!(matches!(prepared, Prepared::Score { .. }));
+        apply_shared(db, &work, &prepared)?;
+    }
+}
+
+fn apply_shared(db: &mut Connection, work: &Work, prepared: &Prepared) -> Result<String> {
+    let tx = db.transaction()?;
+    let verdict = apply(&tx, work, prepared, PublicationPermit::Granted, 0)?;
+    tx.commit()?;
+    Ok(verdict)
+}
+
+fn review_rows(db: &mut Connection) -> Result<Vec<Value>> {
+    let dataset = db::dataset(db)?;
+    let page =
+        games::missed_tactics::browse(db, serde_json::from_value(json!({"dataset": dataset}))?)?;
+    Ok(serde_json::to_value(page)?["rows"]
+        .as_array()
+        .unwrap()
+        .clone())
+}
+
+#[test]
+fn retained_mate_receipt_fences_review_and_catalog_in_both_orders() -> Result<()> {
+    for order in [
+        AcceptanceOrder::BeforeMigration,
+        AcceptanceOrder::BeforeReviewCommit,
+        AcceptanceOrder::BeforeLessonCommit,
+        AcceptanceOrder::AfterLessonCommit,
+    ] {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("db");
+        let (mut db, game, legacy, mate) = open_fixture(&path)?;
+        let accept_mate = |db: &mut Connection| -> Result<()> {
+            assert_eq!(
+                capture_publication::submit(db, &legacy, &mate, test_deadline())?,
+                "mate_precedence",
+                "{order:?}",
+            );
+            Ok(())
+        };
+        if order == AcceptanceOrder::BeforeMigration {
+            accept_mate(&mut db)?;
+        }
+        drop(db);
+        db::Database::migrate_games(&path)?;
+        let mut db = db::Database::init(&path)?;
+        let review = finish_root_scores(&mut db, &game)?;
+        let prepared_review = prepare(&db, &review, &Evidence::Terminal, &[], test_deadline())?;
+        if order == AcceptanceOrder::BeforeReviewCommit {
+            accept_mate(&mut db)?;
+        }
+        apply_shared(&mut db, &review, &prepared_review)?;
+        if matches!(
+            order,
+            AcceptanceOrder::BeforeMigration | AcceptanceOrder::BeforeReviewCommit
+        ) {
+            assert!(review_rows(&mut db)?.is_empty(), "{order:?}");
+        } else {
+            assert_eq!(review_rows(&mut db)?[0]["movement"], CAPTURE, "{order:?}");
+        }
+
+        let next = offer(&db, 0)?;
+        let lesson: Work = serde_json::from_value(next["work"].clone())?;
+        let prepared_lesson = prepare(&db, &lesson, &Evidence::Terminal, &[], test_deadline())?;
+        if order == AcceptanceOrder::BeforeLessonCommit {
+            assert!(matches!(prepared_lesson, Prepared::Finish(Some(_))));
+            accept_mate(&mut db)?;
+            assert!(review_rows(&mut db)?.is_empty(), "{order:?}");
+        }
+        let outcome = apply_shared(&mut db, &lesson, &prepared_lesson)?;
+        if order == AcceptanceOrder::AfterLessonCommit {
+            assert_eq!(outcome, "published");
+            assert!(catalog::active_game_material(&db, &game, 0)?);
+            accept_mate(&mut db)?;
+        } else {
+            assert_eq!(outcome, "kept", "{order:?}");
+        }
+        assert!(review_rows(&mut db)?.is_empty(), "{order:?}");
+        assert!(!catalog::active_game_material(&db, &game, 0)?, "{order:?}");
+        let original_mate: String = db.query_row(
+            "SELECT mate_evidence FROM capture_answer_recheck WHERE game_id=?1 AND ply=0",
+            [&game],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&original_mate)?,
+            serde_json::to_value(&mate)?
+        );
+        let before_replay = db.total_changes();
+        accept_mate(&mut db)?;
+        assert_eq!(db.total_changes(), before_replay);
+    }
+    Ok(())
+}
