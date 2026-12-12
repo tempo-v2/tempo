@@ -3,8 +3,10 @@
 Games → Missed tactics lists confirmed misses from imported games. Select a
 finding to open the replay before your move. The played continuation and
 proved tactic use the same replay controls. Scan archive submits an explicit
-background scan of older games. The archive job reports detector progress.
-Stockfish qualification continues independently after a detector records candidates.
+background scan of older games. The revision-aware progress read distinguishes an
+older scan, current candidate scanning, a finished candidate scan and a failed
+scan. Qualification pending covers all unfinished Games verdicts in the active
+dataset. A failure of the progress read leaves confirmed results usable.
 
 ## Qualification
 
@@ -170,17 +172,20 @@ lanes use the existing runner. Mate preparation uses one game, 60 seconds,
 trigger-inclusive writes. Stockfish and other tactic jobs can be unavailable
 while short mate discovery and Study proceed.
 
-Before applying a nonempty automatic audit or archive backfill batch, the
-Games runner gives Study an opportunity to use the prepared order. In the
-transaction that would apply the batch, application composition asks Queue
-for its current published order and checks that the due and tactic lanes are
-ready. This check uses Queue state and works while opening preparation is
-unavailable. A current order with a remaining entry gets 500 ms before one
-batch may apply. A changed order restarts that window. A stale order or a
-consumed partial window is checked again after 250 ms. An empty publication
-or a completed order with no remaining offer allows one batch immediately.
-Waiting preserves the sealed file, byte offset and archive cursor. Unrelated
-Games jobs can still run, and empty scan turns advance without this check.
+Retained automatic mate audit and archive backfill apply nonempty batches
+through optional writer admission. After a committed nonempty batch, the
+runner waits 500 ms before admitting another retained mate turn. Other Games
+work can run during that interval. The runner needs no Queue readiness to
+apply a seal. A refused writer turn preserves its checkpoint and bytes.
+
+Schema 94 seeds one finite Games repair from saved missed-mate occurrences.
+One turn reads up to four published or duplicate occurrences through a frozen
+high-water key and re-proves each at its archived learner ply without an
+engine. The repair writes only the Games review projection and the Runner
+checkpoint, atomically and idempotently. It preserves saved Study content
+and progress. New mate acceptance saves its own review projection atomically,
+including occurrences that sort behind the recovery cursor. An invalid
+retained record leaves the repair failed at its last checkpoint for Retry.
 
 ## Review a missed tactic in Study
 

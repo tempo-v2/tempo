@@ -27,7 +27,8 @@ pub(crate) const TACTIC_DETECTOR_SCHEMA: i32 = 90;
 pub(crate) const OPENING_CORRECTION_SCHEMA: i32 = 91;
 pub(crate) const SIMPLE_GAME_TACTICS_SCHEMA: i32 = 92;
 const QUEUE_REBUILD_SCHEMA: i32 = 93;
-pub(crate) const SCHEMA: i32 = QUEUE_REBUILD_SCHEMA;
+const MISSED_MATE_REVIEW_SCHEMA: i32 = 94;
+pub(crate) const SCHEMA: i32 = MISSED_MATE_REVIEW_SCHEMA;
 const QUEUE_REBUILD: &str = include_str!("queue_rebuild.sql");
 const OPENING_CORRECTION_COUNT: &str = include_str!("opening_correction_count.sql");
 const PREPARED_OPENING_CONTENT: &str = include_str!("prepared_opening_content.sql");
@@ -600,6 +601,9 @@ impl Database {
         if version >= QUEUE_REBUILD_SCHEMA {
             install_queue_rebuild(&db)?;
         }
+        if version >= MISSED_MATE_REVIEW_SCHEMA {
+            install_missed_mate_review(&db)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -617,9 +621,10 @@ impl Database {
             version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if version == SIMPLE_GAME_TACTICS_SCHEMA {
+        if matches!(version, SIMPLE_GAME_TACTICS_SCHEMA | QUEUE_REBUILD_SCHEMA) {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             install_queue_rebuild(&tx)?;
+            install_missed_mate_review(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -631,6 +636,7 @@ impl Database {
             tx.execute_batch(OPENING_CORRECTION_COUNT)?;
             install_simple_game_tactics(&tx)?;
             install_queue_rebuild(&tx)?;
+            install_missed_mate_review(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -647,6 +653,7 @@ impl Database {
             tx.execute_batch(OPENING_CORRECTION_COUNT)?;
             install_simple_game_tactics(&tx)?;
             install_queue_rebuild(&tx)?;
+            install_missed_mate_review(&tx)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return Ok(());
@@ -687,6 +694,7 @@ impl Database {
                 tx.execute_batch(OPENING_CORRECTION_COUNT)?;
                 install_simple_game_tactics(&tx)?;
                 install_queue_rebuild(&tx)?;
+                install_missed_mate_review(&tx)?;
                 if matches!(version, GAME_PAYLOAD_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
                     tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
                 }
@@ -957,6 +965,7 @@ impl Database {
             tx.execute_batch(OPENING_CORRECTION_COUNT)?;
             install_simple_game_tactics(&tx)?;
             install_queue_rebuild(&tx)?;
+            install_missed_mate_review(&tx)?;
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
@@ -1088,6 +1097,7 @@ impl Database {
         tx.execute_batch(OPENING_CORRECTION_COUNT)?;
         install_simple_game_tactics(&tx)?;
         install_queue_rebuild(&tx)?;
+        install_missed_mate_review(&tx)?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
@@ -1118,6 +1128,11 @@ fn install_simple_game_tactics(db: &Connection) -> Result<()> {
     if !installed {
         db.execute_batch(include_str!("simple_game_tactics.sql"))?;
     }
+    Ok(())
+}
+
+fn install_missed_mate_review(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("missed_mate_review.sql"))?;
     Ok(())
 }
 

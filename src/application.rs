@@ -1145,6 +1145,14 @@ impl MissedTactics {
     }
 }
 
+store_capability!(TacticScanStatus, Query<crate::game_pipeline::TacticStatusQuery, crate::game_pipeline::TacticStatus>, queries::tactic_scan_status, database);
+
+impl TacticScanStatus {
+    pub(super) async fn read(&self, query: crate::game_pipeline::TacticStatusQuery) -> ViewResult {
+        self.0.execute(query).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(BetterCaptures, Query<(String, games::better_captures::Query), games::better_captures::Review>, queries::better_captures, database);
 
 impl BetterCaptures {

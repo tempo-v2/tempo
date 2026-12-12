@@ -239,6 +239,11 @@ async fn imported_line_motifs_publish_and_issue_through_real_workers() -> Result
         let retained_findings = findings(true)?;
         ensure!(retained_findings > 0, "Manual scan missed the retained game");
 
+        let status = || http.get(format!("{origin}/api/games/tactic-scan-status?dataset={dataset}"));
+        let before_qualification: Value = status().send().await?.error_for_status()?.json().await?;
+        ensure!(before_qualification["scan"] == "scanned", "Current candidate scan did not finish");
+        ensure!(before_qualification["qualification_pending"] == true, "Unfinished candidates appeared settled");
+
         let socket = wire::socket_path(&database);
         let mut delivered = 0;
         let mut committed = 0;
@@ -260,6 +265,8 @@ async fn imported_line_motifs_publish_and_issue_through_real_workers() -> Result
                 [], |r| r.get::<_, usize>(0))?;
         }
         ensure!(committed == new_findings + retained_findings, "Missing completed occurrence verdicts");
+        let qualified: Value = status().send().await?.error_for_status()?.json().await?;
+        ensure!(qualified["qualification_pending"] == false, "Saved verdicts still appeared pending");
         let review: Value = http.get(format!("{origin}/api/games/missed-tactics?dataset={dataset}"))
             .send().await?.error_for_status()?.json().await?;
         ensure!(review["rows"].as_array().is_some_and(|rows| rows.len() == committed),

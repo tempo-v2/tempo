@@ -53,6 +53,10 @@ impl JobReads {
         self.0.progress_handler(1, Some(move || interrupted.load(Relaxed)));
     }
 
+    pub fn recover_mate_review(&self, job: i64, deadline: Instant) -> Result<game_pipeline::MateReviewRecovery> {
+        game_pipeline::prepare_mate_review_recovery(&self.0, job, deadline)
+    }
+
     pub fn cursor(&self, id: i64) -> Result<Option<String>> {
         job_store::cursor(&self.0, id)
     }

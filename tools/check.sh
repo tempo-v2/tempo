@@ -64,7 +64,10 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::correction_worker_waits_for_committed_goal_and_authoring_changes
     check_boundary job_store::tests::archive_cooldown_preserves_checkpoints_and_other_ready_jobs
     check_boundary jobs::tests::archive_comparison_waits_behind_foreground_with_its_checkpoint_intact
-    check_boundary jobs::tests::retained_mate_backfill_waits_for_the_writer_and_prepared_study
+    check_boundary jobs::tests::retained_mate_backfill_yields_to_writer_and_applies_without_queue
+    check_boundary jobs::tests::migrated_mate_recovery_restores_review_only_and_resumes
+    check_boundary jobs::tests::migrated_mate_recovery_rejects_illegal_archived_move_at_checkpoint
+    check_boundary jobs::tests::tactic_scan_status_follows_only_current_tactic_lanes
     check_boundary jobs::tests::retained_archive_cursor_and_completion_yield_to_the_foreground_writer
     check_boundary daily_store::tests::game_offer_worker_publishes_under_its_own_sql_capability
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation
@@ -153,8 +156,6 @@ case "${1:-develop}" in
     check_boundary capture_publication::tests::saved_longer_mate_outweighs_material_in_both_submission_orders
     check_boundary capture_publication::tests::late_capture_mate_supersedes_a_retained_fork_in_either_order
     check_boundary job_store::tests::mate_maintenance_retry_does_not_compete_for_foreground_admission
-    check_boundary jobs::tests::mate_maintenance_leaves_a_ready_window_at_saturated_tactic_allowance
-    check_boundary jobs::tests::mate_maintenance_can_advance_while_opening_projection_stays_unavailable
     check_boundary opening_browser::tests::published_path_and_conflict_use_only_addressed_openings
     check_boundary opening_edit::tests::shared_reply_locates_one_current_authored_route
     check_boundary opening_edit::tests::reactivating_an_archived_route_preserves_the_editing_lines_label

@@ -24,6 +24,7 @@ function jobLabel(job) {
     case "simple_tactics_new": return "Scan for tactics";
     case "mate_new": return "Scan for mates";
     case "mate_audit": return "Review existing game puzzles";
+    case "mate_review_recovery": return "Restore saved missed mates";
     case "mate_backfill": return "Scan archive for mates";
     case "publish": return "Publish tactics";
     default:
@@ -38,7 +39,8 @@ function jobResult(job) {
     case "publish": return `${job.found} puzzles published`;
     case "mate_audit":
     case "mate_backfill":
-    case "scan": return `${job.added} games scanned · ${job.found} new findings`;
+    case "scan": return `${job.added} games scanned`;
+    case "mate_review_recovery": return `${job.found} saved missed mates restored`;
     default: return job.provider === "archive" ? `${job.found} new findings` :
       `${job.added} added · ${job.existing} already present · ${job.rejected} rejected`;
   }
@@ -460,7 +462,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
           <button aria-pressed={mode === "missed"} onClick={() => chooseArchive("missed")}>Missed tactics</button>
           <button disabled={jobPending} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
         </div>
-        {scan && <p role="status">{scan.status === "done" ? `Archive scan complete · ${scan.added} games scanned`
+        {scan && mode !== "missed" && <p role="status">{scan.status === "done" ? `Archive scan complete · ${scan.added} games scanned`
           : scan.status === "failed" ? "Archive scan failed. See Recent jobs."
           : "Scanning archive…"}</p>}
         {mode === "forks" && dataset && <ForkReview key={dataset} dataset={dataset}

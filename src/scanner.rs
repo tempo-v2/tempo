@@ -2,7 +2,7 @@ use crate::{
     chess::{self, line_tactics::{self, Family}},
     game_ir::Mainline,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::{Chess, Color, Move, Position, san::SanPlus};
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -303,6 +303,25 @@ pub fn decisions(game: &Mainline, learner: Color) -> Result<Vec<Decision>> {
         board.play_unchecked(played);
     }
     Ok(decisions)
+}
+
+pub(crate) fn reprove_retained_mate(
+    game: &Mainline, learner: Color, ply: usize, position: &str, distance: u8, deadline: Instant,
+) -> Result<MateFinding> {
+    let mut board = chess::position(game.start())?;
+    let mut moves = game.moves();
+    for movement in moves.by_ref().take(ply) {
+        ensure!(Instant::now() < deadline, "Games turn timed out.");
+        let played = chess::parse_move(&board, &movement)?;
+        board.play_unchecked(played);
+    }
+    let archived = moves.next().ok_or_else(|| anyhow::anyhow!("Retained mate has no archived move"))?;
+    ensure!(board.turn() == learner && chess::position_id(&board) == position, "Retained mate position changed");
+    let played = chess::uci(chess::parse_move(&board, &archived).context("Retained mate archived move is illegal")?);
+    let proof = chess::mates::prove(&board, deadline)?
+        .ok_or_else(|| anyhow::anyhow!("Retained mate could not be proved"))?;
+    ensure!(proof.distance == distance && !proof.accepts(&played), "Retained mate verdict differs");
+    Ok(MateFinding { ply, position: position.to_owned(), fen: chess::fen(&board), played, proof, covered: false })
 }
 
 pub fn compare(decision: &Decision, reply: AuthoredReply) -> RepertoireDecision {

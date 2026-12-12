@@ -102,6 +102,7 @@ pub enum Reader {
     TacticTitle,
     MoveGlyphs,
     MissedTactics,
+    TacticScanStatus,
     OpeningPatterns,
 }
 
