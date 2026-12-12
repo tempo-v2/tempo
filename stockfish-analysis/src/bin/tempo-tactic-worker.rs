@@ -690,6 +690,32 @@ fn start_engine_listener(
     Ok(())
 }
 
+fn start_watch_engines(
+    database: &Path,
+    engine: &Stockfish,
+    admission: &std::sync::Arc<Semaphore>,
+    executable: PathBuf,
+) {
+    if let Err(error) = start_engine_listener(
+        database,
+        &wire::engine_path(database),
+        engine.clone(),
+        admission.clone(),
+        EngineService::Analysis,
+    ) {
+        eprintln!("Opening analysis unavailable: {error:#}");
+    }
+    if let Err(error) = start_engine_listener(
+        database,
+        &wire::verification_path(database),
+        Stockfish::new(executable),
+        std::sync::Arc::new(Semaphore::new(1)),
+        EngineService::Verification,
+    ) {
+        eprintln!("Authored tactic verification unavailable: {error:#}");
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -753,24 +779,7 @@ async fn main() -> Result<()> {
     }
     let admission = std::sync::Arc::new(Semaphore::new(1));
     if operation == "watch" {
-        if let Err(error) = start_engine_listener(
-            &database,
-            &wire::engine_path(&database),
-            engine.clone(),
-            admission.clone(),
-            EngineService::Analysis,
-        ) {
-            eprintln!("Opening analysis unavailable: {error:#}");
-        }
-        if let Err(error) = start_engine_listener(
-            &database,
-            &wire::verification_path(&database),
-            Stockfish::new(executable),
-            std::sync::Arc::new(Semaphore::new(1)),
-            EngineService::Verification,
-        ) {
-            eprintln!("Authored tactic verification unavailable: {error:#}");
-        }
+        start_watch_engines(&database, &engine, &admission, executable);
     }
     let mut pending = None;
     loop {
@@ -1204,6 +1213,125 @@ mod tests {
             request_quick(&engine, &admission, fen).await,
             wire::QuickRootsReply::Unavailable {}
         ));
+    }
+
+    #[tokio::test]
+    async fn watch_verification_runs_while_the_analysis_child_is_busy() -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use tokio::io::AsyncWriteExt;
+        use wire::{EngineMode, EngineRequest, QuickRootPairReply, QuickRootsReply, ThreatPairReply};
+
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = std::env::temp_dir().join(format!("tempo-watch-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+        let scratch = Scratch(scratch);
+        let database = scratch.0.join("fixture.sqlite3");
+        fs::File::create(&database)?;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(database.with_extension("tq"))?;
+        let executable = scratch.0.join("stockfish");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+printf 'id name Stockfish watch fixture\nuciok\n'
+while IFS= read -r line; do
+    case "$line" in
+        isready) printf 'readyok\n' ;;
+        'position fen rnbqkbnr/'*) stall=1 ;;
+        go*)
+            if [ "$stall" = 1 ]; then
+                : > "${0%/*}/analysis-started"
+                exec /bin/sleep 30
+            fi
+            printf 'info depth 6 multipv 1 score cp 20 pv d8g5\n'
+            printf 'info depth 6 multipv 2 score cp 15 pv g7f6\n'
+            printf 'info depth 6 multipv 3 score cp 9 pv g7h8\n'
+            printf 'bestmove d8g5\n'
+            ;;
+    esac
+done
+"#,
+        )?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+
+        let engine = Stockfish::new(executable.clone());
+        let admission = std::sync::Arc::new(Semaphore::new(1));
+        start_watch_engines(&database, &engine, &admission, executable);
+
+        let open_request = |path: PathBuf, input: EngineRequest| async move {
+            let mut frame = serde_json::to_vec(&input)?;
+            frame.push(b'\n');
+            let mut stream = UnixStream::connect(path).await?;
+            stream.write_all(&frame).await?;
+            Ok::<_, anyhow::Error>(stream)
+        };
+        let analysis_fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let threat = || EngineRequest {
+            fen: analysis_fen.into(),
+            mode: EngineMode::ThreatPair {
+                second_fen: analysis_fen.replace(" w ", " b "),
+                remaining_ms: wire::THREAT_MAX_MILLIS,
+            },
+        };
+        let analysis_path = wire::engine_path(&database);
+        let held = open_request(analysis_path.clone(), threat()).await?;
+        let started = scratch.0.join("analysis-started");
+        timeout(Duration::from_secs(2), async {
+            while !started.exists() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .context("optional analysis never entered the subprocess")?;
+
+        let solver_fen = "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1";
+        let mut verification = open_request(
+            wire::verification_path(&database),
+            EngineRequest {
+                fen: solver_fen.into(),
+                mode: EngineMode::QuickRootPair {
+                    second_fen: solver_fen.replace(" 0 1", " 1 2"),
+                    remaining_ms: wire::QUICK_MAX_MILLIS,
+                },
+            },
+        )
+        .await?;
+        let reply: QuickRootPairReply =
+            timeout(Duration::from_secs(2), wire::read(&mut verification)).await??;
+        let mut second_analysis = open_request(analysis_path, threat()).await?;
+        let busy = timeout(
+            Duration::from_secs(1),
+            wire::read::<ThreatPairReply>(&mut second_analysis),
+        )
+        .await??;
+        drop(held);
+        ensure!(
+            matches!(busy, ThreatPairReply::Busy),
+            "optional analysis already released its slot"
+        );
+        let QuickRootPairReply::Compared { frames } = &reply else {
+            anyhow::bail!(
+                "authored verification blocked by a live optional search: {}",
+                serde_json::to_string(&reply)?
+            );
+        };
+        for frame in frames {
+            let QuickRootsReply::Evaluated { depth: 6, lines, .. } = frame else {
+                anyhow::bail!(
+                    "missing exact verification frame: {}",
+                    serde_json::to_string(frame)?
+                );
+            };
+            assert_eq!(lines.len(), 3);
+            assert_eq!(lines[0].first_move, "d8g5");
+        }
+        Ok(())
     }
 
     #[tokio::test]
