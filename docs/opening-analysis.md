@@ -49,8 +49,10 @@ same rules as a fresh mark. An authorized handoff returns Chess's SAN and up
 to 128 same-color base or variant choices. Each choice uses the same 128-byte
 target-address bound as the mark command. Address order determines membership,
 and Catalog and Variants supply bounded display labels. A withheld handoff
-hides its move and choices. An addressed command denial clears that handoff
-while accepted receipt recovery continues through the exact journal.
+hides its move and choices. A matching mark denied by Study's disclosure rule
+clears that handoff. A stale revision refreshes the marked page, where a
+freshly authorized handoff can remain available. Accepted receipt recovery
+continues through the exact journal.
 
 The read checks the handoff's exact target through the fresh mark command's
 scope rule. A current target remains a choice when the choice page omits it
