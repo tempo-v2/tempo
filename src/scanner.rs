@@ -77,7 +77,9 @@ pub enum AuthoredReply {
     Expected { uci: String, version: String },
 }
 
-pub const REPERTOIRE_VERSION: i64 = 2;
+const REPERTOIRE_V1: i64 = 1;
+const REPERTOIRE_V2: i64 = 2;
+pub const REPERTOIRE_VERSION: i64 = REPERTOIRE_V2;
 
 #[derive(Serialize, Deserialize)]
 pub struct RepertoireDecision {
@@ -211,7 +213,10 @@ impl Detector {
 
     pub fn accepts(self, version: i64, observation: &Observation) -> bool {
         if self == Self::Repertoire {
-            return version == REPERTOIRE_VERSION && matches!(observation, Observation::Repertoire { .. });
+            // The sealed mismatch codec outlives selection of the comparator
+            // for new work. Both revisions use the same observation shape.
+            return matches!(version, REPERTOIRE_V1 | REPERTOIRE_V2)
+                && matches!(observation, Observation::Repertoire { .. });
         }
         tactic_program(self, version).is_ok()
             && match (self, observation) {

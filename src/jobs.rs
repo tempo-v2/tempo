@@ -892,6 +892,179 @@ mod tests {
     };
 
     #[test]
+    fn retained_v1_comparison_retry_applies_only_the_saved_mismatch_suffix() -> Result<()> {
+        use crate::{Database, chess, game_payload_store, games, scanner};
+        use rusqlite::{
+            hooks::{AuthAction, AuthContext, Authorization},
+            params,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("retained-v1-comparison.sqlite3");
+        let mut predecessor = Database::predecessor(&path, 88)?;
+        let pgn =
+            "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0";
+        let candidate =
+            games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(game) = games::accept_game(&predecessor, &candidate)? else {
+            panic!("fixture game should be added");
+        };
+        let (mainline, color) = games::book_game(&predecessor, &game)?;
+        let decisions = scanner::decisions(&mainline, color)?;
+        let positions = [decisions[0].position.clone(), decisions[1].position.clone()];
+        let encode = |ply: usize, position: &str, answer_version: &str, played: &str| {
+            format!(
+                "{}\n",
+                serde_json::json!({"Repertoire":{
+                    "ply":ply, "position":position, "repertoire":"saved-repertoire", "answer_version":answer_version, "played":played,
+                }})
+            )
+        };
+        let first = encode(0, &positions[0], "prior-answer", "e2e4");
+        let tail = encode(2, &positions[1], "sealed-answer", "g1f3");
+        let bytes = [first.as_bytes(), tail.as_bytes()].concat();
+
+        predecessor.execute(
+            "INSERT INTO jobs(provider,username,operation,status,detector_version)
+             VALUES ('archive','','compare_new','running',1)",
+            [],
+        )?;
+        let job = predecessor.last_insert_rowid();
+        let file = "retained-v1-repertoire";
+        predecessor.execute(
+            "INSERT INTO game_output_lease(job,kind,grandfathered) VALUES(?1,'detector',1)",
+            [job],
+        )?;
+        predecessor.execute(
+            "INSERT INTO job_games(job_id,game_id) VALUES(?1,?2)",
+            params![job, game],
+        )?;
+        game_payload_store::reserve_output(
+            &predecessor,
+            job,
+            file,
+            &game,
+            Kind::Detector,
+            bytes.len(),
+        )?;
+        game_payload_store::append(&mut predecessor, file, 0, &bytes)?;
+        game_pipeline::seal_detector(&mut predecessor, job, &game, file)?;
+        let transaction = predecessor.transaction()?;
+        transaction.execute(
+            "INSERT INTO mismatches VALUES (?1,0,?2,'saved-repertoire','prior-answer','e2e4',1)",
+            params![game, positions[0]],
+        )?;
+        transaction.execute(
+            "UPDATE jobs SET status='failed',error='retained failure',window_offset=?2 WHERE id=?1",
+            params![job, first.len()],
+        )?;
+        transaction.commit()?;
+        drop(predecessor);
+
+        Database::migrate_games(&path)?;
+        let mut db = Database::open(&path)?;
+        job_store::retry(&mut db, job)?;
+        drop(db);
+        let mut db = Database::open(&path)?;
+        let resumed = job_store::next(&mut db, None, true)?.expect("retried retained comparison");
+        assert_eq!(
+            (resumed.id, resumed.window_offset),
+            (job, first.len() as u64)
+        );
+        assert_eq!(
+            job_store::detector_checkpoint(&db, job)?,
+            (1, Some((game.clone(), file.into())))
+        );
+        assert_eq!(game_payload_store::read_chunk(&db, file, 0)?, bytes);
+
+        let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+        read.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "games",
+                column_name: "game_ir",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let reads = JobReads::from_connection_for_test(read);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?;
+        let _runtime = runtime.enter();
+        let writer = Writer::start(db, None)?;
+        let staging = Staging::default();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert!(reads.within_turn(deadline, || detector_turn(
+            &reads,
+            &writer,
+            &staging,
+            &resumed,
+            Detector::Repertoire,
+            false,
+            deadline,
+            &mut PublicationPacing::default(),
+        ))?);
+        writer.close();
+
+        let db = Database::read(&path)?;
+        assert_eq!(job_store::detector_checkpoint(&db, job)?, (1, None));
+        assert_eq!(
+            db.query_row("SELECT window_offset FROM jobs WHERE id=?1", [job], |row| {
+                row.get::<_, usize>(0)
+            })?,
+            bytes.len()
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT scanned FROM job_games WHERE job_id=?1 AND game_id=?2",
+                params![job, game],
+                |row| row.get::<_, i64>(0)
+            )?,
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM drill_game_misses", [], |row| row
+                .get::<_, i64>(0))?,
+            0
+        );
+        let mut rows = db.prepare("SELECT ply,position_id,repertoire_id,answer_version,played_move,detector_version FROM mismatches WHERE game_id=?1 ORDER BY ply")?;
+        let saved = rows
+            .query_map([game], |row| {
+                Ok((
+                    row.get::<_, usize>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(
+            saved,
+            [
+                (
+                    0,
+                    positions[0].clone(),
+                    "saved-repertoire".into(),
+                    "prior-answer".into(),
+                    "e2e4".into(),
+                    1
+                ),
+                (
+                    2,
+                    positions[1].clone(),
+                    "saved-repertoire".into(),
+                    "sealed-answer".into(),
+                    "g1f3".into(),
+                    1
+                ),
+            ]
+        );
+        assert_eq!(Detector::Repertoire.current_version(), REPERTOIRE_VERSION);
+        Ok(())
+    }
+
+    #[test]
     fn archive_rotates_detector_capacity_after_each_game() -> Result<()> {
         use crate::{chess, game_payload_store, games};
 
