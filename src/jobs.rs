@@ -5,7 +5,7 @@ use crate::{
     maintenance_pacing::PublicationPacing,
     providers::{self, Feed, Provider},
     queue_store,
-    scanner::{self, Detector, Observation, REPERTOIRE_VERSION},
+    scanner::{Detector, Observation, REPERTOIRE_VERSION},
     game_payload_store::Kind,
     uploads::Staging,
     writer::Writer,
@@ -168,11 +168,20 @@ pub fn worker(
                 });
             }
             Ok(None) => {
-                failed = None;
-                if let Some(wait) = mate_maintenance.wait(Instant::now()) {
-                    sleep(wait);
-                } else if allow_mate_maintenance {
-                    sleep(Duration::from_secs(1));
+                if failed.take().is_some() {
+                    staging.request_reclaim();
+                }
+                let wait = mate_maintenance.wait(Instant::now());
+                if wait.is_some() || allow_mate_maintenance {
+                    let wait = wait.unwrap_or(Duration::from_secs(1));
+                    let mut stop = shutdown.clone();
+                    tokio::runtime::Handle::current().block_on(async {
+                        tokio::select! {
+                            _ = tokio::time::sleep(wait) => {}
+                            _ = stop.wait_for(|stopping| *stopping) => {}
+                            _ = staging.reclaim_progress() => {}
+                        }
+                    });
                 }
             }
             Err(error) if *shutdown.borrow() => {
@@ -304,6 +313,7 @@ fn detector_turn(
                 .map(|cursor| serde_json::to_string(&cursor))
                 .transpose()?,
         };
+        let released = batch.finished;
         if matches!(job.operation.as_str(), "mate_audit" | "mate_backfill")
             && !batch.findings.is_empty()
         {
@@ -317,6 +327,9 @@ fn detector_turn(
 
                 game_pipeline::apply_detector(db, &batch)
             })?;
+        }
+        if released {
+            staging.request_reclaim();
         }
         return Ok(true);
     }
@@ -362,15 +375,7 @@ fn detector_turn(
         return Ok(true);
     }
     let file = staging.output_until(writer, id, Kind::Detector, &game, deadline, || {
-        if detector == Detector::Mate {
-            ensure!(
-                version == scanner::MATE_VERSION,
-                "unsupported mate detector version"
-            );
-            db.mate_plan(&game, deadline)
-        } else {
-            db.capture_plan(&game, scanner::tactic_program(detector, version)?, deadline)
-        }
+        db.tactic_plan(&game, detector, version, deadline)
     })?;
     let Some(file) = file else {
         let batch = game_pipeline::DetectorBatch {
@@ -389,6 +394,7 @@ fn detector_turn(
         writer.background_until(deadline, move |db| {
             game_pipeline::apply_detector(db, &batch)
         })?;
+        staging.request_reclaim();
         return Ok(true);
     };
     writer.background_until(deadline, move |db| {
@@ -496,7 +502,7 @@ fn read_detector_batch(
     let mut line = Vec::new();
     for _ in 0..limit {
         line.clear();
-        let read = (&mut input).take(64 * 1024).read_until(b'\n', &mut line)?;
+        let read = (&mut input).take(game_pipeline::DETECTOR_RECORD_BYTES as u64).read_until(b'\n', &mut line)?;
         if read == 0 {
             return Ok((findings, after, true));
         }
@@ -885,6 +891,80 @@ mod tests {
         queue_store::MaintenanceOrder,
     };
 
+    #[test]
+    fn archive_rotates_detector_capacity_after_each_game() -> Result<()> {
+        use crate::{chess, game_payload_store, games};
+
+        let material = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1\"]\n\n1. Ke2 1/2-1/2";
+        let opening = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+        for (first, second, sealed) in [(material, opening, true), (opening, material, false)] {
+            let directory = tempfile::tempdir()?;
+            let database = directory.path().join("rotation.sqlite3");
+            let mut db = crate::Database::init(&database)?;
+            for pgn in [first, second] {
+                let game = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+                assert!(matches!(games::accept_game(&db, &game)?, games::Acceptance::Added(_)));
+            }
+            assert!(job_store::next(&mut db, None, true)?.is_none());
+            let parent = job_store::start(
+                &mut db,
+                NewJob::Command(StartJob { provider: "archive".into(), operation: "scan".into() }),
+                &Admission::Enabled,
+            )?;
+            assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, parent);
+            let through = games::archive_end(&db)?;
+            let initial = serde_json::to_string(&ArchiveCheckpoint::Ordinal {
+                v2: ArchiveCursor { through, after_ordinal: 0, legacy_after_id: None },
+            })?;
+            game_pipeline::start_scan(&mut db, parent, &initial)?;
+            let comparison = job_store::next(&mut db, None, true)?.unwrap();
+            assert_eq!(comparison.operation, "compare_all");
+            job_store::complete(&mut db, comparison.id, "archive", "", None)?;
+            let capture = job_store::next(&mut db, None, true)?.unwrap();
+            assert_eq!(capture.operation, "capture_all");
+            let capture_id = capture.id;
+
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+            let _runtime = runtime.enter();
+            let writer = Writer::start(db, None)?;
+            let read = JobReads::open(&database)?;
+            let staging = Staging::start(&database)?;
+            let mut pacing = PublicationPacing::default();
+            let deadline = || Instant::now() + Duration::from_secs(5);
+            assert!(detector_turn(
+                &read, &writer, &staging, &capture, Detector::Capture, true, deadline(), &mut pacing,
+            )?);
+            assert_eq!(read.detector_checkpoint(capture_id)?.1.is_some(), sealed);
+            if sealed {
+                let apply = writer.background_until(deadline(), |db| {
+                    Ok(job_store::next(db, None, true)?.unwrap())
+                })?;
+                assert_eq!(apply.id, capture_id);
+                assert!(detector_turn(
+                    &read, &writer, &staging, &apply, Detector::Capture, true, deadline(), &mut pacing,
+                )?);
+            }
+            writer.background_until(deadline(), move |db| {
+                assert!(!game_payload_store::output_available(db, "detector")?);
+                assert!(crate::uploads::reclaim_payload(db, &[], 0)?);
+                let sibling = job_store::next(db, None, true)?.unwrap();
+                assert_eq!(sibling.operation, "fork_all");
+                let checkpoint = job_store::cursor(db, capture_id)?.unwrap();
+                let ArchiveCheckpoint::Ordinal { v2 } = ArchiveCheckpoint::decode(Some(&checkpoint))? else {
+                    panic!("ordinal checkpoint");
+                };
+                assert!(v2.after_ordinal > 0 && v2.after_ordinal < v2.through);
+                let captured: usize = db.query_row(
+                    "SELECT count(*) FROM missed_captures", [], |row| row.get(0),
+                )?;
+                assert_eq!(captured, usize::from(sealed));
+                Ok(())
+            })?;
+            writer.close();
+        }
+        Ok(())
+    }
+
     fn sealed_maintenance_batch(db: &mut Connection) -> Result<game_pipeline::DetectorBatch> {
         use crate::{chess, games};
 
@@ -899,7 +979,8 @@ mod tests {
             [],
         )?;
         let job = db.last_insert_rowid();
-        let bytes = game_pipeline::prepare_mates(db, game_id, Instant::now() + GAME_TURN)?;
+        let bytes = game_pipeline::prepare_tactics(db, game_id, Detector::Mate,
+            crate::scanner::MATE_VERSION, Instant::now() + GAME_TURN)?;
         let batch = game_pipeline::DetectorBatch {
             job,
             detector: Detector::Mate,

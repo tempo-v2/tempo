@@ -13,16 +13,20 @@ function validScore(score) {
 
 export function decodeTacticFeedback(value, fen, answer) {
   if (!value || !isMove(answer) || !isMove(value.best) || value.depth !== 10 ||
-      !validScore(value.best_score) || !Array.isArray(value.targets) ||
-      ![0, 2].includes(value.targets.length)) return null;
+      !validScore(value.best_score) || !Array.isArray(value.arrows) ||
+      value.arrows.length > 2) return null;
   try {
     const board = new Chess(fen);
     const color = board.turn();
     const best = play(board, value.best);
-    const square = /^[a-h][1-8]$/;
-    if (new Set(value.targets).size !== value.targets.length ||
-        value.targets.some(target => !square.test(target) || board.get(target)?.color !== board.turn() ||
-          !board.isAttacked(target, color))) return null;
+    const square = value => typeof value === "string" && /^[a-h][1-8]$/.test(value);
+    for (const arrow of value.arrows) {
+      if (!Array.isArray(arrow) || arrow.length !== 2) return null;
+      const [orig, dest] = arrow;
+      if (!square(orig) || !square(dest) || board.get(dest)?.color !== board.turn() ||
+          !board.attackers(dest, color).includes(orig)) return null;
+    }
+    if (value.arrows.length === 2 && value.arrows[0].join("") === value.arrows[1].join("")) return null;
     const move = (root) => {
       if (!isMove(root?.first_move) || root.first_move === value.best || !validScore(root.score)) {
         throw new Error("Invalid tactic comparison");
@@ -36,7 +40,7 @@ export function decodeTacticFeedback(value, fen, answer) {
       submittedGlyphs: tried ? value.tried_glyphs : value.submitted_is_game === true ? value.game_glyphs : [],
       differentBest: value.best !== answer,
       glyphs: { best: value.best_glyphs, game: value.game_glyphs, tried: value.tried_glyphs },
-      shapes: value.best === answer ? value.targets.map(dest => ({ orig: best.to, dest, brush: "blue" })) : [] };
+      shapes: value.best === answer ? value.arrows.map(([orig, dest]) => ({ orig, dest, brush: "blue" })) : [] };
   } catch {
     return null;
   }

@@ -1,8 +1,13 @@
 # Generated game tactics
 
-Games supplies the canonical archived mainline and learner side. Capture and fork scans are separate jobs in the same runner. Each uses the
-same detector interface for learner decisions. Capture findings retain
-their identities. The fork detector visits
+Games supplies the canonical archived mainline and learner side. The Runner
+admits independent jobs from the build-time registry for captures, forks,
+short mates, skewers, pins and discoveries. Every program receives the same
+bounded legal learner decisions, deadline and observation sink. Chess owns the
+legal candidates and proofs. Each observation carries its exact archived
+position and played move. The Runner owns versions, seals, checkpoints and
+retry. The Tactics intake receives addressed evidence and owns qualification
+and publication. Capture findings retain their identities. The fork detector visits
 knights, rooks, pawns, bishops, queens and kings in that order. It tests legal
 roots where the moved piece threatens two occupied enemy squares and at least
 one threat is new. Direct checks can supply one threat. Every legal reply
@@ -11,17 +16,23 @@ pair, even after an immediate legal recapture. The exchange from the
 original position must also gain material. Promotions use the resulting
 piece. Castling and longer combinations fall outside direct-fork detection.
 
-The runner seals one game per preparation turn under the existing 60-second
-deadline and 32 MiB output limit. It applies at most 40 findings and 128
-trigger-inclusive rows per turn. A new explicit archive scan uses its frozen
-ordinal cutoff. Imports enqueue scans through the existing Games intake.
+The Runner seals one game of up to 1,024 plies per preparation turn under the
+60-second deadline and 32 MiB output limit. It applies at most 40 material
+findings or four mate observations and 128 trigger-inclusive rows per turn.
+A new explicit archive scan uses its frozen ordinal cutoff. Imports enqueue
+scans through the existing Games intake. The schema upgrade preserves existing
+jobs and leaves retained games to the explicit archive scan.
 Existing scan jobs keep their exact detector revisions and checkpoints. A
 sealed result is validated against its recorded revision. The current
-default is used only when admitting new work. A new
-archive scan starts capture, fork and mate lanes. A failed fork turn cannot prevent
-capture findings from being applied or qualified.
+default is used only when admitting new work. A failed unsealed turn releases
+its production lease after physical reclamation. A failed complete seal is
+parked at its original payload and byte offset. One 32 MiB producer and at
+most one parked 32 MiB seal per registered tactic family are allowed. A parked
+seal delays new production for its own family and leaves other families
+eligible. Explicit Retry applies the retained bytes.
 
-Qualification pulls one indexed ready head per finding type, selects by
+Qualification pulls one indexed ready head per finding lane, including a
+shared lane for the three new families. It selects by
 retry timestamp, game and ply, and resolves ties in favor of captures.
 The private worker continues to supply one depth-10 evaluation of all legal
 roots with its existing physical slot, deadline and message bounds. Work
@@ -30,8 +41,33 @@ The original capture tokens retain their representation. The finite same-piece r
 the same verdict on exact replay. Failed engine work retries independently.
 Study receives only published catalog exercises and their issued answers.
 
+## Pins, skewers and discoveries
+
+Chess recognizes newly created pins and skewers against legal front targets.
+An absolute pin can also explain a capture when it prevents a recapture.
+A discovery requires an actual vacated ray from an unmoved bishop, rook or
+queen. A king on that opened ray makes it a discovered check. The played
+move and all legal alternatives compete in the same qualification frame.
+
+Publish a missed unique best root only when the motif explains the payoff
+against every legal defense within the existing material horizon. If an
+immediate clean capture could take the same material, compare it and the
+candidate in the same depth-14 frame and prefer the capture within 30
+centipawns. Ambiguous, played and unproved results retain their Games
+finding. Incomplete or expired evidence follows the existing retry rules.
+
+New motif claims rank below short mates, hanging pieces and forks at the
+same occurrence. Among qualified new motifs use the shortest proved route
+and UCI order for ties. A higher-ranked or shorter published result revises
+the same card through an immutable content version. The active attempt,
+accepted grade and receipts retain their original versions. The normal
+game backlog applies its existing recency and allowance rules. The
+optional post-answer comparison stores explicit verified arrow origins
+and destinations with that version.
+
 Tactics publishes at most one exercise per game and ply. Fork discovery
-preserves any occupied occurrence, including a retired capture. Capture qualification can revise material content, and a proved short mate
+can replace a current lower-priority motif claim and preserves other occupied
+occurrences, including retired cards. Capture qualification can revise material content, and a proved short mate
 can replace either material lesson at that occurrence. Study issues a fork
 exercise only when the saved evaluation and Chess verification produce a
 connected material-winning route against every legal defense. A connected

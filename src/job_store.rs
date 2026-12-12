@@ -1,4 +1,4 @@
-use crate::{game_payload_store, providers::Provider, scanner::Detector};
+use crate::{game_payload_store, providers::Provider, scanner::{Detector, TACTIC_DETECTORS}};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -295,27 +295,26 @@ impl std::error::Error for WorkerUnavailable {}
 pub(crate) fn scan_operation(detector: Detector, archive: bool) -> &'static str {
     match (detector, archive) {
         (Detector::Repertoire, true) => "compare_all",
-        (Detector::Capture, true) => "capture_all",
         (Detector::Repertoire, false) => "compare_new",
-        (Detector::Capture, false) => "capture_new",
-        (Detector::Fork, true) => "fork_all",
-        (Detector::Fork, false) => "fork_new",
-        (Detector::Mate, true) => "mate_all",
-        (Detector::Mate, false) => "mate_new",
+        (detector, archive) => detector.tactic().expect("registered tactic detector").operation(archive),
     }
 }
 
 pub(crate) fn scan_detector(operation: &str) -> Option<(Detector, bool)> {
     match operation {
         "compare_all" => Some((Detector::Repertoire, true)),
-        "capture_all" => Some((Detector::Capture, true)),
         "compare_new" => Some((Detector::Repertoire, false)),
-        "capture_new" => Some((Detector::Capture, false)),
-        "fork_all" => Some((Detector::Fork, true)),
-        "fork_new" => Some((Detector::Fork, false)),
-        "mate_all" | "mate_backfill" => Some((Detector::Mate, true)),
-        "mate_new" | "mate_audit" => Some((Detector::Mate, false)),
-        _ => None,
+        "mate_backfill" => Some((Detector::Mate, true)),
+        "mate_audit" => Some((Detector::Mate, false)),
+        _ => TACTIC_DETECTORS.iter().find_map(|item| {
+            if operation == item.operation(false) {
+                Some((item.detector, false))
+            } else if operation == item.operation(true) {
+                Some((item.detector, true))
+            } else {
+                None
+            }
+        }),
     }
 }
 
@@ -432,10 +431,11 @@ pub fn views(db: &Connection) -> Result<Vec<JobView>> {
         "WITH visible(id) AS (
             SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_visible_latest
-                WHERE intake_visible=1 AND operation NOT IN ('compare_all','capture_all','fork_all','compare_game') AND operation!='mate_all' ORDER BY id DESC LIMIT 12
+                WHERE intake_visible=1 AND archive_scan_child=0 AND operation<>'compare_game'
+                ORDER BY id DESC LIMIT 12
             ) UNION SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_visible_failed
-                WHERE intake_visible=1 AND status='failed' AND operation NOT IN ('compare_all','capture_all','fork_all','compare_game') AND operation!='mate_all'
+                WHERE intake_visible=1 AND status='failed' AND archive_scan_child=0 AND operation<>'compare_game'
                 ORDER BY id DESC LIMIT 12
             ) UNION SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_active_user
@@ -445,7 +445,8 @@ pub fn views(db: &Connection) -> Result<Vec<JobView>> {
             )
          )
          SELECT j.id,j.provider,j.operation,
-           CASE WHEN j.deferred_intake IS NOT NULL THEN 'done' ELSE j.status END,
+           CASE WHEN j.deferred_intake IS NOT NULL AND j.tactic_detector IS NULL
+             THEN 'done' ELSE j.status END,
            j.added,j.existing,j.rejected,j.found,j.error
          FROM visible v JOIN jobs j ON j.id=v.id ORDER BY j.id DESC",
     )?;
@@ -641,29 +642,44 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
     if let Some(lane) = comparison_lane {
         retry_feedback_feeder(&tx, lane)?;
     }
-    let lanes = tx.execute(
+    let mut lanes = tx.prepare(
         "UPDATE jobs SET status='queued',error=NULL
-         WHERE parent_id=?1 AND operation IN ('compare_all','capture_all','fork_all','mate_all') AND status='failed'
-           AND EXISTS(SELECT 1 FROM jobs p WHERE p.id=?1 AND p.status='failed')",
-        [id],
+         WHERE parent_id=?1 AND archive_scan_child=1 AND status='failed'
+           AND EXISTS(SELECT 1 FROM jobs p WHERE p.id=?1 AND p.status='failed')
+         RETURNING id,tactic_detector",
     )?;
-    if lanes != 0 {
+    let resumed = lanes
+        .query_map([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(lanes);
+    if !resumed.is_empty() {
+        for (lane, detector) in resumed {
+            readmit_released_detector(&tx, lane, detector.as_deref())?;
+        }
         tx.execute(
             "UPDATE jobs SET status='running',error=NULL WHERE id=?1",
             [id],
         )?;
     } else {
-        ensure!(
-            tx.execute(
+        let Some(detector) = tx.query_row(
                 "UPDATE jobs SET status='queued',error=NULL WHERE id=?1 AND status='failed' AND deferred_intake IS NULL
-                 AND operation NOT IN ('compare_all','capture_all','fork_all','compare_game') AND operation!='mate_all'",
+                 AND archive_scan_child=0 AND operation<>'compare_game' RETURNING tactic_detector",
                 [id],
-            )? == 1,
-            "the job is not waiting for retry"
-        );
+                |row| row.get::<_, Option<String>>(0),
+            ).optional()? else {
+                bail!("the job is not waiting for retry");
+            };
+        readmit_released_detector(&tx, id, detector.as_deref())?;
         retry_feedback_feeder(&tx, id)?;
     }
     tx.commit()?;
+    Ok(())
+}
+
+fn readmit_released_detector(tx: &Transaction<'_>, id: i64, detector: Option<&str>) -> Result<()> {
+    if detector.is_some() && !game_payload_store::output_held(tx, id)? {
+        tx.execute("UPDATE jobs SET deferred_intake='detector' WHERE id=?1", [id])?;
+    }
     Ok(())
 }
 
@@ -673,14 +689,14 @@ fn refresh_scan_parent(db: &Connection, child: i64) -> Result<()> {
         "UPDATE jobs SET
          status=CASE
            WHEN EXISTS(SELECT 1 FROM jobs lane WHERE lane.parent_id=jobs.id
-                        AND lane.operation IN ('compare_all','capture_all','fork_all','mate_all') AND lane.status='failed') THEN 'failed'
+                        AND lane.archive_scan_child=1 AND lane.status='failed') THEN 'failed'
            WHEN NOT EXISTS(SELECT 1 FROM jobs lane WHERE lane.parent_id=jobs.id
-                            AND lane.operation IN ('compare_all','capture_all','fork_all','mate_all') AND lane.status!='done') THEN 'done'
+                            AND lane.archive_scan_child=1 AND lane.status!='done') THEN 'done'
            ELSE 'running' END,
          error=(SELECT lane.error FROM jobs lane WHERE lane.parent_id=jobs.id
-                AND lane.operation IN ('compare_all','capture_all','fork_all','mate_all') AND lane.status='failed'
+                AND lane.archive_scan_child=1 AND lane.status='failed'
                 ORDER BY lane.id LIMIT 1)
-         WHERE id=(SELECT parent_id FROM jobs WHERE id=?1 AND operation IN ('compare_all','capture_all','fork_all','mate_all'))",
+         WHERE id=(SELECT parent_id FROM jobs WHERE id=?1 AND archive_scan_child=1)",
         [child],
     )?;
     Ok(())
@@ -692,6 +708,47 @@ pub struct FailedTurn {
     pub message: String,
 }
 
+fn settle_failed_detector_output(tx: &Transaction<'_>, job: i64) -> Result<()> {
+    let detector: Option<String> = tx.query_row(
+        "SELECT tactic_detector FROM jobs WHERE id=?1 AND status='failed'",
+        [job], |row| row.get::<_, Option<String>>(0),
+    ).optional()?.flatten();
+    if let Some(detector) = detector {
+        game_payload_store::park_complete_detector_output(tx, job, &detector)?;
+    }
+    finish_reclaimed_output(tx, job)
+}
+
+fn next_deferred_detector(
+    db: &Connection,
+    allow_mate_maintenance: bool,
+) -> Result<Option<(i64, i64)>> {
+    if !game_payload_store::output_available(db, "detector")? {
+        return Ok(None);
+    }
+    let mut ready = None;
+    for detector in TACTIC_DETECTORS {
+        if !game_payload_store::detector_recovery_available(db, detector.key)? {
+            continue;
+        }
+        let lane = db.query_row(
+            "SELECT ready_order,id FROM jobs INDEXED BY jobs_deferred_detector_order
+             WHERE tactic_detector=?1 AND status='queued' AND deferred_intake='detector'
+               AND (?2 OR operation NOT IN ('mate_audit','mate_backfill'))
+             ORDER BY ready_order,id LIMIT 1",
+            params![detector.key, allow_mate_maintenance],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ).optional()?;
+        if let Some(lane) = lane
+            && ready.is_none_or(|prior| lane < prior)
+            && !game_payload_store::output_held(db, lane.1)?
+        {
+            ready = Some(lane);
+        }
+    }
+    Ok(ready)
+}
+
 /// Record a failed turn with the next claim. A refused admission leaves both untouched.
 pub fn next(
     db: &mut Connection,
@@ -699,11 +756,13 @@ pub fn next(
     allow_mate_maintenance: bool,
 ) -> Result<Option<Job>> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(failed) = failed {
-        tx.execute(
+    if let Some(failed) = failed
+        && tx.execute(
             "UPDATE jobs SET status='failed',error=?2 WHERE id=?1 AND status='running'",
             params![failed.job_id, failed.message],
-        )?;
+        )? == 1
+    {
+        settle_failed_detector_output(&tx, failed.job_id)?;
         refresh_scan_parent(&tx, failed.job_id)?;
     }
     let ready = tx.query_row(
@@ -714,25 +773,25 @@ pub fn next(
         [allow_mate_maintenance],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
     ).optional()?;
-    // Seek only the first member of each eligible optional lane. Blocked
-    // production never delays a job which already owns its output capacity.
     let mut candidate = ready.map(|key| (key, None));
-    for kind in ["detector", "feeder"] {
-        if !game_payload_store::output_available(&tx, kind)? {
-            continue;
-        }
-        let intent = tx.query_row(
+    if let Some(key) = next_deferred_detector(&tx, allow_mate_maintenance)?
+        && candidate.is_none_or(|(head, _)| key < head)
+    {
+        candidate = Some((key, Some("detector")));
+    }
+    if game_payload_store::output_available(&tx, "feeder")? {
+        let feeder = tx.query_row(
             "SELECT ready_order,id FROM jobs INDEXED BY jobs_deferred_order
-             WHERE status='queued' AND deferred_intake=?1 AND deferred_intake IS NOT NULL
+             WHERE status='queued' AND deferred_intake='feeder' AND deferred_intake IS NOT NULL
              ORDER BY ready_order,id LIMIT 1",
-            [kind],
+            [],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         ).optional()?;
-        if let Some(key) = intent
+        if let Some(key) = feeder
             && candidate.is_none_or(|(head, _)| key < head)
             && !game_payload_store::output_held(&tx, key.1)?
         {
-            candidate = Some((key, Some(kind)));
+            candidate = Some((key, Some("feeder")));
         }
     }
     let job = if let Some(((_, id), kind)) = candidate {
@@ -765,14 +824,20 @@ pub fn next(
 }
 
 pub fn recover_running(db: &mut Connection) -> Result<usize> {
-    Ok(db.execute(
+    let tx = db.transaction()?;
+    if let Some(job) = game_payload_store::fresh_detector_owner(&tx)? {
+        settle_failed_detector_output(&tx, job)?;
+    }
+    let recovered = tx.execute(
         "UPDATE jobs SET status='queued' WHERE id IN
         (SELECT id FROM jobs WHERE status='running' AND NOT (
             provider='archive' AND operation='scan' AND EXISTS(
-                SELECT 1 FROM jobs lane WHERE lane.parent_id=jobs.id AND lane.operation='compare_all'
+                SELECT 1 FROM jobs lane WHERE lane.parent_id=jobs.id AND lane.archive_scan_child=1
             )) ORDER BY id LIMIT 128)",
         [],
-    )?)
+    )?;
+    tx.commit()?;
+    Ok(recovered)
 }
 
 pub fn complete(
@@ -1009,19 +1074,21 @@ pub(crate) fn finish_reclaimed_output(tx: &Transaction<'_>, job: i64) -> Result<
         )
         .optional()?
         .flatten();
-    if let Some(fresh_provider_or_comparison_only) = release {
-        game_payload_store::release_empty_output(tx, job, fresh_provider_or_comparison_only)?;
+    if let Some(failed) = release {
+        game_payload_store::release_empty_output(tx, job, failed)?;
     }
     Ok(())
 }
 
 pub(crate) fn stage(db: &Connection, parent: i64, operation: &str) -> Result<i64> {
     if let Some((detector, _)) = scan_detector(operation) {
+        let archive = operation == scan_operation(detector, true);
         db.execute(
-            "INSERT INTO jobs(provider,username,operation,status,parent_id,detector_version,deferred_intake,intake_visible)
-             VALUES ('archive','',?1,'queued',?2,?3,?4,0) ON CONFLICT(parent_id,operation) DO NOTHING",
+            "INSERT INTO jobs(provider,username,operation,status,parent_id,detector_version,deferred_intake,intake_visible,archive_scan_child,tactic_detector)
+             VALUES ('archive','',?1,'queued',?2,?3,?4,0,?5,?6) ON CONFLICT(parent_id,operation) DO NOTHING",
             params![operation, parent, detector.current_version(),
-                    if detector == Detector::Repertoire { "feeder" } else { "detector" }],
+                    if detector == Detector::Repertoire { "feeder" } else { "detector" }, archive,
+                    detector.tactic().map(|registered| registered.key)],
         )?;
     } else {
         db.execute(
@@ -1071,7 +1138,7 @@ pub(crate) fn record_archive_result(
             params![added, !added, job],
         )?;
         if added {
-            for detector in [Detector::Repertoire, Detector::Capture, Detector::Fork, Detector::Mate] {
+            for detector in scan_detectors() {
                 enqueue(tx, job, scan_operation(detector, false), game_id)?;
             }
         }
@@ -1080,12 +1147,7 @@ pub(crate) fn record_archive_result(
 }
 
 pub(crate) fn start_archive_scan(tx: &Transaction<'_>, job: i64, cursor: &str) -> Result<()> {
-    for detector in [
-        Detector::Repertoire,
-        Detector::Capture,
-        Detector::Fork,
-        Detector::Mate,
-    ] {
+    for detector in scan_detectors() {
         let child = stage(tx, job, scan_operation(detector, true))?;
         tx.execute(
             "UPDATE jobs SET cursor=?2 WHERE id=?1",
@@ -1093,6 +1155,10 @@ pub(crate) fn start_archive_scan(tx: &Transaction<'_>, job: i64, cursor: &str) -
         )?;
     }
     Ok(())
+}
+
+fn scan_detectors() -> impl Iterator<Item = Detector> {
+    std::iter::once(Detector::Repertoire).chain(TACTIC_DETECTORS.iter().map(|item| item.detector))
 }
 
 pub(crate) fn seal_detector(tx: &Transaction<'_>, job: i64, game: &str, file: &str) -> Result<()> {
@@ -1129,7 +1195,9 @@ pub(crate) fn advance_detector_window(
         tx.execute(
             "UPDATE jobs SET window_offset=?6,
                 game_payload_id=CASE WHEN ?7 THEN NULL ELSE game_payload_id END,
-                detector_game=CASE WHEN ?7 THEN NULL ELSE detector_game END
+                detector_game=CASE WHEN ?7 THEN NULL ELSE detector_game END,
+                deferred_intake=CASE WHEN ?7 AND tactic_detector IS NOT NULL
+                                     THEN 'detector' ELSE deferred_intake END
              WHERE id=?1 AND detector_game IS ?2 AND game_payload_id IS ?3
                AND window_offset=?4 AND detector_version=?5 AND status='running'
                AND (operation=?8 OR (?8='mate_all' AND operation='mate_backfill')
@@ -1170,6 +1238,11 @@ pub(crate) fn settle_detector_window(
     }
     if batch.finished {
         complete_scan_game(tx, batch.job, batch.game, batch.archive)?;
+        if batch.detector.tactic().is_some() {
+            // If staging reclaimed an empty proposal before this checkpoint,
+            // there will be no later physical-delete callback to release it.
+            game_payload_store::release_empty_output(tx, batch.job, false)?;
+        }
         if batch.detector == Detector::Mate {
             tx.execute(
                 "UPDATE jobs SET added=added+1 WHERE id=?1 AND parent_id IS NULL",
@@ -1199,7 +1272,7 @@ pub(crate) fn complete_scan_game(db: &Transaction<'_>, job: i64, game: &str, arc
              AND NOT EXISTS (
                 SELECT 1 FROM jobs sibling
                 WHERE sibling.parent_id=jobs.id AND sibling.id<>?1
-                  AND sibling.operation IN ('compare_all','capture_all','fork_all','mate_all')
+                  AND sibling.archive_scan_child=1
                   AND NOT EXISTS (
                     SELECT 1 FROM job_games done WHERE done.job_id=sibling.id
                       AND done.game_id=?2 AND done.scanned=1

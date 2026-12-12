@@ -2552,6 +2552,7 @@ pub(crate) fn publish_game_mate(
     if let Some(id) = existing {
         ensure!(id == plan.id, "Conflicting game tactic identity");
         archive_game_tactic_content(db, &id)?;
+        clear_game_line_claim(db, &id)?;
         revise_game_line(db, &id, exercise, answers, label)?;
         db.execute(
             "UPDATE tactics SET retired=0,game_discovery=1 WHERE id=?1",
@@ -2579,6 +2580,7 @@ pub(crate) fn replace_game_fork_with_capture(
         moves: vec![answers.first().context("Missing capture answer")?.clone()],
     };
     archive_game_tactic_content(db, card)?;
+    clear_game_line_claim(db, card)?;
     db.execute("DELETE FROM lichess_cards WHERE card=?1", [card])?;
     db.execute(
         "UPDATE tactics SET name=?2,route=?3,game_discovery=0 WHERE id=?1",
@@ -2616,8 +2618,7 @@ pub(crate) fn release_rechecked_fork(
     Ok(true)
 }
 
-/// Discovery always preserves an occupied occurrence, including a retired card.
-pub fn occupied_game_tactic(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+fn occupied_game_tactic(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM tactics WHERE game_id=?1 AND game_ply=?2)",
         params![game, ply],
@@ -2625,28 +2626,88 @@ pub fn occupied_game_tactic(db: &Connection, game: &str, ply: usize) -> Result<b
     )?)
 }
 
-pub fn discover_game_tactic(
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GameLineClass {
+    Fork,
+    Motif(u16),
+}
+
+fn lower_priority_game_line(
+    db: &Connection,
+    game: &str,
+    ply: usize,
+) -> Result<Option<(String, Route, u16)>> {
+    if crate::db::Database::version(db)? < crate::db::TACTIC_DETECTOR_SCHEMA {
+        return Ok(None);
+    }
+    let row = db.query_row(
+        "SELECT t.id,t.route,p.preference FROM tactics t
+         JOIN game_line_tactic_publication p ON p.card=t.id
+         JOIN lichess_cards l ON l.card=t.id AND l.version=p.version
+         WHERE t.game_id=?1 AND t.game_ply=?2 AND t.retired=0",
+        params![game, ply],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, u16>(2)?)),
+    ).optional()?;
+    row.map(|(id, route, preference)| Ok((id, serde_json::from_str(&route)?, preference))).transpose()
+}
+
+fn clear_game_line_claim(db: &Connection, card: &str) -> Result<()> {
+    if crate::db::Database::version(db)? >= crate::db::TACTIC_DETECTOR_SCHEMA {
+        db.execute("DELETE FROM game_line_tactic_publication WHERE card=?1", [card])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn can_publish_game_line(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    Ok(!occupied_game_tactic(db, game, ply)? || lower_priority_game_line(db, game, ply)?.is_some())
+}
+
+pub(crate) fn publish_game_line(
     db: &rusqlite::Transaction<'_>,
     game: &str,
     ply: usize,
     played: &str,
     exercise: &crate::full_line::PublishedExercise,
     label: &str,
+    class: GameLineClass,
 ) -> Result<bool> {
-    if occupied_game_tactic(db, game, ply)? {
-        return Ok(false);
-    }
     let route = exercise.route();
-    let plan = prepare_tactic(TacticInput {
-        name: label,
-        route,
-        answers: &route.moves[..1],
-        source: Some((game, ply, played)),
-    })?;
-    let id = apply_tactic(db, &plan)?;
-    db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1", [&id])?;
-    db.execute("UPDATE cards SET title_after_answer=1 WHERE id=?1", [&id])?;
-    crate::full_line_store::bind_existing_card(db, exercise, &id)?;
+    let id = if let Some((card, existing, previous_preference)) = lower_priority_game_line(db, game, ply)? {
+        if let GameLineClass::Motif(preference) = class
+            && (route.moves.len(), &route.moves, preference)
+                >= (existing.moves.len(), &existing.moves, previous_preference)
+        {
+            return Ok(false);
+        }
+        archive_game_tactic_content(db, &card)?;
+        revise_game_line(db, &card, exercise, &route.moves[..1], label)?;
+        card
+    } else {
+        if occupied_game_tactic(db, game, ply)? {
+            return Ok(false);
+        }
+        let plan = prepare_tactic(TacticInput {
+            name: label,
+            route,
+            answers: &route.moves[..1],
+            source: Some((game, ply, played)),
+        })?;
+        let id = apply_tactic(db, &plan)?;
+        db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1", [&id])?;
+        db.execute("UPDATE cards SET title_after_answer=1 WHERE id=?1", [&id])?;
+        crate::full_line_store::bind_existing_card(db, exercise, &id)?;
+        id
+    };
+    match class {
+        GameLineClass::Fork => clear_game_line_claim(db, &id)?,
+        GameLineClass::Motif(preference) => {
+            db.execute(
+                "INSERT INTO game_line_tactic_publication(card,version,preference) VALUES (?1,?2,?3)
+                 ON CONFLICT(card) DO UPDATE SET version=excluded.version,preference=excluded.preference",
+                params![id, exercise.version(), preference],
+            )?;
+        }
+    }
     Ok(true)
 }
 

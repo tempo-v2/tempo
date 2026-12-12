@@ -1,0 +1,676 @@
+use super::{clean_piece_capture, forks, parse_move, uci, value};
+use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::{
+    Bitboard, Chess, EnPassantMode, FromSetup, Move, Position, Role, Square, attacks,
+};
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Family {
+    Skewer,
+    Pin,
+    Discovery,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
+    Skewer,
+    Pin,
+    DiscoveredAttack,
+    DiscoveredCheck,
+}
+
+impl Kind {
+    pub(crate) fn family(self) -> Family {
+        match self {
+            Self::Skewer => Family::Skewer,
+            Self::Pin => Family::Pin,
+            Self::DiscoveredAttack | Self::DiscoveredCheck => Family::Discovery,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Skewer => "Skewer",
+            Self::Pin => "Pin",
+            Self::DiscoveredAttack => "Discovered attack",
+            Self::DiscoveredCheck => "Discovered check",
+        }
+    }
+
+    /// Stable order for describing an identical, independently proved route.
+    pub(crate) fn route_preference(self) -> u16 {
+        match self {
+            Self::Skewer => 0,
+            Self::Pin => 1,
+            Self::DiscoveredCheck => 2,
+            Self::DiscoveredAttack => 3,
+        }
+    }
+}
+
+/// One legal candidate per move and kind. The immutable board identifies its
+/// geometry, so the sealed record stays bounded even for the largest move list.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) struct Root {
+    pub movement: String,
+    pub kind: Kind,
+}
+
+#[derive(Debug)]
+pub(crate) struct Proof {
+    pub payoff: forks::Payoff,
+    pub arrows: Vec<[String; 2]>,
+    pub direct_captures: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct Ray {
+    slider: Square,
+    front: Square,
+    rear: Square,
+}
+
+#[derive(Clone, Copy)]
+enum Geometry {
+    Ray(Ray),
+    PinnedRecapture { pinner: Square, defender: Square },
+    Discovery { slider: Square, target: Square },
+}
+
+struct ProvedGeometry {
+    payoff: forks::Payoff,
+    arrow: [Square; 2],
+    targets: Bitboard,
+}
+
+fn deadline_check(deadline: Instant) -> Result<()> {
+    ensure!(Instant::now() < deadline, "Line tactic proof timed out");
+    Ok(())
+}
+
+pub(crate) fn roots(board: &Chess, family: Family, deadline: Instant) -> Result<Vec<Root>> {
+    deadline_check(deadline)?;
+    let mut roots = Vec::new();
+    for movement in board.legal_moves() {
+        deadline_check(deadline)?;
+        let mut after = board.clone();
+        after.play_unchecked(movement);
+        let mut candidates = geometries(board, &after, movement, family);
+        candidates.sort_unstable_by_key(|(kind, _)| *kind);
+        candidates.dedup_by_key(|(kind, _)| *kind);
+        roots.extend(candidates.into_iter().map(|(kind, _)| Root {
+            movement: uci(movement),
+            kind,
+        }));
+    }
+    roots.sort_unstable_by(|a, b| (&a.movement, a.kind).cmp(&(&b.movement, b.kind)));
+    Ok(roots)
+}
+
+pub(crate) fn prove(board: &Chess, root: &Root, deadline: Instant) -> Result<Option<Proof>> {
+    deadline_check(deadline)?;
+    let movement = parse_move(board, &root.movement)?;
+    ensure!(
+        uci(movement) == root.movement,
+        "Noncanonical line tactic move"
+    );
+    let after = board.clone().play(movement)?;
+    let mut selected: Option<ProvedGeometry> = None;
+    for (kind, geometry) in geometries(board, &after, movement, root.kind.family()) {
+        deadline_check(deadline)?;
+        if kind != root.kind {
+            continue;
+        }
+        let Some(proof) = prove_geometry(board, &after, movement, geometry, deadline)? else {
+            continue;
+        };
+        if selected.as_ref().is_none_or(|previous| {
+            (
+                proof.payoff.movements.len(),
+                &proof.payoff.movements,
+                proof.arrow,
+            ) < (
+                previous.payoff.movements.len(),
+                &previous.payoff.movements,
+                previous.arrow,
+            )
+        }) {
+            selected = Some(proof);
+        }
+    }
+    let Some(ProvedGeometry {
+        payoff,
+        arrow,
+        targets,
+    }) = selected
+    else {
+        return Ok(None);
+    };
+    let mut direct_captures = Vec::new();
+    for capture in board.legal_moves() {
+        deadline_check(deadline)?;
+        if capture != movement
+            && targets.contains(capture.to())
+            && clean_piece_capture(board, capture)
+            && !board.clone().play(capture)?.is_stalemate()
+        {
+            direct_captures.push(uci(capture));
+        }
+    }
+    direct_captures.sort_unstable();
+    Ok(Some(Proof {
+        payoff,
+        arrows: vec![arrow.map(|square| square.to_string())],
+        direct_captures,
+    }))
+}
+
+fn geometries(before: &Chess, after: &Chess, root: Move, family: Family) -> Vec<(Kind, Geometry)> {
+    let mover = before.turn();
+    let own_sliders = after.board().by_color(mover) & after.board().sliders();
+    let vacated = before.board().occupied() & !after.board().occupied();
+    let mut found = Vec::new();
+    for slider in own_sliders {
+        if family == Family::Discovery {
+            if before.board().piece_at(slider) != after.board().piece_at(slider) {
+                continue;
+            }
+            let targets = after.board().attacks_from(slider) & after.board().by_color(!mover);
+            for target in targets {
+                if (attacks::between(slider, target) & vacated).any()
+                    && legal_threat(after, slider, target)
+                {
+                    let kind = if after.board().role_at(target) == Some(Role::King) {
+                        Kind::DiscoveredCheck
+                    } else {
+                        Kind::DiscoveredAttack
+                    };
+                    found.push((kind, Geometry::Discovery { slider, target }));
+                }
+            }
+            continue;
+        }
+        let original = if before.board().piece_at(slider) == after.board().piece_at(slider) {
+            Some(slider)
+        } else if let Move::Castle { rook, .. } = root {
+            Some(rook)
+        } else {
+            root.from()
+                .filter(|&from| before.board().sliders().contains(from))
+        };
+        for ray in rays(after, slider) {
+            let front = ray_value(after.board().role_at(ray.front).expect("front piece"));
+            let rear = ray_value(after.board().role_at(ray.rear).expect("rear piece"));
+            let kind = match family {
+                Family::Skewer if front > rear => Kind::Skewer,
+                Family::Pin if front < rear => Kind::Pin,
+                _ => continue,
+            };
+            if !original.is_some_and(|from| {
+                rays(before, from).any(|prior| prior.front == ray.front && prior.rear == ray.rear)
+            }) {
+                found.push((kind, Geometry::Ray(ray)));
+            }
+        }
+    }
+    if family == Family::Pin && root.is_capture() {
+        let target = root.to();
+        let defenders = after
+            .board()
+            .attacks_to(target, !mover, after.board().occupied())
+            & !after.board().kings();
+        let king = after.board().king_of(!mover).expect("defender king");
+        for defender in defenders {
+            if let Some(pinner) = checks_after_capture(after, defender, target).single_square()
+                && attacks::between(pinner, king).contains(defender)
+                && before.board().by_color(mover).contains(pinner)
+                && before.board().sliders().contains(pinner)
+                && rays(before, pinner).any(|ray| ray.front == defender && ray.rear == king)
+            {
+                found.push((Kind::Pin, Geometry::PinnedRecapture { pinner, defender }));
+            }
+        }
+    }
+    found
+}
+
+fn ray_value(role: Role) -> u8 {
+    if role == Role::King {
+        u8::MAX
+    } else {
+        value(role)
+    }
+}
+
+fn rays(board: &Chess, slider: Square) -> impl Iterator<Item = Ray> + '_ {
+    let position = board.board();
+    let piece = position.piece_at(slider).expect("known slider");
+    let occupied = position.occupied();
+    let enemy = position.by_color(!piece.color);
+    let front = position.attacks_from(slider) & enemy;
+    front.into_iter().flat_map(move |front| {
+        let rear = if legal_threat(board, slider, front) {
+            attacks::attacks(slider, piece, occupied.without(front)) & enemy
+        } else {
+            Bitboard::EMPTY
+        };
+        rear.into_iter()
+            .filter(move |&rear| attacks::between(slider, rear).contains(front))
+            .map(move |rear| Ray {
+                slider,
+                front,
+                rear,
+            })
+    })
+}
+
+fn legal_threat(board: &Chess, from: Square, target: Square) -> bool {
+    let position = board.board();
+    let Some(piece) = position.piece_at(from) else {
+        return false;
+    };
+    if !position.by_color(!piece.color).contains(target)
+        || !position.attacks_from(from).contains(target)
+    {
+        return false;
+    }
+    if position.role_at(target) == Some(Role::King) {
+        return board.turn() != piece.color && board.checkers().contains(from);
+    }
+    checks_after_capture(board, from, target).is_empty()
+}
+
+/// Geometric capture candidates already identify both pieces. Test king safety
+/// on that capture's occupancy, removing the captured unit from the attack set.
+fn checks_after_capture(board: &Chess, from: Square, target: Square) -> Bitboard {
+    let position = board.board();
+    let piece = position.piece_at(from).expect("capture candidate");
+    let king = if piece.role == Role::King {
+        target
+    } else {
+        position
+            .king_of(piece.color)
+            .expect("capturing side's king")
+    };
+    board
+        .king_attackers(king, !piece.color, position.occupied().without(from))
+        .without(target)
+}
+
+fn prove_geometry(
+    before: &Chess,
+    after: &Chess,
+    root: Move,
+    geometry: Geometry,
+    deadline: Instant,
+) -> Result<Option<ProvedGeometry>> {
+    match geometry {
+        Geometry::Ray(Ray {
+            slider,
+            front,
+            rear,
+        }) => {
+            let targets = Bitboard::from_square(front).with(rear);
+            Ok(
+                payoff_through(after, root, (slider, targets), None, false, deadline)?.map(
+                    |(payoff, targets)| ProvedGeometry {
+                        payoff,
+                        arrow: [slider, front],
+                        targets,
+                    },
+                ),
+            )
+        }
+        Geometry::PinnedRecapture { pinner, defender } => Ok(capture_at_root(
+            after, root, deadline,
+        )?
+        .map(|payoff| ProvedGeometry {
+            payoff,
+            arrow: [pinner, defender],
+            targets: Bitboard::from_square(root.to()),
+        })),
+        Geometry::Discovery { slider, target } => {
+            let check = after.board().role_at(target) == Some(Role::King);
+            if check
+                && root.is_capture()
+                && check_prevents_recapture(after, root.to(), slider)
+                && let Some(payoff) = capture_at_root(after, root, deadline)?
+            {
+                return Ok(Some(ProvedGeometry {
+                    payoff,
+                    arrow: [slider, target],
+                    targets: Bitboard::from_square(root.to()),
+                }));
+            }
+            let own = after.board().by_color(before.turn());
+            let enemy = after.board().by_color(after.turn()) & !after.board().kings();
+            let occupied = after.board().occupied();
+            let primary = if check {
+                let piece = after.board().piece_at(slider).expect("revealed slider");
+                (attacks::attacks(slider, piece, occupied.without(target)) & enemy)
+                    .into_iter()
+                    .filter(|&rear| attacks::between(slider, rear).contains(target))
+                    .collect()
+            } else {
+                Bitboard::from_square(target)
+            };
+            let mut secondary = root.from().filter(|_| !root.is_castle()).and_then(|from| {
+                let to = root.to();
+                if !own.contains(to) || to == slider {
+                    return None;
+                }
+                let targets: Bitboard = (after.board().attacks_from(to) & enemy)
+                    .into_iter()
+                    .filter(|&victim| {
+                        legal_threat(after, to, victim) && !legal_threat(before, from, victim)
+                    })
+                    .collect();
+                targets.any().then_some((to, targets))
+            });
+            if check && let Some((attacker, targets)) = secondary {
+                let restricted =
+                    check_restricted_targets(after, slider, attacker, targets, deadline)?;
+                secondary = restricted.any().then_some((attacker, restricted));
+            }
+            Ok(
+                payoff_through(after, root, (slider, primary), secondary, !check, deadline)?.map(
+                    |(payoff, targets)| ProvedGeometry {
+                        payoff,
+                        arrow: [slider, target],
+                        targets,
+                    },
+                ),
+            )
+        }
+    }
+}
+
+fn capture_at_root(after: &Chess, root: Move, deadline: Instant) -> Result<Option<forks::Payoff>> {
+    forks::verify_conversion(
+        after,
+        vec![uci(root)],
+        forks::material_gain(root),
+        0,
+        false,
+        deadline,
+    )
+}
+
+fn check_prevents_recapture(board: &Chess, target: Square, slider: Square) -> bool {
+    board
+        .board()
+        .attacks_to(target, board.turn(), board.board().occupied())
+        .into_iter()
+        .any(|defender| {
+            checks_after_capture(board, defender, target).single_square() == Some(slider)
+        })
+}
+
+/// A second threat belongs to the discovery only if the opened check removes
+/// a defense. Keep the remaining checkers, and disregard moves that become
+/// physically possible only because the revealed slider's square was emptied.
+fn check_restricted_targets(
+    board: &Chess,
+    slider: Square,
+    attacker: Square,
+    targets: Bitboard,
+    deadline: Instant,
+) -> Result<Bitboard> {
+    let mut setup = board.to_setup(EnPassantMode::Always);
+    setup.board.discard_piece_at(slider);
+    setup.castling_rights.discard(slider);
+    let Ok(without_slider) = Chess::from_setup(setup, board.castles().mode()) else {
+        return Ok(Bitboard::EMPTY);
+    };
+    let mut restricted = Bitboard::EMPTY;
+    for reply in without_slider.legal_moves() {
+        deadline_check(deadline)?;
+        let Some(from) = reply.from() else { continue };
+        if reply.is_castle()
+            || reply.to() == slider
+            || attacks::between(from, reply.to()).contains(slider)
+            || board.is_legal(reply)
+        {
+            continue;
+        }
+        let victim = match reply {
+            Move::EnPassant { from, to } => Square::from_coords(to.file(), from.rank()),
+            _ => reply.to(),
+        };
+        if reply.is_capture() && victim == attacker {
+            return Ok(targets);
+        }
+        if targets.contains(from)
+            && !legal_threat(&without_slider.clone().play(reply)?, attacker, reply.to())
+        {
+            restricted.add(from);
+        }
+    }
+    Ok(restricted)
+}
+
+/// A legal reply must leave a certified win on one of this motif's targets.
+/// An opened non-check ray must contribute against at least one defense.
+fn payoff_through(
+    after: &Chess,
+    root: Move,
+    primary: (Square, Bitboard),
+    secondary: Option<(Square, Bitboard)>,
+    require_primary: bool,
+    deadline: Instant,
+) -> Result<Option<(forks::Payoff, Bitboard)>> {
+    let mut hardest: Option<forks::Payoff> = None;
+    let mut clean = true;
+    let mut relies_on_primary = false;
+    let mut won = Bitboard::EMPTY;
+    let captures = |movement: Move, (attacker, targets): (Square, Bitboard)| {
+        movement.from() == Some(attacker) && targets.contains(movement.to())
+    };
+    for reply in after.legal_moves() {
+        deadline_check(deadline)?;
+        let wins = forks::connected_payoffs(
+            after,
+            root,
+            reply,
+            |capture| {
+                captures(capture, primary)
+                    || secondary.is_some_and(|target| captures(capture, target))
+            },
+            deadline,
+        )?;
+        let secondary_wins = secondary
+            .is_some_and(|target| wins.iter().any(|(capture, _)| captures(*capture, target)));
+        for (capture, _) in &wins {
+            won.add(capture.to());
+        }
+        let Some(best) = forks::preferred_payoff(wins) else {
+            return Ok(None);
+        };
+        relies_on_primary |= !secondary_wins;
+        clean &= best.clean;
+        if hardest.as_ref().is_none_or(|previous| {
+            (best.gain, best.clean, &best.movements)
+                < (previous.gain, previous.clean, &previous.movements)
+        }) {
+            hardest = Some(best);
+        }
+    }
+    if require_primary && !relies_on_primary {
+        return Ok(None);
+    }
+    Ok(hardest.map(|mut line| {
+        line.clean = clean;
+        (line, won)
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chess::position;
+    use std::time::Duration;
+
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_secs(5)
+    }
+
+    #[test]
+    fn legal_line_tactics_win_their_connected_targets() -> Result<()> {
+        for (kind, fen, movement, final_move, arrow) in [
+            (
+                Kind::Skewer,
+                "4q3/8/8/4k3/8/8/8/R6K w - - 0 1",
+                "a1e1",
+                "e1e8",
+                ["e1", "e5"],
+            ),
+            (
+                Kind::Pin,
+                "4k3/8/8/4n3/8/8/8/R6K w - - 0 1",
+                "a1e1",
+                "e1e5",
+                ["e1", "e5"],
+            ),
+            (
+                Kind::Pin,
+                "4k3/8/4n3/8/3q4/2B5/8/4R2K w - - 0 1",
+                "c3d4",
+                "c3d4",
+                ["e1", "e6"],
+            ),
+            (
+                Kind::DiscoveredAttack,
+                "8/q7/8/8/8/3k4/N7/R1K5 w - - 0 1",
+                "a2b4",
+                "a1a7",
+                ["a1", "a7"],
+            ),
+            (
+                Kind::DiscoveredCheck,
+                "k7/4b3/8/8/1q6/8/N7/R6K w - - 0 1",
+                "a2b4",
+                "a2b4",
+                ["a1", "a8"],
+            ),
+        ] {
+            let mut board = position(fen)?;
+            let candidates = roots(&board, kind.family(), deadline())?;
+            assert!(candidates.windows(2).all(|pair| pair[0] != pair[1]));
+            let root = candidates
+                .into_iter()
+                .find(|r| r.movement == movement && r.kind == kind)
+                .unwrap_or_else(|| panic!("{} {movement} should be a candidate", kind.label()));
+            let round_trip: Root = serde_json::from_slice(&serde_json::to_vec(&root)?)?;
+            let proof = prove(&board, &round_trip, deadline())?
+                .unwrap_or_else(|| panic!("{} {movement} should win material", kind.label()));
+            assert!(proof.payoff.gain > 0);
+            assert_eq!(proof.payoff.movements.first().unwrap(), movement);
+            assert_eq!(proof.payoff.movements.last().unwrap(), final_move);
+            assert_eq!(proof.arrows, vec![arrow.map(str::to_owned)]);
+            for movement in &proof.payoff.movements {
+                let played = parse_move(&board, movement)?;
+                board = board.play(played)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn one_legal_refutation_prevents_a_payoff_and_expiry_is_a_failure() -> Result<()> {
+        let board = position("8/4q3/8/4k3/8/8/8/R6K w - - 0 1")?;
+        let root = roots(&board, Family::Skewer, deadline())?
+            .into_iter()
+            .find(|r| r.movement == "a1e1")
+            .expect("skewer geometry");
+        let mut defense = board.clone();
+        for movement in ["a1e1", "e5d6", "e1e7", "d6e7"] {
+            let movement = parse_move(&defense, movement)?;
+            defense = defense.play(movement)?;
+        }
+        assert!(defense.is_insufficient_material());
+        assert!(prove(&board, &root, deadline())?.is_none());
+        assert!(roots(&board, Family::Skewer, Instant::now()).is_err());
+        assert!(prove(&board, &root, Instant::now()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn relative_line_threats_respect_the_sliders_own_pin() -> Result<()> {
+        for (pieces, family) in [("qb6", Family::Pin), ("bq6", Family::Skewer)] {
+            let pinned = position(&format!("4r2k/8/8/8/8/{pieces}/4R3/4K3 w - - 0 1"))?;
+            assert!(parse_move(&pinned, "e2e3").is_ok());
+            assert!(
+                !roots(&pinned, family, deadline())?
+                    .iter()
+                    .any(|r| r.movement == "e2e3")
+            );
+            let unpinned = position(&format!("7k/8/8/8/8/{pieces}/4R3/4K3 w - - 0 1"))?;
+            assert!(
+                roots(&unpinned, family, deadline())?
+                    .iter()
+                    .any(|r| r.movement == "e2e3")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_requires_a_vacated_ray_and_identifies_the_stationary_checker() -> Result<()> {
+        let unpinned = position("4r2k/8/8/1q6/8/8/4B3/4K3 w - - 0 1")?;
+        assert!(parse_move(&unpinned, "e1d1").is_ok());
+        assert!(
+            !roots(&unpinned, Family::Discovery, deadline())?
+                .iter()
+                .any(|r| r.movement == "e1d1")
+        );
+        let direct = position("4q3/8/8/4k3/8/8/8/R6K w - - 0 1")?;
+        assert!(
+            !roots(&direct, Family::Discovery, deadline())?
+                .iter()
+                .any(|r| r.movement == "a1e1")
+        );
+
+        let double = position("k7/8/8/8/8/8/B7/R6K w - - 0 1")?;
+        let movement = parse_move(&double, "a2d5")?;
+        assert_eq!(double.clone().play(movement)?.checkers().count(), 2);
+        assert!(
+            roots(&double, Family::Discovery, deadline())?
+                .iter()
+                .any(|r| r.movement == "a2d5" && r.kind == Kind::DiscoveredCheck)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn simpler_legal_captures_address_the_proved_target() -> Result<()> {
+        let board = position("1Q6/q7/8/8/8/3k4/N7/R1K5 w - - 0 1")?;
+        let root = Root {
+            movement: "a2b4".to_owned(),
+            kind: Kind::DiscoveredAttack,
+        };
+        let proof = prove(&board, &root, deadline())?.expect("the discovered attack can win a7");
+        assert_eq!(proof.direct_captures, ["b8a7"]);
+        Ok(())
+    }
+
+    #[test]
+    fn discovered_check_must_affect_the_defense_of_the_movers_target() -> Result<()> {
+        let root = Root {
+            movement: "a2b4".to_owned(),
+            kind: Kind::DiscoveredCheck,
+        };
+        let defended = position("k7/8/8/3n4/8/8/N7/R6K w - - 0 1")?;
+        let proof =
+            prove(&defended, &root, deadline())?.expect("the discovered check prevents Nxb4");
+        assert_eq!(proof.payoff.movements.last().unwrap(), "b4d5");
+
+        let already_pinned = position("k7/8/8/3r4/8/8/N5B1/R6K w - - 0 1")?;
+        assert!(roots(&already_pinned, Family::Discovery, deadline())?.contains(&root));
+        assert!(prove(&already_pinned, &root, deadline())?.is_none());
+        Ok(())
+    }
+}

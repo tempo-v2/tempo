@@ -5,7 +5,7 @@ use crate::{
     game_pipeline,
     games::{self, ArchiveGame},
     job_store::{self, FeedbackCursor},
-    scanner::TacticProgram,
+    scanner::Detector,
 };
 use anyhow::Result;
 use rusqlite::Connection;
@@ -81,17 +81,14 @@ impl JobReads {
         games::archive_ordinal(&self.0, id)
     }
 
-    pub fn capture_plan(
+    pub(super) fn tactic_plan(
         &self,
         game: &str,
-        capture: TacticProgram,
+        detector: Detector,
+        version: i64,
         deadline: Instant,
     ) -> Result<Vec<u8>> {
-        game_pipeline::prepare_capture(&self.0, game, capture, deadline)
-    }
-
-    pub(crate) fn mate_plan(&self, game: &str, deadline: Instant) -> Result<Vec<u8>> {
-        game_pipeline::prepare_mates(&self.0, game, deadline)
+        game_pipeline::prepare_tactics(&self.0, game, detector, version, deadline)
     }
 
     pub fn feedback_cursor(&self, job: i64) -> Result<Option<FeedbackCursor>> {

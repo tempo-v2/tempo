@@ -69,7 +69,7 @@ pub(crate) fn admit_output(db: &Connection, job: i64, kind: &str) -> Result<bool
 pub(crate) fn output_available(db: &Connection, kind: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM game_output_lease INDEXED BY game_output_fresh_slot
-                           WHERE kind=?1 AND grandfathered=0
+                           WHERE kind=?1 AND grandfathered=0 AND parked_detector IS NULL
                            LIMIT 1 OFFSET CASE ?1 WHEN 'comparison' THEN 3 ELSE 0 END)",
         [kind], |row| row.get(0),
     )?)
@@ -86,15 +86,59 @@ pub(crate) fn output_held(db: &Connection, job: i64) -> Result<bool> {
 pub(crate) fn release_empty_output(
     tx: &Transaction<'_>,
     job: i64,
-    fresh_provider_or_comparison_only: bool,
+    failed: bool,
 ) -> Result<()> {
     tx.execute(
         "DELETE FROM game_output_lease WHERE job=?1
            AND NOT EXISTS (SELECT 1 FROM game_payload WHERE output_job=?1)
-           AND (NOT ?2 OR (grandfathered=0 AND kind IN ('provider','comparison')))",
-        params![job, fresh_provider_or_comparison_only],
+           AND (NOT ?2 OR (grandfathered=0 AND kind IN ('provider','comparison','detector')))",
+        params![job, failed],
     )?;
     Ok(())
+}
+
+pub(crate) fn fresh_detector_owner(db: &Connection) -> Result<Option<i64>> {
+    Ok(db.query_row(
+        "SELECT job FROM game_output_lease INDEXED BY game_output_fresh_slot
+         WHERE kind='detector' AND grandfathered=0 AND parked_detector IS NULL LIMIT 1",
+        [],
+        |row| row.get(0),
+    ).optional()?)
+}
+
+pub(crate) fn detector_recovery_available(db: &Connection, detector: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT parked_files<6 AND NOT EXISTS(
+            SELECT 1 FROM game_output_lease INDEXED BY game_output_parked_detector
+            WHERE parked_detector=?1
+         ) FROM game_payload_quota WHERE singleton=1",
+        [detector],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn park_complete_detector_output(
+    tx: &Transaction<'_>,
+    job: i64,
+    detector: &str,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE game_output_lease SET parked_detector=?2
+         WHERE job=?1 AND kind='detector' AND grandfathered=0 AND parked_detector IS NULL
+           AND EXISTS(SELECT 1 FROM game_payload WHERE output_job=?1
+                      AND state IN (0,1) AND size=written AND size>0)",
+        params![job,detector],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn output_parked(db: &Connection, job: i64) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_output_lease WHERE job=?1 AND parked_detector IS NOT NULL)",
+        [job],
+        |row| row.get(0),
+    )?)
 }
 
 pub(crate) enum OutputProposal {
