@@ -561,7 +561,12 @@ pub(crate) fn parse_before(
         None if legacy => anyhow::bail!("Enter a puzzle name."),
         None => default_name,
     };
-    let solver_branches = if matches!(format, Format::LichessPgn) {
+    // Only an older command that selected the Lichess format explicitly can
+    // retain its main-line-only convention. Source links remain provenance.
+    let solver_branches = if matches!(input.format, Some(Format::LichessPgn))
+        && input.first_move_is_setup.is_none()
+        && input.setup_default.is_none()
+    {
         &[][..]
     } else {
         &puzzle.variations

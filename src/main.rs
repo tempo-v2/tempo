@@ -5199,7 +5199,8 @@ mod preview_tests {
                 let request: wire::EngineRequest = serde_json::from_str(&input).unwrap();
                 count.fetch_add(1, Ordering::SeqCst);
                 use wire::QuickRootsReply::*;
-                let reply = |fen: &str| match mode.load(Ordering::SeqCst) {
+                let behavior = mode.load(Ordering::SeqCst);
+                let reply = |fen: &str| match behavior {
                     1 => Busy {},
                     2 => TimedOut {},
                     3 => Incomplete {},
@@ -5209,12 +5210,12 @@ mod preview_tests {
                         let lines = chess::legal(&board)
                             .into_iter()
                             .map(|first_move| {
-                                let white = if first_move == "h7h5" {
-                                    850
-                                } else if first_move == "e8d8" && fen.contains("R3") {
-                                    500
-                                } else {
-                                    0
+                                let white = match (behavior, first_move.as_str()) {
+                                    (7, "d2d4") => -400,
+                                    (7 | 8, "e7e5") => 400,
+                                    (_, "h7h5") => 850,
+                                    (_, "e8d8") if fen.contains("R3") => 500,
+                                    _ => 0,
                                 };
                                 wire::Root {
                                     first_move,
@@ -5279,6 +5280,109 @@ mod preview_tests {
             } => Authorization::Deny,
             _ => Authorization::Allow,
         }
+    }
+
+    #[tokio::test]
+    async fn authored_capture_checks_all_solver_variations_independently_of_source_links() -> Result<()> {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        async fn submit<S>(mut router: S, command: Value) -> Result<(StatusCode, Value)>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            let request = Request::builder()
+                .method("POST")
+                .uri("/api/tactics/capture")
+                .header("host", "127.0.0.1:0")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(serde_json::to_vec(&command)?))?;
+            let response = router.call(request).await?;
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024).await?;
+            Ok((status, serde_json::from_slice(&bytes)?))
+        }
+
+        let _preview = TACTIC_PREVIEW_TEST.lock().await;
+        let directory = tempfile::Builder::new().prefix("tpi").tempdir_in("/tmp")?;
+        let database = directory.path().join("fixture.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let (owner, behavior, calls, engine) = fixture_engine(&database).await?;
+        let app = Arc::new(
+            Runtime::new(database.clone(), writer::Writer::start(db, None)?, None)
+                .with_test_engine(owner),
+        );
+        let router = router(Path::new("."), 0, app);
+        let command = |serial: usize, input| json!({
+            "dataset":dataset,
+            "request":format!("00000000-0000-4000-8000-{serial:012}"),
+            "input":input,
+        });
+        let read = Database::read(&database)?;
+        let version = || read.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
+        let before = version()?;
+
+        const PGN: &str = "1. e4 (1. d4) e5 2. Nf3 *";
+        const CHAPTER: &str = "https://lichess.org/study/iu5BCtnV/Es7tMPbS";
+        let mut serial = 0;
+        // Both modes prefer e4 for White and defeat the black setup proposal.
+        // Only the authored d4 variation's score differs.
+        for mode in [7, 8] {
+            behavior.store(mode, SeqCst);
+            for (pgn, format) in [
+                (PGN.to_owned(), None),
+                (format!("[Link \"{CHAPTER}\"]\n\n{PGN}"), None),
+                (format!("[ChapterURL \"{CHAPTER}\"]\n\n{PGN}"), Some("lichess_pgn")),
+            ] {
+                for (field, policy) in [
+                    ("first_move_is_setup", json!(false)),
+                    ("setup_default", json!("main_line_parity")),
+                ] {
+                    let mut input = json!({"pgn":pgn,"format":format});
+                    input[field] = policy;
+                    serial += 1;
+                    let (status, reply) = submit(router.clone(), command(serial, input)).await?;
+                    if mode == 7 {
+                        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field} {pgn}: {reply}");
+                        assert_eq!(reply["code"], "capture_inconclusive");
+                    } else {
+                        assert_eq!(status, StatusCode::OK, "{field} {pgn}: {reply}");
+                        let answers: String = read.query_row(
+                            "SELECT answers FROM cards WHERE id=?1",
+                            [reply["id"].as_str().unwrap()],
+                            |row| row.get(0),
+                        )?;
+                        assert_eq!(serde_json::from_str::<Value>(&answers)?, json!(["d2d4", "e2e4"]));
+                    }
+                }
+            }
+            if mode == 7 {
+                assert_eq!(version()?, before, "rejected commands must publish nothing");
+            }
+        }
+        assert_eq!(calls.load(SeqCst), serial);
+
+        // An older explicit format selects the start when both frames are near-best.
+        // Explicitly choosing the old Lichess convention also retains its main-line-only route.
+        behavior.store(0, SeqCst);
+        for (format, first_move) in [("lichess_pgn", "c2c4"), ("chess_com_puzzle", "e7e5")] {
+            serial += 1;
+            let input = json!({
+                "pgn":format!("[Link \"{CHAPTER}\"]\n\n1. c4 (1. d4) e5 2. Nc3 *"),
+                "format":format,
+            });
+            let (status, older) = submit(router.clone(), command(serial, input)).await?;
+            assert_eq!(status, StatusCode::OK, "{format}: {older}");
+            assert_eq!(older["puzzle"]["route"]["moves"][0], first_move);
+            let answers: String = read.query_row(
+                "SELECT answers FROM cards WHERE id=?1",
+                [older["id"].as_str().unwrap()],
+                |row| row.get(0),
+            )?;
+            assert_eq!(serde_json::from_str::<Value>(&answers)?, json!([first_move]));
+        }
+        engine.abort();
+        Ok(())
     }
 
     #[tokio::test]
