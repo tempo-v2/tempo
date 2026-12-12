@@ -474,14 +474,28 @@ fn resumable_selection(db: &Connection, now: i64) -> Result<Option<Selected>> {
     if lease.kind != "opening" || lease.opening_pass.is_some() {
         return Ok(Some(lease));
     }
-    finish(db, lease.work, false, now)?;
-    db.execute("DELETE FROM queue_opening_pass WHERE singleton=1 AND work=?1", [lease.work])?;
+    recover_opening_lease(db, lease.work, now)?;
+    Err(RecoveredQueueSelection.into())
+}
+
+/// Retire the still-issued opening lease after the application has rolled back
+/// the failed Study issuance. A lease created inside the rollback is absent.
+pub(crate) fn recover_opening_lease(db: &Connection, work: i64, now: i64) -> Result<bool> {
+    let issued = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_issued WHERE work=?1 AND kind='opening')",
+        [work], |row| row.get::<_, bool>(0),
+    )?;
+    if !issued {
+        return Ok(false);
+    }
+    finish(db, work, false, now)?;
+    db.execute("DELETE FROM queue_opening_pass WHERE singleton=1 AND work=?1", [work])?;
     db.execute(
         "UPDATE study_order_state SET revision=revision+1
          WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
         [],
     )?;
-    Err(RecoveredQueueSelection.into())
+    Ok(true)
 }
 
 pub(crate) use daily_store::order::DeferredHead;

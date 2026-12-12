@@ -286,8 +286,28 @@ fn prepared_next_needs_neither_route_membership_nor_per_ply_catalog_reads() -> R
             AuthAction::Read { .. } if context.accessor == Some("active_opening_position") => {
                 Authorization::Deny
             }
+            AuthAction::Read {
+                table_name: "openings" | "opening_catalog_line" | "opening_catalog_head"
+                    | "opening_catalog_reply",
+                ..
+            } if context.accessor.is_none() => Authorization::Deny,
+            AuthAction::Read { table_name: "cards", column_name: "answers" }
+                if context.accessor.is_none() => Authorization::Deny,
+            AuthAction::Read { table_name: "learning", column_name } if column_name != "card_id" => {
+                Authorization::Deny
+            }
             _ => Authorization::Allow,
         }));
+    // Prove the guard also catches a direct replacement for the retired
+    // per-position Catalog lookup.
+    let direct = fixture.db.query_row(
+        "SELECT c.answers FROM opening_catalog_reply m JOIN cards c ON c.id=m.card
+         WHERE m.position=(SELECT position_id FROM cards WHERE id=?1)",
+        [&fixture.c3],
+        |row| row.get::<_, String>(0),
+    );
+    assert!(matches!(direct, Err(error)
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::AuthorizationForStatementDenied)));
     let issued = fixture.next();
     fixture
         .db
@@ -549,5 +569,50 @@ fn malformed_retained_queue_pass_preserves_the_active_study_receipt() -> Result<
     assert_eq!(ended["view"]["opening"]["phase"], "changed");
     assert_eq!(fixture.charged()?, 0);
     assert_eq!(fixture.play(&c3, "scheduled", "c2c3")?, receipt);
+    Ok(())
+}
+
+#[test]
+fn stale_queue_only_opening_lease_recovers_the_exact_work() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    let tx = fixture.db.transaction()?;
+    let lease = queue_store::select(&tx, fixture.now)?.context("Queue-only opening lease")?;
+    assert_eq!(lease.card, fixture.c3);
+    assert_eq!(lease.opening_pass.as_ref().unwrap().targets.len(), 2);
+    let availability: i64 = tx.query_row(
+        "SELECT availability FROM queue_issued WHERE work=?1",
+        [lease.work],
+        |row| row.get(0),
+    )?;
+    tx.commit()?;
+    let head = daily_store::order::head(&fixture.db, &fixture.day)?
+        .context("later prepared member")?;
+    assert_eq!(head.card, fixture.b4);
+    fixture.db.execute(
+        "UPDATE queue_opening_pass SET plan=json_set(plan,'$.version','old-route-version')
+         WHERE work=?1",
+        [lease.work],
+    )?;
+
+    assert!(matches!(fixture.next(), Err(error) if error.is::<Preparing>()));
+    let pending: (i64, i64) = fixture.db.query_row(
+        "SELECT availability,available_after FROM queue_pending WHERE card_id=?1",
+        [&fixture.c3],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(pending, (availability, 2));
+    let (attempts, leases, passes, selected): (i64, i64, i64, i64) = fixture.db.query_row(
+        "SELECT (SELECT count(*) FROM attempts),(SELECT count(*) FROM queue_issued),
+            (SELECT count(*) FROM queue_opening_pass),(SELECT selected FROM queue_state)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    assert_eq!((attempts, leases, passes, selected), (0, 0, 0, 1));
+    assert_eq!(fixture.charged()?, 0);
+    let writes = fixture.db.total_changes();
+    assert!(matches!(fixture.next(), Err(error) if error.is::<Preparing>()));
+    assert_eq!(fixture.db.total_changes(), writes);
+    daily_store::order::prepare_test(&mut fixture.db, fixture.now)?;
+    assert_eq!(fixture.next()?["kind"], "tactic");
     Ok(())
 }

@@ -359,7 +359,12 @@ pub(super) async fn alternate_routes<'a>(
             db, card, &content.repertoire, &content.color, None, "",
             probes.min(8), remaining,
         )?;
-        probes -= page.routes.len();
+        // A row rejected at the byte limit was still fetched within this
+        // page's SQL LIMIT. Stop rather than probing the remaining cards.
+        probes -= page.routes.len() + usize::from(page.budget_exhausted);
+        if page.budget_exhausted {
+            break;
+        }
         for row in page.routes {
             if Instant::now() >= deadline {
                 return Ok(routes);
@@ -539,6 +544,87 @@ mod tests {
     use anyhow::Context;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use serde_json::json;
+    use std::{cell::Cell, time::Duration};
+
+    #[test]
+    fn alternate_routes_stop_after_first_unadmitted_probe() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db = crate::db::Database::init(&directory.path().join("alternate-budget.sqlite3"))?;
+        let route = chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main;
+        let repertoire = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Two witnessed moves".into(),
+                color: "white".into(),
+                route: route.clone(),
+                start_at: 0,
+            },
+            None,
+        )?;
+        let (line, raw): (String, String) = db.query_row(
+            "SELECT id,route FROM active_opening_routes WHERE repertoire_id=?1",
+            [&repertoire],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let prepared = study_content::prepare_test(&db, &repertoire, "white", &route)?;
+        let content = RouteContent {
+            line,
+            version: chess::id(&[&raw]),
+            route,
+            start_at: 0,
+            repertoire,
+            color: "white".into(),
+            prepared,
+        };
+        let witnesses: HashMap<_, _> = content
+            .prepared
+            .authored_occurrences()
+            .map(|(ply, card)| {
+                (
+                    card.to_owned(),
+                    Witness {
+                        member: Member {
+                            ply,
+                            card: card.to_owned(),
+                            schedule: 0,
+                            availability: 0,
+                            pending_after: None,
+                            pending_accepted_at: None,
+                            obligation: None,
+                            introduction: false,
+                            review_slot: true,
+                            game: None,
+                        },
+                        content: content.clone(),
+                        focus: None,
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(witnesses.len(), 2);
+        let addressed = Cell::new(0);
+        let cards = witnesses
+            .keys()
+            .map(String::as_str)
+            .inspect(|_| addressed.set(addressed.get() + 1));
+        let mut remaining = 0;
+        let quantum = super::super::Quantum::default();
+        let alternates = crate::daily_plan::complete_inline(alternate_routes(
+            &db,
+            cards,
+            &witnesses,
+            &mut remaining,
+            Instant::now() + Duration::from_secs(3),
+            &quantum,
+        ))?;
+        assert!(alternates.is_empty());
+        assert_eq!(
+            addressed.get(),
+            1,
+            "the first budget failure must stop further probes"
+        );
+        Ok(())
+    }
 
     #[test]
     fn ready_group_keeps_late_anchor_on_shortest_prefix() -> Result<()> {

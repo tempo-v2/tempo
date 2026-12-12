@@ -380,6 +380,10 @@ fn next_with_source(
                             singleton = Some(target.card);
                             continue;
                         }
+                        if queue_store::recover_opening_lease(&tx, target.work, now)? {
+                            tx.commit()?;
+                            return Err(Preparing.into());
+                        }
                         match queue_store::defer_opening_head(&tx, &target.card, now)? {
                             queue_store::DeferredHead::RetrySelection => continue,
                             queue_store::DeferredHead::Preparing => {
