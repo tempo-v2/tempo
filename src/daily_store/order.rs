@@ -1000,14 +1000,13 @@ impl Input {
         };
         quantum.limit_sql(db, grouping, stop);
         let (entries, complete, failed) =
-            self.build_prepared(db, witnesses, &alternates, grouping, quantum).await;
+            self.build_prepared(witnesses, &alternates, grouping, quantum).await;
         quantum.limit_sql(db, deadline, stop);
         (entries, complete, unavailable || failed)
     }
 
     async fn build_prepared(
         &mut self,
-        db: &Connection,
         mut witnesses: HashMap<String, opening_pass::Witness>,
         alternates: &[opening_pass::RouteContent],
         grouping: Instant,
@@ -1052,7 +1051,7 @@ impl Input {
                         .map(|candidate| candidate.card.as_str())
                         .chain(std::iter::once(entry.card.as_str())).collect();
                     if let Ok(Some(group)) = opening_pass::connect(
-                        db, &entry.card, &ready, &witnesses, alternates, limit, grouping, quantum,
+                        &entry.card, &ready, &witnesses, alternates, limit, grouping, quantum,
                     ).await
                         && let Some(rows) = self.take_group(group, &entry, &witnesses, before, selected)
                     {
@@ -1433,7 +1432,8 @@ pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
     // exercise before restoring the previous table shape for migration.
     match db.prepare("SELECT opening_prepared FROM study_order_entry LIMIT 0") {
         Ok(_) => {}
-        Err(rusqlite::Error::SqliteFailure(_, Some(message)))
+        Err(rusqlite::Error::SqlInputError { msg: message, .. }
+            | rusqlite::Error::SqliteFailure(_, Some(message)))
             if message.starts_with("no such column: opening_prepared") =>
         {
             crate::db::install_prepared_opening_content(db)?;

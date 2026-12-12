@@ -224,7 +224,25 @@ fn prepared_pass_connects_due_and_new_before_the_intervening_tactic() -> Result<
 #[test]
 fn transposed_saved_continuation_keeps_the_ordinary_queue_order() -> Result<()> {
     // A due b4 is ready in both cases. Only the exact prefix can join the pass.
-    let exact = Italian::new(false, true)?;
+    let mut exact = Italian::new(false, true)?;
+    exact.db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+    exact.db.flush_prepared_statement_cache();
+    let prefix_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = prefix_reads.clone();
+    exact.db.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+        AuthAction::Read {
+            table_name: "opening_catalog_line",
+            column_name: "drill_path" | "drill_root",
+        } => {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Authorization::Deny
+        }
+        _ => Authorization::Allow,
+    }));
+    let prepared = daily_store::order::prepare_test(&mut exact.db, exact.now);
+    exact.db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+    prepared?;
+    assert_eq!(prefix_reads.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert_eq!(
         exact.order()?,
         [
@@ -374,5 +392,162 @@ fn schema_88_opening_pass_migrates_with_its_active_run_and_receipt() -> Result<(
     assert_eq!(b4["opening"]["run"], run);
     assert_eq!(b4["opening"]["guide"], "b2b4");
     assert_eq!(fixture.charged()?, 1);
+    Ok(())
+}
+
+#[test]
+fn malformed_prepared_opening_recovers_without_charging_unissued_work() -> Result<()> {
+    for valid_singleton in [true, false] {
+        let mut fixture = Italian::new(false, false)?;
+        let poisoned = fixture.db.execute(
+            "UPDATE study_order_entry SET opening_prepared='{}',
+                opening_singleton=CASE WHEN ?1 THEN opening_singleton ELSE '{}' END
+             WHERE (generation,ordinal)=(SELECT head,cursor FROM study_order_state)
+                AND opening_singleton IS NOT NULL",
+            [valid_singleton],
+        )?;
+        assert_eq!(poisoned, 1);
+        if valid_singleton {
+            let opening = fixture.next()?;
+            assert_eq!(opening["opening"]["prompts"], 4);
+        } else {
+            assert!(matches!(fixture.next(), Err(error) if error.is::<Preparing>()));
+            let (fenced, cursor, leases): (bool, i64, i64) = fixture.db.query_row(
+                "SELECT basis IS NULL,cursor,(SELECT count(*) FROM queue_issued) FROM study_order_state",
+                [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            assert_eq!((fenced, cursor, leases), (true, 0, 0));
+            let writes = fixture.db.total_changes();
+            assert!(matches!(fixture.next(), Err(error) if error.is::<Preparing>()));
+            assert_eq!(fixture.db.total_changes(), writes);
+            assert_eq!(fixture.charged()?, 0);
+            daily_store::order::prepare_test(&mut fixture.db, fixture.now)?;
+            assert_eq!(fixture.next()?["opening"]["prompts"], 6);
+        }
+        assert_eq!(fixture.charged()?, 0);
+        let (count, card): (i64, String) = fixture.db.query_row(
+            "SELECT count(*),min(card_id) FROM queue_issued",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!((count, card), (1, fixture.c3));
+    }
+    Ok(())
+}
+
+#[test]
+fn malformed_prepared_game_offer_yields_to_the_ordinary_tactic() -> Result<()> {
+    use crate::{
+        daily_store::{game_openings, order},
+        opening_catalog,
+    };
+
+    let mut fixture = Italian::new(false, false)?;
+    fixture
+        .db
+        .execute("UPDATE queue_state SET last_kind='opening'", [])?;
+    fixture
+        .db
+        .execute("UPDATE study_order_state SET basis=NULL", [])?;
+    order::prepare_test(&mut fixture.db, fixture.now)?;
+    let ordinary = order::head(&fixture.db, &fixture.day)?.context("ordinary tactic head")?;
+    assert_eq!(ordinary.card, "tactic");
+
+    let (line, route): (String, String) = fixture.db.query_row(
+        "SELECT o.id,o.route FROM opening_reply_line r JOIN active_opening_routes o ON o.id=r.line
+         WHERE r.card=?1",
+        [&fixture.ng5],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let route: chess::Route = serde_json::from_str(&route)?;
+    let goal = opening_catalog::MissRoute {
+        line,
+        root: chess::position_id(&chess::board_at(&route, 0)?),
+        moves: route.moves,
+    };
+    let epoch =
+        opening_catalog::reply_epoch(&fixture.db, &fixture.ng5)?.context("game reply epoch")?;
+    let (goal, created) = game_openings::accept(&fixture.db, &fixture.ng5, epoch, &goal)?;
+    assert!(created);
+    game_openings::prepare_test(&mut fixture.db, fixture.now)?;
+    let game = order::head(&fixture.db, &fixture.day)?.context("Game opening head")?;
+    assert_eq!(
+        (game.generation, game.ordinal),
+        (ordinary.generation, order::GAME_ORDINAL)
+    );
+    fixture.db.execute(
+        "UPDATE study_order_entry SET opening_prepared='{}' WHERE (generation,ordinal)=(?1,?2)",
+        (game.generation, game.ordinal),
+    )?;
+
+    let tactic = fixture.next()?;
+    assert_eq!(tactic["kind"], "tactic");
+    assert_eq!(
+        study_store::test_attempt_card(&fixture.db, tactic["attempt"].as_i64().unwrap())?,
+        "tactic"
+    );
+    let (attempts, game_offer, game_lease, goal_retained): (i64, bool, bool, bool) =
+        fixture.db.query_row(
+            "SELECT (SELECT count(*) FROM attempts),
+            EXISTS(SELECT 1 FROM study_order_entry WHERE (generation,ordinal)=(?1,?2)),
+            EXISTS(SELECT 1 FROM opening_game_lease),
+            EXISTS(SELECT 1 FROM opening_game_goals WHERE id=?3)",
+            (game.generation, game.ordinal, goal),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    assert_eq!(
+        (attempts, game_offer, game_lease, goal_retained),
+        (1, false, false, true)
+    );
+    assert_eq!(fixture.charged()?, 0);
+    Ok(())
+}
+
+#[test]
+fn malformed_queue_only_opening_lease_returns_to_pending() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    let tx = fixture.db.transaction()?;
+    let lease = queue_store::select(&tx, fixture.now)?.context("Queue-only opening lease")?;
+    assert_eq!(lease.card, fixture.c3);
+    tx.commit()?;
+    fixture.db.execute(
+        "UPDATE queue_opening_pass SET opening_prepared='{}' WHERE work=?1",
+        [lease.work],
+    )?;
+    assert!(matches!(fixture.next(), Err(error) if error.is::<Preparing>()));
+    let (pending, attempts, leases, selected): (bool, i64, i64, i64) = fixture.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_pending WHERE card_id=?1),
+            (SELECT count(*) FROM attempts),(SELECT count(*) FROM queue_issued),
+            (SELECT selected FROM queue_state)",
+        [&fixture.c3],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )?;
+    assert_eq!((pending, attempts, leases, selected), (true, 0, 0, 1));
+    assert_eq!(fixture.charged()?, 0);
+    Ok(())
+}
+
+#[test]
+fn malformed_retained_queue_pass_preserves_the_active_study_receipt() -> Result<()> {
+    let mut fixture = Italian::new(false, false)?;
+    let first = fixture.next()?;
+    let c3 = fixture.reach_c3(first)?;
+    let receipt = fixture.play(&c3, "scheduled", "c2c3")?;
+    let retained = fixture.next()?;
+    fixture.db.execute(
+        "UPDATE queue_opening_pass SET plan='{}',opening_prepared='{}' WHERE singleton=1",
+        [],
+    )?;
+    let writes = fixture.db.total_changes();
+    assert_eq!(fixture.next()?, retained);
+    assert_eq!(fixture.play(&c3, "scheduled", "c2c3")?, receipt);
+    assert_eq!(fixture.db.total_changes(), writes);
+
+    let d4 = fixture.command(&receipt["view"], json!({"kind":"advance"}))?["view"].clone();
+    let d4_receipt = fixture.play(&d4, "recall", "d2d4")?;
+    let ended = fixture.command(&d4_receipt["view"], json!({"kind":"advance"}))?;
+    assert_eq!(ended["view"]["opening"]["phase"], "changed");
+    assert_eq!(fixture.charged()?, 0);
+    assert_eq!(fixture.play(&c3, "scheduled", "c2c3")?, receipt);
     Ok(())
 }

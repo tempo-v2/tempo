@@ -76,6 +76,13 @@ pub(super) struct RouteContent {
     prepared: study_content::Prepared,
 }
 
+impl RouteContent {
+    fn occurrence(&self, ply: usize) -> (&str, &str, &str) {
+        let step = self.prepared.step(ply).expect("prepared route occurrence");
+        (&self.route.fen, &step.prefix, &step.movement)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Witness {
     pub(super) member: Member,
@@ -394,7 +401,6 @@ pub(super) async fn alternate_routes<'a>(
 }
 
 pub(super) async fn connect(
-    db: &Connection,
     anchor: &str,
     ready: &HashSet<&str>,
     witnesses: &HashMap<String, Witness>,
@@ -403,6 +409,7 @@ pub(super) async fn connect(
     deadline: Instant,
     quantum: &super::Quantum,
 ) -> Result<Option<Payload>> {
+    debug_assert!(limit > 1);
     let anchor_witness = &witnesses[anchor];
     let scope = &anchor_witness.content;
     let mut best: Option<(&RouteContent, Vec<Member>)> = None;
@@ -416,6 +423,32 @@ pub(super) async fn connect(
     });
     candidates.dedup_by(|a, b| a.line == b.line && a.version == b.version
         && a.route.moves.len() == b.route.moves.len());
+
+    // The singleton capture already proved authorship for its chosen
+    // occurrence. For other prelude moves, use only a bounded captured route
+    // that authors the same reply at the same exact root and move prefix.
+    let mut authored = HashSet::new();
+    if candidates.iter().any(|route| route.start_at > 0) {
+        for &card in ready {
+            let witness = &witnesses[card];
+            let content = &witness.content;
+            if content.repertoire == scope.repertoire && content.color == scope.color {
+                authored.insert((content.occurrence(witness.member.ply), card));
+            }
+        }
+        for &route in &candidates {
+            quantum.checkpoint().await;
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            for (ply, card) in route.prepared.authored_occurrences() {
+                if ply >= route.start_at && ready.contains(card) {
+                    authored.insert((route.occurrence(ply), card));
+                }
+            }
+        }
+    }
+
     for route in candidates {
         quantum.checkpoint().await;
         if Instant::now() >= deadline {
@@ -431,9 +464,7 @@ pub(super) async fn connect(
             if Instant::now() >= deadline {
                 return Ok(None);
             }
-            if ply < route.start_at && !crate::catalog::published_authorizes_prefix(
-                db, &route.repertoire, &route.color, &route.route.fen, &route.route.moves[..=ply],
-            ).unwrap_or(false) {
+            if ply < route.start_at && !authored.contains(&(route.occurrence(ply), card)) {
                 continue;
             }
             let mut member = witnesses[card].member.clone();
@@ -441,14 +472,17 @@ pub(super) async fn connect(
             seen.insert(card);
             members.push(member);
         }
-        let Some(anchor_ply) = members.iter().find(|member| member.card == anchor).map(|member| member.ply)
+        let Some(anchor_index) = members.iter().position(|member| member.card == anchor)
         else { continue };
         if members.len() < 2 {
             continue;
         }
-        members.sort_unstable_by_key(|member| (member.ply.abs_diff(anchor_ply), member.ply));
+        // Members already follow authored order. Keep the earliest ones and,
+        // if required, use the final slot for the anchor beyond that prefix.
+        if anchor_index >= limit {
+            members.swap(limit - 1, anchor_index);
+        }
         members.truncate(limit);
-        members.sort_unstable_by_key(|member| member.ply);
         let last = members.last().expect("nonempty group").ply;
         if best.as_ref().is_none_or(|(other, assigned)| {
             (std::cmp::Reverse(members.len()), last, &route.line)
@@ -505,6 +539,53 @@ mod tests {
     use anyhow::Context;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use serde_json::json;
+
+    #[test]
+    fn ready_group_keeps_late_anchor_on_shortest_prefix() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("shortest-prefix.sqlite3"))?;
+        crate::catalog::save_opening(
+            &db,
+            &crate::catalog::OpeningInput {
+                name: "Italian".into(),
+                color: "white".into(),
+                route: chess::parse_gap_pgn(
+                    "1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 Nf6 5. d4 exd4 6. b4 *",
+                )?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        let now = chrono::Utc::now().timestamp();
+        db.execute(
+            "INSERT INTO learning
+             SELECT id,5,3,?1,CASE WHEN answers=json_array('c2c3') THEN ?2 ELSE ?1 END
+             FROM active_cards WHERE kind='opening'",
+            (now - 172_800, now + 172_800),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let day = daily_store::day_at(now)?;
+        db.execute("UPDATE daily_due SET ordinal=ordinal+100 WHERE kind='opening'", [])?;
+        assert_eq!(db.execute(
+            "UPDATE daily_due SET ordinal=0
+             WHERE day=?1 AND generation=(SELECT due_head FROM daily_day WHERE day=?1)
+               AND card_id=(SELECT id FROM active_cards WHERE answers=json_array('d2d4'))",
+            [&day],
+        )?, 1);
+        db.execute("UPDATE study_order_state SET basis=NULL", [])?;
+        daily_store::order::prepare_test(&mut db, now)?;
+
+        let entry = daily_store::order::head(&db, &day)?.context("ready anchor pass")?;
+        let pass: Pass = serde_json::from_str(entry.opening_pass.as_deref().context("opening pass")?)?;
+        let plies: Vec<_> = pass.members.iter().map(|member| member.ply).collect();
+        assert_eq!(plies, [0, 2, 4, 8]);
+        assert_eq!(pass.route.moves.len(), 9);
+        let issued = review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?
+            .context("issued shortest pass")?;
+        assert_eq!(serde_json::to_value(issued)?["opening"]["prompts"], 5);
+        Ok(())
+    }
 
     #[test]
     fn planner_prerequisites_are_metered_and_recover_on_the_same_slot() -> Result<()> {
