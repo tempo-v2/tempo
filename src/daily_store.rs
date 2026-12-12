@@ -16,7 +16,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Days, Local, NaiveDate, Utc};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, hooks::Action, params};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -2775,13 +2775,20 @@ fn finish_stopping_lane(lane: Lane, error: anyhow::Error) -> Result<()> {
     }
 }
 
+fn correction_basis_may_have_changed(action: Action, schema: &str, table: &str) -> bool {
+    schema == "main" && matches!(
+        (action, table),
+        (Action::SQLITE_INSERT, "opening_priority") | (Action::SQLITE_UPDATE, "daily_clock")
+    )
+}
+
 pub fn run(
     path: &Path,
     writer: Writer,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     type Work<'a> = Pin<Box<dyn Future<Output = Result<bool>> + 'a>>;
-    writer.register_study_preparation();
+    writer.register_study_preparation(correction_basis_may_have_changed);
     let preparation = Preparation::Required(&writer, &shutdown);
     let priority = RefCell::new(None);
     let old_day_after = RefCell::new(None);
@@ -2823,7 +2830,7 @@ pub fn run(
                 let started_at = Instant::now();
                 let due = if matches!(lane, Lane::OpeningCorrectionCount) {
                     started_at >= correction_backoff
-                        && (writer.take_correction_wake() || started_at >= *retry)
+                        && (writer.take_preparation_change() || started_at >= *retry)
                 } else {
                     started_at >= *retry
                 };

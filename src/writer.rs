@@ -1,10 +1,10 @@
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior, hooks::Action};
 use std::{
     collections::VecDeque,
     fs::File,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
@@ -200,11 +200,13 @@ impl Drop for WriterCompletion {
     }
 }
 
+type PreparationChange = fn(Action, &str, &str) -> bool;
+
 #[derive(Default)]
 struct PreparationWake {
     thread: Mutex<Option<std::thread::Thread>>,
-    registered: AtomicBool,
-    corrections_pending: AtomicBool,
+    matches: OnceLock<PreparationChange>,
+    change_pending: AtomicBool,
 }
 
 impl PreparationWake {
@@ -214,8 +216,8 @@ impl PreparationWake {
         }
     }
 
-    fn corrections_changed(&self) {
-        if !self.corrections_pending.swap(true, Ordering::Release) {
+    fn changed(&self) {
+        if !self.change_pending.swap(true, Ordering::Release) {
             self.unpark();
         }
     }
@@ -283,8 +285,8 @@ impl Writer {
                 let mut db = db;
                 let (lock, ready) = &*worker;
                 let mut shutdown_failure = None;
-                let mut observing_corrections = false;
-                let correction_write = Arc::new(AtomicBool::new(false));
+                let mut observing_preparation = false;
+                let preparation_write = Arc::new(AtomicBool::new(false));
                 loop {
                     let proposal = {
                         let mut state = ready
@@ -350,28 +352,23 @@ impl Writer {
                             .is_ok();
                     drop(shutdown);
                     let failure = (proposal.apply)(&mut db, claimed, &stopping);
-                    if !observing_corrections && wake.registered.load(Ordering::Acquire) {
-                        let touched = correction_write.clone();
-                        use rusqlite::hooks::Action;
+                    if !observing_preparation && let Some(&matches) = wake.matches.get() {
+                        let touched = preparation_write.clone();
                         db.update_hook(Some(move |action, schema: &str, table: &str, _| {
-                            if schema == "main" && matches!((action, table),
-                                (Action::SQLITE_INSERT, "opening_priority") |
-                                (Action::SQLITE_UPDATE, "daily_clock"))
-                            {
+                            if matches(action, schema, table) {
                                 touched.store(true, Ordering::Relaxed);
                             }
                         }));
-                        observing_corrections = true;
+                        observing_preparation = true;
                         // The first read and installation may straddle this turn.
-                        correction_write.store(true, Ordering::Relaxed);
+                        preparation_write.store(true, Ordering::Relaxed);
                     }
-                    // This is a hint after SQLite leaves the transaction. A
-                    // rollback or a different clock column can set the hint;
-                    // Queue examines only its committed basis before capture.
-                    if observing_corrections && db.is_autocommit()
-                        && correction_write.swap(false, Ordering::Relaxed)
+                    // Notify after SQLite leaves the transaction. The recipient
+                    // checks its committed basis before acting on the hint.
+                    if observing_preparation && db.is_autocommit()
+                        && preparation_write.swap(false, Ordering::Relaxed)
                     {
-                        wake.corrections_changed();
+                        wake.changed();
                     }
                     if shutdown_failure.is_none() {
                         shutdown_failure = failure;
@@ -464,13 +461,13 @@ impl Writer {
         )?.wait_until_shutdown(shutdown).await
     }
 
-    pub(crate) fn register_study_preparation(&self) {
+    pub(crate) fn register_study_preparation(&self, matches: PreparationChange) {
         *self.0.study_preparation.thread.lock().unwrap() = Some(std::thread::current());
-        self.0.study_preparation.registered.store(true, Ordering::Release);
+        self.0.study_preparation.matches.get_or_init(|| matches);
     }
 
-    pub(crate) fn take_correction_wake(&self) -> bool {
-        self.0.study_preparation.corrections_pending.swap(false, Ordering::Acquire)
+    pub(crate) fn take_preparation_change(&self) -> bool {
+        self.0.study_preparation.change_pending.swap(false, Ordering::Acquire)
     }
 
     fn submit_in<T: Send + 'static>(
