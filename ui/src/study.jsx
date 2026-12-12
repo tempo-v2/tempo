@@ -100,6 +100,11 @@ function useStudyCounts(dataset, enabled) {
             throw error;
           }
         }, request.signal);
+        if (active && !dirty && totals === null) {
+          // Queue has no row for the current Study day yet.
+          setSnapshot(null);
+          return;
+        }
         const valid = [...studyCountFields, "immediate"].every(field => validStudyCount(totals?.[field])) &&
           typeof totals.dataset === "string" && Boolean(totals.dataset) &&
           typeof totals.preparing === "boolean" && typeof totals.day === "string" &&

@@ -195,6 +195,18 @@ test("Study shows provisional counts without granting them queue or command auth
     assert.match(summary(), /Last reported counts — updating…/);
     assert.equal(button("Add cards").disabled, true, "an incomplete split cannot authorize an addition");
 
+    totals = null;
+    await refresh();
+    assert.match(summary(), /Updating counts…/);
+    assert.doesNotMatch(summary(), /19 new|373 reviews/, "a day with no published row clears the earlier snapshot");
+    assert.equal(button("Add more").disabled, true);
+    totals = { ...completeTotals, day: "2026-12-09", new: { at_least: 0 }, preparing: true };
+    await refresh();
+    assert.match(summary(), /— new/);
+    assert.doesNotMatch(summary(), /19 new/);
+    totals = completeTotals;
+    await refresh();
+
     totals = { ...completeTotals, dataset: "replacement", new: 999 };
     await refresh();
     assert.match(summary(), /Updating counts…/);

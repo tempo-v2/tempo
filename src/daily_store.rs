@@ -701,7 +701,10 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
         "WITH pending AS MATERIALIZED (
            SELECT card_id FROM queue_pending ORDER BY available_after,accepted_at,card_id LIMIT 10001
          ), committed(card_id) AS (
-           SELECT card_id FROM queue_issued UNION SELECT card_id FROM pending
+           SELECT q.card_id FROM queue_issued q
+           WHERE NOT EXISTS(SELECT 1 FROM opening_game_lease g
+                            WHERE g.work=q.work AND g.introduction=1)
+           UNION SELECT card_id FROM pending
          )
          SELECT coalesce(sum(p.due_at IS NULL AND p.tactic_source IS NULL),0),
            coalesce(sum(p.due_at IS NOT NULL),0),
@@ -712,10 +715,7 @@ pub fn counts(db: &Connection, now: i64) -> Result<Option<Value>> {
          WHERE p.active=1 AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
            AND NOT EXISTS(SELECT 1 FROM daily_due d
-             WHERE d.day=?1 AND d.generation=?2 AND d.card_id=c.card_id)
-           AND NOT (p.due_at IS NULL AND EXISTS(
-               SELECT 1 FROM queue_issued q CROSS JOIN opening_game_lease g ON g.work=q.work
-               WHERE q.card_id=c.card_id AND g.introduction=1))",
+             WHERE d.day=?1 AND d.generation=?2 AND d.card_id=c.card_id)",
         (&day.key, due_head),
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
@@ -8498,10 +8498,15 @@ mod tests {
             AuthAction::Read { table_name: "pending", column_name: "" } if event.database_name.is_none() =>
                 Authorization::Allow,
             AuthAction::Read {
+                table_name: "prepared_queue",
+                column_name: "card_id" | "due_at" | "tactic_source" | "active" | "kind" |
+                    "reserved" | "tactic_hold_until" | "game_played_day",
+            } | AuthAction::Read { table_name: "active_cards", column_name: "id" } =>
+                Authorization::Allow,
+            AuthAction::Read {
                 table_name: "metadata" | "daily_day" | "daily_clock" | "daily_due" |
                     "daily_new_size" | "daily_new_unlock" | "new_opening_settings" | "study_card_holds" |
-                    "study_order_state" | "queue_pending" | "queue_issued" | "opening_game_lease" |
-                    "prepared_queue" | "active_cards",
+                    "study_order_state" | "queue_pending" | "queue_issued" | "opening_game_lease",
                 ..
             } => Authorization::Allow,
             AuthAction::Read { .. } if matches!(event.accessor, Some("active_cards" | "catalog_visible_cards")) =>

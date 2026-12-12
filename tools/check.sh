@@ -196,6 +196,7 @@ case "${1:-develop}" in
     check_boundary review::tests::missing_authored_witness_does_not_issue_legacy_context_or_block_tactics
     check_boundary opening_miss::tests::acceptance_is_independent_of_active_study
     check_boundary book_miss::tests::imported_game_teaches_all_unseen_parents_outside_the_regular_allowance
+    check_boundary book_miss::tests::game_introduction_preserves_the_count_of_a_charged_pending_opening
     check_boundary book_miss::tests::game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart
     check_boundary book_miss::tests::focused_game_review_keeps_existing_retry_and_scopes_a_new_one
     check_boundary book_miss::tests::leaving_game_work_yields_to_another_actual_selection
