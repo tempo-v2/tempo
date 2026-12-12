@@ -1352,7 +1352,7 @@ mod tests {
         )?);
         let current_book = crate::opening_book::revision(&db)?;
         assert_eq!(db::dataset(&db)?, dataset);
-        assert_eq!(db::Database::version(&db)?, 88);
+        assert_eq!(db::Database::version(&db)?, db::SCHEMA);
         db.authorizer(Some(
             move |context: rusqlite::hooks::AuthContext<'_>| match context.action {
                 AuthAction::Read { table_name, .. }
