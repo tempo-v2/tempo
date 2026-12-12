@@ -103,11 +103,12 @@ impl JobReads {
         &self,
         job: i64,
         claim: Claim,
+        version: i64,
         file: String,
         before: usize,
         bytes: Vec<u8>,
     ) -> Result<game_feedback::Batch> {
-        game_feedback::Batch::decode(&self.0, job, claim, file, before, bytes)
+        game_feedback::Batch::decode(&self.0, job, claim, version, file, before, bytes)
     }
     pub fn mismatch_prefixes(
         &self,
@@ -115,12 +116,10 @@ impl JobReads {
         version: i64,
         findings: &[crate::scanner::Observation],
     ) -> Result<crate::games::miss_counts::Prefixes> {
-        if version != crate::scanner::REPERTOIRE_VERSION {
-            return Ok(Default::default());
-        }
         crate::games::miss_counts::prefixes(
             &self.0,
             game,
+            version,
             findings.iter().filter_map(|item| match item {
                 crate::scanner::Observation::Repertoire { ply, .. } => Some(*ply),
                 _ => None,
@@ -128,8 +127,8 @@ impl JobReads {
         )
     }
 
-    pub fn feedback_plan(&self, pair: Pair, deadline: Instant) -> Result<Vec<u8>> {
-        game_feedback::prepare(&self.0, pair, deadline)
+    pub fn feedback_plan(&self, pair: Pair, version: i64, deadline: Instant) -> Result<Vec<u8>> {
+        game_feedback::prepare(&self.0, pair, version, deadline)
     }
 
     pub fn output_basis(&self, job: i64) -> Result<Option<String>> {

@@ -5,7 +5,7 @@ use crate::{
     maintenance_pacing::PublicationPacing,
     providers::{self, Feed, Provider},
     queue_store,
-    scanner::{Detector, Observation, REPERTOIRE_VERSION},
+    scanner::{Detector, Observation},
     game_payload_store::Kind,
     uploads::Staging,
     writer::Writer,
@@ -414,14 +414,14 @@ fn feedback_turn(
     let claim = db.feedback_claim(id)?;
     let (version, sealed) = db.detector_checkpoint(id)?;
     ensure!(
-        version == REPERTOIRE_VERSION,
+        game_feedback::supports_report_version(version),
         "unsupported repertoire comparator version"
     );
     let Some((game, file)) = sealed else {
         let game = claim.pair.game.clone();
         let basis = claim.generation.to_string();
         let file = staging.output_until(writer, id, Kind::Comparison, &basis, deadline, || {
-            db.feedback_plan(claim.pair, deadline)
+            db.feedback_plan(claim.pair, version, deadline)
         })?.context("comparison produced an empty report")?;
         return writer.background_until(deadline, move |db| {
             game_pipeline::seal_detector(db, id, &game, &file)
@@ -440,6 +440,7 @@ fn feedback_turn(
         Ok(bytes) => db.decode_feedback(
             id,
             claim,
+            version,
             file.clone(),
             job.window_offset.try_into()?,
             bytes,
@@ -889,10 +890,20 @@ mod tests {
     use crate::{
         maintenance_pacing::{MAINTENANCE_PROBE, STUDY_OFFER},
         queue_store::MaintenanceOrder,
+        scanner::REPERTOIRE_VERSION,
     };
 
     #[test]
     fn retained_v1_comparison_retry_applies_only_the_saved_mismatch_suffix() -> Result<()> {
+        retained_comparison_mismatch_suffix(1, 0)
+    }
+
+    #[test]
+    fn retained_v2_mismatch_seal_keeps_drill_projection() -> Result<()> {
+        retained_comparison_mismatch_suffix(crate::scanner::REPERTOIRE_V2, 1)
+    }
+
+    fn retained_comparison_mismatch_suffix(version: i64, projected: usize) -> Result<()> {
         use crate::{Database, chess, game_payload_store, games, scanner};
         use rusqlite::{
             hooks::{AuthAction, AuthContext, Authorization},
@@ -900,7 +911,7 @@ mod tests {
         };
 
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("retained-v1-comparison.sqlite3");
+        let path = directory.path().join("retained-comparison.sqlite3");
         let mut predecessor = Database::predecessor(&path, 88)?;
         let pgn =
             "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 Nc6 1-0";
@@ -926,11 +937,11 @@ mod tests {
 
         predecessor.execute(
             "INSERT INTO jobs(provider,username,operation,status,detector_version)
-             VALUES ('archive','','compare_new','running',1)",
-            [],
+             VALUES ('archive','','compare_new','running',?1)",
+            [version],
         )?;
         let job = predecessor.last_insert_rowid();
-        let file = "retained-v1-repertoire";
+        let file = "retained-repertoire";
         predecessor.execute(
             "INSERT INTO game_output_lease(job,kind,grandfathered) VALUES(?1,'detector',1)",
             [job],
@@ -951,8 +962,8 @@ mod tests {
         game_pipeline::seal_detector(&mut predecessor, job, &game, file)?;
         let transaction = predecessor.transaction()?;
         transaction.execute(
-            "INSERT INTO mismatches VALUES (?1,0,?2,'saved-repertoire','prior-answer','e2e4',1)",
-            params![game, positions[0]],
+            "INSERT INTO mismatches VALUES (?1,0,?2,'saved-repertoire','prior-answer','e2e4',?3)",
+            params![game, positions[0], version],
         )?;
         transaction.execute(
             "UPDATE jobs SET status='failed',error='retained failure',window_offset=?2 WHERE id=?1",
@@ -973,18 +984,20 @@ mod tests {
         );
         assert_eq!(
             job_store::detector_checkpoint(&db, job)?,
-            (1, Some((game.clone(), file.into())))
+            (version, Some((game.clone(), file.into())))
         );
         assert_eq!(game_payload_store::read_chunk(&db, file, 0)?, bytes);
 
         let read = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
-        read.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read {
-                table_name: "games",
-                column_name: "game_ir",
-            } => Authorization::Deny,
-            _ => Authorization::Allow,
-        }));
+        if projected == 0 {
+            read.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                AuthAction::Read {
+                    table_name: "games",
+                    column_name: "game_ir",
+                } => Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+        }
         let reads = JobReads::from_connection_for_test(read);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -1006,7 +1019,7 @@ mod tests {
         writer.close();
 
         let db = Database::read(&path)?;
-        assert_eq!(job_store::detector_checkpoint(&db, job)?, (1, None));
+        assert_eq!(job_store::detector_checkpoint(&db, job)?, (version, None));
         assert_eq!(
             db.query_row("SELECT window_offset FROM jobs WHERE id=?1", [job], |row| {
                 row.get::<_, usize>(0)
@@ -1023,8 +1036,8 @@ mod tests {
         );
         assert_eq!(
             db.query_row("SELECT count(*) FROM drill_game_misses", [], |row| row
-                .get::<_, i64>(0))?,
-            0
+                .get::<_, usize>(0))?,
+            projected
         );
         let mut rows = db.prepare("SELECT ply,position_id,repertoire_id,answer_version,played_move,detector_version FROM mismatches WHERE game_id=?1 ORDER BY ply")?;
         let saved = rows
@@ -1048,7 +1061,7 @@ mod tests {
                     "saved-repertoire".into(),
                     "prior-answer".into(),
                     "e2e4".into(),
-                    1
+                    version
                 ),
                 (
                     2,
@@ -1056,7 +1069,7 @@ mod tests {
                     "saved-repertoire".into(),
                     "sealed-answer".into(),
                     "g1f3".into(),
-                    1
+                    version
                 ),
             ]
         );
@@ -1256,7 +1269,7 @@ mod tests {
         ensure!(crate::game_payload_store::admit_output(&db, id, "comparison")?);
         let first = job_store::next(&mut db, None, true)?.context("missing comparison")?;
         let report = game_feedback::prepare(&db, game_feedback::Pair { game: game.clone(), repertoire },
-            Instant::now() + CLAIM_WAIT)?;
+            REPERTOIRE_VERSION, Instant::now() + CLAIM_WAIT)?;
         assert_eq!(first.id, id);
         crate::game_payload_store::reserve_output(&db, id, "report", "1", Kind::Comparison, report.len())?;
         crate::game_payload_store::append(&mut db, "report", 0, &report)?;

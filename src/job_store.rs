@@ -963,15 +963,20 @@ pub(crate) fn comparison_capacity(tx: &Transaction<'_>) -> Result<bool> {
     Ok(!full)
 }
 
-pub(crate) fn retry_comparison(tx: &Transaction<'_>, job: i64) -> Result<bool> {
+pub(crate) fn retry_comparison(
+    tx: &Transaction<'_>,
+    job: i64,
+    new_version: Option<i64>,
+) -> Result<bool> {
     if !game_payload_store::admit_output(tx, job, "comparison")? {
         return Ok(false);
     }
     ensure!(
         tx.execute(
-            "UPDATE jobs SET status='queued',error=NULL
-             WHERE id=?1 AND operation='compare_game' AND status IN ('done','failed')",
-            [job],
+            "UPDATE jobs SET status='queued',error=NULL,detector_version=coalesce(?2,detector_version)
+             WHERE id=?1 AND operation='compare_game' AND status IN ('done','failed')
+               AND (?2 IS NULL OR (game_payload_id IS NULL AND detector_game IS NULL AND window_offset=0))",
+            params![job, new_version],
         )? == 1,
         "comparison job changed"
     );

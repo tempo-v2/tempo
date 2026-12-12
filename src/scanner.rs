@@ -78,7 +78,7 @@ pub enum AuthoredReply {
 }
 
 const REPERTOIRE_V1: i64 = 1;
-const REPERTOIRE_V2: i64 = 2;
+pub(crate) const REPERTOIRE_V2: i64 = 2;
 pub const REPERTOIRE_VERSION: i64 = REPERTOIRE_V2;
 
 #[derive(Serialize, Deserialize)]
