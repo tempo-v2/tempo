@@ -892,7 +892,6 @@ impl Database {
         }
         if version < 2 {
             tx.execute_batch(include_str!("game_pipeline.sql"))?;
-            crate::job_store::recover_legacy(&tx)?;
         }
         if version < 3 {
             tx.execute_batch(include_str!("prepared_queue.sql"))?;

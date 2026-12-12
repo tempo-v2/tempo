@@ -1081,22 +1081,15 @@ pub(crate) fn finish_reclaimed_output(tx: &Transaction<'_>, job: i64) -> Result<
 }
 
 pub(crate) fn stage(db: &Connection, parent: i64, operation: &str) -> Result<i64> {
-    if let Some((detector, _)) = scan_detector(operation) {
-        let archive = operation == scan_operation(detector, true);
-        db.execute(
-            "INSERT INTO jobs(provider,username,operation,status,parent_id,detector_version,deferred_intake,intake_visible,archive_scan_child,tactic_detector)
-             VALUES ('archive','',?1,'queued',?2,?3,?4,0,?5,?6) ON CONFLICT(parent_id,operation) DO NOTHING",
-            params![operation, parent, detector.current_version(),
-                    if detector == Detector::Repertoire { "feeder" } else { "detector" }, archive,
-                    detector.tactic().map(|registered| registered.key)],
-        )?;
-    } else {
-        db.execute(
-            "INSERT INTO jobs(provider,username,operation,status,parent_id)
-             VALUES ('archive','',?1,'queued',?2) ON CONFLICT(parent_id,operation) DO NOTHING",
-            params![operation, parent],
-        )?;
-    }
+    let (detector, _) = scan_detector(operation).context("Unsupported archive scan operation")?;
+    let archive = operation == scan_operation(detector, true);
+    db.execute(
+        "INSERT INTO jobs(provider,username,operation,status,parent_id,detector_version,deferred_intake,intake_visible,archive_scan_child,tactic_detector)
+         VALUES ('archive','',?1,'queued',?2,?3,?4,0,?5,?6) ON CONFLICT(parent_id,operation) DO NOTHING",
+        params![operation, parent, detector.current_version(),
+                if detector == Detector::Repertoire { "feeder" } else { "detector" }, archive,
+                detector.tactic().map(|registered| registered.key)],
+    )?;
     Ok(db.query_row(
         "SELECT id FROM jobs WHERE parent_id=?1 AND operation=?2",
         params![parent, operation],
@@ -1284,19 +1277,6 @@ pub(crate) fn complete_scan_game(db: &Transaction<'_>, job: i64, game: &str, arc
     Ok(())
 }
 
-/// Transfer unfinished pre-split work in the schema upgrade transaction.
-pub fn recover_legacy(db: &Connection) -> Result<()> {
-    let mut query = db.prepare(
-        "SELECT j.id,jg.game_id FROM job_games jg JOIN jobs j ON j.id=jg.job_id
-         WHERE j.provider!='archive' AND jg.scanned=0 ORDER BY j.id,jg.game_id",
-    )?;
-    let mut rows = query.query([])?;
-    while let Some(row) = rows.next()? {
-        enqueue(db, row.get(0)?, "scan_new", row.get_ref(1)?.as_str()?)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1328,6 +1308,119 @@ mod tests {
 
     use super::*;
     use crate::db::Database;
+    use std::{path::Path, time::Duration};
+
+    fn original_games_db(path: &Path) -> Result<Connection> {
+        let db = Connection::open(path)?;
+        db.execute_batch("PRAGMA journal_mode=WAL;")?;
+        // The original Tactics table acquired source_url in a later schema.
+        db.execute_batch(
+            &include_str!("schema.sql").replace("game_ply INTEGER, source_url TEXT", "game_ply INTEGER"),
+        )?;
+        db.execute_batch(include_str!("opening_order.sql"))?;
+        db.pragma_update(None, "application_id", 0x544d5032)?;
+        db.execute("INSERT INTO metadata VALUES ('retained-games')", [])?;
+        Ok(db)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_unscanned_games_migrate_and_resume_through_the_current_worker() -> Result<()> {
+        use crate::{chess, uploads::Staging, writer::Writer};
+
+        for version in [0, 1] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("legacy-games.sqlite3");
+            let old = original_games_db(&path)?;
+            if version == 1 {
+                old.execute_batch(include_str!("opening_policy.sql"))?;
+            }
+            assert_eq!(Database::version(&old)?, version);
+
+            let fen = "4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1";
+            let pending = chess::Route { fen: fen.into(), moves: vec!["e1e2".into()] };
+            let scanned = chess::Route { fen: fen.into(), moves: vec!["e1d2".into()] };
+            for (id, route) in [("pending", &pending), ("scanned", &scanned)] {
+                old.execute(
+                    "INSERT INTO games(id,white,black,learner_color,route)
+                     VALUES (?1,'Learner','Opponent','white',?2)",
+                    params![id, serde_json::to_string(route)?],
+                )?;
+            }
+            old.execute_batch(
+                "INSERT INTO jobs(id,provider,username,operation,cursor,status,added,found)
+                 VALUES (41,'pgn','Learner','upload','123','done',2,1),
+                        (42,'archive','','scan',NULL,'done',0,0);
+                 INSERT INTO job_games(job_id,game_id,scanned)
+                 VALUES(41,'pending',0),(41,'scanned',1),(42,'pending',0);",
+            )?;
+            drop(old);
+
+            Database::migrate_games(&path)?;
+            let db = Database::init(&path)?;
+            assert_eq!(crate::db::dataset(&db)?, "retained-games");
+            let original: (String, String, String, usize, usize) = db.query_row(
+                "SELECT operation,cursor,status,added,found FROM jobs WHERE id=41",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )?;
+            assert_eq!(original, ("upload".into(), "123".into(), "done".into(), 2, 1));
+            let old_links = db.prepare(
+                "SELECT job_id,game_id,scanned FROM job_games WHERE job_id IN (41,42)
+                 ORDER BY job_id,game_id",
+            )?.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(old_links, [(41, "pending".into(), false), (41, "scanned".into(), true),
+                (42, "pending".into(), false)]);
+            let children = db.prepare(
+                "SELECT j.operation,j.parent_id,g.game_id,g.scanned FROM jobs j
+                 JOIN job_games g ON g.job_id=j.id WHERE j.parent_id IN (41,42)
+                 ORDER BY j.operation",
+            )?.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?,
+                    row.get::<_, bool>(3)?))
+            })?.collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(children, [("capture_new".into(), 41, "pending".into(), false),
+                ("compare_new".into(), 41, "pending".into(), false)]);
+            assert_eq!(crate::games::book_game(&db, "pending")?.0.route(), pending);
+
+            let writer = Writer::start(db, None)?;
+            let (stop, _) = tokio::sync::watch::channel(false);
+            let (staging, reclaimer) = Staging::start_joinable(&path, writer.clone(), stop.subscribe())?;
+            let worker = crate::start_games(&path, &writer, &staging, stop.subscribe())
+                .context("could not start the Games worker")?;
+            let progress = tokio::time::timeout(Duration::from_secs(8), async {
+                let db = Database::read(&path)?;
+                loop {
+                    let (done, failed) = db.query_row(
+                        "SELECT count(*) FILTER(WHERE j.status='done' AND g.scanned=1),
+                            count(*) FILTER(WHERE j.status='failed')
+                         FROM jobs j JOIN job_games g ON g.job_id=j.id WHERE j.parent_id=41",
+                        [],
+                        |row| Ok((row.get::<_, usize>(0)?, row.get::<_, usize>(1)?)),
+                    )?;
+                    ensure!(failed == 0, "retained detector child failed");
+                    if done == 2 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                let findings = db.prepare("SELECT game_id,ply FROM missed_captures ORDER BY game_id,ply")?
+                    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                ensure!(findings == [("pending".into(), 0)], "unexpected preserved work {findings:?}");
+                Ok::<_, anyhow::Error>(())
+            }).await;
+            stop.send_replace(true);
+            let worker_result = worker.thread.join().expect("Games worker panicked");
+            let reclaimer_result = reclaimer.join().expect("Games reclaimer panicked");
+            writer.close();
+            worker_result?;
+            reclaimer_result?;
+            progress.context("retained detector children did not complete")??;
+        }
+        Ok(())
+    }
 
     #[test]
     fn upload_receipt_migration_preserves_predecessor_jobs_and_inline_payloads() -> Result<()> {
@@ -1384,34 +1477,21 @@ mod tests {
 
     #[test]
     fn queued_turns_migrate_and_rotate_in_durable_order() -> Result<()> {
-        let mut db = Connection::open_in_memory()?;
-        for schema in [
-            include_str!("schema.sql"),
-            include_str!("opening_policy.sql"),
-            include_str!("opening_order.sql"),
-            include_str!("game_pipeline.sql"),
-            include_str!("prepared_queue.sql"),
-            include_str!("lichess_packs.sql"),
-        ] {
-            db.execute_batch(schema)?;
-        }
-        db.execute_batch(
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("legacy-ready-order.sqlite3");
+        let old = original_games_db(&path)?;
+        old.execute_batch(include_str!("opening_policy.sql"))?;
+        old.execute_batch(include_str!("game_pipeline.sql"))?;
+        old.execute_batch(include_str!("prepared_queue.sql"))?;
+        assert_eq!(Database::version(&old)?, 3);
+        old.execute_batch(
             "INSERT INTO jobs(provider,username,operation,status) VALUES
              ('archive','','scan','running'), ('archive','','scan','queued'),
              ('archive','','scan','queued')",
         )?;
-        db.execute_batch(include_str!("job_turns.sql"))?;
-        db.execute_batch(include_str!("operation_bounds.sql"))?;
-        db.execute_batch(include_str!("job_admission.sql"))?;
-        db.execute_batch(include_str!("detectors.sql"))?;
-        db.execute_batch(include_str!("game_feedback.sql"))?;
-        db.execute_batch(include_str!("card_availability.sql"))?;
-        db.execute_batch(include_str!("tactic_qualification.sql"))?;
-        db.execute_batch(include_str!("capture_status.sql"))?;
-        db.execute_batch(include_str!("fork_findings.sql"))?;
-        db.execute_batch(include_str!("archived_capture_positions.sql"))?;
-        db.execute_batch(include_str!("game_mates.sql"))?;
-        db.execute_batch(include_str!("game_payload_store.sql"))?;
+        drop(old);
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
         assert_eq!(recover_running(&mut db)?, 1);
 
         assert_eq!(next(&mut db, None, true)?.unwrap().id, 1);
