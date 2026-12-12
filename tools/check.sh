@@ -110,6 +110,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::tests::direct_capture_at_thirty_beats_the_higher_scored_fork
     check_boundary capture_publication::simplest::tests::review_commits_before_study_pacing_and_is_independent_of_legacy_payloads
     check_boundary capture_publication::simplest::tests::ready_archive_continuation_gets_a_turn_after_eight_fresh_commits
+    check_boundary capture_publication::simplest::retained_mate_tests::retained_mate_receipt_fences_review_and_catalog_in_both_orders
     check_boundary game_tactic_integration::imported_line_motifs_publish_and_issue_through_real_workers
     check_boundary game_tactic_integration::archive_rescan_keeps_issued_capture_feedback_and_settles_the_new_verdict
     check_boundary capture_publication::line_qualification::tests::qualified_fork_replaces_only_the_current_motif_in_either_order
