@@ -35,6 +35,9 @@ case "${1:-develop}" in
     check_boundary preview_tests::tactic_preparation_shutdown_reaches_the_parser_before_releasing_its_slot
     check_boundary gap_pgn::tests::correction_stops_inside_its_second_pgn_pass
     check_boundary gap_edit::tests::preview_and_replace_transposed_reply_preserves_history_and_replays
+    check_boundary gap_edit::tests::replacement_preview_and_confirmation_ignore_additive_checkpoints
+    check_boundary gap_edit::tests::replacement_preview_rejects_equal_revisions_from_a_different_dataset
+    check_boundary gap_edit::tests::oversized_replacement_is_rejected_before_any_write
     check_boundary gap_edit::tests::preview_and_save_caro_kann_replacement_with_variations
     check_boundary gap_edit::tests::gap_save_rechecks_at_first_write_and_keeps_checkpoint_and_receipt_authority
     check_boundary tactic_import::tests::post_verification_provenance_stops_during_encoding_and_keeps_receipt_bytes
