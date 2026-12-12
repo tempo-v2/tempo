@@ -320,6 +320,7 @@ pub(crate) fn scan_detector(operation: &str) -> Option<(Detector, bool)> {
 
 pub const MAX_FINDINGS_PER_APPLY: usize = 40;
 pub const MAX_APPLY_ROWS: u64 = 128;
+const MAX_ARCHIVE_SCAN_LANES: usize = 16;
 
 pub fn pending_game(db: &Connection, job: i64) -> Result<Option<String>> {
     Ok(db
@@ -530,6 +531,16 @@ pub fn start(db: &mut Connection, input: NewJob, admission: &Admission) -> Resul
     ready?;
     admission.check()?;
     let id = enqueue_import(&tx, &provider, &username, &operation, None)?;
+    if provider == "archive" && operation == "scan" {
+        let lanes = scan_detectors()
+            .map(|detector| (scan_operation(detector, true), detector.current_version()))
+            .collect::<Vec<_>>();
+        ensure!(lanes.len() <= MAX_ARCHIVE_SCAN_LANES, "Too many archive scan detectors");
+        tx.execute(
+            "UPDATE jobs SET archive_scan_plan=?2 WHERE id=?1",
+            params![id, serde_json::to_string(&lanes)?],
+        )?;
+    }
     if Provider::named(&provider).is_some() {
         ensure!(game_payload_store::admit_output(&tx, id, "provider")?, game_payload_store::Unavailable);
     }
@@ -1087,13 +1098,24 @@ pub(crate) fn finish_reclaimed_output(tx: &Transaction<'_>, job: i64) -> Result<
 
 pub(crate) fn stage(db: &Connection, parent: i64, operation: &str) -> Result<i64> {
     let (detector, _) = scan_detector(operation).context("Unsupported archive scan operation")?;
+    stage_at_revision(db, parent, operation, detector, detector.current_version(), None)
+}
+
+fn stage_at_revision(
+    db: &Connection,
+    parent: i64,
+    operation: &str,
+    detector: Detector,
+    revision: i64,
+    cursor: Option<&str>,
+) -> Result<i64> {
     let archive = operation == scan_operation(detector, true);
     db.execute(
-        "INSERT INTO jobs(provider,username,operation,status,parent_id,detector_version,deferred_intake,intake_visible,archive_scan_child,tactic_detector)
-         VALUES ('archive','',?1,'queued',?2,?3,?4,0,?5,?6) ON CONFLICT(parent_id,operation) DO NOTHING",
-        params![operation, parent, detector.current_version(),
+        "INSERT INTO jobs(provider,username,operation,status,parent_id,detector_version,deferred_intake,intake_visible,archive_scan_child,tactic_detector,cursor)
+         VALUES ('archive','',?1,'queued',?2,?3,?4,0,?5,?6,?7) ON CONFLICT(parent_id,operation) DO NOTHING",
+        params![operation, parent, revision,
                 if detector == Detector::Repertoire { "feeder" } else { "detector" }, archive,
-                detector.tactic().map(|registered| registered.key)],
+                detector.tactic().map(|registered| registered.key), cursor],
     )?;
     Ok(db.query_row(
         "SELECT id FROM jobs WHERE parent_id=?1 AND operation=?2",
@@ -1145,13 +1167,27 @@ pub(crate) fn record_archive_result(
 }
 
 pub(crate) fn start_archive_scan(tx: &Transaction<'_>, job: i64, cursor: &str) -> Result<()> {
-    for detector in scan_detectors() {
-        let child = stage(tx, job, scan_operation(detector, true))?;
-        tx.execute(
-            "UPDATE jobs SET cursor=?2 WHERE id=?1",
-            params![child, cursor],
-        )?;
+    let saved: Option<String> = tx.query_row(
+        "SELECT archive_scan_plan FROM jobs WHERE id=?1 AND status='running'
+         AND provider='archive' AND operation='scan' AND parent_id IS NULL",
+        [job],
+        |row| row.get(0),
+    )?;
+    let saved = saved.context("Archive scan has no admitted detector plan")?;
+    let lanes: Vec<(String, i64)> = serde_json::from_str(&saved)?;
+    ensure!((1..=MAX_ARCHIVE_SCAN_LANES).contains(&lanes.len()), "Invalid archive scan plan");
+    let mut operations = std::collections::BTreeSet::new();
+    let before = tx.total_changes();
+    for (operation, revision) in &lanes {
+        let detector = scan_detector(operation)
+            .filter(|(detector, _)| operation == scan_operation(*detector, true))
+            .map(|(detector, _)| detector)
+            .context("Unsupported admitted archive detector")?;
+        ensure!(*revision > 0 && operations.insert(operation), "Invalid archive scan lane");
+        stage_at_revision(tx, job, operation, detector, *revision, Some(cursor))?;
     }
+    tx.execute("UPDATE jobs SET archive_scan_plan=NULL WHERE id=?1", [job])?;
+    ensure!(tx.total_changes() - before <= MAX_APPLY_ROWS, "Archive scan expansion exceeds its row budget");
     Ok(())
 }
 

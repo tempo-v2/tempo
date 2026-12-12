@@ -185,7 +185,7 @@ async fn imported_line_motifs_publish_and_issue_through_real_workers() -> Result
         chess::parse_pgn(&retained_pgn, false, 1)?.remove(0)?,
         "Learner",
     )?;
-    let predecessor = Database::predecessor(&database, 88)?;
+    let predecessor = Database::predecessor(&database, db::PREPARED_OPENING_SCHEMA)?;
     games::accept_game(&predecessor, &retained)?;
     let dataset = db::dataset(&predecessor)?;
     drop(predecessor);

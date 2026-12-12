@@ -19,9 +19,11 @@ piece. Castling and longer combinations fall outside direct-fork detection.
 The Runner seals one game of up to 1,024 plies per preparation turn under the
 60-second deadline and 32 MiB output limit. It applies at most 40 material
 findings or four mate observations and 128 trigger-inclusive rows per turn.
-A new explicit archive scan uses its frozen ordinal cutoff. Imports enqueue
-scans through the existing Games intake. The schema upgrade preserves existing
-jobs and leaves retained games to the explicit archive scan.
+A new explicit archive scan saves up to 16 detector revisions when accepted.
+Its first turn installs those lanes under the frozen ordinal cutoff. Imports
+enqueue scans through the existing Games intake. Schema 90 preserves the
+predecessor lane set for already accepted scans. Older games get the new
+detectors through a newly accepted explicit archive scan.
 Existing scan jobs keep their exact detector revisions and checkpoints. A
 sealed result is validated against its recorded revision. The current
 default is used only when admitting new work. A failed unsealed turn releases

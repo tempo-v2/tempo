@@ -1448,6 +1448,8 @@ pub(crate) mod tests {
 
     #[test]
     fn final_capture_turn_counts_index_trigger_and_progress_writes_in_the_budget() -> Result<()> {
+        use crate::job_store::{Admission, NewJob, StartJob};
+
         let directory = tempfile::tempdir()?;
         let mut db = crate::db::Database::init(&directory.path().join("row-budget.sqlite3"))?;
         let game = games::archive_game(
@@ -1462,8 +1464,12 @@ pub(crate) mod tests {
         let Acceptance::Added(game) = games::accept_game(&db, &game)? else {
             panic!("new fixture game")
         };
-        db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('archive','','scan','running')", [])?;
-        let parent = db.last_insert_rowid();
+        let parent = job_store::start(
+            &mut db,
+            NewJob::Command(StartJob { provider: "archive".into(), operation: "scan".into() }),
+            &Admission::Enabled,
+        )?;
+        assert_eq!(job_store::next(&mut db, None, true)?.unwrap().id, parent);
         start_scan(&mut db, parent, "fixture-cursor")?;
         let comparison = stage(
             &db,

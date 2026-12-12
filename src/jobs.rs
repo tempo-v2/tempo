@@ -1078,6 +1078,103 @@ mod tests {
     }
 
     #[test]
+    fn accepted_archive_scan_keeps_its_detectors_through_schema_89_cutover() -> Result<()> {
+        use crate::{Database, chess, games};
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("archive-scope.sqlite3");
+        let predecessor = Database::predecessor(&database, crate::db::PREPARED_OPENING_SCHEMA)?;
+        let pgn = "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. e4 e5 1-0";
+        let game = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        assert!(matches!(games::accept_game(&predecessor, &game)?, games::Acceptance::Added(_)));
+        // Schema 89 durably acknowledged the command before the worker created its lanes.
+        predecessor.execute(
+            "INSERT INTO jobs(provider,username,operation,game_payload_id,status)
+             VALUES ('archive','','scan',NULL,'queued')",
+            [],
+        )?;
+        let retained = predecessor.last_insert_rowid();
+        drop(predecessor);
+        Database::migrate_games(&database)?;
+        let mut db = Database::init(&database)?;
+
+        let request = || NewJob::Command(StartJob {
+            provider: "archive".into(),
+            operation: "scan".into(),
+        });
+        assert_eq!(job_store::start(&mut db, request(), &Admission::Enabled)?, retained);
+        let job = job_store::next(&mut db, None, true)?.unwrap();
+        assert_eq!(job.id, retained);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let _runtime = runtime.enter();
+        let read = JobReads::open(&database)?;
+        let writer = Writer::start(db, None)?;
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let feed = Feed::new(shutdown)?;
+        let staging = Staging::start(&database)?;
+        let deadline = || Instant::now() + Duration::from_secs(8);
+        let mut pacing = PublicationPacing::default();
+
+        let verify = (|| {
+            let lanes = |parent| -> Result<Vec<(String, i64)>> {
+                let db = Database::read(&database)?;
+                let mut rows = db.prepare(
+                    "SELECT operation,detector_version,cursor FROM jobs WHERE parent_id=?1 ORDER BY id",
+                )?;
+                let saved = rows.query_map([parent], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?))
+                })?;
+                saved.map(|row| {
+                    let (operation, version, cursor) = row?;
+                    let ArchiveCheckpoint::Ordinal { v2 } = ArchiveCheckpoint::decode(Some(&cursor))?
+                        else { anyhow::bail!("Archive lane has no ordinal cutoff"); };
+                    assert!(v2.through > 0 && v2.after_ordinal == 0);
+                    Ok((operation, version))
+                }).collect()
+            };
+
+            writer.background_until(deadline(), move |db| {
+                db.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER stop_archive_expansion BEFORE INSERT ON jobs
+                     WHEN NEW.parent_id={retained} AND NEW.operation='fork_all'
+                     BEGIN SELECT RAISE(ABORT,'archive expansion fixture'); END;"
+                ))?;
+                Ok(())
+            })?;
+            let failure = run(&read, &writer, &feed, &staging, &job, deadline(), &mut pacing)
+                .expect_err("The plan and the child inserts must commit together");
+            assert!(failure.to_string().contains("archive expansion fixture"));
+            assert!(lanes(retained)?.is_empty());
+            writer.background_until(deadline(), |db| {
+                db.execute_batch("DROP TRIGGER stop_archive_expansion")?;
+                Ok(())
+            })?;
+            run(&read, &writer, &feed, &staging, &job, deadline(), &mut pacing)?;
+            let prior = [("compare_all", 2), ("capture_all", 1), ("fork_all", 1), ("mate_all", 1)];
+            assert_eq!(lanes(retained)?, prior.map(|(operation, version)| (operation.to_owned(), version)));
+            let fresh = writer.background_until(deadline(), move |db| {
+                for _ in prior {
+                    let lane = job_store::next(db, None, true)?.context("retained archive lane")?;
+                    job_store::complete(db, lane.id, "archive", "", None)?;
+                }
+                job_store::start(db, request(), &Admission::Enabled)
+            })?;
+            assert_ne!(retained, fresh);
+            let next = writer.background_until(deadline(), |db| {
+                job_store::next(db, None, true)?.context("newly accepted archive scan")
+            })?;
+            assert_eq!(next.id, fresh);
+            run(&read, &writer, &feed, &staging, &next, deadline(), &mut pacing)?;
+            let expected = prior.into_iter().chain([("skewer_all", 1), ("pin_all", 1), ("discovery_all", 1)])
+                .map(|(operation, version)| (operation.to_owned(), version)).collect::<Vec<_>>();
+            assert_eq!(lanes(fresh)?, expected);
+            Ok(())
+        })();
+        writer.close();
+        verify
+    }
+
+    #[test]
     fn archive_rotates_detector_capacity_after_each_game() -> Result<()> {
         use crate::{chess, game_payload_store, games};
 
