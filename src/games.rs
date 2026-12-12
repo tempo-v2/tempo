@@ -1,5 +1,6 @@
 pub(crate) mod better_captures;
 pub(crate) mod fork_review;
+pub(crate) mod missed_tactics;
 pub(crate) mod miss_counts;
 use crate::{
     chess::{self, Pgn, Route},
@@ -49,6 +50,24 @@ pub(crate) fn publish_better_capture(
         "INSERT INTO game_better_captures(game_id,ply,movement) VALUES (?1,?2,?3)",
         params![game, ply, movement],
     )?;
+    Ok(())
+}
+
+pub(crate) fn reconcile_material_review(
+    tx: &Transaction<'_>,
+    game: &str,
+    ply: usize,
+    fork: Option<(chess::forks::ForkPiece, &str)>,
+    capture: Option<&str>,
+) -> Result<()> {
+    tx.execute("DELETE FROM game_fork_review WHERE game_id=?1 AND ply=?2", params![game, ply])?;
+    tx.execute("DELETE FROM game_better_captures WHERE game_id=?1 AND ply=?2", params![game, ply])?;
+    if let Some((piece, movement)) = fork {
+        publish_fork_review(tx, game, ply, piece, movement)?;
+    }
+    if let Some(movement) = capture {
+        publish_better_capture(tx, game, ply, movement)?;
+    }
     Ok(())
 }
 

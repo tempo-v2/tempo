@@ -10,6 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 const LIMIT: usize = 64 * 1024;
 pub const ENGINE_REQUEST_BYTES: usize = 1024;
 pub const ENGINE_BUSY_FRAME: &[u8] = br#"{"status":"busy"}"#;
+pub const TACTIC_QUALIFICATION_DEPTH: u8 = 10;
 pub const FORK_COMPARISON_DEPTH: u8 = 14;
 pub const TACTIC_FOLLOWUP_LIMIT: usize = 3;
 pub const QUICK_MIN_DEPTH: u8 = 6;
@@ -50,6 +51,7 @@ pub enum FindingKind {
     Capture,
     Fork,
     Line(i64),
+    Simple { id: i64, cursor: usize, generation: i64 },
 }
 
 impl FindingKind {
@@ -73,6 +75,7 @@ pub struct Work {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Next,
+    NextShared,
     Status,
     GlyphStatus,
     GlyphNext,
@@ -204,7 +207,7 @@ pub enum Score {
     Mate { winner: Side, moves: u32 },
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Root {
     pub first_move: String,
     pub score: Score,

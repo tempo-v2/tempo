@@ -37,7 +37,7 @@ const PIECES: [(Role, ForkPiece); 6] = [
     (Role::King, ForkPiece::King),
 ];
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ForkRoot {
     pub movement: String,
     pub piece: ForkPiece,
@@ -126,6 +126,7 @@ fn direct_fork(board: &Chess, root: Move, deadline: Instant) -> Result<Option<[S
 #[derive(Debug)]
 pub struct Payoff {
     pub movements: Vec<String>,
+    pub forced_plies: usize,
     pub endings: Vec<String>,
     pub gain: i16,
     pub clean: bool,
@@ -194,6 +195,7 @@ pub fn scored_capture(
     if taken.is_checkmate() {
         return Ok(Some(Payoff {
             movements: vec![prefix[0].clone(), prefix[1].clone(), capture.to_owned()],
+            forced_plies: 3,
             endings: vec![],
             gain: 0,
             clean: true,
@@ -216,6 +218,7 @@ fn payoff_through(
 ) -> Result<Option<Payoff>> {
     let mut hardest: Option<Payoff> = None;
     let mut always_clean = named_only;
+    let mut forced_plies = 0;
     for reply in board.legal_moves() {
         ensure!(Instant::now() < deadline, "Fork payoff proof timed out");
         let wins = connected_payoffs(
@@ -230,6 +233,7 @@ fn payoff_through(
             return Ok(None);
         };
         always_clean &= best.clean;
+        forced_plies = forced_plies.max(best.forced_plies);
         if hardest.as_ref().is_none_or(|previous| {
             (best.gain, best.clean, &best.movements)
                 < (previous.gain, previous.clean, &previous.movements)
@@ -239,6 +243,7 @@ fn payoff_through(
     }
     Ok(hardest.map(|mut line| {
         line.clean = always_clean;
+        line.forced_plies = forced_plies;
         line
     }))
 }
@@ -309,6 +314,7 @@ pub(super) fn verify_conversion(
     );
     if board.is_checkmate() {
         return Ok((gain > 0).then_some(Payoff {
+            forced_plies: route.len(),
             movements: route,
             endings: vec![],
             gain,
@@ -391,6 +397,7 @@ pub(super) fn verify_conversion(
         endings.extend(retakes.into_iter().skip(1));
     }
     Ok(Some(Payoff {
+        forced_plies: route.len(),
         movements: route,
         endings,
         gain: lower_bound,

@@ -12,7 +12,7 @@ function validScore(score) {
 }
 
 export function decodeTacticFeedback(value, fen, answer) {
-  if (!value || !isMove(answer) || !isMove(value.best) || value.depth !== 10 ||
+  if (!value || !isMove(answer) || !isMove(value.best) || ![10, 14].includes(value.depth) ||
       !validScore(value.best_score) || !Array.isArray(value.arrows) ||
       value.arrows.length > 2) return null;
   try {

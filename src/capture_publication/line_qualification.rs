@@ -135,13 +135,20 @@ pub(super) fn retry(tx: &Transaction<'_>, id: i64, error: Failure, now: i64) -> 
 }
 
 pub(super) fn reports_mate(db: &Connection, candidate: &Candidate) -> Result<bool> {
+    reports_mate_at(db, &candidate.work.game, candidate.work.ply, &candidate.position,
+                    &candidate.played, &candidate.work.fen)
+}
+
+pub(super) fn reports_mate_at(
+    db: &Connection, game: &str, ply: usize, position: &str, played: &str, fen: &str,
+) -> Result<bool> {
     if db::Database::version(db)? < TACTIC_DETECTOR_SCHEMA {
         return Ok(false);
     }
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM line_tactic_findings
          WHERE game_id=?1 AND ply=?2 AND position_id=?3 AND played_move=?4 AND fen=?5 AND learner_mate=1)",
-        params![candidate.work.game, candidate.work.ply, candidate.position, candidate.played, candidate.work.fen],
+        params![game, ply, position, played, fen],
         |row| row.get(0),
     )?)
 }

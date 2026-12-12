@@ -15,7 +15,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, BufReader},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
-    time::{Instant, sleep, timeout, timeout_at},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 use wire::{Failure, Request as Message, Work};
 
@@ -78,8 +78,10 @@ async fn turn(
     engine: &Stockfish,
     admission: &Semaphore,
     pending: &mut Option<Message>,
+    offer: Message,
 ) -> Result<Turn> {
     let deadline = Instant::now() + Duration::from_secs(30);
+    let mut offered_root = None;
     let (work, mut root, mut followups, mut next_fen) = match pending.as_ref() {
         Some(Message::Submit {
             work,
@@ -93,16 +95,24 @@ async fn turn(
         ),
         Some(_) => unreachable!("Only an unresolved submission can outlive a turn"),
         None => {
-            let mut reply = request(path, &Message::Next).await?;
+            let mut reply = request(path, &offer).await?;
             accepted(&reply)?;
             let Some(work) = serde_json::from_value::<Option<Work>>(reply["work"].take())? else {
                 return Ok(Turn::Idle);
             };
+            ensure!(
+                !matches!(offer, Message::NextShared)
+                    || matches!(work.kind, wire::FindingKind::Simple { .. }),
+                "Expected shared tactic work"
+            );
             if let Some(evidence) = reply.get_mut("evidence") {
                 (work, Some(evidence.take()), Vec::new(), None)
             } else if admission.available_permits() == 0 {
                 return Ok(Turn::Idle);
             } else {
+                offered_root = reply["root"].as_str().map(str::to_owned);
+                ensure!(offered_root.is_some() || !matches!(work.kind, wire::FindingKind::Simple { .. }),
+                    "Missing restricted tactic root");
                 let fen = work.fen.clone();
                 (work, None, Vec::new(), Some(fen))
             }
@@ -118,9 +128,17 @@ async fn turn(
             let Ok(permit) = admission.try_acquire() else {
                 break Failure::Busy;
             };
-            let (depth, coverage) = match comparison.take() {
-                Some(moves) => (wire::FORK_COMPARISON_DEPTH, Coverage::Moves { moves }),
-                None => (work.depth, Coverage::All {}),
+            let (depth, coverage) = if let Some(movement) = offered_root.take() {
+                (work.depth, Coverage::Moves { moves: vec![movement] })
+            } else if let Some(moves) = comparison.take() {
+                (wire::FORK_COMPARISON_DEPTH, Coverage::Moves { moves })
+            } else {
+                let depth = if matches!(work.kind, wire::FindingKind::Simple { .. }) {
+                    wire::TACTIC_QUALIFICATION_DEPTH
+                } else {
+                    work.depth
+                };
+                (depth, Coverage::All {})
             };
             let search = evaluate_roots(engine, &fen, depth, coverage).await;
             drop(permit);
@@ -151,6 +169,10 @@ async fn turn(
             return Ok(Turn::Replay);
         };
         if matches!(reply, wire::SubmitReply::QueueDeferred) {
+            if matches!(work.kind, wire::FindingKind::Simple { .. }) {
+                *pending = None;
+                break Failure::Busy;
+            }
             return Ok(Turn::QueueDeferred);
         }
         *pending = None;
@@ -177,6 +199,81 @@ async fn turn(
     };
     accepted(&timeout_at(deadline, request(path, &retry)).await??)?;
     Ok(Turn::Finished)
+}
+
+struct PublicationSlot {
+    pending: Option<Message>,
+    ready: Instant,
+}
+
+async fn run_publication(
+    path: &Path,
+    engine: &Stockfish,
+    admission: &Semaphore,
+    drain: bool,
+) -> Result<()> {
+    let mut current = PublicationSlot {
+        pending: None,
+        ready: Instant::now(),
+    };
+    let mut parked: Option<PublicationSlot> = None;
+    loop {
+        let now = Instant::now();
+        let has_parked = parked.is_some();
+        let parked_ready = parked.as_ref().is_some_and(|slot| slot.ready <= now);
+        let offer = if has_parked {
+            Message::NextShared
+        } else {
+            Message::Next
+        };
+        let active = if parked_ready {
+            parked.as_mut().expect("Ready predecessor slot")
+        } else if current.ready <= now {
+            &mut current
+        } else {
+            let wake = parked
+                .as_ref()
+                .map_or(current.ready, |slot| slot.ready.min(current.ready));
+            sleep_until(wake).await;
+            continue;
+        };
+
+        match turn(path, engine, admission, &mut active.pending, offer).await {
+            Ok(Turn::QueueDeferred) if parked_ready => {
+                active.ready = Instant::now() + Duration::from_millis(250);
+            }
+            Ok(Turn::QueueDeferred) => {
+                // The predecessor was definitely deferred. Keep its exact Submit and
+                // leave the current slot available for work that can commit now.
+                parked = Some(PublicationSlot {
+                    pending: active.pending.take(),
+                    ready: Instant::now() + Duration::from_millis(250),
+                });
+            }
+            Ok(Turn::Replay) => active.ready = Instant::now() + Duration::from_secs(2),
+            Ok(Turn::Finished) if parked_ready => {
+                parked = None;
+                if current.pending.is_none() {
+                    current.ready = Instant::now();
+                }
+            }
+            Ok(Turn::Finished) => {}
+            Ok(Turn::Idle) if drain && !has_parked => return Ok(()),
+            Ok(Turn::Idle) => active.ready = Instant::now() + Duration::from_secs(5),
+            Err(error) if drain => return Err(error),
+            Err(error) => {
+                eprintln!("{error:#}");
+                if parked_ready && active.pending.is_none() {
+                    parked = None;
+                    if current.pending.is_none() {
+                        current.ready = Instant::now() + Duration::from_secs(30);
+                    }
+                } else {
+                    active.ready = Instant::now() + Duration::from_secs(30);
+                }
+            }
+        }
+    }
 }
 
 async fn evaluate_roots(
@@ -781,26 +878,100 @@ async fn main() -> Result<()> {
     if operation == "watch" {
         start_watch_engines(&database, &engine, &admission, executable);
     }
-    let mut pending = None;
-    loop {
-        match turn(&path, &engine, &admission, &mut pending).await {
-            Ok(Turn::QueueDeferred) => sleep(Duration::from_millis(250)).await,
-            Ok(Turn::Replay) => sleep(Duration::from_secs(2)).await,
-            Ok(Turn::Finished) => {}
-            Ok(Turn::Idle) if operation == "drain" => return report(&status).await,
-            Err(err) if operation == "drain" => return Err(err),
-            Ok(Turn::Idle) => sleep(Duration::from_secs(5)).await,
-            Err(err) => {
-                eprintln!("{err:#}");
-                sleep(Duration::from_secs(30)).await;
-            }
-        }
+    let drain = operation == "drain";
+    run_publication(&path, &engine, &admission, drain).await?;
+    if drain {
+        return report(&status).await;
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn queue_deferred_predecessor_yields_to_shared_work_and_replays_exactly() -> Result<()> {
+        async fn receive(socket: &UnixListener) -> Result<(UnixStream, Vec<u8>, Message)> {
+            let (mut stream, _) = socket.accept().await?;
+            let mut frame = Vec::new();
+            wire::read_frame(&mut stream, &mut frame).await?;
+            let request = serde_json::from_slice(&frame)?;
+            Ok((stream, frame, request))
+        }
+
+        let path = std::env::temp_dir().join(format!("tempo-parked-submit-{}", std::process::id()));
+        let socket = UnixListener::bind(&path)?;
+        let engine = Stockfish::new("/nonexistent/stockfish".into());
+        let admission = Semaphore::new(0);
+        let evidence = serde_json::json!({"status":"evaluated","depth":10,"lines":[]});
+        let work = |token: &str, kind| Work {
+            game: token.into(),
+            ply: 0,
+            token: token.into(),
+            fen: "root".into(),
+            depth: 10,
+            kind,
+        };
+        let legacy = work("predecessor", wire::FindingKind::Fork);
+        let shared = |id| work(
+            if id == 1 { "first" } else { "second" },
+            wire::FindingKind::Simple { id, cursor: 0, generation: 1 },
+        );
+        let committed = wire::SubmitReply::Ok { outcome: wire::Verdict::Published };
+        let deliver = async {
+            let (mut stream, _, command) = receive(&socket).await?;
+            assert!(matches!(command, Message::Next));
+            wire::send(&mut stream, &serde_json::json!({
+                "status": "ok", "work": legacy, "evidence": evidence,
+            })).await?;
+            let (mut stream, original, command) = receive(&socket).await?;
+            assert!(matches!(command, Message::Submit { work, .. } if work.token == legacy.token));
+            wire::send(&mut stream, &wire::SubmitReply::QueueDeferred).await?;
+
+            let (mut stream, _, command) = receive(&socket).await?;
+            ensure!(matches!(command, Message::NextShared), "Deferred predecessor did not yield");
+            wire::send(&mut stream, &serde_json::json!({
+                "status": "ok", "work": shared(1), "evidence": evidence,
+            })).await?;
+            let (mut stream, _, command) = receive(&socket).await?;
+            assert!(matches!(command, Message::Submit { work, .. } if work.token == "first"));
+            // As a real shared turn can outlast the retry interval, make the parked
+            // receipt due while this turn is busy, with more shared work ready.
+            sleep(Duration::from_millis(350)).await;
+            wire::send(&mut stream, &committed).await?;
+
+            let (mut stream, replay, _) = receive(&socket).await?;
+            assert_eq!(replay, original);
+            wire::send(&mut stream, &wire::SubmitReply::QueueDeferred).await?;
+            let (mut stream, _, command) = receive(&socket).await?;
+            assert!(matches!(command, Message::NextShared));
+            wire::send(&mut stream, &serde_json::json!({
+                "status": "ok", "work": shared(2), "evidence": evidence,
+            })).await?;
+            let (stream, pending_shared, command) = receive(&socket).await?;
+            assert!(matches!(command, Message::Submit { work, .. } if work.token == "second"));
+            // An ambiguous shared reply must preserve that Submit independently.
+            drop(stream);
+            let (mut stream, replay, _) = receive(&socket).await?;
+            assert_eq!(replay, original);
+            wire::send(&mut stream, &committed).await?;
+            let (mut stream, replay, _) = receive(&socket).await?;
+            assert_eq!(replay, pending_shared);
+            wire::send(&mut stream, &committed).await?;
+
+            let (mut stream, _, command) = receive(&socket).await?;
+            assert!(matches!(command, Message::Next));
+            wire::send(&mut stream, &serde_json::json!({"status": "ok", "work": null})).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = timeout(Duration::from_secs(8), async {
+            tokio::try_join!(run_publication(&path, &engine, &admission, true), deliver)
+        }).await;
+        fs::remove_file(path)?;
+        result??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn retained_scores_submit_with_no_available_engine_permit() -> Result<()> {
@@ -849,7 +1020,7 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         };
         let (handled, delivered) = timeout_at(Instant::now() + Duration::from_secs(5), async {
-            tokio::join!(turn(&path, &engine, &admission, &mut pending), deliver)
+            tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::Next), deliver)
         })
         .await?;
         delivered?;
@@ -908,7 +1079,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             };
             let (handled, delivered) =
-                tokio::join!(turn(&path, &engine, &admission, &mut pending), deliver);
+                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::Next), deliver);
             delivered?;
             assert_eq!(handled?, outcome);
             assert_eq!(pending.is_none(), complete);
@@ -962,7 +1133,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             };
             let (handled, delivered) =
-                tokio::join!(turn(&path, &engine, &admission, &mut pending), deliver);
+                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::Next), deliver);
             delivered?;
             assert_eq!(handled?, Turn::Finished);
             assert!(pending.is_none());
@@ -986,7 +1157,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             };
             let (handled, delivered) =
-                tokio::join!(turn(&path, &engine, &admission, &mut pending), next);
+                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::Next), next);
             delivered?;
             assert_eq!(handled?, Turn::Idle);
         }
@@ -1124,7 +1295,7 @@ mod tests {
         let engine = Stockfish::new("/nonexistent/stockfish".into());
         let mut pending = None;
         let (work, observed) =
-            tokio::join!(turn(&socket, &engine, &admission, &mut pending), async {
+            tokio::join!(turn(&socket, &engine, &admission, &mut pending, Message::Next), async {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 assert!(matches!(
                     wire::read(&mut stream).await.unwrap(),
