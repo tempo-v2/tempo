@@ -33,20 +33,32 @@ const ARCHIVE_APPLY_FINDINGS: usize = 4;
 
 /// The optional Catalog batch can invalidate Queue's required order. Sample its
 /// owner within the very transaction that would apply the sealed checkpoint.
-fn apply_mate_maintenance(
-    db: &mut Connection,
+fn apply_mate_maintenance_in(
+    tx: &rusqlite::Transaction<'_>,
     batch: &game_pipeline::DetectorBatch,
     mut pacing: PublicationPacing,
     now: Instant,
     study_time: i64,
 ) -> Result<PublicationPacing> {
-    let tx = db.transaction_with_behavior(Immediate)?;
-    let ready = queue_store::maintenance_order(&tx, study_time)?;
+    let ready = queue_store::maintenance_order(tx, study_time)?;
     if pacing.admit(now, ready) {
-        game_pipeline::apply_detector_in(&tx, batch)?;
+        game_pipeline::apply_detector_in(tx, batch)?;
     } else {
-        job_store::yield_turn(&tx, batch.job, None, 0)?;
+        job_store::yield_turn(tx, batch.job, None, 0)?;
     }
+    Ok(pacing)
+}
+
+#[cfg(test)]
+fn apply_mate_maintenance(
+    db: &mut Connection,
+    batch: &game_pipeline::DetectorBatch,
+    pacing: PublicationPacing,
+    now: Instant,
+    study_time: i64,
+) -> Result<PublicationPacing> {
+    let tx = db.transaction_with_behavior(Immediate)?;
+    let pacing = apply_mate_maintenance_in(&tx, batch, pacing, now, study_time)?;
     tx.commit()?;
     Ok(pacing)
 }
@@ -249,7 +261,8 @@ fn detector_turn(
     mate_maintenance: &mut PublicationPacing,
 ) -> Result<bool> {
     let id = job.id;
-    let archive_apply_is_optional = whole_archive && job.operation != "mate_backfill";
+    let mate_maintenance_job = matches!(job.operation.as_str(), "mate_audit" | "mate_backfill");
+    let paced_writer = whole_archive || mate_maintenance_job;
     let (version, sealed) = db.detector_checkpoint(id)?;
     let cursor = if whole_archive {
         let cursor = ArchiveCheckpoint::decode(db.cursor(id)?.as_deref())?;
@@ -296,7 +309,7 @@ fn detector_turn(
             db,
             &file,
             job.window_offset,
-            if archive_apply_is_optional {
+            if paced_writer {
                 ARCHIVE_APPLY_FINDINGS.min(game_pipeline::max_findings_per_apply(detector))
             } else {
                 game_pipeline::max_findings_per_apply(detector)
@@ -335,15 +348,12 @@ fn detector_turn(
                 .transpose()?,
         };
         let released = batch.finished;
-        if matches!(job.operation.as_str(), "mate_audit" | "mate_backfill")
-            && !batch.findings.is_empty()
-        {
+        if mate_maintenance_job && !batch.findings.is_empty() {
             let pacing = *mate_maintenance;
-            *mate_maintenance = writer.background_until(deadline, move |db| {
-
-                apply_mate_maintenance(db, &batch, pacing, Instant::now(), Utc::now().timestamp())
+            *mate_maintenance = writer.archive_write(deadline, move |tx| {
+                apply_mate_maintenance_in(tx, &batch, pacing, Instant::now(), Utc::now().timestamp())
             })?;
-        } else if archive_apply_is_optional {
+        } else if paced_writer {
             writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch))?;
         } else {
             writer.background_until(deadline, move |db| {
@@ -392,7 +402,7 @@ fn detector_turn(
         .map(serde_json::to_string)
         .transpose()?;
     if detector == Detector::Repertoire {
-        if archive_apply_is_optional {
+        if paced_writer {
             writer.archive_write(deadline, move |tx| {
                 game_pipeline::feed_feedback_in(tx, id, &game, next_cursor.as_deref())
             })?;
@@ -404,7 +414,7 @@ fn detector_turn(
         return Ok(true);
     }
     let produce = || db.tactic_plan(&game, detector, version, deadline);
-    let file = if job.archive_maintenance {
+    let file = if paced_writer {
         staging.paced_output_until(writer, id, Kind::Detector, &game, deadline, produce)?
     } else {
         staging.output_until(writer, id, Kind::Detector, &game, deadline, produce)?
@@ -423,7 +433,7 @@ fn detector_turn(
             finished: true,
             cursor: next_cursor,
         };
-        if archive_apply_is_optional {
+        if paced_writer {
             writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch))?;
         } else {
             writer.background_until(deadline, move |db| game_pipeline::apply_detector(db, &batch))?;
@@ -431,7 +441,7 @@ fn detector_turn(
         staging.request_reclaim();
         return Ok(true);
     };
-    if archive_apply_is_optional {
+    if paced_writer {
         writer.archive_write(deadline, move |tx| job_store::seal_detector(tx, id, &game, &file))?;
     } else {
         writer.background_until(deadline, move |db| game_pipeline::seal_detector(db, id, &game, &file))?;
@@ -1458,6 +1468,81 @@ mod tests {
         crate::game_payload_store::stage_fixture(db, "mates", Kind::Detector, &bytes)?;
         game_pipeline::seal_detector(db, job, game_id, "mates")?;
         Ok(batch)
+    }
+
+    #[test]
+    fn retained_mate_backfill_waits_for_the_writer_and_prepared_study() -> Result<()> {
+        use crate::{Database, daily_store, games, queue_store::MaintenanceOrder};
+        use std::sync::mpsc;
+
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("mate-backfill.sqlite3");
+        let mut db = Database::init(&database)?;
+        let batch = sealed_maintenance_batch(&mut db)?;
+        let cursor = serde_json::to_string(&ArchiveCheckpoint::Ordinal {
+            v2: ArchiveCursor { through: games::archive_end(&db)?, after_ordinal: 0, legacy_after_id: None },
+        })?;
+        db.execute("UPDATE jobs SET operation='mate_backfill',cursor=?2 WHERE id=?1", (batch.job, &cursor))?;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let _enter = runtime.enter();
+        let writer = Writer::start(Database::open(&database)?, None)?;
+        let staging = Staging::default();
+        let read = JobReads::open(&database)?;
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let run_job = |job: &Job, pacing: &mut PublicationPacing| {
+            let deadline = deadline();
+            read.within_turn(deadline, || {
+                detector_turn(&read, &writer, &staging, job, Detector::Mate, true, deadline, pacing)
+            })
+        };
+        let checkpoint = |db: &Connection| -> Result<(String, Option<String>, u64, String)> {
+            Ok(db.query_row(
+                "SELECT status,game_payload_id,window_offset,cursor FROM jobs WHERE id=?1",
+                [batch.job], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )?)
+        };
+        let job = job_store::next(&mut db, None, true)?.context("missing retained mate backfill")?;
+        assert_eq!(job.id, batch.job);
+        assert!(job.archive_maintenance);
+        let claimed = checkpoint(&db)?;
+
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let foreground = writer.submit(false, move |_| {
+            entered.send(())?;
+            gate.recv_timeout(Duration::from_secs(2))?;
+            Ok(())
+        })?;
+        started.recv_timeout(Duration::from_secs(1)).context("foreground did not enter the writer")?;
+        let mut pacing = PublicationPacing::default();
+        let attempt = run_job(&job, &mut pacing);
+        let _ = release.send(());
+        let rejected = attempt.expect_err("mate backfill waited on the foreground writer");
+        assert!(turn_can_resume(&rejected));
+        runtime.block_on(foreground.wait()).context("backfill did not yield before the writer hold expired")?;
+        assert_eq!(checkpoint(&db)?, claimed);
+        assert!(pacing.wait(Instant::now()).is_none());
+
+        yield_turn(&writer, deadline(), job.id, None, 0)?;
+        let retry = job_store::next(&mut db, None, true)?.context("missing deferred backfill")?;
+        assert!(matches!(queue_store::maintenance_order(&db, Utc::now().timestamp())?, MaintenanceOrder::Preparing));
+        assert!(run_job(&retry, &mut pacing)?);
+        let (status, seal, after, saved_cursor) = checkpoint(&db)?;
+        assert_eq!((status.as_str(), seal, after, saved_cursor), ("queued", claimed.1, claimed.2, claimed.3));
+
+        let study_time = Utc::now().timestamp();
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, study_time)?;
+        assert!(matches!(queue_store::maintenance_order(&db, study_time)?, MaintenanceOrder::NoTacticOffer));
+        let retry = job_store::next(&mut db, None, true)?.context("missing backfill after Study preparation")?;
+        assert!(run_job(&retry, &mut pacing)?);
+        let (_, seal, _, saved_cursor) = checkpoint(&db)?;
+        assert!(seal.is_none());
+        assert_ne!(saved_cursor, cursor);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_mate_cards", [], |row| row.get::<_, i64>(0))?, 1);
+        writer.close();
+        Ok(())
     }
 
     #[test]
