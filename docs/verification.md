@@ -71,3 +71,30 @@ landscape that counts, notices, Add more and transitions between opening and
 tactic cards leave the board in place. Check that rotation and keyboard entry
 still fit the whole board. In Settings, toggle Dark mode and reload both
 browser entry points to check that each origin keeps its saved preference.
+
+### Study while an archive scan runs
+
+On a disposable retained database, compare the same Study commands with the
+archive idle, advancing and failing. Sample request wait and handling
+separately from SQLite commit. Verify that the existing activity and accepted
+receipts survive and that a repeat command adds no effects. Sample the
+prepared order generation across unchanged idle periods and verify that a
+real eligibility change still triggers publication.
+
+The read executors retain at most one read-only connection per existing
+physical worker for application context, Current Study, Study counts and the
+opening correction count. Each query gets its own transaction and work limits.
+Queue preparation retains an idle connection for short probes. The correction
+lane wakes on coalesced hints after writer turns exit their transactions.
+Inserts into opening priority and updates to the daily clock supply hints.
+Only a changed authoring identity or a new indexed goal after the cursor
+can start capture between 60-second deferred-proof and cleanup sweeps.
+
+Games Runner starts at most one archive or comparison turn per 100 ms cooldown. Other
+eligible Games work can claim during that interval. The background scan
+intake, detector publication, comparison feeder and comparison report apply yield to foreground
+commands and required Queue publication through the optional writer slot.
+Admission into that slot is limited to 15 ms and the transaction receives a
+10 ms pre-commit budget. Detector apply takes at most four observations per turn. Comparison
+report apply takes at most four decisions per turn. An expired apply leaves the last committed checkpoint available for
+retry. Existing single-writer commit semantics preserve any accepted effects.

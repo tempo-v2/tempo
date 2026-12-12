@@ -60,6 +60,12 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
     check_boundary daily_store::tests::first_game_tactic_answer_keeps_its_prepared_successor
     check_boundary daily_store::tests::game_offer_scan_continues_after_optional_checkpoint_writer_expires
+    check_boundary optional_read::tests::study_reader_reuses_idle_handles_and_releases_snapshots
+    check_boundary daily_store::tests::correction_worker_waits_for_committed_goal_and_authoring_changes
+    check_boundary job_store::tests::archive_cooldown_preserves_checkpoints_and_other_ready_jobs
+    check_boundary jobs::tests::archive_comparison_waits_behind_foreground_with_its_checkpoint_intact
+    check_boundary jobs::tests::retained_mate_backfill_waits_for_the_writer_and_prepared_study
+    check_boundary jobs::tests::retained_archive_cursor_and_completion_yield_to_the_foreground_writer
     check_boundary daily_store::tests::game_offer_worker_publishes_under_its_own_sql_capability
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation
     check_boundary daily_store::tests::regular_daily_work_precedes_large_captured_and_game_backlogs

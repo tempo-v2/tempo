@@ -6,7 +6,7 @@ use crate::{
         self,
         miss_counts::{Mismatch, write_mismatch},
     },
-    job_store::{self, Admission as RunnerAdmission, MAX_APPLY_ROWS, MAX_FINDINGS_PER_APPLY},
+    job_store::{self, Admission as RunnerAdmission, MAX_APPLY_ROWS},
     scanner::{self, REPERTOIRE_VERSION, RepertoireDecision, RepertoireOutcome},
 };
 use anyhow::{Context, Result, ensure};
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 pub const MAX_REPORT_BYTES: usize = 256 * 1024;
+const COMPARISON_APPLY_DECISIONS: usize = 4;
 const MAX_DECISIONS: usize = chess::MAX_PLIES / 2;
 
 #[derive(Debug)]
@@ -512,7 +513,7 @@ impl Batch {
         bytes: Vec<u8>,
     ) -> Result<Self> {
         let report = validate_report(&bytes, &claim, version, before).map_err(DamagedCheckpoint)?;
-        let through = (before + MAX_FINDINGS_PER_APPLY).min(report.decisions.len());
+        let through = (before + COMPARISON_APPLY_DECISIONS).min(report.decisions.len());
         let prefixes = games::miss_counts::prefixes(
             db,
             &claim.pair.game,
@@ -538,8 +539,15 @@ impl Batch {
     }
 }
 
+#[cfg(test)]
 pub fn apply(db: &mut Connection, batch: &Batch) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
+    apply_in(&tx, batch)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn apply_in(tx: &Transaction<'_>, batch: &Batch) -> Result<()> {
     let before = tx.total_changes();
     let finished = batch.finished();
     let version = batch.report.comparator_version;
@@ -550,7 +558,7 @@ pub fn apply(db: &mut Connection, batch: &Batch) -> Result<()> {
     )?;
     ensure!(generation == batch.claim.generation, "comparison checkpoint changed");
     job_store::advance_comparison(
-        &tx,
+        tx,
         job_store::ComparisonCheckpoint {
             job: batch.job,
             game: &batch.claim.pair.game,
@@ -563,7 +571,7 @@ pub fn apply(db: &mut Connection, batch: &Batch) -> Result<()> {
     for decision in &batch.report.decisions[batch.before..batch.through] {
         if let RepertoireOutcome::Differed { answer_version, .. } = &decision.outcome {
             write_mismatch(
-                &tx,
+                tx,
                 Mismatch {
                     game: &batch.claim.pair.game,
                     ply: decision.ply,
@@ -592,20 +600,18 @@ pub fn apply(db: &mut Connection, batch: &Batch) -> Result<()> {
         )?;
         ensure!(changed == 1, "comparison work changed");
     } else {
-        job_store::yield_turn(&tx, batch.job, None, 0)?;
+        job_store::yield_turn(tx, batch.job, None, 0)?;
     }
     ensure!(
         tx.total_changes() - before <= MAX_APPLY_ROWS,
         "comparison apply exceeds row budget"
     );
-    tx.commit()?;
     Ok(())
 }
 
 /// Settle the damaged generation before a retry can start a replacement.
 /// Prior completed reports and accepted mismatch observations remain available.
-pub fn fail_damaged_checkpoint(db: &mut Connection, job: i64, generation: i64, file: &str) -> Result<()> {
-    let tx = db.transaction_with_behavior(Immediate)?;
+pub(crate) fn fail_damaged_checkpoint(tx: &Transaction<'_>, job: i64, generation: i64, file: &str) -> Result<()> {
     ensure!(
         tx.execute(
             "UPDATE repertoire_feedback SET checkpoint_damaged=1 WHERE job_id=?1 AND generation=?2",
@@ -613,8 +619,7 @@ pub fn fail_damaged_checkpoint(db: &mut Connection, job: i64, generation: i64, f
         )? == 1,
         "comparison generation changed"
     );
-    job_store::fail_damaged_comparison(&tx, job, file)?;
-    tx.commit()?;
+    job_store::fail_damaged_comparison(tx, job, file)?;
     Ok(())
 }
 

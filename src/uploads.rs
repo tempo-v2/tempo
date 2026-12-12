@@ -76,6 +76,42 @@ struct WorkerOutput {
     bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+enum OutputWriter<'a> {
+    Ordinary(&'a Writer),
+    Paced(&'a Writer),
+}
+
+impl<'a> OutputWriter<'a> {
+    fn writer(self) -> &'a Writer {
+        match self {
+            Self::Ordinary(writer) | Self::Paced(writer) => writer,
+        }
+    }
+
+    fn write<T: Send + 'static>(
+        self,
+        deadline: Instant,
+        apply: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        match self {
+            Self::Ordinary(writer) => writer.background_until(deadline, move |db| apply(db)),
+            Self::Paced(writer) => writer.archive_write(deadline, move |tx| apply(tx)),
+        }
+    }
+
+    fn append(self, id: String, offset: usize, bytes: Vec<u8>, deadline: Instant) -> Result<()> {
+        match self {
+            Self::Ordinary(writer) => writer.background_until(deadline, move |db| {
+                game_payload_store::append(db, &id, offset, &bytes)
+            }),
+            Self::Paced(writer) => writer.archive_write(deadline, move |tx| {
+                game_payload_store::append_in(tx, &id, offset, &bytes)
+            }),
+        }
+    }
+}
+
 #[derive(Default)]
 struct WorkerOutputs {
     provider: Mutex<Option<WorkerOutput>>,
@@ -220,8 +256,32 @@ impl Staging {
         deadline: Instant,
         produce: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<Option<String>> {
+        self.output_with(OutputWriter::Ordinary(writer), job, kind, basis, deadline, produce)
+    }
+
+    pub(crate) fn paced_output_until(
+        &self,
+        writer: &Writer,
+        job: i64,
+        kind: Kind,
+        basis: &str,
+        deadline: Instant,
+        produce: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Option<String>> {
+        self.output_with(OutputWriter::Paced(writer), job, kind, basis, deadline, produce)
+    }
+
+    fn output_with(
+        &self,
+        writer: OutputWriter<'_>,
+        job: i64,
+        kind: Kind,
+        basis: &str,
+        deadline: Instant,
+        produce: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Option<String>> {
         let mut pending = self.worker_outputs.slot(kind)?.try_lock().map_err(|_| Unavailable)?;
-        let proposal = writer.background_until(deadline, move |db| {
+        let proposal = writer.write(deadline, move |db| {
             game_payload_store::recover_output(db, job, kind)
         })?;
         let id = match proposal {
@@ -240,7 +300,7 @@ impl Staging {
                 if written == 0 && buffer.bytes.len() != size {
                     let id = id.clone();
                     let size = buffer.bytes.len();
-                    writer.background_until(deadline, move |db| {
+                    writer.write(deadline, move |db| {
                         game_payload_store::size_output_reservation(db, &id, size)
                     })?;
                 }
@@ -252,7 +312,7 @@ impl Staging {
                 if pending.as_ref().is_some_and(|buffer| buffer.job == job) {
                     *pending = None;
                 }
-                writer.background_until(deadline, move |db| {
+                writer.write(deadline, move |db| {
                     game_payload_store::retire_output(db, job, &id)
                 })?;
                 return Err(Unavailable.into());
@@ -260,7 +320,7 @@ impl Staging {
             None => {
                 ensure!(pending.is_none(), Unavailable);
                 let id = format!("{:032x}", rand::random::<u128>());
-                writer.background_until(deadline, {
+                writer.write(deadline, {
                     let id = id.clone();
                     let basis = basis.to_owned();
                     move |db| game_payload_store::reserve_output(db, job, &id, &basis, kind, kind.limit())
@@ -271,14 +331,14 @@ impl Staging {
         let bytes = produce()?;
         ensure!(bytes.len() <= kind.limit(), "Games output exceeds its byte limit");
         if bytes.is_empty() {
-            writer.background_until(deadline, move |db| {
+            writer.write(deadline, move |db| {
                 game_payload_store::retire_output(db, job, &id)
             })?;
             return Ok(None);
         }
         *pending = Some(WorkerOutput { job, id: id.clone(), bytes });
         let buffer = pending.as_ref().unwrap();
-        writer.background_until(deadline, {
+        writer.write(deadline, {
             let id = id.clone();
             let size = buffer.bytes.len();
             move |db| game_payload_store::size_output_reservation(db, &id, size)
@@ -312,20 +372,16 @@ impl Staging {
     }
 
     fn append_output(
-        writer: &Writer,
+        writer: OutputWriter<'_>,
         id: &str,
         bytes: &[u8],
         written: usize,
         deadline: Instant,
     ) -> Result<()> {
-        let shutdown = writer.stopping();
+        let shutdown = writer.writer().stopping();
         for (ordinal, chunk) in bytes.chunks(CHUNK).enumerate().skip(written.div_ceil(CHUNK)) {
             ensure!(Instant::now() < deadline && !*shutdown.borrow(), Unavailable);
-            let id = id.to_owned();
-            let chunk = chunk.to_vec();
-            writer.background_until(deadline, move |db| {
-                game_payload_store::append(db, &id, ordinal * CHUNK, &chunk)
-            })?;
+            writer.append(id.to_owned(), ordinal * CHUNK, chunk.to_vec(), deadline)?;
         }
         Ok(())
     }

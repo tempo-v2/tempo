@@ -16,7 +16,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Days, Local, NaiveDate, Utc};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate, hooks::Action, params};
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -106,6 +106,7 @@ struct Quantum {
     sql_end: Arc<Mutex<Option<Instant>>>,
     empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
     correction_cursor: Cell<game_openings::correction_count::Cursor>,
+    idle_reader: RefCell<Option<Connection>>,
     game_scan: RefCell<Option<game_openings::ScanContinuation>>,
     game_prefixes: game_openings::PrefixCache,
     correction_prefixes: game_openings::PrefixCache,
@@ -252,12 +253,14 @@ impl Day {
 
 fn day(db: &Connection, key: &str) -> Result<Option<Day>> {
     Ok(db
-        .query_row(
+        .prepare_cached(
             "SELECT cutoff,high_water,daily_day.opening_limit+opening_extra,daily_day.tactic_limit+tactic_extra,
                 mode,due_head,due_coverage,openings_version,tactics_version,opening_order,
                 fresh_order,commitments,mix_balance,opening_new_head,tactic_new_head,paused,tactic_first_grades,
                 intake_state<>'regular'
          FROM daily_day CROSS JOIN new_opening_settings WHERE day=?1",
+        )?
+        .query_row(
             [key],
             |r| {
                 Ok(Day {
@@ -297,8 +300,9 @@ struct Clock {
     current_day: Option<String>,
 }
 fn clock(db: &Connection) -> Result<Clock> {
-    Ok(db.query_row(
+    Ok(db.prepare_cached(
         "SELECT openings,tactics,coverage,last_order_day,current_day,authoring,priority,sequence FROM daily_clock",
+    )?.query_row(
         [],
         |r| {
             Ok(Clock {
@@ -2267,6 +2271,56 @@ async fn stage_if_needed(
     Ok(())
 }
 
+/// Idle turns share a reader. An active capture owns its connection through
+/// any yield and never lends an open snapshot to another lane.
+struct PreparationReader<'a> {
+    db: Option<Connection>,
+    idle: Option<&'a RefCell<Option<Connection>>>,
+}
+
+impl std::ops::Deref for PreparationReader<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.db.as_ref().expect("reader is held until drop")
+    }
+}
+
+impl Drop for PreparationReader<'_> {
+    fn drop(&mut self) {
+        if let Some(idle) = self.idle
+            && let Some(db) = self.db.take()
+            && db.is_autocommit()
+        {
+            db.progress_handler(0, None::<fn() -> bool>);
+            idle.replace(Some(db));
+        }
+    }
+}
+
+fn preparation_read<'a>(
+    path: &Path,
+    deadline: Instant,
+    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    quantum: &'a Quantum,
+) -> Result<PreparationReader<'a>> {
+    ensure!(
+        Instant::now() < deadline && !stop.is_some_and(|stop| *stop.borrow()),
+        crate::writer::Unavailable
+    );
+    let idle = Some(&quantum.idle_reader);
+    // SQLite authorizes when a statement is prepared. Keep real guard runs
+    // on fresh connections with the exact lane's authorizer.
+    #[cfg(test)]
+    let idle = idle.filter(|_| !tests::has_worker_read_guard());
+    let db = match idle.and_then(RefCell::take) {
+        Some(db) => db,
+        None => capture_before(path, deadline, stop)?,
+    };
+    quantum.limit_sql(&db, deadline, stop);
+    Ok(PreparationReader { db: Some(db), idle })
+}
+
 fn capture_before(
     path: &Path,
     limit: Instant,
@@ -2539,8 +2593,7 @@ async fn turn_controlled(
         reclaim_preparation(preparation, key, now, old_day_after).await;
         return Ok(false);
     }
-    let read = capture_before(path, read_deadline, preparation.shutdown())?;
-    quantum.limit_sql(&read, read_deadline, preparation.shutdown());
+    let read = preparation_read(path, read_deadline, preparation.shutdown(), quantum)?;
     match lane {
         Lane::AddNew => return add_new::turn(&read, preparation, now, add_new::Kind::Opening, quantum).await,
         Lane::TacticAddNew => return add_new::turn(&read, preparation, now, add_new::Kind::Tactic, quantum).await,
@@ -2722,13 +2775,20 @@ fn finish_stopping_lane(lane: Lane, error: anyhow::Error) -> Result<()> {
     }
 }
 
+fn correction_basis_may_have_changed(action: Action, schema: &str, table: &str) -> bool {
+    schema == "main" && matches!(
+        (action, table),
+        (Action::SQLITE_INSERT, "opening_priority") | (Action::SQLITE_UPDATE, "daily_clock")
+    )
+}
+
 pub fn run(
     path: &Path,
     writer: Writer,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     type Work<'a> = Pin<Box<dyn Future<Output = Result<bool>> + 'a>>;
-    writer.register_study_preparation();
+    writer.register_study_preparation(correction_basis_may_have_changed);
     let preparation = Preparation::Required(&writer, &shutdown);
     let priority = RefCell::new(None);
     let old_day_after = RefCell::new(None);
@@ -2752,6 +2812,7 @@ pub fn run(
     });
     let mut offset = 0;
     let mut stopping_failure = None;
+    let mut correction_backoff = Instant::now();
     loop {
         let now = Utc::now().timestamp();
         let mut progressed = false;
@@ -2763,7 +2824,17 @@ pub fn run(
                 continue;
             }
             if active.is_none() {
-                if *shutdown.borrow() || Instant::now() < *retry {
+                if *shutdown.borrow() {
+                    continue;
+                }
+                let started_at = Instant::now();
+                let due = if matches!(lane, Lane::OpeningCorrectionCount) {
+                    started_at >= correction_backoff
+                        && (writer.take_preparation_change() || started_at >= *retry)
+                } else {
+                    started_at >= *retry
+                };
+                if !due {
                     continue;
                 }
                 *active = Some(Box::pin(turn_controlled(
@@ -2785,7 +2856,8 @@ pub fn run(
                             } else if matches!(lane, Lane::GameOpening) {
                                 *retry = Instant::now() + game_retry.get();
                             } else if matches!(lane, Lane::OpeningCorrectionCount) {
-                                *retry = Instant::now() + Duration::from_secs(1);
+                                *retry = Instant::now() + quantum.correction_cursor.get()
+                                    .retry_delay(Utc::now().timestamp());
                             }
                         }
                         Err(error) if *shutdown.borrow() => {
@@ -2805,6 +2877,9 @@ pub fn run(
                                 Duration::from_secs(2)
                             };
                             *retry = Instant::now() + delay;
+                            if matches!(lane, Lane::OpeningCorrectionCount) {
+                                correction_backoff = *retry;
+                            }
                         }
                     }
                 }
@@ -2896,6 +2971,7 @@ mod tests {
     struct WorkerSqlObservation {
         denied: Vec<String>,
         reader_checks: usize,
+        correction_reads: usize,
         writer_checks: usize,
         accessed: Vec<(Lane, bool)>,
         due_focus_pending_read: bool,
@@ -2949,6 +3025,10 @@ mod tests {
                 apply(db)
             }
         }
+    }
+
+    pub(super) fn has_worker_read_guard() -> bool {
+        WORKER_READ_GUARD.with(|current| current.borrow().is_some())
     }
 
     pub(super) fn install_worker_read_guard(db: &Connection) {
@@ -3408,6 +3488,9 @@ mod tests {
                 observed.writer_checks += 1;
             } else {
                 observed.reader_checks += 1;
+                if lane == Lane::OpeningCorrectionCount {
+                    observed.correction_reads += 1;
+                }
             }
             if !observed.accessed.contains(&(lane, writer)) {
                 observed.accessed.push((lane, writer));
@@ -8535,6 +8618,125 @@ mod tests {
             .context("the first Game goal after the scan wraps")?;
         assert_eq!(serde_json::to_value(view)?["opening"]["guide"], "e2e4");
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn correction_worker_waits_for_committed_goal_and_authoring_changes() -> Result<()> {
+        use game_openings::correction_count::{self, Availability};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("correction-wake.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        db.execute("UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0", [])?;
+        let line = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Wake fixture".into(),
+            color: "white".into(),
+            route: chess::parse_gap_pgn("1. e4 *")?.main,
+            start_at: 0,
+        }, None)?;
+        let card: String = db.query_row("SELECT id FROM active_cards", [], |row| row.get(0))?;
+        let epoch = crate::opening_catalog::reply_epoch(&db, &card)?.context("Published reply")?;
+        let route = crate::opening_catalog::MissRoute {
+            line,
+            root: chess::position_id(&chess::position("")?),
+            moves: vec!["e2e4".into()],
+        };
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_required_test_day(&mut db, now)?;
+        let (shutdown, stop) = tokio::sync::watch::channel(false);
+        let (writer, durable) = Writer::start_joinable(Database::open(&path)?, None, stop.clone())?;
+        let guard = WorkerSqlGuard::default();
+        let worker_guard = guard.clone();
+        let worker = writer.clone();
+        let path = path.clone();
+        let scheduler = tokio::task::spawn_blocking(move || {
+            SCHEDULER_SQL_GUARD.with(|current| current.replace(Some(worker_guard)));
+            let result = run(&path, worker, stop);
+            SCHEDULER_SQL_GUARD.with(|current| current.replace(None));
+            result
+        });
+
+        let result: Result<()> = async {
+            let reads = || guard.0.lock().unwrap().correction_reads;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while reads() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await?;
+            let initial = reads();
+            writer.foreground(|db| {
+                db.execute("UPDATE daily_clock SET authoring=authoring+1", [])?;
+                Ok(())
+            }).await?;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while reads() == initial {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await?;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            let idle = reads();
+            writer.foreground({
+                let card = card.clone();
+                move |db| {
+                    db.execute("UPDATE cards SET title='Irrelevant rename' WHERE id=?1", [&card])?;
+                    Ok(())
+                }
+            }).await?;
+            tokio::time::sleep(Duration::from_millis(1150)).await;
+            assert_eq!(reads(), idle, "the idle lane must neither poll nor react to a display edit");
+
+            let (inserted, uncommitted) = tokio::sync::oneshot::channel();
+            let (commit, held) = std::sync::mpsc::channel();
+            let add = writer.submit(false, move |db| {
+                let tx = db.transaction()?;
+                let (goal, _) = game_openings::accept(&tx, &card, epoch, &route)?;
+                inserted.send(()).map_err(|_| anyhow::anyhow!("Missing test observer"))?;
+                held.recv_timeout(Duration::from_secs(3))?;
+                tx.commit()?;
+                Ok(goal)
+            })?;
+            uncommitted.await?;
+            assert_eq!(correction_count::read(&db, now)?.availability, Availability::Exact { count: 0 });
+            assert_eq!(reads(), idle, "a writer still inside its transaction cannot wake the lane");
+            commit.send(())?;
+            let goal = add.wait().await?;
+            let witness = || -> Result<Option<i64>> {
+                Ok(db.query_row(
+                    "SELECT authoring FROM opening_correction_route WHERE goal=?1",
+                    [goal], |row| row.get(0),
+                ).optional()?)
+            };
+            let published = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Some(published) = witness()? {
+                        return Ok::<_, anyhow::Error>(published);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await??;
+            assert_eq!(correction_count::read(&db, now)?.availability, Availability::Exact { count: 1 });
+
+            let updated = writer.foreground(|db| {
+                db.execute("UPDATE daily_clock SET authoring=authoring+1", [])?;
+                Ok(db.query_row("SELECT authoring FROM daily_clock WHERE singleton=1", [], |row| row.get::<_, i64>(0))?)
+            }).await?;
+            assert!(updated > published);
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while witness()? != Some(updated) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<_, anyhow::Error>(())
+            }).await??;
+            assert_eq!(correction_count::read(&db, now)?.availability, Availability::Exact { count: 1 });
+            assert_worker_guard(&guard);
+            Ok(())
+        }.await;
+        shutdown.send_replace(true);
+        scheduler.await??;
+        writer.close();
+        tokio::task::spawn_blocking(move || durable.join().expect("writer panicked")).await??;
+        result
     }
 
     #[tokio::test(flavor = "multi_thread")]

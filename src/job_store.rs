@@ -246,6 +246,7 @@ pub struct Job {
     pub window_offset: u64,
     pub window_rejected: usize,
     pub replay_upload: bool,
+    pub archive_maintenance: bool,
 }
 
 pub fn valid_user(user: &str) -> Result<&str> {
@@ -733,6 +734,7 @@ fn settle_failed_detector_output(tx: &Transaction<'_>, job: i64) -> Result<()> {
 fn next_deferred_detector(
     db: &Connection,
     allow_mate_maintenance: bool,
+    allow_archive_scan: bool,
 ) -> Result<Option<(i64, i64)>> {
     if !game_payload_store::output_available(db, "detector")? {
         return Ok(None);
@@ -746,8 +748,9 @@ fn next_deferred_detector(
             "SELECT ready_order,id FROM jobs INDEXED BY jobs_deferred_detector_order
              WHERE tactic_detector=?1 AND status='queued' AND deferred_intake='detector'
                AND (?2 OR operation NOT IN ('mate_audit','mate_backfill'))
+               AND (?3 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation IN ('mate_audit','mate_backfill'))))
              ORDER BY ready_order,id LIMIT 1",
-            params![detector.key, allow_mate_maintenance],
+            params![detector.key, allow_mate_maintenance, allow_archive_scan],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         ).optional()?;
         if let Some(lane) = lane
@@ -760,32 +763,49 @@ fn next_deferred_detector(
     Ok(ready)
 }
 
+pub(crate) fn fail_turn(tx: &Transaction<'_>, failed: &FailedTurn) -> Result<()> {
+    if tx.execute(
+        "UPDATE jobs SET status='failed',error=?2 WHERE id=?1 AND status='running'",
+        params![failed.job_id, failed.message],
+    )? == 1
+    {
+        settle_failed_detector_output(tx, failed.job_id)?;
+        refresh_scan_parent(tx, failed.job_id)?;
+    }
+    Ok(())
+}
+
 /// Record a failed turn with the next claim. A refused admission leaves both untouched.
+#[cfg(test)]
 pub fn next(
     db: &mut Connection,
     failed: Option<&FailedTurn>,
     allow_mate_maintenance: bool,
 ) -> Result<Option<Job>> {
+    claim(db, failed, allow_mate_maintenance, true)
+}
+
+pub(crate) fn claim(
+    db: &mut Connection,
+    failed: Option<&FailedTurn>,
+    allow_mate_maintenance: bool,
+    allow_archive_scan: bool,
+) -> Result<Option<Job>> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(failed) = failed
-        && tx.execute(
-            "UPDATE jobs SET status='failed',error=?2 WHERE id=?1 AND status='running'",
-            params![failed.job_id, failed.message],
-        )? == 1
-    {
-        settle_failed_detector_output(&tx, failed.job_id)?;
-        refresh_scan_parent(&tx, failed.job_id)?;
+    if let Some(failed) = failed {
+        fail_turn(&tx, failed)?;
     }
     let ready = tx.query_row(
         "SELECT ready_order,id FROM jobs INDEXED BY jobs_ready_order
          WHERE status='queued' AND deferred_intake IS NULL
            AND (?1 OR operation NOT IN ('mate_audit','mate_backfill'))
+           AND (?2 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_audit','mate_backfill','compare_game'))))
          ORDER BY ready_order,id LIMIT 1",
-        [allow_mate_maintenance],
+        params![allow_mate_maintenance, allow_archive_scan],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
     ).optional()?;
     let mut candidate = ready.map(|key| (key, None));
-    if let Some(key) = next_deferred_detector(&tx, allow_mate_maintenance)?
+    if let Some(key) = next_deferred_detector(&tx, allow_mate_maintenance, allow_archive_scan)?
         && candidate.is_none_or(|(head, _)| key < head)
     {
         candidate = Some((key, Some("detector")));
@@ -794,8 +814,9 @@ pub fn next(
         let feeder = tx.query_row(
             "SELECT ready_order,id FROM jobs INDEXED BY jobs_deferred_order
              WHERE status='queued' AND deferred_intake='feeder' AND deferred_intake IS NOT NULL
+               AND (?1 OR archive_scan_child=0)
              ORDER BY ready_order,id LIMIT 1",
-            [],
+            [allow_archive_scan],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         ).optional()?;
         if let Some(key) = feeder
@@ -811,7 +832,8 @@ pub fn next(
             tx.execute("UPDATE jobs SET deferred_intake=NULL,intake_visible=1 WHERE id=?1", [id])?;
         }
         Some(tx.query_row(
-            "SELECT id,provider,username,operation,window_offset,window_rejected,replay_upload
+            "SELECT id,provider,username,operation,window_offset,window_rejected,replay_upload,
+                    provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_audit','mate_backfill','compare_game'))
              FROM jobs WHERE id=?1",
             [id],
             |r| Ok(Job {
@@ -822,6 +844,7 @@ pub fn next(
                 window_offset: r.get(4)?,
                 window_rejected: r.get(5)?,
                 replay_upload: r.get(6)?,
+                archive_maintenance: r.get(7)?,
             }),
         )?)
     } else {
@@ -859,6 +882,18 @@ pub fn complete(
     checkpoint: Option<(i64, usize)>,
 ) -> Result<()> {
     let tx = db.transaction()?;
+    complete_in(&tx, id, provider, username, checkpoint)?;
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn complete_in(
+    tx: &Transaction<'_>,
+    id: i64,
+    provider: &str,
+    username: &str,
+    checkpoint: Option<(i64, usize)>,
+) -> Result<()> {
     if let Some((through, _)) = checkpoint {
         tx.execute("INSERT INTO provider_checkpoint VALUES (?1,?2,?3)
             ON CONFLICT(provider,username) DO UPDATE SET through_at=max(through_at,excluded.through_at)",
@@ -870,8 +905,7 @@ pub fn complete(
           replay_upload=0,window_offset=0,window_rejected=0 WHERE id=?1",
         params![id, checkpoint.map_or(0, |(_, rejected)| rejected)],
     )?;
-    refresh_scan_parent(&tx, id)?;
-    tx.commit()?;
+    refresh_scan_parent(tx, id)?;
     Ok(())
 }
 
@@ -1514,6 +1548,37 @@ mod tests {
         );
         let count: i64 = db.query_row("SELECT count(*) FROM jobs", [], |row| row.get(0))?;
         assert_eq!(count, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn archive_cooldown_preserves_checkpoints_and_other_ready_jobs() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("paced.sqlite3"))?;
+        db.execute_batch(
+            "INSERT INTO jobs(id,provider,username,operation,status,archive_scan_child,tactic_detector,cursor)
+             VALUES(1,'archive','','scan','queued',0,NULL,NULL),
+                   (2,'archive','','capture_all','queued',1,'capture','saved-detector-checkpoint'),
+                   (3,'archive','','compare_all','queued',1,NULL,'saved-compare-checkpoint'),
+                   (4,'lichess','player','new','queued',0,NULL,NULL);
+             UPDATE jobs SET deferred_intake='detector' WHERE id=2;
+             UPDATE jobs SET deferred_intake='feeder' WHERE id=3;",
+        )?;
+        assert_eq!(claim(&mut db, None, true, false)?.unwrap().id, 4);
+        assert!(claim(&mut db, None, true, false)?.is_none());
+        assert!(claim(&mut db, None, true, true)?.unwrap().archive_maintenance);
+        let job = claim(&mut db, None, true, true)?.unwrap();
+        assert_eq!(job.id, 2);
+        assert_eq!(
+            db.query_row("SELECT cursor FROM jobs WHERE id=?1", [job.id], |row| row.get::<_, String>(0))?,
+            "saved-detector-checkpoint"
+        );
+        let job = claim(&mut db, None, true, true)?.unwrap();
+        assert_eq!(job.id, 3);
+        assert_eq!(
+            db.query_row("SELECT cursor FROM jobs WHERE id=?1", [job.id], |row| row.get::<_, String>(0))?,
+            "saved-compare-checkpoint"
+        );
         Ok(())
     }
 
