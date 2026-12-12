@@ -1,0 +1,1444 @@
+//! One scored material verdict per versioned game occurrence.
+use super::{PublicationPermit, StaleWork, Unavailable};
+use crate::{
+    catalog,
+    chess::{self, forks, line_tactics},
+    db, game_mates, game_tactic_feedback, games,
+    scanner::SimpleFinding,
+    tactic_qualification::{self, Decision, Evidence},
+    tactic_worker_protocol::{Failure, FindingKind, Root, Score, ScoredPosition, Side, Work},
+};
+use anyhow::{Context, Result, ensure};
+use pgn_reader::shakmaty::{Chess, Color, Position};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::time::Instant;
+
+const DEPTH: u8 = crate::tactic_worker_protocol::FORK_COMPARISON_DEPTH;
+const FRESH_TURNS: u8 = 8;
+
+pub(crate) fn record(
+    tx: &Transaction<'_>,
+    revision: i64,
+    game: &str,
+    finding: &SimpleFinding,
+    archive: bool,
+) -> Result<usize> {
+    Ok(tx.execute(
+        "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,archive)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+         ON CONFLICT(game_id,ply,revision) DO NOTHING",
+        params![game, finding.ply, revision, finding.position, finding.played, finding.fen,
+            serde_json::to_string(finding)?, serde_json::to_string(&finding.legal)?, archive],
+    )?)
+}
+
+#[derive(Deserialize)]
+struct Candidates {
+    captures: Vec<String>,
+    forks: Vec<forks::ForkRoot>,
+    lines: Vec<line_tactics::Root>,
+}
+
+struct Occurrence {
+    work: Work,
+    revision: i64,
+    played: String,
+    position: String,
+    candidates: String,
+    legal: Vec<String>,
+    scores: String,
+    engine: Option<String>,
+    cursor: usize,
+    generation: i64,
+    outcome: Option<String>,
+    archive: bool,
+    review_saved: bool,
+}
+
+fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
+    let dataset = db::dataset(db)?;
+    let found = db
+        .query_row(
+            "SELECT game_id,ply,revision,position_id,played,fen,candidates,legal,scores,engine,
+                cursor,generation,outcome,archive,review_saved FROM simple_game_tactic_work WHERE id=?1",
+            [id],
+            |r| {
+                let game: String = r.get(0)?;
+                let ply: usize = r.get(1)?;
+                let revision: i64 = r.get(2)?;
+                let position: String = r.get(3)?;
+                let played: String = r.get(4)?;
+                let fen: String = r.get(5)?;
+                let cursor = r.get(10)?;
+                let generation = r.get(11)?;
+                let token = chess::id(&[
+                    &dataset,
+                    "simple-material-v1",
+                    &game,
+                    &ply.to_string(),
+                    &revision.to_string(),
+                    &position,
+                    &played,
+                    &fen,
+                ]);
+                Ok((
+                    Work {
+                        kind: FindingKind::Simple {
+                            id,
+                            cursor,
+                            generation,
+                        },
+                        game,
+                        ply,
+                        token,
+                        fen,
+                        depth: DEPTH,
+                    },
+                    revision,
+                    played,
+                    position,
+                    r.get(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    cursor,
+                    generation,
+                    r.get(12)?,
+                    r.get(13)?,
+                    r.get(14)?,
+                ))
+            },
+        )
+        .optional()?;
+    found
+        .map(
+            |(
+                work,
+                revision,
+                played,
+                position,
+                candidates,
+                legal,
+                scores,
+                engine,
+                cursor,
+                generation,
+                outcome,
+                archive,
+                review_saved,
+            )| {
+                Ok(Occurrence {
+                    work,
+                    revision,
+                    played,
+                    position,
+                    candidates,
+                    legal: serde_json::from_str(&legal)?,
+                    scores,
+                    engine,
+                    cursor,
+                    generation,
+                    outcome,
+                    archive,
+                    review_saved,
+                })
+            },
+        )
+        .transpose()
+}
+
+pub(super) fn offer(db: &Connection, now: i64) -> Result<Value> {
+    if db::Database::version(db)? < db::SIMPLE_GAME_TACTICS_SCHEMA {
+        return Ok(json!({"status":"ok", "work":null}));
+    }
+    let reviewed_first: bool = db.query_row(
+        "SELECT reviewed_first FROM simple_tactic_phase WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let id = next_id(db, now, reviewed_first)?;
+    let Some(found) = id.map(|id| occurrence(db, id)).transpose()?.flatten() else {
+        return Ok(json!({"status":"ok", "work":null}));
+    };
+    if let Some(root) = found.legal.get(found.cursor) {
+        return Ok(json!({"status":"ok", "work":found.work, "root":root}));
+    }
+    ensure!(
+        found.cursor <= found.legal.len() + 2,
+        "Invalid tactic score cursor"
+    );
+    Ok(json!({"status":"ok", "work":found.work, "evidence":{"status":"terminal"}}))
+}
+
+fn next_id(db: &Connection, now: i64, reviewed_first: bool) -> Result<Option<i64>> {
+    for reviewed in [reviewed_first, !reviewed_first] {
+        let (fresh_turns, deferred_archive) = db.query_row(
+            "SELECT fresh_turns,deferred_archive FROM simple_tactic_scheduling WHERE review_saved=?1",
+            [reviewed],
+            |row| Ok((row.get::<_, u8>(0)?, row.get::<_, Option<bool>>(1)?)),
+        )?;
+        let archive_first = deferred_archive.map_or(fresh_turns >= FRESH_TURNS, |archive| !archive);
+        let queries: &[&str] = if reviewed {
+            &["SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_ready
+               WHERE outcome IS NULL AND review_saved=1 AND archive=?1 AND retry_at<=?2
+               ORDER BY retry_at,id LIMIT 1"]
+        } else {
+            &[
+                "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation
+                 WHERE outcome IS NULL AND review_saved=0 AND cursor>0 AND archive=?1 AND retry_at<=?2
+                 ORDER BY retry_at,id LIMIT 1",
+                "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready
+                 WHERE outcome IS NULL AND review_saved=0 AND cursor=0 AND archive=?1 AND retry_at<=?2
+                 ORDER BY retry_at,id LIMIT 1",
+            ]
+        };
+        for archive in [archive_first, !archive_first] {
+            for sql in queries {
+                let head = db.query_row(sql, params![archive, now], |row| row.get(0)).optional()?;
+                if head.is_some() {
+                    return Ok(head);
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn owns_review(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    if db::Database::version(db)? < db::SIMPLE_GAME_TACTICS_SCHEMA {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work
+            WHERE game_id=?1 AND ply=?2 AND review_saved=1)",
+        params![game, ply],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn owns_publication(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    if db::Database::version(db)? < db::SIMPLE_GAME_TACTICS_SCHEMA {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work
+            WHERE game_id=?1 AND ply=?2 AND outcome IS NOT NULL)",
+        params![game, ply],
+        |row| row.get(0),
+    )?)
+}
+
+fn addressed(db: &Connection, work: &Work) -> Result<(Occurrence, i64, usize)> {
+    let FindingKind::Simple {
+        id,
+        cursor,
+        generation,
+    } = work.kind
+    else {
+        return Err(StaleWork.into());
+    };
+    if db::Database::version(db)? < db::SIMPLE_GAME_TACTICS_SCHEMA {
+        return Err(StaleWork.into());
+    }
+    let found = occurrence(db, id)?.ok_or(StaleWork)?;
+    let accepted_cursor =
+        if generation == found.generation {
+            Some(found.cursor)
+        } else if generation < found.generation {
+            db.query_row(
+            "SELECT cursor FROM simple_tactic_previous_generation WHERE work=?1 AND generation=?2",
+            params![id, generation], |r| r.get(0),
+        ).optional()?
+        } else {
+            None
+        };
+    ensure!(
+        work.token == found.work.token
+            && work.game == found.work.game
+            && work.ply == found.work.ply
+            && work.fen == found.work.fen
+            && work.depth == DEPTH
+            && accepted_cursor.is_some_and(|accepted| cursor <= accepted),
+        StaleWork
+    );
+    Ok((found, id, cursor))
+}
+
+pub(crate) fn retry(tx: &Transaction<'_>, work: &Work, error: Failure, now: i64) -> Result<()> {
+    let (found, id, _) = addressed(tx, work)?;
+    if found.outcome.is_none() && work.kind == found.work.kind {
+        // Busy turns yield without counting against the engine failure backoff.
+        let failed = !matches!(error, Failure::Busy | Failure::Cancelled);
+        let postponed = tx.execute(
+            "UPDATE simple_game_tactic_work SET failures=failures+?3,
+                retry_at=?2+CASE WHEN ?3 THEN min(3600,60*(1<<min(failures,6))) ELSE 1 END
+             WHERE id=?1 AND retry_at<=?2",
+            params![id, now, failed],
+        )?;
+        if postponed == 1 {
+            settle_turn(tx, &found, true)?;
+        }
+    }
+    Ok(())
+}
+
+enum Motif {
+    Capture,
+    Fork(forks::ForkRoot),
+    Line(line_tactics::Kind),
+}
+
+impl Motif {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Capture => "Hanging piece",
+            Self::Fork(_) => "Fork",
+            Self::Line(kind) => kind.label(),
+        }
+    }
+
+    fn order(&self) -> u16 {
+        match self {
+            Self::Capture => 0,
+            Self::Line(kind) => 1 + kind.route_preference(),
+            Self::Fork(_) => 5,
+        }
+    }
+}
+
+struct Choice {
+    motif: Motif,
+    payoff: forks::Payoff,
+    arrows: Vec<[String; 2]>,
+    cp: i64,
+}
+
+impl Choice {
+    fn rank(&self) -> (bool, usize, i64, &str, &[String], u16) {
+        (
+            !matches!(self.motif, Motif::Capture),
+            self.payoff.forced_plies,
+            -self.cp,
+            &self.payoff.movements[0],
+            &self.payoff.movements,
+            self.motif.order(),
+        )
+    }
+}
+
+fn best_material(
+    board: &Chess,
+    candidates: &Candidates,
+    lines: &[Root],
+    played: &str,
+    deadline: Instant,
+) -> Result<Option<(Choice, i64, i64)>> {
+    let side = if board.turn() == Color::White {
+        Side::White
+    } else {
+        Side::Black
+    };
+    let cp = |score: Score| match score {
+        Score::Centipawns { .. } => Some(score.order(side).1),
+        Score::Mate { .. } => None,
+    };
+    let Some(best) = lines.first().and_then(|root| cp(root.score)) else {
+        return Ok(None);
+    };
+    let played_score = lines
+        .iter()
+        .find(|line| line.first_move == played)
+        .context("Missing scored game move")?
+        .score;
+    if cp(played_score).is_some_and(|played| best - played <= tactic_qualification::EQUIVALENT_CP) {
+        return Ok(None);
+    }
+
+    let mut chosen: Option<Choice> = None;
+    let mut consider = |choice: Choice| {
+        if chosen
+            .as_ref()
+            .is_none_or(|previous| choice.rank() < previous.rank())
+        {
+            chosen = Some(choice);
+        }
+    };
+    let eligible = lines.iter().filter_map(|line| {
+        cp(line.score)
+            .filter(|score| best - score <= tactic_qualification::EQUIVALENT_CP)
+            .map(|score| (&line.first_move, score))
+    });
+    for (movement, cp) in eligible.clone() {
+        if candidates.captures.contains(movement) {
+            let capture = chess::parse_move(board, movement)?;
+            if chess::clean_piece_capture(board, capture)
+                && !board.clone().play(capture)?.is_stalemate()
+            {
+                consider(Choice {
+                    motif: Motif::Capture,
+                    arrows: Vec::new(),
+                    cp,
+                    payoff: forks::Payoff {
+                        movements: vec![movement.clone()],
+                        forced_plies: 1,
+                        endings: Vec::new(),
+                        gain: 0,
+                        clean: true,
+                    },
+                });
+            }
+        }
+    }
+    if chosen.is_none() {
+        let mut material = None::<Choice>;
+        let mut consider = |choice: Choice| {
+            if material
+                .as_ref()
+                .is_none_or(|previous| choice.rank() < previous.rank())
+            {
+                material = Some(choice);
+            }
+        };
+        for (movement, cp) in eligible {
+            ensure!(Instant::now() < deadline, Unavailable);
+            for line in candidates
+                .lines
+                .iter()
+                .filter(|line| &line.movement == movement)
+            {
+                if let Some(proof) =
+                    line_tactics::prove(board, line, deadline).map_err(|_| Unavailable)?
+                {
+                    consider(Choice {
+                        motif: Motif::Line(line.kind),
+                        payoff: proof.payoff,
+                        arrows: proof.arrows,
+                        cp,
+                    });
+                }
+            }
+            for fork in candidates
+                .forks
+                .iter()
+                .filter(|fork| &fork.movement == movement)
+            {
+                if let Some(payoff) =
+                    forks::payoff(board, fork, deadline).map_err(|_| Unavailable)?
+                {
+                    consider(Choice {
+                        motif: Motif::Fork(fork.clone()),
+                        payoff,
+                        arrows: Vec::new(),
+                        cp,
+                    });
+                }
+            }
+        }
+        chosen = material;
+    }
+    if let Some(choice) = &mut chosen
+        && matches!(choice.motif, Motif::Capture)
+    {
+        // A capture made safe by the motif is still a one-move win. Attribute
+        // it to the motif only when Chess proves that effect at the same root.
+        let movement = &choice.payoff.movements[0];
+        let mut attributed = None;
+        for root in candidates
+            .lines
+            .iter()
+            .filter(|root| &root.movement == movement)
+        {
+            if attributed
+                .as_ref()
+                .is_some_and(|(kind, _): &(line_tactics::Kind, _)| {
+                    kind.route_preference() <= root.kind.route_preference()
+                })
+            {
+                continue;
+            }
+            if let Some(proof) =
+                line_tactics::prove(board, root, deadline).map_err(|_| Unavailable)?
+                && proof.payoff.forced_plies == 1
+            {
+                attributed = Some((root.kind, proof));
+            }
+        }
+        if let Some((kind, proof)) = attributed {
+            choice.motif = Motif::Line(kind);
+            choice.arrows = proof.arrows;
+            choice.payoff = proof.payoff;
+        }
+    }
+    Ok(chosen.map(|choice| (choice, best, played_score.order(side).1)))
+}
+
+pub(crate) enum Prepared {
+    Replay(String),
+    Score { scores: String, engine: String },
+    Restart,
+    NeedPosition(String),
+    Review(Review),
+    SaveFollowups(String),
+    Finish(Option<Lesson>),
+}
+
+#[derive(Default)]
+pub(crate) struct Review {
+    missed: Option<Missed>,
+    verified_fork: Option<forks::ForkRoot>,
+    better_capture: Option<String>,
+}
+
+struct Missed {
+    motif: &'static str,
+    moves: Vec<String>,
+    played_cp: Option<i64>,
+    chosen_cp: i64,
+    best_cp: i64,
+}
+
+pub(crate) enum Lesson {
+    Capture {
+        answers: Vec<String>,
+        evidence: Evidence,
+    },
+    Line {
+        exercise: crate::full_line::PublishedExercise,
+        label: &'static str,
+        feedback: super::LessonFeedback,
+        evidence: Evidence,
+    },
+}
+
+pub(crate) fn prepare(
+    db: &Connection,
+    work: &Work,
+    evidence: &Evidence,
+    followups: &[ScoredPosition],
+    deadline: Instant,
+) -> Result<Prepared> {
+    let (found, id, cursor) = addressed(db, work)?;
+    if work.kind != found.work.kind {
+        return Ok(Prepared::Replay("kept".to_owned()));
+    }
+    if let Some(outcome) = found.outcome {
+        return Ok(Prepared::Replay(outcome));
+    }
+    let board = super::checked_position(&work.fen, &found.position, &found.played)?;
+    let mut scores: Vec<Root> = serde_json::from_str(&found.scores)?;
+    ensure!(
+        scores.len() == cursor.min(found.legal.len()),
+        "Inconsistent tactic score coverage"
+    );
+    if let Some(root) = found.legal.get(cursor) {
+        ensure!(followups.is_empty(), "Unexpected score follow-up");
+        let line = tactic_qualification::validated_roots(
+            &board,
+            std::slice::from_ref(root),
+            DEPTH,
+            evidence,
+        )
+        .map_err(super::InvalidEvidence)?;
+        let Evidence::Evaluated { engine, .. } = evidence else {
+            unreachable!()
+        };
+        if found
+            .engine
+            .as_ref()
+            .is_some_and(|previous| previous != engine)
+        {
+            return Ok(Prepared::Restart);
+        }
+        scores.push(line[0].clone());
+        return Ok(Prepared::Score {
+            scores: serde_json::to_string(&scores)?,
+            engine: engine.clone(),
+        });
+    }
+    ensure!(
+        matches!(evidence, Evidence::Terminal),
+        "Unexpected finalization payload"
+    );
+    let side = if board.turn() == Color::White {
+        Side::White
+    } else {
+        Side::Black
+    };
+    scores.sort_unstable_by(|a, b| {
+        b.score
+            .order(side)
+            .cmp(&a.score.order(side))
+            .then_with(|| a.first_move.cmp(&b.first_move))
+    });
+    let frame = Evidence::Evaluated {
+        depth: DEPTH,
+        engine: found.engine.context("Missing score engine")?,
+        lines: scores,
+    };
+    let lines = tactic_qualification::validated_roots(&board, &chess::legal(&board), DEPTH, &frame)
+        .map_err(super::InvalidEvidence)?;
+    let mate = game_mates::scored_mate(&board, lines)
+        || game_mates::has_accepted_mate(db, &work.game, work.ply)?
+        || super::retained_learner_mate(db, &work.game, work.ply, &work.fen, &found.played, &board)?
+        || chess::mates::prove(&board, deadline)
+            .map_err(|_| Unavailable)?
+            .is_some();
+    let reviewing = cursor == found.legal.len();
+    let empty = || {
+        if reviewing {
+            Prepared::Review(Review::default())
+        } else {
+            Prepared::Finish(None)
+        }
+    };
+    if mate {
+        return Ok(empty());
+    }
+
+    let candidates: Candidates = serde_json::from_str(&found.candidates)?;
+    let chosen = best_material(&board, &candidates, lines, &found.played, deadline)?;
+    if reviewing {
+        let mut review = Review::default();
+        if let Some(best) = lines.first().filter(|best| {
+            !candidates.forks.is_empty()
+                && tactic_qualification::leads_by_clear_margin(lines, &best.first_move)
+        }) {
+            review.verified_fork = candidates
+                .forks
+                .iter()
+                .find(|fork| fork.movement == best.first_move)
+                .cloned();
+            if review.verified_fork.is_none() {
+                review.better_capture = super::better_capture(
+                    &board,
+                    &found.played,
+                    Decision::BestOutsideCandidates(&best.first_move),
+                )?
+                .map(str::to_owned);
+            }
+        }
+        review.missed = chosen.map(|(choice, best_cp, played_cp)| Missed {
+            motif: choice.motif.label(),
+            moves: choice.payoff.movements,
+            played_cp: lines
+                .iter()
+                .find(|r| r.first_move == found.played)
+                .filter(|r| matches!(r.score, Score::Centipawns { .. }))
+                .map(|_| played_cp),
+            chosen_cp: choice.cp,
+            best_cp,
+        });
+        return Ok(Prepared::Review(review));
+    }
+    let Some((choice, _, _)) = chosen else {
+        return Ok(empty());
+    };
+    let movement = &choice.payoff.movements[0];
+    if candidates.captures.contains(movement) {
+        let (decision, grouped) = tactic_qualification::qualify_capture_at_depth(
+            &board,
+            &candidates.captures,
+            &found.played,
+            &frame,
+            DEPTH,
+        )?;
+        if let Some(answers) = grouped {
+            return Ok(Prepared::Finish(Some(Lesson::Capture {
+                answers,
+                evidence: frame,
+            })));
+        }
+        if matches!(choice.motif, Motif::Capture) {
+            return Ok(Prepared::Finish(
+                (decision == Decision::Unique(movement)).then(|| Lesson::Capture {
+                    answers: vec![movement.clone()],
+                    evidence: frame,
+                }),
+            ));
+        }
+    }
+    if !tactic_qualification::leads_by_clear_margin(lines, movement) {
+        return Ok(Prepared::Finish(None));
+    }
+    ensure!(
+        followups.len() <= crate::tactic_worker_protocol::TACTIC_FOLLOWUP_LIMIT,
+        super::InvalidEvidence(anyhow::anyhow!("Too many tactic follow-ups"))
+    );
+    let saved_followups = cursor == found.legal.len() + 2;
+    let persisted: Vec<ScoredPosition>;
+    let followups = if saved_followups {
+        ensure!(
+            followups.is_empty(),
+            super::InvalidEvidence(anyhow::anyhow!("Saved proof changed"))
+        );
+        let encoded: String = db.query_row(
+            "SELECT followups FROM simple_game_tactic_work WHERE id=?1",
+            [id],
+            |r| r.get(0),
+        )?;
+        persisted = serde_json::from_str(&encoded)?;
+        persisted.as_slice()
+    } else {
+        followups
+    };
+    let (payoff, feedback, label) = match choice.motif {
+        Motif::Fork(root) => {
+            let targets = forks::verified_targets(&board, &root)?;
+            let payoff = match super::scored_fork(&board, &root, followups, deadline)? {
+                super::ScoredFork::Need(fen) => return Ok(Prepared::NeedPosition(fen)),
+                super::ScoredFork::Unproved => return Ok(Prepared::Finish(None)),
+                super::ScoredFork::Proved(payoff) => payoff,
+            };
+            if !saved_followups && !followups.is_empty() {
+                return Ok(Prepared::SaveFollowups(serde_json::to_string(followups)?));
+            }
+            (
+                payoff,
+                super::LessonFeedback::ForkTargets(targets),
+                root.piece.label(),
+            )
+        }
+        Motif::Line(kind) => (
+            choice.payoff,
+            super::LessonFeedback::Arrows(choice.arrows),
+            kind.label(),
+        ),
+        Motif::Capture => unreachable!("Capture uses the capture answer contract"),
+    };
+    let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
+    let moves = serde_json::to_string(&(&payoff.movements, &payoff.endings))?;
+    let version = chess::id(&["simple-game-tactic-v1", &work.token, &moves, label]);
+    let exercise = super::material_exercise(&card, &board, payoff, &version)?;
+    Ok(Prepared::Finish(Some(Lesson::Line {
+        exercise,
+        label,
+        feedback,
+        evidence: frame,
+    })))
+}
+
+pub(crate) fn apply(
+    tx: &Transaction<'_>,
+    work: &Work,
+    prepared: &Prepared,
+    permit: PublicationPermit,
+    now: i64,
+) -> Result<String> {
+    let (found, id, _) = addressed(tx, work)?;
+    if work.kind != found.work.kind {
+        return Ok("kept".to_owned());
+    }
+    if let Some(outcome) = &found.outcome {
+        return Ok(outcome.clone());
+    }
+    let outcome = match prepared {
+        Prepared::Score { engine, scores } => {
+            tx.execute(
+                "UPDATE simple_game_tactic_work SET cursor=cursor+1,scores=?2,engine=?3,
+                 failures=0,retry_at=?4 WHERE id=?1",
+                params![id, scores, engine, now],
+            )?;
+            "kept"
+        }
+        Prepared::Restart => {
+            tx.execute(
+                "INSERT INTO simple_tactic_previous_generation(work,generation,cursor) VALUES(?1,?2,?3)",
+                params![id, found.generation, found.cursor],
+            )?;
+            tx.execute(
+                "UPDATE simple_game_tactic_work SET cursor=0,generation=generation+1,
+                 scores='[]',engine=NULL,failures=0,retry_at=?2 WHERE id=?1",
+                params![id, now + 1],
+            )?;
+            "kept"
+        }
+        Prepared::Review(review) => {
+            save_review(tx, &found, review)?;
+            tx.execute(
+                "UPDATE simple_game_tactic_work SET cursor=cursor+1,review_saved=1,failures=0,retry_at=?2 WHERE id=?1",
+                params![id, now],
+            )?;
+            "kept"
+        }
+        Prepared::SaveFollowups(frames) => {
+            tx.execute(
+                "UPDATE simple_game_tactic_work SET cursor=cursor+1,followups=?2,
+                    failures=0,retry_at=?3 WHERE id=?1",
+                params![id, frames, now],
+            )?;
+            "kept"
+        }
+        Prepared::Finish(lesson) => {
+            let outcome = finish(tx, &found, lesson.as_ref(), permit)?;
+            tx.execute(
+                "UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1",
+                params![id, outcome],
+            )?;
+            outcome
+        }
+        Prepared::Replay(_) | Prepared::NeedPosition(_) => return Err(StaleWork.into()),
+    };
+    settle_turn(tx, &found, false)?;
+    Ok(outcome.to_owned())
+}
+
+fn settle_turn(tx: &Transaction<'_>, found: &Occurrence, postponed: bool) -> Result<()> {
+    tx.execute(
+        "UPDATE simple_tactic_phase SET reviewed_first=NOT ?1
+         WHERE singleton=1 AND reviewed_first=?1",
+        [found.review_saved],
+    )?;
+    tx.execute(
+        "UPDATE simple_tactic_scheduling SET
+            fresh_turns=CASE WHEN ?3 THEN fresh_turns WHEN ?2 THEN 0 ELSE min(fresh_turns+1,?4) END,
+            deferred_archive=CASE WHEN ?3 THEN ?2 ELSE NULL END
+         WHERE review_saved=?1",
+        params![found.review_saved, found.archive, postponed, FRESH_TURNS],
+    )?;
+    Ok(())
+}
+
+fn finish(
+    tx: &Transaction<'_>,
+    found: &Occurrence,
+    lesson: Option<&Lesson>,
+    permit: PublicationPermit,
+) -> Result<&'static str> {
+    let Work { game, ply, fen, .. } = &found.work;
+    let claim = game_mates::material_claim(tx, game, *ply)?;
+    let held = claim == game_mates::MaterialClaim::Held;
+    let retained_mate = !held && super::retained_learner_mate(
+        tx, game, *ply, fen, &found.played, &chess::position(fen)?,
+    )?;
+    let lesson = if retained_mate {
+        withdraw_material_review(tx, game, *ply)?;
+        None
+    } else {
+        lesson
+    };
+    let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
+    let outcome = if held {
+        "kept"
+    } else {
+        match lesson {
+            Some(Lesson::Capture { answers, evidence }) => {
+                permit.require()?;
+                catalog::apply_simple_game_capture(tx, game, *ply, fen, &found.played, answers)?;
+                super::publish_capture_feedback(tx, &card, fen, answers, &found.played, evidence)?;
+                "published"
+            }
+            Some(Lesson::Line {
+                exercise,
+                label,
+                feedback,
+                evidence,
+            }) => {
+                permit.require()?;
+                catalog::publish_game_discovery(
+                    tx,
+                    game,
+                    *ply,
+                    &found.played,
+                    exercise,
+                    &exercise.route().moves[..1],
+                    label,
+                )?;
+                let best = &exercise.route().moves[0];
+                match feedback {
+                    super::LessonFeedback::ForkTargets(targets) => {
+                        game_tactic_feedback::publish(
+                            tx,
+                            &card,
+                            fen,
+                            best,
+                            exercise.version(),
+                            &found.played,
+                            evidence,
+                            targets,
+                        )?;
+                    }
+                    super::LessonFeedback::Arrows(arrows) => {
+                        game_tactic_feedback::publish_with_arrows(
+                            tx,
+                            &card,
+                            fen,
+                            best,
+                            exercise.version(),
+                            &found.played,
+                            evidence,
+                            arrows,
+                        )?;
+                    }
+                }
+                "published"
+            }
+            None => {
+                if catalog::active_game_material(tx, game, *ply)? {
+                    permit.require()?;
+                    catalog::withdraw_game_material_at(tx, game, *ply)?;
+                }
+                "kept"
+            }
+        }
+    };
+    if outcome == "published" {
+        catalog::publish_game_puzzle_day(tx, &card, games::archived_source_day(tx, game)?)?;
+    }
+    if matches!(
+        claim,
+        game_mates::MaterialClaim::AwaitingCapture | game_mates::MaterialClaim::AwaitingMateAudit
+    ) {
+        game_mates::settle_material_audit(
+            tx,
+            &card,
+            if outcome == "published" {
+                "replaced"
+            } else {
+                "withdrawn"
+            },
+        )?;
+    }
+    Ok(outcome)
+}
+
+pub(super) fn withdraw_material_review(
+    tx: &Transaction<'_>, game: &str, ply: usize,
+) -> Result<()> {
+    games::reconcile_material_review(tx, game, ply, None, None)?;
+    games::missed_tactics::withdraw_for_mate(tx, game, ply)
+}
+
+fn save_review(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Result<()> {
+    let Work { game, ply, fen, .. } = &found.work;
+    if game_mates::has_accepted_mate(tx, game, *ply)?
+        || super::retained_learner_mate(
+            tx, game, *ply, fen, &found.played, &chess::position(fen)?,
+        )?
+    {
+        return withdraw_material_review(tx, game, *ply);
+    }
+    games::reconcile_material_review(
+        tx,
+        game,
+        *ply,
+        review
+            .verified_fork
+            .as_ref()
+            .map(|fork| (fork.piece, fork.movement.as_str())),
+        review.better_capture.as_deref(),
+    )?;
+    if let Some(review) = &review.missed {
+        games::missed_tactics::publish(
+            tx,
+            games::missed_tactics::Finding {
+                game,
+                ply: *ply,
+                played: &found.played,
+                motif: review.motif,
+                continuation: &review.moves,
+            },
+            Some(games::missed_tactics::MaterialScores {
+                revision: found.revision,
+                played: review.played_cp,
+                chosen: review.chosen_cp,
+                best: review.best_cp,
+            }),
+        )?;
+    } else {
+        games::missed_tactics::withdraw(tx, game, *ply, found.revision)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    const FORK_AND_CAPTURE: &str = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
+
+    fn scores(board: &Chess, values: &[(&str, i32)]) -> Vec<Root> {
+        let side = if board.turn() == Color::White {
+            Side::White
+        } else {
+            Side::Black
+        };
+        let mut lines = chess::legal(board)
+            .into_iter()
+            .map(|first_move| {
+                let learner_cp = values
+                    .iter()
+                    .find(|(root, _)| *root == first_move)
+                    .map_or(-500, |(_, cp)| *cp);
+                let white = if side == Side::White {
+                    learner_cp
+                } else {
+                    -learner_cp
+                };
+                Root {
+                    first_move,
+                    score: Score::Centipawns { white },
+                }
+            })
+            .collect::<Vec<_>>();
+        lines.sort_by_key(|line| std::cmp::Reverse(line.score.order(side)));
+        lines
+    }
+
+    #[test]
+    fn direct_capture_at_thirty_beats_the_higher_scored_fork() -> Result<()> {
+        let board = chess::position(FORK_AND_CAPTURE)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let candidates = Candidates {
+            captures: vec!["d8d4".into()],
+            forks: forks::roots(&board, deadline)?,
+            lines: Vec::new(),
+        };
+        for (gap, expected) in [(30, "d8d4"), (31, "d8h4")] {
+            let lines = scores(&board, &[("d8h4", 400), ("d8d4", 400 - gap)]);
+            let (choice, best, _) = best_material(&board, &candidates, &lines, "a7a6", deadline)?
+                .context("Expected a material opportunity")?;
+            assert_eq!(choice.payoff.movements[0], expected);
+            assert_eq!(best, 400);
+        }
+        let equivalent_play = scores(&board, &[("d8h4", 400), ("d8d4", 375), ("a7a6", 370)]);
+        assert!(best_material(&board, &candidates, &equivalent_play, "a7a6", deadline)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn ready_archive_continuation_gets_a_turn_after_eight_fresh_commits() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("scheduler.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let board = chess::position(fen)?;
+        let finding = SimpleFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            fen: fen.into(),
+            played: "e1e2".into(),
+            legal: chess::legal(&board),
+            captures: vec!["a1a5".into()],
+            forks: Vec::new(),
+            lines: Vec::new(),
+        };
+        let enqueue = |db: &mut Connection, game, archive| -> Result<()> {
+            let tx = db.transaction()?;
+            games::test_puzzle_game(&tx, game, None)?;
+            assert_eq!(record(&tx, 1, game, &finding, archive)?, 1);
+            tx.commit()?;
+            Ok(())
+        };
+        let step = |db: &mut Connection, game| -> Result<Work> {
+            let offered = offer(db, 0)?;
+            let work: Work = serde_json::from_value(offered["work"].clone())?;
+            assert_eq!(work.game, game);
+            let root = offered["root"].as_str().context("Scored root offer")?;
+            let evidence = Evidence::Evaluated {
+                depth: DEPTH,
+                engine: "fixture".into(),
+                lines: scores(&board, &[("a1a5", 400)])
+                    .into_iter()
+                    .filter(|line| line.first_move == root)
+                    .collect(),
+            };
+            let prepared = prepare(
+                db,
+                &work,
+                &evidence,
+                &[],
+                Instant::now() + Duration::from_secs(5),
+            )?;
+            let tx = db.transaction()?;
+            apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+            let after = tx.total_changes();
+            apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+            assert_eq!(
+                tx.total_changes(),
+                after,
+                "An exact retry cannot spend a turn"
+            );
+            tx.commit()?;
+            Ok(work)
+        };
+
+        enqueue(&mut db, "archive-started", true)?;
+        step(&mut db, "archive-started")?;
+        enqueue(&mut db, "archive-new", true)?;
+        for game in ["fresh-1", "fresh-2", "fresh-3"] {
+            enqueue(&mut db, game, false)?;
+        }
+        for _ in 0..8 {
+            step(&mut db, "fresh-1")?;
+        }
+        drop(db);
+        let mut db = db::Database::init(&path)?;
+        let archive = step(&mut db, "archive-started")?;
+        assert!(matches!(
+            archive.kind,
+            FindingKind::Simple { cursor: 1, .. }
+        ));
+        step(&mut db, "fresh-1")?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deferred_study_and_game_review_get_turns_across_both_origins() -> Result<()> {
+        use crate::{tactic_worker_protocol as wire, tactic_worker_socket, writer::Writer};
+        use tokio::net::UnixStream;
+
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let path = directory.path().join("fairness.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let board = chess::position(fen)?;
+        let finding = SimpleFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            fen: fen.into(),
+            played: "e1e2".into(),
+            legal: chess::legal(&board),
+            captures: vec!["a1a5".into()],
+            forks: vec![],
+            lines: vec![],
+        };
+        let evaluated = |root: &str| Evidence::Evaluated {
+            depth: DEPTH,
+            engine: "fixture".into(),
+            lines: scores(&board, &[("a1a5", 400)])
+                .into_iter()
+                .filter(|line| line.first_move == root)
+                .collect(),
+        };
+        let now = chrono::Utc::now().timestamp();
+        let game_day = chrono::Utc::now().date_naive().to_string();
+        let ready = [
+            ("fresh-study-1", false, true),
+            ("fresh-study-2", false, true),
+            ("archive-study-1", true, true),
+            ("archive-study-2", true, true),
+            ("archive-study-3", true, true),
+            ("fresh-review", false, false),
+            ("archive-review", true, false),
+        ];
+        for (game, archive, reviewed) in ready {
+            let tx = db.transaction()?;
+            games::test_puzzle_game(&tx, game, Some(&game_day))?;
+            record(&tx, 1, game, &finding, archive)?;
+            let id = tx.last_insert_rowid();
+            if reviewed {
+                for evidence in finding.legal.iter().map(|root| evaluated(root))
+                    .chain([Evidence::Terminal])
+                {
+                    let work = occurrence(&tx, id)?.context("Seeded occurrence")?.work;
+                    let prepared = prepare(&tx, &work, &evidence, &[], Instant::now() + Duration::from_secs(5))?;
+                    apply(&tx, &work, &prepared, PublicationPermit::Probe, now)?;
+                }
+            }
+            tx.commit()?;
+        }
+        // A saturated Study-phase quantum is possible with fresh fork follow-up turns.
+        db.execute(
+            "UPDATE simple_tactic_scheduling SET fresh_turns=?1 WHERE review_saved=1",
+            [FRESH_TURNS],
+        )?;
+        assert!(matches!(
+            crate::queue_store::maintenance_order(&db, now)?,
+            crate::queue_store::MaintenanceOrder::Preparing
+        ));
+        let writer = Writer::start(db, None)?;
+        let (_shutdown, stop) = tokio::sync::watch::channel(false);
+        let _handoff = tactic_worker_socket::start(&path, writer.clone(), stop)?;
+        let reader = db::Database::read(&path)?;
+        let request = |message| {
+            let socket = wire::socket_path(&path);
+            async move {
+                let mut stream = UnixStream::connect(socket).await?;
+                wire::send(&mut stream, &message).await?;
+                Ok::<Value, anyhow::Error>(wire::read(&mut stream).await?)
+            }
+        };
+        let next = || async {
+            let offer = request(wire::Request::NextShared).await?;
+            let work: Work = serde_json::from_value(offer["work"].clone())?;
+            let evidence = if let Some(root) = offer["root"].as_str() {
+                serde_json::to_value(evaluated(root))?
+            } else {
+                offer["evidence"].clone()
+            };
+            Ok::<_, anyhow::Error>((work, evidence))
+        };
+        let submit = |work, evidence| request(wire::Request::Submit { work, evidence, followups: vec![] });
+        let defer = |work| request(wire::Request::Retry { work, error: Failure::Busy });
+
+        let (archive, evidence) = next().await?;
+        assert_eq!(archive.game, "archive-study-1");
+        assert_eq!(submit(archive.clone(), evidence).await?["status"], "queue_deferred");
+        assert_eq!(next().await?.0.token, archive.token);
+        assert_eq!(defer(archive).await?["status"], "ok");
+
+        let (fresh_review, evidence) = next().await?;
+        assert_eq!(fresh_review.game, "fresh-review");
+        assert!(matches!(fresh_review.kind, FindingKind::Simple { cursor: 0, .. }));
+        assert_eq!(submit(fresh_review.clone(), evidence.clone()).await?["status"], "ok");
+        assert_eq!(submit(fresh_review, evidence).await?["status"], "ok");
+
+        let (fresh_study, evidence) = next().await?;
+        assert_eq!(fresh_study.game, "fresh-study-1");
+        assert_eq!(submit(fresh_study.clone(), evidence).await?["status"], "queue_deferred");
+        assert_eq!(defer(fresh_study).await?["status"], "ok");
+
+        let mut review_saved = false;
+        let mut archive_review_served = false;
+        for _ in 0..(2 * finding.legal.len() + 12) {
+            let (work, evidence) = next().await?;
+            let game = work.game.as_str();
+            let reply = submit(work.clone(), evidence).await?;
+            if reply["status"] == "queue_deferred" {
+                assert_eq!(defer(work).await?["status"], "ok");
+            } else {
+                assert_eq!(reply["status"], "ok", "{reply}");
+                archive_review_served |= game == "archive-review";
+                review_saved = owns_review(&reader, "fresh-review", 0)?;
+                if review_saved {
+                    break;
+                }
+            }
+        }
+        assert!(archive_review_served, "The review phase must honor the archive quantum");
+        assert!(review_saved, "Games must review a new position under held Queue");
+        let movement: String = reader.query_row(
+            "SELECT movement FROM missed_game_tactics WHERE game_id='fresh-review' AND ply=0",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(movement, "a1a5");
+        assert_eq!(reader.query_row("SELECT count(*) FROM tactics", [], |row| row.get::<_, usize>(0))?, 0);
+
+        writer.foreground(move |db| {
+            while !crate::queue_store::seed_batch(db)? {}
+            crate::daily_store::prepare_test_day(db, now)
+        }).await?;
+        let (study, evidence) = next().await?;
+        assert_eq!(evidence["status"], "terminal");
+        assert_ne!(study.game, "archive-review");
+        let accepted = submit(study, evidence).await?;
+        assert_eq!(accepted, json!({"status":"ok","outcome":"published"}));
+        Ok(())
+    }
+
+    #[test]
+    fn review_commits_before_study_pacing_and_is_independent_of_legacy_payloads() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("simplest.sqlite3");
+        let mut writer = db::Database::init(&path)?;
+        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"1/2-1/2\"]\n[SetUp \"1\"]\n[FEN \"4k3/2q5/1B2n3/7r/6N1/8/8/4R1K1 w - - 0 1\"]\n\n1. Kf1 1/2-1/2";
+        let archived = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(game) = games::accept_game(&writer, &archived)? else {
+            panic!("fixture game is new");
+        };
+        let fen = "4k3/2q5/1B2n3/7r/6N1/8/8/4R1K1 w - - 0 1";
+        let board = chess::position(fen)?;
+        let legal = chess::legal(&board);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let finding = SimpleFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            fen: fen.into(),
+            played: "g1f1".into(),
+            legal,
+            captures: vec!["b6c7".into()],
+            forks: forks::roots(&board, deadline)?,
+            lines: line_tactics::roots(&board, line_tactics::Family::Pin, deadline)?,
+        };
+        let fork = finding
+            .forks
+            .iter()
+            .find(|root| root.movement == "g4f6")
+            .context("The position has a real fork competitor")?;
+        let pin = finding
+            .lines
+            .iter()
+            .find(|root| root.movement == "b6c7")
+            .context("The position has a legal pin capture")?;
+        assert!(
+            line_tactics::prove(&board, pin, deadline)?
+                .context("Proved pin")?
+                .payoff
+                .forced_plies
+                < forks::payoff(&board, fork, deadline)?
+                    .context("Proved fork")?
+                    .forced_plies
+        );
+        let tx = writer.transaction()?;
+        assert_eq!(record(&tx, 1, &game, &finding, false)?, 1);
+        tx.commit()?;
+        let mut replay = None;
+        loop {
+            let next = offer(&writer, 0)?;
+            let work: Work = serde_json::from_value(next["work"].clone())?;
+            let evidence = if let Some(root) = next["root"].as_str() {
+                Evidence::Evaluated {
+                    engine: "fixture".into(),
+                    depth: DEPTH,
+                    lines: scores(&board, &[("g4f6", 400), ("b6c7", 370)])
+                        .into_iter()
+                        .filter(|line| line.first_move == root)
+                        .collect(),
+                }
+            } else {
+                Evidence::Terminal
+            };
+            let prepared = prepare(&writer, &work, &evidence, &[], deadline)?;
+            let reviewed = matches!(prepared, Prepared::Review(_));
+            let tx = writer.transaction()?;
+            apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+            tx.commit()?;
+            if reviewed {
+                break;
+            }
+            if replay.is_none() {
+                replay = Some((work, evidence));
+                drop(writer);
+                writer = db::Database::init(&path)?;
+                let (old, evidence) = replay.as_ref().unwrap();
+                assert!(matches!(
+                    prepare(&writer, old, evidence, &[], deadline)?,
+                    Prepared::Replay(_)
+                ));
+            }
+        }
+        let dataset = db::dataset(&writer)?;
+        let mut reader = db::Database::read(&path)?;
+        reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "metadata" | "games" | "missed_game_tactics",
+                ..
+            }
+            | AuthAction::Select
+            | AuthAction::Function { .. }
+            | AuthAction::Transaction { .. } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
+        let page = games::missed_tactics::browse(
+            &mut reader,
+            serde_json::from_value(json!({"dataset":dataset}))?,
+        )?;
+        let page = serde_json::to_value(page)?;
+        assert_eq!(page["rows"][0]["motif"], "Pin");
+        assert_eq!(page["rows"][0]["movement"], "b6c7");
+        let next = offer(&writer, 0)?;
+        let work: Work = serde_json::from_value(next["work"].clone())?;
+        let prepared = prepare(&writer, &work, &Evidence::Terminal, &[], deadline)?;
+        assert!(matches!(prepared, Prepared::Finish(None)));
+        let tx = writer.transaction()?;
+        apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+        tx.commit()?;
+        assert_eq!(
+            writer.query_row("SELECT count(*) FROM tactics", [], |row| row
+                .get::<_, usize>(0))?,
+            0
+        );
+
+        // A saved predecessor lane may deliver a different answer after the new verdict.
+        let tx = writer.transaction()?;
+        let legacy = crate::scanner::LineFinding {
+            ply: 0,
+            position: finding.position.clone(),
+            fen: fen.into(),
+            played: finding.played.clone(),
+            roots: finding.lines,
+        };
+        super::super::record_line(&tx, "pin", 1, &game, &legacy)?;
+        tx.commit()?;
+        let legacy_work =
+            super::super::next(&writer, 0)?.context("Expected retained line offer")?;
+        let legacy_evidence = super::super::test_support::fixture_evidence(&legacy_work, "b6c7")?;
+        assert_eq!(
+            super::super::submit(&mut writer, &legacy_work, &legacy_evidence, deadline)?,
+            "kept"
+        );
+        assert_eq!(
+            writer.query_row("SELECT count(*) FROM tactics", [], |row| row
+                .get::<_, usize>(0))?,
+            0
+        );
+        let tx = writer.transaction()?;
+        games::record_capture(
+            &tx,
+            &game,
+            crate::scanner::CAPTURE_V1,
+            &crate::scanner::CaptureFinding {
+                ply: 0,
+                position: finding.position.clone(),
+                fen: fen.into(),
+                played: finding.played.clone(),
+                captures: vec!["b6c7".into()],
+            },
+        )?;
+        super::super::record_fork(
+            &tx,
+            super::super::ForkFinding {
+                game: &game,
+                ply: 0,
+                detector_version: 1,
+                position: &finding.position,
+                played: &finding.played,
+                fen,
+                roots: &finding.forks,
+            },
+        )?;
+        tx.commit()?;
+
+        for kind in [FindingKind::Capture, FindingKind::Fork] {
+            let (table, root) = match kind {
+                FindingKind::Capture => ("capture_qualification", "b6c7"),
+                FindingKind::Fork => ("fork_findings", "g4f6"),
+                _ => unreachable!(),
+            };
+            let work = super::super::next(&writer, 0)?.context("Saved predecessor offer")?;
+            assert_eq!(work.kind, kind);
+            let evidence = super::super::test_support::fixture_evidence(&work, root)?;
+            writer.flush_prepared_statement_cache();
+            writer.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Insert { .. } | AuthAction::Delete { .. } => Authorization::Deny,
+                AuthAction::Update { table_name, .. }
+                    if table_name != table
+                        && table_name != "capture_status"
+                        && table_name != "fork_status" =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }));
+            assert_eq!(
+                super::super::submit(&mut writer, &work, &evidence, deadline)?,
+                "kept",
+            );
+            let saved: (String, Option<String>) = writer.query_row(
+                &format!("SELECT outcome,evidence FROM {table} WHERE game_id=?1 AND ply=0"),
+                [&game],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(
+                saved,
+                ("kept".into(), Some(serde_json::to_string(&evidence)?))
+            );
+            let before = writer.total_changes();
+            assert_eq!(
+                super::super::submit(&mut writer, &work, &evidence, deadline)?,
+                "kept",
+            );
+            assert_eq!(writer.total_changes(), before);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "retained_mate_tests.rs"]
+mod retained_mate_tests;

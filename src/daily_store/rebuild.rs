@@ -674,17 +674,32 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn schema_91_migrates_through_both_additive_changes() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("schema-91.sqlite3");
+        let predecessor = Database::predecessor(&path, 91)?;
+        let dataset = db::dataset(&predecessor)?;
+        drop(predecessor);
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, 93);
+        assert_eq!(db::dataset(&db)?, dataset);
+        assert!(active(&db)?.is_none());
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn schema_91_migrates_and_restart_expires_only_the_addressed_request() -> Result<()> {
+    async fn predecessor_migration_and_restart_expire_only_the_addressed_request() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("queue-rebuild.sqlite3");
-        let db = Database::predecessor(&path, 91)?;
+        let db = Database::predecessor(&path, 92)?;
         let dataset = db::dataset(&db)?;
         let revision: i64 = db.query_row("SELECT revision FROM study_order_state", [], |row| row.get(0))?;
         drop(db);
         Database::migrate_games(&path)?;
         let mut db = Database::init(&path)?;
-        assert_eq!(Database::version(&db)?, 92);
+        assert_eq!(Database::version(&db)?, 93);
         assert_eq!(db.query_row("SELECT revision FROM study_order_state", [], |row| row.get::<_, i64>(0))?, revision);
         let day = day_at(Utc::now().timestamp())?;
         let request = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

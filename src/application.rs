@@ -1137,6 +1137,14 @@ impl ForkReview {
     }
 }
 
+store_capability!(MissedTactics, Query<games::missed_tactics::Query, games::missed_tactics::Page>, queries::missed_tactics, database);
+
+impl MissedTactics {
+    pub(super) async fn browse(&self, query: games::missed_tactics::Query) -> ViewResult {
+        self.0.execute(query).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(BetterCaptures, Query<(String, games::better_captures::Query), games::better_captures::Review>, queries::better_captures, database);
 
 impl BetterCaptures {

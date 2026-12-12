@@ -2566,7 +2566,7 @@ fn archive_game_tactic_content(db: &rusqlite::Transaction<'_>, card: &str) -> Re
     Ok(())
 }
 
-pub(crate) fn publish_game_mate(
+pub(crate) fn publish_game_discovery(
     db: &rusqlite::Transaction<'_>,
     game: &str,
     ply: usize,
@@ -2602,6 +2602,34 @@ pub(crate) fn publish_game_mate(
         db.execute("UPDATE tactics SET game_discovery=1 WHERE id=?1", [&id])?;
         db.execute("UPDATE cards SET title_after_answer=1 WHERE id=?1", [&id])?;
         crate::full_line_store::bind_existing_card(db, exercise, &id)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_simple_game_capture(
+    tx: &rusqlite::Transaction<'_>,
+    game: &str,
+    ply: usize,
+    fen: &str,
+    played: &str,
+    answers: &[String],
+) -> Result<()> {
+    let existing: Option<(String, String, Option<String>)> = tx.query_row(
+        "SELECT t.id,c.fen,c.played_move FROM tactics t JOIN cards c ON c.id=t.id
+         WHERE t.game_id=?1 AND t.game_ply=?2",
+        params![game, ply],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    if let Some((card, previous_fen, previous_move)) = existing {
+        ensure!(previous_fen == fen && previous_move.as_deref() == Some(played),
+            "Published capture position changed");
+        replace_game_fork_with_capture(tx, &card, ply, previous_fen, answers)?;
+        release_retained_game_tactic(tx, &card)?;
+    } else {
+        ensure!(matches!(
+            qualify_game_tactic(tx, game, ply, fen, played, Some(answers))?,
+            GameTacticQualification::Published
+        ), "Qualified capture did not publish");
     }
     Ok(())
 }

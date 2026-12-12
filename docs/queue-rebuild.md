@@ -17,4 +17,4 @@ The rebuild writes Queue receipt, staging and projection state. Daily allowances
 
 The Settings panel reads status on mount and return to visibility and polls while a rebuild is pending. It keeps the addressed start identity for uncertain delivery, never starts on a passive view, and uses the server stage for an accessible indeterminate progress bar.
 
-Schema 92 adds the rebuild receipt table and one staging claim. It preserves schema-91 Study data and the existing prepared order on migration.
+Schema 93 adds the rebuild receipt table and one staging claim. Migration from schemas 91 and 92 preserves Study data and the existing prepared order.
