@@ -74,6 +74,14 @@ pub(crate) fn withdraw(tx: &Transaction<'_>, game: &str, ply: usize, revision: i
     Ok(())
 }
 
+pub(crate) fn withdraw_for_mate(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
+    tx.execute(
+        "DELETE FROM missed_game_tactics WHERE game_id=?1 AND ply=?2 AND mate=0",
+        params![game, ply],
+    )?;
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Query {

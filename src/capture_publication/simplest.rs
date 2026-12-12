@@ -565,6 +565,8 @@ pub(crate) fn prepare(
     let lines = tactic_qualification::validated_roots(&board, &chess::legal(&board), DEPTH, &frame)
         .map_err(super::InvalidEvidence)?;
     let mate = game_mates::scored_mate(&board, lines)
+        || game_mates::has_accepted_mate(db, &work.game, work.ply)?
+        || super::retained_learner_mate(db, &work.game, work.ply, &work.fen, &found.played, &board)?
         || chess::mates::prove(&board, deadline)
             .map_err(|_| Unavailable)?
             .is_some();
@@ -781,6 +783,15 @@ fn finish(
     let Work { game, ply, fen, .. } = &found.work;
     let claim = game_mates::material_claim(tx, game, *ply)?;
     let held = claim == game_mates::MaterialClaim::Held;
+    let retained_mate = !held && super::retained_learner_mate(
+        tx, game, *ply, fen, &found.played, &chess::position(fen)?,
+    )?;
+    let lesson = if retained_mate {
+        withdraw_material_review(tx, game, *ply)?;
+        None
+    } else {
+        lesson
+    };
     let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
     let outcome = if held {
         "kept"
@@ -866,8 +877,22 @@ fn finish(
     Ok(outcome)
 }
 
+pub(super) fn withdraw_material_review(
+    tx: &Transaction<'_>, game: &str, ply: usize,
+) -> Result<()> {
+    games::reconcile_material_review(tx, game, ply, None, None)?;
+    games::missed_tactics::withdraw_for_mate(tx, game, ply)
+}
+
 fn save_review(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Result<()> {
-    let Work { game, ply, .. } = &found.work;
+    let Work { game, ply, fen, .. } = &found.work;
+    if game_mates::has_accepted_mate(tx, game, *ply)?
+        || super::retained_learner_mate(
+            tx, game, *ply, fen, &found.played, &chess::position(fen)?,
+        )?
+    {
+        return withdraw_material_review(tx, game, *ply);
+    }
     games::reconcile_material_review(
         tx,
         game,
@@ -1242,3 +1267,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "retained_mate_tests.rs"]
+mod retained_mate_tests;

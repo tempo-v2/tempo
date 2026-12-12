@@ -486,17 +486,14 @@ pub(crate) fn prepare_submission(
     if let Some(outcome) = candidate.result {
         return Ok(Some(PreparedMaterial::Committed(outcome)));
     }
-    if simplest::owns_publication(db, &work.game, work.ply)? {
-        let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
-        tactic_qualification::qualify(&board, &candidate.roots, evidence).map_err(InvalidEvidence)?;
-        return Ok(None);
-    }
+    let shared_publication = simplest::owns_publication(db, &work.game, work.ply)?;
     if candidate.capture_answer_recheck {
         ensure!(
             followups.is_empty(),
             InvalidEvidence(anyhow::anyhow!("Unexpected capture follow-up"))
         );
-        return answer_recheck::prepare(db, &candidate, evidence, deadline).map(Some);
+        let decision = answer_recheck::prepare(db, &candidate, evidence, deadline)?;
+        return Ok((!shared_publication || prepared_learner_mate(Some(&decision))).then_some(decision));
     }
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
     let Evidence::Evaluated { engine, lines, .. } = evidence else {
@@ -521,6 +518,9 @@ pub(crate) fn prepare_submission(
             .is_some()
     {
         return Ok(Some(PreparedMaterial::MateTakesPrecedence));
+    }
+    if shared_publication {
+        return Ok(None);
     }
     if work.kind == FindingKind::Capture {
         if let Some(answers) = capture_answers
@@ -844,6 +844,16 @@ impl PublicationPermit {
     }
 }
 
+fn prepared_learner_mate(prepared: Option<&PreparedMaterial>) -> bool {
+    matches!(
+        prepared,
+        Some(PreparedMaterial::MateTakesPrecedence)
+            | Some(PreparedMaterial::CaptureAnswerRecheck(
+                answer_recheck::RecheckDecision::LearnerMate
+            ))
+    )
+}
+
 pub(crate) fn publish(
     tx: &Transaction<'_>,
     work: &Work,
@@ -855,9 +865,14 @@ pub(crate) fn publish(
     if let Some(result) = candidate.result {
         return Ok(result);
     }
-    if simplest::owns_publication(tx, &work.game, work.ply)? {
+    let learner_mate = prepared_learner_mate(prepared);
+    if !learner_mate && simplest::owns_publication(tx, &work.game, work.ply)? {
         settle_replaced_material(tx, &candidate, evidence)?;
         return Ok("kept".to_owned());
+    }
+    let shared_review = learner_mate && simplest::owns_review(tx, &work.game, work.ply)?;
+    if shared_review {
+        simplest::withdraw_material_review(tx, &work.game, work.ply)?;
     }
     if candidate.capture_answer_recheck {
         let Some(PreparedMaterial::CaptureAnswerRecheck(decision)) = prepared else {
@@ -876,7 +891,6 @@ pub(crate) fn publish(
     let answer = verified_move.filter(|&best| best != candidate.played);
     let claim = game_mates::material_claim(tx, &work.game, work.ply)?;
     let held = claim != game_mates::MaterialClaim::Open;
-    let learner_mate = matches!(prepared, Some(PreparedMaterial::MateTakesPrecedence));
     let opposite_reports_mate = |other| {
         saved_opposite_mate(tx, other, &work.game, work.ply, &work.fen, &candidate.played, &board)
     };
@@ -895,6 +909,10 @@ pub(crate) fn publish(
                     || opposite_reports_mate(FindingKind::Fork)?,
             });
     if candidate.recheck {
+        if shared_review && mate_precedence && catalog::active_game_material(tx, &work.game, work.ply)? {
+            permit.require()?;
+            catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
+        }
         let prepared = if held || mate_precedence {
             None
         } else {
@@ -1433,6 +1451,53 @@ fn saved_opposite_mate(
         tactic_qualification::validated_roots(board, &legal, finding.work.depth, &evidence)
             .is_ok_and(|lines| game_mates::scored_mate(board, lines)),
     )
+}
+
+// These are accepted mate facts from the predecessor publication owner. Read
+// only the addressed occurrence metadata and its bounded committed evidence.
+fn retained_learner_mate(
+    db: &Connection,
+    game: &str,
+    ply: usize,
+    fen: &str,
+    played: &str,
+    board: &Chess,
+) -> Result<bool> {
+    let position = chess::position_id(board);
+    let capture = db.query_row(
+        "SELECT coalesce(r.outcome='mate_precedence',0),
+                CASE WHEN octet_length(q.evidence)<=65536 THEN q.evidence END
+         FROM capture_qualification q JOIN missed_captures m USING(game_id,ply,detector_version)
+         LEFT JOIN archived_capture_positions a USING(game_id,ply,detector_version)
+         LEFT JOIN capture_answer_recheck r USING(game_id,ply)
+         WHERE q.game_id=?1 AND q.ply=?2 AND q.outcome IS NOT NULL
+           AND coalesce(m.fen,a.fen)=?3 AND m.played_move=?4 AND m.position_id=?5",
+        params![game, ply, fen, played, position],
+        |r| Ok((r.get::<_, bool>(0)?, r.get::<_, Option<String>>(1)?)),
+    ).optional()?;
+    let fork = db.query_row(
+        "SELECT f.learner_mate OR coalesce(r.learner_mate,0),
+                CASE WHEN octet_length(f.evidence)<=65536 THEN f.evidence END
+         FROM fork_findings f LEFT JOIN fork_payoff_recheck r USING(game_id,ply)
+         WHERE f.game_id=?1 AND f.ply=?2 AND f.outcome IS NOT NULL
+           AND f.fen=?3 AND f.played_move=?4 AND f.position_id=?5",
+        params![game, ply, fen, played, position],
+        |r| Ok((r.get::<_, bool>(0)?, r.get::<_, Option<String>>(1)?)),
+    ).optional()?;
+    if line_qualification::reports_mate_at(db, game, ply, &position, played, fen)? {
+        return Ok(true);
+    }
+
+    let legal = chess::legal(board);
+    Ok([capture, fork].into_iter().flatten().any(|(accepted, saved)| {
+        accepted || saved
+            .and_then(|encoded| serde_json::from_str::<Evidence>(&encoded).ok())
+            .is_some_and(|evidence| {
+                tactic_qualification::validated_roots(
+                    board, &legal, tactic_qualification::DEPTH, &evidence,
+                ).is_ok_and(|lines| game_mates::scored_mate(board, lines))
+            })
+    }))
 }
 
 fn saved_material_answers(

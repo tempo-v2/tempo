@@ -53,6 +53,15 @@ pub(crate) enum MaterialClaim {
     AwaitingCapture,
 }
 
+/// The accepted shortest-mate verdict is enough for Games review fencing.
+pub(crate) fn has_accepted_mate(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_mate_findings WHERE game_id=?1 AND ply=?2)",
+        params![game, ply],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn material_claim(db: &Connection, game: &str, ply: usize) -> Result<MaterialClaim> {
     let hold: Option<String> = db.query_row(
         "SELECT CASE WHEN EXISTS(SELECT 1 FROM game_mate_findings WHERE game_id=?1 AND ply=?2)
