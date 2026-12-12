@@ -222,6 +222,7 @@ fn payoff_through(
             board,
             root,
             reply,
+            material_gain(root),
             |movement| movement.from() == Some(root.to()) && targets.contains(movement.to()),
             deadline,
         )?;
@@ -248,6 +249,7 @@ pub(super) fn connected_payoffs(
     after_root: &Chess,
     root: Move,
     reply: Move,
+    root_gain: i16,
     connected: impl Fn(Move) -> bool,
     deadline: Instant,
 ) -> Result<Vec<(Move, Payoff)>> {
@@ -261,7 +263,7 @@ pub(super) fn connected_payoffs(
         }
         let taken = defended.clone().play(movement)?;
         let route = vec![uci(root), uci(reply), uci(movement)];
-        let gain = material_gain(root) - prior_loss + material_gain(movement);
+        let gain = root_gain - prior_loss + material_gain(movement);
         if let Some(proof) = verify_conversion(&taken, route, gain, prior_loss, false, deadline)? {
             wins.push((movement, proof));
         }

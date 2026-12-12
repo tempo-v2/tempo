@@ -1,7 +1,7 @@
 use super::{clean_piece_capture, forks, parse_move, uci, value};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{
-    Bitboard, Chess, EnPassantMode, FromSetup, Move, Position, Role, Square, attacks,
+    Bitboard, Chess, EnPassantMode, FromSetup, Move, Piece, Position, Rank, Role, Square, attacks,
 };
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -325,20 +325,27 @@ fn prove_geometry(
                 ),
             )
         }
-        Geometry::PinnedRecapture { pinner, defender } => Ok(capture_at_root(
-            after, root, deadline,
-        )?
-        .map(|payoff| ProvedGeometry {
-            payoff,
-            arrow: [pinner, defender],
-            targets: Bitboard::from_square(root.to()),
-        })),
+        Geometry::PinnedRecapture { pinner, defender } => {
+            Ok(
+                capture_at_root(after, root, std::iter::once(defender), deadline)?.map(|payoff| {
+                    ProvedGeometry {
+                        payoff,
+                        arrow: [pinner, defender],
+                        targets: Bitboard::from_square(root.to()),
+                    }
+                }),
+            )
+        }
         Geometry::Discovery { slider, target } => {
             let check = after.board().role_at(target) == Some(Role::King);
             if check
                 && root.is_capture()
-                && check_prevents_recapture(after, root.to(), slider)
-                && let Some(payoff) = capture_at_root(after, root, deadline)?
+                && let Some(payoff) = capture_at_root(
+                    after,
+                    root,
+                    recaptures_constrained_by_check(after, root.to(), slider),
+                    deadline,
+                )?
             {
                 return Ok(Some(ProvedGeometry {
                     payoff,
@@ -389,23 +396,68 @@ fn prove_geometry(
     }
 }
 
-fn capture_at_root(after: &Chess, root: Move, deadline: Instant) -> Result<Option<forks::Payoff>> {
-    forks::verify_conversion(
-        after,
-        vec![uci(root)],
-        forks::material_gain(root),
-        0,
-        false,
-        deadline,
-    )
+fn capture_at_root(
+    after: &Chess,
+    root: Move,
+    denied_defenders: impl Iterator<Item = Square>,
+    deadline: Instant,
+) -> Result<Option<forks::Payoff>> {
+    let target = root.to();
+    let board = after.board();
+    let attacker = board
+        .piece_at(target)
+        .expect("root capture has been played");
+    let root_gain = forks::material_gain(root);
+    let mut best_defense: Option<i16> = None;
+    for from in denied_defenders {
+        deadline_check(deadline)?;
+        let defender = board.piece_at(from).expect("named recapturing piece");
+        let promotion = promotion_gain(defender, target);
+        let lost = i16::from(value(attacker.role)) + promotion;
+        // The pinned or checking slider remains a potential retaker when
+        // computing this upper bound. Counting a merely geometric retake
+        // can withhold a proof, but cannot invent an advantage for the motif.
+        let retake = if defender.role == Role::King {
+            0
+        } else {
+            board
+                .attacks_to(target, attacker.color, board.occupied().without(from))
+                .into_iter()
+                .map(|square| {
+                    let piece = board.piece_at(square).expect("geometric retaker");
+                    i16::from(value(defender.role)) + promotion + promotion_gain(piece, target)
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let gain = root_gain - lost + retake;
+        best_defense = Some(best_defense.map_or(gain, |previous| previous.min(gain)));
+    }
+    let Some(best_defense) = best_defense else {
+        return Ok(None);
+    };
+    let payoff = forks::verify_conversion(after, vec![uci(root)], root_gain, 0, false, deadline)?;
+    Ok(payoff.filter(|proof| proof.gain > best_defense))
 }
 
-fn check_prevents_recapture(board: &Chess, target: Square, slider: Square) -> bool {
+fn promotion_gain(piece: Piece, target: Square) -> i16 {
+    if piece.role == Role::Pawn && piece.color.relative_rank(target.rank()) == Rank::Eighth {
+        i16::from(value(Role::Queen) - value(Role::Pawn))
+    } else {
+        0
+    }
+}
+
+fn recaptures_constrained_by_check(
+    board: &Chess,
+    target: Square,
+    slider: Square,
+) -> impl Iterator<Item = Square> + '_ {
     board
         .board()
         .attacks_to(target, board.turn(), board.board().occupied())
         .into_iter()
-        .any(|defender| {
+        .filter(move |&defender| {
             checks_after_capture(board, defender, target).single_square() == Some(slider)
         })
 }
@@ -476,6 +528,9 @@ fn payoff_through(
             after,
             root,
             reply,
+            // Every defense must concede a positive conversion from the
+            // named attack even without material the root already captured.
+            0,
             |capture| {
                 captures(capture, primary)
                     || secondary.is_some_and(|target| captures(capture, target))
@@ -671,6 +726,65 @@ mod tests {
         let already_pinned = position("k7/8/8/3r4/8/8/N5B1/R6K w - - 0 1")?;
         assert!(roots(&already_pinned, Family::Discovery, deadline())?.contains(&root));
         assert!(prove(&already_pinned, &root, deadline())?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn an_earlier_capture_cannot_pay_for_a_losing_skewer_exchange() -> Result<()> {
+        let root = Root {
+            movement: "a1e1".to_owned(),
+            kind: Kind::Skewer,
+        };
+        let refuted = position("8/4p3/8/4k3/6P1/8/p6K/R3q3 w - - 0 1")?;
+        assert!(roots(&refuted, Family::Skewer, deadline())?.contains(&root));
+        let mut defense = refuted.clone();
+        for movement in ["a1e1", "e5d6", "e1e7", "d6e7"] {
+            let movement = parse_move(&defense, movement)?;
+            defense = defense.play(movement)?;
+        }
+        assert!(prove(&refuted, &root, deadline())?.is_none());
+
+        let profitable = position("4q3/8/8/4k3/8/8/8/R3n2K w - - 0 1")?;
+        let proof =
+            prove(&profitable, &root, deadline())?.expect("the skewer wins the queen after Rxe1+");
+        assert_eq!(proof.payoff.movements.last().unwrap(), "e1e8");
+        assert_eq!(proof.payoff.gain, 9);
+        Ok(())
+    }
+
+    #[test]
+    fn a_root_capture_needs_more_gain_than_an_equivalent_unconstrained_recapture() -> Result<()> {
+        for (kind, fen, root, legal_recapture, constrained_recapture) in [
+            (
+                Kind::Pin,
+                "4k3/5q2/6B1/4n3/8/8/p6P/4R2K w - - 0 1",
+                "g6f7",
+                "e8f7",
+                "e5f7",
+            ),
+            (
+                Kind::DiscoveredCheck,
+                "8/4b3/8/8/kq6/8/N7/R6K w - - 0 1",
+                "a2b4",
+                "a4b4",
+                "e7b4",
+            ),
+        ] {
+            let board = position(fen)?;
+            let after = board.clone().play(parse_move(&board, root)?)?;
+            assert!(parse_move(&after, legal_recapture).is_ok());
+            assert!(parse_move(&after, constrained_recapture).is_err());
+            let root = Root {
+                movement: root.to_owned(),
+                kind,
+            };
+            assert!(roots(&board, kind.family(), deadline())?.contains(&root));
+            assert!(
+                prove(&board, &root, deadline())?.is_none(),
+                "{} recapture is incidental",
+                kind.label()
+            );
+        }
         Ok(())
     }
 }
