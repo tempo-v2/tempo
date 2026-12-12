@@ -29,21 +29,7 @@ const GAME_TURN: Duration = Duration::from_secs(60);
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
 const DAILY_SYNC_POLL: Duration = Duration::from_secs(60);
 const ARCHIVE_TURN_INTERVAL: Duration = Duration::from_millis(100);
-const ARCHIVE_ADMISSION_WAIT: Duration = Duration::from_millis(15);
-const ARCHIVE_APPLY_BUDGET: Duration = Duration::from_millis(10);
 const ARCHIVE_APPLY_FINDINGS: usize = 4;
-
-fn archive_write<T: Send + 'static>(
-    writer: &Writer,
-    deadline: Instant,
-    apply: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let stop = writer.stopping();
-    writer.forecast(deadline.min(Instant::now() + ARCHIVE_ADMISSION_WAIT), Some(&stop), move |db| {
-        let apply_deadline = deadline.min(Instant::now() + ARCHIVE_APPLY_BUDGET);
-        crate::writer::bounded_transaction(db, apply_deadline, apply)
-    })
-}
 
 /// The optional Catalog batch can invalidate Queue's required order. Sample its
 /// owner within the very transaction that would apply the sealed checkpoint.
@@ -358,7 +344,7 @@ fn detector_turn(
                 apply_mate_maintenance(db, &batch, pacing, Instant::now(), Utc::now().timestamp())
             })?;
         } else if archive_apply_is_optional {
-            archive_write(writer, deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch))?;
+            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch))?;
         } else {
             writer.background_until(deadline, move |db| {
 
@@ -407,7 +393,7 @@ fn detector_turn(
         .transpose()?;
     if detector == Detector::Repertoire {
         if archive_apply_is_optional {
-            archive_write(writer, deadline, move |tx| {
+            writer.archive_write(deadline, move |tx| {
                 game_pipeline::feed_feedback_in(tx, id, &game, next_cursor.as_deref())
             })?;
         } else {
@@ -417,9 +403,12 @@ fn detector_turn(
         }
         return Ok(true);
     }
-    let file = staging.output_until(writer, id, Kind::Detector, &game, deadline, || {
-        db.tactic_plan(&game, detector, version, deadline)
-    })?;
+    let produce = || db.tactic_plan(&game, detector, version, deadline);
+    let file = if job.archive_maintenance {
+        staging.paced_output_until(writer, id, Kind::Detector, &game, deadline, produce)?
+    } else {
+        staging.output_until(writer, id, Kind::Detector, &game, deadline, produce)?
+    };
     let Some(file) = file else {
         let batch = game_pipeline::DetectorBatch {
             job: id,
@@ -435,7 +424,7 @@ fn detector_turn(
             cursor: next_cursor,
         };
         if archive_apply_is_optional {
-            archive_write(writer, deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch))?;
+            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch))?;
         } else {
             writer.background_until(deadline, move |db| game_pipeline::apply_detector(db, &batch))?;
         }
@@ -443,7 +432,7 @@ fn detector_turn(
         return Ok(true);
     };
     if archive_apply_is_optional {
-        archive_write(writer, deadline, move |tx| job_store::seal_detector(tx, id, &game, &file))?;
+        writer.archive_write(deadline, move |tx| job_store::seal_detector(tx, id, &game, &file))?;
     } else {
         writer.background_until(deadline, move |db| game_pipeline::seal_detector(db, id, &game, &file))?;
     }
@@ -467,10 +456,10 @@ fn feedback_turn(
     let Some((game, file)) = sealed else {
         let game = claim.pair.game.clone();
         let basis = claim.generation.to_string();
-        let file = staging.output_until(writer, id, Kind::Comparison, &basis, deadline, || {
+        let file = staging.paced_output_until(writer, id, Kind::Comparison, &basis, deadline, || {
             db.feedback_plan(claim.pair, version, deadline)
         })?.context("comparison produced an empty report")?;
-        return archive_write(writer, deadline, move |tx| job_store::seal_detector(tx, id, &game, &file));
+        return writer.archive_write(deadline, move |tx| job_store::seal_detector(tx, id, &game, &file));
     };
     ensure!(game == claim.pair.game, "sealed comparison game changed");
     let generation = claim.generation;
@@ -501,7 +490,7 @@ fn feedback_turn(
             || error.downcast_ref::<std::io::Error>().is_some_and(|cause| {
                 matches!(cause.kind(), ErrorKind::NotFound | ErrorKind::InvalidData)
             }) => {
-            archive_write(writer, deadline, move |tx| {
+            writer.archive_write(deadline, move |tx| {
                 game_feedback::fail_damaged_checkpoint(tx, id, generation, &file)
             })?;
             return Err(
@@ -510,7 +499,7 @@ fn feedback_turn(
         }
         Err(error) => return Err(error),
     };
-    archive_write(writer, deadline, move |tx| game_feedback::apply_in(tx, &batch))
+    writer.archive_write(deadline, move |tx| game_feedback::apply_in(tx, &batch))
 }
 
 #[cfg(test)]
@@ -611,7 +600,7 @@ fn run(
         ("archive", "scan") => {
             let cursor = ArchiveCheckpoint::decode(db.cursor(id)?.as_deref())?.into_ordinal(db)?;
             let saved = serde_json::to_string(&cursor)?;
-            return archive_write(writer, deadline, move |tx| job_store::start_archive_scan(tx, id, &saved));
+            return writer.archive_write(deadline, move |tx| job_store::start_archive_scan(tx, id, &saved));
         }
         ("archive", "compare_game") => return feedback_turn(db, writer, staging, job, deadline),
         ("archive", operation) if job_store::scan_detector(operation).is_some() => {
@@ -1240,7 +1229,7 @@ mod tests {
         db.execute("UPDATE jobs SET archive_scan_plan=?2 WHERE id=?1",
             (parent, serde_json::to_string(&[("compare_all", REPERTOIRE_VERSION)])?))?;
 
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
         let _enter = runtime.enter();
         let writer = Writer::start(Database::open(&database)?, None)?;
         let feed = Feed::new(writer.stopping())?;
@@ -1285,30 +1274,67 @@ mod tests {
             assert_eq!(job.id, comparison);
             Ok(job)
         };
-        run_job(&comparison_turn()?)?; // Seal the comparison.
+        let refuse_while_foreground_runs = |job: &Job| -> Result<()> {
+            let (entered, started) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            let blocking = writer.submit(false, move |_| {
+                entered.send(())?;
+                gate.recv_timeout(Duration::from_secs(2))?;
+                Ok(())
+            })?;
+            started.recv_timeout(Duration::from_secs(1))
+                .context("foreground hold never entered the writer")?;
+            let foreground = writer.submit(false, move |db| {
+                Ok(db.query_row("SELECT window_offset FROM jobs WHERE id=?1", [comparison], |r| r.get::<_, u64>(0))?)
+            })?;
+            let attempted = run_job(job);
+            let _ = release.send(());
+            let error = attempted.expect_err("archive comparison waited past its optional admission window");
+            assert!(turn_can_resume(&error));
+            runtime.block_on(blocking.wait())
+                .context("paced turn did not return before the writer hold expired")?;
+            assert_eq!(runtime.block_on(foreground.wait())?, job.window_offset);
+            Ok(())
+        };
+
+        let fresh = comparison_turn()?;
+        assert!(read.output_basis(comparison)?.is_none());
+        refuse_while_foreground_runs(&fresh)?;
+        assert!(read.output_basis(comparison)?.is_none());
+        yield_turn(&writer, deadline(), comparison, None, 0)?;
+
+        // Model a turn that reserved output and decoded its immutable report,
+        // then lost writer admission before its reservation could be sized.
+        let reserved = comparison_turn()?;
+        let claim = read.feedback_claim(comparison)?;
+        let (version, original) = read.detector_checkpoint(comparison)?;
+        assert!(original.is_none());
+        let report = read.feedback_plan(claim.pair, version, deadline())?;
+        let payload = "one-pending-comparison";
+        writer.background_until(deadline(), move |db| {
+            crate::game_payload_store::reserve_output(db, comparison, payload, "1", Kind::Comparison, Kind::Comparison.limit())
+        })?;
+        staging.hold_worker_output_for_test(Kind::Comparison, comparison, payload.into(), report)?;
+        refuse_while_foreground_runs(&reserved)?;
+        let payload_state = |db: &Connection| -> Result<(String, usize, usize, i64)> {
+            Ok(db.query_row(
+                "SELECT id,size,written,state FROM game_payload WHERE output_job=?1",
+                [comparison],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        };
+        assert_eq!(payload_state(&Database::read(&database)?)?, (payload.into(), Kind::Comparison.limit(), 0, 0));
+        assert_eq!(read.detector_checkpoint(comparison)?, (version, None));
+        yield_turn(&writer, deadline(), comparison, None, 0)?;
+        run_job(&comparison_turn()?)?;
+        assert_eq!(read.detector_checkpoint(comparison)?, (version, Some((game, payload.into()))));
+
         run_job(&comparison_turn()?)?; // Accepted first bounded apply.
         let interrupted = comparison_turn()?;
         let seal = read.detector_checkpoint(comparison)?;
         let before = interrupted.window_offset;
         assert!(before > 0 && seal.1.is_some());
-
-        let (entered, started) = mpsc::channel();
-        let (release, gate) = mpsc::channel();
-        let blocking = writer.submit(false, move |_| {
-            entered.send(())?;
-            gate.recv_timeout(Duration::from_secs(2))?;
-            Ok(())
-        })?;
-        started.recv_timeout(Duration::from_secs(1))?;
-        let foreground = writer.submit(false, move |db| {
-            Ok(db.query_row("SELECT window_offset FROM jobs WHERE id=?1", [comparison], |r| r.get::<_, u64>(0))?)
-        })?;
-        let attempted = run_job(&interrupted);
-        let _ = release.send(());
-        let error = attempted.expect_err("archive comparison waited past its optional admission window");
-        assert!(turn_can_resume(&error));
-        runtime.block_on(blocking.wait())?;
-        assert_eq!(runtime.block_on(foreground.wait())?, before);
+        refuse_while_foreground_runs(&interrupted)?;
         assert_eq!(read.detector_checkpoint(comparison)?, seal);
 
         yield_turn(&writer, deadline(), comparison, None, 0)?;

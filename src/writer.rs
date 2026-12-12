@@ -17,6 +17,8 @@ const REQUIRED_RESERVED: usize = 1;
 const GENERAL_WAITING: usize = WAITING - STUDY_RESERVED - REQUIRED_RESERVED;
 const WAIT_LIMIT: Duration = Duration::from_secs(2);
 const FOREGROUND_TURNS: usize = 4;
+const ARCHIVE_ADMISSION_WAIT: Duration = Duration::from_millis(15);
+const ARCHIVE_APPLY_BUDGET: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
 pub struct Unavailable;
@@ -546,6 +548,20 @@ impl Writer {
             Some(stop) => runtime.block_on(admission.wait_until_shutdown(stop.clone())),
             None => runtime.block_on(admission.wait()),
         }
+    }
+
+    /// Pace one addressed archive write behind both ordinary queues.
+    pub(crate) fn archive_write<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        apply: impl FnOnce(&Transaction<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let stop = self.stopping();
+        let admission_deadline = deadline.min(Instant::now() + ARCHIVE_ADMISSION_WAIT);
+        self.forecast(admission_deadline, Some(&stop), move |db| {
+            let apply_deadline = deadline.min(Instant::now() + ARCHIVE_APPLY_BUDGET);
+            bounded_transaction(db, apply_deadline, apply)
+        })
     }
 
     pub(crate) async fn optional_until<T: Send + 'static>(
