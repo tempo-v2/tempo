@@ -85,6 +85,36 @@ fn settle_archive_turn(writer: &Writer, deadline: Instant, settlement: ArchiveSe
     })
 }
 
+fn claim_worker_turn(
+    writer: &Writer,
+    shutdown: &tokio::sync::watch::Receiver<bool>,
+    staging: &Staging,
+    prior: Option<FailedTurn>,
+    allow_mate_maintenance: bool,
+    archive_settlement: &mut Option<ArchiveSettlement>,
+    next_archive_turn: &mut Instant,
+) -> Result<Option<Job>> {
+    // The optional writer gives admitted foreground and required work priority.
+    // Try one settlement at its own deadline even when the Games queue has work.
+    if Instant::now() >= *next_archive_turn
+        && let Some(settlement) = archive_settlement.clone()
+    {
+        match settle_archive_turn(writer, Instant::now() + CLAIM_WAIT, settlement) {
+            Ok(()) => {
+                *archive_settlement = None;
+                staging.request_reclaim();
+            }
+            Err(error) if turn_can_resume(&error) => {}
+            Err(error) => eprintln!("Could not settle archive turn: {error:#}"),
+        }
+        *next_archive_turn = Instant::now() + ARCHIVE_TURN_INTERVAL;
+    }
+    let allow_archive_scan = archive_settlement.is_none() && Instant::now() >= *next_archive_turn;
+    writer.recovery_until(Instant::now() + CLAIM_WAIT, shutdown, move |db| {
+        job_store::claim(db, prior.as_ref(), allow_mate_maintenance, allow_archive_scan)
+    })
+}
+
 pub fn worker(
     path: &Path,
     writer: Writer,
@@ -153,13 +183,16 @@ pub fn worker(
                 eprintln!("Could not schedule game sync: {error:#}");
             }
         }
-        let prior = failed.clone();
         let allow_mate_maintenance = mate_maintenance.wait(Instant::now()).is_none();
-        let admission_deadline = Instant::now() + CLAIM_WAIT;
-        let allow_archive_scan = archive_settlement.is_none() && Instant::now() >= next_archive_turn;
-        match writer.recovery_until(admission_deadline, &shutdown, move |db| {
-            job_store::claim(db, prior.as_ref(), allow_mate_maintenance, allow_archive_scan)
-        }) {
+        match claim_worker_turn(
+            &writer,
+            &shutdown,
+            &staging,
+            failed.clone(),
+            allow_mate_maintenance,
+            &mut archive_settlement,
+            &mut next_archive_turn,
+        ) {
             Ok(Some(job)) => {
                 let deadline = Instant::now() + GAME_TURN;
                 let result = db.within_turn(deadline, || {
@@ -216,29 +249,11 @@ pub fn worker(
                 if failed.take().is_some() {
                     staging.request_reclaim();
                 }
-                // A stalled archive settlement must not occupy the ordinary
-                // requeue path or prevent claims for unrelated Games jobs.
-                if Instant::now() >= next_archive_turn
-                    && let Some(settlement) = archive_settlement.clone()
-                {
-                    match settle_archive_turn(&writer, Instant::now() + CLAIM_WAIT, settlement) {
-                        Ok(()) => {
-                            archive_settlement = None;
-                            staging.request_reclaim();
-                        }
-                        Err(error) if turn_can_resume(&error) => {}
-                        Err(error) => eprintln!("Could not settle archive turn: {error:#}"),
-                    }
-                    next_archive_turn = Instant::now() + ARCHIVE_TURN_INTERVAL;
-                }
                 let wait = mate_maintenance.wait(Instant::now());
                 if wait.is_some() || allow_mate_maintenance {
                     let wait = wait.unwrap_or(Duration::from_secs(1));
-                    let wait = if allow_archive_scan {
-                        wait
-                    } else {
-                        wait.min(next_archive_turn.saturating_duration_since(Instant::now()))
-                    };
+                    let until_archive = next_archive_turn.saturating_duration_since(Instant::now());
+                    let wait = if until_archive.is_zero() { wait } else { wait.min(until_archive) };
                     let mut stop = shutdown.clone();
                     tokio::runtime::Handle::current().block_on(async {
                         tokio::select! {
@@ -1470,13 +1485,43 @@ mod tests {
                 assert_eq!(snapshot(&db)?, before);
 
                 if stage == "legacy conversion" {
-                    db.execute("INSERT INTO jobs(provider,username,operation,status) VALUES ('lichess','other','new','queued')", [])?;
-                    let ordinary = db.last_insert_rowid();
-                    let claimed = job_store::claim(&mut db, None, true, false)?.context("archive settlement blocked the ordinary claim")?;
-                    assert_eq!(claimed.id, ordinary);
-                    job_store::complete(&mut db, ordinary, "lichess", "other", None)?;
+                    db.execute(
+                        "INSERT INTO jobs(provider,username,operation,status)
+                         VALUES ('lichess','first','new','queued'), ('lichess','second','new','queued')",
+                        [],
+                    )?;
+                    let last_ordinary = db.last_insert_rowid();
+                    writer.background_until(deadline(), move |db| {
+                        db.execute_batch(&format!(
+                            "CREATE TEMP TRIGGER refuse_archive_settlement BEFORE UPDATE OF status ON jobs
+                             WHEN OLD.id={child} AND NEW.status='queued'
+                             BEGIN SELECT RAISE(ABORT, 'defer archive settlement'); END;"
+                        ))?;
+                        Ok(())
+                    })?;
+                    let mut pending = Some(ArchiveSettlement::Retry(child));
+                    let mut due = Instant::now();
+                    let stop = writer.stopping();
+                    let first = claim_worker_turn(
+                        &writer, &stop, &staging, None, true, &mut pending, &mut due,
+                    )?.context("archive settlement blocked the first ordinary claim")?;
+                    assert_eq!(first.id, last_ordinary - 1);
+                    assert!(pending.is_some());
+                    assert_eq!(snapshot(&db)?, before);
+                    writer.background_until(deadline(), |db| {
+                        db.execute_batch("DROP TRIGGER refuse_archive_settlement")?;
+                        Ok(())
+                    })?;
+                    due = Instant::now();
+                    let second = claim_worker_turn(
+                        &writer, &stop, &staging, None, true, &mut pending, &mut due,
+                    )?.context("archive settlement blocked the second ordinary claim")?;
+                    assert_eq!(second.id, last_ordinary);
+                    assert!(pending.is_none(), "archive settlement waited for an empty ordinary queue");
+                    assert_eq!(snapshot(&db)?, ("queued".into(), before.1.clone(), before.2, before.3.clone()));
+                } else {
+                    settle_archive_turn(&writer, deadline(), ArchiveSettlement::Retry(child))?;
                 }
-                settle_archive_turn(&writer, deadline(), ArchiveSettlement::Retry(child))?;
                 let resumed = job_store::next(&mut db, None, true)?.context("missing retained archive child")?;
                 assert_eq!(resumed.id, child);
                 run_job(&resumed)?;
