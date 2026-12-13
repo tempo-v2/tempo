@@ -352,17 +352,14 @@ fn study_binding(db: &Connection, puzzle: &str) -> Result<Option<StudyBinding>> 
     ).optional()?)
 }
 
-enum StudyIntake {
-    Publication,
-    Play,
-}
-
 fn enroll(
-    tx: &Transaction<'_>, puzzle: &str, publication: StudyPublication, intake: StudyIntake,
+    tx: &Transaction<'_>, puzzle: &str, publication: StudyPublication,
 ) -> Result<Option<String>> {
     let binding = study_binding(tx, puzzle)?;
     if let Some(StudyBinding { card, owned: true, withdrawn }) = &binding {
-        if *withdrawn && matches!(intake, StudyIntake::Publication) {
+        // Availability was suspended by this Catalog operation, and the
+        // caller has obtained an actual current republication.
+        if *withdrawn {
             let restored = tx.execute("UPDATE cards SET retired=0 WHERE id=?1 AND quarantined=0", [card])?;
             if restored == 0 {
                 return Ok(None);
@@ -415,7 +412,7 @@ pub(crate) fn enroll_issued(
     tx: &Transaction<'_>, puzzle: &str, version: &str,
 ) -> Result<Option<String>> {
     match study_publication(tx, puzzle)? {
-        Some(publication) if publication.version == version => enroll(tx, puzzle, publication, StudyIntake::Play),
+        Some(publication) if publication.version == version => enroll(tx, puzzle, publication),
         _ => Ok(None),
     }
 }
@@ -462,7 +459,7 @@ pub(crate) fn prepare_study(
             && ((first_day..=day).contains(&publication.day.as_str())
                 || study_binding(tx, &puzzle)?.is_some())
         {
-            enroll(tx, &puzzle, publication, StudyIntake::Publication)?;
+            enroll(tx, &puzzle, publication)?;
         }
         tx.execute("DELETE FROM game_puzzle_study_intake WHERE puzzle=?1", [&puzzle])?;
     }
@@ -585,7 +582,9 @@ mod tests {
                 AuthAction::Insert { .. } | AuthAction::Update { .. } | AuthAction::Delete { .. }
                     if terminal && matches!(ctx.accessor,
                         Some("opening_catalog_card_insert" | "coverage_card_insert"
-                            | "opening_study_branches_new_replies" | "opening_study_branches_changed_replies")
+                            | "opening_study_branches_new_replies" | "opening_study_branches_changed_replies"
+                            | "opening_learning_revision_insert" | "opening_learning_revision_update"
+                            | "record_opening_introduction" | "opening_next_study_day_version")
                     ) => Authorization::Allow,
                 AuthAction::Insert { table_name }
                 | AuthAction::Update { table_name, .. }
@@ -598,7 +597,7 @@ mod tests {
                         | "daily_clock" | "daily_due" | "daily_day" | "daily_new"
                         | "daily_new_size" | "daily_due_size"
                         | "study_order_state" | "study_order_entry" | "queue_pending"
-                        | "queue_issued" | "queue_state" | "study" | "queue_opening_pass"
+                        | "queue_issued" | "queue_state" | "study" | "study_work" | "queue_opening_pass"
                         | "opening_game_lease"
                     )) => {
                         eprintln!("Unexpected write to {table_name} via {:?}", ctx.accessor);
@@ -770,6 +769,8 @@ mod tests {
         assert_eq!(pending(&db)?, current_miss, "Finishing earlier work preserves the newer miss");
         assert_eq!(count(&db, "game_puzzle_tactics_grade")?, 1);
         assert_eq!(opening_revision(&db)?, before_openings);
+        assert_eq!(count(&db, "opening_learning_revision")?, 0);
+        assert_eq!(count(&db, "opening_introduction_order")?, 0);
         writer.close();
         Ok(())
     }
@@ -973,17 +974,50 @@ mod tests {
         assert!(!crate::catalog::study_available(&tx, &card)?);
         tx.execute("UPDATE cards SET retired=0 WHERE id=?1", [&card])?;
         assert!(crate::queue_store::admit_game_puzzle_miss(&tx, &card, 123, 1)?);
+        tx.commit()?;
+        let now = chrono::Utc::now().timestamp();
+        let dataset = crate::db::dataset(&db)?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let study = crate::review::next_at(&mut db, crate::study::Next {
+            dataset: Some(dataset.clone()), after: None,
+        }, now)?.unwrap();
+        let old_play = full_line_store::for_review(&db, study.attempt)?.unwrap();
+        let tx = db.transaction()?;
+        assert!(crate::queue_store::admit_game_puzzle_miss(&tx, &card, 124, 2)?);
         publish(&tx, "versioned", 7, Some(day.parse()?), "Mate", &first.moves[0], MATE_FEN,
             vec![first.clone(),alternate], false)?;
         assert!(!crate::catalog::study_available(&tx, &card)?);
         assert!(enroll_issued(&tx, &puzzle, &version)?.is_none());
         assert_eq!(tx.query_row("SELECT count(*) FROM queue_pending", [], |row| row.get::<_,i64>(0))?, 0);
-        prepare_study(&tx, day, day)?;
-        assert!(crate::catalog::study_available(&tx, &card)?);
-        let published = full_line_store::published_version(&tx, &card)?.unwrap();
+        let published = study_publication(&tx, &puzzle)?.unwrap().version;
         assert_ne!(published, version);
-        assert_eq!(enroll_issued(&tx, &puzzle, &published)?.as_deref(), Some(card.as_str()));
         tx.commit()?;
+
+        // Grade the current republication before the optional worker sees it.
+        let started = start(&mut db, Start {
+            dataset: dataset.clone(), puzzle, revision: published.clone(),
+            request: "00000000-0000-0000-0000-000000000099".to_owned(), practice: true,
+        })?;
+        let reply = crate::review::move_full_line_at(&mut db, crate::full_line::Move {
+            dataset: dataset.clone(), play: started.play, step: 0, played: Some(first.moves[0].clone()),
+        }, crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card },
+        chrono::Utc::now().timestamp())?;
+        assert!(matches!(reply.view.result.unwrap().game_study, Some(crate::study::GamePuzzleStudyEffect::Scheduled)));
+        assert!(crate::catalog::study_available(&db, &card)?);
+        assert_eq!(full_line_store::published_version(&db, &card)?.as_deref(), Some(published.as_str()));
+        let schedule = |db: &Connection| -> Result<(i64, f32)> {
+            Ok(db.query_row("SELECT due_at,stability FROM learning WHERE card_id=?1", [&card],
+                |row| Ok((row.get(0)?,row.get(1)?)))?)
+        };
+        let before = schedule(&db)?;
+        let reveal = crate::full_line::Move { dataset, play: old_play, step: 0, played: None };
+        let old = crate::review::move_full_line_at(
+            &mut db, reveal, crate::review::FullLineSurface::Study, now,
+        )?;
+        assert!(matches!(old.view.result.unwrap().rating, crate::learning::Rating::Again));
+        assert_eq!(schedule(&db)?, before, "An older Study board cannot grade the replacement");
+        assert_eq!(db.query_row("SELECT count(*) FROM queue_pending", [], |row| row.get::<_,i64>(0))?, 0);
         Ok(())
     }
 
