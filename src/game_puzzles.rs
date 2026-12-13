@@ -243,7 +243,6 @@ pub(crate) fn browse(db: &mut Connection, input: Browse) -> Result<Page> {
             Ok((day, game, ply))
         })
         .transpose()?;
-    let (day, game, ply) = after.unwrap_or_else(|| ("9999-99-99".into(), String::new(), 0));
     ensure!(
         input
             .motif
@@ -272,6 +271,18 @@ pub(crate) fn browse(db: &mut Connection, input: Browse) -> Result<Page> {
     let through = input.through.as_deref().unwrap_or("9999-12-31");
     ensure!(from <= through, "Invalid puzzle date range");
 
+    // Use exactly one upper bound so SQLite seeks to the first eligible date
+    // or to the cursor itself, whichever comes first in descending order.
+    let (day, game, ply, upper_bound) = match after.as_ref() {
+        Some((day, game, ply)) if day.as_str() <= through => (
+            day.as_str(),
+            game.as_str(),
+            *ply,
+            "(played_day,game,ply)<(?1,?2,?3)",
+        ),
+        _ => (through, "", 0, "played_day<=?1"),
+    };
+
     // A matching equality prefix and date range keeps the seek bounded even
     // when almost all published occurrences fail one of the selected filters.
     let mut suffix = String::new();
@@ -293,9 +304,8 @@ pub(crate) fn browse(db: &mut Connection, input: Browse) -> Result<Page> {
     let mut query = tx.prepare(&format!(
         "SELECT puzzle,version,played_day,found,motif,game,ply,first_piece
          FROM game_puzzle_collection INDEXED BY game_puzzle_collection{suffix}
-         WHERE (played_day,game,ply)<(?1,?2,?3)
-           AND played_day>=?8 AND played_day<=?9{predicates}
-         ORDER BY played_day DESC,game DESC,ply DESC LIMIT ?4"
+         WHERE {upper_bound} AND played_day>=?4{predicates}
+         ORDER BY played_day DESC,game DESC,ply DESC LIMIT ?8"
     ))?;
     let mut rows = query
         .query_map(
@@ -303,12 +313,11 @@ pub(crate) fn browse(db: &mut Connection, input: Browse) -> Result<Page> {
                 day,
                 game,
                 ply,
-                PAGE_SIZE + 1,
+                from,
                 input.motif,
                 input.piece.map(Piece::name),
                 found,
-                from,
-                through
+                PAGE_SIZE + 1
             ],
             |row| {
                 Ok(Entry {
@@ -499,13 +508,18 @@ mod tests {
         noise.execute(
             "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<12000)
              INSERT INTO lichess_versions(puzzle,version,fen,moves)
-             SELECT printf('noise-%05d',i),'1','irrelevant fen','bad moves' FROM seq",
+             SELECT printf('date-noise-%05d',i),'1','irrelevant fen','bad moves' FROM seq
+             UNION ALL
+             SELECT printf('piece-noise-%05d',i),'1','irrelevant fen','bad moves' FROM seq",
             [],
         )?;
         noise.execute(
             "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate,first_piece)
+             SELECT puzzle,0,puzzle,version,'2024-01-01',1,'Skewer',0,'queen'
+             FROM lichess_versions WHERE puzzle GLOB 'date-noise-*'
+             UNION ALL
              SELECT puzzle,0,puzzle,version,'2022-01-01',1,'Skewer',0,'king'
-             FROM lichess_versions WHERE puzzle GLOB 'noise-*'",
+             FROM lichess_versions WHERE puzzle GLOB 'piece-noise-*'",
             [],
         )?;
         let mut guarded = crate::Database::read(&path)?;
@@ -551,6 +565,12 @@ mod tests {
                 .all(|row| row.first_piece == "queen" && row.found)
         );
         let after = page.next.clone().expect("a second matching page");
+        steps.store(0, Ordering::Relaxed);
+        let newer_cursor = serde_json::to_string(&("2025-01-01", "other-game", 0))?;
+        assert_eq!(
+            serde_json::to_value(browse(&mut guarded, filtered(Some(newer_cursor)))?)?,
+            serde_json::to_value(page)?,
+        );
         steps.store(0, Ordering::Relaxed);
         let second = browse(&mut guarded, filtered(Some(after.clone())))?;
         assert_eq!(
