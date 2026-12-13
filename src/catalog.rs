@@ -2426,7 +2426,8 @@ pub(crate) fn capture_queue_impact(
 
 pub(crate) fn active_game_material(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tactics WHERE game_id=?1 AND game_ply=?2 AND retired=0)",
+        "SELECT EXISTS(SELECT 1 FROM tactics WHERE game_id=?1 AND game_ply=?2 AND retired=0
+            AND NOT EXISTS(SELECT 1 FROM game_mate_cards WHERE card=tactics.id))",
         params![game, ply],
         |row| row.get(0),
     )?)
@@ -2594,7 +2595,8 @@ fn revise_game_line(
 
 pub(crate) fn withdraw_game_material_at(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.execute(
-        "UPDATE tactics SET retired=1 WHERE game_id=?1 AND game_ply=?2 AND retired=0",
+        "UPDATE tactics SET retired=1 WHERE game_id=?1 AND game_ply=?2 AND retired=0
+            AND NOT EXISTS(SELECT 1 FROM game_mate_cards WHERE card=tactics.id)",
         params![game, ply],
     )? == 1)
 }

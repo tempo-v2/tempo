@@ -1,5 +1,5 @@
 use super::{Analysis, Error, Line, MODE, Score, Search};
-use shakmaty::{Chess, Color, EnPassantMode, Position, fen::Fen, uci::UciMove};
+use shakmaty::{Chess, Color, Position, uci::UciMove};
 use std::{collections::HashSet, future::Future, path::Path, process::Stdio, time::Instant};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -98,8 +98,7 @@ async fn search_position(
         .await
         .map_err(|_| Error::Protocol)?;
     while output.next().await? != "readyok" {}
-    let fen = Fen::from_position(&board, EnPassantMode::Legal);
-    let command = format!("position fen {fen}\n{}", search.command());
+    let command = format!("{}{}", search.position_command, search.command());
     input
         .write_all(command.as_bytes())
         .await

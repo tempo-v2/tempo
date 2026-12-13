@@ -198,7 +198,9 @@ impl Database {
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')
                         AND (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
-                            ('game_material_mate_facts','catalog_game_material_verdicts','game_material_review_verdicts'))=3",
+                            ('game_material_mate_facts','catalog_game_material_verdicts','game_material_review_verdicts'))=3
+                        AND EXISTS(SELECT 1 FROM pragma_table_info('simple_game_tactic_work')
+                            WHERE name='exchange_variations')",
                     [],
                     |row| row.get::<_, bool>(0),
                 )?,

@@ -313,6 +313,9 @@ pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -
 pub(crate) fn has_material_mate(
     db: &Connection, game: &str, ply: usize, fen: &str, played: &str,
 ) -> Result<bool> {
+    if crate::db::Database::version(db)? < crate::db::SCHEMA {
+        return Ok(false);
+    }
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM game_material_mate_facts
             WHERE game_id=?1 AND ply=?2 AND fen=?3 AND played=?4)",

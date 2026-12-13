@@ -17,3 +17,5 @@ CREATE TABLE game_material_mate_facts (
     played TEXT NOT NULL,
     PRIMARY KEY(game_id, ply, fen, played)
 ) STRICT, WITHOUT ROWID;
+ALTER TABLE simple_game_tactic_work ADD COLUMN exchange_variations TEXT
+    CHECK(exchange_variations IS NULL OR octet_length(exchange_variations) <= 32768);

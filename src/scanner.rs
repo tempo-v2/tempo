@@ -1,11 +1,11 @@
 use crate::{
-    chess::{self, line_tactics::{self, Family}},
+    chess::{self, exchanges, line_tactics::{self, Family}},
     game_ir::Mainline,
 };
 use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::{Chess, Color, Move, Position, san::SanPlus};
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Observation {
@@ -70,6 +70,22 @@ pub(crate) struct SimpleFinding {
     pub captures: Vec<String>,
     pub forks: Vec<chess::forks::ForkRoot>,
     pub lines: Vec<line_tactics::Root>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<ExchangeCandidates>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ExchangeCandidates {
+    pub start: String,
+    pub history: Vec<String>,
+    pub roots: Vec<ExchangeCandidate>,
+    pub complete: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ExchangeCandidate {
+    pub gain: i16,
+    pub witness: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -232,7 +248,7 @@ pub(crate) const TACTIC_DETECTORS: &[TacticDetector] = &[
         key: "simple_tactics",
         admission: Admission::Simplest,
         operations: ["simple_tactics_new", "simple_tactics_all"],
-        programs: &[(1, scan_simple)],
+        programs: &[(1, scan_simple), (2, scan_simple_exchanges)],
     },
 ];
 
@@ -284,23 +300,37 @@ pub struct Decision {
     board: Chess,
     played: Move,
     uci: String,
+    history_start: Arc<str>,
+    history_offset: usize,
+    mainline: Arc<Vec<String>>,
 }
 
 pub fn decisions(game: &Mainline, learner: Color) -> Result<Vec<Decision>> {
     let mut board = chess::position(game.start())?;
     let mut decisions = Vec::new();
-    for (ply, uci) in game.moves().enumerate() {
-        let played = chess::parse_move(&board, &uci)?;
+    let mainline: Arc<Vec<String>> = Arc::new(game.moves().collect());
+    let mut history_start: Arc<str> = chess::fen(&board).into();
+    let mut history_offset = 0;
+    for (ply, uci) in mainline.iter().enumerate() {
+        let played = chess::parse_move(&board, uci)?;
         if board.turn() == learner {
             decisions.push(Decision {
                 ply,
                 position: chess::position_id(&board),
                 board: board.clone(),
                 played,
-                uci,
+                uci: uci.clone(),
+                history_start: history_start.clone(),
+                history_offset,
+                mainline: Arc::clone(&mainline),
             });
         }
+        let irreversible = board.is_irreversible(played);
         board.play_unchecked(played);
+        if irreversible {
+            history_offset = ply + 1;
+            history_start = chess::fen(&board).into();
+        }
     }
     Ok(decisions)
 }
@@ -429,6 +459,16 @@ fn scan_lines(decisions: &[Decision], family: Family, deadline: Instant, emit: E
 }
 
 fn scan_simple(decisions: &[Decision], deadline: Instant, emit: Emit<'_>) -> Result<()> {
+    scan_simple_material(decisions, deadline, emit, false)
+}
+
+fn scan_simple_exchanges(decisions: &[Decision], deadline: Instant, emit: Emit<'_>) -> Result<()> {
+    scan_simple_material(decisions, deadline, emit, true)
+}
+
+fn scan_simple_material(
+    decisions: &[Decision], deadline: Instant, emit: Emit<'_>, include_exchanges: bool,
+) -> Result<()> {
     for_positions(decisions, deadline, emit, |decision| {
         let board = &decision.board;
         let captures = board.legal_moves().into_iter()
@@ -442,7 +482,8 @@ fn scan_simple(decisions: &[Decision], deadline: Instant, emit: Emit<'_>) -> Res
         for family in [Family::Pin, Family::Skewer, Family::Discovery] {
             lines.extend(line_tactics::roots(board, family, deadline)?);
         }
-        Ok((!captures.is_empty() || !forks.is_empty() || !lines.is_empty()).then(|| {
+        let exchange = include_exchanges.then(|| exchange_candidates(decision, &captures, deadline)).flatten();
+        Ok((!captures.is_empty() || !forks.is_empty() || !lines.is_empty() || exchange.is_some()).then(|| {
             let mut legal = chess::legal(board);
             legal.sort_unstable();
             Observation::Simple(SimpleFinding {
@@ -454,8 +495,41 @@ fn scan_simple(decisions: &[Decision], deadline: Instant, emit: Emit<'_>) -> Res
                 captures,
                 forks,
                 lines,
+                exchange,
             })
         }))
+    })
+}
+
+fn exchange_candidates(decision: &Decision, clean_captures: &[String], deadline: Instant) -> Option<ExchangeCandidates> {
+    let board = &decision.board;
+    let mut captures = board.legal_moves();
+    captures.retain(|movement| movement.is_capture());
+    captures.sort_unstable_by_key(|&movement| chess::uci(movement));
+    let mut budget = exchanges::Budget {
+        plies: exchanges::MAX_PLIES,
+        remaining: exchanges::MAX_NODES,
+        deadline,
+    };
+    let mut roots = Vec::new();
+    let mut complete = true;
+    for movement in captures {
+        if clean_captures.contains(&chess::uci(movement)) {
+            continue;
+        }
+        match exchanges::evaluate(board, movement, &mut budget) {
+            exchanges::Result::Settled { gain, moves } if gain >= 1 => {
+                roots.push(ExchangeCandidate { gain, witness: moves });
+            }
+            exchanges::Result::Unresolved => complete = false,
+            _ => {}
+        }
+    }
+    (!roots.is_empty()).then(|| ExchangeCandidates {
+        start: decision.history_start.to_string(),
+        history: decision.mainline[decision.history_offset..decision.ply].to_vec(),
+        roots,
+        complete,
     })
 }
 
@@ -486,4 +560,42 @@ fn scan_mates(decisions: &[Decision], deadline: Instant, emit: Emit<'_>) -> Resu
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exchange_revision_emits_standalone_candidates_with_reversible_history() -> Result<()> {
+        let pgn = "[White \"Learner\"]\n[Black \"Opponent\"]\n[SetUp \"1\"]\n[FEN \"6k1/8/4p3/3r4/5N2/8/8/6K1 w - - 0 1\"]\n\n1. Kf1 Kf8 2. Kg1 1/2-1/2";
+        let game = chess::parse_pgn(pgn, false, 1)?.remove(0)?;
+        let decisions = decisions(&Mainline::validate(&game.main)?, Color::White)?;
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let mut rows = Vec::new();
+        let mut collect = |observation| {
+            rows.push(observation);
+            Ok(())
+        };
+        tactic_program(Detector::Simple, 2)?(&decisions, deadline, &mut collect)?;
+        assert_eq!(rows.len(), 2);
+        let Observation::Simple(first) = &rows[0] else { unreachable!() };
+        assert!(first.captures.is_empty() && first.forks.is_empty() && first.lines.is_empty());
+        let first = first.exchange.as_ref().context("exchange-only observation")?;
+        assert!(first.complete);
+        assert_eq!(first.roots[0].gain, 2);
+        assert_eq!(first.roots[0].witness, ["f4d5", "e6d5"]);
+        let Observation::Simple(second) = &rows[1] else { unreachable!() };
+        let second = second.exchange.as_ref().context("retained history")?;
+        assert_eq!(second.start, first.start);
+        assert_eq!(second.history, ["g1f1", "g8f8"]);
+        let mut old_count = 0;
+        tactic_program(Detector::Simple, 1)?(&decisions[..1], deadline, &mut |_| {
+            old_count += 1;
+            Ok(())
+        })?;
+        assert_eq!(old_count, 0);
+        assert_eq!(Detector::Simple.current_version(), 1);
+        Ok(())
+    }
 }

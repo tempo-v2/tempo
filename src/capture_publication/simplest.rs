@@ -39,6 +39,8 @@ struct Candidates {
     captures: Vec<String>,
     forks: Vec<forks::ForkRoot>,
     lines: Vec<line_tactics::Root>,
+    #[serde(default)]
+    exchange: Option<crate::scanner::ExchangeCandidates>,
 }
 
 struct Occurrence {
@@ -163,7 +165,20 @@ pub(super) fn offer(db: &Connection, now: i64) -> Result<Value> {
         return Ok(json!({"status":"ok", "work":null}));
     };
     if let Some(root) = found.legal.get(found.cursor) {
-        return Ok(json!({"status":"ok", "work":found.work, "root":root}));
+        let mut reply = json!({"status":"ok", "work":found.work, "root":root});
+        if found.revision == 2 {
+            let candidates: Candidates = serde_json::from_str(&found.candidates)?;
+            if let Some(exchange) = candidates.exchange {
+                if exchange.roots.iter().any(|candidate| candidate.witness.first() == Some(root)) {
+                    reply["exchange_variation"] = json!(true);
+                }
+                reply["history"] = serde_json::to_value(crate::tactic_worker_protocol::PositionHistory {
+                    start: exchange.start,
+                    moves: exchange.history,
+                })?;
+            }
+        }
+        return Ok(reply);
     }
     ensure!(
         found.cursor <= found.legal.len() + 2,
@@ -457,7 +472,7 @@ fn best_material(
 
 pub(crate) enum Prepared {
     Replay(String),
-    Score { scores: String, engine: String },
+    Score { scores: String, engine: String, variations: Option<String> },
     Restart,
     NeedPosition(String),
     Review(Review),
@@ -494,6 +509,41 @@ pub(crate) enum Lesson {
     },
 }
 
+/// Save only legal, addressed engine variations for candidate exchange roots.
+/// This evidence is a search witness. Continuation qualification still has to settle it.
+fn prepare_exchange_variation(
+    db: &Connection, found: &Occurrence, id: i64, board: &Chess, root: &str,
+    followups: &[ScoredPosition],
+) -> Result<Option<String>> {
+    if followups.is_empty() {
+        return Ok(None);
+    }
+    let candidates: Candidates = serde_json::from_str(&found.candidates)?;
+    let invalid = || super::InvalidEvidence(anyhow::anyhow!("Invalid exchange root variation"));
+    ensure!(found.revision == 2 && followups.len() == 1 && followups[0].fen == found.work.fen, invalid());
+    ensure!(candidates.exchange.is_some_and(|exchange| exchange.roots.iter().any(|candidate|
+        candidate.witness.first().is_some_and(|first| first == root)
+    )), invalid());
+    let variation: Vec<String> = serde_json::from_value(followups[0].evidence.clone()).map_err(|_| invalid())?;
+    ensure!(variation.len() <= chess::exchanges::MAX_PLIES + 2
+        && variation.first().is_some_and(|first| first == root), invalid());
+    let mut position = board.clone();
+    for movement in &variation {
+        let parsed = chess::parse_move(&position, movement).map_err(|_| invalid())?;
+        ensure!(chess::uci(parsed) == *movement, invalid());
+        position.play_unchecked(parsed);
+    }
+    let stored: Option<String> = db.query_row(
+        "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1", [id], |row| row.get(0),
+    )?;
+    let mut variations: std::collections::BTreeMap<String, Vec<String>> = stored
+        .as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
+    variations.insert(root.to_owned(), variation);
+    let encoded = serde_json::to_string(&variations)?;
+    ensure!(encoded.len() <= 32768, invalid());
+    Ok(Some(encoded))
+}
+
 pub(crate) fn prepare(
     db: &Connection,
     work: &Work,
@@ -515,7 +565,7 @@ pub(crate) fn prepare(
         "Inconsistent tactic score coverage"
     );
     if let Some(root) = found.legal.get(cursor) {
-        ensure!(followups.is_empty(), "Unexpected score follow-up");
+        let variations = prepare_exchange_variation(db, &found, id, &board, root, followups)?;
         let line = tactic_qualification::validated_roots(
             &board,
             std::slice::from_ref(root),
@@ -537,6 +587,7 @@ pub(crate) fn prepare(
         return Ok(Prepared::Score {
             scores: serde_json::to_string(&scores)?,
             engine: engine.clone(),
+            variations,
         });
     }
     ensure!(
@@ -718,11 +769,11 @@ pub(crate) fn apply(
         return Ok(outcome.clone());
     }
     let outcome = match prepared {
-        Prepared::Score { engine, scores } => {
+        Prepared::Score { engine, scores, variations } => {
             tx.execute(
                 "UPDATE simple_game_tactic_work SET cursor=cursor+1,scores=?2,engine=?3,
-                 failures=0,retry_at=?4 WHERE id=?1",
-                params![id, scores, engine, now],
+                 failures=0,retry_at=?4,exchange_variations=coalesce(?5,exchange_variations) WHERE id=?1",
+                params![id, scores, engine, now, variations],
             )?;
             "kept"
         }
@@ -733,7 +784,7 @@ pub(crate) fn apply(
             )?;
             tx.execute(
                 "UPDATE simple_game_tactic_work SET cursor=0,generation=generation+1,
-                 scores='[]',engine=NULL,failures=0,retry_at=?2 WHERE id=?1",
+                 scores='[]',engine=NULL,exchange_variations=NULL,failures=0,retry_at=?2 WHERE id=?1",
                 params![id, now + 1],
             )?;
             "kept"
@@ -768,6 +819,7 @@ pub(crate) fn apply(
                 outcome
             } else {
                 if game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?
+                    && !game_mates::has_accepted_mate(tx, &work.game, work.ply)?
                     && catalog::active_game_material(tx, &work.game, work.ply)?
                 {
                     permit.require()?;
@@ -987,6 +1039,7 @@ mod tests {
         let board = chess::position(FORK_AND_CAPTURE)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         let candidates = Candidates {
+            exchange: None,
             captures: vec!["d8d4".into()],
             forks: forks::roots(&board, deadline)?,
             lines: Vec::new(),
@@ -1011,6 +1064,7 @@ mod tests {
         let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
         let board = chess::position(fen)?;
         let finding = SimpleFinding {
+            exchange: None,
             ply: 0,
             position: chess::position_id(&board),
             fen: fen.into(),
@@ -1091,6 +1145,7 @@ mod tests {
         let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
         let board = chess::position(fen)?;
         let finding = SimpleFinding {
+            exchange: None,
             ply: 0,
             position: chess::position_id(&board),
             fen: fen.into(),
@@ -1241,6 +1296,7 @@ mod tests {
         let legal = chess::legal(&board);
         let deadline = Instant::now() + Duration::from_secs(5);
         let finding = SimpleFinding {
+            exchange: None,
             ply: 0,
             position: chess::position_id(&board),
             fen: fen.into(),

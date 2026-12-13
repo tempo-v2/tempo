@@ -18,6 +18,7 @@ use tokio::{
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const MAX_FEN_BYTES: usize = 256;
+const MAX_HISTORY_PLIES: usize = 1024;
 // Stockfish supports up to 256 MultiPV lines, enough for every standard-chess root.
 const MAX_ROOTS: usize = 256;
 const MODE: CastlingMode = CastlingMode::Standard;
@@ -146,6 +147,21 @@ impl Stockfish {
         let deadline = Instant::now() + DEADLINE;
         let (board, search) = Search::validate(request)?;
         self.run(board, search, deadline, cancel).await
+    }
+
+    /// Analyze the final position of a bounded, legally replayed game prefix.
+    pub async fn analyze_with_history(
+        &self,
+        request: Request,
+        moves: &[String],
+        expected_fen: &str,
+    ) -> Result<Analysis, Error> {
+        let deadline = Instant::now() + DEADLINE;
+        let (board, search) = Search::validate_history(request, moves)?;
+        if Fen::from_position(&board, EnPassantMode::Legal).to_string() != expected_fen {
+            return Err(Error::InvalidRequest { reason: "game history reaches a different position" });
+        }
+        self.run(board, search, deadline, pending()).await
     }
 
     /// Quick all-root analysis under a deadline received from the operation owner.
@@ -282,6 +298,7 @@ struct Search {
     roots: HashSet<UciMove>,
     restricted: bool,
     quick_min_depth: Option<u8>,
+    position_command: String,
 }
 
 impl Search {
@@ -302,7 +319,14 @@ impl Search {
         Ok((board, search))
     }
 
-    fn validate(Request { fen, options }: Request) -> Result<(Chess, Search), Error> {
+    fn validate(request: Request) -> Result<(Chess, Search), Error> {
+        Self::validate_history(request, &[])
+    }
+
+    fn validate_history(
+        Request { fen, options }: Request,
+        moves: &[String],
+    ) -> Result<(Chess, Search), Error> {
         let invalid = |reason| Error::InvalidRequest { reason };
         let fields = fen.split_ascii_whitespace();
         if fen.len() > MAX_FEN_BYTES
@@ -325,7 +349,7 @@ impl Search {
         let fen: Fen = fen
             .parse()
             .map_err(|_| invalid("invalid standard-chess FEN"))?;
-        let board: Chess = fen
+        let mut board: Chess = fen
             .into_position(MODE)
             .map_err(|_| invalid("invalid standard-chess position"))?;
         // Shakmaty also accepts variant encodings and normalizes some malformed
@@ -341,8 +365,33 @@ impl Search {
                 "expected standard piece placement and castling fields",
             ));
         }
+        // The command carries both the initial FEN and the replayed position.
+        let counters_supported = |board: &Chess| {
+            board.halfmoves() <= 32_767 && board.fullmoves().get() <= 100_000
+        };
+        if !counters_supported(&board) {
+            return Err(invalid("FEN counters exceed Stockfish limits"));
+        }
+        let mut position_command = format!("position fen {standard_fen}");
+        if moves.len() > MAX_HISTORY_PLIES {
+            return Err(invalid("game history exceeds the ply limit"));
+        }
+        if !moves.is_empty() {
+            position_command.push_str(" moves");
+        }
+        for movement in moves {
+            if !(4..=5).contains(&movement.len()) {
+                return Err(invalid("invalid UCI history move"));
+            }
+            let uci: UciMove = movement.parse().map_err(|_| invalid("invalid UCI history move"))?;
+            let play = uci.to_move(&board).map_err(|_| invalid("illegal UCI history move"))?;
+            position_command.push(' ');
+            position_command.push_str(&UciMove::from_move(play, MODE).to_string());
+            board.play_unchecked(play);
+        }
+        position_command.push('\n');
         // These are the Stockfish 19 limits for the FEN counters.
-        if board.halfmoves() > 32_767 || board.fullmoves().get() > 100_000 {
+        if !counters_supported(&board) {
             return Err(invalid("FEN counters exceed Stockfish limits"));
         }
         if !(1..=18).contains(&options.depth) {
@@ -388,6 +437,7 @@ impl Search {
                 roots,
                 restricted,
                 quick_min_depth: None,
+                position_command,
             },
         ))
     }
@@ -405,5 +455,36 @@ impl Search {
         }
         command.push('\n');
         command
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    const START: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+    fn request() -> Request {
+        Request {
+            fen: START.into(),
+            options: Options {
+                coverage: Coverage::Moves { moves: vec!["e7e5".into()] },
+                depth: 14,
+            },
+        }
+    }
+
+    #[test]
+    fn restricted_roots_use_the_position_after_legal_history() {
+        let Ok((board, search)) = Search::validate_history(request(), &["e2e4".into()]) else {
+            panic!("legal history and root were rejected");
+        };
+        assert_eq!(board.turn(), Color::Black);
+        assert_eq!(search.position_command, format!("position fen {START} moves e2e4\n"));
+        assert_eq!(search.command(), "go depth 14 searchmoves e7e5\n");
+        assert!(Search::validate(request()).is_err());
+        assert!(Search::validate_history(request(), &["e7e5".into()]).is_err());
+        assert!(Search::validate_history(request(), &["e2e4\n".into()]).is_err());
+        assert!(Search::validate_history(request(), &vec!["e2e4".into(); 1025]).is_err());
     }
 }

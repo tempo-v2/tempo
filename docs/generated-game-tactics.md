@@ -124,6 +124,13 @@ empty lane polls again after five seconds. Drain finishes when both lanes
 have reported idle within that poll interval and any unresolved submissions
 have settled.
 
+The exchange candidate program uses a shared 10,000-node, 12-ply legal
+capture search on one destination square. Exchange observations carry the
+reversible game prefix and a bounded local witness. The companion validates
+the history against the addressed position and can save a legal root variation
+with its score. An engine generation change clears both. Revision 1 remains
+the admitted program while exchange continuation qualification is incomplete.
+
 ## Pins, skewers and discoveries
 
 Chess recognizes newly created pins and skewers against legal front targets.

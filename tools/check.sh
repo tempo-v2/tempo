@@ -141,6 +141,14 @@ case "${1:-develop}" in
     check_boundary tests::ready_qualification_lanes_alternate_and_replay_independently -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary tests::qualification_drain_rechecks_an_expired_empty_offer -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary capture_publication::simplest::retained_mate_tests::retained_mate_receipt_fences_review_and_catalog_in_both_orders
+    check_boundary capture_publication::simplest::retained_mate_tests::schema_95_migration_preserves_empty_verdict_authority_without_worker_replay
+    check_boundary capture_publication::simplest::retained_mate_tests::older_scored_mate_fences_both_destinations
+    check_boundary capture_publication::simplest::retained_mate_tests::exact_mate_survives_material_withdrawal
+    check_boundary capture_publication::simplest::retained_mate_tests::exchange_root_variation_is_addressed_and_fenced_by_engine_generation
+    check_boundary scanner::tests::exchange_revision_emits_standalone_candidates_with_reversible_history
+    check_boundary chess::exchanges::tests::legal_exchange_orders_and_control_positions
+    check_boundary chess::exchanges::tests::incomplete_search_cannot_confirm_a_capture
+    check_boundary chess::exchanges::tests::special_capture_deltas_and_check_evasions
     check_boundary game_tactic_integration::imported_line_motifs_publish_and_issue_through_real_workers
     check_boundary game_tactic_integration::archive_rescan_keeps_issued_capture_feedback_and_settles_the_new_verdict
     check_boundary capture_publication::line_qualification::tests::qualified_fork_replaces_only_the_current_motif_in_either_order

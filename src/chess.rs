@@ -1,3 +1,5 @@
+pub(crate) mod exchanges;
+
 pub mod forks;
 pub(crate) mod line_tactics;
 pub(crate) mod mates;

@@ -504,11 +504,6 @@ pub(crate) fn prepare_submission(
     let Evidence::Evaluated { engine, lines, .. } = evidence else {
         return Err(InvalidEvidence(anyhow::anyhow!("No complete tactic evaluation")).into());
     };
-    if answer_recheck::reports_mate(db, &work.game, work.ply)? {
-        tactic_qualification::qualify(&board, &candidate.roots, evidence)
-            .map_err(InvalidEvidence)?;
-        return Ok(None);
-    }
     let (decision, capture_answers) = if work.kind == FindingKind::Capture {
         tactic_qualification::qualify_capture(&board, &candidate.roots, &candidate.played, evidence)
             .map_err(InvalidEvidence)?
@@ -935,24 +930,7 @@ pub(crate) fn publish(
     let answer = verified_move.filter(|&best| best != candidate.played);
     let claim = game_mates::material_claim(tx, &work.game, work.ply)?;
     let held = claim != game_mates::MaterialClaim::Open;
-    let opposite_reports_mate = |other| {
-        saved_opposite_mate(tx, other, &work.game, work.ply, &work.fen, &candidate.played, &board)
-    };
-    let mate_precedence = !held
-        && (learner_mate
-            || accepted_mate
-            || answer_recheck::reports_mate(tx, &work.game, work.ply)?
-            || line_qualification::reports_mate(tx, &candidate)?
-            || match work.kind {
-                FindingKind::Capture => {
-                    fork_reports_mate(tx, &work.game, work.ply)? || opposite_reports_mate(FindingKind::Fork)?
-                }
-                FindingKind::Fork => opposite_reports_mate(FindingKind::Capture)?,
-                FindingKind::Simple { .. } => unreachable!("separate simple tactic submission"),
-                FindingKind::Line(_) => fork_reports_mate(tx, &work.game, work.ply)?
-                    || opposite_reports_mate(FindingKind::Capture)?
-                    || opposite_reports_mate(FindingKind::Fork)?,
-            });
+    let mate_precedence = !held && (learner_mate || accepted_mate);
     if candidate.recheck {
         if shared_review && mate_precedence && catalog::active_game_material(tx, &work.game, work.ply)? {
             permit.require()?;
@@ -1265,6 +1243,7 @@ fn finish_fork_recheck(
     Ok(outcome)
 }
 
+#[cfg(test)]
 fn fork_reports_mate(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM fork_findings WHERE game_id=?1 AND ply=?2 AND learner_mate=1)
@@ -1623,28 +1602,6 @@ fn saved_frame(db: &Connection, finding: &Candidate) -> Result<Option<Evidence>>
     Ok(serde_json::from_str(&encoded).ok())
 }
 
-fn saved_opposite_mate(
-    db: &Connection,
-    kind: FindingKind,
-    game: &str,
-    ply: usize,
-    fen: &str,
-    played: &str,
-    board: &Chess,
-) -> Result<bool> {
-    let Some(finding) = addressed_material_finding(db, kind, game, ply, fen, played, board)? else {
-        return Ok(false);
-    };
-    let Some(evidence) = saved_frame(db, &finding)? else {
-        return Ok(false);
-    };
-    let legal = chess::legal(board);
-    Ok(
-        tactic_qualification::validated_roots(board, &legal, finding.work.depth, &evidence)
-            .is_ok_and(|lines| game_mates::scored_mate(board, lines)),
-    )
-}
-
 // Decode predecessor evidence only during stopped migration.
 fn retained_learner_mate(
     db: &Connection,
@@ -1775,7 +1732,7 @@ fn settle_capture_material_audit(
     let Some(card) = game_mates::audit_card(tx, game, ply)? else {
         return Ok(());
     };
-    if answer_recheck::reports_mate(tx, game, ply)? {
+    if game_mates::has_material_mate(tx, game, ply, &card.fen, &card.played)? {
         settle_fork_mate_prerequisite(tx, game, ply, false)?;
         game_mates::settle_material_audit(tx, &card.card, "withdrawn")?;
         return Ok(());
@@ -1800,16 +1757,6 @@ fn settle_capture_material_audit(
     };
     let capture = saved(capture_finding.as_ref())?;
     let fork = saved(fork_finding.as_ref())?;
-    if fork_reports_mate(tx, game, ply)?
-        || [&capture, &fork]
-            .into_iter()
-            .flatten()
-            .any(|(evidence, _)| scores_report_mate(&board, evidence))
-    {
-        settle_fork_mate_prerequisite(tx, game, ply, false)?;
-        game_mates::settle_material_audit(tx, &card.card, "withdrawn")?;
-        return Ok(());
-    }
     let observed_capture = observed_capture.filter(|observed| {
         let candidate = observed.finding;
         candidate.ply == ply
@@ -2215,6 +2162,7 @@ mod tests {
             1,
             &game,
             &crate::scanner::SimpleFinding {
+                exchange: None,
                 ply: 0,
                 position: chess::position_id(&board),
                 fen: fen.into(),
@@ -3103,7 +3051,7 @@ mod tests {
         assert!(error.is::<Unavailable>() || error.downcast_ref::<rusqlite::Error>().is_some_and(|sqlite| {
             sqlite.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
         }));
-        assert_eq!(Database::version(&db)?, 95);
+        assert_eq!(Database::version(&db)?, crate::db::SCHEMA);
         Ok(())
     }
 
@@ -3153,7 +3101,7 @@ mod tests {
         Database::migrate_games(&path)?;
         Database::migrate_games(&path)?;
         let mut db = Database::init(&path)?;
-        assert_eq!(Database::version(&db)?, 95);
+        assert_eq!(Database::version(&db)?, crate::db::SCHEMA);
         assert!(catalog::retired_game_tactic(&db, &unsafe_card)?);
         assert!(!catalog::retired_game_tactic(&db, &safe_card)?);
         assert_eq!(db.query_row("SELECT card FROM game_material_mate_withdrawals", [], |row| {
