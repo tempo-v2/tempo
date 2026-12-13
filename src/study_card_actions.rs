@@ -941,7 +941,13 @@ mod tests {
         Ok(())
     }
 
-    fn bury_game_miss_around_legacy_revision(bury_first: bool) -> Result<()> {
+    enum GameMissBury {
+        BeforeRevision,
+        AfterRevision,
+        CurrentPublication,
+    }
+
+    fn bury_game_miss(scenario: GameMissBury) -> Result<()> {
         use crate::{full_line::{Branch, PublishedExercise}, game_puzzles};
         use std::time::{Duration, Instant};
 
@@ -1003,28 +1009,32 @@ mod tests {
             let command = intent(db, 1, Action::Bury { activity: issued.address.clone(), day: day.clone() })?;
             apply_at(db, command, now)
         };
-        let pending = |db: &Connection| -> Result<Option<(bool, bool, i64)>> {
+        let pending = |db: &Connection| -> Result<Option<(bool, i64, i64)>> {
             Ok(db.query_row(
-                "SELECT immediate,available_after=(SELECT selected+1 FROM queue_state),obligation
-                 FROM queue_pending WHERE card_id=?1", [&card],
+                "SELECT immediate,available_after,obligation FROM queue_pending WHERE card_id=?1", [&card],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional()?)
         };
-        let receipt = if bury_first {
-            let receipt = bury(&mut db)?;
-            let requeued = pending(&db)?;
-            withdraw(&mut db)?;
-            assert_eq!(pending(&db)?, None, "Revision must fence an already buried game miss");
-            assert_eq!(requeued, Some((true, true, obligation)), "Bury preserves the kind, spacing and identity");
-            receipt
-        } else {
-            withdraw(&mut db)?;
-            let saved_lease = issued_marker(&db)?;
-            assert_eq!(next(&mut db, now)?.unwrap().attempt, active.attempt);
-            let receipt = bury(&mut db)?;
-            assert_eq!(pending(&db)?, None, "Bury cannot restore a game miss after its binding changed");
-            assert_eq!(saved_lease, None);
-            receipt
+        let priority = queue_store::GAME_PUZZLE_MISS_PRIORITY;
+        let receipt = match scenario {
+            GameMissBury::BeforeRevision => {
+                let receipt = bury(&mut db)?;
+                let requeued = pending(&db)?;
+                withdraw(&mut db)?;
+                assert_eq!(pending(&db)?, None, "Revision must fence an already buried game miss");
+                assert_eq!(requeued, Some((true, priority, obligation)));
+                receipt
+            }
+            GameMissBury::AfterRevision => {
+                withdraw(&mut db)?;
+                let saved_lease = issued_marker(&db)?;
+                assert_eq!(next(&mut db, now)?.unwrap().attempt, active.attempt);
+                let receipt = bury(&mut db)?;
+                assert_eq!(pending(&db)?, None, "Bury cannot restore a game miss after its binding changed");
+                assert_eq!(saved_lease, None);
+                receipt
+            }
+            GameMissBury::CurrentPublication => bury(&mut db)?,
         };
         assert!(matches!(receipt, Receipt::Buried { .. }));
         assert_eq!(issued_marker(&db)?, None);
@@ -1032,20 +1042,44 @@ mod tests {
         let changes = db.total_changes();
         assert_eq!(serde_json::to_value(bury(&mut db)?)?, serde_json::to_value(receipt)?);
         assert_eq!(db.total_changes(), changes);
-        let (tomorrow, _) = learning::next_study_day(now)?;
-        prepare(&mut db, tomorrow)?;
-        assert!(next(&mut db, tomorrow)?.is_none());
+        let (tomorrow, next_day) = learning::next_study_day(now)?;
+        if matches!(scenario, GameMissBury::CurrentPublication) {
+            add_tactic(&db, "ordinary", tomorrow - 60)?;
+            prepare(&mut db, tomorrow)?;
+            assert!(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM daily_due q JOIN daily_day d ON (q.day,q.generation)=(d.day,d.due_head)
+                 WHERE d.day=?1 AND q.card_id='ordinary')",
+                [&next_day], |row| row.get::<_, bool>(0),
+            )?);
+            let resumed = next(&mut db, tomorrow)?.unwrap();
+            assert_eq!(
+                study_store::test_attempt_card(&db, resumed.attempt)?, card,
+                "The current game miss returns ahead of ordinary due work",
+            );
+            assert_eq!(db.query_row("SELECT immediate,obligation FROM queue_issued WHERE card_id=?1",
+                [&card], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)))?, (true, obligation));
+            assert_eq!(db.query_row("SELECT tactic_charged FROM daily_day WHERE day=?1",
+                [&next_day], |row| row.get::<_, i64>(0))?, 0);
+        } else {
+            prepare(&mut db, tomorrow)?;
+            assert!(next(&mut db, tomorrow)?.is_none());
+        }
         Ok(())
     }
 
     #[test]
     fn buried_game_miss_is_fenced_by_later_legacy_revision() -> Result<()> {
-        bury_game_miss_around_legacy_revision(true)
+        bury_game_miss(GameMissBury::BeforeRevision)
     }
 
     #[test]
     fn legacy_revision_prevents_bury_from_restoring_a_game_miss() -> Result<()> {
-        bury_game_miss_around_legacy_revision(false)
+        bury_game_miss(GameMissBury::AfterRevision)
+    }
+
+    #[test]
+    fn current_game_miss_returns_above_due_work_after_bury_expires() -> Result<()> {
+        bury_game_miss(GameMissBury::CurrentPublication)
     }
 
     #[test]

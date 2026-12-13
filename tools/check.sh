@@ -285,6 +285,7 @@ case "${1:-develop}" in
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order
     check_boundary study_card_actions::tests::buried_game_miss_is_fenced_by_later_legacy_revision
     check_boundary study_card_actions::tests::legacy_revision_prevents_bury_from_restoring_a_game_miss
+    check_boundary study_card_actions::tests::current_game_miss_returns_above_due_work_after_bury_expires
     check_boundary study_card_actions::tests::scheduled_opening_mark_ignores_prefix_and_keeps_notes_behind_disclosure
     check_boundary study_card_actions::tests::personal_tactic_editor_uses_published_moves_even_if_annotations_are_invalid
     check_boundary preview_tests::personal_tactic_rename_preserves_learning_and_replays_without_engine
