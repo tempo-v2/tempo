@@ -54,6 +54,8 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
   const [status, setStatus] = useState(null);
   const [issue, setIssue] = useState(null);
   const [pending, setPending] = useState(null);
+  const [accepted, setAccepted] = useState(null);
+  const [refresh, setRefresh] = useState(0);
   const inFlight = useRef(false);
   useEffect(() => visibleRead(async signal => {
     try {
@@ -65,7 +67,7 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
       if (error.code === "stale_dataset") onDatasetChanged();
       else setStatus(null);
     }
-  }, 5000), [dataset, onDatasetChanged]);
+  }, 5000), [dataset, onDatasetChanged, refresh]);
 
   async function control(intent) {
     if (inFlight.current) return;
@@ -74,30 +76,38 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
     setIssue(null);
     try {
       const reply = await commandAttempt(archiveURL, intent);
-      if (!Object.hasOwn(phases, reply?.phase) || reply.revision < intent.revision + 1) throw new Error("Could not confirm the archive command.");
-      setStatus(current => current?.revision > reply.revision ? current : reply);
+      if (reply?.revision !== intent.revision + 1 || reply.paused !== intent.paused) {
+        throw new Error("Could not confirm the archive command.");
+      }
+      setAccepted({ revision: reply.revision, retryRecent: intent.retry_recent, paused: reply.paused });
       setPending(null);
+      setRefresh(value => value + 1);
     } catch (error) {
       if (error.code === "stale_dataset") onDatasetChanged();
       else if (error.code === "answer_conflict") {
         setPending(null);
         setIssue("Archive status changed. Try again after it refreshes.");
+        setRefresh(value => value + 1);
       } else setIssue(error.message);
     } finally {
       inFlight.current = false;
     }
   }
 
-  const active = status?.phase === "scanning" || status?.phase === "qualifying";
+  const current = status && status.revision >= (accepted?.revision ?? 0) ? status : null;
+  const active = current?.phase === "scanning" || current?.phase === "qualifying";
+  const paused = ["paused", "pausing"].includes(current?.phase);
   const action = active ? "Pause archive qualification" :
-    ["paused", "pausing"].includes(status?.phase) ? "Resume archive qualification" :
-    status?.phase === "failed" ? "Retry archive qualification" : null;
+    paused ? "Resume archive qualification" :
+    current?.phase === "failed" ? "Retry archive qualification" : null;
+  const confirmation = accepted?.retryRecent ? "Recent game qualification retry accepted" :
+    accepted?.paused ? "Archive pause accepted" : "Archive resume accepted";
   return <div className="controls">
-    <span role="status">{status ? phases[status.phase] : "Archive status unavailable"}</span>
-    {action && !pending && <button onClick={() => control({ dataset, revision: status.revision, paused: active })}>{action}</button>}
-    {status?.recent_failed && !pending && <button onClick={() => control({
-      dataset, revision: status.revision, retry_recent: true,
-      paused: ["paused", "pausing"].includes(status.phase),
+    {!current && accepted && <span role="status">{confirmation}</span>}
+    <span role="status">{current ? phases[current.phase] : "Archive status unavailable"}</span>
+    {action && !pending && <button onClick={() => control({ dataset, revision: current.revision, paused: active })}>{action}</button>}
+    {current?.recent_failed && !pending && <button onClick={() => control({
+      dataset, revision: current.revision, retry_recent: true, paused,
     })}>Retry recent game qualification</button>}
     {pending && !issue && <span role="status">Confirming archive command…</span>}
     {issue && <span role="alert">{issue} {pending && <button onClick={() => control(pending)}>Retry</button>}</span>}

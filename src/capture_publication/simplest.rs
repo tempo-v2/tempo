@@ -94,6 +94,17 @@ pub(crate) fn record_collection(
     }
 }
 
+/// Whether the archive still has a material verdict or shared score receipt to settle.
+pub(crate) fn archive_collection_pending(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_collection_archive_pending
+          WHERE collection_detector_revision IS NOT NULL AND archive=1 AND outcome IS NULL)
+          OR EXISTS(SELECT 1 FROM game_puzzle_reuse_pending INDEXED BY game_puzzle_reuse_ready WHERE archive=1)",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 /// Each turn reads at most four exact shared score receipts. Ordinary review
 /// commits independently, including when this intake or its writer is unavailable.
 pub(crate) fn advance_collection_reuse(

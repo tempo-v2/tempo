@@ -366,8 +366,144 @@ query!(
 
 query!(game_puzzle_collection, crate::game_puzzles::Browse, crate::game_puzzles::Page,
        GamePuzzleCollection, crate::game_puzzles::browse);
-query!(game_puzzle_archive, job_store::PuzzleArchiveQuery, job_store::PuzzleArchiveStatus,
-       GamePuzzleArchive, job_store::puzzle_archive_status);
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GamePuzzleArchiveQuery {
+    pub dataset: String,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct GamePuzzleArchiveStatus {
+    phase: &'static str,
+    revision: i64,
+    recent_failed: bool,
+}
+
+pub(crate) fn game_puzzle_archive_status(
+    db: &mut rusqlite::Connection,
+    query: GamePuzzleArchiveQuery,
+) -> anyhow::Result<GamePuzzleArchiveStatus> {
+    use job_store::ArchiveScanPhase;
+    let snapshot = db.transaction()?;
+    db::check_dataset(&snapshot, &query.dataset)?;
+    let scan = job_store::archive_scan_status(&snapshot)?;
+    let phase = match scan.phase {
+        ArchiveScanPhase::Pausing => "pausing",
+        ArchiveScanPhase::Paused => "paused",
+        ArchiveScanPhase::Failed => "failed",
+        ArchiveScanPhase::Scanning => "scanning",
+        ArchiveScanPhase::Scanned => {
+            if crate::capture_publication::simplest::archive_collection_pending(&snapshot)? {
+                "qualifying"
+            } else {
+                "complete"
+            }
+        }
+    };
+    Ok(GamePuzzleArchiveStatus { phase, revision: scan.revision, recent_failed: scan.recent_failed })
+}
+
+query!(game_puzzle_archive, GamePuzzleArchiveQuery, GamePuzzleArchiveStatus,
+       GamePuzzleArchive, game_puzzle_archive_status);
 
 query!(personal_tactics, String, Vec<catalog::Tactic>, Tactics,
        |db, after| catalog::personal_tactics(db, &after));
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{ServiceExt, body::Body, http::{Request, StatusCode}};
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    use std::sync::Arc;
+
+    async fn send_request<S>(mut routes: S, request: Request<Body>) -> anyhow::Result<axum::response::Response>
+    where
+        S: ServiceExt<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible>,
+    {
+        Ok(routes.call(request).await?)
+    }
+
+    #[tokio::test]
+    async fn mounted_archive_control_commits_and_replays_when_qualification_status_is_denied() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("archive.sqlite3");
+        let mut setup = crate::Database::init(&path)?;
+        let dataset = db::dataset(&setup)?;
+        crate::games::test_puzzle_game(&setup, "scanned-game", None)?;
+        let tx = setup.transaction()?;
+        job_store::seed_puzzle_collection(&tx)?;
+        tx.execute("UPDATE jobs SET status='done'", [])?;
+        tx.execute(
+            "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal)
+             VALUES ('scanned-game',0,1,0,'unused','unused','unused','[]','[]')",
+            [],
+        )?;
+        let shared = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO game_puzzle_reuse_pending(work,archive) VALUES (?1,1)",
+            [shared],
+        )?;
+        tx.commit()?;
+
+        let mut guarded = crate::Database::open(&path)?;
+        guarded.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { table_name: "simple_game_tactic_work" | "game_puzzle_reuse_pending", .. }
+                => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert!(game_puzzle_archive_status(&mut guarded, GamePuzzleArchiveQuery {
+            dataset: dataset.clone(),
+        }).is_err(), "The completed Runner lanes must need the denied Tactics fact");
+
+        let writer = crate::writer::Writer::start(guarded, None)?;
+        let app = Arc::new(crate::application::Runtime::new(path, writer, None));
+        let routes = crate::router(root.path(), 0, app);
+        let archive = "/api/tactics/game-puzzles/archive";
+        let send = |uri: String, input: Option<Value>| {
+            let routes = routes.clone();
+            async move {
+                let request = Request::builder().uri(uri).header("host", "127.0.0.1:0");
+                let request = match input {
+                    Some(body) => request.method("POST")
+                        .header("content-type", "application/json").body(Body::from(body.to_string()))?,
+                    None => request.body(Body::empty())?,
+                };
+                let reply = send_request(routes, request).await?;
+                let status = reply.status();
+                let bytes = axum::body::to_bytes(reply.into_body(), 16_384).await?;
+                Ok::<_, anyhow::Error>((status, serde_json::from_slice::<Value>(&bytes)?))
+            }
+        };
+        let status = || send(format!("{archive}?dataset={dataset}"), None);
+        let control = |revision, paused| send(archive.into(), Some(json!({
+            "dataset": dataset, "revision": revision, "paused": paused,
+        })));
+
+        let (code, initial) = status().await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(initial["phase"], "qualifying");
+        assert_eq!(control(0, true).await?, (StatusCode::OK, json!({"revision":1,"paused":true})));
+        assert_eq!(status().await?.1["phase"], "paused");
+
+        let resumed = (StatusCode::OK, json!({"revision":2,"paused":false}));
+        assert_eq!(control(1, false).await?, resumed);
+        assert_eq!(control(1, false).await?, resumed);
+        assert_eq!(control(0, true).await?.0, StatusCode::CONFLICT);
+        let (_, still_pending) = status().await?;
+        assert_eq!(still_pending["revision"], 2);
+        assert_eq!(still_pending["phase"], "qualifying");
+
+        setup.execute("UPDATE game_puzzle_reuse_pending SET archive=0 WHERE work=?1", [shared])?;
+        assert_eq!(status().await?.1["phase"], "complete");
+        setup.execute(
+            "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,collection_detector_revision)
+             VALUES ('scanned-game',0,9223372036854775807,1,'unused','unused','unused','[]','[]',1)",
+            [],
+        )?;
+        assert_eq!(status().await?.1["phase"], "qualifying");
+        setup.execute("UPDATE simple_game_tactic_work SET outcome='rejected' WHERE archive=1", [])?;
+        assert_eq!(status().await?.1["phase"], "complete");
+        Ok(())
+    }
+}

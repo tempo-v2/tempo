@@ -112,6 +112,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let active = null;
     let lost = true;
     let lostNext = true;
+    let archivePaused = false;
     const requests = [];
     const opened = [];
     t.mock.method(globalThis, "fetch", async (path, options) => {
@@ -144,8 +145,16 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           }
           return Response.json({ ...gameView, legal: [], result: { rating: "Again" },
             solution: { fen: board.fen(), moves: ["f7g7"] }, before_fen: board.fen(), payoff: true });
+        case "/api/tactics/game-puzzles/archive":
+          if (!archivePaused) {
+            archivePaused = true;
+            return Response.json({ error: "Lost archive delivery" }, { status: 503 });
+          }
+          return Response.json({ revision: 1, paused: true });
         case "/api/tactics/game-puzzles/archive?dataset=" + dataset:
-          return Response.json({ phase: "complete", revision: 0 });
+          return archivePaused
+            ? Response.json({ error: "Status unavailable" }, { status: 503 })
+            : Response.json({ phase: "qualifying", revision: 0 });
         case "/api/study":
           return Response.json(active);
         case "/api/study/next?source=captured":
@@ -185,6 +194,21 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       "/api/context", "/api/tactics/game-puzzles?dataset=" + dataset,
       "/api/tactics/game-puzzles/archive?dataset=" + dataset,
     ].sort());
+    await click("Pause archive qualification");
+    assert.match(document.body.textContent, /Lost archive delivery/);
+    await click("Retry");
+    const archiveRequests = requests.splice(0);
+    assert.deepEqual(archiveRequests, [
+      { method: "POST", path: "/api/tactics/game-puzzles/archive",
+        body: { dataset, revision: 0, paused: true } },
+      { method: "POST", path: "/api/tactics/game-puzzles/archive",
+        body: { dataset, revision: 0, paused: true } },
+      ...reads("/api/tactics/game-puzzles/archive?dataset=" + dataset),
+    ]);
+    assert.match(document.body.textContent, /Archive pause accepted/);
+    assert.match(document.body.textContent, /Archive status unavailable/);
+    assert.equal(button("Retry"), undefined, "A failed status fetch cannot reopen an accepted command");
+
     await click("Scheduled Study");
     assert.deepEqual(requests.splice(0), [...reads("/api/study", "/api/context"), next("games")]);
     assert.match(document.body.textContent, /White to move/);

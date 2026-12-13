@@ -1550,7 +1550,7 @@ async fn game_puzzle_start(
 }
 async fn game_puzzle_archive(
     State(api): State<application::GamePuzzleArchive>,
-    Query(input): Query<job_store::PuzzleArchiveQuery>,
+    Query(input): Query<db::interactive::queries::GamePuzzleArchiveQuery>,
 ) -> ViewResult {
     api.read(input).await
 }

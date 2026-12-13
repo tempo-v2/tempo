@@ -1075,14 +1075,14 @@ impl GamePuzzleStart {
     }
 }
 
-store_capability!(GamePuzzleArchive, Query<job_store::PuzzleArchiveQuery, job_store::PuzzleArchiveStatus>, queries::game_puzzle_archive, database);
+store_capability!(GamePuzzleArchive, Query<queries::GamePuzzleArchiveQuery, queries::GamePuzzleArchiveStatus>, queries::game_puzzle_archive, database);
 impl GamePuzzleArchive {
-    pub(super) async fn read(&self, input: job_store::PuzzleArchiveQuery) -> ViewResult {
+    pub(super) async fn read(&self, input: queries::GamePuzzleArchiveQuery) -> ViewResult {
         self.0.execute(input).await.map(json_view).map_err(ApiError)
     }
 }
 
-store_capability!(GamePuzzleArchiveControl, Command<job_store::PuzzleArchiveControl, job_store::PuzzleArchiveStatus>, commands::game_puzzle_archive, writer);
+store_capability!(GamePuzzleArchiveControl, Command<job_store::PuzzleArchiveControl, job_store::PuzzleArchiveReceipt>, commands::game_puzzle_archive, writer);
 impl GamePuzzleArchiveControl {
     pub(super) async fn control(&self, input: job_store::PuzzleArchiveControl) -> ApiResult {
         command_json(self.0.execute(input).await.map_err(ApiError)?)

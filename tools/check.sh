@@ -68,6 +68,7 @@ case "${1:-develop}" in
     check_boundary jobs::tests::migrated_mate_recovery_restores_review_only_and_resumes
     check_boundary jobs::tests::migrated_mate_recovery_rejects_illegal_archived_move_at_checkpoint
     check_boundary jobs::tests::tactic_scan_status_follows_only_current_tactic_lanes
+    check_boundary db::interactive::queries::tests::mounted_archive_control_commits_and_replays_when_qualification_status_is_denied
     check_boundary job_store::puzzle_archive::tests::migration_preserves_jobs_and_pause_survives_restart_without_reseeding
     check_boundary jobs::tests::collection_mate_seal_and_apply_need_no_material_audit_or_study
     check_boundary jobs::tests::ordinary_mate_checkpoint_commits_when_collection_is_unavailable

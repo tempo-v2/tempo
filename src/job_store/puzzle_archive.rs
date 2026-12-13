@@ -120,10 +120,21 @@ pub(crate) fn puzzle_archive_paused(db: &Connection) -> Result<bool> {
     )
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct PuzzleArchiveQuery {
-    dataset: String,
+/// A paused archive admits only these already staged lanes, even before sealing.
+pub(super) fn draining_archive_jobs(db: &Connection) -> Result<[Option<i64>; 2]> {
+    let mut jobs: [Option<i64>; 2] = db.query_row(
+        "SELECT mate_job,material_job FROM game_puzzle_archive WHERE singleton=1",
+        [],
+        |row| Ok([row.get(0)?, row.get(1)?]),
+    )?;
+    for slot in &mut jobs {
+        if let Some(job) = *slot
+            && !game_payload_store::output_held(db, job)?
+        {
+            *slot = None;
+        }
+    }
+    Ok(jobs)
 }
 
 #[derive(serde::Deserialize)]
@@ -136,59 +147,66 @@ pub(crate) struct PuzzleArchiveControl {
     retry_recent: bool,
 }
 
-#[derive(serde::Serialize)]
-pub(crate) struct PuzzleArchiveStatus {
-    phase: &'static str,
-    revision: i64,
-    recent_failed: bool,
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveScanPhase {
+    Pausing,
+    Paused,
+    Failed,
+    Scanning,
+    Scanned,
 }
 
-pub(crate) fn puzzle_archive_status(
-    db: &mut Connection,
-    query: PuzzleArchiveQuery,
-) -> Result<PuzzleArchiveStatus> {
-    let tx = db.transaction()?;
-    crate::full_line_store::check_dataset(&tx, &query.dataset)?;
-    state(&tx)
+pub(crate) struct ArchiveScanStatus {
+    pub phase: ArchiveScanPhase,
+    pub revision: i64,
+    pub recent_failed: bool,
 }
 
-fn state(db: &Connection) -> Result<PuzzleArchiveStatus> {
-    let (paused, revision, mate, material, draining, recent_failed): (bool, i64, Option<String>, Option<String>, bool, bool) = db.query_row(
-        "SELECT c.paused,c.revision,m.status,s.status,
-                coalesce(m.status='running' OR (m.status='queued' AND EXISTS(SELECT 1 FROM game_output_lease l WHERE l.job=m.id)),0) OR
-                coalesce(s.status='running' OR (s.status='queued' AND EXISTS(SELECT 1 FROM game_output_lease l WHERE l.job=s.id)),0),
+pub(crate) fn archive_scan_status(db: &Connection) -> Result<ArchiveScanStatus> {
+    let (paused, revision, mate_job, mate, material_job, material, recent_failed):
+        (bool, i64, Option<i64>, Option<String>, Option<i64>, Option<String>, bool) = db.query_row(
+        "SELECT c.paused,c.revision,m.id,m.status,s.id,s.status,
                 coalesce(lm.status='failed',0) OR coalesce(ls.status='failed',0)
          FROM game_puzzle_archive c LEFT JOIN jobs m ON m.id=c.mate_job
          LEFT JOIN jobs s ON s.id=c.material_job LEFT JOIN jobs lm ON lm.id=c.live_mate_job
          LEFT JOIN jobs ls ON ls.id=c.live_material_job WHERE c.singleton=1",
-        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
     )?;
-    let phase = match (paused, mate.as_deref(), material.as_deref()) {
-        (true, _, _) if draining => "pausing",
-        (true, _, _) => "paused",
-        (_, Some("failed"), _) | (_, _, Some("failed")) => "failed",
-        (_, Some("done"), Some("done")) => {
-            let pending: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_collection_archive_pending
-                 WHERE collection_detector_revision IS NOT NULL AND archive=1 AND outcome IS NULL) OR EXISTS(SELECT 1 FROM game_puzzle_reuse_pending WHERE archive=1)", [], |row| row.get(0),
-            )?;
-            if pending { "qualifying" } else { "complete" }
-        }
-        _ => "scanning",
+    let draining = |job, state| match (job, state) {
+        (_, Some("running")) => Ok(true),
+        (Some(job), Some("queued")) => game_payload_store::output_held(db, job),
+        _ => Ok(false),
     };
-    Ok(PuzzleArchiveStatus {
+    let phase = match (paused, mate.as_deref(), material.as_deref()) {
+        (true, mate, material)
+            if draining(mate_job, mate)? || draining(material_job, material)? =>
+        {
+            ArchiveScanPhase::Pausing
+        }
+        (true, _, _) => ArchiveScanPhase::Paused,
+        (_, Some("failed"), _) | (_, _, Some("failed")) => ArchiveScanPhase::Failed,
+        (_, Some("done"), Some("done")) => ArchiveScanPhase::Scanned,
+        _ => ArchiveScanPhase::Scanning,
+    };
+    Ok(ArchiveScanStatus {
         phase,
         revision,
         recent_failed,
     })
 }
 
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct PuzzleArchiveReceipt {
+    revision: i64,
+    paused: bool,
+}
+
 pub(crate) fn puzzle_archive_control(
     db: &mut Connection,
     input: PuzzleArchiveControl,
-) -> Result<PuzzleArchiveStatus> {
+) -> Result<PuzzleArchiveReceipt> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    crate::full_line_store::check_dataset(&tx, &input.dataset)?;
+    crate::db::check_dataset(&tx, &input.dataset)?;
     let (paused, revision, last_recent, mate, material): (bool, i64, bool, Option<i64>, Option<i64>) = tx.query_row(
         "SELECT paused,revision,last_recent_retry,CASE WHEN ?1 THEN live_mate_job ELSE mate_job END,
              CASE WHEN ?1 THEN live_material_job ELSE material_job END
@@ -200,7 +218,7 @@ pub(crate) fn puzzle_archive_control(
         && input.paused == paused
         && input.retry_recent == last_recent
     {
-        return state(&tx);
+        return Ok(PuzzleArchiveReceipt { revision, paused });
     }
     ensure!(
         input.revision == revision && (!input.retry_recent || paused == input.paused),
@@ -221,9 +239,11 @@ pub(crate) fn puzzle_archive_control(
             }
         }
     }
-    let status = state(&tx)?;
     tx.commit()?;
-    Ok(status)
+    Ok(PuzzleArchiveReceipt {
+        revision: revision + 1,
+        paused: input.paused,
+    })
 }
 
 #[cfg(test)]
@@ -253,13 +273,33 @@ mod tests {
                     paused: true,
                     retry_recent: false,
                 }
-            )?
-            .phase,
-            "pausing"
+            )?,
+            PuzzleArchiveReceipt { revision: 1, paused: true }
         );
+        assert_eq!(archive_scan_status(&db)?.phase, ArchiveScanPhase::Pausing);
         let tx = db.transaction()?;
         yield_turn(&tx, admitted.id, None, 0)?;
         tx.commit()?;
+        // Runner status and ready-head selection must obtain the lease via
+        // the payload owner's addressed query, not as a private SQL join.
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        db.flush_prepared_statement_cache();
+        let reads_jobs = AtomicBool::new(false);
+        db.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+            AuthAction::Select => {
+                reads_jobs.store(false, Relaxed);
+                Authorization::Allow
+            }
+            AuthAction::Read { table_name: "jobs", .. } => {
+                reads_jobs.store(true, Relaxed);
+                Authorization::Allow
+            }
+            AuthAction::Read { table_name: "game_output_lease", column_name: "job" }
+                if reads_jobs.load(Relaxed) => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert_eq!(archive_scan_status(&db)?.phase, ArchiveScanPhase::Pausing);
         assert!(db.query_row(
             "SELECT game_payload_id IS NULL FROM jobs WHERE id=?1",
             [admitted.id],
@@ -270,6 +310,7 @@ mod tests {
             reopened.id, admitted.id,
             "An admitted pre-seal turn still drains"
         );
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
 
         crate::games::test_puzzle_game(&db, "game", None)?;
         let bytes = b"test detector seal";
@@ -397,7 +438,7 @@ mod tests {
         )?;
         drop(db);
         let mut db = crate::Database::open(&path)?;
-        assert!(state(&db)?.recent_failed);
+        assert!(archive_scan_status(&db)?.recent_failed);
         let retry = || PuzzleArchiveControl {
             dataset: dataset.clone(),
             revision: 1,
@@ -405,11 +446,13 @@ mod tests {
             retry_recent: true,
         };
         let accepted = puzzle_archive_control(&mut db, retry())?;
-        assert!(!accepted.recent_failed);
-        assert_eq!(accepted.phase, "paused");
+        assert_eq!(accepted, PuzzleArchiveReceipt { revision: 2, paused: true });
+        let status = archive_scan_status(&db)?;
+        assert!(!status.recent_failed);
+        assert_eq!(status.phase, ArchiveScanPhase::Paused);
         assert_eq!(
-            puzzle_archive_control(&mut db, retry())?.revision,
-            accepted.revision
+            puzzle_archive_control(&mut db, retry())?,
+            accepted
         );
         let actual = db.query_row("SELECT status,cursor FROM jobs WHERE id=?1", [job], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -512,8 +555,10 @@ mod tests {
             paused: true,
             retry_recent: false,
         };
-        assert_eq!(puzzle_archive_control(&mut db, pause())?.phase, "paused");
-        assert_eq!(puzzle_archive_control(&mut db, pause())?.revision, 1);
+        let accepted = puzzle_archive_control(&mut db, pause())?;
+        assert_eq!(accepted, PuzzleArchiveReceipt { revision: 1, paused: true });
+        assert_eq!(archive_scan_status(&db)?.phase, ArchiveScanPhase::Paused);
+        assert_eq!(puzzle_archive_control(&mut db, pause())?, accepted);
         drop(db);
         let mut db = crate::Database::open(&path)?;
         assert!(claim(&mut db, None, true, true)?.is_none());
@@ -526,10 +571,10 @@ mod tests {
                     paused: false,
                     retry_recent: false,
                 }
-            )?
-            .phase,
-            "scanning"
+            )?,
+            PuzzleArchiveReceipt { revision: 2, paused: false }
         );
+        assert_eq!(archive_scan_status(&db)?.phase, ArchiveScanPhase::Scanning);
         let job = claim(&mut db, None, true, true)?.unwrap();
         assert!(collection_op(&job.operation));
         let cursor: String =
