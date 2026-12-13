@@ -31,16 +31,30 @@ CREATE TABLE game_puzzle_collection (
     found INTEGER NOT NULL CHECK(found IN (0,1)),
     motif TEXT NOT NULL,
     mate INTEGER NOT NULL CHECK(mate IN (0,1)),
+    first_piece TEXT CHECK(first_piece IN ('pawn','knight','bishop','rook','queen','king')),
+    verified_motif TEXT NOT NULL DEFAULT 'Unclassified' CHECK(length(verified_motif) BETWEEN 1 AND 80),
     PRIMARY KEY(game,ply),
     FOREIGN KEY(puzzle,version) REFERENCES lichess_versions(puzzle,version)
 ) STRICT, WITHOUT ROWID;
 INSERT INTO game_puzzle_collection
-    SELECT game,ply,puzzle,version,played_day,found,motif,mate
+    SELECT game,ply,puzzle,version,played_day,found,motif,mate,first_piece,verified_motif
     FROM game_puzzle_collection_previous;
 DROP TABLE game_puzzle_collection_previous;
 CREATE INDEX game_puzzle_collection_day ON game_puzzle_collection(played_day,game,ply);
 CREATE INDEX game_puzzle_collection_found ON game_puzzle_collection(found,played_day,game,ply);
 CREATE INDEX game_puzzle_collection_exercise ON game_puzzle_collection(puzzle,version);
+CREATE INDEX game_puzzle_collection_motif
+    ON game_puzzle_collection(verified_motif,played_day,game,ply);
+CREATE INDEX game_puzzle_collection_motif_found
+    ON game_puzzle_collection(verified_motif,found,played_day,game,ply);
+CREATE INDEX game_puzzle_collection_piece
+    ON game_puzzle_collection(first_piece,played_day,game,ply);
+CREATE INDEX game_puzzle_collection_piece_found
+    ON game_puzzle_collection(first_piece,found,played_day,game,ply);
+CREATE INDEX game_puzzle_collection_motif_piece
+    ON game_puzzle_collection(verified_motif,first_piece,played_day,game,ply);
+CREATE INDEX game_puzzle_collection_motif_piece_found
+    ON game_puzzle_collection(verified_motif,first_piece,found,played_day,game,ply);
 -- Two receipts for each of 88 probes, plus the Games review receipt.
 ALTER TABLE simple_game_tactic_work ADD COLUMN exchange_step INTEGER NOT NULL DEFAULT 0
     CHECK(exchange_step BETWEEN 0 AND 177);

@@ -361,7 +361,8 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
     let predecessor_card = catalog_card(tx, game, finding.ply)?;
     let played = proof.accepts(&finding.played);
     let day = crate::games::archived_source_day(tx, game)?;
-    let label = if proof.distance == 1 { "Mate in 1" } else { "Mate in 2" };
+    let theme = if proof.distance == 1 { chess::PuzzleTheme::MateInOne } else { chess::PuzzleTheme::MateInTwo };
+    let label = theme.label();
     let existing: Option<String> = tx.query_row(
         "SELECT card FROM game_mate_cards WHERE position_id=?1", [&finding.position], |row| row.get(0),
     ).optional()?;
@@ -385,7 +386,7 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
         };
         crate::games::reconcile_material_review(tx, game, finding.ply, None, None)?;
         publish_qualified_game_tactic(tx, QualifiedGameTactic {
-            game, ply: finding.ply, played: &finding.played, label, day, exercise: &exercise,
+            game, ply: finding.ply, played: &finding.played, label, theme, day, exercise: &exercise,
             demonstration: &proof.routes[0], material_gain: None, verdict: crate::games::missed_tactics::Verdict::Mate, existing_study_card: existing.as_deref(),
         })?;
         if existing.is_none() {

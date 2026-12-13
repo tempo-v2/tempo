@@ -8,6 +8,7 @@ pub(crate) struct QualifiedGameTactic<'a> {
     pub ply: usize,
     pub played: &'a str,
     pub label: &'a str,
+    pub theme: chess::PuzzleTheme,
     pub day: Option<chrono::NaiveDate>,
     pub exercise: &'a crate::full_line::PublishedExercise,
     pub demonstration: &'a [String],
@@ -26,6 +27,7 @@ pub(crate) fn publish_qualified_game_tactic(
         ply,
         played,
         label,
+        theme,
         day,
         exercise,
         demonstration,
@@ -47,7 +49,7 @@ pub(crate) fn publish_qualified_game_tactic(
         catalog::publish_game_discovery(tx, game, ply, played, exercise, &answers, label)?;
     }
     catalog::extend_game_puzzle_recency(tx, &card, day)?;
-    crate::game_puzzles::link_exercise(tx, game, ply, day, label, played, exercise, mate)?;
+    crate::game_puzzles::link_exercise(tx, game, ply, day, label, Some(theme), played, exercise, mate)?;
     let found = answers.iter().any(|answer| answer == played);
     if mate {
         if found {
@@ -75,6 +77,7 @@ pub(crate) fn publish_saved_material(
     ply: usize,
     played: &str,
     motif: &str,
+    theme: Option<chess::PuzzleTheme>,
     exercise: &crate::full_line::PublishedExercise,
 ) -> Result<()> {
     let answers: Vec<_> = exercise
@@ -86,7 +89,7 @@ pub(crate) fn publish_saved_material(
     let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
     let day = crate::games::archived_source_day(tx, game)?;
     catalog::extend_game_puzzle_recency(tx, &card, day)?;
-    crate::game_puzzles::link_exercise(tx, game, ply, day, motif, played, exercise, false)?;
+    crate::game_puzzles::link_exercise(tx, game, ply, day, motif, theme, played, exercise, false)?;
     missed_tactics::project_saved_exercise(
         tx, game, ply, played, motif, exercise, false,
     )

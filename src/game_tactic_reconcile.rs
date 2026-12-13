@@ -114,6 +114,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
                 },
                 &exercise,
                 true,
+                None,
             )?;
             linked = true;
         }
@@ -144,7 +145,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
             let exercise = full_line_store::game_exercise_for_card(tx, &canonical)?
                 .context("Missing saved mate exercise")?;
             catalog::withdraw_game_material_at(tx, game, ply)?;
-            link(tx, game, ply, &played, label, &exercise, true)?;
+            link(tx, game, ply, &played, label, &exercise, true, None)?;
         } else {
             let answers = exercise
                 .branches()
@@ -156,7 +157,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
                 "INSERT INTO game_mate_cards VALUES(?1,?2,?3)",
                 params![position, card, exercise.route().moves.len().div_ceil(2)],
             )?;
-            link(tx, game, ply, &played, label, &exercise, true)?;
+            link(tx, game, ply, &played, label, &exercise, true, None)?;
         }
         linked = true;
     } else if let Some((card, label, fen, played, false)) = &study {
@@ -180,7 +181,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
                 label
             };
             if !played.is_empty() {
-                link(tx, game, ply, &played, label, &exercise, mate)?;
+                link(tx, game, ply, &played, label, &exercise, mate, None)?;
                 linked = true;
             }
         }
@@ -204,7 +205,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
         if let Some(card) = duplicate {
             let exercise = full_line_store::game_exercise_for_card(tx, &card)?
                 .context("Missing saved mate exercise")?;
-            link(tx, game, ply, &played, label, &exercise, true)?;
+            link(tx, game, ply, &played, label, &exercise, true, None)?;
         } else {
             let answers = exercise
                 .branches()
@@ -220,7 +221,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
                     params![position, card, exercise.route().moves.len().div_ceil(2)],
                 )?;
             }
-            link(tx, game, ply, &played, label, &exercise, *mate)?;
+            link(tx, game, ply, &played, label, &exercise, *mate, None)?;
         }
         linked = true;
     }
@@ -240,7 +241,12 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
 }
 
 fn archived_move(db: &Connection, game: &str, ply: usize, fen: &str) -> Result<Option<String>> {
-    let (line, learner) = games::book_game(db, game)?;
+    let (line, learner) = match games::book_game(db, game) {
+        Ok(game) => game,
+        Err(error) if matches!(error.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::QueryReturnedNoRows)) =>
+            return Ok(None),
+        Err(error) => return Err(error),
+    };
     let route = line.route();
     let Some(movement) = route.moves.get(ply) else { return Ok(None); };
     let Ok(board) = chess::board_at(&route, ply) else { return Ok(None); };
@@ -259,7 +265,7 @@ fn legacy_capture(
     fen: &str,
     played: &str,
 ) -> Result<Option<PublishedExercise>> {
-    let Some((_, branches)) = catalog::game_material_recipe(tx, game, ply, fen, played)? else {
+    let Some(catalog::GameMaterialRecipe { branches, .. }) = catalog::game_material_recipe(tx, game, ply, fen, played)? else {
         return Ok(None);
     };
     let Some(first) = branches.first() else {
@@ -288,6 +294,7 @@ fn link(
     label: &str,
     exercise: &PublishedExercise,
     mate: bool,
+    material_theme: Option<chess::PuzzleTheme>,
 ) -> Result<()> {
     let day = games::archived_source_day(tx, game)?;
     let card: Option<String> = tx
@@ -303,7 +310,12 @@ fn link(
         }
         catalog::extend_game_puzzle_recency(tx, &card, day)?;
     }
-    game_puzzles::link_exercise(tx, game, ply, day, label, played, exercise, mate)?;
+    let theme = mate.then(|| if exercise.route().moves.len() == 1 {
+        chess::PuzzleTheme::MateInOne
+    } else {
+        chess::PuzzleTheme::MateInTwo
+    }).or(material_theme);
+    game_puzzles::link_exercise(tx, game, ply, day, label, theme, played, exercise, mate)?;
     if !mate {
         catalog::accept_material_verdict(tx, game, ply, 1)?;
         games::missed_tactics::accept_material_verdict(tx, game, ply, 1)?;
@@ -327,7 +339,7 @@ pub(crate) fn link_accepted_study(
     }
     let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
     let recipe = catalog::game_material_recipe(tx, game, ply, fen, played)?;
-    let Some((label, _)) = recipe else {
+    let Some(catalog::GameMaterialRecipe { label, theme, .. }) = recipe else {
         return Ok(());
     };
     let exercise = match full_line_store::game_exercise_for_card(tx, &card)? {
@@ -335,7 +347,8 @@ pub(crate) fn link_accepted_study(
         None => legacy_capture(tx, game, ply, &card, fen, played)?,
     };
     if let Some(exercise) = exercise {
-        link(tx, game, ply, played, &label, &exercise, false)?;
+        let theme = (!matches!(theme, chess::PuzzleTheme::Unclassified)).then_some(theme);
+        link(tx, game, ply, played, &label, &exercise, false, theme)?;
     }
     Ok(())
 }

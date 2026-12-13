@@ -1873,13 +1873,19 @@ pub(crate) fn tactic_origin(db: &Connection, card: &str) -> Result<Option<(Strin
     ).optional()?)
 }
 
+pub(crate) struct GameMaterialRecipe {
+    pub label: String,
+    pub theme: chess::PuzzleTheme,
+    pub branches: Vec<crate::full_line::Branch>,
+}
+
 /// Address the active, already-qualified material recipe owned by this occurrence.
+/// A saved full-line recipe proves the route but has no authoritative theme.
 pub(crate) fn game_material_recipe(
     db: &Connection, game: &str, ply: usize, fen: &str, played: &str,
-) -> Result<Option<(String, Vec<crate::full_line::Branch>)>> {
+) -> Result<Option<GameMaterialRecipe>> {
     let saved: Option<(String, Option<String>, Option<String>, bool)> = db.query_row(
-        "SELECT CASE WHEN l.card IS NULL THEN 'Hanging piece' ELSE t.name END,
-                CASE WHEN octet_length(c.answers)<=4096 THEN c.answers END,
+        "SELECT t.name,CASE WHEN octet_length(c.answers)<=4096 THEN c.answers END,
                 CASE WHEN octet_length(v.branches)<=65536 THEN v.branches END,l.card IS NOT NULL
          FROM tactics t JOIN cards c ON c.id=t.id
          LEFT JOIN lichess_cards l ON l.card=t.id
@@ -1889,26 +1895,27 @@ pub(crate) fn game_material_recipe(
            AND ((l.card IS NULL AND t.game_discovery=0) OR v.branches IS NOT NULL)",
         params![game, ply, fen, played], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).optional()?;
-    let Some((motif, Some(answers), branches, full_line)) = saved else { return Ok(None) };
+    let Some((label, Some(answers), branches, full_line)) = saved else { return Ok(None) };
     let Ok(answers) = serde_json::from_str::<Vec<String>>(&answers) else { return Ok(None) };
     if answers.iter().any(|root| root == played) {
         return Ok(None);
     }
-    let branches = if let Some(branches) = branches {
+    let (theme, branches) = if let Some(branches) = branches {
         let Ok(branches) = serde_json::from_str::<Vec<crate::full_line::Branch>>(&branches) else { return Ok(None) };
         let roots = branches.iter().filter_map(|branch| branch.moves.first()).collect::<std::collections::BTreeSet<_>>();
         if roots != answers.iter().collect() {
             return Ok(None);
         }
-        branches
+        (chess::PuzzleTheme::Unclassified, branches)
     } else if full_line {
         return Ok(None);
     } else {
-        answers.into_iter().map(|movement| crate::full_line::Branch {
+        let branches = answers.into_iter().map(|movement| crate::full_line::Branch {
             moves: vec![movement], endings: Vec::new(), checkmate_finish: false,
-        }).collect()
+        }).collect();
+        (chess::PuzzleTheme::HangingPiece, branches)
     };
-    Ok(Some((motif, branches)))
+    Ok(Some(GameMaterialRecipe { label, theme, branches }))
 }
 
 #[cfg(test)]

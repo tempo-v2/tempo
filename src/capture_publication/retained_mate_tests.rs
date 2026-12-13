@@ -494,7 +494,7 @@ fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -
                     "SELECT EXISTS(SELECT 1 FROM missed_game_tactics WHERE game_id=?1 AND ply=0)",
                     [&game], |r| r.get::<_, bool>(0),
                 )?;
-                assert_eq!(visible_review, !found);
+                assert_eq!(visible_review, !found, "{played_san} at {fen}");
             }
             let before = db.total_changes();
             let replayed = prepare(&db, &work, &evidence, &followups, test_deadline())?;

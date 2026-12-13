@@ -30,7 +30,8 @@ const QUEUE_REBUILD_SCHEMA: i32 = 93;
 const MISSED_MATE_REVIEW_SCHEMA: i32 = 94;
 const GAME_MATERIAL_MATE_SCHEMA: i32 = 95;
 pub(crate) const GAME_PUZZLE_COLLECTION_SCHEMA: i32 = 96;
-pub(crate) const SCHEMA: i32 = 97;
+const GAME_PUZZLE_FILTER_SCHEMA: i32 = 97;
+pub(crate) const SCHEMA: i32 = 98;
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
     card TEXT PRIMARY KEY REFERENCES tactics(id)
 ) STRICT, WITHOUT ROWID;";
@@ -207,7 +208,8 @@ impl Database {
                         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')
-                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_puzzle_collection')
+                        AND 2=(SELECT count(*) FROM pragma_table_info('game_puzzle_collection')
+                               WHERE name IN ('first_piece','verified_motif'))
                         AND EXISTS(SELECT 1 FROM pragma_table_info('simple_game_tactic_work')
                             WHERE name='exchange_variations')",
             [],
@@ -640,6 +642,9 @@ impl Database {
         if version >= GAME_PUZZLE_COLLECTION_SCHEMA {
             db.execute_batch(include_str!("game_puzzle_collection.sql"))?;
         }
+        if version >= GAME_PUZZLE_FILTER_SCHEMA {
+            db.execute_batch(include_str!("game_puzzle_filters.sql"))?;
+        }
         if version >= SCHEMA {
             db.execute_batch(include_str!("material_verdicts.sql"))?;
         }
@@ -671,16 +676,21 @@ impl Database {
             Self::migrate_through_missed_mate_review(path)?;
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        match Self::version(&tx)? {
+        let previous = Self::version(&tx)?;
+        match previous {
             MISSED_MATE_REVIEW_SCHEMA => {
                 tx.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
                 crate::capture_publication::retire_unsafe_material(&tx)?;
             }
-            GAME_MATERIAL_MATE_SCHEMA | GAME_PUZZLE_COLLECTION_SCHEMA => {}
+            GAME_MATERIAL_MATE_SCHEMA | GAME_PUZZLE_COLLECTION_SCHEMA | GAME_PUZZLE_FILTER_SCHEMA => {}
             _ => anyhow::bail!("Game migration is incomplete"),
         }
-        if version < GAME_PUZZLE_COLLECTION_SCHEMA {
+        if previous < GAME_PUZZLE_COLLECTION_SCHEMA {
             tx.execute_batch(include_str!("game_puzzle_collection.sql"))?;
+        }
+        if previous < GAME_PUZZLE_FILTER_SCHEMA {
+            tx.execute_batch(include_str!("game_puzzle_filters.sql"))?;
+            crate::game_puzzles::backfill_browse_metadata(&tx)?;
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         tx.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));

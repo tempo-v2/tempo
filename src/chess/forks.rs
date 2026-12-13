@@ -426,6 +426,37 @@ fn counterplay(board: &Chess, deadline: Instant) -> Result<i16> {
     Ok(counter)
 }
 
+pub(super) fn root_for_move(
+    board: &Chess,
+    movement: Move,
+    deadline: Instant,
+) -> Result<Option<ForkRoot>> {
+    if movement.is_castle() {
+        return Ok(None);
+    }
+    let role = movement.promotion().unwrap_or(movement.role());
+    let Some((_, piece)) = PIECES.iter().find(|(candidate, _)| *candidate == role) else {
+        return Ok(None);
+    };
+    verify_root(board, movement, *piece, deadline)
+}
+
+fn verify_root(
+    board: &Chess,
+    movement: Move,
+    piece: ForkPiece,
+    deadline: Instant,
+) -> Result<Option<ForkRoot>> {
+    ensure!(Instant::now() < deadline, "Games fork scan timed out");
+    Ok(
+        direct_fork(board, movement, deadline)?.map(|targets| ForkRoot {
+            movement: uci(movement),
+            piece,
+            targets: targets.map(|square| square.to_string()),
+        }),
+    )
+}
+
 pub fn roots(board: &Chess, deadline: Instant) -> Result<Vec<ForkRoot>> {
     let legal = board.legal_moves();
     let mut roots = Vec::new();
@@ -433,13 +464,8 @@ pub fn roots(board: &Chess, deadline: Instant) -> Result<Vec<ForkRoot>> {
         for movement in legal.iter().copied().filter(|movement| {
             !movement.is_castle() && movement.promotion().unwrap_or(movement.role()) == role
         }) {
-            ensure!(Instant::now() < deadline, "Games fork scan timed out");
-            if let Some(targets) = direct_fork(board, movement, deadline)? {
-                roots.push(ForkRoot {
-                    movement: uci(movement),
-                    piece,
-                    targets: targets.map(|square| square.to_string()),
-                });
+            if let Some(root) = verify_root(board, movement, piece, deadline)? {
+                roots.push(root);
             }
         }
     }

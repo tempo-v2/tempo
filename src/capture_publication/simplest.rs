@@ -2,7 +2,7 @@
 use super::{CollectionAdmission, PublicationPermit, StaleWork, Unavailable, exchange};
 use crate::{
     catalog,
-    chess::{self, forks, line_tactics},
+    chess::{self, PuzzleTheme, forks, line_tactics},
     db, game_mates, game_puzzles, game_tactic_feedback, games,
     scanner::SimpleFinding,
     tactic_qualification::{self, Decision, Evidence},
@@ -438,6 +438,14 @@ enum Motif {
 }
 
 impl Motif {
+    fn collection_theme(&self) -> PuzzleTheme {
+        match self {
+            Self::Capture => PuzzleTheme::HangingPiece,
+            Self::Fork(root) => PuzzleTheme::Fork(root.piece),
+            Self::Line(kind) => PuzzleTheme::Line(*kind),
+        }
+    }
+
     fn label(&self) -> &'static str {
         match self {
             Self::Capture => "Hanging piece",
@@ -658,20 +666,20 @@ struct Missed {
 }
 
 pub(crate) struct CollectionLesson {
-    motif: &'static str,
+    theme: PuzzleTheme,
     branches: Vec<crate::full_line::Branch>,
 }
 
 impl CollectionLesson {
-    fn captures(motif: &'static str, answers: Vec<String>) -> Self {
-        Self { motif, branches: answers.into_iter().map(|movement| crate::full_line::Branch {
+    fn captures(theme: PuzzleTheme, answers: Vec<String>) -> Self {
+        Self { theme, branches: answers.into_iter().map(|movement| crate::full_line::Branch {
             moves: vec![movement], endings: Vec::new(), checkmate_finish: false,
         }).collect() }
     }
 }
 
 pub(crate) struct SharedLesson {
-    motif: &'static str,
+    theme: PuzzleTheme,
     branches: Vec<crate::full_line::Branch>,
     demonstrations: Vec<game_tactic_feedback::Demonstration>,
     markup: Option<super::LessonFeedback>,
@@ -949,7 +957,7 @@ pub(crate) fn prepare(
             }
             exchange::Conclusion::Ready(branches, demonstrations) => {
                 return Ok(Prepared::Shared(Some(SharedLesson {
-                    motif: "Winning exchange", branches, demonstrations, markup: None, evidence: frame,
+                    theme: PuzzleTheme::WinningExchange, branches, demonstrations, markup: None, evidence: frame,
                 }), false));
             }
         }
@@ -965,7 +973,7 @@ pub(crate) fn prepare(
     let publishable = |lesson: CollectionLesson, markup| {
         if shared {
             Prepared::Shared(Some(SharedLesson {
-                motif: lesson.motif, branches: lesson.branches, demonstrations: vec![], markup, evidence: frame.clone(),
+                theme: lesson.theme, branches: lesson.branches, demonstrations: vec![], markup, evidence: frame.clone(),
             }), false)
         } else {
             Prepared::Collection(Some(lesson))
@@ -988,13 +996,13 @@ pub(crate) fn prepare(
                     .transpose()?.flatten()
             };
             if let Some(answers) = answers {
-                return Ok(publishable(CollectionLesson::captures(choice.motif.label(), answers), None));
+                return Ok(publishable(CollectionLesson::captures(choice.motif.collection_theme(), answers), None));
             }
             if matches!(choice.motif, Motif::Capture) {
                 let accepted = tactic_qualification::leads_by_clear_margin(lines, movement)
                     && super::safe_answers(&board, &[movement.clone()], deadline)?;
                 return Ok(if accepted {
-                    publishable(CollectionLesson::captures(choice.motif.label(), vec![movement.clone()]), None)
+                    publishable(CollectionLesson::captures(choice.motif.collection_theme(), vec![movement.clone()]), None)
                 } else { empty() });
             }
         } else {
@@ -1056,6 +1064,7 @@ pub(crate) fn prepare(
             }
         }
     }
+    let theme = choice.motif.collection_theme();
     let (payoff, feedback, label) = match choice.motif {
         Motif::Fork(root) => {
             let targets = forks::verified_targets(&board, &root)?;
@@ -1086,7 +1095,7 @@ pub(crate) fn prepare(
     }
     if collection || shared {
         return Ok(publishable(CollectionLesson {
-            motif: label,
+            theme,
             branches: vec![crate::full_line::Branch {
                 moves: payoff.movements, endings: payoff.endings, checkmate_finish: false,
             }],
@@ -1288,7 +1297,7 @@ fn finish_retained_collection(
         chess::Route { fen: fen.clone(), moves: lesson.branches[0].moves.clone() },
     )?.with_branches(lesson.branches.clone())?;
     crate::game_tactic_publication::publish_saved_material(
-        tx, game, *ply, &found.played, lesson.motif, &exercise,
+        tx, game, *ply, &found.played, lesson.theme.label(), Some(lesson.theme), &exercise,
     )?;
     catalog::accept_material_verdict(tx, game, *ply, found.revision)?;
     games::missed_tactics::accept_material_verdict(tx, game, *ply, found.revision)?;
@@ -1357,7 +1366,7 @@ fn finish_shared(
     let route = chess::Route { fen: fen.clone(), moves: lesson.branches[0].moves.clone() };
     let version = chess::id(&[
         "shared-game-tactic-2", &serde_json::to_string(&lesson.branches)?,
-        &serde_json::to_string(&lesson.demonstrations)?, lesson.motif,
+        &serde_json::to_string(&lesson.demonstrations)?, lesson.theme.label(),
     ]);
     let key = crate::full_line_store::current_game_exercise_key(tx, &card)?;
     let (namespace, id) = key.split_once(':').context("Invalid game exercise key")?;
@@ -1365,7 +1374,7 @@ fn finish_shared(
         .with_branches(lesson.branches.clone())?;
     let day = games::archived_source_day(tx, game)?;
     publish_qualified_game_tactic(tx, QualifiedGameTactic {
-        game, ply: *ply, played: &found.played, label: lesson.motif, day, exercise: &exercise,
+        game, ply: *ply, played: &found.played, label: lesson.theme.label(), theme: lesson.theme, day, exercise: &exercise,
         demonstration: demonstration.map_or(&[], |proof| proof.moves.as_slice()),
         material_gain: demonstration.map(|proof| proof.gain),
         existing_study_card: None,
@@ -1697,11 +1706,25 @@ mod tests {
         }
         for game in ["suppressed", "recipe"] {
             db.execute("INSERT INTO tactics(id,name,route,game_id,game_ply) VALUES
-                (?1,'Hanging piece','{}',?1,0)", [game])?;
+                (?1,'Changed capture display title','{}',?1,0)", [game])?;
             db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,played_move)
                 VALUES (?1,'tactic','Hanging piece','white',?2,?3,'[\"a1a5\"]','e1e2')",
                 params![game, fen, finding.position])?;
         }
+        let tx = db.unchecked_transaction()?;
+        for (game, title) in [("saved-line-a", "Old fork label"), ("saved-line-b", "Edited presentation")] {
+            let movement = "a1a5".to_owned();
+            let exercise = crate::full_line::PublishedExercise::from_source(
+                "game-puzzle-fixture", game, "version".into(),
+                chess::Route { fen: fen.into(), moves: vec![movement.clone()] },
+            )?.with_branches(vec![crate::full_line::Branch {
+                moves: vec![movement.clone()], endings: Vec::new(), checkmate_finish: false,
+            }])?;
+            catalog::publish_game_discovery(
+                &tx, game, 0, &finding.played, &exercise, &[movement], title,
+            )?;
+        }
+        tx.commit()?;
         db.execute("INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome)
             VALUES ('suppressed',0,?1,1,'covered')", [&finding.position])?;
         let suppressed = game_mates::has_accepted_mate(&db, "suppressed", 0)?;
@@ -1712,7 +1735,9 @@ mod tests {
 
         let mut db = db::Database::open(&path)?;
         db.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read { table_name: "game_mate_findings" | "learning" | "attempts" | "prepared_queue", .. } =>
+            AuthAction::Read { table_name: "game_mate_findings" | "learning" | "attempts" | "prepared_queue", .. }
+            | AuthAction::Read { table_name: "tactics", column_name: "name" }
+            | AuthAction::Read { table_name: "cards", column_name: "title" } =>
                 Authorization::Deny,
             _ => Authorization::Allow,
         }));
@@ -1730,7 +1755,7 @@ mod tests {
             let branch = crate::full_line::Branch {
                 moves: vec!["a1a5".into()], endings: Vec::new(), checkmate_finish: false,
             };
-            game_puzzles::publish(&tx, game, 0, None, "Hanging piece", &finding.played, fen, vec![branch], mate)?;
+            game_puzzles::publish(&tx, game, 0, None, PuzzleTheme::HangingPiece, &finding.played, fen, vec![branch], mate)?;
             let offered = offer(&tx, 0, CollectionAdmission::RecentOnly)?;
             let work: Work = serde_json::from_value(offered["work"].clone())?;
             assert_eq!(work.game, game);
@@ -1745,7 +1770,7 @@ mod tests {
         assert_eq!(work.game, "fenced");
         catalog::accept_material_verdict(&tx, "fenced", 0, 2)?;
         games::missed_tactics::accept_material_verdict(&tx, "fenced", 0, 2)?;
-        let lesson = CollectionLesson::captures("Hanging piece", vec!["a1a5".into()]);
+        let lesson = CollectionLesson::captures(PuzzleTheme::HangingPiece, vec!["a1a5".into()]);
         assert_eq!(apply(&tx, &work, &Prepared::Collection(Some(lesson)), PublicationPermit::Probe, 0)?, "kept");
         assert!(!game_puzzles::has_occurrence(&tx, "fenced", 0)?);
         assert!(!catalog::active_game_material(&tx, "fenced", 0)?);
@@ -1845,7 +1870,7 @@ mod tests {
                 game, ply: 0, played, motif: "Earlier material", continuation: &prior,
             }, games::missed_tactics::Verdict::Material { revision: 1, scores: None },
         )?;
-        game_puzzles::publish(&tx, game, 0, None, "Earlier material", played, fen, vec![
+        game_puzzles::publish(&tx, game, 0, None, PuzzleTheme::Unclassified, played, fen, vec![
             crate::full_line::Branch { moves: prior, endings: vec![], checkmate_finish: false },
         ], false)?;
         let legal = chess::legal(&board);
@@ -1916,7 +1941,7 @@ mod tests {
             moves: finding.captures.clone(), endings: vec![], checkmate_finish: false,
         }])?;
         crate::game_tactic_publication::publish_saved_material(
-            &tx, game, 0, &finding.played, "Hanging piece", &exercise,
+            &tx, game, 0, &finding.played, "Hanging piece", Some(PuzzleTheme::HangingPiece), &exercise,
         )?;
         let work: Work = serde_json::from_value(offer(&tx, 0, CollectionAdmission::RecentOnly)?["work"].clone())?;
         let prepared = Prepared::Shared(None, true);
@@ -2093,7 +2118,7 @@ mod tests {
             tx.commit()?;
             let pending = occurrence(&db, id)?.context("Paced exchange lesson")?.work;
             let lesson = Prepared::Shared(Some(SharedLesson {
-                motif: "Winning exchange",
+                theme: PuzzleTheme::WinningExchange,
                 branches: vec![crate::full_line::Branch {
                     moves: vec![root.into()], endings: vec![], checkmate_finish: false,
                 }],
@@ -2193,7 +2218,7 @@ mod tests {
             moves: finding.captures.clone(), endings: vec![], checkmate_finish: false,
         }])?;
         crate::game_tactic_publication::publish_saved_material(
-            &tx, game, 0, &finding.played, "Old explanation", &saved,
+            &tx, game, 0, &finding.played, "Old explanation", None, &saved,
         )?;
         let frame = scores(&board, &[("b6c7", 400), ("g4f6", 0)]);
         for id in [prior, current] {

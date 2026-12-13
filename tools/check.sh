@@ -90,6 +90,7 @@ case "${1:-develop}" in
     check_boundary games::missed_tactics::tests::retained_review_rewording_preserves_accepted_scores
     check_boundary game_tactic_reconcile::tests::retained_archive_move_requires_the_issued_position
     check_boundary games::missed_tactics::tests::retained_review_browse_uses_the_selected_exercise_continuation
+    check_boundary game_puzzles::tests::browse_filters_seek_across_retained_pages_without_other_state
     check_boundary game_puzzles::tests::mounted_practice_is_blind_replayable_and_independent_of_archive_and_study
     check_boundary jobs::tests::retained_archive_cursor_and_completion_yield_to_the_foreground_writer
     check_boundary daily_store::tests::game_offer_worker_publishes_under_its_own_sql_capability
