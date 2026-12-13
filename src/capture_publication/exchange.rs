@@ -346,3 +346,85 @@ fn survives(
     }
     unreachable!()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::ExchangeCandidate;
+    use std::time::Duration;
+
+    #[test]
+    fn complete_later_evidence_grades_recaptures_and_quiet_ties_stop_at_the_previous_decision()
+    -> Result<()> {
+        let fen = "6k1/8/4pn2/2pb4/4PN2/8/8/3R2K1 w - - 0 1";
+        let position = chess::position(fen)?;
+        let pv = ["e4d5", "f6d5", "f4d5", "e6d5", "d1d5", "g8f7", "d5d3"].map(str::to_owned);
+        let candidates = ExchangeCandidates {
+            start: fen.into(),
+            history: vec![],
+            complete: true,
+            roots: vec![ExchangeCandidate {
+                gain: 3,
+                witness: pv[..5].to_vec(),
+            }],
+        };
+        let score = |first_move: String, white| Root {
+            first_move,
+            score: Score::Centipawns { white },
+        };
+        let roots = [score("e4d5".into(), 488)];
+        let variations = BTreeMap::from([("e4d5".into(), pv.to_vec())]);
+        for has_quiet_tie in [false, true] {
+            let mut checked = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut finished = false;
+            for _ in 0..=DEFENSE_LIMIT + TEACHING_LIMIT {
+                match conclude(
+                    &position,
+                    &candidates,
+                    &roots,
+                    &variations,
+                    &checked,
+                    deadline,
+                )? {
+                    Conclusion::Ready(branches, demo) => {
+                        assert_eq!(demo[0].moves, pv[..5]);
+                        assert_eq!(branches[0].moves.len(), if has_quiet_tie { 1 } else { 5 });
+                        finished = true;
+                        break;
+                    }
+                    Conclusion::Probe(probe) => {
+                        let mut probe_position = chess::position(&probe.fen)?;
+                        let first = probe.roots[0].clone();
+                        probe_position.play_unchecked(chess::parse_move(&probe_position, &first)?);
+                        let mut variation = vec![first.clone()];
+                        if probe.defense {
+                            let next = probe_position
+                                .legal_moves()
+                                .into_iter()
+                                .max_by_key(|&movement| {
+                                    let next = probe_position.clone().play(movement).unwrap();
+                                    exchanges::balance(&next, position.turn())
+                                })
+                                .expect("fixture reply");
+                            variation.push(chess::uci(next));
+                        }
+                        let white = if has_quiet_tie || ["f4d5", "d1d5"].contains(&first.as_str()) {
+                            100
+                        } else {
+                            0
+                        };
+                        checked.push(Checked {
+                            probe,
+                            root: score(first, white),
+                            variation,
+                        });
+                    }
+                    _ => anyhow::bail!("fixture evidence must produce a graded or shortened route"),
+                }
+            }
+            assert!(finished);
+        }
+        Ok(())
+    }
+}

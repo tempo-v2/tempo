@@ -1174,7 +1174,9 @@ fn finish_retained_collection(
         // A failed predecessor comparison cannot retire a shared lesson.
         return Ok("kept");
     };
-    if game_puzzles::has_occurrence(tx, game, *ply)?
+    if catalog::material_verdict_revision(tx, game, *ply)? > found.revision
+        || games::missed_tactics::material_verdict_revision(tx, game, *ply)? > found.revision
+        || game_puzzles::has_occurrence(tx, game, *ply)?
         || game_mates::has_accepted_mate(tx, game, *ply)?
         || game_mates::has_material_mate(tx, game, *ply, fen, &found.played)?
     {
@@ -1551,7 +1553,7 @@ mod tests {
             forks: vec![],
             lines: vec![],
         };
-        for game in ["suppressed", "recipe", "withdrawn", "protected"] {
+        for game in ["suppressed", "recipe", "withdrawn", "protected", "fenced"] {
             games::test_puzzle_game(&db, game, None)?;
         }
         for game in ["suppressed", "recipe"] {
@@ -1599,6 +1601,15 @@ mod tests {
             assert_eq!(apply(&tx, &work, &Prepared::Collection(None), PublicationPermit::Probe, 0)?, "kept");
             assert_eq!(tx.total_changes(), before);
         }
+        assert_eq!(record_collection(&tx, 1, "fenced", &finding, false, false)?, 1);
+        let work: Work = serde_json::from_value(offer(&tx, 0, CollectionAdmission::RecentOnly)?["work"].clone())?;
+        assert_eq!(work.game, "fenced");
+        catalog::accept_material_verdict(&tx, "fenced", 0, 2)?;
+        games::missed_tactics::accept_material_verdict(&tx, "fenced", 0, 2)?;
+        let lesson = CollectionLesson::captures("Hanging piece", vec!["a1a5".into()]);
+        assert_eq!(apply(&tx, &work, &Prepared::Collection(Some(lesson)), PublicationPermit::Probe, 0)?, "kept");
+        assert!(!game_puzzles::has_occurrence(&tx, "fenced", 0)?);
+        assert!(!catalog::active_game_material(&tx, "fenced", 0)?);
         tx.commit()?;
         Ok(())
     }
