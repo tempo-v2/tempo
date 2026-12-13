@@ -173,6 +173,18 @@ fn refresh_study_publication(
     Ok(())
 }
 
+/// The current Catalog binding already supplies a scheduled target even when
+/// its optional game Study enrollment has not been prepared.
+fn refresh_corrected_study_date(tx: &Transaction<'_>, puzzle: &str, version: &str) -> Result<()> {
+    if let Some((card, bound_version)) = full_line_store::game_study_card(tx, puzzle)?
+        && bound_version == version
+        && let Some(publication) = exact_study_publication(tx, puzzle, version)?
+    {
+        return crate::catalog::publish_game_puzzle_day(tx, &card, publication.day.parse().ok());
+    }
+    refresh_study_publication(tx, puzzle, version)
+}
+
 fn drop_unlisted_study_candidate(tx: &Transaction<'_>, puzzle: &str) -> Result<()> {
     let listed: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM game_puzzle_study_occurrences WHERE puzzle=?1)",
@@ -313,11 +325,10 @@ pub(crate) fn link_exercise(
                 drop_unlisted_study_candidate(tx, puzzle)?;
             }
         }
-        if previous.as_ref().is_none_or(|(puzzle, version, prior_date)| {
-            (puzzle.as_str(), version.as_str(), prior_date.as_str()) !=
-                (exercise.key(), exercise.version(), date.as_str())
-        }) {
+        if address_changed {
             refresh_study_publication(tx, exercise.key(), exercise.version())?;
+        } else if previous.as_ref().is_some_and(|(_, _, prior_date)| prior_date != &date) {
+            refresh_corrected_study_date(tx, exercise.key(), exercise.version())?;
         }
         tx.execute(
             "INSERT INTO game_puzzle_study_intake
