@@ -1564,6 +1564,9 @@ mod tests {
 
         let mut publisher = crate::Database::open(&path)?;
         publisher.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Update {
+                table_name: "game_puzzle_study", column_name: "publication_current" | "needs_rebind",
+            } if context.accessor == Some("fence_revised_full_line_game_study") => Authorization::Allow,
             AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
             | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
                 if matches!(table_name, "attempts" | "game_puzzle_study_seed" | "jobs") => Authorization::Deny,
