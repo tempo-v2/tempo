@@ -203,14 +203,30 @@ impl Database {
 
     fn current_game_layout(db: &Connection) -> Result<bool> {
         Ok(db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
                         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_puzzle_collection')",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )?)
+            [],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    /// Restore the collection-free predecessor layout in a disposable migration fixture.
+    #[cfg(test)]
+    pub(crate) fn remove_game_puzzle_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "DROP TABLE game_puzzle_launches;
+             DROP TABLE game_puzzle_reuse_pending;
+             DROP TABLE game_puzzle_archive;
+             DROP TABLE game_puzzle_collection;
+             DROP INDEX simple_collection_archive_pending;
+             DROP INDEX simple_tactic_study_unpaused_archive;
+             DROP INDEX tactic_personal_listed;
+             ALTER TABLE simple_game_tactic_work DROP COLUMN collection_detector_revision;",
+        )?;
+        Ok(())
     }
 
     #[cfg(test)]
