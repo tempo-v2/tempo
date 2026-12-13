@@ -61,7 +61,7 @@ function puzzleJournal() {
   return { indexedDB, IDBKeyRange };
 }
 
-test("mounted Tactics issues only the selected backlog and resumes an active card", async t => {
+test("mounted Tactics keeps schedule and blind game practice independent and recovers exact commands", async t => {
   const { outputFiles: [bundle] } = await build({
     stdin: {
       contents: `export { Tactics } from "./src/library.jsx";
@@ -104,12 +104,14 @@ test("mounted Tactics issues only the selected backlog and resumes an active car
     };
     const found = { puzzle: "game-puzzle:one", revision: "first", game: "game-1", ply: 7,
       found: true, motif: "Mate in 1", played_day: "2022-01-01" };
+    const following = { ...found, puzzle: "game-puzzle:two", game: "game-2", ply: 11 };
     const board = new Chess("7k/5Q2/6K1/8/8/8/8/8 w - - 0 1");
     const gameView = { dataset, mode: "practice", play: 73, puzzle: found.puzzle, color: "white",
       fen: board.fen(), legal: board.moves({ verbose: true }).map(move => move.lan),
       step: 0, result: null, solution: null, last_move: null };
     let active = null;
     let lost = true;
+    let lostNext = true;
     const requests = [];
     const opened = [];
     t.mock.method(globalThis, "fetch", async (path, options) => {
@@ -123,10 +125,17 @@ test("mounted Tactics issues only the selected backlog and resumes an active car
           return Response.json({ dataset, revision: null, themes: [] });
         case "/api/tactics/game-puzzles?dataset=" + dataset:
         case "/api/tactics/game-puzzles?dataset=" + dataset + "&filter=found":
-          return Response.json({ dataset, rows: [found], next: null });
+          return Response.json({ dataset, rows: [found, following], next: null });
         case "/api/tactics/game-puzzles/start":
-          assert.equal(body.puzzle, found.puzzle);
           assert.equal(body.practice, true);
+          if (body.puzzle === following.puzzle) {
+            if (lostNext) {
+              lostNext = false;
+              return Response.json({ error: "Lost next start" }, { status: 503 });
+            }
+            return Response.json({ ...gameView, puzzle: following.puzzle, play: 74 });
+          }
+          assert.equal(body.puzzle, found.puzzle);
           return Response.json(gameView);
         case "/api/tactics/plays/move":
           if (lost) {
@@ -145,6 +154,7 @@ test("mounted Tactics issues only the selected backlog and resumes an active car
           active = card;
           return Response.json(active);
         default:
+          if (path.startsWith("/api/move-glyphs/puzzle/")) return Response.json(null);
           assert.fail("Unexpected request " + path);
       }
     });
@@ -200,6 +210,18 @@ test("mounted Tactics issues only the selected backlog and resumes an active car
     assert.deepEqual(moves[0], moves[1]);
     assert.ok(!requests.some(request => request.path.startsWith("/api/study/next")), "Practice spends no scheduled work");
     assert.deepEqual(opened, []);
+
+    await click("2022-01-01 · Move 4 · Found");
+    await click("Reveal answer");
+    assert.ok(button("View source game"));
+    await click("Next puzzle");
+    assert.ok(button("Next puzzle").disabled, "An unresolved next-puzzle start cannot be replaced");
+    await click("Retry");
+    const successors = requests.filter(request => request.path === "/api/tactics/game-puzzles/start" &&
+      request.body.puzzle === following.puzzle);
+    assert.equal(successors.length, 2);
+    assert.deepEqual(successors[0], successors[1]);
+    assert.equal(button("View source game"), undefined, "The next puzzle remains blind");
   } finally {
     await act(async () => { root.unmount(); });
     for (const name of Object.keys(globals)) {
