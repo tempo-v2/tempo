@@ -1530,12 +1530,6 @@ async fn pack_start(
 ) -> ApiResult {
     api.pack_start(input).await
 }
-async fn personal_tactics(
-    State(api): State<application::PersonalTactics>,
-    Query(input): Query<Page>,
-) -> ViewResult {
-    api.list(input).await
-}
 async fn game_puzzle_collection(
     State(api): State<application::GamePuzzleCollection>,
     Query(input): Query<game_puzzles::Browse>,
@@ -2276,7 +2270,6 @@ fn browser_routes(app: &App) -> Router<App> {
             }),
         )
         .route("/api/tactics", get(tactics))
-        .route("/api/tactics/library", get(personal_tactics))
         .route("/api/context", get(application_context))
         .route("/api/tactics/capture-context", get(capture_context))
         .route(

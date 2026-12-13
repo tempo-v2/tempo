@@ -124,6 +124,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           return Response.json({ dataset });
         case "/api/tactics/packs":
           return Response.json({ dataset, revision: null, themes: [] });
+        case "/api/tactics":
+          return Response.json([{ id: "personal-tactic", name: "Saved personal puzzle" }]);
         case "/api/tactics/game-puzzles?dataset=" + dataset:
         case "/api/tactics/game-puzzles?dataset=" + dataset + "&filter=found":
           return Response.json({ dataset, rows: [found, following], next: null });
@@ -184,6 +186,10 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     });
     await flush();
     assert.deepEqual(requests.splice(0), reads("/api/tactics/packs", "/api/context"));
+
+    await click("Puzzle library");
+    assert.deepEqual(requests.splice(0), reads("/api/tactics"));
+    assert.ok(button("Saved personal puzzle"));
 
     await click("Captured");
     assert.deepEqual(requests.splice(0), [...reads("/api/study", "/api/context"), next("captured")]);

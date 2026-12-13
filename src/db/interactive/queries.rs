@@ -201,7 +201,7 @@ query!(
     String,
     Vec<catalog::Tactic>,
     Tactics,
-    |db, after| catalog::tactics(db, &after)
+    |db, after| catalog::personal_tactics(db, &after)
 );
 fn dataset_view(db: &mut rusqlite::Connection, (): ()) -> anyhow::Result<Value> {
     Ok(json!({"dataset":db::dataset(db)?}))
@@ -405,10 +405,6 @@ pub(crate) fn game_puzzle_archive_status(
 
 query!(game_puzzle_archive, GamePuzzleArchiveQuery, GamePuzzleArchiveStatus,
        GamePuzzleArchive, game_puzzle_archive_status);
-
-query!(personal_tactics, String, Vec<catalog::Tactic>, Tactics,
-       |db, after| catalog::personal_tactics(db, &after));
-
 
 #[cfg(test)]
 mod tests {

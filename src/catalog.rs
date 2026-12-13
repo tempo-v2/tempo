@@ -1911,6 +1911,7 @@ pub(crate) fn game_material_recipe(
     Ok(Some((motif, branches)))
 }
 
+#[cfg(test)]
 pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
     tactics_page(db, after, "tactic_listed", "")
 }
@@ -3270,10 +3271,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn personal_tactics_page_skips_both_retired_and_game_rows() -> Result<()> {
+    #[tokio::test]
+    async fn personal_tactics_page_skips_both_retired_and_game_rows() -> Result<()> {
+        use axum::{ServiceExt, body::Body, http::{Request, StatusCode}};
+        use std::sync::Arc;
+
         let directory = tempfile::tempdir()?;
-        let db = crate::db::Database::init(&directory.path().join("personal-tactics"))?;
+        let path = directory.path().join("personal-tactics");
+        let db = crate::db::Database::init(&path)?;
         db.execute_batch(
             r#"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
              INSERT INTO tactics(id,name,route,retired,game_id,game_ply)
@@ -3287,6 +3292,23 @@ mod tests {
         assert_eq!(page[0].id, "c");
         db.progress_handler(0, None::<fn() -> bool>);
         assert_eq!(tactics(&db, "a09999")?[0].source_game.as_deref(), Some("game10000"));
+
+        let writer = crate::writer::Writer::start(db, None)?;
+        let app = Arc::new(crate::application::Runtime::new(path, writer, None));
+        let routes = crate::router(directory.path(), 0, app);
+        let request = |uri| {
+            Request::builder().uri(uri).header("host", "127.0.0.1:0").body(Body::empty())
+        };
+        let mut mounted = routes.clone();
+        let reply = mounted.call(request("/api/tactics")?).await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(reply.into_body(), 16_384).await?;
+        let rows: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], "c");
+        let mut mounted = routes;
+        let reply = mounted.call(request("/api/tactics/library")?).await?;
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
         Ok(())
     }
 
