@@ -2,10 +2,14 @@
 CREATE TABLE game_puzzle_study (
     puzzle TEXT PRIMARY KEY,
     card TEXT NOT NULL UNIQUE REFERENCES cards(id),
+    bound_puzzle TEXT NOT NULL,
+    bound_version TEXT NOT NULL,
     owned INTEGER NOT NULL CHECK(owned IN (0,1)),
     withdrawn INTEGER NOT NULL DEFAULT 0 CHECK(withdrawn IN (0,1) AND withdrawn<=owned),
-    publication_current INTEGER NOT NULL DEFAULT 1 CHECK(publication_current IN (0,1))
+    publication_current INTEGER NOT NULL DEFAULT 1 CHECK(publication_current IN (0,1)),
+    needs_rebind INTEGER NOT NULL DEFAULT 0 CHECK(needs_rebind IN (0,1) AND needs_rebind+publication_current<=1)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX game_puzzle_study_rebind ON game_puzzle_study(puzzle) WHERE needs_rebind=1;
 
 CREATE TABLE game_puzzle_study_intake (
     puzzle TEXT PRIMARY KEY REFERENCES game_puzzle_collection(puzzle) ON DELETE CASCADE,
@@ -51,10 +55,6 @@ WHEN old.card<>new.card OR old.publication_current<>new.publication_current BEGI
     UPDATE prepared_queue SET game_recency_exempt=(card_id=new.card AND new.publication_current=1)
         WHERE card_id IN(old.card,new.card);
 END;
-CREATE TRIGGER project_game_study_on_queue_seed AFTER INSERT ON prepared_queue
-WHEN EXISTS(SELECT 1 FROM game_puzzle_study WHERE card=new.card_id AND publication_current=1) BEGIN
-    UPDATE prepared_queue SET game_recency_exempt=1 WHERE card_id=new.card_id;
-END;
 CREATE TRIGGER invalidate_game_study_due AFTER UPDATE OF game_recency_exempt ON prepared_queue
 WHEN new.game_recency_exempt<>old.game_recency_exempt AND new.active=1 AND new.due_at IS NOT NULL BEGIN
     UPDATE daily_clock SET coverage=coverage+1 WHERE singleton=1;
@@ -65,7 +65,20 @@ END;
 -- A superseded collection attempt cannot become a pending review of a
 -- replacement publication, even when both share a legacy Study card.
 CREATE TRIGGER invalidate_superseded_game_study_miss
-AFTER UPDATE OF publication_current ON game_puzzle_study
-WHEN old.publication_current=1 AND new.publication_current=0 BEGIN
-    DELETE FROM queue_pending WHERE card_id=new.card AND immediate=1;
+AFTER UPDATE OF card,publication_current ON game_puzzle_study
+WHEN old.publication_current=1 AND (old.card<>new.card OR new.publication_current=0) BEGIN
+    DELETE FROM queue_pending WHERE card_id=old.card AND immediate=1;
+END;
+
+-- Full-line binding changes fence the addressed Store projection before the
+-- transaction commits. The optional Catalog turn owns revalidating membership.
+CREATE TRIGGER fence_revised_full_line_game_study
+AFTER UPDATE OF card,puzzle,version ON lichess_cards
+WHEN (old.card,old.puzzle,old.version) IS NOT (new.card,new.puzzle,new.version) BEGIN
+    UPDATE game_puzzle_study SET publication_current=0,needs_rebind=1
+        WHERE (card,bound_puzzle,bound_version)=(old.card,old.puzzle,old.version) AND publication_current=1;
+END;
+CREATE TRIGGER fence_deleted_full_line_game_study AFTER DELETE ON lichess_cards BEGIN
+    UPDATE game_puzzle_study SET publication_current=0,needs_rebind=1
+        WHERE (card,bound_puzzle,bound_version)=(old.card,old.puzzle,old.version) AND publication_current=1;
 END;

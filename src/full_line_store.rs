@@ -266,6 +266,14 @@ pub(crate) fn published_version(db: &Connection, card: &str) -> Result<Option<St
         .optional()?)
 }
 
+pub(crate) fn card_binding_matches(db: &Connection, card: &str, puzzle: &str, version: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lichess_cards WHERE card=?1 AND (puzzle,version)=(?2,?3))",
+        (card, puzzle, version),
+        |row| row.get(0),
+    )?)
+}
+
 pub fn issue_review(db: &Connection, card: &str, review: i64) -> Result<()> {
     db.execute("INSERT INTO lichess_plays(puzzle,version,mode,review) SELECT puzzle,version,'study',?2 FROM lichess_cards WHERE card=?1",
         params![card,review])?;
@@ -613,20 +621,23 @@ fn register_version(
     Ok(())
 }
 
-pub(crate) fn matching_card_solution(
+pub(crate) struct MatchingCardBinding {
+    pub(crate) puzzle: String,
+    pub(crate) version: String,
+}
+
+pub(crate) fn matching_card_binding(
     db: &Connection, card: &str, puzzle: &str, version: &str,
-) -> Result<bool> {
+) -> Result<Option<MatchingCardBinding>> {
     Ok(db.query_row(
-        "SELECT EXISTS(
-             SELECT 1 FROM lichess_cards link
-             JOIN lichess_versions old ON (old.puzzle,old.version)=(link.puzzle,link.version)
-             JOIN lichess_versions current ON (current.puzzle,current.version)=(?2,?3)
-             WHERE link.card=?1 AND old.fen=current.fen AND old.moves=current.moves
-               AND old.branches IS current.branches
-         )",
+        "SELECT link.puzzle,link.version FROM lichess_cards link
+         JOIN lichess_versions old ON (old.puzzle,old.version)=(link.puzzle,link.version)
+         JOIN lichess_versions current ON (current.puzzle,current.version)=(?2,?3)
+         WHERE link.card=?1 AND old.fen=current.fen AND old.moves=current.moves
+           AND old.branches IS current.branches",
         params![card, puzzle, version],
-        |row| row.get(0),
-    )?)
+        |row| Ok(MatchingCardBinding { puzzle: row.get(0)?, version: row.get(1)? }),
+    ).optional()?)
 }
 
 pub(crate) fn register_game_study_card(

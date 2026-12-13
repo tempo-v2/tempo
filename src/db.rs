@@ -209,7 +209,7 @@ impl Database {
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_puzzle_collection')
-                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_puzzle_study')",
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='game_puzzle_study_rebind')",
             [],
             |row| row.get::<_, bool>(0),
         )?)
@@ -222,7 +222,8 @@ impl Database {
             "DROP TABLE game_puzzle_tactics_grade;
              DROP TABLE game_puzzle_study_seed;
              DROP TABLE game_puzzle_study_intake;
-             DROP TRIGGER project_game_study_on_queue_seed;
+             DROP TRIGGER fence_revised_full_line_game_study;
+             DROP TRIGGER fence_deleted_full_line_game_study;
              DROP TRIGGER invalidate_game_study_due;
              DROP TABLE game_puzzle_study;
              ALTER TABLE prepared_queue DROP COLUMN game_recency_exempt;

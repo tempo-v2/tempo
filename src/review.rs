@@ -126,7 +126,7 @@ pub(crate) fn move_full_line_at(
             // Complete the issued board and its receipt even when a card has
             // since been withdrawn or rebound to a different publication.
             if !study || (crate::catalog::study_available(&tx, &card)?
-                && full_line_store::published_version(&tx, &card)?.as_deref() == Some(&issued.version))
+                && full_line_store::card_binding_matches(&tx, &card, &issued.puzzle, &issued.version)?)
             {
                 (outcome.repeat, outcome.due_day) =
                     record_rating(&tx, &card, attempt, None, rating, now, first_due)?;

@@ -89,6 +89,7 @@ case "${1:-develop}" in
     check_boundary game_puzzles::tests::game_study_migration_enables_unfinished_launches_and_preserves_completed_receipts
     check_boundary game_puzzles::tests::older_game_reenters_normal_scheduling_and_next_day_can_grade_again
     check_boundary game_puzzles::tests::legacy_card_due_exemption_tracks_current_collection_publication
+    check_boundary game_puzzles::tests::independent_legacy_revisions_fence_game_study_and_recover_current_publication
     check_boundary game_puzzles::tests::game_study_exhausted_cursor_does_not_scan_the_recent_archive
     check_boundary game_puzzles::tests::retired_or_superseded_game_publications_do_not_accept_stale_study_work
     check_boundary jobs::tests::retained_archive_cursor_and_completion_yield_to_the_foreground_writer
