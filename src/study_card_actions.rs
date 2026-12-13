@@ -941,6 +941,14 @@ mod tests {
         Ok(())
     }
 
+    fn prepared_due_basis(db: &Connection, day: &str) -> Result<(Option<i64>, Option<i64>, i64, i64)> {
+        Ok(db.query_row(
+            "SELECT d.due_head,d.due_coverage,c.coverage,s.revision
+             FROM daily_day d CROSS JOIN daily_clock c CROSS JOIN study_order_state s WHERE d.day=?1",
+            [day], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?)
+    }
+
     #[test]
     fn marking_a_blind_game_puzzle_keeps_its_motif_in_tactics() -> Result<()> {
         use crate::{full_line, game_puzzles, scanner::MateFinding};
@@ -1899,7 +1907,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         let day = learning::day_at(now)?;
         let oldest = daily_store::game_puzzle_start(&day)?.parse::<chrono::NaiveDate>()?;
-        let game_day = oldest.pred_opt().unwrap();
+        let game_day = oldest;
         let fen = "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1";
         let route = chess::Route { fen: fen.into(), moves: vec!["f7e8".into()] };
         let branch = Branch { moves: route.moves.clone(), endings: Vec::new(), checkmate_finish: true };
@@ -1979,8 +1987,62 @@ mod tests {
         assert_eq!(settle(&mut db)?, receipt);
         assert_eq!(db.total_changes(), writes);
 
+        let ready_due = prepared_due_basis(&db, &day)?;
+        let tx = db.transaction()?;
+        assert!(game_puzzles::prepare_study(&tx, &oldest.to_string(), &day)?);
+        tx.commit()?;
+        assert!(db.query_row("SELECT game_recency_exempt FROM prepared_queue WHERE card_id=?1",
+            [&card], |row| row.get::<_, bool>(0))?);
+        assert_eq!(prepared_due_basis(&db, &day)?, ready_due,
+            "Catalog intake for a permanently held card must keep ready Due");
+        let corrected = game_day.succ_opt().unwrap();
+        catalog::publish_game_puzzle_day(&db, &card, Some(corrected))?;
+        assert_eq!(db.query_row("SELECT game_played_day FROM prepared_queue WHERE card_id=?1",
+            [&card], |row| row.get::<_, String>(0))?, corrected.to_string());
+        assert_eq!(prepared_due_basis(&db, &day)?, ready_due,
+            "Date publication for a permanently held card must keep ready Due");
         let selected = next(&mut db, now)?.unwrap();
         assert_eq!(study_store::test_attempt_card(&db, selected.attempt)?, "ordinary");
+        Ok(())
+    }
+
+    #[test]
+    fn game_puzzle_date_correction_fences_due_on_the_bury_expiry_day() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("bury-game-date.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let day = learning::day_at(now)?;
+        let played_day = day.parse::<chrono::NaiveDate>()?;
+        add_tactic(&db, "game", now - 300)?;
+        add_tactic(&db, "ordinary", now - 200)?;
+        db.execute("UPDATE cards SET source_game_id='past-game',source_ply=0 WHERE id='game'", [])?;
+        catalog::publish_game_puzzle_day(&db, "game", Some(played_day))?;
+        prepare(&mut db, now)?;
+        let selected = next(&mut db, now)?.unwrap();
+        assert_eq!(study_store::test_attempt_card(&db, selected.attempt)?, "game");
+        let issued = current(&db, None, now)?.unwrap();
+        let bury = intent(&db, 1, Action::Bury { activity: issued.address, day: day.clone() })?;
+        assert!(matches!(apply_at(&mut db, bury, now)?, Receipt::Buried { .. }));
+
+        prepare(&mut db, now)?;
+        let ready_due = prepared_due_basis(&db, &day)?;
+        assert!(ready_due.0.is_some());
+        catalog::publish_game_puzzle_day(&db, "game", played_day.pred_opt())?;
+        assert_eq!(prepared_due_basis(&db, &day)?, ready_due,
+            "Date publication while buried must keep ready Due");
+
+        let (tomorrow, next_day) = learning::next_study_day(now)?;
+        prepare(&mut db, tomorrow)?;
+        let ready_due = prepared_due_basis(&db, &next_day)?;
+        assert!(ready_due.0.is_some());
+        assert_eq!(db.query_row("SELECT tactic_hold_until FROM prepared_queue WHERE card_id='game'",
+            [], |row| row.get::<_, String>(0))?, next_day);
+        catalog::publish_game_puzzle_day(&db, "game", Some(played_day))?;
+        let changed = prepared_due_basis(&db, &next_day)?;
+        assert_eq!(changed.0, None);
+        assert_eq!(changed.1, None);
+        assert!(changed.2 > ready_due.2);
+        assert!(changed.3 > ready_due.3);
         Ok(())
     }
 
