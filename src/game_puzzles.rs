@@ -323,17 +323,15 @@ struct StudyPublication {
     game: String,
     ply: i64,
     day: String,
-    motif: String,
     version: String,
 }
 
 fn study_publication(db: &Connection, puzzle: &str) -> Result<Option<StudyPublication>> {
     Ok(db.query_row(
-        "SELECT game,ply,played_day,motif,version FROM game_puzzle_collection WHERE puzzle=?1",
+        "SELECT game,ply,played_day,version FROM game_puzzle_collection WHERE puzzle=?1",
         [puzzle],
         |row| Ok(StudyPublication {
-            game: row.get(0)?, ply: row.get(1)?, day: row.get(2)?,
-            motif: row.get(3)?, version: row.get(4)?,
+            game: row.get(0)?, ply: row.get(1)?, day: row.get(2)?, version: row.get(3)?,
         }),
     ).optional()?)
 }
@@ -392,9 +390,7 @@ fn enroll(
             (card, false, binding.puzzle, binding.version)
         }
         _ => {
-            let card = full_line_store::register_game_study_card(
-                tx, puzzle, &publication.version, &publication.motif,
-            )?;
+            let card = full_line_store::register_game_study_card(tx, puzzle, &publication.version)?;
             tx.execute(
                 "UPDATE cards SET source_game_id=?2,source_ply=?3
                  WHERE id=?1 AND (source_game_id IS NOT ?2 OR source_ply IS NOT ?3)",

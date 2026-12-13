@@ -641,7 +641,7 @@ pub(crate) fn matching_card_binding(
 }
 
 pub(crate) fn register_game_study_card(
-    db: &Transaction<'_>, puzzle: &str, version: &str, title: &str,
+    db: &Transaction<'_>, puzzle: &str, version: &str,
 ) -> Result<String> {
     let (fen, moves): (String, String) = db.query_row(
         "SELECT fen,moves FROM lichess_versions WHERE puzzle=?1 AND version=?2",
@@ -651,7 +651,7 @@ pub(crate) fn register_game_study_card(
     let route = Route { fen, moves: serde_json::from_str(&moves)? };
     let initial = InitialCard {
         id: format!("full-line:{}", chess::id(&[puzzle])),
-        title: title.to_owned(),
+        title: "Game puzzle".to_owned(),
     };
     if published_version(db, &initial.id)?.is_none() {
         register_version(db, puzzle, version, &route, &initial)?;
