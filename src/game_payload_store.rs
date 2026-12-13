@@ -117,6 +117,15 @@ pub(crate) fn detector_recovery_available(db: &Connection, detector: &str) -> Re
     )?)
 }
 
+/// Discard an uncommitted collection proposal after the runner has detached it.
+pub(crate) fn retire_detector_proposal(tx: &Transaction<'_>, job: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE game_payload SET state=2 WHERE output_job=?1 AND kind='detector' AND state=0",
+        [job],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn park_complete_detector_output(
     tx: &Transaction<'_>,
     job: i64,

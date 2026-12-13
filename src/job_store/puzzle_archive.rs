@@ -159,8 +159,8 @@ pub(crate) fn puzzle_archive_status(
 fn state(db: &Connection) -> Result<PuzzleArchiveStatus> {
     let (paused, revision, mate, material, draining, recent_failed): (bool, i64, Option<String>, Option<String>, bool, bool) = db.query_row(
         "SELECT c.paused,c.revision,m.status,s.status,
-                coalesce(m.status='running' OR (m.status='queued' AND m.game_payload_id IS NOT NULL),0) OR
-                coalesce(s.status='running' OR (s.status='queued' AND s.game_payload_id IS NOT NULL),0),
+                coalesce(m.status='running' OR (m.status='queued' AND EXISTS(SELECT 1 FROM game_output_lease l WHERE l.job=m.id)),0) OR
+                coalesce(s.status='running' OR (s.status='queued' AND EXISTS(SELECT 1 FROM game_output_lease l WHERE l.job=s.id)),0),
                 coalesce(lm.status='failed',0) OR coalesce(ls.status='failed',0)
          FROM game_puzzle_archive c LEFT JOIN jobs m ON m.id=c.mate_job
          LEFT JOIN jobs s ON s.id=c.material_job LEFT JOIN jobs lm ON lm.id=c.live_mate_job

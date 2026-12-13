@@ -726,12 +726,22 @@ pub struct FailedTurn {
 }
 
 fn settle_failed_detector_output(tx: &Transaction<'_>, job: i64) -> Result<()> {
-    let detector: Option<String> = tx.query_row(
-        "SELECT tactic_detector FROM jobs WHERE id=?1 AND status='failed'",
-        [job], |row| row.get::<_, Option<String>>(0),
-    ).optional()?.flatten();
-    if let Some(detector) = detector {
-        game_payload_store::park_complete_detector_output(tx, job, &detector)?;
+    let failed: Option<(String, Option<String>)> = tx.query_row(
+        "SELECT operation,tactic_detector FROM jobs WHERE id=?1 AND status='failed'",
+        [job], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if let Some((operation, detector)) = failed {
+        if collection_op(&operation) {
+            // Preserve the last completed game and previously committed facts.
+            // Repeatable collection proofs can regenerate the unfinished game.
+            tx.execute(
+                "UPDATE jobs SET game_payload_id=NULL,detector_game=NULL,window_offset=0 WHERE id=?1",
+                [job],
+            )?;
+            game_payload_store::retire_detector_proposal(tx, job)?;
+        } else if let Some(detector) = detector {
+            game_payload_store::park_complete_detector_output(tx, job, &detector)?;
+        }
     }
     finish_reclaimed_output(tx, job)
 }
@@ -808,7 +818,7 @@ pub(crate) fn claim(
         "SELECT ready_order,id FROM jobs INDEXED BY jobs_ready_order
          WHERE status='queued' AND deferred_intake IS NULL
            AND (?1 OR operation NOT IN ('mate_audit','mate_backfill'))
-           AND (NOT ?3 OR operation NOT IN ('collection_mate_all','collection_material_all') OR game_payload_id IS NOT NULL)
+           AND (NOT ?3 OR operation NOT IN ('collection_mate_all','collection_material_all') OR EXISTS(SELECT 1 FROM game_output_lease l WHERE l.job=jobs.id))
            AND (?2 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_audit','mate_backfill','compare_game','mate_review_recovery'))))
          ORDER BY ready_order,id LIMIT 1",
         params![allow_mate_maintenance, allow_archive_scan, collection_paused],

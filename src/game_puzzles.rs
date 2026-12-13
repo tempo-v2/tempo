@@ -47,7 +47,10 @@ pub(crate) fn publish(
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
          ON CONFLICT(game,ply) DO UPDATE SET version=excluded.version, played_day=excluded.played_day,
              found=excluded.found,motif=excluded.motif,mate=excluded.mate
-         WHERE NOT game_puzzle_collection.mate OR excluded.mate",
+         WHERE (NOT game_puzzle_collection.mate OR excluded.mate)
+           AND (game_puzzle_collection.version,game_puzzle_collection.played_day,
+                game_puzzle_collection.found,game_puzzle_collection.motif,game_puzzle_collection.mate)
+               IS NOT (excluded.version,excluded.played_day,excluded.found,excluded.motif,excluded.mate)",
         params![game, ply, exercise.key(), exercise.version(),
             played_day.map(|day| day.to_string()).unwrap_or_default(), found, motif, mate],
     )?;
