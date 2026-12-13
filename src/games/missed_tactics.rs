@@ -267,9 +267,11 @@ pub(crate) fn project_saved_exercise(
     let found = exercise.branches().iter().any(|branch| branch.moves[0] == played);
     let continuation = &exercise.route().moves;
     let movement = &continuation[0];
+    let continuation = serde_json::to_string(continuation)?;
     let exact: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM missed_game_tactics WHERE game_id=?1 AND ply=?2 AND movement=?3 AND mate=?4)",
-        params![game, ply, movement, mate], |row| row.get(0),
+        "SELECT EXISTS(SELECT 1 FROM missed_game_tactics WHERE game_id=?1 AND ply=?2
+            AND movement=?3 AND mate=?4 AND played=?5 AND motif=?6 AND continuation=?7)",
+        params![game, ply, movement, mate, played, motif, continuation], |row| row.get(0),
     )?;
     if !exact || found {
         tx.execute(
@@ -283,10 +285,51 @@ pub(crate) fn project_saved_exercise(
             tx.execute(
                 "INSERT INTO missed_game_tactics(game_id,ply,revision,mate,played,movement,motif,continuation)
                  VALUES(?1,?2,1,?3,?4,?5,?6,?7)",
-                params![game, ply, mate, played, movement, motif, serde_json::to_string(continuation)?],
+                params![game, ply, mate, played, movement, motif, continuation],
             )?;
         }
         attach_exercise(tx, game, ply, exercise.key(), exercise.version(), None)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{chess::Route, db, full_line::PublishedExercise};
+
+    #[test]
+    fn retained_review_browse_uses_the_selected_exercise_continuation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("retained-review.sqlite3"))?;
+        let fen = "6k1/8/4p3/3q4/8/8/8/3R2K1 w - - 0 1";
+        let exercise = PublishedExercise::from_source("game", "saved", "selected".into(), Route {
+            fen: fen.into(),
+            moves: vec!["d1d5".into()],
+        })?;
+        let tx = db.transaction()?;
+        let game = "same-root";
+        super::super::test_puzzle_game(&tx, game, None)?;
+        let old = ["d1d5".into(), "e6d5".into(), "g1f2".into()];
+        publish(
+            &tx, Finding {
+                game, ply: 0, played: "g1h1", motif: "Winning trade", continuation: &old,
+            }, Some(MaterialScores { revision: 1, played: Some(20), chosen: 400, best: 400 }),
+        )?;
+        project_saved_exercise(&tx, game, 0, "g1h1", "Winning trade", &exercise, false)?;
+        tx.commit()?;
+
+        let archived: String = db.query_row(
+            "SELECT continuation FROM archived_review_only_game_tactics WHERE game_id=?1 AND ply=0",
+            [game], |row| row.get(0),
+        )?;
+        assert_eq!(serde_json::from_str::<Vec<String>>(&archived)?, old);
+        let dataset = db::dataset(&db)?;
+        let rows = browse(&mut db, Query { dataset, after_game: None, after_ply: None })?.rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].continuation, exercise.route().moves);
+        assert_eq!(rows[0].exercise.as_ref().unwrap().revision, exercise.version());
+        assert_eq!(rows[0].chosen_cp, None);
+        Ok(())
+    }
 }

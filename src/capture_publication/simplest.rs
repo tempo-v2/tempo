@@ -1082,10 +1082,11 @@ pub(crate) fn apply(
         }
         Prepared::Review(review) => {
             if review.learner_mate {
+                if catalog::active_game_material(tx, &work.game, work.ply)? {
+                    permit.require()?;
+                }
                 game_mates::accept_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?;
-                games::missed_tactics::withdraw_material_review(tx, &work.game, work.ply)?;
-                catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
-                game_puzzles::withdraw_material(tx, &work.game, work.ply)?;
+                crate::game_tactic_publication::withdraw_material(tx, &work.game, work.ply)?;
             }
             if found.revision > games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)? {
                 save_review(tx, &found, review)?;
@@ -1135,12 +1136,12 @@ pub(crate) fn apply(
             "kept"
         }
         Prepared::Shared(lesson, mate) => {
-            let outcome = finish_shared(tx, &found, lesson.as_ref(), *mate)?;
+            let outcome = finish_shared(tx, &found, lesson.as_ref(), *mate, permit)?;
             tx.execute("UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1", params![id, outcome])?;
             outcome
         }
         Prepared::Collection(lesson) => {
-            let outcome = finish_retained_collection(tx, &found, lesson.as_ref())?;
+            let outcome = finish_retained_collection(tx, &found, lesson.as_ref(), permit)?;
             tx.execute("UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1", params![id, outcome])?;
             outcome
         }
@@ -1168,6 +1169,7 @@ fn settle_turn(tx: &Transaction<'_>, found: &Occurrence, postponed: bool) -> Res
 
 fn finish_retained_collection(
     tx: &Transaction<'_>, found: &Occurrence, lesson: Option<&CollectionLesson>,
+    permit: PublicationPermit,
 ) -> Result<&'static str> {
     let Work { game, ply, fen, .. } = &found.work;
     let Some(lesson) = lesson else {
@@ -1182,6 +1184,7 @@ fn finish_retained_collection(
     {
         return Ok("kept");
     }
+    permit.require()?;
     if catalog::active_game_material(tx, game, *ply)? {
         crate::game_tactic_reconcile::link_accepted_study(tx, game, *ply, fen, &found.played)?;
         return Ok("kept");
@@ -1204,17 +1207,24 @@ fn finish_retained_collection(
 
 fn finish_shared(
     tx: &Transaction<'_>, found: &Occurrence, lesson: Option<&SharedLesson>, new_mate: bool,
+    permit: PublicationPermit,
 ) -> Result<&'static str> {
     use crate::{full_line::PublishedExercise, game_tactic_publication::{QualifiedGameTactic, publish_qualified_game_tactic}};
     let Work { game, ply, fen, .. } = &found.work;
+    let accepted_mate = game_mates::has_accepted_mate(tx, game, *ply)?
+        || game_puzzles::has_mate_occurrence(tx, game, *ply)?;
+    let withdraw = !accepted_mate
+        && (new_mate || game_mates::has_material_mate(tx, game, *ply, fen, &found.played)?);
+    if withdraw && found.collection && catalog::active_game_material(tx, game, *ply)? {
+        permit.require()?;
+    }
     if new_mate {
         game_mates::accept_material_mate(tx, game, *ply, fen, &found.played)?;
     }
-    if game_mates::has_accepted_mate(tx, game, *ply)? || game_puzzles::has_mate_occurrence(tx, game, *ply)? {
-        return Ok("kept");
-    }
-    if game_mates::has_material_mate(tx, game, *ply, fen, &found.played)? {
+    if withdraw {
         crate::game_tactic_publication::withdraw_material(tx, game, *ply)?;
+    }
+    if accepted_mate || withdraw {
         return Ok("kept");
     }
     if catalog::material_verdict_revision(tx, game, *ply)? >= found.revision {
@@ -1654,7 +1664,19 @@ mod tests {
                 assert_eq!(work.game, name);
                 let prepared = prepare(&db, &work, &evidence, &[], Instant::now() + Duration::from_secs(2))?;
                 let tx = db.transaction()?;
-                completed = apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)? == "published";
+                let before = tx.total_changes();
+                completed = match apply(&tx, &work, &prepared, PublicationPermit::Probe, 0) {
+                    Ok(outcome) => {
+                        assert_ne!(outcome, "published", "Retained collection requires Queue pacing");
+                        false
+                    }
+                    Err(error) if error.is::<super::super::NeedsPacing>() => {
+                        assert_eq!(tx.total_changes(), before, "The probe leaves the receipt and offers intact");
+                        assert!(!game_puzzles::has_occurrence(&tx, name, 0)?);
+                        apply(&tx, &work, &prepared, PublicationPermit::Granted, 0)? == "published"
+                    }
+                    Err(error) => return Err(error),
+                };
                 let before = tx.total_changes();
                 apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
                 assert_eq!(tx.total_changes(), before, "A committed unit replays with zero writes");
@@ -1677,6 +1699,51 @@ mod tests {
         ] {
             assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0))?, expected, "{table}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn retained_collection_mate_withdrawal_uses_queue_pacing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("retained-mate-pacing.sqlite3"))?;
+        let tx = db.transaction()?;
+        let game = "retained-mate";
+        games::test_puzzle_game(&tx, game, None)?;
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let board = chess::position(fen)?;
+        let finding = SimpleFinding {
+            exchange: None, ply: 0, position: chess::position_id(&board), fen: fen.into(),
+            played: "e1e2".into(), legal: chess::legal(&board), captures: vec!["a1a5".into()],
+            forks: vec![], lines: vec![],
+        };
+        assert_eq!(record_collection(&tx, 1, game, &finding, false, false)?, 1);
+        let card = chess::id(&["game-puzzle-v1", game, "0"]);
+        let exercise = crate::full_line::PublishedExercise::from_source(
+            "game", &card, "saved-material".into(),
+            chess::Route { fen: fen.into(), moves: finding.captures.clone() },
+        )?.with_branches(vec![crate::full_line::Branch {
+            moves: finding.captures.clone(), endings: vec![], checkmate_finish: false,
+        }])?;
+        crate::game_tactic_publication::publish_saved_material(
+            &tx, game, 0, &finding.played, "Hanging piece", &exercise,
+        )?;
+        let work: Work = serde_json::from_value(offer(&tx, 0, CollectionAdmission::RecentOnly)?["work"].clone())?;
+        let prepared = Prepared::Shared(None, true);
+        let before = tx.total_changes();
+        let result = apply(&tx, &work, &prepared, PublicationPermit::Probe, 0);
+        assert!(matches!(result, Err(error) if error.is::<super::super::NeedsPacing>()));
+        assert_eq!(tx.total_changes(), before);
+        assert!(catalog::active_game_material(&tx, game, 0)?);
+        assert!(!game_mates::has_material_mate(&tx, game, 0, fen, &finding.played)?);
+
+        assert_eq!(apply(&tx, &work, &prepared, PublicationPermit::Granted, 0)?, "kept");
+        assert!(!catalog::active_game_material(&tx, game, 0)?);
+        assert!(!game_puzzles::has_occurrence(&tx, game, 0)?);
+        assert!(game_mates::has_material_mate(&tx, game, 0, fen, &finding.played)?);
+        let before = tx.total_changes();
+        assert_eq!(apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?, "kept");
+        assert_eq!(tx.total_changes(), before);
+        tx.commit()?;
         Ok(())
     }
 
