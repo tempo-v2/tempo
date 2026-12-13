@@ -99,6 +99,12 @@ pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
         )
         .optional()?
         .ok_or(Preparing)?;
+    let regular = if cursor < size { read_entry(db, generation, cursor)? } else { None };
+    if regular.as_ref().is_some_and(|entry| {
+        entry.pending_after == Some(crate::queue_store::GAME_PUZZLE_MISS_PRIORITY)
+    }) {
+        return Ok(regular);
+    }
     if let Some(entry) = read_entry(db, generation, GAME_ORDINAL)? {
         return Ok(Some(entry));
     }
@@ -106,7 +112,7 @@ pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
         ensure!(complete, Preparing);
         return Ok(None);
     }
-    Ok(Some(read_entry(db, generation, cursor)?.ok_or(Preparing)?))
+    Ok(Some(regular.ok_or(Preparing)?))
 }
 
 fn read_entry(db: &Connection, generation: i64, ordinal: i64) -> Result<Option<Entry>> {
@@ -770,18 +776,18 @@ async fn read_pending(
     };
     let sql = format!(
         "WITH page AS MATERIALIZED (
-           SELECT q.card_id,q.kind,q.availability,q.available_after,q.accepted_at,q.obligation
+           SELECT q.card_id,q.kind,q.availability,q.available_after,q.accepted_at,q.obligation,q.immediate
            FROM {source} WHERE {scope_filter} (q.available_after,q.accepted_at,q.card_id)>(?11,?12,?13)
            ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT ?7
          )
          SELECT q.card_id,q.kind,p.availability_version,p.schedule_version,q.available_after,
-          EXISTS(SELECT 1 FROM daily_due d WHERE d.day=?1 AND d.generation=?2 AND d.card_id=q.card_id),
-          EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?1 AND n.kind=q.kind
+          NOT q.immediate AND EXISTS(SELECT 1 FROM daily_due d WHERE d.day=?1 AND d.generation=?2 AND d.card_id=q.card_id),
+          NOT q.immediate AND EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?1 AND n.kind=q.kind
             AND n.generation=CASE q.kind WHEN 'opening' THEN ?3 ELSE ?4 END
             AND CASE q.kind WHEN 'opening' THEN ?5 ELSE ?6 END
             AND n.committed=0 AND n.waiting=0 AND n.card_id=q.card_id AND p.tactic_source IS NULL),
           q.accepted_at,q.obligation,
-          (p.tactic_source IS NULL OR p.due_at IS NOT NULL),
+          NOT q.immediate AND (p.tactic_source IS NULL OR p.due_at IS NOT NULL),
           coalesce(({eligible_scope}) AND p.active=1 AND p.availability_version=q.availability
            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(

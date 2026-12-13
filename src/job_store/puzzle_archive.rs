@@ -80,7 +80,7 @@ pub(crate) fn seed_puzzle_collection(tx: &Transaction<'_>) -> Result<bool> {
 pub(crate) fn advance_puzzle_intake(tx: &Transaction<'_>) -> Result<()> {
     // Accepted collection jobs keep their saved scope. New games already
     // enter the shared material and mate lanes through ordinary intake.
-    if crate::db::Database::version(tx)? >= crate::db::SCHEMA {
+    if crate::db::Database::version(tx)? >= crate::db::GAME_MATERIAL_VERDICT_SCHEMA {
         return Ok(());
     }
     seed_puzzle_collection(tx)?;
@@ -195,7 +195,7 @@ pub(crate) fn archive_scan_status(db: &Connection) -> Result<ArchiveScanStatus> 
         _ => ArchiveScanPhase::Scanning,
     };
     let retained_controls = !matches!(retained_phase, ArchiveScanPhase::Idle | ArchiveScanPhase::Scanned);
-    let phase = if crate::db::Database::version(db)? >= crate::db::SCHEMA && !retained_controls {
+    let phase = if crate::db::Database::version(db)? >= crate::db::GAME_MATERIAL_VERDICT_SCHEMA && !retained_controls {
         match super::tactic_scan_progress(db)?.scan {
             "scanning" => ArchiveScanPhase::Scanning,
             "failed" => ArchiveScanPhase::Failed,

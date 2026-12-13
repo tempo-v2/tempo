@@ -169,17 +169,20 @@ pub fn can_repeat(db: &Connection, card: &str) -> Result<bool> {
     crate::catalog::study_available(db, card)
 }
 
+/// The addressed card was removed from Study through a permanent hold.
+pub(crate) fn permanently_held(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM study_card_holds WHERE card=?1 AND until_day IS NULL)",
+        [card],
+        |row| row.get(0),
+    )?)
+}
+
 /// Save only this failed target. In particular, accepting Again never draws,
 /// charges, or reserves other targets to fill a speculative repeat deck.
 /// The saved draw counts subsequent real target selections, not context moves.
 pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Result<RepeatOutcome> {
-    if !can_repeat(db, card)?
-        || db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM study_card_holds WHERE card=?1 AND until_day IS NULL)",
-            [card],
-            |row| row.get::<_, bool>(0),
-        )?
-    {
+    if !can_repeat(db, card)? || permanently_held(db, card)? {
         return Ok(RepeatOutcome::None);
     }
     if let Some(obligation) = db
@@ -200,6 +203,40 @@ pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Resu
         obligation: attempt,
         draw,
     })
+}
+
+// Selected positions are nonnegative; this priority precedes all spaced work.
+pub(crate) const GAME_PUZZLE_MISS_PRIORITY: i64 = -1;
+
+/// Use a distinct obligation namespace for Tactics receipts. Ordinary
+/// attempts use positive SQLite row identifiers.
+pub(crate) struct GamePuzzleMiss(i64);
+
+impl GamePuzzleMiss {
+    pub(crate) fn for_play(play: i64) -> Result<Self> {
+        ensure!(play > 0, "Invalid game puzzle play");
+        Ok(Self(-play))
+    }
+}
+
+/// Admit an external game-puzzle miss ahead of spaced retries. Each
+/// acceptance owns its own work identity, even when it replaces pending work.
+pub(crate) fn admit_game_puzzle_miss(
+    db: &Connection, card: &str, miss: GamePuzzleMiss, now: i64,
+) -> Result<bool> {
+    if !can_repeat(db, card)? || permanently_held(db, card)? {
+        return Ok(false);
+    }
+    seed_card(db, card, true)?;
+    Ok(db.execute(
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation,immediate)
+         SELECT card_id,kind,availability_version,?4,?3,?2,1 FROM prepared_queue
+         WHERE card_id=?1 AND active=1 AND kind='tactic'
+         ON CONFLICT(card_id) DO UPDATE SET availability=excluded.availability,
+             available_after=excluded.available_after,accepted_at=excluded.accepted_at,
+             obligation=excluded.obligation,immediate=excluded.immediate",
+        params![card, miss.0, now, GAME_PUZZLE_MISS_PRIORITY],
+    )? == 1)
 }
 
 fn save_repeat(
@@ -409,7 +446,7 @@ fn issue(
             " AND (?9 IS NULL OR q.card_id IS NULL OR q.opening_focus=?9)",
         )
     } else {
-        ("", "", "")
+        (",immediate", ",q.immediate IS 1", "")
     };
     let pending_guard = if preserve_pending { " AND 0" } else { "" };
     let query = format!(
@@ -667,7 +704,9 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 daily_store::order::discard_game_entry(db, &entry)?;
                 continue;
             }
-            daily_store::commit_slot(db, &entry.card, now)?;
+            if entry.pending_after != Some(GAME_PUZZLE_MISS_PRIORITY) {
+                daily_store::commit_slot(db, &entry.card, now)?;
+            }
             let selected = issue(db, &entry, now, None, false)?;
             daily_store::order::advance(db, &key, &entry)?;
             return Ok(Some(selected));
@@ -1013,12 +1052,19 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
         if let Some((kind, card)) = lease
             && (kind != "opening" || opening_current(db, &card)?)
         {
+            let spaced = "(SELECT selected+1 FROM queue_state WHERE singleton=1)";
+            let (column, immediate, after) = if kind == "tactic" {
+                (",immediate", ",q.immediate",
+                    format!("CASE q.immediate WHEN 1 THEN {GAME_PUZZLE_MISS_PRIORITY} ELSE {spaced} END"))
+            } else {
+                ("", "", spaced.to_owned())
+            };
             let inserted = db.execute(
-                "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
-                 SELECT q.card_id,q.kind,q.availability,(SELECT selected+1 FROM queue_state WHERE singleton=1),
-                    ?2,q.obligation FROM queue_issued q
+                &format!("INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation{column})
+                 SELECT q.card_id,q.kind,q.availability,{after},
+                    ?2,q.obligation{immediate} FROM queue_issued q
                  CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-                 WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability",
+                 WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability"),
                 params![work, now],
             )?;
             if inserted != 0 && kind == "opening" {
@@ -1195,7 +1241,7 @@ fn seed_card(db: &Connection, card: &str, active: bool) -> Result<()> {
         )?
         .query_row([card], |row| row.get::<_, String>(0))
         .optional()?;
-    let (columns, due, rank, extras, joins) = match kind.as_deref() {
+    let (columns, due, rank, extras, joins, game_study_due_exempt) = match kind.as_deref() {
         Some("opening") => (
             ",opening_due_at",
             "CASE WHEN n.due_at IS NOT NULL AND (l.due_at IS NULL OR n.due_at<l.due_at)
@@ -1204,27 +1250,34 @@ fn seed_card(db: &Connection, card: &str, active: bool) -> Result<()> {
             ",n.due_at",
             "LEFT JOIN opening_order o ON o.card_id=c.id
              LEFT JOIN opening_next_study_day n ON n.card=c.id AND n.version=c.answer_version",
+            None,
         ),
         Some("tactic") => (
-            ",tactic_source,tactic_hold_until,game_played_day",
+            ",tactic_source,tactic_hold_until,game_played_day,game_recency_exempt",
             "l.due_at",
             "NULL",
             ",CASE WHEN c.tactic_captured=1 THEN 'captured'
                    WHEN c.source_game_id IS NOT NULL AND c.source_ply IS NOT NULL THEN 'games' END,
-             CASE WHEN h.card IS NOT NULL THEN coalesce(h.until_day,'~') END,g.played_day",
+             CASE WHEN h.card IS NOT NULL THEN coalesce(h.until_day,'~') END,g.played_day,?3",
             "LEFT JOIN study_card_holds h ON h.card=c.id
              LEFT JOIN game_puzzle_day g ON g.card=c.id",
+            Some(crate::catalog::game_study_due_exempt(db, card)?),
         ),
         _ => return Ok(()),
     };
-    db.prepare_cached(&format!(
+    let mut insert = db.prepare_cached(&format!(
         "INSERT OR IGNORE INTO prepared_queue(card_id,kind,active,due_at,rank,reserved,capture_order{columns})
          SELECT c.id,c.kind,?2,{due},{rank},EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=c.id)
                 OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=c.id),c.capture_order{extras}
          FROM cards c
          LEFT JOIN learning l ON l.card_id=c.id {joins}
          WHERE c.id=?1",
-    ))?.execute((card, active))?;
+    ))?;
+    if let Some(exempt) = game_study_due_exempt {
+        insert.execute((card, active, exempt))?;
+    } else {
+        insert.execute((card, active))?;
+    }
     Ok(())
 }
 
@@ -1628,7 +1681,7 @@ mod tests {
                     ],
                     "prepared_queue_state" => &["ready", "singleton"],
                     "queue_issued" => &["availability", "card_id", "kind", "work"],
-                    "queue_pending" => &["accepted_at", "available_after", "card_id", "obligation"],
+                    "queue_pending" => &["accepted_at", "available_after", "card_id", "immediate", "obligation"],
                     "queue_state" => &["selected", "singleton"],
                     "study_order_state" => &["basis", "captured_revision", "revision", "singleton"],
                     _ => &[],

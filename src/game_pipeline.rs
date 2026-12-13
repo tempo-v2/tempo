@@ -302,7 +302,7 @@ pub(crate) fn apply_detector_in(
         );
         match observation {
             Observation::Mate(finding) => {
-                if crate::db::Database::version(tx)? >= crate::db::SCHEMA {
+                if crate::db::Database::version(tx)? >= crate::db::GAME_MATERIAL_VERDICT_SCHEMA {
                     found += game_mates::publish_shared(tx, &batch.game, finding)?;
                 } else if collection_only {
                     crate::game_puzzles::publish_mate(tx, &batch.game, day, finding)?;

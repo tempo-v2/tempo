@@ -141,6 +141,25 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
   </div>;
 }
 
+function GameStudyFeedback({ result }) {
+  switch (result?.game_study) {
+    case "scheduled": {
+      const due = new Date(result.due_day + "T12:00:00");
+      const label = Number.isNaN(due.getTime()) ? null :
+        new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(due);
+      return <p role="status">{label ? "Scheduled for " + label : "Scheduled in Study"}</p>;
+    }
+    case "review_queued":
+      return <p role="status">Queued for Study review</p>;
+    case "already_counted":
+      return <p role="status">Today’s Study grade already counted</p>;
+    case "unavailable":
+      return <p role="status">Study scheduling is unavailable for this puzzle</p>;
+    default:
+      return null;
+  }
+}
+
 function themeOf(entry) {
   return entry.motif.trim() || "Unclassified";
 }
@@ -313,6 +332,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         <h2>Game puzzle</h2>
       </>}
       continuation={<>
+        <GameStudyFeedback result={view.result} />
         <p>{entry.motif} · {entry.found ? "Found in game" : "Missed in game"}</p>
         <button onClick={() => openGame(entry.game, entry.ply, dataset)}>View source game</button>
         {(following || nextPage) && <button disabled={startState?.pending || Boolean(startState?.command)} onClick={() => {
@@ -330,7 +350,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
 
   return <section aria-label="Game puzzle collection">
     <h2>Practice from your games</h2>
-    <p>Found and missed refer to your original move. Practice leaves your Study schedule unchanged.</p>
+    <p>Found and missed refer to your original move. Solve a puzzle to advance its Study schedule. Miss or reveal it to queue a review.</p>
     <div className="controls" role="group" aria-label="Filter game puzzles">
       <strong>In game</strong>
       {filters.map(([value, label]) => <button key={value} aria-pressed={filter === value} onClick={() => {

@@ -806,7 +806,7 @@ async fn capture_due_rows(db: &Connection, day: &Day, quantum: &Quantum) -> Resu
     let bank = crate::opening_rank::active_bank(db)?;
     let mut stmt = db.prepare(&format!(
         "WITH page AS MATERIALIZED (
-           SELECT card_id,due_at,schedule_version,availability_version,tactic_source,game_played_day,
+           SELECT card_id,due_at,schedule_version,availability_version,tactic_source,game_played_day,game_recency_exempt,
                   scope_{bank},slot_{bank}
            FROM prepared_queue INDEXED BY prepared_due
            WHERE active=1 AND reserved=0 AND kind=?1 AND due_at IS NOT NULL AND due_at<=?2
@@ -816,7 +816,7 @@ async fn capture_due_rows(db: &Connection, day: &Day, quantum: &Quantum) -> Resu
          SELECT card_id,due_at,schedule_version,scope_{bank},slot_{bank},
            (?1='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=page.card_id))
            AND schedule_version<=?6 AND availability_version<=?6
-           AND (tactic_source IS NOT 'games' OR game_played_day BETWEEN ?8 AND ?7)
+           AND (tactic_source IS NOT 'games' OR game_recency_exempt=1 OR game_played_day BETWEEN ?8 AND ?7)
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=page.card_id AND (h.until_day IS NULL OR h.until_day>?7))
            AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=page.card_id)
          FROM page ORDER BY due_at,card_id"
@@ -955,7 +955,7 @@ fn write_due_rows(
         WHERE p.card_id=?4 AND p.active=1 AND p.reserved=0 AND p.schedule_version=?5
           AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
           AND p.availability_version<=?6
-          AND (p.tactic_source IS NOT 'games' OR p.game_played_day BETWEEN ?7 AND ?1)
+          AND (p.tactic_source IS NOT 'games' OR p.game_recency_exempt=1 OR p.game_played_day BETWEEN ?7 AND ?1)
           AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
           AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)",
     )?;
@@ -2976,8 +2976,19 @@ fn prepare_test_tactic_lanes(db: &mut Connection, now: i64) -> Result<(Day, Cloc
 
 #[cfg(test)]
 pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
-    prepare_required_test_day(db, now)?;
-    game_openings::prepare_test(db, now)
+    if Database::version(db)? == crate::db::SCHEMA || db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue_issued') WHERE name='immediate')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        prepare_required_test_day(db, now)?;
+        return game_openings::prepare_test(db, now);
+    }
+
+    // Restore the actual predecessor layout after preparing with today's Queue.
+    Database::add_game_study_queue_fixture(db)?;
+    let result = prepare_required_test_day(db, now).and_then(|_| game_openings::prepare_test(db, now));
+    Database::remove_game_study_queue_fixture(db)?;
+    result
 }
 
 #[cfg(test)]
@@ -3237,17 +3248,17 @@ mod tests {
             (Lane::Due, false, "opening_catalog_reply") => &["card", "color", "context", "epoch", "generation", "position", "quarantined", "repertoire", "title"],
             (Lane::Due, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire", "request"],
             (Lane::Due, false, "openings") => &["canonical_route", "id", "start_at"],
-            (Lane::Due, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "game_played_day", "kind", "reserved", "schedule_version", "scope_a", "slot_a", "tactic_hold_until", "tactic_source"],
+            (Lane::Due, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "game_played_day", "game_recency_exempt", "kind", "reserved", "schedule_version", "scope_a", "slot_a", "tactic_hold_until", "tactic_source"],
             (Lane::Due, false, "prepared_queue_state") => &["ready", "singleton"],
             (Lane::Due, false, "queue_issued") => &["card_id", "work"],
-            (Lane::Due, false, "queue_pending") => &["accepted_at", "availability", "available_after", "card_id", "kind", "obligation", "opening_focus"],
+            (Lane::Due, false, "queue_pending") => &["accepted_at", "availability", "available_after", "card_id", "immediate", "kind", "obligation", "opening_focus"],
             (Lane::Due, false, "queue_state") => &["last_kind", "selected", "singleton"],
             (Lane::Due, false, "study_card_holds") => &["card", "until_day"],
             (Lane::Due, false, "study_order_state") => &["authored_prefix_ready", "basis", "cursor", "day", "grouped_ready", "head", "revision", "singleton", "size"],
             // Due stages addressed Queue rows and checks current Catalog existence and holds.
             (Lane::Due, true, "active_cards") => &["id"],
             (Lane::Due, true, "cards") => &["answer_version", "answers", "capture_order", "color", "context", "fen", "id", "kind", "played_move", "position_id", "quarantined", "repertoire_id", "retired", "source_game_id", "source_ply", "title", "title_after_answer"],
-            (Lane::Due, true, "prepared_queue") => &["active", "availability_version", "card_id", "game_played_day", "kind", "reserved", "schedule_version", "tactic_source"],
+            (Lane::Due, true, "prepared_queue") => &["active", "availability_version", "card_id", "game_played_day", "game_recency_exempt", "kind", "reserved", "schedule_version", "tactic_source"],
             (Lane::Due, true, "queue_issued") => &["card_id", "work"],
             (Lane::Due, true, "study_card_holds") => &["card", "until_day"],
             (Lane::Due, true, "daily_clock") => &["authoring", "coverage", "current_day", "due_generation", "last_order_day", "openings", "priority", "sequence", "singleton", "tactics"],
@@ -3325,7 +3336,7 @@ mod tests {
             (Lane::Order, false, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "game_played_day", "kind", "reserved", "schedule_version", "tactic_hold_until", "tactic_source"],
             (Lane::Order, false, "prepared_queue_state") => &["ready", "singleton"],
             (Lane::Order, false, "queue_issued") => &["card_id", "work"],
-            (Lane::Order, false, "queue_pending") => &["accepted_at", "availability", "available_after", "card_id", "kind", "obligation", "opening_focus"],
+            (Lane::Order, false, "queue_pending") => &["accepted_at", "availability", "available_after", "card_id", "immediate", "kind", "obligation", "opening_focus"],
             (Lane::Order, false, "queue_state") => &["last_kind", "selected", "singleton"],
             (Lane::Order, false, "study_card_holds") => &["card", "until_day"],
             (Lane::Order, false, "study_order_state") => &["authored_prefix_ready", "basis", "complete", "cursor", "day", "grouped_ready", "head", "opening_unavailable", "revision", "singleton", "size"],

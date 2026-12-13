@@ -273,7 +273,19 @@ pub struct FullLineOutcome {
     pub rating: Rating,
     pub repeat: RepeatDisposition,
     pub due_day: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_study: Option<GamePuzzleStudyEffect>,
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GamePuzzleStudyEffect {
+    Scheduled,
+    ReviewQueued,
+    AlreadyCounted,
+    Unavailable,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct FullLineView {
     pub dataset: String,

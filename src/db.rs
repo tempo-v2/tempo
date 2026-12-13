@@ -31,7 +31,9 @@ const MISSED_MATE_REVIEW_SCHEMA: i32 = 94;
 const GAME_MATERIAL_MATE_SCHEMA: i32 = 95;
 pub(crate) const GAME_PUZZLE_COLLECTION_SCHEMA: i32 = 96;
 const GAME_PUZZLE_FILTER_SCHEMA: i32 = 97;
-pub(crate) const SCHEMA: i32 = 98;
+pub(crate) const GAME_MATERIAL_VERDICT_SCHEMA: i32 = 98;
+const GAME_PUZZLE_STUDY_SCHEMA: i32 = 99;
+pub(crate) const SCHEMA: i32 = GAME_PUZZLE_STUDY_SCHEMA;
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
     card TEXT PRIMARY KEY REFERENCES tactics(id)
 ) STRICT, WITHOUT ROWID;";
@@ -211,7 +213,10 @@ impl Database {
                         AND 2=(SELECT count(*) FROM pragma_table_info('game_puzzle_collection')
                                WHERE name IN ('first_piece','verified_motif'))
                         AND EXISTS(SELECT 1 FROM pragma_table_info('simple_game_tactic_work')
-                            WHERE name='exchange_variations')",
+                            WHERE name='exchange_variations')
+                        AND 4=(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN
+                            ('game_puzzle_study_rebind','game_puzzle_study_occurrence_version',
+                             'game_puzzle_study_occurrence_day','game_puzzle_study_alias'))",
             [],
             |row| row.get::<_, bool>(0),
         )?)
@@ -221,7 +226,22 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn remove_game_puzzle_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(
-            "DROP TABLE game_puzzle_launches;
+            "DROP TABLE game_puzzle_tactics_grade;
+             DROP TABLE game_puzzle_study_seed;
+             DROP TABLE game_puzzle_study_intake;
+             DROP TRIGGER game_puzzle_study_occurrence_insert;
+             DROP TRIGGER game_puzzle_study_occurrence_update;
+             DROP TRIGGER game_puzzle_study_occurrence_delete;
+             DROP TABLE game_puzzle_study_occurrences;
+             DROP TRIGGER fence_revised_full_line_game_study;
+             DROP TRIGGER fence_deleted_full_line_game_study;
+             DROP TRIGGER invalidate_game_study_due;
+             DROP TABLE game_puzzle_study;
+             ALTER TABLE prepared_queue DROP COLUMN game_recency_exempt;
+             ALTER TABLE lichess_plays DROP COLUMN game_study;
+             ALTER TABLE queue_pending DROP COLUMN immediate;
+             ALTER TABLE queue_issued DROP COLUMN immediate;
+             DROP TABLE game_puzzle_launches;
              DROP TABLE game_puzzle_reuse_pending;
              DROP TABLE game_puzzle_archive;
              DROP TABLE game_puzzle_collection;
@@ -369,6 +389,7 @@ impl Database {
     pub(crate) fn add_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(STUDY_SUMMARY_BUCKET)?;
         Self::add_opening_focus_fixture(db)?;
+        Self::add_game_study_queue_fixture(db)?;
         db.execute_batch(
             "ALTER TABLE prepared_queue ADD COLUMN tactic_source TEXT;
              ALTER TABLE prepared_queue ADD COLUMN tactic_hold_until TEXT;
@@ -387,6 +408,7 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn remove_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
         Self::remove_opening_focus_fixture(db)?;
+        Self::remove_game_study_queue_fixture(db)?;
         db.execute_batch(
             "ALTER TABLE attempts DROP COLUMN summary_bucket;
              DROP INDEX prepared_immediate_tactic;
@@ -400,6 +422,27 @@ impl Database {
              ALTER TABLE prepared_queue DROP COLUMN tactic_hold_until;
              ALTER TABLE prepared_queue DROP COLUMN tactic_source;
              ALTER TABLE study_order_entry DROP COLUMN affects_kind_order;",
+        )?;
+        Ok(())
+    }
+
+    /// Borrow neutral Queue columns while issuing or preparing old test data.
+    #[cfg(test)]
+    pub(crate) fn add_game_study_queue_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "ALTER TABLE prepared_queue ADD COLUMN game_recency_exempt INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE queue_pending ADD COLUMN immediate INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE queue_issued ADD COLUMN immediate INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_game_study_queue_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "ALTER TABLE prepared_queue DROP COLUMN game_recency_exempt;
+             ALTER TABLE queue_pending DROP COLUMN immediate;
+             ALTER TABLE queue_issued DROP COLUMN immediate;",
         )?;
         Ok(())
     }
@@ -645,8 +688,11 @@ impl Database {
         if version >= GAME_PUZZLE_FILTER_SCHEMA {
             db.execute_batch(include_str!("game_puzzle_filters.sql"))?;
         }
-        if version >= SCHEMA {
+        if version >= GAME_MATERIAL_VERDICT_SCHEMA {
             db.execute_batch(include_str!("material_verdicts.sql"))?;
+        }
+        if version >= GAME_PUZZLE_STUDY_SCHEMA {
+            db.execute_batch(include_str!("game_puzzle_study.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -682,7 +728,8 @@ impl Database {
                 tx.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
                 crate::capture_publication::retire_unsafe_material(&tx)?;
             }
-            GAME_MATERIAL_MATE_SCHEMA | GAME_PUZZLE_COLLECTION_SCHEMA | GAME_PUZZLE_FILTER_SCHEMA => {}
+            GAME_MATERIAL_MATE_SCHEMA | GAME_PUZZLE_COLLECTION_SCHEMA | GAME_PUZZLE_FILTER_SCHEMA
+            | GAME_MATERIAL_VERDICT_SCHEMA => {}
             _ => anyhow::bail!("Game migration is incomplete"),
         }
         if previous < GAME_PUZZLE_COLLECTION_SCHEMA {
@@ -692,12 +739,19 @@ impl Database {
             tx.execute_batch(include_str!("game_puzzle_filters.sql"))?;
             crate::game_puzzles::backfill_browse_metadata(&tx)?;
         }
+        if previous < GAME_MATERIAL_VERDICT_SCHEMA {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            tx.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
+            let material_verdicts = crate::capture_publication::migrate_material_verdicts(&tx, deadline);
+            tx.progress_handler(0, None::<fn() -> bool>);
+            material_verdicts?;
+            tx.execute("INSERT INTO game_tactic_reconciliation(singleton) VALUES(1)", [])?;
+        }
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         tx.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
-        let material_verdicts = crate::capture_publication::migrate_material_verdicts(&tx, deadline);
+        let game_study = tx.execute_batch(include_str!("game_puzzle_study.sql"));
         tx.progress_handler(0, None::<fn() -> bool>);
-        material_verdicts?;
-        tx.execute("INSERT INTO game_tactic_reconciliation(singleton) VALUES(1)", [])?;
+        game_study?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
@@ -1623,6 +1677,7 @@ mod tests {
             db.execute("INSERT INTO learning VALUES(?1,1,1,?2,?2)", (card, now - 1))?;
         }
         while !queue_store::seed_batch(&mut db)? {}
+        Database::add_game_study_queue_fixture(&db)?;
         daily_store::prepare_required_test_day(&mut db, now)?;
         let first = review::next_at(
             &mut db,
@@ -1665,6 +1720,7 @@ mod tests {
         let retained_basis = order_basis(&db)?;
         let retained_target = prepared_target(&db)?;
         assert_eq!(retained_basis.2, Some(retained_basis.1));
+        Database::remove_game_study_queue_fixture(&db)?;
 
         let archive = |db: &Connection, pgn| -> Result<String> {
             let pgn = chess::parse_pgn(pgn, false, 1)?.remove(0)?;

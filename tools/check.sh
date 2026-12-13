@@ -85,6 +85,19 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::tests::collection_permissions_do_not_read_runner_control_or_gate_ordinary_work
     check_boundary capture_publication::simplest::tests::collection_intake_honors_the_mate_verdict_and_owner_operations
     check_boundary capture_publication::simplest::tests::collection_qualifies_found_and_missed_with_exact_score_resume
+    check_boundary game_puzzles::tests::game_intake_offers_recent_puzzles_after_regular_work_and_captures
+    check_boundary game_puzzles::tests::corrected_game_date_fences_prepared_daily_next_before_intake
+    check_boundary game_puzzles::tests::corrected_game_date_fences_explicit_games_backlog_before_intake
+    check_boundary game_puzzles::tests::game_study_migration_enables_unfinished_launches_and_preserves_completed_receipts
+    check_boundary game_puzzles::tests::older_game_reenters_normal_scheduling_and_next_day_can_grade_again
+    check_boundary game_puzzles::tests::legacy_card_due_exemption_tracks_current_collection_publication
+    check_boundary game_puzzles::tests::independent_legacy_revisions_fence_game_study_and_recover_current_publication
+    check_boundary game_puzzles::tests::exhausted_intake_recovers_a_live_alias_when_the_new_canonical_version_is_unlisted
+    check_boundary game_puzzles::tests::game_study_exhausted_cursor_does_not_scan_the_recent_archive
+    check_boundary game_puzzles::tests::retired_or_superseded_game_publications_do_not_accept_stale_study_work
+    check_boundary game_puzzles::tests::shared_occurrences_keep_one_card_and_the_newest_exact_date_until_the_last_withdrawal
+    check_boundary game_puzzles::tests::retained_versions_of_one_shared_exercise_settle_without_grading_the_current_card
+    check_boundary game_puzzles::tests::listing_the_canonical_exercise_transfers_the_alias_enrollment_and_keeps_the_daily_grade
     check_boundary capture_publication::simplest::tests::current_mate_precedence_commits_without_practice_membership_lookup
     check_boundary capture_publication::simplest::tests::retained_collection_mate_withdrawal_uses_queue_pacing
     check_boundary games::missed_tactics::tests::retained_review_rewording_preserves_accepted_scores
@@ -306,6 +319,13 @@ case "${1:-develop}" in
     check_boundary book_miss::tests::retained_forward_preview_is_verified_on_upgrade_and_stale_route_leaves_study_available
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order
+    check_boundary study_card_actions::tests::marking_a_blind_game_puzzle_keeps_its_motif_in_tactics
+    check_boundary study_card_actions::tests::removed_game_puzzles_can_finish_tactics_without_study_effects
+    check_boundary study_card_actions::tests::retained_removed_game_puzzle_keeps_ready_daily_due_and_exact_tactics_receipt
+    check_boundary study_card_actions::tests::game_puzzle_date_correction_fences_due_on_the_bury_expiry_day
+    check_boundary study_card_actions::tests::buried_game_miss_is_fenced_by_later_legacy_revision
+    check_boundary study_card_actions::tests::legacy_revision_prevents_bury_from_restoring_a_game_miss
+    check_boundary study_card_actions::tests::current_game_miss_returns_above_due_work_after_bury_expires
     check_boundary study_card_actions::tests::scheduled_opening_mark_ignores_prefix_and_keeps_notes_behind_disclosure
     check_boundary study_card_actions::tests::personal_tactic_editor_uses_published_moves_even_if_annotations_are_invalid
     check_boundary preview_tests::personal_tactic_rename_preserves_learning_and_replays_without_engine

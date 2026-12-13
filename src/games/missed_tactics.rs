@@ -77,7 +77,7 @@ pub(crate) fn publish(
 }
 
 fn clear_exercise_link(tx: &Transaction<'_>, game: &str, ply: usize, written: usize) -> Result<()> {
-    if written > 0 && crate::db::Database::version(tx)? >= crate::db::SCHEMA {
+    if written > 0 && crate::db::Database::version(tx)? >= crate::db::GAME_MATERIAL_VERDICT_SCHEMA {
         tx.execute("DELETE FROM game_review_exercise WHERE game=?1 AND ply=?2", params![game, ply])?;
     }
     Ok(())
@@ -328,7 +328,7 @@ pub(crate) fn material_verdict_revision(
     game: &str,
     ply: usize,
 ) -> anyhow::Result<i64> {
-    if crate::db::Database::version(db)? < crate::db::SCHEMA {
+    if crate::db::Database::version(db)? < crate::db::GAME_MATERIAL_VERDICT_SCHEMA {
         return Ok(0);
     }
     Ok(db.query_row(

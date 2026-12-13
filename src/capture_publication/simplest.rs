@@ -177,7 +177,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
     } else {
         "NULL"
     };
-    let exchange_step = if db::Database::version(db)? >= db::SCHEMA { "exchange_step" } else { "0" };
+    let exchange_step = if db::Database::version(db)? >= db::GAME_MATERIAL_VERDICT_SCHEMA { "exchange_step" } else { "0" };
     let found = db
         .query_row(
             &format!("SELECT game_id,ply,revision,position_id,played,fen,candidates,legal,scores,engine,

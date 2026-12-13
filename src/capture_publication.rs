@@ -532,7 +532,7 @@ pub(crate) fn prepare_submission(
         return Ok(Some(PreparedMaterial::MateTakesPrecedence));
     }
     if shared_publication
-        || (db::Database::version(db)? >= db::SCHEMA
+        || (db::Database::version(db)? >= db::GAME_MATERIAL_VERDICT_SCHEMA
             && game_mates::has_material_mate(db, &work.game, work.ply, &work.fen, &candidate.played)?)
     {
         return Ok(None);
@@ -906,7 +906,7 @@ pub(crate) fn publish(
         return Ok(result);
     }
     let learner_mate = prepared_learner_mate(prepared);
-    let material_authority = db::Database::version(tx)? >= db::SCHEMA;
+    let material_authority = db::Database::version(tx)? >= db::GAME_MATERIAL_VERDICT_SCHEMA;
     if learner_mate && material_authority {
         game_mates::accept_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
         crate::game_puzzles::withdraw_material(tx, &work.game, work.ply)?;
@@ -1885,7 +1885,7 @@ fn settle_capture_material_audit(
         let day = games::archived_source_day(tx, game)?;
         catalog::publish_game_puzzle_day(tx, &card.card, day)?;
     }
-    if settled && db::Database::version(tx)? >= db::SCHEMA {
+    if settled && db::Database::version(tx)? >= db::GAME_MATERIAL_VERDICT_SCHEMA {
         if outcome == "withdrawn" {
             crate::game_tactic_publication::withdraw_material(tx, game, ply)?;
         } else {

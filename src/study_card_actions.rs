@@ -941,6 +941,223 @@ mod tests {
         Ok(())
     }
 
+    fn prepared_due_basis(db: &Connection, day: &str) -> Result<(Option<i64>, Option<i64>, i64, i64)> {
+        Ok(db.query_row(
+            "SELECT d.due_head,d.due_coverage,c.coverage,s.revision
+             FROM daily_day d CROSS JOIN daily_clock c CROSS JOIN study_order_state s WHERE d.day=?1",
+            [day], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?)
+    }
+
+    #[test]
+    fn marking_a_blind_game_puzzle_keeps_its_motif_in_tactics() -> Result<()> {
+        use crate::{full_line, game_puzzles, scanner::MateFinding};
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("marked-game-puzzle.sqlite3"))?;
+        let dataset = db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        let day = learning::day_at(now)?;
+        let fen = "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+        let board = chess::position(fen)?;
+        let proof = chess::mates::prove(&board, Instant::now() + Duration::from_secs(2))?.unwrap();
+        assert_eq!(proof.distance, 2);
+        let solution = proof.routes[0].clone();
+        let tx = db.transaction()?;
+        game_puzzles::publish_mate(&tx, "game", Some(day.parse()?), &MateFinding {
+            ply: 7, position: chess::position_id(&board), fen: fen.into(),
+            played: solution[0].clone(), covered: false, proof,
+        })?;
+        assert!(game_puzzles::prepare_study(&tx, &daily_store::game_puzzle_start(&day)?, &day)?);
+        tx.commit()?;
+
+        prepare(&mut db, now)?;
+        let active = next(&mut db, now)?.unwrap();
+        let study::Activity::FullLine { puzzle: blind, .. } = active.activity else {
+            panic!("Study should issue the game puzzle");
+        };
+        assert!(blind.result.is_none() && blind.solution.is_none());
+        let mark = intent(&db, 1, Action::Mark { activity: current(&db, None, now)?.unwrap().address })?;
+        assert!(matches!(apply_at(&mut db, mark, now)?, Receipt::Marked));
+        let marked = list(&mut db, PageQuery { dataset: dataset.clone(), before: None })?;
+        assert_eq!(marked.len(), 1);
+        assert!(marked[0].current);
+        assert_eq!(marked[0].title, "Game puzzle", "Blind Marked entries keep a neutral title");
+
+        let browse = |db: &mut Connection| -> Result<serde_json::Value> {
+            Ok(serde_json::to_value(game_puzzles::browse(
+                db, serde_json::from_value(json!({"dataset":dataset}))?,
+            )?)?)
+        };
+        let page = browse(&mut db)?;
+        let entry = &page["rows"][0];
+        assert_eq!(entry["puzzle"], blind.puzzle);
+        let mut tactics = game_puzzles::start(&mut db, serde_json::from_value(json!({
+            "dataset":dataset, "puzzle":entry["puzzle"], "revision":entry["revision"],
+            "request":"e087dbcf-3219-4cfa-a729-000000000002", "practice":true,
+        }))?)?;
+        assert!(tactics.result.is_none() && tactics.solution.is_none());
+        for played in solution.into_iter().step_by(2) {
+            tactics = review::move_full_line_at(&mut db, full_line::Move {
+                dataset: dataset.clone(), play: tactics.play, step: tactics.step, played: Some(played),
+            }, review::FullLineSurface::Tactics {
+                first_card: crate::lichess_play::first_card,
+            }, now)?.view;
+        }
+        assert!(matches!(tactics.result.unwrap().rating, learning::Rating::Good));
+        let finished = browse(&mut db)?;
+        assert_eq!(finished["rows"][0]["puzzle"], tactics.puzzle);
+        assert_eq!(finished["rows"][0]["motif"], "Mate in 2");
+        Ok(())
+    }
+
+    enum GameMissBury {
+        BeforeRevision,
+        AfterRevision,
+        CurrentPublication,
+    }
+
+    fn bury_game_miss(scenario: GameMissBury) -> Result<()> {
+        use crate::{full_line::{Branch, PublishedExercise}, game_puzzles};
+        use std::time::{Duration, Instant};
+
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("bury-game-miss.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let day = learning::day_at(now)?;
+        let fen = "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1";
+        let proof = chess::mates::prove(&chess::position(fen)?, Instant::now() + Duration::from_secs(2))?.unwrap();
+        let branch = |index: usize| Branch {
+            moves: proof.routes[index].clone(), endings: Vec::new(), checkmate_finish: true,
+        };
+        let route = chess::Route { fen: fen.into(), moves: proof.routes[0].clone() };
+        let legacy = PublishedExercise::from_source("legacy-game", "bury", "v1".into(), route.clone())?
+            .with_branches(vec![branch(0)])?;
+        let revised = PublishedExercise::from_source("legacy-game", "bury", "v2".into(), route)?
+            .with_branches(vec![branch(0), branch(1)])?;
+        let first = &legacy.route().moves[0];
+        let tx = db.transaction()?;
+        let card = catalog::apply_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+            name: "Legacy game tactic", route: legacy.route(), answers: &legacy.route().moves,
+            source: Some(("bury", 7, first)),
+        })?)?;
+        full_line_store::bind_existing_card(&tx, &legacy, &card)?;
+        game_puzzles::publish(
+            &tx, "bury", 7, Some(day.parse()?), chess::PuzzleTheme::Unclassified,
+            first, fen, vec![branch(0)], false,
+        )?;
+        let (puzzle, version): (String, String) = tx.query_row(
+            "SELECT puzzle,version FROM game_puzzle_collection WHERE (game,ply)=('bury',7)",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(game_puzzles::enroll_issued(&tx, &puzzle, &version)?.as_deref(), Some(card.as_str()));
+        let due = now + 7 * 86_400;
+        tx.execute("INSERT INTO learning VALUES (?1,2,3,?2,?3)", (&card, now, due))?;
+        let tactics_play = 1;
+        let obligation = -tactics_play;
+        let miss = queue_store::GamePuzzleMiss::for_play(tactics_play)?;
+        assert!(queue_store::admit_game_puzzle_miss(&tx, &card, miss, now)?);
+        tx.commit()?;
+        let learning = db::learning_snapshot(&db, &card)?;
+
+        prepare(&mut db, now)?;
+        let active = next(&mut db, now)?.unwrap();
+        let issued = current(&db, None, now)?.unwrap();
+        assert_eq!(issued.card, card);
+        let work = issued.work.unwrap();
+        let issued_marker = |db: &Connection| -> Result<Option<(bool, i64)>> {
+            Ok(db.query_row("SELECT immediate,obligation FROM queue_issued WHERE work=?1",
+                [work], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+        };
+        assert_eq!(issued_marker(&db)?, Some((true, obligation)));
+        assert_eq!(db.query_row("SELECT tactic_charged FROM daily_day WHERE day=?1",
+            [&day], |row| row.get::<_, i64>(0))?, 0);
+
+        let withdraw = |db: &mut Connection| -> Result<()> {
+            let tx = db.transaction()?;
+            catalog::revise_game_fork(&tx, &card, &revised, "Revised legacy game tactic")?;
+            tx.commit()?;
+            Ok(())
+        };
+        let bury = |db: &mut Connection| {
+            let command = intent(db, 1, Action::Bury { activity: issued.address.clone(), day: day.clone() })?;
+            apply_at(db, command, now)
+        };
+        let pending = |db: &Connection| -> Result<Option<(bool, i64, i64)>> {
+            Ok(db.query_row(
+                "SELECT immediate,available_after,obligation FROM queue_pending WHERE card_id=?1", [&card],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).optional()?)
+        };
+        let priority = queue_store::GAME_PUZZLE_MISS_PRIORITY;
+        let receipt = match scenario {
+            GameMissBury::BeforeRevision => {
+                let receipt = bury(&mut db)?;
+                let requeued = pending(&db)?;
+                withdraw(&mut db)?;
+                assert_eq!(pending(&db)?, None, "Revision must fence an already buried game miss");
+                assert_eq!(requeued, Some((true, priority, obligation)));
+                receipt
+            }
+            GameMissBury::AfterRevision => {
+                withdraw(&mut db)?;
+                let saved_lease = issued_marker(&db)?;
+                assert_eq!(next(&mut db, now)?.unwrap().attempt, active.attempt);
+                let receipt = bury(&mut db)?;
+                assert_eq!(pending(&db)?, None, "Bury cannot restore a game miss after its binding changed");
+                assert_eq!(saved_lease, None);
+                receipt
+            }
+            GameMissBury::CurrentPublication => bury(&mut db)?,
+        };
+        assert!(matches!(receipt, Receipt::Buried { .. }));
+        assert_eq!(issued_marker(&db)?, None);
+        assert_eq!(db::learning_snapshot(&db, &card)?, learning);
+        let changes = db.total_changes();
+        assert_eq!(serde_json::to_value(bury(&mut db)?)?, serde_json::to_value(receipt)?);
+        assert_eq!(db.total_changes(), changes);
+        let (tomorrow, next_day) = learning::next_study_day(now)?;
+        if matches!(scenario, GameMissBury::CurrentPublication) {
+            add_tactic(&db, "ordinary", tomorrow - 60)?;
+            prepare(&mut db, tomorrow)?;
+            assert!(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM daily_due q JOIN daily_day d ON (q.day,q.generation)=(d.day,d.due_head)
+                 WHERE d.day=?1 AND q.card_id='ordinary')",
+                [&next_day], |row| row.get::<_, bool>(0),
+            )?);
+            let resumed = next(&mut db, tomorrow)?.unwrap();
+            assert_eq!(
+                study_store::test_attempt_card(&db, resumed.attempt)?, card,
+                "The current game miss returns ahead of ordinary due work",
+            );
+            assert_eq!(db.query_row("SELECT immediate,obligation FROM queue_issued WHERE card_id=?1",
+                [&card], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?)))?, (true, obligation));
+            assert_eq!(db.query_row("SELECT tactic_charged FROM daily_day WHERE day=?1",
+                [&next_day], |row| row.get::<_, i64>(0))?, 0);
+        } else {
+            prepare(&mut db, tomorrow)?;
+            assert!(next(&mut db, tomorrow)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn buried_game_miss_is_fenced_by_later_legacy_revision() -> Result<()> {
+        bury_game_miss(GameMissBury::BeforeRevision)
+    }
+
+    #[test]
+    fn legacy_revision_prevents_bury_from_restoring_a_game_miss() -> Result<()> {
+        bury_game_miss(GameMissBury::AfterRevision)
+    }
+
+    #[test]
+    fn current_game_miss_returns_above_due_work_after_bury_expires() -> Result<()> {
+        bury_game_miss(GameMissBury::CurrentPublication)
+    }
+
     #[test]
     fn bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order() -> Result<()> {
         let files = tempfile::tempdir()?;
@@ -1582,6 +1799,250 @@ mod tests {
             "ordinary"
         );
         assert_eq!(db::learning_snapshot(&db, &key.card)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn removed_game_puzzles_can_finish_tactics_without_study_effects() -> Result<()> {
+        use crate::{full_line, game_puzzles, scanner::MateFinding};
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        for (removed, solved) in [(true, true), (true, false), (false, false)] {
+            let files = tempfile::tempdir()?;
+            let mut db = db::Database::init(&files.path().join("removed-game-puzzle.sqlite3"))?;
+            let dataset = db::dataset(&db)?;
+            let now = chrono::Utc::now().timestamp();
+            let day = learning::day_at(now)?;
+            let fen = "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1";
+            let board = chess::position(fen)?;
+            let proof = chess::mates::prove(&board, Instant::now() + Duration::from_secs(2))?.unwrap();
+            let solved_move = proof.routes[0][0].clone();
+            let tx = db.transaction()?;
+            game_puzzles::publish_mate(&tx, "game", Some(day.parse()?), &MateFinding {
+                ply: 7, position: chess::position_id(&board), fen: fen.into(),
+                played: solved_move.clone(), covered: false, proof,
+            })?;
+            assert!(game_puzzles::prepare_study(&tx, &daily_store::game_puzzle_start(&day)?, &day)?);
+            let version: String = tx.query_row("SELECT version FROM game_puzzle_collection", [], |row| row.get(0))?;
+            tx.commit()?;
+
+            let finish = |db: &mut Connection, play, played, surface| {
+                review::move_full_line_at(db, full_line::Move {
+                    dataset: dataset.clone(), play, step: 0, played,
+                }, surface, now)
+            };
+            prepare(&mut db, now)?;
+            let selected = next(&mut db, now)?.unwrap();
+            let study::Activity::FullLine { puzzle: study_play, .. } = selected.activity else {
+                panic!("Study should issue the game puzzle");
+            };
+            let issued = current(&db, None, now)?.unwrap();
+            if removed {
+                let mark = intent(&db, 1, Action::Mark { activity: issued.address })?;
+                assert!(matches!(apply_at(&mut db, mark, now)?, Receipt::Marked));
+                finish(&mut db, study_play.play, Some(solved_move.clone()), review::FullLineSurface::Study)?;
+                let marked = list(&mut db, PageQuery { dataset: dataset.clone(), before: None })?;
+                let target = marked_target(&db, marked[0].id)?.unwrap();
+                let remove = intent(&db, 2, Action::RemoveTactic { target })?;
+                assert!(matches!(apply_at(&mut db, remove, now)?, Receipt::Removed));
+            } else {
+                let bury = intent(&db, 3, Action::Bury { activity: issued.address, day: day.clone() })?;
+                assert!(matches!(apply_at(&mut db, bury, now)?, Receipt::Buried { .. }));
+            }
+            assert_eq!(queue_store::permanently_held(&db, &issued.card)?, removed);
+            let learning = db::learning_snapshot(&db, &issued.card)?;
+            let tactics = game_puzzles::start(&mut db, serde_json::from_value(json!({
+                "dataset":dataset, "puzzle":study_play.puzzle, "revision":version,
+                "request":"e087dbcf-3219-4cfa-a729-000000000004", "practice":true,
+            }))?)?;
+            let settle = |db: &mut Connection| -> Result<serde_json::Value> {
+                Ok(serde_json::to_value(finish(
+                    db, tactics.play, solved.then(|| solved_move.clone()),
+                    review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card },
+                )?.view)?)
+            };
+            let receipt = settle(&mut db)?;
+            assert_eq!(receipt["result"]["rating"], if solved { "Good" } else { "Again" });
+            assert_eq!(
+                receipt["result"]["game_study"], if removed { "unavailable" } else { "review_queued" },
+                "Permanent removal must block the Study effect of a completed Tactics puzzle",
+            );
+            let writes = db.total_changes();
+            assert_eq!(settle(&mut db)?, receipt);
+            assert_eq!(db.total_changes(), writes);
+            assert_eq!(db.query_row("SELECT count(*) FROM attempts", [], |row| row.get::<_, i64>(0))?, 1);
+
+            let (grades, pending): (i64, i64) = db.query_row(
+                "SELECT (SELECT count(*) FROM game_puzzle_tactics_grade), (SELECT count(*) FROM queue_pending)",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if removed {
+                assert!(receipt["result"]["due_day"].is_null());
+                assert_eq!((grades, pending), (0, 0));
+                assert_eq!(db::learning_snapshot(&db, &issued.card)?, learning);
+            } else {
+                assert!(receipt["result"]["due_day"].is_string());
+                assert_eq!((grades, pending), (1, 1));
+                assert_ne!(db::learning_snapshot(&db, &issued.card)?, learning);
+                assert_eq!(db.query_row(
+                    "SELECT immediate,available_after,obligation FROM queue_pending WHERE card_id=?1",
+                    [&issued.card], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+                )?, (true, queue_store::GAME_PUZZLE_MISS_PRIORITY, -tactics.play));
+            }
+            prepare(&mut db, now)?;
+            assert!(next(&mut db, now)?.is_none(), "The held puzzle is unavailable in current Study");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retained_removed_game_puzzle_keeps_ready_daily_due_and_exact_tactics_receipt() -> Result<()> {
+        use crate::{full_line::{self, Branch, PublishedExercise}, game_puzzles};
+        use serde_json::json;
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("retained-removed-game-puzzle.sqlite3");
+        let mut db = db::Database::predecessor(&path, db::GAME_MATERIAL_VERDICT_SCHEMA)?;
+        let now = chrono::Utc::now().timestamp();
+        let day = learning::day_at(now)?;
+        let oldest = daily_store::game_puzzle_start(&day)?.parse::<chrono::NaiveDate>()?;
+        let game_day = oldest;
+        let fen = "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1";
+        let route = chess::Route { fen: fen.into(), moves: vec!["f7e8".into()] };
+        let branch = Branch { moves: route.moves.clone(), endings: Vec::new(), checkmate_finish: true };
+        let legacy = PublishedExercise::from_source("legacy-game", "held-game", "1".into(), route.clone())?
+            .with_branches(vec![branch.clone()])?;
+        let collection = PublishedExercise::from_source("game-puzzle", "held-game", "1".into(), route)?
+            .with_branches(vec![branch])?;
+        let tx = db.transaction()?;
+        let card = catalog::apply_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+            name: "Retained game tactic", route: legacy.route(), answers: &legacy.route().moves,
+            source: Some(("held-game", 7, "f7e8")),
+        })?)?;
+        full_line_store::bind_existing_card(&tx, &legacy, &card)?;
+        full_line_store::publish(&tx, &collection)?;
+        tx.execute(
+            "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate)
+             VALUES ('held-game',7,?1,?2,?3,1,'Mate in 1',1)",
+            (collection.key(), collection.version(), game_day.to_string()),
+        )?;
+        tx.execute("INSERT INTO learning VALUES (?1,2,3,?2,?3)", (&card, now - 600, now - 300))?;
+        catalog::publish_game_puzzle_day(&tx, &card, game_day.pred_opt())?;
+        tx.commit()?;
+        add_tactic(&db, "ordinary", now - 200)?;
+
+        let target = metadata(&db, &card)?.unwrap().target;
+        study_marks::mark(&db, &target.card, &target.version)?;
+        let dataset = db::dataset(&db)?;
+        let marked = list(&mut db, PageQuery { dataset: dataset.clone(), before: None })?;
+        let target = marked_target(&db, marked[0].id)?.unwrap();
+        let remove = intent(&db, 1, Action::RemoveTactic { target })?;
+        assert!(matches!(apply_at(&mut db, remove, now)?, Receipt::Removed));
+        drop(db);
+        db::Database::migrate_games(&path)?;
+        let mut db = db::Database::init(&path)?;
+        assert!(queue_store::permanently_held(&db, &card)?);
+        prepare(&mut db, now)?;
+        assert_eq!(daily_store::order::head(&db, &day)?.unwrap().card, "ordinary");
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM daily_due q JOIN daily_day d ON (d.day,d.due_head)=(q.day,q.generation)
+             WHERE d.day=?1 AND q.card_id='ordinary')",
+            [&day], |row| row.get::<_, bool>(0),
+        )?);
+        let read_projection = |db: &Connection| -> Result<String> {
+            Ok(db.query_row(
+                "SELECT json_array(
+                    (SELECT count(*) FROM game_puzzle_study), p.game_recency_exempt,
+                    g.played_day,p.game_played_day,d.due_head,d.due_coverage,c.coverage,s.head,s.revision,
+                    (SELECT count(*) FROM game_puzzle_tactics_grade),
+                    (SELECT count(*) FROM queue_pending),(SELECT count(*) FROM queue_issued),
+                    (SELECT count(*) FROM attempts))
+                 FROM prepared_queue p JOIN game_puzzle_day g ON g.card=p.card_id
+                 CROSS JOIN daily_day d CROSS JOIN daily_clock c CROSS JOIN study_order_state s
+                 WHERE p.card_id=?1 AND d.day=?2",
+                (&card, &day), |row| row.get(0),
+            )?)
+        };
+        assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_study", [], |row| row.get::<_, i64>(0))?, 0);
+        let projection = read_projection(&db)?;
+        let learning = db::learning_snapshot(&db, &card)?;
+
+        let tactics = game_puzzles::start(&mut db, serde_json::from_value(json!({
+            "dataset":dataset, "puzzle":collection.key(), "revision":collection.version(),
+            "request":"e087dbcf-3219-4cfa-a729-000000000005", "practice":true,
+        }))?)?;
+        let settle = |db: &mut Connection| -> Result<serde_json::Value> {
+            Ok(serde_json::to_value(review::move_full_line_at(db, full_line::Move {
+                dataset: dataset.clone(), play: tactics.play, step: 0, played: Some("f7e8".into()),
+            }, review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card }, now)?.view)?)
+        };
+        let receipt = settle(&mut db)?;
+        assert_eq!(receipt["result"]["rating"], "Good");
+        assert_eq!(receipt["result"]["game_study"], "unavailable");
+        assert!(receipt["solution"].is_object());
+        assert_eq!(read_projection(&db)?, projection, "Unavailable Tactics settlement must preserve ready Daily Due");
+        assert_eq!(db::learning_snapshot(&db, &card)?, learning);
+        let writes = db.total_changes();
+        assert_eq!(settle(&mut db)?, receipt);
+        assert_eq!(db.total_changes(), writes);
+
+        let ready_due = prepared_due_basis(&db, &day)?;
+        let tx = db.transaction()?;
+        assert!(game_puzzles::prepare_study(&tx, &oldest.to_string(), &day)?);
+        tx.commit()?;
+        assert!(db.query_row("SELECT game_recency_exempt FROM prepared_queue WHERE card_id=?1",
+            [&card], |row| row.get::<_, bool>(0))?);
+        assert_eq!(prepared_due_basis(&db, &day)?, ready_due,
+            "Catalog intake for a permanently held card must keep ready Due");
+        let corrected = game_day.succ_opt().unwrap();
+        catalog::publish_game_puzzle_day(&db, &card, Some(corrected))?;
+        assert_eq!(db.query_row("SELECT game_played_day FROM prepared_queue WHERE card_id=?1",
+            [&card], |row| row.get::<_, String>(0))?, corrected.to_string());
+        assert_eq!(prepared_due_basis(&db, &day)?, ready_due,
+            "Date publication for a permanently held card must keep ready Due");
+        let selected = next(&mut db, now)?.unwrap();
+        assert_eq!(study_store::test_attempt_card(&db, selected.attempt)?, "ordinary");
+        Ok(())
+    }
+
+    #[test]
+    fn game_puzzle_date_correction_fences_due_on_the_bury_expiry_day() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("bury-game-date.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let day = learning::day_at(now)?;
+        let played_day = day.parse::<chrono::NaiveDate>()?;
+        add_tactic(&db, "game", now - 300)?;
+        add_tactic(&db, "ordinary", now - 200)?;
+        db.execute("UPDATE cards SET source_game_id='past-game',source_ply=0 WHERE id='game'", [])?;
+        catalog::publish_game_puzzle_day(&db, "game", Some(played_day))?;
+        prepare(&mut db, now)?;
+        let selected = next(&mut db, now)?.unwrap();
+        assert_eq!(study_store::test_attempt_card(&db, selected.attempt)?, "game");
+        let issued = current(&db, None, now)?.unwrap();
+        let bury = intent(&db, 1, Action::Bury { activity: issued.address, day: day.clone() })?;
+        assert!(matches!(apply_at(&mut db, bury, now)?, Receipt::Buried { .. }));
+
+        prepare(&mut db, now)?;
+        let ready_due = prepared_due_basis(&db, &day)?;
+        assert!(ready_due.0.is_some());
+        catalog::publish_game_puzzle_day(&db, "game", played_day.pred_opt())?;
+        assert_eq!(prepared_due_basis(&db, &day)?, ready_due,
+            "Date publication while buried must keep ready Due");
+
+        let (tomorrow, next_day) = learning::next_study_day(now)?;
+        prepare(&mut db, tomorrow)?;
+        let ready_due = prepared_due_basis(&db, &next_day)?;
+        assert!(ready_due.0.is_some());
+        assert_eq!(db.query_row("SELECT tactic_hold_until FROM prepared_queue WHERE card_id='game'",
+            [], |row| row.get::<_, String>(0))?, next_day);
+        catalog::publish_game_puzzle_day(&db, "game", Some(played_day))?;
+        let changed = prepared_due_basis(&db, &next_day)?;
+        assert_eq!(changed.0, None);
+        assert_eq!(changed.1, None);
+        assert!(changed.2 > ready_due.2);
+        assert!(changed.3 > ready_due.3);
         Ok(())
     }
 

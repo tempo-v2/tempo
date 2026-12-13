@@ -401,7 +401,7 @@ pub(crate) fn game_puzzle_archive_status(
             ArchiveScanPhase::Failed => "failed",
             ArchiveScanPhase::Scanning => "scanning",
             ArchiveScanPhase::Scanned => {
-                if db::Database::version(&snapshot)? >= db::SCHEMA
+                if db::Database::version(&snapshot)? >= db::GAME_MATERIAL_VERDICT_SCHEMA
                     && crate::capture_publication::simplest::archive_shared_pending(&snapshot)?
                 {
                     "qualifying"

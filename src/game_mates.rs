@@ -313,7 +313,7 @@ pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -
 pub(crate) fn has_material_mate(
     db: &Connection, game: &str, ply: usize, fen: &str, played: &str,
 ) -> Result<bool> {
-    if crate::db::Database::version(db)? < crate::db::SCHEMA {
+    if crate::db::Database::version(db)? < crate::db::GAME_MATERIAL_VERDICT_SCHEMA {
         return Ok(false);
     }
     Ok(db.query_row(

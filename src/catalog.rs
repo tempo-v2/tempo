@@ -2383,6 +2383,25 @@ fn apply_tactic_intake(
     Ok(plan.id.clone())
 }
 
+/// The existing verified tactic identity for one game decision.
+pub(crate) fn game_study_candidate(db: &Connection, game: &str, ply: i64) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT id FROM tactics WHERE game_id=?1 AND game_ply=?2",
+        (game, ply), |row| row.get(0),
+    ).optional()?)
+}
+
+/// Current collection authority for one tactic's rebuildable Queue projection.
+pub(crate) fn game_study_due_exempt(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM game_puzzle_study s JOIN lichess_cards b ON b.card=s.card
+             WHERE s.card=?1 AND s.publication_current=1 AND (s.bound_puzzle,s.bound_version)=(b.puzzle,b.version)
+         )",
+        [card], |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn publish_game_puzzle_day(
     db: &Connection,
     card: &str,
@@ -3376,7 +3395,7 @@ pub(crate) fn material_verdict_revision(
     game: &str,
     ply: usize,
 ) -> anyhow::Result<i64> {
-    if crate::db::Database::version(db)? < crate::db::SCHEMA {
+    if crate::db::Database::version(db)? < crate::db::GAME_MATERIAL_VERDICT_SCHEMA {
         return Ok(0);
     }
     Ok(db.query_row(

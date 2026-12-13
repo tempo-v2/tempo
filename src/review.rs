@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{Connection, TransactionBehavior::Immediate};
+use rusqlite::{Connection, Transaction, TransactionBehavior::Immediate};
 
 pub use crate::daily_store::Preparing;
 
@@ -51,6 +51,15 @@ pub fn move_full_line(
     input: full_line::Move,
     surface: FullLineSurface,
 ) -> Result<full_line::MoveReply> {
+    move_full_line_at(db, input, surface, Utc::now().timestamp())
+}
+
+pub(crate) fn move_full_line_at(
+    db: &mut Connection,
+    input: full_line::Move,
+    surface: FullLineSurface,
+    now: i64,
+) -> Result<full_line::MoveReply> {
     let tx = db.transaction_with_behavior(Immediate)?;
     full_line_store::check_dataset(&tx, &input.dataset)?;
     full_line_store::check_surface(
@@ -87,14 +96,20 @@ pub fn move_full_line(
         issued.ply,
         &action,
     )?;
-    let mut reviewed = None;
     let result = if let Some(rating) = step.rating {
         let mut outcome = crate::study::FullLineOutcome {
             rating,
             repeat: RepeatDisposition::None,
             due_day: None,
+            game_study: None,
         };
-        if issued.mode != "practice" {
+        if issued.mode == "practice" {
+            if matches!(surface, FullLineSurface::Tactics { .. })
+                && full_line_store::game_study_intent(&tx, input.play)?
+            {
+                settle_game_puzzle(&tx, input.play, &issued, rating, now, &mut outcome)?;
+            }
+        } else {
             let first = issued.mode == "first";
             let (card, attempt) = if first {
                 let FullLineSurface::Tactics { first_card } = surface else {
@@ -105,26 +120,76 @@ pub fn move_full_line(
                 let attempt = issued.review.ok_or(Conflict::Attempt)?;
                 (full_line_store::reviewed_card(&tx, attempt)?, attempt)
             };
-            let now = Utc::now().timestamp();
             let first_due = if first && matches!(rating, Rating::Good) {
                 Some(learning::first_pack_due(now, learning::draw_pack_days())?)
             } else {
                 None
             };
-            (outcome.repeat, outcome.due_day) =
-                record_rating(&tx, &card, attempt, None, rating, now, first_due)?;
-            if matches!(surface, FullLineSurface::Study) {
+            let study = matches!(surface, FullLineSurface::Study);
+            // Complete the issued board and its receipt even when a card has
+            // since been withdrawn or rebound to a different publication.
+            if !study || (crate::catalog::study_available(&tx, &card)?
+                && full_line_store::card_binding_matches(&tx, &card, &issued.puzzle, &issued.version)?)
+            {
+                (outcome.repeat, outcome.due_day) =
+                    record_rating(&tx, &card, attempt, None, rating, now, first_due)?;
+            }
+            if study {
                 finish_attempt(&tx, attempt, now)?;
             }
-            reviewed = Some(attempt);
         }
         Some(outcome)
     } else {
         None
     };
-    let view = full_line_store::commit_move(&tx, &input, &encoded, step, result, reviewed)?;
+    let view = full_line_store::commit_move(&tx, &input, &encoded, step, result)?;
     tx.commit()?;
     Ok(full_line::MoveReply { view, before_fen })
+}
+
+fn settle_game_puzzle(
+    tx: &Transaction<'_>,
+    play: i64,
+    issued: &full_line_store::Play,
+    rating: Rating,
+    now: i64,
+    outcome: &mut crate::study::FullLineOutcome,
+) -> Result<()> {
+    use crate::study::GamePuzzleStudyEffect;
+    // Catalog resolves the exact target before Queue can check its hold.
+    tx.execute_batch("SAVEPOINT game_puzzle_enrollment")?;
+    let card = match crate::game_puzzles::enroll_issued(tx, &issued.puzzle, &issued.version)? {
+        Some(card) if !queue_store::permanently_held(tx, &card)? => card,
+        _ => {
+            tx.execute_batch("ROLLBACK TO game_puzzle_enrollment; RELEASE game_puzzle_enrollment")?;
+            outcome.game_study = Some(GamePuzzleStudyEffect::Unavailable);
+            return Ok(());
+        }
+    };
+    tx.execute_batch("RELEASE game_puzzle_enrollment")?;
+    let day = learning::day_at(now)?;
+    let first_grade = crate::game_puzzles::record_tactics_grade(tx, &card, &day, play)?;
+    let missed = matches!(rating, Rating::Again);
+    if !first_grade && !missed {
+        outcome.game_study = Some(GamePuzzleStudyEffect::AlreadyCounted);
+        return Ok(());
+    }
+
+    if first_grade {
+        let (_, due_at) = save_rating(tx, &card, rating, now, None)?;
+        outcome.due_day = Some(learning::day_at(due_at)?);
+    }
+    outcome.game_study = Some(if missed {
+        let miss = queue_store::GamePuzzleMiss::for_play(play)?;
+        if queue_store::admit_game_puzzle_miss(tx, &card, miss, now)? {
+            GamePuzzleStudyEffect::ReviewQueued
+        } else {
+            GamePuzzleStudyEffect::Unavailable
+        }
+    } else {
+        GamePuzzleStudyEffect::Scheduled
+    });
+    Ok(())
 }
 
 /// The application coordinates Learning and Queue; neither owner calls Study.
@@ -181,7 +246,7 @@ fn apply_rating(
     first_due: Option<(i64, String)>,
     _write_budget: Option<u64>,
 ) -> Result<(queue_store::RepeatOutcome, Option<String>)> {
-    let day = save_rating(db, card, rating, now, first_due)?;
+    let (day, _) = save_rating(db, card, rating, now, first_due)?;
     let repeat = if matches!(rating, Rating::Again) {
         match opening_work {
             Some(work) => queue_store::admit_opening_repeat(db, card, attempt, work, now)?,
@@ -206,7 +271,7 @@ fn save_rating(
     rating: Rating,
     now: i64,
     first_due: Option<(i64, String)>,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, i64)> {
     let prior = db::prior_review(db, card)?;
     let first_review = prior.is_none();
     anyhow::ensure!(
@@ -218,11 +283,12 @@ fn save_rating(
         schedule.due_at = due;
         day
     });
+    let due_at = schedule.due_at;
     db::save_review(db, card, now, schedule)?;
     if first_review {
         daily_store::refresh_parent(db, card, now)?;
     }
-    Ok(day)
+    Ok((day, due_at))
 }
 
 fn finish_attempt(db: &Connection, attempt: i64, now: i64) -> Result<()> {
@@ -605,6 +671,8 @@ mod tests {
         assert_eq!(first.view.step, 2);
         assert_eq!(first.view.last_move.as_deref(), Some("g2g3"));
         assert!(first.view.result.is_none() && first.view.solution.is_none());
+        assert!(db.query_row("SELECT result IS NULL FROM attempts WHERE id=?1",
+            [review.attempt], |row| row.get::<_, bool>(0))?);
         assert_eq!(
             db.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_, i64>(0))?,
             0
@@ -622,6 +690,11 @@ mod tests {
             Rating::Good
         ));
         assert_eq!(final_move.view.payoff, Some(true));
+        assert_eq!(
+            db.query_row("SELECT result FROM attempts WHERE id=?1", [review.attempt],
+                |row| row.get::<_, String>(0))?,
+            serde_json::to_string(&final_move.view)?,
+        );
         assert_eq!(
             final_move.view.solution.as_ref().unwrap().moves,
             ["d8h4", "g2g3", "h4d4"]
@@ -643,7 +716,8 @@ mod tests {
             AuthAction::Read {
                 table_name: "tactics" | "fork_findings" | "games" | "position_notes",
                 ..
-            } => Authorization::Deny,
+            }
+            | AuthAction::Read { table_name: "lichess_plays", column_name: "game_study" } => Authorization::Deny,
             _ => Authorization::Allow,
         }));
     }
@@ -3171,6 +3245,7 @@ mod tests {
         let mut db = if fixture == ItalianFixture::Schema73 {
             let predecessor = db::Database::predecessor(&path, 73)?;
             db::Database::add_opening_focus_fixture(&predecessor)?;
+            db::Database::add_game_study_queue_fixture(&predecessor)?;
             predecessor
         } else {
             db::Database::init(&path)?
@@ -3404,6 +3479,7 @@ mod tests {
                 let reply = act(&mut db, &view, action.clone())?;
                 if fixture == ItalianFixture::Schema73 && role == "scheduled" && movement == "c2c3" {
                     db::Database::remove_opening_focus_fixture(&db)?;
+                    db::Database::remove_game_study_queue_fixture(&db)?;
                     db.execute("UPDATE study_order_state SET basis=revision", [])?;
                     drop(db);
                     db::Database::migrate_games(&path)?;
