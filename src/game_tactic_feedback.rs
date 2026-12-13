@@ -138,6 +138,22 @@ fn insert(
     Ok(())
 }
 
+/// Preserve the predecessor capture comparison at the new immutable exercise address.
+pub(crate) fn bind_saved_capture_feedback(
+    tx: &rusqlite::Transaction<'_>, card: &str, exercise: &crate::full_line::PublishedExercise,
+) -> Result<()> {
+    let answers = exercise.branches().iter().map(|branch| branch.moves[0].clone()).collect::<Vec<_>>();
+    let predecessor = crate::card_revision::capture_feedback_version(&answers)?;
+    tx.execute(
+        "INSERT INTO game_tactic_feedback(card,fen,best,version,played,depth,scores,targets,arrows)
+         SELECT card,fen,best,?5,played,depth,scores,targets,arrows FROM game_tactic_feedback
+         WHERE card=?1 AND fen=?2 AND best=?3 AND version=?4
+         ON CONFLICT(card,fen,best,version) DO NOTHING",
+        params![card, exercise.route().fen, exercise.route().moves[0], predecessor, exercise.version()],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn read(
     db: &Connection,
     card: &str,

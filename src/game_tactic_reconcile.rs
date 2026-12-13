@@ -283,6 +283,7 @@ fn legacy_capture(
     )?
     .with_branches(branches)?;
     full_line_store::bind_existing_card(tx, &exercise, card)?;
+    crate::game_tactic_feedback::bind_saved_capture_feedback(tx, card, &exercise)?;
     Ok(Some(exercise))
 }
 

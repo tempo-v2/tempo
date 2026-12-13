@@ -5017,21 +5017,26 @@ mod tests {
                 now,
             )?
             .unwrap();
-            assert!(matches!(
-                view.activity,
-                crate::study::Activity::SingleAnswer { result: None, .. }
-            ));
-            assert!(study_store::settled_tactic_root(&db, view.attempt)?.is_none());
-            let answer = || AnswerIntentV1 {
-                attempt: view.attempt,
-                dataset: view.dataset.clone(),
-                action: AnswerAction::Play(movement.into()),
+            let crate::study::Activity::FullLine { puzzle, .. } = view.activity else {
+                anyhow::bail!("Newly issued game exercise should use the published branches");
             };
-            let accepted = serde_json::to_value(review::answer(&mut db, answer())?)?;
-            assert_eq!(accepted["rating"], rating);
-            assert_eq!(accepted["answers"], json!([best, alternate]));
+            assert!(puzzle.result.is_none() && puzzle.solution.is_none());
+            assert!(study_store::settled_tactic_root(&db, view.attempt)?.is_none());
+            let exercise = crate::full_line_store::game_exercise_for_card(
+                &db, &study_store::test_attempt_card(&db, view.attempt)?,
+            )?.context("Shared published exercise")?;
+            let answers = exercise.branches().iter().map(|branch| branch.moves[0].as_str()).collect::<Vec<_>>();
+            assert_eq!(answers, [best, alternate]);
+            let answer = || crate::full_line::Move {
+                play: puzzle.play,
+                dataset: view.dataset.clone(),
+                step: 0,
+                played: Some(movement.into()),
+            };
+            let accepted = serde_json::to_value(review::move_full_line(&mut db, answer(), review::FullLineSurface::Study)?)?;
+            assert_eq!(accepted["result"]["rating"], rating);
             let display = if rating == "Good" { movement } else { best };
-            assert_eq!(accepted["display_move"], display);
+            assert_eq!(accepted["solution"]["moves"][0], display);
             let miss = study_store::settled_tactic_root(&db, view.attempt)?;
             if rating == "Again" {
                 let miss = miss.unwrap();
@@ -5051,7 +5056,7 @@ mod tests {
             }
             let writes = db.total_changes();
             assert_eq!(
-                serde_json::to_value(review::answer(&mut db, answer())?)?,
+                serde_json::to_value(review::move_full_line(&mut db, answer(), review::FullLineSurface::Study)?)?,
                 accepted
             );
             assert_eq!(db.total_changes(), writes);
