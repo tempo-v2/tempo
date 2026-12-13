@@ -323,14 +323,22 @@ inclusive local calendar dates as saved on the source game. An undated game
 appears only when no date bounds are set. These filters belong to the current
 view and work independently of Scheduled Study.
 
-Catalog records the first-move piece with the occurrence and exact version
-during its existing atomic publication. Schema 97 adds the projection and
-backfills at most 128 occurrence addresses in memory at a time, under the
-stopped migration lock. It reads only the associated immutable routes
-(one root per occurrence) and changes only the new field and its indexes.
-An unreadable published root rolls back the migration. Neither a newer
-version nor an archive rescan is needed to recover metadata for a saved
-publication.
+Catalog records the first-move piece and authoritative theme with the
+occurrence and exact version during its existing atomic publication. Chess
+defines the accepted motif vocabulary. A reused, qualified full-line recipe
+without theme evidence remains playable as Unclassified. Display titles have
+no bearing on filter membership or publication.
+
+Schema 97 writes the new piece and verified motif projections and preserves
+the original legacy labels, practice identities and immutable versions. The
+stopped migration walks at most 128 occurrence addresses in memory at a time.
+It reads only their exact published versions. The published mate family uses
+the canonical route length. Material recovery uses a Chess proof matching
+the canonical route, with up to 10 ms per material puzzle and 20 seconds
+total for the optional proofs. Missing, ambiguous and timed-out proofs yield
+Unclassified. An unreadable published root rolls back the migration. The
+schema change requires no Games archive rescan, provider, engine, or Study
+reads.
 
 `GET /api/tactics/game-puzzles` checks the dataset and accepts optional
 `filter` (found or missed), `motif` (exact value), `piece` (chess role),
