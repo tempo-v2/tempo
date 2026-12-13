@@ -96,10 +96,26 @@ WHEN old.card<>new.card OR old.publication_current<>new.publication_current BEGI
         WHERE card_id IN(old.card,new.card);
 END;
 CREATE TRIGGER invalidate_game_study_due AFTER UPDATE OF game_recency_exempt ON prepared_queue
-WHEN new.game_recency_exempt<>old.game_recency_exempt AND new.active=1 AND new.due_at IS NOT NULL BEGIN
+WHEN new.game_recency_exempt<>old.game_recency_exempt AND new.active=1 AND new.due_at IS NOT NULL
+ AND (new.tactic_hold_until IS NULL OR new.tactic_hold_until<=(SELECT current_day FROM daily_clock)) BEGIN
     UPDATE daily_clock SET coverage=coverage+1 WHERE singleton=1;
     UPDATE daily_day SET due_head=NULL,due_coverage=NULL
       WHERE day=(SELECT current_day FROM daily_clock) AND due_head IS NOT NULL;
+END;
+
+-- A corrected date affects the current prepared order only while the card can issue.
+DROP TRIGGER study_order_game_puzzle_day;
+CREATE TRIGGER study_order_game_puzzle_day
+AFTER UPDATE OF game_played_day,tactic_source ON prepared_queue
+WHEN new.active=1 AND (old.tactic_source='games' OR new.tactic_source='games')
+ AND (old.game_played_day IS NOT new.game_played_day OR old.tactic_source IS NOT new.tactic_source)
+ AND (new.tactic_hold_until IS NULL OR new.tactic_hold_until<=(SELECT current_day FROM daily_clock))
+BEGIN
+    UPDATE study_order_state SET revision=revision+1
+      WHERE singleton=1 AND (basis=revision OR captured_revision=revision);
+    UPDATE daily_clock SET coverage=coverage+1 WHERE singleton=1 AND new.due_at IS NOT NULL;
+    UPDATE daily_day SET due_head=NULL,due_coverage=NULL
+      WHERE day=(SELECT current_day FROM daily_clock) AND due_head IS NOT NULL AND new.due_at IS NOT NULL;
 END;
 
 -- A superseded collection attempt cannot become a pending review of a
