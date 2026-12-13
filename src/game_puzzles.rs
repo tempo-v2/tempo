@@ -308,7 +308,46 @@ mod tests {
         )?;
         tx.commit()?;
 
+        // SQLite authorizes the nullable review FK at prepare time. Prove the
+        // actual practice insert jumps over that read with a NULL review.
+        let attempt_root: i64 = db.query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name='attempts'",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut explain =
+            db.prepare(&format!("EXPLAIN {}", full_line_store::START_PRACTICE_SQL))?;
+        let instructions = explain
+            .query_map(("example", "version"), |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let read = instructions
+            .iter()
+            .find(|(_, opcode, _, page)| opcode == "OpenRead" && *page == attempt_root)
+            .unwrap();
+        let guard = instructions
+            .iter()
+            .rev()
+            .find(|(pc, opcode, _, jump)| *pc < read.0 && opcode == "IsNull" && *jump > read.0)
+            .unwrap();
+        assert!(
+            instructions
+                .iter()
+                .any(|(_, opcode, _, target)| opcode == "Null" && *target == guard.2)
+        );
+        drop(explain);
+
         let deny = |ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name: "attempts",
+                column_name: "id",
+            } => Authorization::Allow,
             AuthAction::Read {
                 table_name:
                     "games" | "cards" | "learning" | "attempts" | "prepared_queue" | "jobs"

@@ -429,12 +429,15 @@ pub fn start_published(
     }
 }
 
+pub(crate) const START_PRACTICE_SQL: &str =
+    "INSERT INTO lichess_plays(puzzle,version,mode) VALUES (?1,?2,'practice')";
+
 /// Issue an addressed, already-published exercise without enrollment.
 pub(crate) fn start_practice(
     db: &Transaction<'_>, request: &str, puzzle: &str, version: &str, revision: &str,
 ) -> Result<FullLineView> {
     db.execute(
-        "INSERT INTO lichess_plays(puzzle,version,mode) VALUES (?1,?2,'practice')",
+        START_PRACTICE_SQL,
         params![puzzle, version],
     )?;
     save_start(db, request, puzzle, true, revision, db.last_insert_rowid())
