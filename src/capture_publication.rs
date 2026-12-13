@@ -1309,7 +1309,7 @@ fn fork_lesson(
 }
 
 /// Exact opponent mate proof vetoes a material answer even if its engine score is favorable.
-fn allows_short_mate(board: &Chess, answer: &str, deadline: Instant) -> Result<bool> {
+pub(crate) fn allows_short_mate(board: &Chess, answer: &str, deadline: Instant) -> Result<bool> {
     let after = board.clone().play(chess::parse_move(board, answer)?)?;
     chess::mates::has_short_mate(&after, deadline).map_err(|_| Unavailable.into())
 }
