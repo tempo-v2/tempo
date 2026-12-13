@@ -1987,6 +1987,95 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_intake_recovers_a_live_alias_when_the_new_canonical_version_is_unlisted() -> Result<()> {
+        use crate::study::{GamePuzzleStudyEffect, Next};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("alias-rebind.sqlite3");
+        let mut db = crate::Database::init(&path)?;
+        let dataset = crate::db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        let day = crate::learning::day_at(now)?;
+        let first = crate::daily_store::game_puzzle_start(&day)?;
+        let recent = day.parse::<chrono::NaiveDate>()?.pred_opt().unwrap();
+        let proof = chess::mates::prove(&chess::position(MATE_FEN)?, Instant::now() + Duration::from_secs(2))?.unwrap();
+        assert!(proof.routes.len() > 1);
+        let movement = &proof.routes[0][0];
+        let exercise = |key, version: &str, count| PublishedExercise::from_source(
+            "exercise", key, version.to_owned(), Route { fen: MATE_FEN.into(), moves: proof.routes[0].clone() },
+        )?.with_branches(proof.routes.iter().take(count).map(|moves| Branch {
+            moves: moves.clone(), endings: vec![], checkmate_finish: true,
+        }).collect());
+        let alias = exercise("alias", "a1", 1)?;
+        let canonical = exercise("canonical", "v1", 1)?;
+        let revised = exercise("canonical", "v2", 2)?;
+        let tx = db.transaction()?;
+        let original_card = crate::catalog::apply_tactic(&tx, &crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+            name: "Shared game lesson", route: canonical.route(), answers: &canonical.route().moves,
+            source: Some(("earlier", 7, movement)),
+        })?)?;
+        full_line_store::bind_existing_card(&tx, &canonical, &original_card)?;
+        full_line_store::publish(&tx, &alias)?;
+        link_exercise(&tx, "earlier", 7, Some(recent), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &alias, false)?;
+        assert!(prepare_study(&tx, &first, &day)?);
+        link_exercise(&tx, "later", 7, Some(recent), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &canonical, false)?;
+        assert!(prepare_study(&tx, &first, &day)?);
+        assert!(!prepare_study(&tx, &first, &day)?);
+        tx.commit()?;
+
+        let finish = |db: &mut Connection, id, played| -> Result<_> {
+            let play = start(db, Start {
+                dataset: dataset.clone(), puzzle: canonical.key().to_owned(), revision: canonical.version().to_owned(),
+                request: format!("00000000-0000-0000-0000-{id:012}"), practice: true,
+            })?;
+            let result = crate::review::move_full_line_at(db, crate::full_line::Move {
+                dataset: dataset.clone(), play: play.play, step: 0, played,
+            }, crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card }, now)?;
+            Ok(result.view.result.unwrap().game_study.unwrap())
+        };
+        assert!(matches!(finish(&mut db, 1, Some(movement.clone()))?, GamePuzzleStudyEffect::Scheduled));
+        assert!(matches!(finish(&mut db, 2, None)?, GamePuzzleStudyEffect::ReviewQueued));
+        let schedule = crate::db::learning_snapshot(&db, &original_card)?;
+        let pending = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT count(*) FROM queue_pending WHERE card_id=?1 AND immediate=1", [&original_card], |r| r.get(0))?)
+        };
+        assert_eq!(pending(&db)?, 1);
+
+        let mut worker = crate::Database::open(&path)?;
+        worker.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "game_puzzle_collection", .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let tx = worker.transaction()?;
+        crate::catalog::revise_game_fork(&tx, &original_card, &revised, "Independent revision")?;
+        tx.commit()?;
+        assert_eq!(pending(&db)?, 0);
+        assert!(exact_study_publication(&db, canonical.key(), canonical.version())?.is_some());
+        assert!(exact_study_publication(&db, revised.key(), revised.version())?.is_none());
+
+        let tx = worker.transaction()?;
+        assert!(prepare_study(&tx, &first, &day)?, "The rebind must run after the seed and intake are exhausted");
+        assert!(!prepare_study(&tx, &first, &day)?, "The exact rebind is consumed once");
+        tx.commit()?;
+        let recovered = study_binding(&db, alias.key())?.expect("The live alias must reenter Study automatically");
+        assert!(recovered.owned && recovered.current);
+        assert_ne!(recovered.card, original_card);
+        assert_eq!(crate::db::learning_snapshot(&db, &original_card)?, schedule);
+        assert_eq!(pending(&db)?, 0);
+        assert!(crate::db::learning_snapshot(&db, &recovered.card)?.is_none());
+
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let next = crate::review::next_at(&mut db, Next { dataset: Some(dataset), after: None }, now)?.unwrap();
+        assert_eq!(crate::study_store::test_attempt_card(&db, next.attempt)?, recovered.card);
+        let crate::study::Activity::FullLine { puzzle, .. } = next.activity else {
+            panic!("Study must issue the still-published alias's full verified exercise");
+        };
+        assert_eq!(puzzle.puzzle, alias.key());
+        assert_eq!(full_line_store::load(&db, puzzle.play)?.version, alias.version());
+        Ok(())
+    }
+
+    #[test]
     fn game_intake_offers_recent_puzzles_after_regular_work_and_captures() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut db = crate::Database::init(&directory.path().join("intake.sqlite3"))?;
