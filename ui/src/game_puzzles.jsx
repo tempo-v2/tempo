@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { commandAttempt, readViewWithRetry, visibleRead } from "./api.js";
-import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard } from "./puzzle_play.jsx";
+import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
 import { nextPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
 
 const scope = "game-puzzles";
@@ -10,6 +10,7 @@ const filters = [["all", "All"], ["found", "Found"], ["missed", "Missed"]];
 const phases = {
   scanning: "Scanning your game archive…",
   qualifying: "Verifying tactics from your games…",
+  pausing: "Pausing after the current game…",
   paused: "Archive qualification paused",
   complete: "Archive qualification complete",
   failed: "Archive qualification needs a retry",
@@ -89,7 +90,7 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
 
   const active = status?.phase === "scanning" || status?.phase === "qualifying";
   const action = active ? "Pause archive qualification" :
-    status?.phase === "paused" ? "Resume archive qualification" :
+    ["paused", "pausing"].includes(status?.phase) ? "Resume archive qualification" :
     status?.phase === "failed" ? "Retry archive qualification" : null;
   return <div className="controls">
     <span role="status">{status ? phases[status.phase] : "Archive status unavailable"}</span>
@@ -107,6 +108,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
   const [play, setPlay] = useState(null);
   const [startState, setStartState] = useState(null);
   const [recovering, setRecovering] = useState(true);
+  const [moveRecovery, setMoveRecovery] = useState(0);
   const running = useRef(false);
   const viewIdentity = JSON.stringify([dataset, filter, pages.at(-1)]);
   const visible = snapshot?.identity === viewIdentity ? snapshot : null;
@@ -120,6 +122,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
   function leave() {
     try { sessionStorage.removeItem(storageKey); } catch { /* Storage may be unavailable. */ }
     setPlay(null);
+    setMoveRecovery(value => value + 1);
   }
 
   useEffect(() => {
@@ -179,6 +182,25 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
   }
 
   useEffect(() => visibleRead(async signal => {
+    const first = [scope, dataset, "move"];
+    const page = { first, last: [...first, []] };
+    let issue;
+    try {
+      const complete = await recoverPuzzleActions(scope, {
+        dataset, page, signal,
+        onFailure: error => { issue ??= error; },
+      });
+      if (signal.aborted) return;
+      if (issue) throw issue;
+      if (!complete) {
+        setMoveRecovery(value => value + 1);
+      }
+    } catch (error) {
+      if (!signal.aborted) setStartState({ issue: error.message, recoverMoves: true });
+    }
+  }), [dataset, moveRecovery]);
+
+  useEffect(() => visibleRead(async signal => {
     try {
       const first = [scope, dataset, "start"];
       const pending = await nextPuzzleCommand(scope, undefined, dataset, undefined, { first, last: [...first, []] });
@@ -232,6 +254,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
     <ArchiveStatus dataset={dataset} onDatasetChanged={onDatasetChanged} />
     <div className="controls" aria-label="Filter game puzzles">
       {filters.map(([value, label]) => <button key={value} aria-pressed={filter === value} onClick={() => {
+        setNextEntry(false);
         setFilter(value);
         setPages([null]);
       }}>{label}</button>)}
@@ -240,6 +263,10 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
     {startState?.issue && <p role="alert">{startState.issue} {startState.command &&
       <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}
       {startState.recover && <button onClick={onDatasetChanged}>Retry recovery</button>}
+      {startState.recoverMoves && <button onClick={() => {
+        setStartState(null);
+        setMoveRecovery(value => value + 1);
+      }}>Retry saved moves</button>}
     </p>}
     {!visible && <p role="status">Loading game puzzles…</p>}
     {visible?.error && <p role="alert">{visible.error} <button onClick={() => setListRetry(value => value + 1)}>Retry</button></p>}
@@ -253,9 +280,15 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
         </li>)}
       </ul>
       {(pages.length > 1 || visible.page.next) && <div className="controls">
-        <button disabled={pages.length === 1} onClick={() => setPages(prior => prior.slice(0, -1))}>Previous page</button>
+        <button disabled={pages.length === 1} onClick={() => {
+          setNextEntry(false);
+          setPages(prior => prior.slice(0, -1));
+        }}>Previous page</button>
         <span>Page {pages.length}</span>
-        <button disabled={!visible.page.next} onClick={() => setPages(prior => [...prior, visible.page.next])}>Next page</button>
+        <button disabled={!visible.page.next} onClick={() => {
+          setNextEntry(false);
+          setPages(prior => [...prior, visible.page.next]);
+        }}>Next page</button>
       </div>}
     </>}
   </section>;

@@ -451,7 +451,13 @@ fn detector_turn(
         }
         return Ok(true);
     }
-    let produce = || db.tactic_plan(&game, detector, version, deadline);
+    let produce = || {
+        if job_store::collection_op(&job.operation) {
+            db.collection_tactic_plan(&game, detector, version, deadline)
+        } else {
+            db.tactic_plan(&game, detector, version, deadline)
+        }
+    };
     let file = if paced_writer {
         staging.paced_output_until(writer, id, Kind::Detector, &game, deadline, produce)?
     } else {
@@ -1652,6 +1658,50 @@ mod tests {
         crate::game_payload_store::stage_fixture(db, "mates", Kind::Detector, &bytes)?;
         game_pipeline::seal_detector(db, job, game_id, "mates")?;
         Ok(batch)
+    }
+
+    #[test]
+    fn collection_mate_seal_and_apply_need_no_material_audit_or_study() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("collection-mate.sqlite3");
+        let mut db = crate::Database::init(&path)?;
+        let initial = sealed_maintenance_batch(&mut db)?;
+        db.execute(
+            "UPDATE jobs SET operation='collection_mate_all',archive_scan_child=1,
+                cursor=?2 WHERE id=?1",
+            (initial.job, serde_json::to_string(&ArchiveCheckpoint::from_legacy(
+                crate::games::archive_end(&db)?, String::new(),
+            ))?),
+        )?;
+        let mut guarded = crate::Database::open(&path)?;
+        guarded.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "game_mate_audit" | "tactics" | "cards" |
+                "learning" | "attempts" | "prepared_queue", .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let deadline = Instant::now() + GAME_TURN;
+        assert!(game_pipeline::prepare_tactics(&guarded, &initial.game, Detector::Mate,
+            initial.version, deadline).is_err(), "The ordinary producer would read retained audit state");
+        let bytes = game_pipeline::prepare_collection_tactics(&guarded, &initial.game, Detector::Mate,
+            initial.version, deadline)?;
+        assert!(!bytes.is_empty());
+        let job = job_store::claim(&mut guarded, None, true, true)?.unwrap();
+        assert_eq!(job.id, initial.job);
+        let batch = game_pipeline::DetectorBatch {
+            findings: serde_json::Deserializer::from_slice(&bytes).into_iter()
+                .collect::<std::result::Result<_, _>>()?,
+            cursor: Some("new checkpoint".into()),
+            ..initial
+        };
+        let tx = guarded.transaction()?;
+        game_pipeline::apply_detector_in(&tx, &batch, &game_pipeline::MaterialAudits::new())?;
+        tx.commit()?;
+        assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_collection", [], |row| row.get::<_, i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings", [], |row| row.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM tactics", [], |row| row.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT cursor FROM jobs WHERE id=?1", [job.id], |row| row.get::<_, String>(0))?, "new checkpoint");
+        Ok(())
     }
 
     #[test]

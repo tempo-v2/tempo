@@ -25,6 +25,7 @@ pub(crate) fn record(
     finding: &SimpleFinding,
     archive: bool,
 ) -> Result<usize> {
+    ensure!((1..COLLECTION_SLOT).contains(&revision), "Invalid simple detector revision");
     Ok(tx.execute(
         "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,archive)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
@@ -34,14 +35,17 @@ pub(crate) fn record(
     )?)
 }
 
-// A distinct qualification policy over the same sealed candidates and root protocol.
-const COLLECTION_REVISION: i64 = 2;
+// Reserved storage slot for collection work. Its detector version and policy
+// are independent of this slot and of ordinary Games/Study detector revisions.
+const COLLECTION_SLOT: i64 = i64::MAX;
+const COLLECTION_POLICY: &str = "collection-material-v1";
 
-pub(crate) fn record_collection(tx: &Transaction<'_>, game: &str, finding: &SimpleFinding) -> Result<usize> {
+pub(crate) fn record_collection(tx: &Transaction<'_>, detector_revision: i64, game: &str, finding: &SimpleFinding) -> Result<usize> {
     let existing: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND ply=?2)
-             OR EXISTS(SELECT 1 FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=2)",
-        params![game, finding.ply], |row| row.get(0),
+             OR EXISTS(SELECT 1 FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=?3)
+             OR EXISTS(SELECT 1 FROM game_mate_findings WHERE game_id=?1 AND ply=?2)",
+        params![game, finding.ply, COLLECTION_SLOT], |row| row.get(0),
     )?;
     if existing {
         return Ok(0);
@@ -53,17 +57,17 @@ pub(crate) fn record_collection(tx: &Transaction<'_>, game: &str, finding: &Simp
         return Ok(1);
     }
     let shared: Option<(i64, bool)> = tx.query_row(
-        "SELECT id,review_saved FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=1",
-        params![game, finding.ply], |row| Ok((row.get(0)?, row.get(1)?)),
+        "SELECT id,review_saved FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=?3",
+        params![game, finding.ply, detector_revision], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     match shared {
         Some((id, true)) => reuse_shared_frame(tx, id, true),
         Some((id, false)) => Ok(tx.execute("INSERT OR IGNORE INTO game_puzzle_reuse_pending(work) VALUES (?1)", [id])?),
         None => Ok(tx.execute(
-            "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,archive,review_saved)
-             VALUES (?1,?2,2,?3,?4,?5,?6,?7,1,1) ON CONFLICT(game_id,ply,revision) DO NOTHING",
+            "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,archive,review_saved,collection_detector_revision)
+             VALUES (?1,?2,?8,?3,?4,?5,?6,?7,1,1,?9) ON CONFLICT(game_id,ply,revision) DO NOTHING",
             params![game, finding.ply, finding.position, finding.played, finding.fen,
-                serde_json::to_string(finding)?, serde_json::to_string(&finding.legal)?],
+                serde_json::to_string(finding)?, serde_json::to_string(&finding.legal)?, COLLECTION_SLOT, detector_revision],
         )?),
     }
 }
@@ -71,12 +75,12 @@ pub(crate) fn record_collection(tx: &Transaction<'_>, game: &str, finding: &Simp
 fn reuse_shared_frame(tx: &Transaction<'_>, id: i64, archive: bool) -> Result<usize> {
     Ok(tx.execute(
         "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
-             archive,review_saved,scores,engine,cursor)
-         SELECT game_id,ply,2,position_id,played,fen,candidates,legal,?2,1,scores,engine,json_array_length(legal)
-         FROM simple_game_tactic_work WHERE id=?1 AND revision=1 AND engine IS NOT NULL
+             archive,review_saved,scores,engine,cursor,collection_detector_revision)
+         SELECT game_id,ply,?3,position_id,played,fen,candidates,legal,?2,1,scores,engine,json_array_length(legal),revision
+         FROM simple_game_tactic_work WHERE id=?1 AND collection_detector_revision IS NULL AND engine IS NOT NULL
              AND json_array_length(scores)=json_array_length(legal)
          ON CONFLICT(game_id,ply,revision) DO NOTHING",
-        params![id, archive],
+        params![id, archive, COLLECTION_SLOT],
     )?)
 }
 
@@ -90,6 +94,7 @@ struct Candidates {
 struct Occurrence {
     work: Work,
     revision: i64,
+    collection: bool,
     played: String,
     position: String,
     candidates: String,
@@ -105,15 +110,23 @@ struct Occurrence {
 
 fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
     let dataset = db::dataset(db)?;
+    let collection_revision = if db::Database::version(db)? >= db::GAME_PUZZLE_COLLECTION_SCHEMA {
+        "collection_detector_revision"
+    } else {
+        "NULL"
+    };
     let found = db
         .query_row(
-            "SELECT game_id,ply,revision,position_id,played,fen,candidates,legal,scores,engine,
-                cursor,generation,outcome,archive,review_saved FROM simple_game_tactic_work WHERE id=?1",
+            &format!("SELECT game_id,ply,revision,position_id,played,fen,candidates,legal,scores,engine,
+                cursor,generation,outcome,archive,review_saved,{collection_revision}
+                FROM simple_game_tactic_work WHERE id=?1"),
             [id],
             |r| {
                 let game: String = r.get(0)?;
                 let ply: usize = r.get(1)?;
-                let revision: i64 = r.get(2)?;
+                let collection_revision: Option<i64> = r.get(15)?;
+                let revision = collection_revision.unwrap_or(r.get::<_, i64>(2)?);
+                let collection = collection_revision.is_some();
                 let position: String = r.get(3)?;
                 let played: String = r.get(4)?;
                 let fen: String = r.get(5)?;
@@ -121,7 +134,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
                 let generation = r.get(11)?;
                 let token = chess::id(&[
                     &dataset,
-                    "simple-material-v1",
+                    if collection { COLLECTION_POLICY } else { "simple-material-v1" },
                     &game,
                     &ply.to_string(),
                     &revision.to_string(),
@@ -143,6 +156,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
                         depth: DEPTH,
                     },
                     revision,
+                    collection,
                     played,
                     position,
                     r.get(6)?,
@@ -163,6 +177,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
             |(
                 work,
                 revision,
+                collection,
                 played,
                 position,
                 candidates,
@@ -178,6 +193,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
                 Ok(Occurrence {
                     work,
                     revision,
+                    collection,
                     played,
                     position,
                     candidates,
@@ -246,7 +262,7 @@ fn next_id(db: &Connection, now: i64, reviewed_first: bool) -> Result<Option<i64
                 let head = if reviewed && archive && archive_paused {
                     db.query_row(
                         "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_unpaused_archive
-                         WHERE outcome IS NULL AND review_saved=1 AND archive=1 AND revision<>2 AND retry_at<=?1
+                         WHERE outcome IS NULL AND review_saved=1 AND archive=1 AND collection_detector_revision IS NULL AND retry_at<=?1
                          ORDER BY retry_at,id LIMIT 1",
                         [now], |row| row.get(0),
                     ).optional()?
@@ -268,8 +284,8 @@ pub(super) fn owns_review(db: &Connection, game: &str, ply: usize) -> Result<boo
     }
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work
-            WHERE game_id=?1 AND ply=?2 AND revision<>2 AND review_saved=1)",
-        params![game, ply],
+            WHERE game_id=?1 AND ply=?2 AND revision<>?3 AND review_saved=1)",
+        params![game, ply, COLLECTION_SLOT],
         |row| row.get(0),
     )?)
 }
@@ -280,8 +296,8 @@ pub(super) fn owns_publication(db: &Connection, game: &str, ply: usize) -> Resul
     }
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work
-            WHERE game_id=?1 AND ply=?2 AND revision<>2 AND outcome IS NOT NULL)",
-        params![game, ply],
+            WHERE game_id=?1 AND ply=?2 AND revision<>?3 AND outcome IS NOT NULL)",
+        params![game, ply, COLLECTION_SLOT],
         |row| row.get(0),
     )?)
 }
@@ -655,7 +671,7 @@ pub(crate) fn prepare(
     };
     let lines = tactic_qualification::validated_roots(&board, &chess::legal(&board), DEPTH, &frame)
         .map_err(super::InvalidEvidence)?;
-    let collection = found.revision == COLLECTION_REVISION;
+    let collection = found.collection;
     let mate = game_mates::scored_mate(&board, lines)
         || (!collection && (game_mates::has_accepted_mate(db, &work.game, work.ply)?
             || super::retained_learner_mate(db, &work.game, work.ply, &work.fen, &found.played, &board)?))
@@ -1126,8 +1142,8 @@ mod tests {
                 ply: 0, position: chess::position_id(&board), fen: fen.into(), played: played.into(),
                 legal: legal.clone(), captures: vec!["a1a5".into()], forks: vec![], lines: vec![],
             };
-            assert_eq!(record_collection(&tx, name, &finding)?, 1);
-            assert_eq!(record_collection(&tx, name, &finding)?, 0);
+            assert_eq!(record_collection(&tx, 1, name, &finding)?, 1);
+            assert_eq!(record_collection(&tx, 1, name, &finding)?, 0);
             tx.commit()?;
             let mut completed = false;
             for index in 0..=legal.len() {

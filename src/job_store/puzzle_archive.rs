@@ -96,18 +96,22 @@ pub(crate) fn puzzle_archive_status(
 }
 
 fn state(db: &Connection) -> Result<PuzzleArchiveStatus> {
-    let (paused, revision, mate, material): (bool, i64, Option<String>, Option<String>) = db.query_row(
-        "SELECT c.paused,c.revision,m.status,s.status FROM game_puzzle_archive c
-         LEFT JOIN jobs m ON m.id=c.mate_job LEFT JOIN jobs s ON s.id=c.material_job WHERE c.singleton=1",
-        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    let (paused, revision, mate, material, draining): (bool, i64, Option<String>, Option<String>, bool) = db.query_row(
+        "SELECT c.paused,c.revision,m.status,s.status,
+                coalesce(m.status='running' OR (m.status='queued' AND m.game_payload_id IS NOT NULL),0) OR
+                coalesce(s.status='running' OR (s.status='queued' AND s.game_payload_id IS NOT NULL),0)
+         FROM game_puzzle_archive c LEFT JOIN jobs m ON m.id=c.mate_job
+         LEFT JOIN jobs s ON s.id=c.material_job WHERE c.singleton=1",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     )?;
     let phase = match (paused, mate.as_deref(), material.as_deref()) {
+        (true, _, _) if draining => "pausing",
         (true, _, _) => "paused",
         (_, Some("failed"), _) | (_, _, Some("failed")) => "failed",
         (_, Some("done"), Some("done")) => {
             let pending: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_collection_archive_pending
-                 WHERE revision=2 AND archive=1 AND outcome IS NULL) OR EXISTS(SELECT 1 FROM game_puzzle_reuse_pending)", [], |row| row.get(0),
+                 WHERE collection_detector_revision IS NOT NULL AND archive=1 AND outcome IS NULL) OR EXISTS(SELECT 1 FROM game_puzzle_reuse_pending)", [], |row| row.get(0),
             )?;
             if pending { "qualifying" } else { "complete" }
         }

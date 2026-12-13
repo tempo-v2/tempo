@@ -1887,7 +1887,7 @@ pub(crate) fn game_material_recipe(
          WHERE t.game_id=?1 AND t.game_ply=?2 AND c.fen=?3 AND c.played_move=?4
            AND t.retired=0 AND c.quarantined=0 AND c.kind='tactic'
            AND NOT EXISTS(SELECT 1 FROM game_mate_findings m WHERE m.game_id=?1 AND m.ply=?2)
-           AND (l.card IS NULL OR v.branches IS NOT NULL)",
+           AND ((l.card IS NULL AND t.game_discovery=0) OR v.branches IS NOT NULL)",
         params![game, ply, fen, played], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
     let Some((motif, answers, branches)) = saved else { return Ok(None) };
@@ -1896,7 +1896,12 @@ pub(crate) fn game_material_recipe(
         return Ok(None);
     }
     let branches = if let Some(branches) = branches {
-        serde_json::from_str(&branches)?
+        let branches: Vec<crate::full_line::Branch> = serde_json::from_str(&branches)?;
+        let roots = branches.iter().filter_map(|branch| branch.moves.first()).collect::<std::collections::BTreeSet<_>>();
+        if roots != answers.iter().collect() {
+            return Ok(None);
+        }
+        branches
     } else {
         answers.into_iter().map(|movement| crate::full_line::Branch {
             moves: vec![movement], endings: Vec::new(), checkmate_finish: false,

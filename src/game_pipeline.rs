@@ -89,7 +89,6 @@ fn collect_tactics(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     ensure!(Instant::now() < deadline, "Games turn timed out.");
-    let (mainline, learner) = games::book_game(db, game)?;
     // The v1 mate format can settle a retained material audit. The
     // application supplies only the addressed audit facts to its intake.
     let audit = if detector == Detector::Mate {
@@ -97,6 +96,22 @@ fn collect_tactics(
     } else {
         Default::default()
     };
+    collect_proofs(db, game, scan, audit, deadline)
+}
+
+pub(crate) fn prepare_collection_tactics(
+    db: &Connection, game: &str, detector: Detector, version: i64, deadline: Instant,
+) -> Result<Vec<u8>> {
+    ensure!(matches!(detector, Detector::Mate | Detector::Simple), "Unsupported collection detector");
+    collect_proofs(db, game, scanner::tactic_program(detector, version)?, Default::default(), deadline)
+}
+
+fn collect_proofs(
+    db: &Connection, game: &str, scan: TacticProgram,
+    audit: std::collections::BTreeMap<usize, bool>, deadline: Instant,
+) -> Result<Vec<u8>> {
+    ensure!(Instant::now() < deadline, "Games turn timed out.");
+    let (mainline, learner) = games::book_game(db, game)?;
     let decisions = scanner::decisions(&mainline, learner)?;
     let mut bytes = Vec::new();
     scan(&decisions, deadline, &mut |mut finding| {
@@ -364,7 +379,7 @@ pub(crate) fn apply_detector_in(
             }
             Observation::Simple(finding) => {
                 if collection_only {
-                    found += capture_publication::simplest::record_collection(tx, &batch.game, finding)?;
+                    found += capture_publication::simplest::record_collection(tx, batch.version, &batch.game, finding)?;
                 } else {
                     found += capture_publication::simplest::record(tx, batch.version, &batch.game, finding, checkpoint.archive)?;
                 }

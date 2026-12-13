@@ -95,6 +95,12 @@ impl JobReads {
         game_pipeline::prepare_tactics(&self.0, game, detector, version, deadline)
     }
 
+    pub(super) fn collection_tactic_plan(
+        &self, game: &str, detector: Detector, version: i64, deadline: Instant,
+    ) -> Result<Vec<u8>> {
+        game_pipeline::prepare_collection_tactics(&self.0, game, detector, version, deadline)
+    }
+
     pub fn prepare_material_audits(
         &self,
         batch: &game_pipeline::DetectorBatch,

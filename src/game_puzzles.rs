@@ -265,6 +265,17 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    async fn response<S>(mut routes: S, request: Request<Body>) -> Result<axum::response::Response>
+    where
+        S: ServiceExt<
+                Request<Body>,
+                Response = axum::response::Response,
+                Error = std::convert::Infallible,
+            >,
+    {
+        Ok(routes.call(request).await?)
+    }
+
     const MATE_FEN: &str = "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1";
 
     #[tokio::test]
@@ -341,7 +352,7 @@ mod tests {
         ));
         let routes = crate::router(root.path(), 0, app);
         let send = |url: String, body: Option<Value>| {
-            let mut routes = routes.clone();
+            let routes = routes.clone();
             async move {
                 let request = Request::builder().uri(url).header("host", "127.0.0.1:0");
                 let request = match body {
@@ -351,7 +362,7 @@ mod tests {
                         .body(Body::from(body.to_string()))?,
                     None => request.body(Body::empty())?,
                 };
-                let reply = routes.call(request).await?;
+                let reply = response(routes, request).await?;
                 let status = reply.status();
                 let bytes = axum::body::to_bytes(reply.into_body(), 16_384).await?;
                 assert_eq!(

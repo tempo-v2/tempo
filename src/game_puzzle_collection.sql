@@ -24,12 +24,19 @@ CREATE TABLE game_puzzle_archive (
 INSERT INTO game_puzzle_archive(singleton,through_ordinal)
     SELECT 1,coalesce(max(ordinal),0) FROM games;
 
+-- The reserved storage slot keeps predecessor occurrence keys intact.
+-- The collection column is the authority for purpose and the actual detector revision.
+ALTER TABLE simple_game_tactic_work ADD COLUMN collection_detector_revision INTEGER
+    CHECK((revision=9223372036854775807 AND collection_detector_revision IS NOT NULL
+           AND collection_detector_revision BETWEEN 1 AND 9223372036854775806)
+          OR (revision<>9223372036854775807 AND collection_detector_revision IS NULL));
+
 CREATE INDEX simple_collection_archive_pending ON simple_game_tactic_work(id)
-    WHERE revision=2 AND archive=1 AND outcome IS NULL;
+    WHERE collection_detector_revision IS NOT NULL AND archive=1 AND outcome IS NULL;
 
 CREATE INDEX simple_tactic_study_unpaused_archive
     ON simple_game_tactic_work(retry_at,id)
-    WHERE outcome IS NULL AND review_saved=1 AND archive=1 AND revision<>2;
+    WHERE outcome IS NULL AND review_saved=1 AND archive=1 AND collection_detector_revision IS NULL;
 
 CREATE TABLE game_puzzle_reuse_pending (
     work INTEGER PRIMARY KEY REFERENCES simple_game_tactic_work(id)
