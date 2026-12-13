@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 pub struct Play {
     pub puzzle: String,
     pub(crate) version: String,
-    pub(crate) game_study: bool,
     pub mode: String,
     pub review: Option<i64>,
     pub ply: usize,
@@ -27,7 +26,7 @@ pub struct Play {
 pub fn load(db: &Connection, id: i64) -> Result<Play> {
     let row = db
         .query_row(
-            "SELECT p.puzzle,p.version,p.mode,p.review,p.ply,p.result,v.fen,v.moves,p.final_move,v.branches,p.branch,p.game_study
+            "SELECT p.puzzle,p.version,p.mode,p.review,p.ply,p.result,v.fen,v.moves,p.final_move,v.branches,p.branch
         FROM lichess_plays p JOIN lichess_versions v USING(puzzle,version) WHERE p.id=?1",
             [id],
             |r| {
@@ -43,7 +42,6 @@ pub fn load(db: &Connection, id: i64) -> Result<Play> {
                     r.get(8)?,
                     r.get::<_, Option<String>>(9)?,
                     r.get::<_, Option<String>>(10)?,
-                    r.get(11)?,
                 ))
             },
         )
@@ -67,7 +65,6 @@ pub fn load(db: &Connection, id: i64) -> Result<Play> {
     Ok(Play {
         puzzle: row.0,
         version: row.1,
-        game_study: row.11,
         mode: row.2,
         review: row.3,
         ply: row.4,
@@ -153,6 +150,14 @@ pub fn check_surface(db: &Connection, id: i64, surface: Surface) -> Result<()> {
         Conflict::Attempt
     );
     Ok(())
+}
+
+/// The saved scheduling intent belongs to completion of this Tactics play.
+pub(crate) fn game_study_intent(db: &Connection, play: i64) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT game_study FROM lichess_plays WHERE id=?1 AND mode='practice'",
+        [play], |row| row.get(0),
+    )?)
 }
 
 pub fn check_dataset(db: &Connection, dataset: &str) -> Result<()> {

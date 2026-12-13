@@ -103,9 +103,13 @@ pub(crate) fn move_full_line_at(
             due_day: None,
             game_study: None,
         };
-        if issued.game_study {
-            settle_game_puzzle(&tx, input.play, &issued, rating, now, &mut outcome)?;
-        } else if issued.mode != "practice" {
+        if issued.mode == "practice" {
+            if matches!(surface, FullLineSurface::Tactics { .. })
+                && full_line_store::game_study_intent(&tx, input.play)?
+            {
+                settle_game_puzzle(&tx, input.play, &issued, rating, now, &mut outcome)?;
+            }
+        } else {
             let first = issued.mode == "first";
             let (card, attempt) = if first {
                 let FullLineSurface::Tactics { first_card } = surface else {
@@ -660,6 +664,8 @@ mod tests {
         assert_eq!(first.view.step, 2);
         assert_eq!(first.view.last_move.as_deref(), Some("g2g3"));
         assert!(first.view.result.is_none() && first.view.solution.is_none());
+        assert!(db.query_row("SELECT result IS NULL FROM attempts WHERE id=?1",
+            [review.attempt], |row| row.get::<_, bool>(0))?);
         assert_eq!(
             db.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_, i64>(0))?,
             0
@@ -677,6 +683,11 @@ mod tests {
             Rating::Good
         ));
         assert_eq!(final_move.view.payoff, Some(true));
+        assert_eq!(
+            db.query_row("SELECT result FROM attempts WHERE id=?1", [review.attempt],
+                |row| row.get::<_, String>(0))?,
+            serde_json::to_string(&final_move.view)?,
+        );
         assert_eq!(
             final_move.view.solution.as_ref().unwrap().moves,
             ["d8h4", "g2g3", "h4d4"]
@@ -698,7 +709,8 @@ mod tests {
             AuthAction::Read {
                 table_name: "tactics" | "fork_findings" | "games" | "position_notes",
                 ..
-            } => Authorization::Deny,
+            }
+            | AuthAction::Read { table_name: "lichess_plays", column_name: "game_study" } => Authorization::Deny,
             _ => Authorization::Allow,
         }));
     }
