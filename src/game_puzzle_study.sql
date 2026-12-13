@@ -11,8 +11,36 @@ CREATE TABLE game_puzzle_study (
     needs_rebind INTEGER NOT NULL DEFAULT 0 CHECK(needs_rebind IN (0,1) AND needs_rebind+publication_current<=1)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX game_puzzle_study_rebind ON game_puzzle_study(puzzle) WHERE needs_rebind=1;
-CREATE INDEX game_puzzle_collection_study_day
-    ON game_puzzle_collection(puzzle,version,played_day DESC,game,ply);
+
+-- Catalog projects only the facts needed to schedule a shared exercise. The
+-- stopped migration initializes retained rows. Later writes update one address.
+CREATE TABLE game_puzzle_study_occurrences (
+    game TEXT NOT NULL,
+    ply INTEGER NOT NULL,
+    puzzle TEXT NOT NULL,
+    version TEXT NOT NULL,
+    played_day TEXT NOT NULL,
+    PRIMARY KEY(game,ply)
+) STRICT, WITHOUT ROWID;
+INSERT INTO game_puzzle_study_occurrences
+    SELECT game,ply,puzzle,version,played_day FROM game_puzzle_collection;
+CREATE INDEX game_puzzle_study_occurrence_version
+    ON game_puzzle_study_occurrences(puzzle,version,played_day DESC,game,ply);
+CREATE INDEX game_puzzle_study_occurrence_day
+    ON game_puzzle_study_occurrences(played_day,game,ply);
+
+CREATE TRIGGER game_puzzle_study_occurrence_insert AFTER INSERT ON game_puzzle_collection BEGIN
+    INSERT INTO game_puzzle_study_occurrences VALUES(new.game,new.ply,new.puzzle,new.version,new.played_day);
+END;
+CREATE TRIGGER game_puzzle_study_occurrence_update
+AFTER UPDATE OF puzzle,version,played_day ON game_puzzle_collection
+WHEN (old.puzzle,old.version,old.played_day) IS NOT (new.puzzle,new.version,new.played_day) BEGIN
+    UPDATE game_puzzle_study_occurrences SET puzzle=new.puzzle,version=new.version,played_day=new.played_day
+        WHERE (game,ply)=(old.game,old.ply);
+END;
+CREATE TRIGGER game_puzzle_study_occurrence_delete AFTER DELETE ON game_puzzle_collection BEGIN
+    DELETE FROM game_puzzle_study_occurrences WHERE (game,ply)=(old.game,old.ply);
+END;
 
 -- Several saved occurrences can teach the same published exercise. Catalog
 -- reconciles this coalesced marker when addressed occurrences change.

@@ -175,7 +175,7 @@ fn refresh_study_publication(
 
 fn drop_unlisted_study_candidate(tx: &Transaction<'_>, puzzle: &str) -> Result<()> {
     let listed: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE puzzle=?1)",
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_study_occurrences WHERE puzzle=?1)",
         [puzzle], |row| row.get(0),
     )?;
     if !listed {
@@ -318,7 +318,7 @@ pub(crate) fn link_exercise(
         }
         tx.execute(
             "INSERT INTO game_puzzle_study_intake
-             SELECT puzzle,played_day FROM game_puzzle_collection WHERE (puzzle,version)=(?1,?2)
+             SELECT puzzle,played_day FROM game_puzzle_study_occurrences WHERE (puzzle,version)=(?1,?2)
              ORDER BY played_day DESC,game,ply LIMIT 1
              ON CONFLICT(puzzle) DO UPDATE SET played_day=excluded.played_day
              WHERE played_day IS NOT excluded.played_day",
@@ -611,7 +611,7 @@ struct StudyPublication {
 
 fn exact_study_publication(db: &Connection, puzzle: &str, version: &str) -> Result<Option<StudyPublication>> {
     Ok(db.query_row(
-        "SELECT game,ply,played_day,version FROM game_puzzle_collection WHERE (puzzle,version)=(?1,?2)
+        "SELECT game,ply,played_day,version FROM game_puzzle_study_occurrences WHERE (puzzle,version)=(?1,?2)
          ORDER BY played_day DESC,game,ply LIMIT 1",
         (puzzle, version),
         |row| Ok(StudyPublication {
@@ -637,12 +637,12 @@ fn study_publication(
         }
     }
     let first: Option<String> = db.query_row(
-        "SELECT version FROM game_puzzle_collection WHERE puzzle=?1 ORDER BY version LIMIT 1",
+        "SELECT version FROM game_puzzle_study_occurrences WHERE puzzle=?1 ORDER BY version LIMIT 1",
         [puzzle], |row| row.get(0),
     ).optional()?;
     let Some(version) = first else { return Ok(None) };
     if issued.is_some_and(|issued| issued != version) || db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE puzzle=?1 AND version>?2)",
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_study_occurrences WHERE puzzle=?1 AND version>?2)",
         (puzzle, &version), |row| row.get::<_, bool>(0),
     )? {
         return Ok(None);
@@ -787,7 +787,7 @@ pub(crate) fn prepare_study(
     }
     let predecessors: Vec<(String, String, String, i64)> = tx.prepare(
         "SELECT puzzle,played_day,game,ply
-         FROM game_puzzle_collection INDEXED BY game_puzzle_collection_day
+         FROM game_puzzle_study_occurrences INDEXED BY game_puzzle_study_occurrence_day
          WHERE (played_day,game,ply)>(?1,?2,?3) AND played_day<=?4
          ORDER BY played_day,game,ply LIMIT 4",
     )?.query_map((&played,&game,ply,day), |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?
