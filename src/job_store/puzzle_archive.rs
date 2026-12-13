@@ -311,6 +311,51 @@ mod tests {
     }
 
     #[test]
+    fn failed_unattached_complete_proposal_is_reclaimed_before_ordinary_admission() -> Result<()> {
+        use crate::game_payload_store::Kind;
+        let dir = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&dir.path().join("unattached.sqlite3"))?;
+        let tx = db.transaction()?;
+        seed_puzzle_collection(&tx)?;
+        tx.commit()?;
+        let job = claim(&mut db, None, true, true)?.unwrap();
+        let bytes = b"completed detector proposal";
+        game_payload_store::reserve_output(
+            &db,
+            job.id,
+            "complete",
+            "game",
+            Kind::Detector,
+            bytes.len(),
+        )?;
+        game_payload_store::append(&mut db, "complete", 0, bytes)?;
+        {
+            // The predecessor failure settlement leaves a completed but
+            // unattached proposal charged. Roll back the controlled probe.
+            let tx = db.transaction()?;
+            tx.execute("UPDATE jobs SET status='failed' WHERE id=?1", [job.id])?;
+            assert!(matches!(
+                game_payload_store::reclaim(&tx, &[], 0)?,
+                game_payload_store::Reclaim::Idle
+            ));
+            assert!(game_payload_store::output_held(&tx, job.id)?);
+        }
+        let tx = db.transaction()?;
+        fail_turn(
+            &tx,
+            &FailedTurn {
+                job_id: job.id,
+                message: "failure before sealing".into(),
+            },
+        )?;
+        tx.commit()?;
+        assert!(crate::uploads::reclaim_payload(&mut db, &[], 0)?);
+        assert!(!game_payload_store::output_held(&db, job.id)?);
+        assert!(game_payload_store::output_available(&db, "detector")?);
+        Ok(())
+    }
+
+    #[test]
     fn recent_lane_retry_preserves_the_saved_cursor_and_archive_pause() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("recent.sqlite3");
