@@ -26,10 +26,11 @@ CREATE TABLE game_puzzle_study_seed (
 ) STRICT;
 INSERT INTO game_puzzle_study_seed VALUES(1,'','',-1);
 
+-- Terminal Tactics acceptance records its retained play in the same transaction.
 CREATE TABLE game_puzzle_tactics_grade (
     puzzle TEXT NOT NULL,
     study_day TEXT NOT NULL,
-    play INTEGER NOT NULL UNIQUE REFERENCES lichess_plays(id),
+    play INTEGER NOT NULL UNIQUE CHECK(play>0),
     PRIMARY KEY(puzzle,study_day)
 ) STRICT, WITHOUT ROWID;
 
