@@ -5,12 +5,16 @@ CREATE TABLE game_puzzle_study (
     publication_version TEXT NOT NULL,
     bound_puzzle TEXT NOT NULL,
     bound_version TEXT NOT NULL,
+    alias_puzzle TEXT,
+    alias_version TEXT,
     owned INTEGER NOT NULL CHECK(owned IN (0,1)),
     withdrawn INTEGER NOT NULL DEFAULT 0 CHECK(withdrawn IN (0,1) AND withdrawn<=owned),
     publication_current INTEGER NOT NULL DEFAULT 1 CHECK(publication_current IN (0,1)),
-    needs_rebind INTEGER NOT NULL DEFAULT 0 CHECK(needs_rebind IN (0,1) AND needs_rebind+publication_current<=1)
+    needs_rebind INTEGER NOT NULL DEFAULT 0 CHECK(needs_rebind IN (0,1) AND needs_rebind+publication_current<=1),
+    CHECK((alias_puzzle IS NULL)=(alias_version IS NULL) AND (alias_puzzle IS NULL OR alias_puzzle<>puzzle))
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX game_puzzle_study_rebind ON game_puzzle_study(puzzle) WHERE needs_rebind=1;
+CREATE UNIQUE INDEX game_puzzle_study_alias ON game_puzzle_study(alias_puzzle,alias_version) WHERE alias_puzzle IS NOT NULL;
 
 -- Catalog projects only the facts needed to schedule a shared exercise. The
 -- stopped migration initializes retained rows. Later writes update one address.

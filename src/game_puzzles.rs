@@ -150,39 +150,52 @@ pub(crate) fn withdraw_material(tx: &Transaction<'_>, game: &str, ply: usize) ->
 /// last occurrence fences its unissued work while keeping issued boards readable.
 fn refresh_study_publication(
     tx: &Transaction<'_>, puzzle: &str, version: &str,
-) -> Result<()> {
-    let binding: Option<(String, String, String, bool, bool)> = tx.query_row(
-        "SELECT card,bound_puzzle,bound_version,owned,publication_current FROM game_puzzle_study
-         WHERE puzzle=?1 AND publication_version=?2 AND (publication_current=1 OR needs_rebind=1)",
-        (puzzle, version), |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+) -> Result<bool> {
+    let binding = tx.query_row(
+        "SELECT puzzle,publication_version,card,bound_puzzle,bound_version,owned,publication_current,alias_puzzle,alias_version
+         FROM game_puzzle_study
+         WHERE ((puzzle,publication_version)=(?1,?2) OR (alias_puzzle IS NOT NULL AND (alias_puzzle,alias_version)=(?1,?2)))
+           AND (publication_current=1 OR needs_rebind=1)
+         ORDER BY puzzle=?1 DESC LIMIT 1",
+        (puzzle, version), |row| Ok((
+            row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, bool>(5)?,
+            row.get::<_, bool>(6)?, row.get::<_, Option<String>>(7)?.zip(row.get::<_, Option<String>>(8)?),
+        )),
     ).optional()?;
-    let Some((card, bound_puzzle, bound_version, owned, current)) = binding else { return Ok(()) };
-    if let Some(publication) = exact_study_publication(tx, puzzle, version)? {
+    let Some((puzzle, version, card, bound_puzzle, bound_version, owned, current, alias)) = binding else {
+        return Ok(false);
+    };
+    if let Some(day) = newest_study_day(tx, &puzzle, &version, alias.as_ref())? {
         if current && full_line_store::card_binding_matches(tx, &card, &bound_puzzle, &bound_version)? {
-            crate::catalog::publish_game_puzzle_day(tx, &card, publication.day.parse().ok())?;
+            crate::catalog::publish_game_puzzle_day(tx, &card, day.parse().ok())?;
+            return Ok(true);
         }
-        return Ok(());
+        return Ok(false);
     }
     tx.execute(
         "UPDATE game_puzzle_study SET publication_current=0,needs_rebind=0 WHERE puzzle=?1",
-        [puzzle],
+        [&puzzle],
     )?;
     if owned && tx.execute("UPDATE cards SET retired=1 WHERE id=?1 AND retired=0", [&card])? != 0 {
-        tx.execute("UPDATE game_puzzle_study SET withdrawn=1 WHERE puzzle=?1", [puzzle])?;
+        tx.execute("UPDATE game_puzzle_study SET withdrawn=1 WHERE puzzle=?1", [&puzzle])?;
     }
-    Ok(())
+    Ok(false)
 }
 
 /// The current Catalog binding already supplies a scheduled target even when
 /// its optional game Study enrollment has not been prepared.
 fn refresh_corrected_study_date(tx: &Transaction<'_>, puzzle: &str, version: &str) -> Result<()> {
+    if refresh_study_publication(tx, puzzle, version)? {
+        return Ok(());
+    }
     if let Some((card, bound_version)) = full_line_store::game_study_card(tx, puzzle)?
         && bound_version == version
         && let Some(publication) = exact_study_publication(tx, puzzle, version)?
     {
         return crate::catalog::publish_game_puzzle_day(tx, &card, publication.day.parse().ok());
     }
-    refresh_study_publication(tx, puzzle, version)
+    Ok(())
 }
 
 fn drop_unlisted_study_candidate(tx: &Transaction<'_>, puzzle: &str) -> Result<()> {
@@ -216,7 +229,9 @@ fn adopt_canonical_study_address(
     let Some((alias, same_binding)) = alias else { return Ok(()) };
     if same_binding && study_binding(tx, puzzle)?.is_none() {
         tx.execute(
-            "UPDATE game_puzzle_study SET puzzle=?2,publication_version=?3 WHERE puzzle=?1",
+            "UPDATE game_puzzle_study
+             SET alias_puzzle=puzzle,alias_version=publication_version,puzzle=?2,publication_version=?3
+             WHERE puzzle=?1",
             (&alias, puzzle, version),
         )?;
     } else {
@@ -634,6 +649,17 @@ fn exact_study_publication(db: &Connection, puzzle: &str, version: &str) -> Resu
     ).optional()?)
 }
 
+fn newest_study_day(
+    db: &Connection, puzzle: &str, version: &str, alias: Option<&(String, String)>,
+) -> Result<Option<String>> {
+    let primary = exact_study_publication(db, puzzle, version)?.map(|publication| publication.day);
+    let alias = match alias {
+        Some((puzzle, version)) => exact_study_publication(db, puzzle, version)?.map(|publication| publication.day),
+        None => None,
+    };
+    Ok(primary.max(alias))
+}
+
 /// A shared Catalog card is authoritative for the current recipe of its key.
 /// An unbound predecessor can register its sole published version.
 fn study_publication(
@@ -704,7 +730,7 @@ fn enroll(
         && version == publication.version
     {
         let owned = binding.as_ref().is_some_and(|binding| binding.owned && binding.card == card);
-        return enroll_canonical(tx, puzzle, &publication, card, owned);
+        return enroll_canonical(tx, puzzle, &publication.version, card, owned, None);
     }
     let legacy = match &binding {
         Some(StudyBinding { card, owned: false, .. }) => Some(card.clone()),
@@ -714,11 +740,14 @@ fn enroll(
     if let Some(card) = legacy {
         if let Some(binding) = full_line_store::matching_card_binding(tx, &card, puzzle, &publication.version)? {
             if binding.puzzle != puzzle
-                && let Some(canonical) = exact_study_publication(tx, &binding.puzzle, &binding.version)?
+                && (exact_study_publication(tx, &binding.puzzle, &binding.version)?.is_some()
+                    || study_binding(tx, &binding.puzzle)?.is_some_and(|enrolled| enrolled.card == card))
             {
-                return enroll_canonical(tx, &binding.puzzle, &canonical, card, false);
+                return enroll_canonical(tx, &binding.puzzle, &binding.version, card, false,
+                    Some((puzzle.to_owned(), publication.version)));
             }
-            return save_study_enrollment(tx, puzzle, &publication, card, false, &binding.puzzle, &binding.version);
+            return save_study_enrollment(tx, puzzle, &publication.version, card, false,
+                (&binding.puzzle, &binding.version), None);
         }
         if let Some((key, version)) = full_line_store::game_study_binding_for_card(tx, &card)?
             && key != puzzle
@@ -733,32 +762,44 @@ fn enroll(
          WHERE id=?1 AND (source_game_id IS NOT ?2 OR source_ply IS NOT ?3)",
         params![card, publication.game, publication.ply],
     )?;
-    save_study_enrollment(tx, puzzle, &publication, card, true, puzzle, &publication.version)
+    save_study_enrollment(tx, puzzle, &publication.version, card, true, (puzzle, &publication.version), None)
 }
 
 fn enroll_canonical(
-    tx: &Transaction<'_>, puzzle: &str, publication: &StudyPublication, card: String, owned: bool,
+    tx: &Transaction<'_>, puzzle: &str, version: &str, card: String, owned: bool,
+    alias: Option<(String, String)>,
 ) -> Result<Option<String>> {
-    adopt_canonical_study_address(tx, &card, puzzle, &publication.version)?;
-    save_study_enrollment(tx, puzzle, publication, card, owned, puzzle, &publication.version)
+    adopt_canonical_study_address(tx, &card, puzzle, version)?;
+    save_study_enrollment(tx, puzzle, version, card, owned, (puzzle, version), alias)
 }
 
 fn save_study_enrollment(
-    tx: &Transaction<'_>, puzzle: &str, publication: &StudyPublication, card: String, owned: bool,
-    bound_puzzle: &str, bound_version: &str,
+    tx: &Transaction<'_>, puzzle: &str, version: &str, card: String, owned: bool,
+    bound: (&str, &str), alias: Option<(String, String)>,
 ) -> Result<Option<String>> {
     if !crate::catalog::study_available(tx, &card)? {
         return Ok(None);
     }
-    crate::catalog::publish_game_puzzle_day(tx, &card, publication.day.parse().ok())?;
+    let alias = match alias {
+        Some(alias) => Some(alias),
+        None => tx.query_row(
+            "SELECT alias_puzzle,alias_version FROM game_puzzle_study
+             WHERE puzzle=?1 AND (card,bound_puzzle,bound_version)=(?2,?3,?4) AND alias_puzzle IS NOT NULL",
+            (puzzle, &card, bound.0, bound.1), |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?,
+    };
+    let Some(day) = newest_study_day(tx, puzzle, version, alias.as_ref())? else { return Ok(None) };
+    crate::catalog::publish_game_puzzle_day(tx, &card, day.parse().ok())?;
+    let (alias_puzzle, alias_version) = alias.as_ref().map_or((None,None), |(puzzle,version)| (Some(puzzle),Some(version)));
     tx.execute(
-        "INSERT INTO game_puzzle_study(puzzle,card,owned,bound_puzzle,bound_version,publication_version)
-         VALUES (?1,?2,?3,?4,?5,?6)
+        "INSERT INTO game_puzzle_study(puzzle,card,owned,bound_puzzle,bound_version,publication_version,alias_puzzle,alias_version)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
          ON CONFLICT(puzzle) DO UPDATE SET card=excluded.card,owned=excluded.owned,
              bound_puzzle=excluded.bound_puzzle,bound_version=excluded.bound_version,
              publication_version=excluded.publication_version,
+             alias_puzzle=excluded.alias_puzzle,alias_version=excluded.alias_version,
              withdrawn=0,publication_current=1,needs_rebind=0",
-        params![puzzle,card,owned,bound_puzzle,bound_version,publication.version],
+        params![puzzle,card,owned,bound.0,bound.1,version,alias_puzzle,alias_version],
     )?;
     Ok(Some(card))
 }
@@ -1850,7 +1891,9 @@ mod tests {
         let now = chrono::Utc::now().timestamp();
         let today = crate::learning::day_at(now)?;
         let newer = today.parse::<chrono::NaiveDate>()?;
-        let older = newer.pred_opt().unwrap();
+        let older = crate::daily_store::game_puzzle_start(&today)?
+            .parse::<chrono::NaiveDate>()?.pred_opt().unwrap();
+        let oldest = older.pred_opt().unwrap();
         let movement = "f7e8";
         let exercise = |key| PublishedExercise::from_source("exercise", key, "1".into(), Route {
             fen: MATE_FEN.into(), moves: vec![movement.into()],
@@ -1864,7 +1907,7 @@ mod tests {
         })?)?;
         full_line_store::bind_existing_card(&tx, &canonical, &card)?;
         full_line_store::publish(&tx, &alias)?;
-        link_exercise(&tx, "earlier", 7, Some(older), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &alias, false)?;
+        link_exercise(&tx, "earlier", 7, Some(newer), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &alias, false)?;
         tx.commit()?;
         let finish = |db: &mut Connection, id, exercise: &PublishedExercise, played| -> Result<_> {
             let play = start(db, Start {
@@ -1881,24 +1924,45 @@ mod tests {
         let pending = |db: &Connection| -> Result<i64> {
             Ok(db.query_row("SELECT obligation FROM queue_pending WHERE card_id=?1 AND immediate=1", [&card], |r| r.get(0))?)
         };
+        let played_day = |db: &Connection| -> Result<String> {
+            Ok(db.query_row("SELECT game_played_day FROM prepared_queue WHERE card_id=?1", [&card], |r| r.get(0))?)
+        };
         let obligation = pending(&db)?;
         let learned = crate::db::learning_snapshot(&db, &card)?;
         let tx = db.transaction()?;
-        link_exercise(&tx, "later", 7, Some(newer), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &canonical, false)?;
+        link_exercise(&tx, "later", 7, Some(older), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &canonical, false)?;
+        assert_eq!(played_day(&tx)?, today, "An older canonical occurrence cannot replace the live newer alias date");
         assert!(prepare_study(&tx, &crate::daily_store::game_puzzle_start(&today)?, &today)?);
         tx.commit()?;
         assert_eq!(pending(&db)?, obligation);
         assert!(study_binding(&db, alias.key())?.is_none());
         assert_eq!(study_binding(&db, canonical.key())?.unwrap().card, card);
-        assert_eq!(db.query_row(
-            "SELECT game_played_day FROM prepared_queue WHERE card_id=?1", [&card], |r| r.get::<_, String>(0),
-        )?, today);
+        assert_eq!(played_day(&db)?, today, "An older canonical occurrence cannot replace the live newer alias date");
         assert!(matches!(finish(&mut db, 3, &canonical, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
         assert!(matches!(finish(&mut db, 4, &alias, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
         assert_eq!(pending(&db)?, obligation);
         assert!(matches!(finish(&mut db, 5, &alias, None)?, GamePuzzleStudyEffect::ReviewQueued));
         assert_ne!(pending(&db)?, obligation);
         assert!(study_binding(&db, alias.key())?.is_none());
+        let obligation = pending(&db)?;
+        let tx = db.transaction()?;
+        link_exercise(&tx, "earlier", 7, Some(oldest), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &alias, false)?;
+        tx.commit()?;
+        assert_eq!(played_day(&db)?, older.to_string());
+        assert_eq!(pending(&db)?, obligation);
+
+        let tx = db.transaction()?;
+        withdraw_material(&tx, "later", 7)?;
+        tx.commit()?;
+        assert_eq!(played_day(&db)?, oldest.to_string());
+        assert_eq!(pending(&db)?, obligation);
+        assert!(matches!(finish(&mut db, 6, &alias, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
+        assert!(matches!(finish(&mut db, 7, &alias, None)?, GamePuzzleStudyEffect::ReviewQueued));
+        let tx = db.transaction()?;
+        withdraw_material(&tx, "earlier", 7)?;
+        tx.commit()?;
+        assert!(!study_binding(&db, canonical.key())?.unwrap().current);
+        assert_eq!(db.query_row("SELECT count(*) FROM queue_pending WHERE card_id=?1", [&card], |r| r.get::<_, i64>(0))?, 0);
         assert_eq!(crate::db::learning_snapshot(&db, &card)?, learned);
         assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_tactics_grade", [], |r| r.get::<_, i64>(0))?, 1);
         Ok(())
