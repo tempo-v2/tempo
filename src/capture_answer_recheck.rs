@@ -292,7 +292,7 @@ pub(super) fn status(db: &Connection) -> Result<Option<Value>> {
 mod tests {
     use super::*;
     use crate::{
-        capture_publication::{self, submit_with_permit, worker_offer},
+        capture_publication::{self, submit_with_permit, worker_retained_offer},
         catalog::TacticInput,
         queue_store, review,
         study::{AnswerAction, AnswerIntentV1},
@@ -314,7 +314,7 @@ mod tests {
         let deadline = || capture_publication::test_support::test_deadline();
         let offer = |db: &Connection| -> Result<Work> {
             Ok(serde_json::from_value(
-                worker_offer(db, 0)?["work"].clone(),
+                worker_retained_offer(db, 0)?["work"].clone(),
             )?)
         };
         for (publish_material, pending_mate_audit) in [(true, false), (true, true), (false, false)]
@@ -377,7 +377,7 @@ mod tests {
             let released = publish_material && !pending_mate_audit;
             let recheck = offer(&db)?;
             assert!(
-                !worker_offer(&db, 0)?
+                !worker_retained_offer(&db, 0)?
                     .as_object()
                     .unwrap()
                     .contains_key("evidence")
@@ -504,7 +504,7 @@ mod tests {
         let scan = db.last_insert_rowid();
         crate::game_pipeline::tests::run_mate_scan(&mut db, &game, scan)?;
         assert_eq!(catalog::tactics(&db, "")?[0].route.moves, ["e1e8"]);
-        let offered = worker_offer(&db, 0)?;
+        let offered = worker_retained_offer(&db, 0)?;
         let work: Work = serde_json::from_value(offered["work"].clone())?;
         assert!(offered.get("evidence").is_none());
         let input = capture_publication::test_support::fixture_evidence(&work, "a1a4")?;
@@ -642,14 +642,14 @@ mod tests {
             Database::migrate_games(&path)?;
             let mut db = Database::init(&path)?;
             let deadline = || Instant::now() + Duration::from_secs(5);
-            let offered = worker_offer(&db, 0)?;
+            let offered = worker_retained_offer(&db, 0)?;
             let recheck: Work = serde_json::from_value(offered["work"].clone())?;
             assert_ne!(recheck.token, original.token);
             if missing_evidence {
                 assert!(offered.get("evidence").is_none());
                 capture_publication::retry(&mut db, &recheck, Failure::Busy, 0, deadline())?;
-                assert!(worker_offer(&db, 0)?["work"].is_null());
-                assert_eq!(worker_offer(&db, 60)?["work"]["token"], recheck.token);
+                assert!(worker_retained_offer(&db, 0)?["work"].is_null());
+                assert_eq!(worker_retained_offer(&db, 60)?["work"]["token"], recheck.token);
             } else {
                 assert_eq!(offered["evidence"], serde_json::to_value(&evidence)?);
             }
@@ -744,7 +744,7 @@ mod tests {
                 assert_eq!(status(&db)?.unwrap()["revised"], 1);
                 assert!(!catalog::retired_game_tactic(&db, &card)?);
             }
-            assert!(worker_offer(&db, 60)?["work"].is_null());
+            assert!(worker_retained_offer(&db, 60)?["work"].is_null());
             assert_eq!(
                 db.query_row(
                     "SELECT evidence FROM capture_qualification WHERE game_id=?1",

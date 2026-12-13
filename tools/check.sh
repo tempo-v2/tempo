@@ -135,7 +135,8 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::tests::ready_archive_continuation_gets_a_turn_after_eight_fresh_commits
     check_boundary capture_publication::simplest::tests::deferred_study_and_game_review_get_turns_across_both_origins
     check_boundary capture_publication::tests::tactic_socket_reviews_shared_games_while_predecessor_remains_deferred
-    check_boundary tests::queue_deferred_predecessor_yields_to_shared_work_and_replays_exactly -p tempo-stockfish-analysis --bin tempo-tactic-worker
+    check_boundary tests::ready_qualification_lanes_alternate_and_replay_independently -p tempo-stockfish-analysis --bin tempo-tactic-worker
+    check_boundary tests::qualification_drain_rechecks_an_expired_empty_offer -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary capture_publication::simplest::retained_mate_tests::retained_mate_receipt_fences_review_and_catalog_in_both_orders
     check_boundary game_tactic_integration::imported_line_motifs_publish_and_issue_through_real_workers
     check_boundary game_tactic_integration::archive_rescan_keeps_issued_capture_feedback_and_settles_the_new_verdict

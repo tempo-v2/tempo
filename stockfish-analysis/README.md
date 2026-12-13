@@ -67,7 +67,7 @@ target/release/tempo-tactic-worker watch /path/to/tempo.sqlite3 /opt/homebrew/bi
 ```
 
 Run the server before starting the worker. `drain` processes currently ready
-work and waits for a parked predecessor submission to settle. The counts
+work and waits for unresolved submissions in both lanes to settle. The counts
 printed by `drain` and `status` describe predecessor work only.
 Run `drain` against a disposable served backup to preview catalog impact.
 `watch` waits for new work and for deferred retries, making it suitable for a

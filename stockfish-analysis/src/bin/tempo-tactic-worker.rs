@@ -101,9 +101,9 @@ async fn turn(
                 return Ok(Turn::Idle);
             };
             ensure!(
-                !matches!(offer, Message::NextShared)
-                    || matches!(work.kind, wire::FindingKind::Simple { .. }),
-                "Expected shared tactic work"
+                matches!(offer, Message::NextShared)
+                    == matches!(work.kind, wire::FindingKind::Simple { .. }),
+                "Tactic offer returned work from the other lane"
             );
             if let Some(evidence) = reply.get_mut("evidence") {
                 (work, Some(evidence.take()), Vec::new(), None)
@@ -204,6 +204,7 @@ async fn turn(
 struct PublicationSlot {
     pending: Option<Message>,
     ready: Instant,
+    idle: bool,
 }
 
 async fn run_publication(
@@ -212,66 +213,42 @@ async fn run_publication(
     admission: &Semaphore,
     drain: bool,
 ) -> Result<()> {
-    let mut current = PublicationSlot {
+    let mut slots = [(); 2].map(|()| PublicationSlot {
         pending: None,
         ready: Instant::now(),
-    };
-    let mut parked: Option<PublicationSlot> = None;
+        idle: false,
+    });
+    let mut preferred = 0;
     loop {
         let now = Instant::now();
-        let has_parked = parked.is_some();
-        let parked_ready = parked.as_ref().is_some_and(|slot| slot.ready <= now);
-        let offer = if has_parked {
-            Message::NextShared
-        } else {
-            Message::Next
-        };
-        let active = if parked_ready {
-            parked.as_mut().expect("Ready predecessor slot")
-        } else if current.ready <= now {
-            &mut current
-        } else {
-            let wake = parked
-                .as_ref()
-                .map_or(current.ready, |slot| slot.ready.min(current.ready));
-            sleep_until(wake).await;
+        let Some(lane) = [preferred, 1 - preferred]
+            .into_iter()
+            .find(|&lane| slots[lane].ready <= now)
+        else {
+            sleep_until(slots[0].ready.min(slots[1].ready)).await;
             continue;
         };
-
-        match turn(path, engine, admission, &mut active.pending, offer).await {
-            Ok(Turn::QueueDeferred) if parked_ready => {
-                active.ready = Instant::now() + Duration::from_millis(250);
-            }
-            Ok(Turn::QueueDeferred) => {
-                // The predecessor was definitely deferred. Keep its exact Submit and
-                // leave the current slot available for work that can commit now.
-                parked = Some(PublicationSlot {
-                    pending: active.pending.take(),
-                    ready: Instant::now() + Duration::from_millis(250),
-                });
-            }
-            Ok(Turn::Replay) => active.ready = Instant::now() + Duration::from_secs(2),
-            Ok(Turn::Finished) if parked_ready => {
-                parked = None;
-                if current.pending.is_none() {
-                    current.ready = Instant::now();
-                }
-            }
-            Ok(Turn::Finished) => {}
-            Ok(Turn::Idle) if drain && !has_parked => return Ok(()),
-            Ok(Turn::Idle) => active.ready = Instant::now() + Duration::from_secs(5),
+        preferred = 1 - lane;
+        let slot = &mut slots[lane];
+        let offer = if lane == 0 { Message::NextShared } else { Message::NextRetained };
+        let result = turn(path, engine, admission, &mut slot.pending, offer).await;
+        slot.idle = matches!(result, Ok(Turn::Idle));
+        let delay = match result {
+            Ok(Turn::Finished) => Duration::ZERO,
+            Ok(Turn::QueueDeferred) => Duration::from_millis(250),
+            Ok(Turn::Replay) => Duration::from_secs(2),
+            Ok(Turn::Idle) => Duration::from_secs(5),
             Err(error) if drain => return Err(error),
             Err(error) => {
                 eprintln!("{error:#}");
-                if parked_ready && active.pending.is_none() {
-                    parked = None;
-                    if current.pending.is_none() {
-                        current.ready = Instant::now() + Duration::from_secs(30);
-                    }
-                } else {
-                    active.ready = Instant::now() + Duration::from_secs(30);
-                }
+                Duration::from_secs(30)
             }
+        };
+        let settled_at = Instant::now();
+        slot.ready = settled_at + delay;
+        // A turn on the other lane can outlast an earlier empty offer.
+        if drain && slots.iter().all(|slot| slot.idle && settled_at < slot.ready) {
+            return Ok(());
         }
     }
 }
@@ -891,7 +868,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn queue_deferred_predecessor_yields_to_shared_work_and_replays_exactly() -> Result<()> {
+    async fn ready_qualification_lanes_alternate_and_replay_independently() -> Result<()> {
         async fn receive(socket: &UnixListener) -> Result<(UnixStream, Vec<u8>, Message)> {
             let (mut stream, _) = socket.accept().await?;
             let mut frame = Vec::new();
@@ -900,7 +877,7 @@ mod tests {
             Ok((stream, frame, request))
         }
 
-        let path = std::env::temp_dir().join(format!("tempo-parked-submit-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("tempo-qualification-lanes-{}", std::process::id()));
         let socket = UnixListener::bind(&path)?;
         let engine = Stockfish::new("/nonexistent/stockfish".into());
         let admission = Semaphore::new(0);
@@ -920,52 +897,106 @@ mod tests {
         );
         let committed = wire::SubmitReply::Ok { outcome: wire::Verdict::Published };
         let deliver = async {
-            let (mut stream, _, command) = receive(&socket).await?;
-            assert!(matches!(command, Message::Next));
-            wire::send(&mut stream, &serde_json::json!({
-                "status": "ok", "work": legacy, "evidence": evidence,
-            })).await?;
-            let (mut stream, original, command) = receive(&socket).await?;
-            assert!(matches!(command, Message::Submit { work, .. } if work.token == legacy.token));
-            wire::send(&mut stream, &wire::SubmitReply::QueueDeferred).await?;
+            for (offer, work) in [
+                (Message::NextShared, shared(1)),
+                (Message::NextRetained, legacy.clone()),
+            ] {
+                let (mut stream, _, command) = receive(&socket).await?;
+                ensure!(
+                    std::mem::discriminant(&command) == std::mem::discriminant(&offer),
+                    "The ready qualification lanes did not alternate: expected {offer:?}, got {command:?}",
+                );
+                wire::send(&mut stream, &serde_json::json!({
+                    "status": "ok", "work": work, "evidence": evidence,
+                })).await?;
+                let (mut stream, _, command) = receive(&socket).await?;
+                assert!(matches!(command, Message::Submit { work: submitted, .. } if submitted.token == work.token));
+                wire::send(&mut stream, &committed).await?;
+            }
 
-            let (mut stream, _, command) = receive(&socket).await?;
-            ensure!(matches!(command, Message::NextShared), "Deferred predecessor did not yield");
-            wire::send(&mut stream, &serde_json::json!({
-                "status": "ok", "work": shared(1), "evidence": evidence,
-            })).await?;
-            let (mut stream, _, command) = receive(&socket).await?;
-            assert!(matches!(command, Message::Submit { work, .. } if work.token == "first"));
-            // As a real shared turn can outlast the retry interval, make the parked
-            // receipt due while this turn is busy, with more shared work ready.
-            sleep(Duration::from_millis(350)).await;
-            wire::send(&mut stream, &committed).await?;
-
-            let (mut stream, replay, _) = receive(&socket).await?;
-            assert_eq!(replay, original);
-            wire::send(&mut stream, &wire::SubmitReply::QueueDeferred).await?;
             let (mut stream, _, command) = receive(&socket).await?;
             assert!(matches!(command, Message::NextShared));
             wire::send(&mut stream, &serde_json::json!({
                 "status": "ok", "work": shared(2), "evidence": evidence,
             })).await?;
-            let (stream, pending_shared, command) = receive(&socket).await?;
+            let (stream, shared_frame, command) = receive(&socket).await?;
             assert!(matches!(command, Message::Submit { work, .. } if work.token == "second"));
-            // An ambiguous shared reply must preserve that Submit independently.
             drop(stream);
-            let (mut stream, replay, _) = receive(&socket).await?;
-            assert_eq!(replay, original);
-            wire::send(&mut stream, &committed).await?;
-            let (mut stream, replay, _) = receive(&socket).await?;
-            assert_eq!(replay, pending_shared);
-            wire::send(&mut stream, &committed).await?;
 
             let (mut stream, _, command) = receive(&socket).await?;
-            assert!(matches!(command, Message::Next));
+            assert!(matches!(command, Message::NextRetained));
+            let later_legacy = Work { token: "second-retained".into(), ..legacy };
+            wire::send(&mut stream, &serde_json::json!({
+                "status": "ok", "work": later_legacy, "evidence": evidence,
+            })).await?;
+            let (mut stream, retained_frame, command) = receive(&socket).await?;
+            assert!(matches!(command, Message::Submit { work, .. } if work.token == later_legacy.token));
+            wire::send(&mut stream, &wire::SubmitReply::QueueDeferred).await?;
+
+            let (mut stream, replay, _) = receive(&socket).await?;
+            assert_eq!(replay, retained_frame);
+            wire::send(&mut stream, &committed).await?;
+            let (mut stream, _, command) = receive(&socket).await?;
+            assert!(matches!(command, Message::NextRetained));
+            wire::send(&mut stream, &serde_json::json!({"status": "ok", "work": null})).await?;
+
+            let (mut stream, replay, _) = receive(&socket).await?;
+            assert_eq!(replay, shared_frame);
+            wire::send(&mut stream, &committed).await?;
+            let (mut stream, _, command) = receive(&socket).await?;
+            assert!(matches!(command, Message::NextShared));
             wire::send(&mut stream, &serde_json::json!({"status": "ok", "work": null})).await?;
             Ok::<_, anyhow::Error>(())
         };
         let result = timeout(Duration::from_secs(8), async {
+            tokio::try_join!(run_publication(&path, &engine, &admission, true), deliver)
+        }).await;
+        fs::remove_file(path)?;
+        result??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn qualification_drain_rechecks_an_expired_empty_offer() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("tempo-qualification-drain-{}", std::process::id()));
+        let socket = UnixListener::bind(&path)?;
+        let engine = Stockfish::new("/nonexistent/stockfish".into());
+        let admission = Semaphore::new(0);
+        let empty = serde_json::json!({"status": "ok", "work": null});
+        let deliver = async {
+            let (mut stream, _) = socket.accept().await?;
+            assert!(matches!(wire::read::<Message>(&mut stream).await?, Message::NextShared));
+            wire::send(&mut stream, &empty).await?;
+
+            let (mut stream, _) = socket.accept().await?;
+            assert!(matches!(wire::read::<Message>(&mut stream).await?, Message::NextRetained));
+            let work = Work {
+                game: "retained".into(),
+                ply: 0,
+                token: "retained".into(),
+                fen: "root".into(),
+                depth: 10,
+                kind: wire::FindingKind::Fork,
+            };
+            wire::send(&mut stream, &serde_json::json!({
+                "status": "ok", "work": work, "evidence": {"status":"evaluated"},
+            })).await?;
+            let (mut stream, _) = socket.accept().await?;
+            assert!(matches!(wire::read::<Message>(&mut stream).await?, Message::Submit { .. }));
+            sleep(Duration::from_secs(3)).await;
+            wire::send(&mut stream, &wire::SubmitReply::Ok { outcome: wire::Verdict::Kept }).await?;
+
+            let (mut stream, _) = socket.accept().await?;
+            assert!(matches!(wire::read::<Message>(&mut stream).await?, Message::NextRetained));
+            sleep(Duration::from_millis(2200)).await;
+            wire::send(&mut stream, &empty).await?;
+
+            let (mut stream, _) = socket.accept().await?;
+            assert!(matches!(wire::read::<Message>(&mut stream).await?, Message::NextShared));
+            wire::send(&mut stream, &empty).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = timeout(Duration::from_secs(9), async {
             tokio::try_join!(run_publication(&path, &engine, &admission, true), deliver)
         }).await;
         fs::remove_file(path)?;
@@ -987,7 +1018,7 @@ mod tests {
             let (mut intake, _) = socket.accept().await?;
             assert!(matches!(
                 wire::read::<Message>(&mut intake).await?,
-                Message::Next
+                Message::NextRetained
             ));
             wire::send(
                 &mut intake,
@@ -1020,7 +1051,7 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         };
         let (handled, delivered) = timeout_at(Instant::now() + Duration::from_secs(5), async {
-            tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::Next), deliver)
+            tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::NextRetained), deliver)
         })
         .await?;
         delivered?;
@@ -1079,7 +1110,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             };
             let (handled, delivered) =
-                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::Next), deliver);
+                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::NextRetained), deliver);
             delivered?;
             assert_eq!(handled?, outcome);
             assert_eq!(pending.is_none(), complete);
@@ -1133,7 +1164,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             };
             let (handled, delivered) =
-                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::Next), deliver);
+                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::NextRetained), deliver);
             delivered?;
             assert_eq!(handled?, Turn::Finished);
             assert!(pending.is_none());
@@ -1142,7 +1173,7 @@ mod tests {
                 let (mut stream, _) = socket.accept().await?;
                 assert!(matches!(
                     wire::read::<Message>(&mut stream).await?,
-                    Message::Next
+                    Message::NextRetained
                 ));
                 let second = Work {
                     ply: 1,
@@ -1157,7 +1188,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             };
             let (handled, delivered) =
-                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::Next), next);
+                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::NextRetained), next);
             delivered?;
             assert_eq!(handled?, Turn::Idle);
         }
@@ -1295,11 +1326,11 @@ mod tests {
         let engine = Stockfish::new("/nonexistent/stockfish".into());
         let mut pending = None;
         let (work, observed) =
-            tokio::join!(turn(&socket, &engine, &admission, &mut pending, Message::Next), async {
+            tokio::join!(turn(&socket, &engine, &admission, &mut pending, Message::NextRetained), async {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 assert!(matches!(
                     wire::read(&mut stream).await.unwrap(),
-                    Message::Next
+                    Message::NextRetained
                 ));
                 let permits = admission.available_permits();
                 wire::send(&mut stream, &serde_json::json!({"status":"ok","work":null}))

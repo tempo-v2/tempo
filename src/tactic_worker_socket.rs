@@ -137,7 +137,7 @@ impl Lane {
         match self {
             Self::Publication => matches!(
                 request,
-                Request::Next | Request::NextShared | Request::Submit { .. } | Request::Retry { .. }
+                Request::NextRetained | Request::NextShared | Request::Submit { .. } | Request::Retry { .. }
             ),
             Self::Status => matches!(request, Request::Status),
             Self::Glyph => matches!(
@@ -389,14 +389,14 @@ fn dispatch(
     ensure!(Instant::now() < deadline, crate::writer::Unavailable);
     let now = chrono::Utc::now().timestamp();
     match request {
-        Request::Next | Request::NextShared => {
+        Request::NextRetained | Request::NextShared => {
             let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
             db.progress_handler(100, Some(move || Instant::now() >= deadline));
             let snapshot = db.unchecked_transaction()?;
             if matches!(request, Request::NextShared) {
                 capture_publication::worker_shared_offer(&snapshot, now)
             } else {
-                capture_publication::worker_offer(&snapshot, now)
+                capture_publication::worker_retained_offer(&snapshot, now)
             }
         }
         Request::Status => {

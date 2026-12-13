@@ -86,14 +86,16 @@ frames and exact receipts. When a retained job changes published content or
 availability, it still uses the existing Queue offer interval. A retained
 submission can replay its accepted result without consulting Queue.
 
-When Queue definitively defers a predecessor submission, the companion parks
-one exact frame in memory and offers shared work through a read-only offer on
-the same private socket. There is one additional current frame and one
-physical tactic engine slot. Each frame stays within 64 KiB. A parked
-predecessor becomes eligible after 250 ms and gets first service at the next
-turn boundary. Each turn has a 30-second deadline. An ambiguous Submit reply
-uses a two-second retry interval for its own frame. Idle shared discovery
-polls again after five seconds while predecessor retries continue.
+The companion alternates ready turns between shared and retained work,
+starting with shared. Each lane uses its own read-only offer on the private
+socket. Retained work can continue while shared waits, and shared work can
+continue while retained work is available or waiting to retry. Both use one
+physical tactic engine slot and a 30-second deadline per turn. Each lane holds
+at most one exact unresolved Submit frame within the 64 KiB limit. A retained
+Queue deferral waits 250 ms, an ambiguous reply waits two seconds, and an
+empty lane polls again after five seconds. Drain finishes when both lanes
+have reported idle within that poll interval and any unresolved submissions
+have settled.
 
 ## Pins, skewers and discoveries
 
