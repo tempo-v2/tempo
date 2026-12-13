@@ -109,8 +109,9 @@ impl JobReads {
         if batch.detector != Detector::Mate || batch.findings.is_empty() {
             return Ok(game_pipeline::MaterialAudits::new());
         }
-        let snapshot = self.0.unchecked_transaction()?;
-        game_pipeline::prepare_material_audits(&snapshot, batch, deadline)
+        crate::db::Database::with_read_snapshot(&self.0, |snapshot| {
+            game_pipeline::prepare_material_audits(snapshot, batch, deadline)
+        })
     }
 
     pub fn feedback_cursor(&self, job: i64) -> Result<Option<FeedbackCursor>> {

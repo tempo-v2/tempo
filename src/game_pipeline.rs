@@ -287,13 +287,8 @@ pub(crate) fn apply_detector_in(
     let before = tx.total_changes();
     let checkpoint = batch.checkpoint();
     job_store::advance_detector_window(tx, &checkpoint)?;
-    let collection_operation: Option<String> = tx.query_row(
-        "SELECT operation FROM jobs WHERE id=?1", [batch.job], |row| {
-            let operation: String = row.get(0)?;
-            Ok(job_store::collection_op(&operation).then_some(operation))
-        },
-    )?;
-    let collection_only = collection_operation.is_some();
+    let collection_scope = job_store::collection_scan_scope(tx, batch.job)?;
+    let collection_only = collection_scope.is_some();
     let day = if collection_only && batch.detector == scanner::Detector::Mate && !batch.findings.is_empty() {
         games::archived_source_day(tx, &batch.game)?
     } else {
@@ -378,9 +373,9 @@ pub(crate) fn apply_detector_in(
                 found += games::record_capture(tx, &batch.game, batch.version, capture)?;
             }
             Observation::Simple(finding) => {
-                if let Some(operation) = &collection_operation {
+                if let Some(archive) = collection_scope {
                     found += capture_publication::simplest::record_collection(tx, batch.version, &batch.game,
-                        finding, job_store::collection_archive_op(operation))?;
+                        finding, archive)?;
                 } else {
                     found += capture_publication::simplest::record(tx, batch.version, &batch.game, finding, checkpoint.archive)?;
                 }

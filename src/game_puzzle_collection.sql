@@ -59,5 +59,5 @@ DROP INDEX jobs_active_user;
 CREATE INDEX jobs_active_user ON jobs(status,provider,operation,username,id)
     WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
       AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
-      AND operation NOT IN ('collection_mate_all','collection_material_all','collection_mate_live','collection_material_live')
+      AND archive_scan_child=0
       AND status IN ('queued','running');

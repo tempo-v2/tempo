@@ -445,7 +445,7 @@ pub fn views(db: &Connection) -> Result<Vec<JobView>> {
                 SELECT id FROM jobs INDEXED BY jobs_active_user
                 WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
                    AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
-                   AND operation NOT IN ('collection_mate_all','collection_material_all','collection_mate_live','collection_material_live') AND status IN ('queued','running')
+                   AND archive_scan_child=0 AND status IN ('queued','running')
                 LIMIT 4
             )
          )
@@ -476,7 +476,7 @@ fn user_job_capacity_available(db: &Connection) -> Result<bool> {
         "SELECT EXISTS(SELECT 1 FROM jobs INDEXED BY jobs_active_user
          WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
                    AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
-                   AND operation NOT IN ('collection_mate_all','collection_material_all','collection_mate_live','collection_material_live') AND status IN ('queued','running')
+                   AND archive_scan_child=0 AND status IN ('queued','running')
          LIMIT 1 OFFSET 3)",
         [],
         |r| r.get::<_, bool>(0).map(|full| !full),
@@ -499,7 +499,7 @@ fn active_user_job(
             "SELECT id FROM jobs INDEXED BY jobs_active_user
              WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
                    AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
-                   AND operation NOT IN ('collection_mate_all','collection_material_all','collection_mate_live','collection_material_live') AND status IN ('queued','running')
+                   AND archive_scan_child=0 AND status IN ('queued','running')
                AND provider=?1 AND operation=?2 AND username=?3
              ORDER BY status,id LIMIT 1",
             params![provider, operation, username],
@@ -1273,6 +1273,15 @@ pub(crate) struct DetectorCheckpoint<'a> {
     pub after: u64,
     pub finished: bool,
     pub archive: bool,
+}
+
+/// The runner owns whether this checkpoint accepts ordinary findings or
+/// collection-only publication.
+pub(crate) fn collection_scan_scope(db: &Connection, job: i64) -> Result<Option<bool>> {
+    Ok(db.query_row("SELECT operation FROM jobs WHERE id=?1", [job], |row| {
+        let operation = row.get_ref(0)?.as_str()?;
+        Ok(collection_op(operation).then(|| collection_archive_op(operation)))
+    })?)
 }
 
 pub(crate) fn advance_detector_window(

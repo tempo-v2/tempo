@@ -623,6 +623,13 @@ impl Database {
         Ok(db)
     }
 
+    pub(crate) fn with_read_snapshot<T>(
+        db: &Connection, read: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        let snapshot = db.unchecked_transaction()?;
+        read(&snapshot)
+    }
+
     pub(crate) fn version(db: &Connection) -> Result<i32> {
         Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
     }
