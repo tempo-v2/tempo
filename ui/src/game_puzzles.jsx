@@ -114,6 +114,25 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
   </div>;
 }
 
+function GameStudyFeedback({ result }) {
+  switch (result?.game_study) {
+    case "scheduled": {
+      const due = new Date(result.due_day + "T12:00:00");
+      const label = Number.isNaN(due.getTime()) ? null :
+        new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(due);
+      return <p role="status">{label ? "Scheduled for " + label : "Scheduled in Study"}</p>;
+    }
+    case "review_queued":
+      return <p role="status">Up next in Study</p>;
+    case "already_counted":
+      return <p role="status">Today’s Study grade already counted</p>;
+    case "unavailable":
+      return <p role="status">Study scheduling is unavailable for this puzzle</p>;
+    default:
+      return null;
+  }
+}
+
 function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }) {
   const [filter, setFilter] = useState("all");
   const [pages, setPages] = useState([null]);
@@ -247,6 +266,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
         <h2>Game puzzle</h2>
       </>}
       continuation={<>
+        <GameStudyFeedback result={view.result} />
         <p>{entry.motif} · {entry.found ? "Found in game" : "Missed in game"}</p>
         <button onClick={() => openGame(entry.game, entry.ply, dataset)}>View source game</button>
         {(following || nextPage) && <button disabled={startState?.pending || Boolean(startState?.command)} onClick={() => {

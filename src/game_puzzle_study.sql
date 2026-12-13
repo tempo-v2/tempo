@@ -1,0 +1,60 @@
+-- Catalog enrollment, Tactics daily acceptance and Queue urgency are separate facts.
+CREATE TABLE game_puzzle_study (
+    puzzle TEXT PRIMARY KEY,
+    card TEXT NOT NULL UNIQUE REFERENCES cards(id),
+    owned INTEGER NOT NULL CHECK(owned IN (0,1))
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE game_puzzle_study_intake (
+    puzzle TEXT PRIMARY KEY REFERENCES game_puzzle_collection(puzzle) ON DELETE CASCADE,
+    played_day TEXT NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX game_puzzle_study_intake_recent
+    ON game_puzzle_study_intake(played_day DESC,puzzle);
+
+CREATE TABLE game_puzzle_study_seed (
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+    played_day TEXT NOT NULL,
+    game TEXT NOT NULL,
+    ply INTEGER NOT NULL
+) STRICT;
+INSERT INTO game_puzzle_study_seed VALUES(1,'','',-1);
+
+CREATE TABLE game_puzzle_tactics_grade (
+    puzzle TEXT NOT NULL,
+    study_day TEXT NOT NULL,
+    attempt INTEGER NOT NULL UNIQUE REFERENCES attempts(id),
+    PRIMARY KEY(puzzle,study_day)
+) STRICT, WITHOUT ROWID;
+
+ALTER TABLE lichess_plays ADD COLUMN game_study INTEGER NOT NULL DEFAULT 0
+    CHECK(game_study IN (0,1) AND (game_study=0 OR mode='practice'));
+-- Carry the purpose of unfinished launches through the stopped migration.
+UPDATE lichess_plays SET game_study=1 WHERE result IS NULL AND id IN (
+    SELECT s.play FROM game_puzzle_launches g JOIN lichess_starts s ON s.request=g.request
+);
+ALTER TABLE queue_pending ADD COLUMN immediate INTEGER NOT NULL DEFAULT 0
+    CHECK(immediate IN (0,1));
+
+-- Queue's due projection uses the collection admission fact, while
+-- unfamiliar work still uses the archived game day.
+ALTER TABLE prepared_queue ADD COLUMN game_recency_exempt INTEGER NOT NULL DEFAULT 0
+    CHECK(game_recency_exempt IN (0,1));
+CREATE TRIGGER project_game_study_membership AFTER INSERT ON game_puzzle_study BEGIN
+    UPDATE prepared_queue SET game_recency_exempt=1 WHERE card_id=new.card;
+END;
+CREATE TRIGGER project_game_study_rebinding AFTER UPDATE OF card ON game_puzzle_study
+WHEN old.card<>new.card BEGIN
+    UPDATE prepared_queue SET game_recency_exempt=(card_id=new.card)
+        WHERE card_id IN(old.card,new.card);
+END;
+CREATE TRIGGER project_game_study_on_queue_seed AFTER INSERT ON prepared_queue
+WHEN EXISTS(SELECT 1 FROM game_puzzle_study WHERE card=new.card_id) BEGIN
+    UPDATE prepared_queue SET game_recency_exempt=1 WHERE card_id=new.card_id;
+END;
+CREATE TRIGGER invalidate_game_study_due AFTER UPDATE OF game_recency_exempt ON prepared_queue
+WHEN new.game_recency_exempt<>old.game_recency_exempt AND new.active=1 AND new.due_at IS NOT NULL BEGIN
+    UPDATE daily_clock SET coverage=coverage+1 WHERE singleton=1;
+    UPDATE daily_day SET due_head=NULL,due_coverage=NULL
+      WHERE day=(SELECT current_day FROM daily_clock) AND due_head IS NOT NULL;
+END;

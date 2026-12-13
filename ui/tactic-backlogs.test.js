@@ -145,7 +145,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
             lost = false;
             return Response.json({ error: "Lost delivery" }, { status: 503 });
           }
-          return Response.json({ ...gameView, legal: [], result: { rating: "Again" },
+          return Response.json({ ...gameView, legal: [], result: { rating: "Again", game_study: "review_queued" },
             solution: { fen: board.fen(), moves: ["f7g7"] }, before_fen: board.fen(), payoff: true });
         case "/api/tactics/game-puzzles/archive":
           if (!archivePaused) {
@@ -238,12 +238,13 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     const moves = requests.filter(request => request.path === "/api/tactics/plays/move");
     assert.equal(moves.length, 2, "Returning to the collection recovers a move even after its play pointer is gone");
     assert.deepEqual(moves[0], moves[1]);
-    assert.ok(!requests.some(request => request.path.startsWith("/api/study/next")), "Practice spends no scheduled work");
+    assert.ok(!requests.some(request => request.path.startsWith("/api/study/next")), "Tactics does not open or advance the Study session");
     assert.deepEqual(opened, []);
 
     await click("2022-01-01 · Move 4 · Found");
     await click("Reveal answer");
     assert.ok(button("View source game"));
+    assert.match(document.body.textContent, /Up next in Study/);
     await click("Next puzzle");
     assert.ok(button("Next puzzle").disabled, "An unresolved next-puzzle start cannot be replaced");
     await click("Retry");

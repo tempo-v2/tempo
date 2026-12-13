@@ -202,6 +202,35 @@ pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Resu
     })
 }
 
+// Selected positions are nonnegative; this priority precedes all spaced work.
+pub(crate) const GAME_PUZZLE_MISS_PRIORITY: i64 = -1;
+
+/// Admit an external game-puzzle miss ahead of spaced retries. Each
+/// acceptance owns its own work identity, even when it replaces pending work.
+pub(crate) fn admit_game_puzzle_miss(
+    db: &Connection, card: &str, acceptance: i64, now: i64,
+) -> Result<bool> {
+    if !can_repeat(db, card)?
+        || db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM study_card_holds WHERE card=?1 AND until_day IS NULL)",
+            [card],
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        return Ok(false);
+    }
+    seed_card(db, card, true)?;
+    Ok(db.execute(
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation,immediate)
+         SELECT card_id,kind,availability_version,?4,?3,?2,1 FROM prepared_queue
+         WHERE card_id=?1 AND active=1 AND kind='tactic'
+         ON CONFLICT(card_id) DO UPDATE SET availability=excluded.availability,
+             available_after=excluded.available_after,accepted_at=excluded.accepted_at,
+             obligation=excluded.obligation,immediate=excluded.immediate",
+        params![card, acceptance, now, GAME_PUZZLE_MISS_PRIORITY],
+    )? == 1)
+}
+
 fn save_repeat(
     db: &Connection,
     card: &str,
@@ -667,7 +696,9 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 daily_store::order::discard_game_entry(db, &entry)?;
                 continue;
             }
-            daily_store::commit_slot(db, &entry.card, now)?;
+            if entry.pending_after != Some(GAME_PUZZLE_MISS_PRIORITY) {
+                daily_store::commit_slot(db, &entry.card, now)?;
+            }
             let selected = issue(db, &entry, now, None, false)?;
             daily_store::order::advance(db, &key, &entry)?;
             return Ok(Some(selected));

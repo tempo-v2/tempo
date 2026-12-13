@@ -2375,6 +2375,14 @@ fn apply_tactic_intake(
     Ok(plan.id.clone())
 }
 
+/// The existing verified tactic identity for one game decision.
+pub(crate) fn game_study_candidate(db: &Connection, game: &str, ply: i64) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT id FROM tactics WHERE game_id=?1 AND game_ply=?2 AND retired=0",
+        (game, ply), |row| row.get(0),
+    ).optional()?)
+}
+
 pub(crate) fn publish_game_puzzle_day(
     db: &Connection,
     card: &str,

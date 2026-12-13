@@ -806,7 +806,7 @@ async fn capture_due_rows(db: &Connection, day: &Day, quantum: &Quantum) -> Resu
     let bank = crate::opening_rank::active_bank(db)?;
     let mut stmt = db.prepare(&format!(
         "WITH page AS MATERIALIZED (
-           SELECT card_id,due_at,schedule_version,availability_version,tactic_source,game_played_day,
+           SELECT card_id,due_at,schedule_version,availability_version,tactic_source,game_played_day,game_recency_exempt,
                   scope_{bank},slot_{bank}
            FROM prepared_queue INDEXED BY prepared_due
            WHERE active=1 AND reserved=0 AND kind=?1 AND due_at IS NOT NULL AND due_at<=?2
@@ -816,7 +816,7 @@ async fn capture_due_rows(db: &Connection, day: &Day, quantum: &Quantum) -> Resu
          SELECT card_id,due_at,schedule_version,scope_{bank},slot_{bank},
            (?1='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=page.card_id))
            AND schedule_version<=?6 AND availability_version<=?6
-           AND (tactic_source IS NOT 'games' OR game_played_day BETWEEN ?8 AND ?7)
+           AND (tactic_source IS NOT 'games' OR game_recency_exempt=1 OR game_played_day BETWEEN ?8 AND ?7)
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=page.card_id AND (h.until_day IS NULL OR h.until_day>?7))
            AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=page.card_id)
          FROM page ORDER BY due_at,card_id"
@@ -955,7 +955,7 @@ fn write_due_rows(
         WHERE p.card_id=?4 AND p.active=1 AND p.reserved=0 AND p.schedule_version=?5
           AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
           AND p.availability_version<=?6
-          AND (p.tactic_source IS NOT 'games' OR p.game_played_day BETWEEN ?7 AND ?1)
+          AND (p.tactic_source IS NOT 'games' OR p.game_recency_exempt=1 OR p.game_played_day BETWEEN ?7 AND ?1)
           AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1))
           AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)",
     )?;

@@ -30,7 +30,8 @@ const QUEUE_REBUILD_SCHEMA: i32 = 93;
 const MISSED_MATE_REVIEW_SCHEMA: i32 = 94;
 const GAME_MATERIAL_MATE_SCHEMA: i32 = 95;
 pub(crate) const GAME_PUZZLE_COLLECTION_SCHEMA: i32 = 96;
-pub(crate) const SCHEMA: i32 = GAME_PUZZLE_COLLECTION_SCHEMA;
+const GAME_PUZZLE_STUDY_SCHEMA: i32 = 97;
+pub(crate) const SCHEMA: i32 = GAME_PUZZLE_STUDY_SCHEMA;
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
     card TEXT PRIMARY KEY REFERENCES tactics(id)
 ) STRICT, WITHOUT ROWID;";
@@ -207,7 +208,8 @@ impl Database {
                         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')
-                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_puzzle_collection')",
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_puzzle_collection')
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_puzzle_study')",
             [],
             |row| row.get::<_, bool>(0),
         )?)
@@ -217,7 +219,16 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn remove_game_puzzle_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(
-            "DROP TABLE game_puzzle_launches;
+            "DROP TABLE game_puzzle_tactics_grade;
+             DROP TABLE game_puzzle_study_seed;
+             DROP TABLE game_puzzle_study_intake;
+             DROP TRIGGER project_game_study_on_queue_seed;
+             DROP TRIGGER invalidate_game_study_due;
+             DROP TABLE game_puzzle_study;
+             ALTER TABLE prepared_queue DROP COLUMN game_recency_exempt;
+             ALTER TABLE lichess_plays DROP COLUMN game_study;
+             ALTER TABLE queue_pending DROP COLUMN immediate;
+             DROP TABLE game_puzzle_launches;
              DROP TABLE game_puzzle_reuse_pending;
              DROP TABLE game_puzzle_archive;
              DROP TABLE game_puzzle_collection;
@@ -638,6 +649,9 @@ impl Database {
         if version >= GAME_PUZZLE_COLLECTION_SCHEMA {
             db.execute_batch(include_str!("game_puzzle_collection.sql"))?;
         }
+        if version >= GAME_PUZZLE_STUDY_SCHEMA {
+            db.execute_batch(include_str!("game_puzzle_study.sql"))?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -671,10 +685,13 @@ impl Database {
                 tx.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
                 crate::capture_publication::retire_unsafe_material(&tx)?;
             }
-            GAME_MATERIAL_MATE_SCHEMA => {}
+            GAME_MATERIAL_MATE_SCHEMA | GAME_PUZZLE_COLLECTION_SCHEMA => {}
             _ => anyhow::bail!("Game migration is incomplete"),
         }
-        tx.execute_batch(include_str!("game_puzzle_collection.sql"))?;
+        if version < GAME_PUZZLE_COLLECTION_SCHEMA {
+            tx.execute_batch(include_str!("game_puzzle_collection.sql"))?;
+        }
+        tx.execute_batch(include_str!("game_puzzle_study.sql"))?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;

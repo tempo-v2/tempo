@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{Connection, TransactionBehavior::Immediate};
+use rusqlite::{Connection, Transaction, TransactionBehavior::Immediate};
 
 pub use crate::daily_store::Preparing;
 
@@ -50,6 +50,15 @@ pub fn move_full_line(
     db: &mut Connection,
     input: full_line::Move,
     surface: FullLineSurface,
+) -> Result<full_line::MoveReply> {
+    move_full_line_at(db, input, surface, Utc::now().timestamp())
+}
+
+pub(crate) fn move_full_line_at(
+    db: &mut Connection,
+    input: full_line::Move,
+    surface: FullLineSurface,
+    now: i64,
 ) -> Result<full_line::MoveReply> {
     let tx = db.transaction_with_behavior(Immediate)?;
     full_line_store::check_dataset(&tx, &input.dataset)?;
@@ -93,8 +102,11 @@ pub fn move_full_line(
             rating,
             repeat: RepeatDisposition::None,
             due_day: None,
+            game_study: None,
         };
-        if issued.mode != "practice" {
+        if issued.game_study {
+            reviewed = settle_game_puzzle(&tx, &issued, rating, now, &mut outcome)?;
+        } else if issued.mode != "practice" {
             let first = issued.mode == "first";
             let (card, attempt) = if first {
                 let FullLineSurface::Tactics { first_card } = surface else {
@@ -105,7 +117,6 @@ pub fn move_full_line(
                 let attempt = issued.review.ok_or(Conflict::Attempt)?;
                 (full_line_store::reviewed_card(&tx, attempt)?, attempt)
             };
-            let now = Utc::now().timestamp();
             let first_due = if first && matches!(rating, Rating::Good) {
                 Some(learning::first_pack_due(now, learning::draw_pack_days())?)
             } else {
@@ -125,6 +136,58 @@ pub fn move_full_line(
     let view = full_line_store::commit_move(&tx, &input, &encoded, step, result, reviewed)?;
     tx.commit()?;
     Ok(full_line::MoveReply { view, before_fen })
+}
+
+fn settle_game_puzzle(
+    tx: &Transaction<'_>,
+    issued: &full_line_store::Play,
+    rating: Rating,
+    now: i64,
+    outcome: &mut crate::study::FullLineOutcome,
+) -> Result<Option<i64>> {
+    use crate::study::GamePuzzleStudyEffect;
+    let Some(card) = crate::game_puzzles::enroll_issued(tx, &issued.puzzle, &issued.version)? else {
+        outcome.game_study = Some(GamePuzzleStudyEffect::Unavailable);
+        return Ok(None);
+    };
+    let day = learning::day_at(now)?;
+    let graded: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_tactics_grade WHERE puzzle=?1 AND study_day=?2)",
+        (&issued.puzzle, &day),
+        |row| row.get(0),
+    )?;
+    let missed = matches!(rating, Rating::Again);
+    if graded && !missed {
+        outcome.game_study = Some(GamePuzzleStudyEffect::AlreadyCounted);
+        return Ok(None);
+    }
+
+    let attempt = insert_game_puzzle_attempt(tx, &card)?;
+    if !graded {
+        let (_, due_at) = save_rating(tx, &card, rating, now, None)?;
+        outcome.due_day = Some(learning::day_at(due_at)?);
+        tx.execute(
+            "INSERT INTO game_puzzle_tactics_grade VALUES (?1,?2,?3)",
+            (&issued.puzzle, &day, attempt),
+        )?;
+    }
+    outcome.game_study = Some(if missed {
+        if queue_store::admit_game_puzzle_miss(tx, &card, attempt, now)? {
+            GamePuzzleStudyEffect::ReviewQueued
+        } else {
+            GamePuzzleStudyEffect::Unavailable
+        }
+    } else {
+        GamePuzzleStudyEffect::Scheduled
+    });
+    Ok(Some(attempt))
+}
+
+fn insert_game_puzzle_attempt(db: &Connection, card: &str) -> Result<i64> {
+    Ok(db.query_row(
+        "INSERT INTO attempts(card_id) VALUES (?1) RETURNING id",
+        [card], |row| row.get(0),
+    )?)
 }
 
 /// The application coordinates Learning and Queue; neither owner calls Study.
@@ -181,7 +244,7 @@ fn apply_rating(
     first_due: Option<(i64, String)>,
     _write_budget: Option<u64>,
 ) -> Result<(queue_store::RepeatOutcome, Option<String>)> {
-    let day = save_rating(db, card, rating, now, first_due)?;
+    let (day, _) = save_rating(db, card, rating, now, first_due)?;
     let repeat = if matches!(rating, Rating::Again) {
         match opening_work {
             Some(work) => queue_store::admit_opening_repeat(db, card, attempt, work, now)?,
@@ -206,7 +269,7 @@ fn save_rating(
     rating: Rating,
     now: i64,
     first_due: Option<(i64, String)>,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, i64)> {
     let prior = db::prior_review(db, card)?;
     let first_review = prior.is_none();
     anyhow::ensure!(
@@ -218,11 +281,12 @@ fn save_rating(
         schedule.due_at = due;
         day
     });
+    let due_at = schedule.due_at;
     db::save_review(db, card, now, schedule)?;
     if first_review {
         daily_store::refresh_parent(db, card, now)?;
     }
-    Ok(day)
+    Ok((day, due_at))
 }
 
 fn finish_attempt(db: &Connection, attempt: i64, now: i64) -> Result<()> {

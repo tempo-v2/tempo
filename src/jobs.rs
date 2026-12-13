@@ -131,6 +131,7 @@ pub fn worker(
     let mut next_mate_seed = Some(Instant::now());
     let mut next_collection_scan = Instant::now();
     let mut next_collection_reuse = next_collection_scan;
+    let mut next_collection_study = next_collection_scan;
     while !*shutdown.borrow() {
         if let Some(job) = deferred {
             match yield_turn(&writer, Instant::now() + CLAIM_WAIT, job, None, 0) {
@@ -190,6 +191,21 @@ pub fn worker(
                 eprintln!("Could not reuse scored puzzle evidence: {error:#}");
             }
             next_collection_reuse = Instant::now() + COLLECTION_INTAKE_INTERVAL;
+        }
+        if Instant::now() >= next_collection_study {
+            let result = (|| {
+                let day = crate::learning::day_at(Utc::now().timestamp())?;
+                let first = crate::daily_store::game_puzzle_start(&day)?;
+                writer.archive_write(Instant::now() + CLAIM_WAIT, move |tx| {
+                    crate::game_puzzles::prepare_study(tx, &first, &day)
+                })
+            })();
+            if let Err(error) = result
+                && !turn_can_resume(&error)
+            {
+                eprintln!("Could not prepare game puzzles for Study: {error:#}");
+            }
+            next_collection_study = Instant::now() + COLLECTION_INTAKE_INTERVAL;
         }
         let allow_mate_maintenance = mate_maintenance.is_none_or(|due| Instant::now() >= due);
         match claim_worker_turn(

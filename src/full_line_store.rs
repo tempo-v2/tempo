@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 pub struct Play {
     pub puzzle: String,
-    version: String,
+    pub(crate) version: String,
+    pub(crate) game_study: bool,
     pub mode: String,
     pub review: Option<i64>,
     pub ply: usize,
@@ -26,7 +27,7 @@ pub struct Play {
 pub fn load(db: &Connection, id: i64) -> Result<Play> {
     let row = db
         .query_row(
-            "SELECT p.puzzle,p.version,p.mode,p.review,p.ply,p.result,v.fen,v.moves,p.final_move,v.branches,p.branch
+            "SELECT p.puzzle,p.version,p.mode,p.review,p.ply,p.result,v.fen,v.moves,p.final_move,v.branches,p.branch,p.game_study
         FROM lichess_plays p JOIN lichess_versions v USING(puzzle,version) WHERE p.id=?1",
             [id],
             |r| {
@@ -42,6 +43,7 @@ pub fn load(db: &Connection, id: i64) -> Result<Play> {
                     r.get(8)?,
                     r.get::<_, Option<String>>(9)?,
                     r.get::<_, Option<String>>(10)?,
+                    r.get(11)?,
                 ))
             },
         )
@@ -65,6 +67,7 @@ pub fn load(db: &Connection, id: i64) -> Result<Play> {
     Ok(Play {
         puzzle: row.0,
         version: row.1,
+        game_study: row.11,
         mode: row.2,
         review: row.3,
         ply: row.4,
@@ -443,6 +446,17 @@ pub(crate) fn start_practice(
     save_start(db, request, puzzle, true, revision, db.last_insert_rowid())
 }
 
+/// Issue an already validated game publication with durable grading intent.
+pub(crate) fn start_game_practice(
+    db: &Transaction<'_>, request: &str, puzzle: &str, version: &str,
+) -> Result<FullLineView> {
+    db.execute(
+        "INSERT INTO lichess_plays(puzzle,version,mode,game_study) VALUES (?1,?2,'practice',1)",
+        params![puzzle, version],
+    )?;
+    save_start(db, request, puzzle, true, version, db.last_insert_rowid())
+}
+
 fn save_start(
     db: &Transaction<'_>, request: &str, puzzle: &str, practice: bool, revision: &str, id: i64,
 ) -> Result<FullLineView> {
@@ -597,6 +611,56 @@ fn register_version(
         params![puzzle, version, initial.id],
     )?;
     Ok(())
+}
+
+pub(crate) fn matching_card_solution(
+    db: &Connection, card: &str, puzzle: &str, version: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM lichess_cards link
+             JOIN lichess_versions old ON (old.puzzle,old.version)=(link.puzzle,link.version)
+             JOIN lichess_versions current ON (current.puzzle,current.version)=(?2,?3)
+             WHERE link.card=?1 AND old.fen=current.fen AND old.moves=current.moves
+               AND old.branches IS current.branches
+         )",
+        params![card, puzzle, version],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn register_game_study_card(
+    db: &Transaction<'_>, puzzle: &str, version: &str, title: &str,
+) -> Result<String> {
+    let (fen, moves): (String, String) = db.query_row(
+        "SELECT fen,moves FROM lichess_versions WHERE puzzle=?1 AND version=?2",
+        params![puzzle, version],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let route = Route { fen, moves: serde_json::from_str(&moves)? };
+    let initial = InitialCard {
+        id: format!("full-line:{}", chess::id(&[puzzle])),
+        title: title.to_owned(),
+    };
+    if published_version(db, &initial.id)?.is_none() {
+        register_version(db, puzzle, version, &route, &initial)?;
+    } else {
+        let first = route.moves.first().ok_or_else(|| anyhow::anyhow!("Missing solver move"))?;
+        ensure!(db.query_row(
+            "SELECT fen=?2 FROM cards WHERE id=?1",
+            (&initial.id, &route.fen), |row| row.get::<_, bool>(0),
+        )?, "A game Study revision must keep the issued position");
+        db.execute(
+            "UPDATE cards SET answers=?2,retired=0 WHERE id=?1
+             AND (answers IS NOT ?2 OR retired<>0)",
+            (&initial.id, serde_json::to_string(&[first])?),
+        )?;
+        ensure!(db.execute(
+            "UPDATE lichess_cards SET version=?3 WHERE puzzle=?1 AND card=?2",
+            params![puzzle, initial.id, version],
+        )? == 1, "Conflicting game Study binding");
+    }
+    Ok(initial.id)
 }
 
 pub fn admit(
