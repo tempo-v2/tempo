@@ -1759,6 +1759,11 @@ fn settle_capture_material_audit(
         game_mates::settle_material_audit(tx, &card.card, "withdrawn")?;
         return Ok(());
     }
+    if catalog::material_verdict_revision(tx, game, ply)? >= crate::scanner::SHARED_MATERIAL_VERSION {
+        settle_fork_mate_prerequisite(tx, game, ply, false)?;
+        game_mates::settle_material_audit(tx, &card.card, "replaced")?;
+        return Ok(());
+    }
     let board = checked_position(&card.fen, &card.position, &card.played)?;
     let finding =
         |kind| addressed_material_finding(tx, kind, game, ply, &card.fen, &card.played, &board);

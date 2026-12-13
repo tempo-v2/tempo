@@ -1261,6 +1261,11 @@ fn finish_shared(
     )?;
     catalog::accept_material_verdict(tx, game, *ply, found.revision)?;
     games::missed_tactics::accept_material_verdict(tx, game, *ply, found.revision)?;
+    if matches!(game_mates::material_claim(tx, game, *ply)?,
+        game_mates::MaterialClaim::AwaitingCapture | game_mates::MaterialClaim::AwaitingMateAudit)
+    {
+        game_mates::settle_material_audit(tx, &card, "replaced")?;
+    }
     Ok("published")
 }
 
