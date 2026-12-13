@@ -27,9 +27,12 @@ that deadline or the reply limit is exceeded. Normal searches include a
 100 ms cooldown. Reported engine failures get one pass through the retry list.
 
 The checkpoint binds the cohort bytes, analyzer and engine hashes, and search
-policy. Use a new checkpoint for this native runner. Prior ZIP-runner
-checkpoints cannot be resumed here. The supplied evidence archive remains a
-reference for comparisons.
+policy. Each run copies at most 256 MiB per executable to a private temporary
+directory and fingerprints the copied bytes. The runner uses those copies
+throughout the run, including retries, then removes them. A later invocation
+with different executable bytes rejects the checkpoint. Use a new checkpoint
+for this revision. Previous checkpoints do not attest to isolated executable
+copies. The supplied evidence archive remains a reference for comparisons.
 
 Pause with Control-C or SIGTERM and resume with the same command. The active
 search settles before pause. A concurrent runner is rejected. Add `--summary-only` to read progress during a run.

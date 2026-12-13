@@ -107,6 +107,46 @@ class BenchmarkBoundaryTests(unittest.TestCase):
             db.close()
             os.close(lock)
 
+    def test_cli_executes_pinned_analyzer_and_engine_after_sources_are_replaced(self):
+        analyzer = self.path / "analyzer"
+        engine = self.path / "engine"
+        replacement_analyzer = self.path / "replacement-analyzer"
+        replacement_engine = self.path / "replacement-engine"
+        template = (
+            f"#!{sys.executable}\n"
+            "import json, os, subprocess, sys\n"
+            "{replace_sources}"
+            "request = json.load(sys.stdin)\n"
+            "engine = subprocess.check_output([sys.argv[1]]).decode()\n"
+            "print(json.dumps(dict(status='evaluated', depth=request['options']['depth'],"
+            " engine={name!r} + ':' + engine, lines=[dict(first_move='e2e4')])))\n"
+        )
+        replacement_analyzer.write_text(template.format(replace_sources="", name="replacement"))
+        replacement_engine.write_text("#!/bin/sh\nprintf '%s' replacement\n")
+        engine.write_text("#!/bin/sh\nprintf '%s' original\n")
+        replacements = [(str(replacement_analyzer), str(analyzer)), (str(replacement_engine), str(engine))]
+        analyzer.write_text(template.format(
+            replace_sources=f"for source, target in {replacements!r}:\n"
+                            "    if os.path.exists(source):\n"
+                            "        os.replace(source, target)\n",
+            name="original",
+        ))
+        for executable in (analyzer, engine, replacement_analyzer, replacement_engine):
+            executable.chmod(0o700)
+        command = [sys.executable, benchmark.__file__, self.cohort, analyzer, engine, self.checkpoint]
+        result = subprocess.run(command, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with sqlite3.connect(self.checkpoint) as db:
+            rows = db.execute(
+                "SELECT depth, complete, json_extract(result, '$.analysis.engine') "
+                "FROM searches ORDER BY depth"
+            ).fetchall()
+            self.assertEqual(rows, [(depth, 1, "original:original") for depth in (14, 16, 18)])
+        db.close()
+        restarted = subprocess.run(command, capture_output=True, timeout=5)
+        self.assertEqual(restarted.returncode, 2, restarted.stderr)
+        self.assertIn(b"Checkpoint belongs to another", restarted.stderr)
+
     def test_native_wrapper_stops_on_timeout_and_reply_budget(self):
         wrapper = self.path / "wrapper"
         pid_file = self.path / "pid"

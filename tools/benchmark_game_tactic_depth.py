@@ -5,7 +5,7 @@ Persistent writes are limited to the benchmark checkpoint and its lock. Stop wit
 Control-C or SIGTERM, then repeat the command to resume.
 """
 import argparse
-from contextlib import closing
+from contextlib import closing, nullcontext
 import fcntl
 import hashlib
 import json
@@ -27,6 +27,7 @@ WRAPPER_SECONDS = 7
 REAP_SECONDS = 2
 MAX_COHORT_BYTES = 4 * 1024 * 1024
 MAX_REPLY_BYTES = 512 * 1024
+MAX_BINARY_BYTES = 256 * 1024 * 1024
 MAX_CHECKPOINT_BYTES = 256 * 1024 * 1024
 MAX_ROOTS = 256
 MAX_BENCHMARK_ROOTS = 25_000
@@ -106,15 +107,32 @@ def load_cohort(path):
     return cohort, hashlib.sha256(source).hexdigest()
 
 
-def binary_pin(path):
+def binary_pin(path, copied_path=None):
     path = path.resolve(strict=True)
-    info = path.stat()
-    if not stat.S_ISREG(info.st_mode) or not os.access(path, os.X_OK):
-        raise ValueError(f"Not an executable file: {path}")
-    if not 0 < info.st_size <= 256 * 1024 * 1024:
-        raise ValueError(f"Executable exceeds the fingerprint budget: {path}")
-    with path.open("rb") as binary:
-        return path, hashlib.file_digest(binary, "sha256").hexdigest()
+    descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, "rb") as source:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111:
+            raise ValueError(f"Not an executable file: {path}")
+        if not 0 < info.st_size <= MAX_BINARY_BYTES:
+            raise ValueError(f"Executable exceeds the fingerprint budget: {path}")
+
+        digest = hashlib.sha256()
+        remaining = MAX_BINARY_BYTES
+        with copied_path.open("xb") if copied_path is not None else nullcontext() as copy:
+            while chunk := source.read(min(1024 * 1024, remaining + 1)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError(f"Executable exceeds the fingerprint budget: {path}")
+                if copy is not None:
+                    copy.write(chunk)
+                digest.update(chunk)
+        if remaining == MAX_BINARY_BYTES:
+            raise ValueError(f"Executable became empty while being pinned: {path}")
+        if copied_path is not None:
+            copied_path.chmod(0o500)
+            return copied_path, digest.hexdigest()
+        return path, digest.hexdigest()
 
 
 def native_analysis(analyzer, engine, fen, depth, root, expected):
@@ -364,13 +382,19 @@ def main():
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--summary-only", action="store_true")
     args = parser.parse_args()
+    copies = nullcontext() if args.summary_only else tempfile.TemporaryDirectory(prefix="tempo-depth-")
+    with copies as directory:
+        return run(args, parser, Path(directory) if directory is not None else None)
+
+
+def run(args, parser, directory):
     try:
         cohort, cohort_sha = load_cohort(args.cohort)
-        analyzer, analyzer_sha = binary_pin(args.analyzer)
-        engine, engine_sha = binary_pin(args.engine)
+        analyzer, analyzer_sha = binary_pin(args.analyzer, directory / "analyzer" if directory else None)
+        engine, engine_sha = binary_pin(args.engine, directory / "stockfish" if directory else None)
         checkpoint = args.checkpoint.parent.resolve(strict=True) / args.checkpoint.name
         identity = json.dumps({
-            "format": 2, "cohort": cohort_sha, "engine": engine_sha, "analyzer": analyzer_sha,
+            "format": 3, "cohort": cohort_sha, "engine": engine_sha, "analyzer": analyzer_sha,
             "depths": DEPTHS, "deadline_seconds": SEARCH_SECONDS,
             "wrapper_seconds": WRAPPER_SECONDS, "reap_seconds": REAP_SECONDS,
         }, sort_keys=True)
