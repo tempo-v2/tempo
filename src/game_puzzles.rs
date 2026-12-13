@@ -814,7 +814,8 @@ mod tests {
         assert_eq!(count(&db, "attempts")?, 1);
         let play = crate::full_line_store::for_review(&db, attempt)?.unwrap();
         let study = crate::full_line_store::resume(&db, play)?;
-        assert_eq!(study.puzzle, row["puzzle"].as_str().unwrap());
+        assert_eq!(study.puzzle, legacy.key());
+        assert_eq!(crate::study_store::test_attempt_card(&db, attempt)?, legacy_card);
         assert!(study.solution.is_none());
         assert_eq!(count(&db, "queue_pending")?, 0);
         let another = send("/api/tactics/game-puzzles/start".into(), Some(json!({
