@@ -1656,7 +1656,7 @@ mod tests {
             assert_eq!(db.query_row("SELECT found FROM game_puzzle_collection WHERE game=?1", [name], |r| r.get::<_, bool>(0))?, found);
         }
         for (table, expected) in [
-            ("tactics", 2), ("cards", 2), ("learning", 0), ("prepared_queue", 0),
+            ("tactics", 2), ("cards", 2), ("learning", 0), ("prepared_queue", 2),
             ("attempts", 0), ("missed_game_tactics", 1),
         ] {
             assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0))?, expected, "{table}");

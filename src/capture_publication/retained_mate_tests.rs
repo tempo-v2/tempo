@@ -161,7 +161,13 @@ fn retained_mate_receipt_fences_review_and_catalog_in_both_orders() -> Result<()
             accept_mate(&mut db)?;
         }
         apply_shared(&mut db, &review, &prepared_review)?;
-        assert!(review_rows(&mut db)?.is_empty(), "Review waits for the shared exercise");
+        let visible = review_rows(&mut db)?;
+        if matches!(order, AcceptanceOrder::BeforeMigration | AcceptanceOrder::BeforeReviewCommit) {
+            assert!(visible.is_empty(), "{order:?}");
+        } else {
+            assert_eq!(visible[0]["movement"], CAPTURE, "{order:?}");
+            assert!(visible[0]["exercise"].is_object(), "Migrated review links the accepted exercise");
+        }
 
         let next = offer(&db, 0, CollectionAdmission::RecentAndArchive)?;
         let lesson: Work = serde_json::from_value(next["work"].clone())?;
@@ -173,7 +179,7 @@ fn retained_mate_receipt_fences_review_and_catalog_in_both_orders() -> Result<()
         }
         let outcome = apply_shared(&mut db, &lesson, &prepared_lesson)?;
         if order == AcceptanceOrder::AfterLessonCommit {
-            assert_eq!(outcome, "published");
+            assert_eq!(outcome, "kept", "The migrated lesson owns the current version");
             assert!(catalog::active_game_material(&db, &game, 0)?);
             accept_mate(&mut db)?;
         } else {
