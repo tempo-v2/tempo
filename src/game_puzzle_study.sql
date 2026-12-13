@@ -33,10 +33,10 @@ INSERT INTO game_puzzle_study_seed VALUES(1,'','',-1);
 
 -- Terminal Tactics acceptance records its retained play in the same transaction.
 CREATE TABLE game_puzzle_tactics_grade (
-    puzzle TEXT NOT NULL,
+    card TEXT NOT NULL,
     study_day TEXT NOT NULL,
     play INTEGER NOT NULL UNIQUE CHECK(play>0),
-    PRIMARY KEY(puzzle,study_day)
+    PRIMARY KEY(card,study_day)
 ) STRICT, WITHOUT ROWID;
 
 ALTER TABLE lichess_plays ADD COLUMN game_study INTEGER NOT NULL DEFAULT 0
@@ -73,9 +73,10 @@ END;
 -- A superseded collection attempt cannot become a pending review of a
 -- replacement publication, even when both share a legacy Study card.
 CREATE TRIGGER invalidate_superseded_game_study_miss
-AFTER UPDATE OF card,publication_version,publication_current ON game_puzzle_study
+AFTER UPDATE OF card,bound_puzzle,bound_version,publication_current ON game_puzzle_study
 WHEN old.publication_current=1 AND (old.card<>new.card
-    OR old.publication_version<>new.publication_version OR new.publication_current=0) BEGIN
+    OR (old.bound_puzzle,old.bound_version) IS NOT (new.bound_puzzle,new.bound_version)
+    OR new.publication_current=0) BEGIN
     DELETE FROM queue_pending WHERE card_id=old.card AND immediate=1;
     DELETE FROM queue_issued WHERE card_id=old.card AND immediate=1;
 END;

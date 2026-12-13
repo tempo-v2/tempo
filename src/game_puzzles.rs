@@ -188,6 +188,33 @@ fn drop_unlisted_study_candidate(tx: &Transaction<'_>, puzzle: &str) -> Result<(
     Ok(())
 }
 
+// Once the exact Catalog binding is listed, it becomes the scheduling address
+// of the shared card. A retained equivalent alias keeps its play receipts.
+fn adopt_canonical_study_address(
+    tx: &Transaction<'_>, card: &str, puzzle: &str, version: &str,
+) -> Result<()> {
+    let alias: Option<(String, bool)> = tx.query_row(
+        "SELECT puzzle,publication_current=1 AND (bound_puzzle,bound_version)=(?2,?3)
+         FROM game_puzzle_study WHERE card=?1 AND puzzle<>?2",
+        (card, puzzle, version), |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let Some((alias, same_binding)) = alias else { return Ok(()) };
+    if same_binding && study_binding(tx, puzzle)?.is_none() {
+        tx.execute(
+            "UPDATE game_puzzle_study SET puzzle=?2,publication_version=?3 WHERE puzzle=?1",
+            (&alias, puzzle, version),
+        )?;
+    } else {
+        tx.execute(
+            "UPDATE game_puzzle_study SET publication_current=0,needs_rebind=0
+             WHERE puzzle=?1 AND (publication_current=1 OR needs_rebind=1)",
+            [&alias],
+        )?;
+        tx.execute("DELETE FROM game_puzzle_study WHERE puzzle=?1", [&alias])?;
+    }
+    Ok(())
+}
+
 pub(crate) fn publish(
     tx: &Transaction<'_>,
     game: &str,
@@ -266,6 +293,15 @@ pub(crate) fn link_exercise(
         params![game, ply, exercise.key(), exercise.version(), date, found, motif, mate, piece.name(), verified],
     )?;
     if changed != 0 {
+        let address_changed = previous.as_ref().is_none_or(|(puzzle, version, _)| {
+            (puzzle.as_str(), version.as_str()) != (exercise.key(), exercise.version())
+        });
+        if address_changed
+            && let Some((card, version)) = full_line_store::game_study_card(tx, exercise.key())?
+            && version == exercise.version()
+        {
+            adopt_canonical_study_address(tx, &card, exercise.key(), &version)?;
+        }
         if let Some((puzzle, version, _)) = &previous
             && (puzzle.as_str(), version.as_str()) != (exercise.key(), exercise.version())
         {
@@ -662,12 +698,19 @@ fn enroll(
         None
     };
     let matched = if let Some(card) = legacy {
+        if let Some((key, version)) = full_line_store::game_study_binding_for_card(tx, &card)?
+            && key != puzzle
+            && exact_study_publication(tx, &key, &version)?.is_some()
+        {
+            return Ok(None);
+        }
         full_line_store::matching_card_binding(tx, &card, puzzle, &publication.version)?
             .map(|binding| (card, binding))
     } else {
         None
     };
     let (card, owned, bound_puzzle, bound_version) = if let Some((card, version)) = canonical {
+        adopt_canonical_study_address(tx, &card, puzzle, &version)?;
         let owned = binding.as_ref().is_some_and(|binding| binding.owned && binding.card == card);
         (card, owned, puzzle.to_owned(), version)
     } else if let Some((card, binding)) = matched {
@@ -711,12 +754,12 @@ pub(crate) fn enroll_issued(
 /// Accept at most one scheduled grade per game puzzle and Study day. The
 /// originating Tactics play owns the durable assessment and replay receipt.
 pub(crate) fn record_tactics_grade(
-    tx: &Transaction<'_>, puzzle: &str, day: &str, play: i64,
+    tx: &Transaction<'_>, card: &str, day: &str, play: i64,
 ) -> Result<bool> {
     Ok(tx.execute(
-        "INSERT INTO game_puzzle_tactics_grade(puzzle,study_day,play) VALUES (?1,?2,?3)
-         ON CONFLICT(puzzle,study_day) DO NOTHING",
-        (puzzle, day, play),
+        "INSERT INTO game_puzzle_tactics_grade(card,study_day,play) VALUES (?1,?2,?3)
+         ON CONFLICT(card,study_day) DO NOTHING",
+        (card, day, play),
     )? == 1)
 }
 
@@ -1020,7 +1063,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mounted_game_puzzle_grades_once_and_prepares_an_immediate_review()
+    async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_study()
     -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("collection.sqlite3");
@@ -1518,11 +1561,137 @@ mod tests {
         let snapshot = crate::db::learning_snapshot(&db, &card)?;
         let settled = crate::review::move_full_line_at(&mut db, crate::full_line::Move {
             dataset, play, step: 0, played: Some(movement.into()),
-        }, crate::review::FullLineSurface::Study, now)?;
+        }, crate::review::FullLineSurface::Study, now + 60)?;
         assert!(settled.view.result.is_some());
         // The reused card remains independently available after collection withdrawal.
         assert_ne!(crate::db::learning_snapshot(&db, &card)?, snapshot);
         assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_tactics_grade", [], |row| row.get::<_, i64>(0))?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_versions_of_one_shared_exercise_settle_without_grading_the_current_card() -> Result<()> {
+        use crate::study::{GamePuzzleStudyEffect, FullLineOutcome};
+
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&directory.path().join("shared-versions.sqlite3"))?;
+        let dataset = crate::db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        let day = crate::learning::day_at(now)?.parse()?;
+        let proof = chess::mates::prove(&chess::position(MATE_FEN)?, Instant::now() + Duration::from_secs(2))?.unwrap();
+        let branches = |count| proof.routes.iter().take(count).map(|moves| Branch {
+            moves: moves.clone(), endings: vec![], checkmate_finish: true,
+        }).collect();
+        assert!(proof.routes.len() > 1);
+        let movement = &proof.routes[0][0];
+        let exercise = |version, count| PublishedExercise::from_source("exercise", "versioned", version,
+            Route { fen: MATE_FEN.into(), moves: proof.routes[0].clone() },
+        )?.with_branches(branches(count));
+        let old = exercise("1".into(), 1)?;
+        let current = exercise("2".into(), 2)?;
+        let tx = db.transaction()?;
+        let card = crate::catalog::apply_tactic(&tx, &crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+            name: "Shared game lesson", route: old.route(), answers: &old.route().moves,
+            source: Some(("earlier", 7, movement)),
+        })?)?;
+        full_line_store::bind_existing_card(&tx, &old, &card)?;
+        link_exercise(&tx, "earlier", 7, Some(day), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &old, false)?;
+        assert_eq!(enroll_issued(&tx, old.key(), old.version())?.as_deref(), Some(card.as_str()));
+        crate::catalog::revise_game_fork(&tx, &card, &current, "Shared game lesson")?;
+        link_exercise(&tx, "later", 7, Some(day), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &current, false)?;
+        tx.commit()?;
+
+        let settle = |db: &mut Connection, id, version: &str| -> Result<FullLineOutcome> {
+            let play = start(db, Start {
+                dataset: dataset.clone(), puzzle: current.key().into(), revision: version.into(),
+                request: format!("00000000-0000-0000-0000-{id:012}"), practice: true,
+            })?;
+            let command = || crate::full_line::Move {
+                dataset: dataset.clone(), play: play.play, step: 0, played: Some(movement.clone()),
+            };
+            let response = |db: &mut Connection| crate::review::move_full_line_at(db, command(),
+                crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card }, now);
+            let settled = response(db)?;
+            let writes = db.total_changes();
+            assert_eq!(serde_json::to_value(response(db)?.view)?, serde_json::to_value(&settled.view)?);
+            assert_eq!(db.total_changes(), writes);
+            Ok(settled.view.result.unwrap())
+        };
+        let obsolete = settle(&mut db, 1, old.version())?;
+        assert!(matches!(obsolete.rating, crate::learning::Rating::Good));
+        assert!(matches!(obsolete.game_study, Some(GamePuzzleStudyEffect::Unavailable)));
+        assert!(crate::db::learning_snapshot(&db, &card)?.is_none());
+        let new = settle(&mut db, 2, current.version())?;
+        assert!(matches!(new.game_study, Some(GamePuzzleStudyEffect::Scheduled)));
+        assert!(crate::db::learning_snapshot(&db, &card)?.is_some());
+        assert_eq!(db.query_row(
+            "SELECT count(*) FROM game_puzzle_tactics_grade WHERE card=?1", [&card], |row| row.get::<_, i64>(0),
+        )?, 1);
+        assert_eq!(db.query_row(
+            "SELECT publication_version FROM game_puzzle_study WHERE puzzle=?1 AND card=?2",
+            (current.key(), &card), |row| row.get::<_, String>(0),
+        )?, current.version());
+        Ok(())
+    }
+
+    #[test]
+    fn listing_the_canonical_exercise_transfers_the_alias_enrollment_and_keeps_the_daily_grade() -> Result<()> {
+        use crate::study::GamePuzzleStudyEffect;
+
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&directory.path().join("canonical-address.sqlite3"))?;
+        let dataset = crate::db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        let today = crate::learning::day_at(now)?;
+        let newer = today.parse::<chrono::NaiveDate>()?;
+        let older = newer.pred_opt().unwrap();
+        let movement = "f7e8";
+        let exercise = |key| PublishedExercise::from_source("exercise", key, "1".into(), Route {
+            fen: MATE_FEN.into(), moves: vec![movement.into()],
+        })?.with_branches(vec![Branch { moves: vec![movement.into()], endings: vec![], checkmate_finish: true }]);
+        let canonical = exercise("canonical")?;
+        let alias = exercise("alias")?;
+        let tx = db.transaction()?;
+        let card = crate::catalog::apply_tactic(&tx, &crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+            name: "Shared game lesson", route: canonical.route(), answers: &canonical.route().moves,
+            source: Some(("earlier", 7, movement)),
+        })?)?;
+        full_line_store::bind_existing_card(&tx, &canonical, &card)?;
+        full_line_store::publish(&tx, &alias)?;
+        link_exercise(&tx, "earlier", 7, Some(older), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &alias, false)?;
+        tx.commit()?;
+        let finish = |db: &mut Connection, id, exercise: &PublishedExercise, played| -> Result<_> {
+            let play = start(db, Start {
+                dataset: dataset.clone(), puzzle: exercise.key().into(), revision: exercise.version().into(),
+                request: format!("00000000-0000-0000-0000-{id:012}"), practice: true,
+            })?;
+            Ok(crate::review::move_full_line_at(db, crate::full_line::Move {
+                dataset: dataset.clone(), play: play.play, step: 0, played,
+            }, crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card }, now)?
+                .view.result.unwrap().game_study.unwrap())
+        };
+        assert!(matches!(finish(&mut db, 1, &alias, Some(movement.into()))?, GamePuzzleStudyEffect::Scheduled));
+        assert!(matches!(finish(&mut db, 2, &alias, None)?, GamePuzzleStudyEffect::ReviewQueued));
+        let pending = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT obligation FROM queue_pending WHERE card_id=?1 AND immediate=1", [&card], |r| r.get(0))?)
+        };
+        let obligation = pending(&db)?;
+        let learned = crate::db::learning_snapshot(&db, &card)?;
+        let tx = db.transaction()?;
+        link_exercise(&tx, "later", 7, Some(newer), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &canonical, false)?;
+        assert!(prepare_study(&tx, &crate::daily_store::game_puzzle_start(&today)?, &today)?);
+        tx.commit()?;
+        assert_eq!(pending(&db)?, obligation);
+        assert!(study_binding(&db, alias.key())?.is_none());
+        assert_eq!(study_binding(&db, canonical.key())?.unwrap().card, card);
+        assert_eq!(db.query_row(
+            "SELECT game_played_day FROM prepared_queue WHERE card_id=?1", [&card], |r| r.get::<_, String>(0),
+        )?, today);
+        assert!(matches!(finish(&mut db, 3, &canonical, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
+        assert!(matches!(finish(&mut db, 4, &alias, None)?, GamePuzzleStudyEffect::Unavailable));
+        assert_eq!(pending(&db)?, obligation);
+        assert_eq!(crate::db::learning_snapshot(&db, &card)?, learned);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_tactics_grade", [], |r| r.get::<_, i64>(0))?, 1);
         Ok(())
     }
 

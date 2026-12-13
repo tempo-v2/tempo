@@ -85,7 +85,6 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::tests::collection_permissions_do_not_read_runner_control_or_gate_ordinary_work
     check_boundary capture_publication::simplest::tests::collection_intake_honors_the_mate_verdict_and_owner_operations
     check_boundary capture_publication::simplest::tests::collection_qualifies_found_and_missed_with_exact_score_resume
-    check_boundary game_puzzles::tests::mounted_game_puzzle_grades_once_and_prepares_an_immediate_review
     check_boundary game_puzzles::tests::game_intake_offers_recent_puzzles_after_regular_work_and_captures
     check_boundary game_puzzles::tests::corrected_game_date_fences_prepared_daily_next_before_intake
     check_boundary game_puzzles::tests::corrected_game_date_fences_explicit_games_backlog_before_intake
@@ -96,6 +95,8 @@ case "${1:-develop}" in
     check_boundary game_puzzles::tests::game_study_exhausted_cursor_does_not_scan_the_recent_archive
     check_boundary game_puzzles::tests::retired_or_superseded_game_publications_do_not_accept_stale_study_work
     check_boundary game_puzzles::tests::shared_occurrences_keep_one_card_and_the_newest_exact_date_until_the_last_withdrawal
+    check_boundary game_puzzles::tests::retained_versions_of_one_shared_exercise_settle_without_grading_the_current_card
+    check_boundary game_puzzles::tests::listing_the_canonical_exercise_transfers_the_alias_enrollment_and_keeps_the_daily_grade
     check_boundary capture_publication::simplest::tests::current_mate_precedence_commits_without_practice_membership_lookup
     check_boundary capture_publication::simplest::tests::retained_collection_mate_withdrawal_uses_queue_pacing
     check_boundary games::missed_tactics::tests::retained_review_rewording_preserves_accepted_scores

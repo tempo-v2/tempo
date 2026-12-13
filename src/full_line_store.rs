@@ -286,6 +286,13 @@ pub(crate) fn game_study_card(db: &Connection, puzzle: &str) -> Result<Option<(S
     ).optional()?)
 }
 
+pub(crate) fn game_study_binding_for_card(db: &Connection, card: &str) -> Result<Option<(String, String)>> {
+    Ok(db.query_row(
+        "SELECT puzzle,version FROM lichess_cards WHERE card=?1",
+        [card], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?)
+}
+
 pub fn issue_review(db: &Connection, card: &str, review: i64) -> Result<()> {
     db.execute("INSERT INTO lichess_plays(puzzle,version,mode,review) SELECT puzzle,version,'study',?2 FROM lichess_cards WHERE card=?1",
         params![card,review])?;

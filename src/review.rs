@@ -165,7 +165,7 @@ fn settle_game_puzzle(
         return Ok(());
     }
     let day = learning::day_at(now)?;
-    let first_grade = crate::game_puzzles::record_tactics_grade(tx, &issued.puzzle, &day, play)?;
+    let first_grade = crate::game_puzzles::record_tactics_grade(tx, &card, &day, play)?;
     let missed = matches!(rating, Rating::Again);
     if !first_grade && !missed {
         outcome.game_study = Some(GamePuzzleStudyEffect::AlreadyCounted);
