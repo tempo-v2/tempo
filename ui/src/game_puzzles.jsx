@@ -95,6 +95,10 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
   return <div className="controls">
     <span role="status">{status ? phases[status.phase] : "Archive status unavailable"}</span>
     {action && !pending && <button onClick={() => control({ dataset, revision: status.revision, paused: active })}>{action}</button>}
+    {status?.recent_failed && !pending && <button onClick={() => control({
+      dataset, revision: status.revision, retry_recent: true,
+      paused: ["paused", "pausing"].includes(status.phase),
+    })}>Retry recent game qualification</button>}
     {pending && !issue && <span role="status">Confirming archive command…</span>}
     {issue && <span role="alert">{issue} {pending && <button onClick={() => control(pending)}>Retry</button>}</span>}
   </div>;

@@ -136,12 +136,15 @@ pub(crate) struct PuzzleArchiveControl {
     dataset: String,
     revision: i64,
     paused: bool,
+    #[serde(default)]
+    retry_recent: bool,
 }
 
 #[derive(serde::Serialize)]
 pub(crate) struct PuzzleArchiveStatus {
     phase: &'static str,
     revision: i64,
+    recent_failed: bool,
 }
 
 pub(crate) fn puzzle_archive_status(
@@ -154,13 +157,15 @@ pub(crate) fn puzzle_archive_status(
 }
 
 fn state(db: &Connection) -> Result<PuzzleArchiveStatus> {
-    let (paused, revision, mate, material, draining): (bool, i64, Option<String>, Option<String>, bool) = db.query_row(
+    let (paused, revision, mate, material, draining, recent_failed): (bool, i64, Option<String>, Option<String>, bool, bool) = db.query_row(
         "SELECT c.paused,c.revision,m.status,s.status,
                 coalesce(m.status='running' OR (m.status='queued' AND m.game_payload_id IS NOT NULL),0) OR
-                coalesce(s.status='running' OR (s.status='queued' AND s.game_payload_id IS NOT NULL),0)
+                coalesce(s.status='running' OR (s.status='queued' AND s.game_payload_id IS NOT NULL),0),
+                coalesce(lm.status='failed',0) OR coalesce(ls.status='failed',0)
          FROM game_puzzle_archive c LEFT JOIN jobs m ON m.id=c.mate_job
-         LEFT JOIN jobs s ON s.id=c.material_job WHERE c.singleton=1",
-        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+         LEFT JOIN jobs s ON s.id=c.material_job LEFT JOIN jobs lm ON lm.id=c.live_mate_job
+         LEFT JOIN jobs ls ON ls.id=c.live_material_job WHERE c.singleton=1",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
     )?;
     let phase = match (paused, mate.as_deref(), material.as_deref()) {
         (true, _, _) if draining => "pausing",
@@ -175,7 +180,11 @@ fn state(db: &Connection) -> Result<PuzzleArchiveStatus> {
         }
         _ => "scanning",
     };
-    Ok(PuzzleArchiveStatus { phase, revision })
+    Ok(PuzzleArchiveStatus {
+        phase,
+        revision,
+        recent_failed,
+    })
 }
 
 pub(crate) fn puzzle_archive_control(
@@ -184,23 +193,28 @@ pub(crate) fn puzzle_archive_control(
 ) -> Result<PuzzleArchiveStatus> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::full_line_store::check_dataset(&tx, &input.dataset)?;
-    let (paused, revision, mate, material): (bool, i64, Option<i64>, Option<i64>) = tx.query_row(
-        "SELECT paused,revision,mate_job,material_job FROM game_puzzle_archive WHERE singleton=1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    let (paused, revision, last_recent, mate, material): (bool, i64, bool, Option<i64>, Option<i64>) = tx.query_row(
+        "SELECT paused,revision,last_recent_retry,CASE WHEN ?1 THEN live_mate_job ELSE mate_job END,
+             CASE WHEN ?1 THEN live_material_job ELSE material_job END
+         FROM game_puzzle_archive WHERE singleton=1",
+        [input.retry_recent],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     )?;
-    if input.revision.checked_add(1) == Some(revision) && input.paused == paused {
+    if input.revision.checked_add(1) == Some(revision)
+        && input.paused == paused
+        && input.retry_recent == last_recent
+    {
         return state(&tx);
     }
     ensure!(
-        input.revision == revision,
+        input.revision == revision && (!input.retry_recent || paused == input.paused),
         crate::study::Conflict::Submission
     );
     tx.execute(
-        "UPDATE game_puzzle_archive SET paused=?1,revision=revision+1 WHERE singleton=1",
-        [input.paused],
+        "UPDATE game_puzzle_archive SET paused=?1,revision=revision+1,last_recent_retry=?2 WHERE singleton=1",
+        params![input.paused, input.retry_recent],
     )?;
-    if !input.paused {
+    if input.retry_recent || !input.paused {
         for job in [mate, material].into_iter().flatten() {
             let detector: Option<String> = tx.query_row(
                 "UPDATE jobs SET status='queued',error=NULL WHERE id=?1 AND status='failed' RETURNING tactic_detector",
@@ -263,6 +277,7 @@ mod tests {
                 dataset,
                 revision: 0,
                 paused: true,
+                retry_recent: false,
             },
         )?;
         db.execute_batch(
@@ -311,6 +326,7 @@ mod tests {
             dataset: dataset.clone(),
             revision: 0,
             paused: true,
+            retry_recent: false,
         };
         assert_eq!(puzzle_archive_control(&mut db, pause())?.phase, "paused");
         assert_eq!(puzzle_archive_control(&mut db, pause())?.revision, 1);
@@ -324,6 +340,7 @@ mod tests {
                     dataset,
                     revision: 1,
                     paused: false,
+                    retry_recent: false,
                 }
             )?
             .phase,

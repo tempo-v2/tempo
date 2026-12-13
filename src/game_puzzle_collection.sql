@@ -18,6 +18,7 @@ CREATE TABLE game_puzzle_archive (
     through_ordinal INTEGER NOT NULL,
     paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
     revision INTEGER NOT NULL DEFAULT 0,
+    last_recent_retry INTEGER NOT NULL DEFAULT 0 CHECK(last_recent_retry IN (0,1)),
     mate_job INTEGER REFERENCES jobs(id),
     material_job INTEGER REFERENCES jobs(id),
     live_mate_job INTEGER REFERENCES jobs(id),
