@@ -74,7 +74,7 @@ mod tests {
     fn accepted_misses_disclose_only_saved_scores() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("db");
-        let mut db = Database::init(&path)?;
+        let mut db = Database::predecessor(&path, 97)?;
         let fen = "4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1";
         let played = "e1e2";
         let best = "a1a5";

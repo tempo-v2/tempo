@@ -318,10 +318,6 @@ fn link(
         chess::PuzzleTheme::MateInTwo
     }).or(material_theme);
     game_puzzles::link_exercise(tx, game, ply, day, label, theme, played, exercise, mate)?;
-    if !mate {
-        catalog::accept_material_verdict(tx, game, ply, 1)?;
-        games::missed_tactics::accept_material_verdict(tx, game, ply, 1)?;
-    }
     games::missed_tactics::project_saved_exercise(tx, game, ply, played, label, exercise, mate)
 }
 
@@ -340,7 +336,12 @@ pub(crate) fn link_accepted_study(
         return Ok(());
     };
     let exercise = match full_line_store::game_exercise_for_card(tx, &card)? {
-        Some(exercise) => Some(exercise),
+        Some(exercise) => {
+            if matches!(theme, chess::PuzzleTheme::HangingPiece) {
+                crate::game_tactic_feedback::bind_saved_capture_feedback(tx, &card, &exercise)?;
+            }
+            Some(exercise)
+        }
         None => legacy_capture(tx, game, ply, &card, fen, played)?.map(|(exercise, _)| exercise),
     };
     if let Some(exercise) = exercise {
@@ -348,7 +349,6 @@ pub(crate) fn link_accepted_study(
         let day = games::archived_source_day(tx, game)?;
         catalog::extend_game_puzzle_recency(tx, &card, day)?;
         game_puzzles::link_exercise(tx, game, ply, day, &label, theme, played, &exercise, false)?;
-        catalog::accept_material_verdict(tx, game, ply, 1)?;
         games::missed_tactics::project_retained_material(tx, game, ply, played, &label, &exercise)?;
     }
     Ok(())

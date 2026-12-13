@@ -1277,8 +1277,11 @@ mod tests {
             })?;
             assert_eq!(next.id, fresh);
             run(&read, &writer, &feed, &staging, &next, deadline(), &mut pacing)?;
-            let expected = [("compare_all", 2), ("mate_all", 1), ("simple_tactics_all", 1)].into_iter()
-                .map(|(operation, version)| (operation.to_owned(), version)).collect::<Vec<_>>();
+            let expected = [
+                ("compare_all", Detector::Repertoire.current_version()),
+                ("mate_all", Detector::Mate.current_version()),
+                ("simple_tactics_all", Detector::Simple.current_version()),
+            ].into_iter().map(|(operation, version)| (operation.to_owned(), version)).collect::<Vec<_>>();
             assert_eq!(lanes(fresh)?, expected);
             Ok(())
         })();

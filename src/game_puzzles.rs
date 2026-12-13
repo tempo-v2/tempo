@@ -124,6 +124,7 @@ pub(crate) fn has_occurrence(db: &Connection, game: &str, ply: usize) -> Result<
     )?)
 }
 
+#[cfg(test)]
 pub(crate) fn has_mate_occurrence(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND ply=?2 AND mate=1)",

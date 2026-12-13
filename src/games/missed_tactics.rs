@@ -198,9 +198,8 @@ pub(crate) fn project_retained_material(
     exercise: &crate::full_line::PublishedExercise,
 ) -> Result<()> {
     optional_review_projection(tx, || {
-        if material_verdict_revision(tx, game, ply)? <= 1 {
+        if material_verdict_revision(tx, game, ply)? == 0 {
             project_saved_exercise(tx, game, ply, played, motif, exercise, false)?;
-            accept_material_verdict(tx, game, ply, 1)?;
         }
         Ok(())
     })
@@ -209,8 +208,9 @@ pub(crate) fn project_retained_material(
 pub(crate) fn project_retained_fork_review(
     tx: &Transaction<'_>, game: &str, ply: usize,
     verified: Option<(crate::chess::forks::ForkPiece, &str)>, better: Option<&str>,
+    lesson_published: bool,
 ) -> Result<()> {
-    optional_review_projection(tx, || {
+    let project = || -> Result<()> {
         if material_verdict_revision(tx, game, ply)? == 0 {
             if let Some((piece, movement)) = verified {
                 super::publish_fork_review(tx, game, ply, piece, movement)?;
@@ -220,7 +220,8 @@ pub(crate) fn project_retained_fork_review(
             }
         }
         Ok(())
-    })
+    };
+    if lesson_published { optional_review_projection(tx, project) } else { project() }
 }
 
 fn optional_review_projection(tx: &Transaction<'_>, project: impl FnOnce() -> Result<()>) -> Result<()> {

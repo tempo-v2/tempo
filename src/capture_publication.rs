@@ -1091,7 +1091,9 @@ pub(crate) fn publish(
                 .context("Verified fork does not identify a detector root")
         }).transpose()?;
         let better = better_capture(&board, &candidate.played, decision)?;
-        games::missed_tactics::project_retained_fork_review(tx, &work.game, work.ply, verified, better)?;
+        games::missed_tactics::project_retained_fork_review(
+            tx, &work.game, work.ply, verified, better, outcome == "published",
+        )?;
     }
     ensure!(
         tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
@@ -2112,8 +2114,7 @@ mod tests {
         let (qualification, _) = include_str!("capture_publication.rs")
             .split_once("#[cfg(test)]\nmod tests")
             .expect("qualification source ends before the tests");
-        assert!(qualification.contains("games::publish_better_capture("));
-        assert!(qualification.contains("games::publish_fork_review("));
+        assert!(qualification.contains("games::missed_tactics::project_retained_fork_review("));
         assert!(
             !qualification.contains("game_better_captures") && !qualification.contains("game_fork_review"),
             "qualification must use the Games replay intake"
@@ -4510,16 +4511,19 @@ mod tests {
         assert_eq!(old_feedback["best_score"]["white"], -300);
 
         let new_attempt = issue(&db)?;
-        assert!(crate::full_line_store::for_review(&db, new_attempt)?.is_none());
-        let new_answer = review::answer(
+        let new_play = crate::full_line_store::for_review(&db, new_attempt)?
+            .context("Converted capture uses its published exercise")?;
+        let new_answer = review::move_full_line(
             &mut db,
-            AnswerIntentV1 {
+            crate::full_line::Move {
                 dataset: dataset.clone(),
-                attempt: new_attempt,
-                action: AnswerAction::Play(played.into()),
+                play: new_play,
+                step: 0,
+                played: Some(played.into()),
             },
+            review::FullLineSurface::Study,
         )?;
-        assert_eq!(serde_json::to_value(new_answer)?["rating"], "Again");
+        assert_eq!(new_answer.view.result.unwrap().rating.label(), "Again");
         let new_feedback: Value =
             serde_json::from_slice(&comparison.execute((dataset, new_attempt)).await?)?;
         assert_eq!(

@@ -320,6 +320,45 @@ fn exact_mate_survives_material_withdrawal() -> Result<()> {
 }
 
 #[test]
+fn accepted_exact_mate_replays_without_practice_reads() -> Result<()> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let dir = tempfile::tempdir()?;
+    let mut db = db::Database::init(&dir.path().join("mate-receipt.sqlite3"))?;
+    let fen = "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1";
+    let pgn = format!("[White \"Learner\"]\n[Black \"Opponent\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. Qg7# 1-0");
+    let archived = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+    let games::Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
+        anyhow::bail!("Expected an archived mate opportunity");
+    };
+    let board = chess::position(fen)?;
+    let proof = chess::mates::prove(&board, test_deadline())?.context("Exact mate")?;
+    let finding = crate::scanner::MateFinding {
+        ply: 0, fen: fen.into(), played: "f7g7".into(), position: chess::position_id(&board), proof, covered: false,
+    };
+    let tx = db.transaction()?;
+    tx.execute("INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome)
+        VALUES (?1,0,?2,1,'played')", params![game, finding.position])?;
+    assert_eq!(game_mates::publish_shared(&tx, &game, &finding)?, 1);
+    assert!(game_puzzles::has_mate_occurrence(&tx, &game, 0)?);
+    assert_eq!(tx.query_row("SELECT card FROM game_mate_findings WHERE game_id=?1 AND ply=0", [&game],
+        |row| row.get::<_, String>(0))?, chess::id(&["game-puzzle-v1", &game, "0"]));
+    tx.commit()?;
+    db.flush_prepared_statement_cache();
+    db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+        AuthAction::Read { table_name: "game_puzzle_collection", .. } => Authorization::Deny,
+        _ => Authorization::Allow,
+    }));
+    assert!(game_puzzles::has_mate_occurrence(&db, &game, 0).is_err());
+    let tx = db.transaction()?;
+    let before = tx.total_changes();
+    assert_eq!(game_mates::publish_shared(&tx, &game, &finding)?, 0);
+    assert_eq!(tx.total_changes(), before);
+    tx.commit()?;
+    Ok(())
+}
+
+#[test]
 fn exchange_root_variation_is_addressed_and_fenced_by_engine_generation() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut db = db::Database::init(&temp.path().join("db"))?;

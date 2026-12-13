@@ -395,6 +395,7 @@ pub(crate) fn game_puzzle_archive_status(
     } else {
         match scan.phase {
             ArchiveScanPhase::Idle => "idle",
+            ArchiveScanPhase::Previous => "previous",
             ArchiveScanPhase::Pausing => "pausing",
             ArchiveScanPhase::Paused => "paused",
             ArchiveScanPhase::Failed => "failed",
@@ -422,6 +423,7 @@ query!(game_puzzle_archive, GamePuzzleArchiveQuery, GamePuzzleArchiveStatus,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
     use axum::{ServiceExt, body::Body, http::{Request, StatusCode}};
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use std::sync::Arc;
@@ -507,7 +509,9 @@ mod tests {
         assert_eq!(still_pending["phase"], "qualifying");
 
         setup.execute("UPDATE game_puzzle_reuse_pending SET archive=0 WHERE work=?1", [shared])?;
-        assert_eq!(status().await?.1["phase"], "complete");
+        let previous = status().await?.1;
+        assert_eq!(previous["phase"], "previous");
+        assert_eq!(previous["retained_controls"], false);
         setup.execute(
             "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,collection_detector_revision)
              VALUES ('scanned-game',0,9223372036854775807,1,'unused','unused','unused','[]','[]',1)",
@@ -515,15 +519,28 @@ mod tests {
         )?;
         assert_eq!(status().await?.1["phase"], "qualifying");
         setup.execute("UPDATE simple_game_tactic_work SET outcome='rejected' WHERE archive=1", [])?;
-        assert_eq!(status().await?.1["phase"], "complete");
-        setup.execute(
+        assert_eq!(status().await?.1["phase"], "previous");
+
+        let scan = job_store::start(&mut setup, job_store::NewJob::Command(job_store::StartJob {
+            provider: "archive".into(), operation: "scan".into(),
+        }), &job_store::Admission::Enabled)?;
+        assert_eq!(status().await?.1["phase"], "scanning");
+        let claimed = job_store::next(&mut setup, None, true)?.context("Current archive scan")?;
+        assert_eq!(claimed.id, scan);
+        let tx = setup.transaction()?;
+        job_store::start_archive_scan(&tx, scan, "fixture")?;
+        tx.execute("UPDATE jobs SET status='done' WHERE id=?1 OR parent_id=?1", [scan])?;
+        tx.execute(
             "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,review_saved,position_id,played,fen,candidates,legal)
-             VALUES ('scanned-game',0,2,1,1,'unused','unused','unused','[]','[]')",
-            [],
+             VALUES ('scanned-game',0,?1,1,1,'unused','unused','unused','[]','[]')",
+            [crate::scanner::SHARED_MATERIAL_VERSION],
         )?;
+        tx.commit()?;
         let current = status().await?.1;
         assert_eq!(current["phase"], "qualifying");
         assert_eq!(current["retained_controls"], false);
+        setup.execute("UPDATE simple_game_tactic_work SET outcome='rejected' WHERE archive=1", [])?;
+        assert_eq!(status().await?.1["phase"], "complete");
         Ok(())
     }
 }

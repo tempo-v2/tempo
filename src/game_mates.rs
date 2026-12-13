@@ -339,13 +339,12 @@ pub(crate) fn accept_material_mate(
 /// on-demand practice, including when the learner played a shortest mate.
 pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -> Result<usize> {
     use crate::game_tactic_publication::{QualifiedGameTactic, publish_qualified_game_tactic};
-    let accepted: Option<String> = tx.query_row(
-        "SELECT outcome FROM game_mate_findings WHERE game_id=?1 AND ply=?2",
+    let accepted: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_mate_findings WHERE game_id=?1 AND ply=?2
+            AND (outcome='covered' OR card IS NOT NULL))",
         params![game, finding.ply], |row| row.get(0),
-    ).optional()?;
-    if accepted.as_deref() == Some("covered")
-        || (accepted.is_some() && crate::game_puzzles::has_mate_occurrence(tx, game, finding.ply)?)
-    {
+    )?;
+    if accepted {
         return Ok(0);
     }
     let board = chess::position(&finding.fen)?;
@@ -406,7 +405,11 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
     }
     tx.execute(
         "INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome,card)
-         VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT DO NOTHING",
+         VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(game_id,ply) DO UPDATE SET card=excluded.card
+         WHERE game_mate_findings.outcome='played' AND game_mate_findings.card IS NULL
+           AND excluded.outcome='played' AND excluded.card IS NOT NULL
+           AND game_mate_findings.position_id=excluded.position_id
+           AND game_mate_findings.distance=excluded.distance",
         params![game, finding.ply, finding.position, proof.distance, outcome, card],
     )?;
     Ok(1)
@@ -420,7 +423,11 @@ pub(crate) fn record_reconciled_mate(
     let found = exercise.branches().iter().any(|branch| branch.moves[0] == played);
     tx.execute(
         "INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome,card)
-         VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT DO NOTHING",
+         VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(game_id,ply) DO UPDATE SET card=excluded.card
+         WHERE game_mate_findings.outcome='played' AND game_mate_findings.card IS NULL
+           AND excluded.outcome='played' AND excluded.card IS NOT NULL
+           AND game_mate_findings.position_id=excluded.position_id
+           AND game_mate_findings.distance=excluded.distance",
         params![game, ply, position, exercise.route().moves.len().div_ceil(2),
             if found { "played" } else { "published" }, card],
     )?;

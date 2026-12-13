@@ -6,7 +6,8 @@ proved tactic use the same replay controls. Scan archive submits an explicit
 background scan of older games. The revision-aware progress read distinguishes an
 older scan, current candidate scanning, a finished candidate scan and a failed
 scan. Qualification pending covers all unfinished Games verdicts in the active
-dataset. A failure of the progress read leaves confirmed results usable.
+dataset. Game Puzzles identifies an earlier detector after its retained work
+settles. A failed progress read leaves confirmed results usable.
 
 ## Qualification
 
@@ -65,7 +66,9 @@ practice link when a matching exercise is available. Both Found and Missed
 enter the existing 90-day Study eligibility policy, with the usual holds
 and daily allowance exemption.
 Collection practice uses the same branches and remains ungraded. Publication
-preserves issued versions, receipts and Learning, and writes the addressed
+preserves issued versions, receipts and Learning. Linking a retained recipe
+preserves its typed theme and comparison without recording a new qualification
+verdict. Publication writes the addressed
 eligibility projection without waiting for a prepared order.
 Games browsing reads only dataset identity,
 addressed archive headers and saved display facts. It admits one physical read

@@ -175,6 +175,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::retained_mate_tests::schema_95_migration_preserves_empty_verdict_authority_without_worker_replay
     check_boundary capture_publication::simplest::retained_mate_tests::older_scored_mate_fences_both_destinations
     check_boundary capture_publication::simplest::retained_mate_tests::exact_mate_survives_material_withdrawal
+    check_boundary capture_publication::simplest::retained_mate_tests::accepted_exact_mate_replays_without_practice_reads
     check_boundary capture_publication::simplest::retained_mate_tests::exchange_root_variation_is_addressed_and_fenced_by_engine_generation
     check_boundary capture_publication::simplest::retained_mate_tests::shared_exchange_publishes_the_same_version_for_games_study_and_collection
     check_boundary capture_publication::simplest::retained_mate_tests::shared_fork_enrollment_keeps_the_games_verdict_and_uses_one_version

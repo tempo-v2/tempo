@@ -12,6 +12,7 @@ const pieces = {
 };
 const phases = {
   idle: "Archive scan has not started",
+  previous: "Archive was scanned with an earlier detector",
   scanning: "Scanning your game archive…",
   qualifying: "Verifying tactics from your games…",
   pausing: "Pausing after the current game…",

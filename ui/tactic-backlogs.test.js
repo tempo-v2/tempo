@@ -124,6 +124,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     let lost = true;
     let lostNext = true;
     let archivePaused = false;
+    let predecessorSettled = false;
     const requests = [];
     const opened = [];
     t.mock.method(globalThis, "fetch", async (path, options) => {
@@ -181,6 +182,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           }
           return Response.json({ revision: 1, paused: true });
         case "/api/tactics/game-puzzles/archive?dataset=" + dataset:
+          if (predecessorSettled) return Response.json({ phase: "previous", revision: 1, retained_controls: false });
           return archivePaused
             ? Response.json({ error: "Status unavailable" }, { status: 503 })
             : Response.json({ phase: "qualifying", revision: 0 });
@@ -285,6 +287,7 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.match(document.body.textContent, /Archive pause accepted/);
     assert.match(document.body.textContent, /Archive status unavailable/);
     assert.equal(button("Retry"), undefined, "A failed status fetch cannot reopen an accepted command");
+    predecessorSettled = true;
 
     await click("Scheduled Study");
     assert.deepEqual(requests.splice(0), [...reads("/api/study", "/api/context"), next("games")]);
@@ -299,6 +302,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     requests.splice(0);
     await click("From your games");
     await click("Puzzles");
+    assert.match(document.body.textContent, /Archive was scanned with an earlier detector/);
+    assert.ok(button("Scan archive"));
     await click("Found");
     assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
     await click("Game puzzleFoundMove 42022-01-01Practice →");

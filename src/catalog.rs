@@ -1880,22 +1880,22 @@ pub(crate) struct GameMaterialRecipe {
 }
 
 /// Address the active, already-qualified material recipe owned by this occurrence.
-/// A saved full-line recipe proves the route but has no authoritative theme.
+/// A predecessor capture retains its typed theme when bound to published branches.
 pub(crate) fn game_material_recipe(
     db: &Connection, game: &str, ply: usize, fen: &str, played: &str,
 ) -> Result<Option<GameMaterialRecipe>> {
-    let saved: Option<(String, Option<String>, Option<String>, bool)> = db.query_row(
+    let saved: Option<(String, Option<String>, Option<String>, bool, bool)> = db.query_row(
         "SELECT t.name,CASE WHEN octet_length(c.answers)<=4096 THEN c.answers END,
-                CASE WHEN octet_length(v.branches)<=65536 THEN v.branches END,l.card IS NOT NULL
+                CASE WHEN octet_length(v.branches)<=65536 THEN v.branches END,l.card IS NOT NULL,t.game_discovery
          FROM tactics t JOIN cards c ON c.id=t.id
          LEFT JOIN lichess_cards l ON l.card=t.id
          LEFT JOIN lichess_versions v ON v.puzzle=l.puzzle AND v.version=l.version AND v.fen=c.fen
          WHERE t.game_id=?1 AND t.game_ply=?2 AND c.fen=?3 AND c.played_move=?4
            AND t.retired=0 AND c.quarantined=0 AND c.kind='tactic'
            AND ((l.card IS NULL AND t.game_discovery=0) OR v.branches IS NOT NULL)",
-        params![game, ply, fen, played], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        params![game, ply, fen, played], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     ).optional()?;
-    let Some((label, Some(answers), branches, full_line)) = saved else { return Ok(None) };
+    let Some((label, Some(answers), branches, full_line, discovery)) = saved else { return Ok(None) };
     let Ok(answers) = serde_json::from_str::<Vec<String>>(&answers) else { return Ok(None) };
     if answers.iter().any(|root| root == played) {
         return Ok(None);
@@ -1906,7 +1906,8 @@ pub(crate) fn game_material_recipe(
         if roots != answers.iter().collect() {
             return Ok(None);
         }
-        (chess::PuzzleTheme::Unclassified, branches)
+        let theme = if discovery { chess::PuzzleTheme::Unclassified } else { chess::PuzzleTheme::HangingPiece };
+        (theme, branches)
     } else if full_line {
         return Ok(None);
     } else {

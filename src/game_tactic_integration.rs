@@ -439,7 +439,7 @@ async fn archive_rescan_keeps_issued_capture_feedback_and_settles_the_new_verdic
             rusqlite::params![game, card],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        assert_eq!((outcome.as_str(), feedback_records, active_captures), ("published", 2, 1));
+        assert_eq!((outcome.as_str(), feedback_records, active_captures), ("published", 3, 1));
         let feedback: Value = http.get(format!("{origin}/api/study/tactic-feedback/{attempt}?dataset={dataset}"))
             .send().await?.error_for_status()?.json().await?;
         assert_eq!(feedback, old_feedback);

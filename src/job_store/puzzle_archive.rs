@@ -151,6 +151,7 @@ pub(crate) struct PuzzleArchiveControl {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ArchiveScanPhase {
     Idle,
+    Previous,
     Pausing,
     Paused,
     Failed,
@@ -199,6 +200,8 @@ pub(crate) fn archive_scan_status(db: &Connection) -> Result<ArchiveScanStatus> 
             "scanning" => ArchiveScanPhase::Scanning,
             "failed" => ArchiveScanPhase::Failed,
             "scanned" => ArchiveScanPhase::Scanned,
+            "previous" => ArchiveScanPhase::Previous,
+            "missing" if retained_phase == ArchiveScanPhase::Scanned => ArchiveScanPhase::Previous,
             _ => retained_phase,
         }
     } else {
@@ -488,7 +491,7 @@ mod tests {
         assert_eq!(accepted, PuzzleArchiveReceipt { revision: 2, paused: true });
         let status = archive_scan_status(&db)?;
         assert!(!status.recent_failed);
-        assert_eq!(status.phase, ArchiveScanPhase::Scanned);
+        assert_eq!(status.phase, ArchiveScanPhase::Previous);
         assert!(status.retained_paused);
         assert_eq!(
             puzzle_archive_control(&mut db, retry())?,
