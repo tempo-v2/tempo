@@ -802,7 +802,8 @@ pub(crate) fn claim(
     if let Some(failed) = failed {
         fail_turn(&tx, failed)?;
     }
-    let collection_paused = puzzle_archive_paused(&tx)?;
+    // Losing the optional control closes only new collection archive turns.
+    let collection_paused = puzzle_archive_paused(&tx).unwrap_or(true);
     let ready = tx.query_row(
         "SELECT ready_order,id FROM jobs INDEXED BY jobs_ready_order
          WHERE status='queued' AND deferred_intake IS NULL

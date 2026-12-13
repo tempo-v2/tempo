@@ -221,6 +221,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unavailable_collection_control_does_not_block_ordinary_claims() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let dir = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&dir.path().join("jobs.sqlite3"))?;
+        let tx = db.transaction()?;
+        seed_puzzle_collection(&tx)?;
+        tx.commit()?;
+        db.execute(
+            "INSERT INTO jobs(provider,operation,username,status)
+            VALUES ('archive','scan','','queued')",
+            [],
+        )?;
+        let expected = db.last_insert_rowid();
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "game_puzzle_archive",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert!(
+            puzzle_archive_paused(&db).is_err(),
+            "Test must actually deny the optional read"
+        );
+        assert_eq!(claim(&mut db, None, true, true)?.unwrap().id, expected);
+        Ok(())
+    }
+
+    #[test]
     fn paused_collection_does_not_consume_user_job_capacity() -> Result<()> {
         let work = tempfile::tempdir()?;
         let mut db = crate::Database::init(&work.path().join("jobs.sqlite3"))?;

@@ -274,7 +274,6 @@ pub(super) fn offer(db: &Connection, now: i64) -> Result<Value> {
 }
 
 fn next_id(db: &Connection, now: i64, reviewed_first: bool) -> Result<Option<i64>> {
-    let archive_paused = crate::job_store::puzzle_archive_paused(db)?;
     for reviewed in [reviewed_first, !reviewed_first] {
         let (fresh_turns, deferred_archive) = db.query_row(
             "SELECT fresh_turns,deferred_archive FROM simple_tactic_scheduling WHERE review_saved=?1",
@@ -298,7 +297,9 @@ fn next_id(db: &Connection, now: i64, reviewed_first: bool) -> Result<Option<i64
         };
         for archive in [archive_first, !archive_first] {
             for sql in queries {
-                let head = if reviewed && archive && archive_paused {
+                let archive_unavailable = reviewed && archive
+                    && crate::job_store::puzzle_archive_paused(db).unwrap_or(true);
+                let head = if archive_unavailable {
                     db.query_row(
                         "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_unpaused_archive
                          WHERE outcome IS NULL AND review_saved=1 AND archive=1 AND collection_detector_revision IS NULL AND retry_at<=?1
