@@ -206,30 +206,6 @@ fn next_id(db: &Connection, now: i64, reviewed_first: bool) -> Result<Option<i64
     Ok(None)
 }
 
-pub(super) fn owns_review(db: &Connection, game: &str, ply: usize) -> Result<bool> {
-    if db::Database::version(db)? < db::SIMPLE_GAME_TACTICS_SCHEMA {
-        return Ok(false);
-    }
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work
-            WHERE game_id=?1 AND ply=?2 AND review_saved=1)",
-        params![game, ply],
-        |row| row.get(0),
-    )?)
-}
-
-pub(super) fn owns_publication(db: &Connection, game: &str, ply: usize) -> Result<bool> {
-    if db::Database::version(db)? < db::SIMPLE_GAME_TACTICS_SCHEMA {
-        return Ok(false);
-    }
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work
-            WHERE game_id=?1 AND ply=?2 AND outcome IS NOT NULL)",
-        params![game, ply],
-        |row| row.get(0),
-    )?)
-}
-
 fn addressed(db: &Connection, work: &Work) -> Result<(Occurrence, i64, usize)> {
     let FindingKind::Simple {
         id,
@@ -491,6 +467,7 @@ pub(crate) enum Prepared {
 
 #[derive(Default)]
 pub(crate) struct Review {
+    learner_mate: bool,
     missed: Option<Missed>,
     verified_fork: Option<forks::ForkRoot>,
     better_capture: Option<String>,
@@ -584,16 +561,15 @@ pub(crate) fn prepare(
     };
     let lines = tactic_qualification::validated_roots(&board, &chess::legal(&board), DEPTH, &frame)
         .map_err(super::InvalidEvidence)?;
-    let mate = game_mates::scored_mate(&board, lines)
-        || game_mates::has_accepted_mate(db, &work.game, work.ply)?
-        || super::retained_learner_mate(db, &work.game, work.ply, &work.fen, &found.played, &board)?
-        || chess::mates::prove(&board, deadline)
-            .map_err(|_| Unavailable)?
-            .is_some();
+    let accepted_mate = game_mates::has_accepted_mate(db, &work.game, work.ply)?
+        || game_mates::has_material_mate(db, &work.game, work.ply, &work.fen, &found.played)?;
+    let new_mate = !accepted_mate && (game_mates::scored_mate(&board, lines)
+        || chess::mates::prove(&board, deadline).map_err(|_| Unavailable)?.is_some());
+    let mate = accepted_mate || new_mate;
     let reviewing = cursor == found.legal.len();
     let empty = || {
         if reviewing {
-            Prepared::Review(Review::default())
+            Prepared::Review(Review { learner_mate: new_mate, ..Review::default() })
         } else {
             Prepared::Finish(None)
         }
@@ -763,7 +739,14 @@ pub(crate) fn apply(
             "kept"
         }
         Prepared::Review(review) => {
-            save_review(tx, &found, review)?;
+            if review.learner_mate {
+                game_mates::accept_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?;
+                games::missed_tactics::withdraw_material_review(tx, &work.game, work.ply)?;
+            }
+            if found.revision > games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)? {
+                save_review(tx, &found, review)?;
+                games::missed_tactics::accept_material_verdict(tx, &work.game, work.ply, found.revision)?;
+            }
             tx.execute(
                 "UPDATE simple_game_tactic_work SET cursor=cursor+1,review_saved=1,failures=0,retry_at=?2 WHERE id=?1",
                 params![id, now],
@@ -779,7 +762,19 @@ pub(crate) fn apply(
             "kept"
         }
         Prepared::Finish(lesson) => {
-            let outcome = finish(tx, &found, lesson.as_ref(), permit)?;
+            let outcome = if found.revision > catalog::material_verdict_revision(tx, &work.game, work.ply)? {
+                let outcome = finish(tx, &found, lesson.as_ref(), permit)?;
+                catalog::accept_material_verdict(tx, &work.game, work.ply, found.revision)?;
+                outcome
+            } else {
+                if game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?
+                    && catalog::active_game_material(tx, &work.game, work.ply)?
+                {
+                    permit.require()?;
+                    catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
+                }
+                "kept"
+            };
             tx.execute(
                 "UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1",
                 params![id, outcome],
@@ -817,11 +812,9 @@ fn finish(
     let Work { game, ply, fen, .. } = &found.work;
     let claim = game_mates::material_claim(tx, game, *ply)?;
     let held = claim == game_mates::MaterialClaim::Held;
-    let retained_mate = !held && super::retained_learner_mate(
-        tx, game, *ply, fen, &found.played, &chess::position(fen)?,
-    )?;
+    let retained_mate = !held && game_mates::has_material_mate(tx, game, *ply, fen, &found.played)?;
     let lesson = if retained_mate {
-        withdraw_material_review(tx, game, *ply)?;
+        games::missed_tactics::withdraw_material_review(tx, game, *ply)?;
         None
     } else {
         lesson
@@ -911,21 +904,15 @@ fn finish(
     Ok(outcome)
 }
 
-pub(super) fn withdraw_material_review(
-    tx: &Transaction<'_>, game: &str, ply: usize,
-) -> Result<()> {
-    games::reconcile_material_review(tx, game, ply, None, None)?;
-    games::missed_tactics::withdraw_for_mate(tx, game, ply)
-}
-
 fn save_review(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Result<()> {
     let Work { game, ply, fen, .. } = &found.work;
+    if review.learner_mate {
+        return Ok(());
+    }
     if game_mates::has_accepted_mate(tx, game, *ply)?
-        || super::retained_learner_mate(
-            tx, game, *ply, fen, &found.played, &chess::position(fen)?,
-        )?
+        || game_mates::has_material_mate(tx, game, *ply, fen, &found.played)?
     {
-        return withdraw_material_review(tx, game, *ply);
+        return games::missed_tactics::withdraw_material_review(tx, game, *ply);
     }
     games::reconcile_material_review(
         tx,
@@ -1210,7 +1197,7 @@ mod tests {
             } else {
                 assert_eq!(reply["status"], "ok", "{reply}");
                 archive_review_served |= game == "archive-review";
-                review_saved = owns_review(&reader, "fresh-review", 0)?;
+                review_saved = games::missed_tactics::material_verdict_revision(&reader, "fresh-review", 0)? > 0;
                 if review_saved {
                     break;
                 }
@@ -1413,6 +1400,7 @@ mod tests {
             let evidence = super::super::test_support::fixture_evidence(&work, root)?;
             writer.flush_prepared_statement_cache();
             writer.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Read { table_name: "simple_game_tactic_work", .. } => Authorization::Deny,
                 AuthAction::Insert { .. } | AuthAction::Delete { .. } => Authorization::Deny,
                 AuthAction::Update { table_name, .. }
                     if table_name != table
@@ -1423,6 +1411,14 @@ mod tests {
                 }
                 _ => Authorization::Allow,
             }));
+            // The former publication gate must fail under this exact policy.
+            let old_gate = writer.query_row(
+                "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work
+                 WHERE game_id=?1 AND ply=?2 AND outcome IS NOT NULL)",
+                params![game, 0],
+                |row| row.get::<_, bool>(0),
+            );
+            assert!(old_gate.is_err(), "the predecessor read must be denied");
             assert_eq!(
                 super::super::submit(&mut writer, &work, &evidence, deadline)?,
                 "kept",

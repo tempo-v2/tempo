@@ -89,6 +89,16 @@ Revision 1 applies mismatch facts. Revision 2 also updates Drill prefix
 counts and records the original report version. The displayed comparison is
 current while both the comparator and authored basis match.
 
+The Games review and Catalog each accept a verdict revision for the exact game
+and ply in the same transaction as its effects. An accepted empty verdict
+reserves the same authority as a published finding. Retained submissions read
+those destination-owned facts. They can settle their original receipt without
+changing a destination that already accepted the shared verdict. An accepted mate
+at the exact game, ply, FEN and played move takes precedence, including when it
+arrives after an ordinary material verdict. The stopped schema 96 migration
+imports the accepted authority and mate facts from predecessor rows. It leaves
+the Runner work, score cursors, and receipts in place.
+
 Retained material jobs keep their original depth-10 qualification, comparison
 frames and exact receipts. When a retained job changes published content or
 availability, it still uses the existing Queue offer interval. A retained

@@ -309,3 +309,25 @@ pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -
     )?;
     Ok(1)
 }
+
+pub(crate) fn has_material_mate(
+    db: &Connection, game: &str, ply: usize, fen: &str, played: &str,
+) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_material_mate_facts
+            WHERE game_id=?1 AND ply=?2 AND fen=?3 AND played=?4)",
+        params![game, ply, fen, played],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn accept_material_mate(
+    tx: &Transaction<'_>, game: &str, ply: usize, fen: &str, played: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO game_material_mate_facts(game_id,ply,fen,played) VALUES(?1,?2,?3,?4)
+         ON CONFLICT DO NOTHING",
+        params![game, ply, fen, played],
+    )?;
+    Ok(())
+}

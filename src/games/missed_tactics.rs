@@ -74,6 +74,13 @@ pub(crate) fn withdraw(tx: &Transaction<'_>, game: &str, ply: usize, revision: i
     Ok(())
 }
 
+pub(crate) fn withdraw_material_review(
+    tx: &Transaction<'_>, game: &str, ply: usize,
+) -> Result<()> {
+    super::reconcile_material_review(tx, game, ply, None, None)?;
+    withdraw_for_mate(tx, game, ply)
+}
+
 pub(crate) fn withdraw_for_mate(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
     tx.execute(
         "DELETE FROM missed_game_tactics WHERE game_id=?1 AND ply=?2 AND mate=0",
@@ -188,4 +195,35 @@ pub(crate) fn browse(db: &mut Connection, query: Query) -> Result<Page> {
         rows,
         more,
     })
+}
+
+/// The latest accepted verdict, including a verdict with no published content.
+pub(crate) fn material_verdict_revision(
+    db: &rusqlite::Connection,
+    game: &str,
+    ply: usize,
+) -> anyhow::Result<i64> {
+    if crate::db::Database::version(db)? < crate::db::SCHEMA {
+        return Ok(0);
+    }
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT revision FROM game_material_review_verdicts WHERE game_id=?1 AND ply=?2), 0)",
+        rusqlite::params![game, ply],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn accept_material_verdict(
+    tx: &rusqlite::Transaction<'_>,
+    game: &str,
+    ply: usize,
+    revision: i64,
+) -> anyhow::Result<()> {
+    tx.execute(
+        "INSERT INTO game_material_review_verdicts(game_id,ply,revision) VALUES(?1,?2,?3)
+         ON CONFLICT(game_id,ply) DO UPDATE SET revision=excluded.revision
+         WHERE excluded.revision>revision",
+        rusqlite::params![game, ply, revision],
+    )?;
+    Ok(())
 }

@@ -3249,3 +3249,34 @@ mod tests {
         Ok(())
     }
 }
+
+/// The latest accepted verdict, including a verdict with no published content.
+pub(crate) fn material_verdict_revision(
+    db: &rusqlite::Connection,
+    game: &str,
+    ply: usize,
+) -> anyhow::Result<i64> {
+    if crate::db::Database::version(db)? < crate::db::SCHEMA {
+        return Ok(0);
+    }
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT revision FROM catalog_game_material_verdicts WHERE game_id=?1 AND ply=?2), 0)",
+        rusqlite::params![game, ply],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn accept_material_verdict(
+    tx: &rusqlite::Transaction<'_>,
+    game: &str,
+    ply: usize,
+    revision: i64,
+) -> anyhow::Result<()> {
+    tx.execute(
+        "INSERT INTO catalog_game_material_verdicts(game_id,ply,revision) VALUES(?1,?2,?3)
+         ON CONFLICT(game_id,ply) DO UPDATE SET revision=excluded.revision
+         WHERE excluded.revision>revision",
+        rusqlite::params![game, ply, revision],
+    )?;
+    Ok(())
+}

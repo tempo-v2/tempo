@@ -1794,7 +1794,10 @@ mod tests {
         tx.commit()?;
         // Recreate the earlier schema-94 candidate that had staged the job.
         db.execute_batch(
-            "DROP TABLE game_material_mate_withdrawals;
+            "DROP TABLE game_material_mate_facts;
+         DROP TABLE catalog_game_material_verdicts;
+         DROP TABLE game_material_review_verdicts;
+         DROP TABLE game_material_mate_withdrawals;
              DROP TABLE mate_review_recovery_pending;
              PRAGMA user_version=94;",
         )?;

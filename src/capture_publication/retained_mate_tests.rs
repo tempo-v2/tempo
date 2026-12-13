@@ -202,3 +202,89 @@ fn retained_mate_receipt_fences_review_and_catalog_in_both_orders() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn schema_95_migration_preserves_empty_verdict_authority_without_worker_replay() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("db");
+    let mut db = db::Database::predecessor(&path, 95)?;
+    let tx = db.transaction()?;
+    games::test_puzzle_game(&tx, "settled", None)?;
+    games::test_puzzle_game(&tx, "pending", None)?;
+    let board = chess::position(FEN)?;
+    let finding = SimpleFinding {
+        ply: 0,
+        position: chess::position_id(&board),
+        fen: FEN.into(),
+        played: PLAYED.into(),
+        legal: chess::legal(&board),
+        captures: vec![CAPTURE.into()],
+        forks: Vec::new(),
+        lines: Vec::new(),
+    };
+    record(&tx, 1, "settled", &finding, false)?;
+    record(&tx, 1, "pending", &finding, true)?;
+    tx.execute(
+        "UPDATE simple_game_tactic_work SET review_saved=1,outcome='kept' WHERE game_id='settled'",
+        [],
+    )?;
+    tx.commit()?;
+    drop(db);
+    db::Database::migrate_games(&path)?;
+    db::Database::migrate_games(&path)?;
+    let db = db::Database::init(&path)?;
+    assert_eq!(games::missed_tactics::material_verdict_revision(&db, "settled", 0)?, 1);
+    assert_eq!(catalog::material_verdict_revision(&db, "settled", 0)?, 1);
+    assert_eq!(games::missed_tactics::material_verdict_revision(&db, "pending", 0)?, 0);
+    assert_eq!(catalog::material_verdict_revision(&db, "pending", 0)?, 0);
+    assert_eq!(db.query_row("SELECT count(*) FROM missed_game_tactics", [], |r| r.get::<_, i64>(0))?, 0);
+    let pending: Work = serde_json::from_value(offer(&db, 0)?["work"].clone())?;
+    assert_eq!(pending.game, "pending");
+    assert!(matches!(pending.kind, FindingKind::Simple { cursor: 0, generation: 0, .. }));
+    Ok(())
+}
+
+#[test]
+fn older_scored_mate_fences_both_destinations() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("db");
+    let (db, game, legacy, _) = open_fixture(&path)?;
+    drop(db);
+    db::Database::migrate_games(&path)?;
+    let mut db = db::Database::init(&path)?;
+    let review = finish_root_scores(&mut db, &game)?;
+    let FindingKind::Simple { id, .. } = review.kind else {
+        unreachable!()
+    };
+    let occurrence = occurrence(&db, id)?.context("scored fixture")?;
+    let mut scores: Vec<Root> = serde_json::from_str(&occurrence.scores)?;
+    scores.iter_mut().find(|root| root.first_move == CAPTURE).unwrap().score =
+        Score::Mate { winner: Side::Black, moves: 4 };
+    let tx = db.transaction()?;
+    tx.execute(
+        "UPDATE simple_game_tactic_work SET scores=?2 WHERE id=?1",
+        params![id, serde_json::to_string(&scores)?],
+    )?;
+    games::missed_tactics::accept_material_verdict(&tx, &game, 0, 2)?;
+    tx.commit()?;
+
+    let prepared = prepare(&db, &review, &Evidence::Terminal, &[], test_deadline())?;
+    apply_shared(&mut db, &review, &prepared)?;
+    assert!(game_mates::has_material_mate(&db, &game, 0, FEN, PLAYED)?);
+    assert_eq!(games::missed_tactics::material_verdict_revision(&db, &game, 0)?, 2);
+    let mut legacy_evidence = fixture_evidence(&legacy, CAPTURE)?;
+    if let Evidence::Evaluated { lines, .. } = &mut legacy_evidence {
+        lines[0].score = Score::Centipawns { white: -500 };
+    }
+    assert_eq!(capture_publication::submit(&mut db, &legacy, &legacy_evidence, test_deadline())?, "kept");
+
+    let work: Work = serde_json::from_value(offer(&db, 0)?["work"].clone())?;
+    let tx = db.transaction()?;
+    catalog::accept_material_verdict(&tx, &game, 0, 2)?;
+    tx.commit()?;
+    let prepared = prepare(&db, &work, &Evidence::Terminal, &[], test_deadline())?;
+    apply_shared(&mut db, &work, &prepared)?;
+    assert!(!catalog::active_game_material(&db, &game, 0)?);
+    assert_eq!(catalog::material_verdict_revision(&db, &game, 0)?, 2);
+    Ok(())
+}

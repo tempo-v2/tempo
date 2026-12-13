@@ -28,7 +28,8 @@ pub(crate) const OPENING_CORRECTION_SCHEMA: i32 = 91;
 pub(crate) const SIMPLE_GAME_TACTICS_SCHEMA: i32 = 92;
 const QUEUE_REBUILD_SCHEMA: i32 = 93;
 const MISSED_MATE_REVIEW_SCHEMA: i32 = 94;
-pub(crate) const SCHEMA: i32 = 95;
+const GAME_MATERIAL_SAFETY_SCHEMA: i32 = 95;
+pub(crate) const SCHEMA: i32 = 96;
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
     card TEXT PRIMARY KEY REFERENCES tactics(id)
 ) STRICT, WITHOUT ROWID;";
@@ -195,7 +196,9 @@ impl Database {
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
                         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
-                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')",
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')
+                        AND (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
+                            ('game_material_mate_facts','catalog_game_material_verdicts','game_material_review_verdicts'))=3",
                     [],
                     |row| row.get::<_, bool>(0),
                 )?,
@@ -609,8 +612,11 @@ impl Database {
         if version >= MISSED_MATE_REVIEW_SCHEMA {
             db.execute_batch(include_str!("missed_mate_review.sql"))?;
         }
-        if version >= SCHEMA {
+        if version >= GAME_MATERIAL_SAFETY_SCHEMA {
             db.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
+        }
+        if version >= SCHEMA {
+            db.execute_batch(include_str!("material_verdicts.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -628,11 +634,23 @@ impl Database {
         if version == SCHEMA {
             return Ok(());
         }
-        Self::migrate_through_missed_mate_review(path)?;
+        if version != GAME_MATERIAL_SAFETY_SCHEMA {
+            Self::migrate_through_missed_mate_review(path)?;
+        }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        ensure!(Self::version(&tx)? == MISSED_MATE_REVIEW_SCHEMA, "Game migration is incomplete");
-        tx.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
-        crate::capture_publication::retire_unsafe_material(&tx)?;
+        match Self::version(&tx)? {
+            MISSED_MATE_REVIEW_SCHEMA => {
+                tx.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
+                crate::capture_publication::retire_unsafe_material(&tx)?;
+            }
+            GAME_MATERIAL_SAFETY_SCHEMA => {}
+            _ => anyhow::bail!("Game migration is incomplete"),
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        tx.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
+        let material_verdicts = crate::capture_publication::migrate_material_verdicts(&tx, deadline);
+        tx.progress_handler(0, None::<fn() -> bool>);
+        material_verdicts?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         Ok(())

@@ -491,7 +491,7 @@ pub(crate) fn prepare_submission(
     if let Some(outcome) = candidate.result {
         return Ok(Some(PreparedMaterial::Committed(outcome)));
     }
-    let shared_publication = simplest::owns_publication(db, &work.game, work.ply)?;
+    let shared_publication = catalog::material_verdict_revision(db, &work.game, work.ply)? > 0;
     if candidate.capture_answer_recheck {
         ensure!(
             followups.is_empty(),
@@ -524,7 +524,10 @@ pub(crate) fn prepare_submission(
     {
         return Ok(Some(PreparedMaterial::MateTakesPrecedence));
     }
-    if shared_publication {
+    if shared_publication
+        || (db::Database::version(db)? >= db::SCHEMA
+            && game_mates::has_material_mate(db, &work.game, work.ply, &work.fen, &candidate.played)?)
+    {
         return Ok(None);
     }
     if work.kind == FindingKind::Capture {
@@ -896,17 +899,28 @@ pub(crate) fn publish(
         return Ok(result);
     }
     let learner_mate = prepared_learner_mate(prepared);
-    if !learner_mate && simplest::owns_publication(tx, &work.game, work.ply)? {
+    let material_authority = db::Database::version(tx)? >= db::SCHEMA;
+    if learner_mate && material_authority {
+        game_mates::accept_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
+    }
+    if !learner_mate && catalog::material_verdict_revision(tx, &work.game, work.ply)? > 0 {
         settle_replaced_material(tx, &candidate, evidence)?;
         return Ok("kept".to_owned());
     }
-    let shared_review = learner_mate && simplest::owns_review(tx, &work.game, work.ply)?;
+    let shared_review = learner_mate && games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)? > 0;
     if shared_review {
-        simplest::withdraw_material_review(tx, &work.game, work.ply)?;
+        games::missed_tactics::withdraw_material_review(tx, &work.game, work.ply)?;
     }
+    let accepted_mate = material_authority
+        && game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
     if candidate.capture_answer_recheck {
         let Some(PreparedMaterial::CaptureAnswerRecheck(decision)) = prepared else {
             return Err(StaleWork.into());
+        };
+        let decision = if accepted_mate && !learner_mate {
+            &answer_recheck::RecheckDecision::Unchanged
+        } else {
+            decision
         };
         return answer_recheck::apply(tx, &candidate, evidence, decision, permit);
     }
@@ -926,6 +940,7 @@ pub(crate) fn publish(
     };
     let mate_precedence = !held
         && (learner_mate
+            || accepted_mate
             || answer_recheck::reports_mate(tx, &work.game, work.ply)?
             || line_qualification::reports_mate(tx, &candidate)?
             || match work.kind {
@@ -1071,7 +1086,7 @@ pub(crate) fn publish(
                 learner_mate
             ],
         )?;
-        if !simplest::owns_review(tx, &work.game, work.ply)? {
+        if games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)? == 0 {
             if let Some(movement) = verified_move {
                 let root = candidate.forks.iter().find(|root| root.movement == movement)
                     .context("Verified fork does not identify a detector root")?;
@@ -1630,8 +1645,7 @@ fn saved_opposite_mate(
     )
 }
 
-// These are accepted mate facts from the predecessor publication owner. Read
-// only the addressed occurrence metadata and its bounded committed evidence.
+// Decode predecessor evidence only during stopped migration.
 fn retained_learner_mate(
     db: &Connection,
     game: &str,
@@ -5210,4 +5224,69 @@ mod tests {
         assert_eq!(status(&db)?["removed"], 1);
         Ok(())
     }
+}
+
+/// Import accepted destination authority and mate facts without replaying a worker.
+pub(crate) fn migrate_material_verdicts(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
+    tx.execute_batch(include_str!("material_verdicts.sql"))?;
+    tx.execute_batch(
+        "INSERT INTO game_material_review_verdicts
+             SELECT game_id,ply,max(revision) FROM simple_game_tactic_work
+             WHERE review_saved=1 GROUP BY game_id,ply;
+         INSERT INTO catalog_game_material_verdicts
+             SELECT game_id,ply,max(revision) FROM simple_game_tactic_work
+             WHERE outcome IS NOT NULL GROUP BY game_id,ply;",
+    )?;
+    let mut statement = tx.prepare(
+        r#"SELECT m.game_id,m.ply,coalesce(m.fen,a.fen),m.played_move
+         FROM capture_qualification q JOIN missed_captures m USING(game_id,ply,detector_version)
+         LEFT JOIN archived_capture_positions a USING(game_id,ply,detector_version)
+         LEFT JOIN capture_answer_recheck r USING(game_id,ply)
+         WHERE q.outcome IS NOT NULL AND coalesce(m.fen,a.fen) IS NOT NULL
+           AND (r.outcome='mate_precedence' OR instr(q.evidence,'"mate"')>0)
+         UNION
+         SELECT f.game_id,f.ply,f.fen,f.played_move FROM fork_findings f
+         LEFT JOIN fork_payoff_recheck r USING(game_id,ply)
+         WHERE f.outcome IS NOT NULL AND
+           (f.learner_mate=1 OR r.learner_mate=1 OR instr(f.evidence,'"mate"')>0)
+         UNION
+         SELECT game_id,ply,fen,played_move FROM line_tactic_findings WHERE learner_mate=1"#,
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        ensure!(Instant::now() < deadline, "Material verdict migration expired");
+        let game: String = row.get(0)?;
+        let ply: usize = row.get(1)?;
+        let fen: String = row.get(2)?;
+        let played: String = row.get(3)?;
+        let board = chess::position(&fen)?;
+        if retained_learner_mate(tx, &game, ply, &fen, &played, &board)? {
+            game_mates::accept_material_mate(tx, &game, ply, &fen, &played)?;
+        }
+    }
+    let mut statement = tx.prepare(
+        r#"SELECT game_id,ply,fen,played,engine,scores FROM simple_game_tactic_work
+           WHERE review_saved=1 AND engine IS NOT NULL AND instr(scores,'"mate"')>0"#,
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        ensure!(Instant::now() < deadline, "Material verdict migration expired");
+        let game: String = row.get(0)?;
+        let ply: usize = row.get(1)?;
+        let fen: String = row.get(2)?;
+        let played: String = row.get(3)?;
+        let board = chess::position(&fen)?;
+        let frame = Evidence::Evaluated {
+            depth: FORK_COMPARISON_DEPTH,
+            engine: row.get(4)?,
+            lines: serde_json::from_str(&row.get::<_, String>(5)?)?,
+        };
+        if tactic_qualification::validated_roots(
+            &board, &chess::legal(&board), FORK_COMPARISON_DEPTH, &frame,
+        ).is_ok_and(|lines| game_mates::scored_mate(&board, lines)) {
+            game_mates::accept_material_mate(tx, &game, ply, &fen, &played)?;
+        }
+    }
+    ensure!(Instant::now() < deadline, "Material verdict migration expired");
+    Ok(())
 }
