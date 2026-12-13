@@ -1759,7 +1759,8 @@ fn settle_capture_material_audit(
     let fork_finding = finding(FindingKind::Fork)?;
     let safety = safety.ok_or(Unavailable)?;
     ensure!(
-        safety.material == catalog::retained_game_material(tx, &card.card)?
+        safety.material.route.fen == card.fen
+            && safety.material == catalog::retained_game_material(tx, &card.card)?
             && safety.line == crate::full_line_store::retained_material_line(tx, &card.card)?,
         Unavailable
     );

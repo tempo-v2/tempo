@@ -100,7 +100,11 @@ impl JobReads {
         batch: &game_pipeline::DetectorBatch,
         deadline: Instant,
     ) -> Result<game_pipeline::MaterialAudits> {
-        game_pipeline::prepare_material_audits(&self.0, batch, deadline)
+        if batch.detector != Detector::Mate || batch.findings.is_empty() {
+            return Ok(game_pipeline::MaterialAudits::new());
+        }
+        let snapshot = self.0.unchecked_transaction()?;
+        game_pipeline::prepare_material_audits(&snapshot, batch, deadline)
     }
 
     pub fn feedback_cursor(&self, job: i64) -> Result<Option<FeedbackCursor>> {

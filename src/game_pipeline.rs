@@ -216,7 +216,7 @@ pub(crate) type MaterialAudits =
     std::collections::BTreeMap<usize, crate::capture_publication::MaterialAuditSafety>;
 
 pub(crate) fn prepare_material_audits(
-    db: &Connection,
+    snapshot: &rusqlite::Transaction<'_>,
     batch: &DetectorBatch,
     deadline: Instant,
 ) -> Result<MaterialAudits> {
@@ -225,11 +225,10 @@ pub(crate) fn prepare_material_audits(
     if batch.detector != Detector::Mate || batch.findings.is_empty() {
         return Ok(audits);
     }
-    let snapshot = db.unchecked_transaction()?;
     for finding in &batch.findings {
         if let Observation::NoShortMate { ply, .. } = finding
             && let Some(safety) = crate::capture_publication::prepare_material_audit_safety(
-                &snapshot, &batch.game, *ply, deadline,
+                snapshot, &batch.game, *ply, deadline,
             )?
         {
             audits.insert(*ply, safety);
@@ -240,7 +239,9 @@ pub(crate) fn prepare_material_audits(
 
 #[cfg(test)]
 pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> {
-    let audits = prepare_material_audits(db, batch, Instant::now() + std::time::Duration::from_secs(5))?;
+    let snapshot = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let audits = prepare_material_audits(&snapshot, batch, Instant::now() + std::time::Duration::from_secs(5))?;
+    snapshot.commit()?;
     apply_prepared_detector(db, batch, &audits)
 }
 
