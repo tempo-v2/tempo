@@ -1569,9 +1569,15 @@ mod tests {
             } if context.accessor == Some("fence_revised_full_line_game_study") => Authorization::Allow,
             AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
             | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
-                if matches!(table_name, "attempts" | "game_puzzle_study_seed" | "jobs") => Authorization::Deny,
+                if matches!(table_name, "attempts" | "game_puzzle_study_seed" | "game_puzzle_tactics_grade" | "jobs") => {
+                    eprintln!("Retained publication crossed {table_name} via {:?}", context.accessor);
+                    Authorization::Deny
+                }
             AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. }
-            | AuthAction::Delete { table_name } if matches!(table_name, "learning" | "game_puzzle_study") => Authorization::Deny,
+            | AuthAction::Delete { table_name } if matches!(table_name, "learning" | "game_puzzle_study") => {
+                eprintln!("Retained publication wrote {table_name} via {:?}", context.accessor);
+                Authorization::Deny
+            }
             _ => Authorization::Allow,
         }));
         let correct = |db: &mut Connection, date: chrono::NaiveDate, replace: bool| -> Result<()> {
@@ -1589,7 +1595,12 @@ mod tests {
         correct(&mut publisher, expired, false)?;
         assert_eq!(publisher.total_changes(), writes, "Re-linking the accepted correction writes nothing");
         assert_eq!(serde_json::to_value(start(&mut db, launch())?)?, issued);
-        assert!(study_binding(&db, current.key())?.is_none());
+        assert_eq!(db.query_row(
+            "SELECT (SELECT count(*) FROM game_puzzle_study), (SELECT count(*) FROM game_puzzle_tactics_grade),
+                    (SELECT count(*) FROM attempts), (SELECT count(*) FROM queue_pending), (SELECT count(*) FROM queue_issued)",
+            [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?, row.get::<_, i64>(4)?)),
+        )?, (0, 0, 0, 0, 0));
         let next = || crate::study::Next { dataset: Some(dataset.clone()), after: None };
         let offer = |db: &mut Connection| if source.is_none() {
             crate::review::next_at(db, next(), now)
