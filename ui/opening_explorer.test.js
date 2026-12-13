@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
-import { createServer } from "node:http";
 import { test } from "node:test";
 import { Chess } from "chess.js";
 import { mastersResults } from "./src/opening_explorer.js";
@@ -12,23 +10,18 @@ test("Masters retry releases a held HTTP error body", async t => {
   let requests = 0;
   let active = 0;
   let maximumActive = 0;
-  const server = createServer((_request, response) => {
+  t.mock.method(globalThis, "fetch", async () => {
     requests++;
     maximumActive = Math.max(maximumActive, ++active);
-    response.on("close", () => active--);
-    response.writeHead(503);
-    response.write("Unavailable");
-  }).listen(0, "127.0.0.1");
-  t.after(async () => {
-    const closed = once(server, "close");
-    server.close();
-    server.closeAllConnections();
-    await closed;
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode("Unavailable"));
+      },
+      cancel() {
+        active--;
+      },
+    }), { status: 503 });
   });
-  await once(server, "listening");
-  const fetch = globalThis.fetch;
-  t.mock.method(globalThis, "fetch", (url, options) =>
-    fetch(`http://127.0.0.1:${server.address().port}${url.pathname}${url.search}`, options));
 
   const board = new Chess();
   const legal = legalMoves(board);
@@ -38,6 +31,7 @@ test("Masters retry releases a held HTTP error body", async t => {
     });
   }
   assert.equal(requests, 3);
+  assert.equal(active, 0);
   assert.equal(maximumActive, 1, "An unfinished 503 body must not overlap a retry");
 });
 
