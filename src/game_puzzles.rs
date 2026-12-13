@@ -1168,7 +1168,7 @@ mod tests {
             assert_eq!(projection(&db)?, (false, false));
             crate::daily_store::prepare_test_day(&mut db, now)?;
             assert!(crate::review::next_at(&mut db, crate::study::Next {
-                dataset: Some(dataset.clone()), after: None,
+                dataset: Some(dataset.clone()), after: Some(active.attempt),
             }, now)?.is_none());
 
             let tx = db.transaction()?;
