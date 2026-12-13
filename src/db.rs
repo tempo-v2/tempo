@@ -193,7 +193,16 @@ impl Database {
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
             ensure!(
-                db.query_row(
+                Self::current_game_layout(&db)?,
+                "stop Tempo and run tempo migrate-games DATABASE before serving this earlier candidate database"
+            );
+            return Ok(db);
+        }
+        Self::create(path, SCHEMA)
+    }
+
+    fn current_game_layout(db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
                         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
@@ -201,12 +210,7 @@ impl Database {
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_puzzle_collection')",
                     [],
                     |row| row.get::<_, bool>(0),
-                )?,
-                "stop Tempo and run tempo migrate-games DATABASE before serving this earlier candidate database"
-            );
-            return Ok(db);
-        }
-        Self::create(path, SCHEMA)
+                )?)
     }
 
     #[cfg(test)]
@@ -639,6 +643,7 @@ impl Database {
         let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
         if version == SCHEMA {
+            ensure!(Self::current_game_layout(&db)?, "earlier candidate layout is unsupported");
             return Ok(());
         }
         if version < GAME_MATERIAL_MATE_SCHEMA {
@@ -654,6 +659,7 @@ impl Database {
             _ => anyhow::bail!("Game migration is incomplete"),
         }
         tx.execute_batch(include_str!("game_puzzle_collection.sql"))?;
+        ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         Ok(())

@@ -1874,7 +1874,15 @@ mod tests {
         tx.commit()?;
         // Recreate the earlier schema-94 candidate that had staged the job.
         db.execute_batch(
-            "DROP TABLE game_material_mate_withdrawals;
+            "DROP TABLE game_puzzle_launches;
+             DROP TABLE game_puzzle_reuse_pending;
+             DROP TABLE game_puzzle_archive;
+             DROP TABLE game_puzzle_collection;
+             DROP INDEX simple_collection_archive_pending;
+             DROP INDEX simple_tactic_study_unpaused_archive;
+             DROP INDEX tactic_personal_listed;
+             ALTER TABLE simple_game_tactic_work DROP COLUMN collection_detector_revision;
+             DROP TABLE game_material_mate_withdrawals;
              DROP TABLE mate_review_recovery_pending;
              PRAGMA user_version=94;",
         )?;
@@ -1921,6 +1929,9 @@ mod tests {
 
         Database::migrate_games(&path)?;
         let db = Database::open(&path)?;
+        // Isolate failure settlement of the predecessor recovery job from
+        // independent collection admission while measuring the ready clock.
+        db.execute("UPDATE game_puzzle_archive SET paused=1 WHERE singleton=1", [])?;
         db.execute(
             "INSERT INTO jobs(provider,username,operation,status)
              VALUES ('pgn','','upload','queued')",

@@ -221,7 +221,7 @@ async fn imported_line_motifs_publish_and_issue_through_real_workers() -> Result
         ensure!(post(upload_request).await? == upload_response, "Upload receipt changed");
 
         let findings = |is_retained| db.query_row(
-            "SELECT count(*) FROM simple_game_tactic_work WHERE (game_id=?1)=?2",
+            "SELECT count(*) FROM simple_game_tactic_work WHERE (game_id=?1)=?2 AND collection_detector_revision IS NULL",
             (&retained.game.id, is_retained),
             |row| row.get::<_, usize>(0),
         );
