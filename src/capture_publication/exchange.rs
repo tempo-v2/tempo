@@ -76,16 +76,12 @@ pub(super) fn conclude(
         .iter()
         .take_while(|root| cp(root, side).is_some_and(|score| best - score <= EQUIVALENT_CP))
         .collect();
-    let Some(primary) = near.first() else {
+    let local_proof = |root: &Root| candidates.roots.iter().find(|proof| {
+        proof.gain >= 1 && proof.witness.first() == Some(&root.first_move)
+    });
+    let Some(primary) = near.iter().copied().find(|root| local_proof(root).is_some()) else {
         return Ok(Conclusion::Inapplicable);
     };
-    if !candidates
-        .roots
-        .iter()
-        .any(|root| root.gain >= 1 && root.witness.first() == Some(&primary.first_move))
-    {
-        return Ok(Conclusion::Inapplicable);
-    }
     if claimable_draw(board, candidates)? {
         return Ok(Conclusion::Unresolved);
     }
@@ -95,24 +91,25 @@ pub(super) fn conclude(
     let mut forced = Vec::new();
     let mut exchange_roots = Vec::new();
     for root in &near {
-        if candidates.roots.iter().any(|proof|
-            proof.gain >= 1 && proof.witness.first() == Some(&root.first_move)
-        ) && chess::parse_move(board, &root.first_move)?.to() == target {
-            exchange_roots.push(*root);
+        if let Some(proof) = local_proof(root)
+            && chess::parse_move(board, &root.first_move)?.to() == target
+        {
+            exchange_roots.push((*root, proof.gain));
         }
     }
     let review_only = exchange_roots.len() != near.len();
     if review_only || !teaching {
         exchange_roots.truncate(1);
     }
-    for root in exchange_roots {
+    for (root, local_gain) in exchange_roots {
         let Some(pv) = variations.get(&root.first_move) else {
             return Ok(Conclusion::Unresolved);
         };
         if super::allows_short_mate(board, &root.first_move, deadline)? {
             return Ok(Conclusion::Unresolved);
         }
-        let Some(demo) = demonstration(board, pv, target, original)? else {
+        let Some(demo) = demonstration(board, pv, target, original)?
+            .filter(|proof| proof.gain <= local_gain) else {
             return Ok(Conclusion::Unresolved);
         };
         let mut position = board.clone();
@@ -143,7 +140,7 @@ pub(super) fn conclude(
                         );
                     };
                     if cp(&result.root, side).is_none()
-                        || !survives(&position, &result.variation, board.turn(), original)?
+                        || !survives(&position, &result.variation, board.turn(), original, demo.gain)?
                     {
                         return Ok(Conclusion::Unresolved);
                     }
@@ -183,7 +180,7 @@ pub(super) fn conclude(
                     );
                 };
                 if cp(&result.root, side).is_none()
-                    || !survives(&position, &result.variation, board.turn(), original)?
+                    || !survives(&position, &result.variation, board.turn(), original, demo.gain)?
                 {
                     return Ok(Conclusion::Unresolved);
                 }
@@ -334,7 +331,7 @@ fn demonstration(
     let gain = exchanges::balance(&position, board.turn()) - original;
     if moves.is_empty()
         || gain < 1
-        || !survives(&position, &pv[moves.len()..], board.turn(), original)?
+        || !survives(&position, &pv[moves.len()..], board.turn(), original, gain)?
     {
         return Ok(None);
     }
@@ -346,6 +343,7 @@ fn survives(
     variation: &[String],
     learner: pgn_reader::shakmaty::Color,
     original: i16,
+    gain: i16,
 ) -> Result<bool> {
     let mut position = board.clone();
     for movement in variation {
@@ -358,7 +356,7 @@ fn survives(
         return Ok(position.is_checkmate() && position.turn() != learner);
     }
     Ok(variation.len() >= 2 && !position.is_check()
-        && exchanges::balance(&position, learner) - original >= 1)
+        && exchanges::balance(&position, learner) - original >= gain)
 }
 
 #[cfg(test)]
@@ -375,6 +373,16 @@ mod tests {
         let target = root.to();
         let original = exchanges::balance(&board, board.turn());
         let pv = ["f4d5", "b4d3", "e1f1", "d3b2"].map(str::to_owned);
+        assert!(demonstration(&board, &pv, target, original)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn a_proved_line_cannot_overstate_the_gain_that_survives_counterplay() -> Result<()> {
+        let board = chess::position("6k1/8/4p3/3r4/5N2/8/1P2K3/1r6 w - - 0 1")?;
+        let target = chess::parse_move(&board, "f4d5")?.to();
+        let original = exchanges::balance(&board, board.turn());
+        let pv = ["f4d5", "b1b2", "e2f3"].map(str::to_owned);
         assert!(demonstration(&board, &pv, target, original)?.is_none());
         Ok(())
     }
@@ -399,13 +407,17 @@ mod tests {
             score: Score::Centipawns { white },
         };
         let variations = BTreeMap::from([("e4d5".into(), pv.to_vec())]);
-        for (has_quiet_tie, root_tie, teaching) in [
-            (false, false, true), (true, false, true), (false, true, true), (false, false, false),
+        for (has_quiet_tie, quiet_root_gap, teaching) in [
+            (false, None, true), (true, None, true), (false, Some(-30), true),
+            (false, Some(29), false), (false, Some(30), false),
+            (false, Some(31), false), (false, None, false),
         ] {
             let mut roots = vec![score("e4d5".into(), 488)];
-            if root_tie {
-                roots.push(score("g1f2".into(), 458));
+            if let Some(gap) = quiet_root_gap {
+                roots.push(score("g1f2".into(), 488 + gap));
+                roots.sort_unstable_by_key(|root| std::cmp::Reverse(root.score.order(Side::White)));
             }
+            let root_tie = quiet_root_gap.is_some();
             let mut checked = Vec::new();
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut finished = false;
@@ -419,7 +431,12 @@ mod tests {
                     teaching,
                     deadline,
                 )? {
+                    Conclusion::Inapplicable if quiet_root_gap == Some(31) => {
+                        finished = true;
+                        break;
+                    }
                     Conclusion::Review { demonstration, may_enroll } => {
+                        assert_ne!(quiet_root_gap, Some(31));
                         assert!(root_tie || !teaching);
                         assert_eq!(may_enroll, !root_tie);
                         assert_eq!(demonstration.moves, pv[..5]);

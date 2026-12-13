@@ -169,26 +169,35 @@ pub(crate) fn save_material_gain(
     Ok(())
 }
 
-/// Check the already committed Games classification before binding practice.
-pub(crate) fn matches_shared_review(
-    db: &Connection, game: &str, ply: usize, revision: i64, played: &str,
-    roots: &[&str], demonstration: Option<&[String]>,
-) -> Result<bool> {
-    if material_verdict_revision(db, game, ply)? != revision {
-        return Ok(false);
+/// Link a compatible Games finding to the published practice exercise.
+/// A failed optional link can be rolled back without retiring the exercise.
+pub(crate) fn link_material_exercise(
+    tx: &Transaction<'_>, game: &str, ply: usize, revision: i64, roots: &[String],
+    exercise: &crate::full_line::PublishedExercise, demonstration: Option<(&[String], i16)>,
+) -> Result<()> {
+    tx.execute_batch("SAVEPOINT game_review_link")?;
+    let link = (|| -> Result<()> {
+        let finding: Option<(String, String)> = tx.query_row(
+            "SELECT movement,continuation FROM missed_game_tactics
+             WHERE game_id=?1 AND ply=?2 AND revision=?3 AND mate=0",
+            params![game, ply, revision], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?;
+        let Some((root, route)) = finding else {
+            return Ok(());
+        };
+        let matching_demo = demonstration.map(|(moves, _)| serde_json::to_string(moves)).transpose()?;
+        if roots.contains(&root) && matching_demo.as_ref().is_none_or(|moves| *moves == route) {
+            attach_exercise(tx, game, ply, exercise.key(), exercise.version(), demonstration.map(|(_, gain)| gain))?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = link {
+        tx.execute_batch("ROLLBACK TO game_review_link; RELEASE game_review_link")?;
+        eprintln!("Game tactic published without its optional Games practice link: {error:#}");
+    } else {
+        tx.execute_batch("RELEASE game_review_link")?;
     }
-    let finding: Option<(i64, bool, String, String)> = db.query_row(
-        "SELECT revision,mate,movement,continuation FROM missed_game_tactics WHERE game_id=?1 AND ply=?2",
-        params![game, ply], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ).optional()?;
-    if roots.contains(&played) {
-        return Ok(finding.is_none());
-    }
-    let Some((saved_revision, mate, root, route)) = finding else {
-        return Ok(false);
-    };
-    Ok(!mate && saved_revision == revision && roots.contains(&root.as_str())
-        && demonstration.map(serde_json::to_string).transpose()?.is_none_or(|moves| moves == route))
+    Ok(())
 }
 
 pub(crate) fn browse(db: &mut Connection, query: Query) -> Result<Page> {

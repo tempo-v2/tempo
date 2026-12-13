@@ -56,11 +56,14 @@ Games review commits the addressed finding once the root comparison and
 its legal demonstration are complete. Later learner choices and fork payoff
 searches belong to the Study phase and can retry independently. When the
 Games result cannot support a Study exercise, the empty Catalog verdict
-settles in its own retryable turn. A paced publication turn binds the accepted exercise to Study and Game Puzzles,
-then adds the exact practice link to the existing Games finding. An occurrence is Found if the played move is an accepted root.
-Other published occurrences appear in Games → Missed tactics with replay
-and a practice link. Both Found and Missed enter the existing 90-day Study
-eligibility policy, with the usual holds and daily allowance exemption.
+settles in its own retryable turn. A paced publication turn binds the
+accepted exercise to Study and Game Puzzles, then offers the exact practice
+link to the existing Games finding. An unavailable or divergent Games replay
+leaves the exercise available. An occurrence is Found if the played move is
+an accepted root. Misses appear in Games → Missed tactics with replay and a
+practice link when a matching exercise is available. Both Found and Missed
+enter the existing 90-day Study eligibility policy, with the usual holds
+and daily allowance exemption.
 Collection practice uses the same branches and remains ungraded. Publication
 preserves issued versions, receipts and Learning, and writes the addressed
 eligibility projection without waiting for a prepared order.
@@ -142,8 +145,9 @@ evidence. A game occurrence can spend at most 24 off-square searches and
 64 later-learner root searches in one generation. A second generation is
 permitted once after an engine change.
 
-Games can show a proved best exchange with a gain of at least one material
-point when the played move falls more than 30 centipawns below best. Study
+Games can show a proved exchange with a gain of at least one material point
+when that capture is within 30 centipawns of best and the played move falls
+more than 30 centipawns below best. Study
 enrollment additionally requires independent proof of a gain on the same
 square for every root within 30 centipawns of best. The graded route includes
 later captures only when the complete legal-root frame fits the published branch.

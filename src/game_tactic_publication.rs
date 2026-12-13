@@ -43,12 +43,6 @@ pub(crate) fn publish_qualified_game_tactic(
     let card = existing_study_card
         .map(str::to_owned)
         .unwrap_or_else(|| chess::id(&["game-puzzle-v1", game, &ply.to_string()]));
-    if !mate {
-        ensure!(
-            !crate::game_puzzles::has_mate_occurrence(tx, game, ply)?,
-            "An accepted mate owns this occurrence"
-        );
-    }
     if existing_study_card.is_none() {
         catalog::publish_game_discovery(tx, game, ply, played, exercise, &answers, label)?;
     }
@@ -63,10 +57,13 @@ pub(crate) fn publish_qualified_game_tactic(
                 game, ply, played, motif: label, continuation: demonstration,
             }, Verdict::Mate)?;
         }
-    }
-    if !found {
-        missed_tactics::attach_exercise(
-            tx, game, ply, exercise.key(), exercise.version(), material_gain,
+        if !found {
+            missed_tactics::attach_exercise(tx, game, ply, exercise.key(), exercise.version(), None)?;
+        }
+    } else if let Verdict::Material { revision, .. } = verdict && !found {
+        missed_tactics::link_material_exercise(
+            tx, game, ply, revision, &answers, exercise,
+            material_gain.map(|gain| (demonstration, gain)),
         )?;
     }
     Ok(())

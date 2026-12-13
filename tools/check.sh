@@ -161,6 +161,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::tests::current_review_keeps_better_captures_and_fences_pending_predecessors
     check_boundary capture_publication::simplest::tests::near_best_safe_capture_remains_visible_without_a_unique_study_answer
     check_boundary capture_publication::simplest::tests::review_only_exchange_commits_and_replays_without_catalog
+    check_boundary capture_publication::simplest::tests::qualified_exchange_enrolls_without_a_matching_games_projection
     check_boundary capture_publication::simplest::tests::same_piece_found_verdict_is_fixed_before_study_enrollment
     check_boundary capture_publication::simplest::tests::ready_archive_continuation_gets_a_turn_after_eight_fresh_commits
     check_boundary capture_publication::simplest::tests::deferred_study_and_game_review_get_turns_across_both_origins
@@ -176,6 +177,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::retained_mate_tests::shared_fork_enrollment_keeps_the_games_verdict_and_uses_one_version
     check_boundary scanner::tests::exchange_revision_emits_standalone_candidates_with_reversible_history
     check_boundary capture_publication::exchange::tests::supplied_continuation_can_refute_a_gain_after_two_plies
+    check_boundary capture_publication::exchange::tests::a_proved_line_cannot_overstate_the_gain_that_survives_counterplay
     check_boundary capture_publication::exchange::tests::complete_later_evidence_grades_recaptures_and_quiet_ties_stop_at_the_previous_decision
     check_boundary chess::exchanges::tests::legal_exchange_orders_and_control_positions
     check_boundary chess::exchanges::tests::a_forced_recapture_cannot_be_declined_out_of_check
