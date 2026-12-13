@@ -396,6 +396,19 @@ mod tests {
                     Conclusion::Probe(probe) => {
                         let mut probe_position = chess::position(&probe.fen)?;
                         let first = probe.roots[0].clone();
+                        let expected =
+                            if probe_position
+                                .board()
+                                .piece_at(Square::F4)
+                                .is_some_and(|piece| {
+                                    piece.color.is_white()
+                                        && piece.role == pgn_reader::shakmaty::Role::Knight
+                                })
+                            {
+                                "f4d5"
+                            } else {
+                                "d1d5"
+                            };
                         probe_position.play_unchecked(chess::parse_move(&probe_position, &first)?);
                         let mut variation = vec![first.clone()];
                         if probe.defense {
@@ -409,7 +422,7 @@ mod tests {
                                 .expect("fixture reply");
                             variation.push(chess::uci(next));
                         }
-                        let white = if has_quiet_tie || ["f4d5", "d1d5"].contains(&first.as_str()) {
+                        let white = if has_quiet_tie || first == expected {
                             100
                         } else {
                             0
