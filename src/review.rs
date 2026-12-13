@@ -3246,6 +3246,7 @@ mod tests {
         let mut db = if fixture == ItalianFixture::Schema73 {
             let predecessor = db::Database::predecessor(&path, 73)?;
             db::Database::add_opening_focus_fixture(&predecessor)?;
+            db::Database::add_game_study_queue_fixture(&predecessor)?;
             predecessor
         } else {
             db::Database::init(&path)?
@@ -3479,6 +3480,7 @@ mod tests {
                 let reply = act(&mut db, &view, action.clone())?;
                 if fixture == ItalianFixture::Schema73 && role == "scheduled" && movement == "c2c3" {
                     db::Database::remove_opening_focus_fixture(&db)?;
+                    db::Database::remove_game_study_queue_fixture(&db)?;
                     db.execute("UPDATE study_order_state SET basis=revision", [])?;
                     drop(db);
                     db::Database::migrate_games(&path)?;
