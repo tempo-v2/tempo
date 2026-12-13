@@ -344,6 +344,28 @@ fn read_card_publication(
     .transpose()
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct RetainedMaterialLine {
+    pub publication: CardPublication,
+    pub branches: Option<String>,
+}
+
+/// Exact version and bounded raw branches for an addressed material audit.
+pub(crate) fn retained_material_line(
+    db: &Connection,
+    card: &str,
+) -> Result<Option<RetainedMaterialLine>> {
+    let Some(publication) = audit_card_publication(db, card)? else {
+        return Ok(None);
+    };
+    let branches = db.query_row(
+        "SELECT branches FROM lichess_versions WHERE puzzle=?1 AND version=?2",
+        params![publication.puzzle, publication.version],
+        |row| row.get(0),
+    )?;
+    Ok(Some(RetainedMaterialLine { publication, branches }))
+}
+
 pub fn replay_start(
     db: &Transaction<'_>,
     request: &str,

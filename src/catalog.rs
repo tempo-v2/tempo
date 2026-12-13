@@ -2432,6 +2432,56 @@ pub(crate) fn active_game_material(db: &Connection, game: &str, ply: usize) -> R
     )?)
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct RetainedGameMaterial {
+    pub card: String,
+    pub route: Route,
+    pub answers: Vec<String>,
+}
+
+const RETAINED_GAME_MATERIAL: &str = "SELECT t.id,
+    CASE WHEN octet_length(t.route)<=4096 THEN t.route END,
+    CASE WHEN octet_length(c.answers)<=4096 THEN c.answers END
+    FROM tactics t JOIN cards c ON c.id=t.id";
+
+type RetainedMaterialRow = (String, String, String);
+
+fn retained_material_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RetainedMaterialRow> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+fn decode_retained_material((card, route, answers): RetainedMaterialRow) -> Result<RetainedGameMaterial> {
+    Ok(RetainedGameMaterial {
+        card,
+        route: serde_json::from_str(&route)?,
+        answers: serde_json::from_str(&answers)?,
+    })
+}
+
+/// One bounded Catalog row at a time for the stopped material safety migration.
+pub(crate) fn next_retained_game_material(
+    db: &Connection,
+    after: &str,
+) -> Result<Option<RetainedGameMaterial>> {
+    db.query_row(
+        &format!("{RETAINED_GAME_MATERIAL} WHERE t.id>?1 AND t.game_id IS NOT NULL
+                  AND t.retired=0 ORDER BY t.id LIMIT 1"),
+        [after],
+        retained_material_row,
+    )
+    .optional()?
+    .map(decode_retained_material)
+    .transpose()
+}
+
+pub(crate) fn retained_game_material(db: &Connection, card: &str) -> Result<RetainedGameMaterial> {
+    decode_retained_material(db.query_row(
+        &format!("{RETAINED_GAME_MATERIAL} WHERE t.id=?1 AND t.game_id IS NOT NULL"),
+        [card],
+        retained_material_row,
+    )?)
+}
+
 pub(crate) fn retired_game_tactic(db: &Connection, card: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM tactics WHERE id=?1 AND retired=1)",

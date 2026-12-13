@@ -87,7 +87,7 @@ fn check_predecessor(version: i32) -> Result<()> {
 
 #[test]
 fn queue_reseed_preserves_the_published_book_basis_and_verified_cue() -> Result<()> {
-    for predecessor in [77, crate::db::SCHEMA, crate::db::GAME_PAYLOAD_INCOMPLETE] {
+    for predecessor in [77, 94, crate::db::GAME_PAYLOAD_INCOMPLETE] {
         check_queue_reseed(predecessor)?;
     }
     Ok(())
@@ -98,11 +98,8 @@ fn check_queue_reseed(predecessor: i32) -> Result<()> {
 
     let root = tempfile::tempdir()?;
     let path = root.path().join("published-book.sqlite3");
-    let db = if predecessor == 77 {
-        Database::predecessor(&path, predecessor)?
-    } else {
-        Database::init(&path)?
-    };
+    let fixture_schema = if predecessor == db::GAME_PAYLOAD_INCOMPLETE { 94 } else { predecessor };
+    let db = Database::predecessor(&path, fixture_schema)?;
     catalog::save_opening(
         &db,
         &catalog::OpeningInput {

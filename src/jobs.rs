@@ -370,15 +370,16 @@ fn detector_turn(
                 .transpose()?,
         };
         let released = batch.finished;
+        let audits = db.prepare_material_audits(&batch, deadline)?;
         if mate_maintenance_job && !batch.findings.is_empty() {
-            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch))?;
+            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch, &audits))?;
             *mate_maintenance = Some(Instant::now() + MATE_APPLY_INTERVAL);
         } else if paced_writer {
-            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch))?;
+            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch, &audits))?;
         } else {
             writer.background_until(deadline, move |db| {
 
-                game_pipeline::apply_detector(db, &batch)
+                game_pipeline::apply_prepared_detector(db, &batch, &audits)
             })?;
         }
         if released {
@@ -453,10 +454,13 @@ fn detector_turn(
             finished: true,
             cursor: next_cursor,
         };
+        let audits = game_pipeline::MaterialAudits::new();
         if paced_writer {
-            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch))?;
+            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch, &audits))?;
         } else {
-            writer.background_until(deadline, move |db| game_pipeline::apply_detector(db, &batch))?;
+            writer.background_until(deadline, move |db| {
+                game_pipeline::apply_prepared_detector(db, &batch, &audits)
+            })?;
         }
         staging.request_reclaim();
         return Ok(true);
@@ -1788,8 +1792,12 @@ mod tests {
         let tx = db.transaction()?;
         recovery.apply(&tx, resumed.id)?;
         tx.commit()?;
-        // Re-migrate the same schema from the earlier candidate's layout.
-        db.execute_batch("DROP TABLE mate_review_recovery_pending")?;
+        // Recreate the earlier schema-94 candidate that had staged the job.
+        db.execute_batch(
+            "DROP TABLE game_material_mate_withdrawals;
+             DROP TABLE mate_review_recovery_pending;
+             PRAGMA user_version=94;",
+        )?;
         Database::migrate_games(&path)?;
         assert_eq!(rows(&db, jobs_sql)?.len(), before_jobs.len() + 1);
         assert!(rows(&db, "SELECT * FROM mate_review_recovery_pending")?.is_empty());

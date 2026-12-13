@@ -13,7 +13,7 @@ use crate::{
     writer::{Unavailable, bounded_transaction},
 };
 use anyhow::{Context, Result, ensure};
-use pgn_reader::shakmaty::Chess;
+use pgn_reader::shakmaty::{Chess, Position};
 use rusqlite::{
     Connection, OptionalExtension, Transaction, params,
 };
@@ -355,6 +355,7 @@ fn record_retry(tx: &Transaction<'_>, work: &Work, error: Failure, now: i64) -> 
 
 pub(crate) enum PreparedMaterial {
     Committed(String),
+    UnsafeCapture,
     CaptureAnswerRecheck(answer_recheck::RecheckDecision),
     CaptureAnswers(Vec<String>),
     MateTakesPrecedence,
@@ -527,17 +528,29 @@ pub(crate) fn prepare_submission(
         return Ok(None);
     }
     if work.kind == FindingKind::Capture {
-        if let Some(answers) = capture_answers
-            && answer_recheck::available(db)?
-        {
-            return Ok(Some(PreparedMaterial::CaptureAnswers(answers)));
-        }
-        return Ok(None);
+        let grouped = if answer_recheck::available(db)? {
+            capture_answers
+        } else {
+            None
+        };
+        let answers = grouped
+            .or_else(|| match decision {
+                Decision::Unique(best) if best != candidate.played => Some(vec![best.to_owned()]),
+                _ => None,
+            });
+        return match answers {
+            Some(answers) if safe_answers(&board, &answers, deadline)? => {
+                Ok(Some(PreparedMaterial::CaptureAnswers(answers)))
+            }
+            Some(_) => Ok(Some(PreparedMaterial::UnsafeCapture)),
+            None => Ok(None),
+        };
     }
     let Decision::Unique(best) = decision else {
         return Ok(None);
     };
     if best == candidate.played
+        || allows_short_mate(&board, best, deadline)?
         || candidate
             .retained_root
             .as_deref()
@@ -579,6 +592,9 @@ pub(crate) fn prepare_submission(
         ScoredFork::Proved(payoff) => payoff,
     };
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
+    if !safe_material_route(&board, &payoff.movements, &payoff.endings, deadline)? {
+        return Ok(Some(PreparedMaterial::Unproved));
+    }
     Ok(Some(PreparedMaterial::Lesson {
         solution: material_exercise(&card, &board, payoff, "4")?,
         label: root.piece.label(),
@@ -618,6 +634,14 @@ fn prepare_line(
         };
     ensure!(followups.is_empty(), InvalidEvidence(anyhow::anyhow!("Unexpected tactic follow-up")));
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
+    if !safe_material_route(
+        board,
+        &proof.payoff.movements,
+        &proof.payoff.endings,
+        deadline,
+    )? {
+        return Ok(Some(PreparedMaterial::Unproved));
+    }
     let moves = serde_json::to_string(&(&proof.payoff.movements, &proof.payoff.endings))?;
     let revision = chess::id(&["game-line-1", &work.token, &moves]);
     Ok(Some(PreparedMaterial::Lesson {
@@ -821,7 +845,8 @@ fn submit_with_permit(
     deadline: Instant,
     permit: PublicationPermit,
 ) -> Result<String> {
-    bounded_transaction(db, deadline, |tx| publish(tx, work, evidence, prepared.as_ref(), permit))
+    let safety = prepare_material_audit_safety(db, &work.game, work.ply, deadline)?;
+    bounded_transaction(db, deadline, |tx| publish(tx, work, evidence, prepared.as_ref(), safety.as_ref(), permit))
 }
 
 #[derive(Clone, Copy)]
@@ -863,6 +888,7 @@ pub(crate) fn publish(
     work: &Work,
     evidence: &Evidence,
     prepared: Option<&PreparedMaterial>,
+    audit_safety: Option<&MaterialAuditSafety>,
     permit: PublicationPermit,
 ) -> Result<String> {
     let candidate = addressed(tx, work)?;
@@ -938,13 +964,12 @@ pub(crate) fn publish(
         return Ok(outcome.to_owned());
     }
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
-    let singleton = answer.map(|best| [best.to_owned()]);
-    let capture_answers = match &prepared {
+    let capture_answers = match prepared {
         Some(PreparedMaterial::CaptureAnswers(answers)) => Some(answers.as_slice()),
-        _ => singleton.as_ref().map(|answers| answers.as_slice()),
+        _ => None,
     };
     let committed_answer_set = match &prepared {
-        Some(PreparedMaterial::CaptureAnswers(answers)) if !mate_precedence => {
+        Some(PreparedMaterial::CaptureAnswers(answers)) if !mate_precedence && answers.len() > 1 => {
             Some(serde_json::to_string(answers)?)
         }
         _ => None,
@@ -989,7 +1014,12 @@ pub(crate) fn publish(
             ),
             FindingKind::Simple { .. } => unreachable!("separate simple tactic submission"),
             FindingKind::Capture => {
-                let result = apply_capture(tx, work, &candidate, decision, capture_answers)?;
+                let rejected = if matches!(prepared, Some(PreparedMaterial::UnsafeCapture)) {
+                    "best_outside_candidates"
+                } else {
+                    rejection(decision)
+                };
+                let result = apply_capture(tx, work, &candidate, rejected, capture_answers)?;
                 if let Some(answers) = capture_answers {
                     if catalog::qualified_capture_is_current(tx, &card, answers)? {
                         publish_capture_feedback(
@@ -1024,7 +1054,7 @@ pub(crate) fn publish(
             )?;
         }
         if claim == game_mates::MaterialClaim::AwaitingCapture {
-            settle_capture_material_audit(tx, &work.game, work.ply, None, permit)?;
+            settle_capture_material_audit(tx, &work.game, work.ply, None, audit_safety, permit)?;
         }
     } else if let FindingKind::Line(id) = work.kind {
         line_qualification::settle(tx, id, outcome, &encoded, verified_move, learner_mate)?;
@@ -1196,6 +1226,7 @@ fn finish_fork_recheck(
         }
         Some(
             PreparedMaterial::Committed(_)
+            | PreparedMaterial::UnsafeCapture
             | PreparedMaterial::CaptureAnswers(_)
             | PreparedMaterial::CaptureAnswerRecheck(_)
             | PreparedMaterial::NeedPosition(_)
@@ -1266,6 +1297,40 @@ fn fork_lesson(
     ))
 }
 
+/// Exact opponent mate proof vetoes a material answer even if its engine score is favorable.
+fn allows_short_mate(board: &Chess, answer: &str, deadline: Instant) -> Result<bool> {
+    let after = board.clone().play(chess::parse_move(board, answer)?)?;
+    chess::mates::has_short_mate(&after, deadline).map_err(|_| Unavailable.into())
+}
+
+fn safe_answers(board: &Chess, answers: &[String], deadline: Instant) -> Result<bool> {
+    for answer in answers {
+        if allows_short_mate(board, answer, deadline)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn safe_material_route(
+    board: &Chess,
+    moves: &[String],
+    endings: &[String],
+    deadline: Instant,
+) -> Result<bool> {
+    let mut board = board.clone();
+    for (ply, movement) in moves.iter().enumerate() {
+        if ply % 2 == 0 && allows_short_mate(&board, movement, deadline)? {
+            return Ok(false);
+        }
+        if ply + 1 == moves.len() && !safe_answers(&board, endings, deadline)? {
+            return Ok(false);
+        }
+        board = board.clone().play(chess::parse_move(&board, movement)?)?;
+    }
+    Ok(true)
+}
+
 fn material_exercise(
     card: &str,
     board: &Chess,
@@ -1283,6 +1348,114 @@ fn material_exercise(
             checkmate_finish: false,
         }],
     )
+}
+
+fn retained_material_is_safe(
+    material: &catalog::RetainedGameMaterial,
+    line: Option<&crate::full_line_store::RetainedMaterialLine>,
+    deadline: Instant,
+) -> Result<bool> {
+    let board = chess::position(&material.route.fen)?;
+    ensure!(!material.answers.is_empty(), "Missing retained tactic answers");
+    chess::validate_solver_route(material.route.clone())?;
+    if !safe_answers(&board, &material.answers, deadline)?
+        || !safe_material_route(&board, &material.route.moves, &[], deadline)?
+    {
+        return Ok(false);
+    }
+    if let Some(line) = line {
+        ensure!(line.publication.route == material.route, "Retained material route changed");
+        if let Some(branches) = &line.branches {
+            let branches = serde_json::from_str(branches)?;
+            let exercise = PublishedExercise::from_source(
+                "exercise", &material.card, line.publication.version.clone(), material.route.clone(),
+            )?.with_branches(branches)?;
+            for branch in exercise.branches() {
+                if !safe_material_route(&board, &branch.moves, &branch.endings, deadline)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) struct MaterialAuditSafety {
+    material: catalog::RetainedGameMaterial,
+    line: Option<crate::full_line_store::RetainedMaterialLine>,
+    safe_moves: std::collections::HashSet<String>,
+    safe_publication: bool,
+}
+
+/// Prepare a certificate for the held Catalog version and its exact board.
+/// The writer checks identity and applies the result without Chess search.
+pub(crate) fn prepare_material_audit_safety(
+    db: &Connection,
+    game: &str,
+    ply: usize,
+    deadline: Instant,
+) -> Result<Option<MaterialAuditSafety>> {
+    let Some(card) = game_mates::audit_card(db, game, ply)? else {
+        return Ok(None);
+    };
+    let material = catalog::retained_game_material(db, &card.card)?;
+    ensure!(material.route.fen == card.fen, "Held material position changed");
+    let line = crate::full_line_store::retained_material_line(db, &card.card)?;
+    let safe_publication = retained_material_is_safe(&material, line.as_ref(), deadline)?;
+    let board = chess::position(&card.fen)?;
+    let mut safe_moves = std::collections::HashSet::new();
+    for movement in chess::legal(&board) {
+        if !allows_short_mate(&board, &movement, deadline)? {
+            safe_moves.insert(movement);
+        }
+    }
+    Ok(Some(MaterialAuditSafety { material, line, safe_moves, safe_publication }))
+}
+
+/// Walk the eligible game material in one stopped snapshot.
+pub(crate) fn audit_game_material(
+    db: &Connection,
+    unsafe_card: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    audit_game_material_before(db, Instant::now() + Duration::from_secs(100), unsafe_card)
+}
+
+fn audit_game_material_before(
+    db: &Connection,
+    deadline: Instant,
+    mut unsafe_card: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    // Both callers own a stopped migration or a disposable read snapshot.
+    db.progress_handler(500, Some(move || Instant::now() >= deadline));
+    let result = (|| {
+        let mut after = String::new();
+        while let Some(material) = catalog::next_retained_game_material(db, &after)? {
+            ensure!(Instant::now() < deadline, Unavailable);
+            after.clone_from(&material.card);
+            if !game_mates::is_cataloged_mate(db, &material.card)?
+                && !retained_material_is_safe(
+                    &material,
+                    crate::full_line_store::retained_material_line(db, &material.card)?.as_ref(),
+                    deadline,
+                )?
+            {
+                unsafe_card(&material.card)?;
+            }
+        }
+        ensure!(Instant::now() < deadline, Unavailable);
+        Ok(())
+    })();
+    db.progress_handler(0, None::<fn() -> bool>);
+    result
+}
+
+/// Stopped repair for grades and engine verdicts accepted by an older release.
+pub(crate) fn retire_unsafe_material(tx: &Transaction<'_>) -> Result<()> {
+    audit_game_material(tx, |card| {
+        catalog::retire_unverified_game_tactic(tx, card)?;
+        tx.execute("INSERT INTO game_material_mate_withdrawals VALUES (?1)", [card])?;
+        Ok(())
+    })
 }
 
 pub(crate) fn upgrade_game_tactic_feedback(tx: &Transaction<'_>) -> Result<()> {
@@ -1353,7 +1526,7 @@ pub(crate) fn upgrade_game_tactic_feedback(tx: &Transaction<'_>) -> Result<()> {
             withdraw_from_future_study(tx, &card)?;
             continue;
         };
-        if best == played {
+        if best == played || allows_short_mate(&board, best, deadline)? {
             withdraw_from_future_study(tx, &card)?;
             continue;
         }
@@ -1508,6 +1681,7 @@ fn saved_material_answers(
     db: &Connection,
     finding: &Candidate,
     board: &Chess,
+    safety: &MaterialAuditSafety,
 ) -> Result<Option<(Evidence, Vec<String>)>> {
     let Some(evidence) = saved_frame(db, finding)? else {
         return Ok(None);
@@ -1522,13 +1696,23 @@ fn saved_material_answers(
             |row| row.get(0),
         )?;
         if let Some(encoded) = encoded {
-            return Ok(Some((evidence, serde_json::from_str(&encoded)?)));
+            let answers: Vec<String> = serde_json::from_str(&encoded)?;
+            let answers = if answers.iter().all(|answer| safety.safe_moves.contains(answer)) {
+                answers
+            } else {
+                Vec::new()
+            };
+            return Ok(Some((evidence, answers)));
         }
     }
     // Older receipts committed no answer set. Recover their original
     // singleton decision; the explicit recheck owns any later revision.
     let answers = match decision {
-        Decision::Unique(best) if best != finding.played => vec![best.to_owned()],
+        Decision::Unique(best)
+            if best != finding.played && safety.safe_moves.contains(best) =>
+        {
+            vec![best.to_owned()]
+        }
         _ => Vec::new(),
     };
     Ok(Some((evidence, answers)))
@@ -1561,8 +1745,9 @@ pub(crate) fn finish_material_audit(
     game: &str,
     ply: usize,
     observed_capture: Option<VersionedCapture<'_>>,
+    safety: Option<&MaterialAuditSafety>,
 ) -> Result<()> {
-    settle_capture_material_audit(tx, game, ply, observed_capture, PublicationPermit::Granted)
+    settle_capture_material_audit(tx, game, ply, observed_capture, safety, PublicationPermit::Granted)
 }
 
 fn settle_capture_material_audit(
@@ -1570,6 +1755,7 @@ fn settle_capture_material_audit(
     game: &str,
     ply: usize,
     observed_capture: Option<VersionedCapture<'_>>,
+    safety: Option<&MaterialAuditSafety>,
     permit: PublicationPermit,
 ) -> Result<()> {
     let Some(card) = game_mates::audit_card(tx, game, ply)? else {
@@ -1585,9 +1771,16 @@ fn settle_capture_material_audit(
         |kind| addressed_material_finding(tx, kind, game, ply, &card.fen, &card.played, &board);
     let capture_finding = finding(FindingKind::Capture)?;
     let fork_finding = finding(FindingKind::Fork)?;
+    let safety = safety.ok_or(Unavailable)?;
+    ensure!(
+        safety.material.route.fen == card.fen
+            && safety.material == catalog::retained_game_material(tx, &card.card)?
+            && safety.line == crate::full_line_store::retained_material_line(tx, &card.card)?,
+        Unavailable
+    );
     let saved = |finding: Option<&Candidate>| -> Result<_> {
         Ok(finding
-            .map(|finding| saved_material_answers(tx, finding, &board))
+            .map(|finding| saved_material_answers(tx, finding, &board, safety))
             .transpose()?
             .flatten())
     };
@@ -1688,6 +1881,11 @@ fn settle_capture_material_audit(
     } else {
         "withdrawn"
     };
+    let outcome = if outcome == "kept" && !safety.safe_publication {
+        "withdrawn"
+    } else {
+        outcome
+    };
     let keep_fork = card.fork && outcome == "kept";
     let fork_pending = settle_fork_mate_prerequisite(tx, game, ply, keep_fork)?;
     let settled = game_mates::settle_material_audit(tx, &card.card, outcome)?;
@@ -1784,7 +1982,7 @@ fn apply_capture(
     tx: &Transaction<'_>,
     work: &Work,
     candidate: &Candidate,
-    decision: Decision<'_>,
+    rejected: &'static str,
     answers: Option<&[String]>,
 ) -> Result<(&'static str, bool)> {
     let qualification = catalog::qualify_game_tactic(
@@ -1804,10 +2002,10 @@ fn apply_capture(
             supersede_fork_recheck(tx, &work.game, work.ply)?;
             ("narrowed", false)
         }
-        GameTacticQualification::Absent => (rejection(decision), false),
+        GameTacticQualification::Absent => (rejected, false),
         GameTacticQualification::Removed { card } => {
             queue_store::cancel(tx, &card)?;
-            (rejection(decision), true)
+            (rejected, true)
         }
     })
 }
@@ -2780,9 +2978,10 @@ mod tests {
         let work = next(&database, 0)?.unwrap();
         let evidence = fixture_evidence(&work, B)?;
         let deadline = Instant::now() + Duration::from_millis(250);
+        let prepared = prepare_submission(&database, &work, &evidence, &[], deadline)?;
         let result = bounded_transaction(&mut database, deadline, |tx| {
             assert_eq!(
-                publish(tx, &work, &evidence, None, PublicationPermit::Granted)?,
+                publish(tx, &work, &evidence, prepared.as_ref(), None, PublicationPermit::Granted)?,
                 "narrowed"
             );
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
@@ -2843,6 +3042,117 @@ mod tests {
         assert_eq!(counts["narrowed"], 1);
         assert_eq!(counts["unresolved"], 0);
         assert!(before.abs_diff(after) <= 2, "{before} versus {after}");
+        Ok(())
+    }
+
+    #[test]
+    fn capture_publication_rejects_a_favorable_engine_score_for_a_back_rank_blunder() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("db"))?;
+        games::test_puzzle_game(&db, "game", None)?;
+        let fen = "5rk1/2B3pp/8/6N1/p5r1/1P6/P4qPP/R2Q3K w - - 0 1";
+        let board = chess::position(fen)?;
+        games::record_capture(
+            &db,
+            "game",
+            crate::scanner::CAPTURE_V1,
+            &crate::scanner::CaptureFinding {
+                ply: 0,
+                position: chess::position_id(&board),
+                fen: fen.into(),
+                played: "d1g1".into(),
+                captures: vec!["d1g4".into()],
+            },
+        )?;
+        let work = next(&db, 0)?.unwrap();
+        let mut scores = fixture_evidence(&work, "d1g4")?;
+        let Evidence::Evaluated { lines, .. } = &mut scores else {
+            unreachable!()
+        };
+        lines[0].score = crate::tactic_qualification::Score::Centipawns { white: 650 };
+
+        let outcome = submit(&mut db, &work, &scores, test_deadline())?;
+        assert!(catalog::tactics(&db, "")?.is_empty());
+        let committed_changes = db.total_changes();
+        assert_eq!(submit(&mut db, &work, &scores, test_deadline())?, outcome);
+        assert_eq!(db.total_changes(), committed_changes);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_stopped_material_audit_cannot_complete_even_without_candidates() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db = Database::init(&directory.path().join("db"))?;
+        let error = audit_game_material_before(&db, Instant::now(), |_| {
+            panic!("No retained game material")
+        }).unwrap_err();
+        assert!(error.is::<Unavailable>() || error.downcast_ref::<rusqlite::Error>().is_some_and(|sqlite| {
+            sqlite.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+        }));
+        assert_eq!(Database::version(&db)?, 95);
+        Ok(())
+    }
+
+    #[test]
+    fn schema_95_withdraws_the_unsafe_capture_and_preserves_accepted_work() -> Result<()> {
+        for accepted_before in [false, true] {
+            migrate_with_unsafe_capture(accepted_before)?;
+        }
+        Ok(())
+    }
+
+    fn migrate_with_unsafe_capture(accepted_before: bool) -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let mut db = Database::predecessor(&path, 94)?;
+        let insert = |game, fen, movement: &str, played| -> Result<String> {
+            games::test_puzzle_game(&db, game, None)?;
+            let route = chess::Route { fen, moves: vec![movement.to_owned()] };
+            let plan = catalog::prepare_tactic(catalog::TacticInput {
+                name: "Missed capture",
+                route: &route,
+                answers: &route.moves,
+                source: Some((game, 0, played)),
+            })?;
+            catalog::apply_tactic(&db, &plan)
+        };
+        let unsafe_card = insert(
+            "back-rank",
+            "5rk1/2B3pp/8/6N1/p5r1/1P6/P4qPP/R2Q3K w - - 0 1".into(),
+            "d1g4",
+            "d1g1",
+        )?;
+        let safe_card = insert("safe", "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1".into(), "a1a5", "e1e2")?;
+        assert!(queue_store::seed_batch(&mut db)?);
+        study_store::issue(&db, Some((&unsafe_card, "tactic")))?;
+        let issued = study_store::current(&db)?.unwrap();
+        let answer = || AnswerIntentV1 {
+            attempt: issued.attempt,
+            dataset: issued.dataset.clone(),
+            action: AnswerAction::Play("d1g4".into()),
+        };
+        let prior_receipt = accepted_before
+            .then(|| review::answer(&mut db, answer()))
+            .transpose()?;
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let mut db = Database::init(&path)?;
+        assert_eq!(Database::version(&db)?, 95);
+        assert!(catalog::retired_game_tactic(&db, &unsafe_card)?);
+        assert!(!catalog::retired_game_tactic(&db, &safe_card)?);
+        assert_eq!(db.query_row("SELECT card FROM game_material_mate_withdrawals", [], |row| {
+            row.get::<_, String>(0)
+        })?, unsafe_card);
+        let receipt = serde_json::to_value(review::answer(&mut db, answer())?)?;
+        assert_eq!(receipt["rating"], "Good");
+        if let Some(prior) = prior_receipt {
+            assert_eq!(serde_json::to_value(prior)?, receipt);
+        }
+        let writes = db.total_changes();
+        assert_eq!(serde_json::to_value(review::answer(&mut db, answer())?)?, receipt);
+        assert_eq!(db.total_changes(), writes);
         Ok(())
     }
 
@@ -4668,8 +4978,9 @@ mod tests {
                 db.execute("UPDATE capture_qualification SET outcome='narrowed',evidence=?1 WHERE game_id=?2 AND ply=?3",
                     params![serde_json::to_string(&evidence)?, work.game, work.ply])?;
             }
+            let safety = prepare_material_audit_safety(&db, &work.game, work.ply, test_deadline())?;
             let tx = db.transaction()?;
-            finish_material_audit(&tx, &work.game, work.ply, None)?;
+            finish_material_audit(&tx, &work.game, work.ply, None, safety.as_ref())?;
             tx.commit()?;
             let (retired, answers): (bool, String) = db.query_row(
                 "SELECT retired,answers FROM cards WHERE id=?1",

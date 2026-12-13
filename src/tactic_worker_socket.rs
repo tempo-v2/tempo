@@ -299,11 +299,12 @@ fn apply_submission(
     work: &Work,
     evidence: &Evidence,
     prepared: Option<&PreparedMaterial>,
+    safety: Option<&capture_publication::MaterialAuditSafety>,
     deadline: Instant,
     pacing: &Mutex<PublicationPacing>,
 ) -> Result<String> {
     apply_with_pacing(db, deadline, pacing, |tx, permit| {
-        capture_publication::publish(tx, work, evidence, prepared, permit)
+        capture_publication::publish(tx, work, evidence, prepared, safety, permit)
     })
 }
 
@@ -446,20 +447,32 @@ fn dispatch(
                 let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
                 db.progress_handler(100, Some(move || Instant::now() >= deadline));
                 let snapshot = db.unchecked_transaction()?;
-                capture_publication::prepare_submission(
+                let preparation = capture_publication::prepare_submission(
                     &snapshot, &work, &evidence, &followups, deadline,
-                )
+                )?;
+                let safety = if work.kind == wire::FindingKind::Capture
+                    && !matches!(preparation, Some(PreparedMaterial::Committed(_)))
+                    && crate::game_mates::material_claim(&snapshot, &work.game, work.ply)?
+                        == crate::game_mates::MaterialClaim::AwaitingCapture
+                {
+                    capture_publication::prepare_material_audit_safety(
+                        &snapshot, &work.game, work.ply, deadline,
+                    )?
+                } else {
+                    None
+                };
+                Ok((preparation, safety))
             })();
-            let prepared = match preparation {
-                Ok(Some(capture_publication::PreparedMaterial::Committed(outcome))) => {
+            let (prepared, safety) = match preparation {
+                Ok((Some(capture_publication::PreparedMaterial::Committed(outcome)), _)) => {
                     return committed_submit(outcome);
                 }
-                Ok(Some(capture_publication::PreparedMaterial::NeedPosition(fen))) => {
+                Ok((Some(capture_publication::PreparedMaterial::NeedPosition(fen)), _)) => {
                     return Ok(serde_json::to_value(wire::SubmitReply::NeedPosition {
                         fen,
                     })?);
                 }
-                Ok(Some(capture_publication::PreparedMaterial::NeedForkComparison(roots))) => {
+                Ok((Some(capture_publication::PreparedMaterial::NeedForkComparison(roots)), _)) => {
                     return Ok(serde_json::to_value(
                         wire::SubmitReply::NeedForkComparison { roots },
                     )?);
@@ -468,7 +481,7 @@ fn dispatch(
                 Err(error) => return uncommitted_submit(error, deadline),
             };
             let admission = writer.submit_before(true, deadline, None, move |db| {
-                apply_submission(db, &work, &evidence, prepared.as_ref(), deadline, &pacing)
+                apply_submission(db, &work, &evidence, prepared.as_ref(), safety.as_ref(), deadline, &pacing)
             })?;
             let outcome = match tokio::runtime::Handle::current().block_on(admission.wait()) {
                 Err(error) if error.is::<QueueDeferred>() => {
@@ -568,6 +581,7 @@ mod tests {
             &work,
             &evidence,
             prepared.as_ref(),
+            None,
             test_deadline(),
             &pacing,
         )
@@ -586,6 +600,7 @@ mod tests {
                 &work,
                 &evidence,
                 prepared.as_ref(),
+                None,
                 test_deadline(),
                 &pacing
             )?,
@@ -618,6 +633,7 @@ mod tests {
             &work,
             &evidence,
             prepared.as_ref(),
+            None,
             test_deadline(),
             &pacing,
         )
@@ -723,6 +739,7 @@ mod tests {
                 &work,
                 &evidence,
                 prepared.as_ref(),
+                None,
                 test_deadline(),
                 &pacing
             )?,
@@ -730,7 +747,7 @@ mod tests {
         );
         assert_eq!(db.total_changes() - before, 1);
         assert_eq!(
-            apply_submission(&mut db, &work, &evidence, None, test_deadline(), &pacing)?,
+            apply_submission(&mut db, &work, &evidence, None, None, test_deadline(), &pacing)?,
             "kept"
         );
         assert_eq!(db.total_changes() - before, 1);

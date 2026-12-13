@@ -104,7 +104,12 @@ pub(super) fn prepare(
     let decision = if learner_mate {
         RecheckDecision::LearnerMate
     } else {
-        answers.map_or(RecheckDecision::Unchanged, RecheckDecision::Answers)
+        match answers {
+            Some(answers) if super::safe_answers(&board, &answers, deadline)? => {
+                RecheckDecision::Answers(answers)
+            }
+            _ => RecheckDecision::Unchanged,
+        }
     };
     Ok(PreparedMaterial::CaptureAnswerRecheck(decision))
 }
@@ -660,7 +665,10 @@ mod tests {
             );
             let settle_mate_audit = |db: &mut Connection| -> Result<()> {
                 let tx = db.transaction()?;
-                capture_publication::finish_material_audit(&tx, &game, 0, None)?;
+                let safety = capture_publication::prepare_material_audit_safety(
+                    &tx, &game, 0, Instant::now() + std::time::Duration::from_secs(5),
+                )?;
+                capture_publication::finish_material_audit(&tx, &game, 0, None, safety.as_ref())?;
                 tx.commit()?;
                 assert!(game_mates::material_audit_withdrew(db, &card)?);
                 Ok(())

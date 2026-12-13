@@ -28,7 +28,10 @@ pub(crate) const OPENING_CORRECTION_SCHEMA: i32 = 91;
 pub(crate) const SIMPLE_GAME_TACTICS_SCHEMA: i32 = 92;
 const QUEUE_REBUILD_SCHEMA: i32 = 93;
 const MISSED_MATE_REVIEW_SCHEMA: i32 = 94;
-pub(crate) const SCHEMA: i32 = MISSED_MATE_REVIEW_SCHEMA;
+pub(crate) const SCHEMA: i32 = 95;
+const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
+    card TEXT PRIMARY KEY REFERENCES tactics(id)
+) STRICT, WITHOUT ROWID;";
 const QUEUE_REBUILD: &str = include_str!("queue_rebuild.sql");
 const OPENING_CORRECTION_COUNT: &str = include_str!("opening_correction_count.sql");
 const PREPARED_OPENING_CONTENT: &str = include_str!("prepared_opening_content.sql");
@@ -191,7 +194,8 @@ impl Database {
                 db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
                         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')
-                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')",
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')",
                     [],
                     |row| row.get::<_, bool>(0),
                 )?,
@@ -605,6 +609,9 @@ impl Database {
         if version >= MISSED_MATE_REVIEW_SCHEMA {
             db.execute_batch(include_str!("missed_mate_review.sql"))?;
         }
+        if version >= SCHEMA {
+            db.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -618,15 +625,31 @@ impl Database {
     pub fn migrate_games(path: &Path) -> Result<()> {
         let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
+        if version == SCHEMA {
+            return Ok(());
+        }
+        Self::migrate_through_missed_mate_review(path)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure!(Self::version(&tx)? == MISSED_MATE_REVIEW_SCHEMA, "Game migration is incomplete");
+        tx.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
+        crate::capture_publication::retire_unsafe_material(&tx)?;
+        tx.pragma_update(None, "user_version", SCHEMA)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn migrate_through_missed_mate_review(path: &Path) -> Result<()> {
+        let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
+        let version = Self::version(&db)?;
         ensure!(
-            version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
+            version <= MISSED_MATE_REVIEW_SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
         if matches!(version, SIMPLE_GAME_TACTICS_SCHEMA | QUEUE_REBUILD_SCHEMA) {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             install_queue_rebuild(&tx)?;
             install_missed_mate_review(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.pragma_update(None, "user_version", MISSED_MATE_REVIEW_SCHEMA)?;
             tx.commit()?;
             return Ok(());
         }
@@ -638,7 +661,7 @@ impl Database {
             install_simple_game_tactics(&tx)?;
             install_queue_rebuild(&tx)?;
             install_missed_mate_review(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.pragma_update(None, "user_version", MISSED_MATE_REVIEW_SCHEMA)?;
             tx.commit()?;
             return Ok(());
         }
@@ -655,11 +678,11 @@ impl Database {
             install_simple_game_tactics(&tx)?;
             install_queue_rebuild(&tx)?;
             install_missed_mate_review(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.pragma_update(None, "user_version", MISSED_MATE_REVIEW_SCHEMA)?;
             tx.commit()?;
             return Ok(());
         }
-        if matches!(version, GAME_PAYLOAD_SCHEMA | STUDY_ROUTE_DEFER_SCHEMA | GAME_OPENING_PRIORITY_SCHEMA | SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
+        if matches!(version, GAME_PAYLOAD_SCHEMA | STUDY_ROUTE_DEFER_SCHEMA | GAME_OPENING_PRIORITY_SCHEMA | MISSED_MATE_REVIEW_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
             // Earlier, unpublished candidates could already have created the
             // payload tables. Fix their owner boundaries before resuming
             // the same stopped migration, without touching accepted rows.
@@ -684,7 +707,7 @@ impl Database {
                 tx.execute_batch(include_str!("opening_book_authority.sql"))?;
             }
             tx.execute_batch("DROP TRIGGER IF EXISTS game_output_reclaimed")?;
-            if version != SCHEMA {
+            if version != MISSED_MATE_REVIEW_SCHEMA {
                 tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
                 install_game_opening_priority(&tx)?;
                 upgrade_responsive_study_order(&tx)?;
@@ -700,7 +723,7 @@ impl Database {
                     tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
                 }
                 let next_schema = if crate::game_payload_migration::ready(&tx)? {
-                    SCHEMA
+                    MISSED_MATE_REVIEW_SCHEMA
                 } else {
                     GAME_PAYLOAD_INCOMPLETE
                 };
@@ -710,7 +733,7 @@ impl Database {
                 tx.execute_batch(include_str!("missed_mate_review.sql"))?;
             }
             tx.commit()?;
-            return crate::game_payload_migration::complete(&mut db, path, SCHEMA);
+            return crate::game_payload_migration::complete(&mut db, path, MISSED_MATE_REVIEW_SCHEMA);
         }
         if version >= 7 {
             // The ordinal cursor changes job interpretation, not the table layout.
@@ -973,7 +996,7 @@ impl Database {
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
-            return crate::game_payload_migration::complete(&mut db, path, SCHEMA);
+            return crate::game_payload_migration::complete(&mut db, path, MISSED_MATE_REVIEW_SCHEMA);
         }
         // Replace the referenced parent table without cascading child rows.
         // Check the complete replacement before committing the upgrade.
@@ -1106,7 +1129,7 @@ impl Database {
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
-        crate::game_payload_migration::complete(&mut db, path, SCHEMA)
+        crate::game_payload_migration::complete(&mut db, path, MISSED_MATE_REVIEW_SCHEMA)
     }
 
     fn configure(db: &Connection) -> Result<()> {

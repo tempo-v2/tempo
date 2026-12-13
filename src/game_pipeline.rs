@@ -212,9 +212,46 @@ impl DetectorBatch {
 #[cfg(test)]
 use job_store::{mark_scanned as complete, stage};
 
+pub(crate) type MaterialAudits =
+    std::collections::BTreeMap<usize, crate::capture_publication::MaterialAuditSafety>;
+
+pub(crate) fn prepare_material_audits(
+    snapshot: &rusqlite::Transaction<'_>,
+    batch: &DetectorBatch,
+    deadline: Instant,
+) -> Result<MaterialAudits> {
+    ensure!(batch.findings.len() <= max_findings_per_apply(batch.detector), "scan batch exceeds row budget");
+    let mut audits = MaterialAudits::new();
+    if batch.detector != Detector::Mate || batch.findings.is_empty() {
+        return Ok(audits);
+    }
+    for finding in &batch.findings {
+        if let Observation::NoShortMate { ply, .. } = finding
+            && let Some(safety) = crate::capture_publication::prepare_material_audit_safety(
+                snapshot, &batch.game, *ply, deadline,
+            )?
+        {
+            audits.insert(*ply, safety);
+        }
+    }
+    Ok(audits)
+}
+
+#[cfg(test)]
 pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> {
+    let snapshot = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let audits = prepare_material_audits(&snapshot, batch, Instant::now() + std::time::Duration::from_secs(5))?;
+    snapshot.commit()?;
+    apply_prepared_detector(db, batch, &audits)
+}
+
+pub(crate) fn apply_prepared_detector(
+    db: &mut Connection,
+    batch: &DetectorBatch,
+    audits: &MaterialAudits,
+) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    apply_detector_in(&tx, batch)?;
+    apply_detector_in(&tx, batch, audits)?;
     tx.commit()?;
     Ok(())
 }
@@ -222,6 +259,7 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
 pub(crate) fn apply_detector_in(
     tx: &rusqlite::Transaction<'_>,
     batch: &DetectorBatch,
+    audits: &MaterialAudits,
 ) -> Result<()> {
     ensure!(
         batch.findings.len() <= max_findings_per_apply(batch.detector),
@@ -260,6 +298,7 @@ pub(crate) fn apply_detector_in(
                         version: scanner::CAPTURE_V1,
                         finding,
                     }),
+                    audits.get(ply),
                 )?;
             }
             Observation::Repertoire {
