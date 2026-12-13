@@ -320,8 +320,8 @@ pub(crate) fn project_saved_exercise(
     let encoded = serde_json::to_string(continuation)?;
     let exact: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM missed_game_tactics WHERE game_id=?1 AND ply=?2
-            AND movement=?3 AND mate=?4 AND played=?5 AND motif=?6 AND continuation=?7)",
-        params![game, ply, movement, mate, played, motif, encoded], |row| row.get(0),
+            AND movement=?3 AND mate=?4 AND played=?5 AND continuation=?6)",
+        params![game, ply, movement, mate, played, encoded], |row| row.get(0),
     )?;
     if !exact || found {
         tx.execute(
@@ -334,6 +334,11 @@ pub(crate) fn project_saved_exercise(
         if !exact {
             let verdict = if mate { Verdict::Mate } else { Verdict::Material { revision: 1, scores: None } };
             publish(tx, Finding { game, ply, played, motif, continuation }, verdict)?;
+        } else {
+            tx.execute(
+                "UPDATE missed_game_tactics SET motif=?3 WHERE game_id=?1 AND ply=?2 AND motif IS NOT ?3",
+                params![game, ply, motif],
+            )?;
         }
         attach_exercise(tx, game, ply, exercise.key(), exercise.version(), None)?;
     }
@@ -344,6 +349,36 @@ pub(crate) fn project_saved_exercise(
 mod tests {
     use super::*;
     use crate::{chess::Route, db, full_line::PublishedExercise};
+
+    #[test]
+    fn retained_review_rewording_preserves_accepted_scores() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("retained-wording.sqlite3"))?;
+        let exercise = PublishedExercise::from_source("game", "saved", "selected".into(), Route {
+            fen: "6k1/8/4p3/3q4/8/8/8/3R2K1 w - - 0 1".into(),
+            moves: vec!["d1d5".into()],
+        })?;
+        let tx = db.transaction()?;
+        let game = "retained-wording";
+        super::super::test_puzzle_game(&tx, game, None)?;
+        let continuation = &exercise.route().moves;
+        publish(&tx, Finding { game, ply: 0, played: "g1f1", motif: "Fork", continuation },
+            Verdict::Material {
+                revision: 1, scores: Some(MaterialScores { played: Some(20), chosen: 400, best: 400 }),
+            })?;
+        project_saved_exercise(&tx, game, 0, "g1f1", "Queen fork", &exercise, false)?;
+        tx.commit()?;
+
+        let dataset = db::dataset(&db)?;
+        let rows = browse(&mut db, Query { dataset, after_game: None, after_ply: None })?.rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].motif, "Queen fork");
+        assert_eq!((rows[0].played_cp, rows[0].chosen_cp, rows[0].best_cp), (Some(20), Some(400), Some(400)));
+        assert_eq!(rows[0].exercise.as_ref().unwrap().revision, exercise.version());
+        assert_eq!(db.query_row("SELECT count(*) FROM archived_review_only_game_tactics", [],
+            |row| row.get::<_, i64>(0))?, 0);
+        Ok(())
+    }
 
     #[test]
     fn retained_review_browse_uses_the_selected_exercise_continuation() -> Result<()> {
@@ -360,10 +395,10 @@ mod tests {
         let old = ["d1d5".into(), "e6d5".into(), "g1f2".into()];
         publish(
             &tx, Finding {
-                game, ply: 0, played: "g1h1", motif: "Winning trade", continuation: &old,
+                game, ply: 0, played: "g1f1", motif: "Winning trade", continuation: &old,
             }, Verdict::Material { revision: 1, scores: Some(MaterialScores { played: Some(20), chosen: 400, best: 400 }) },
         )?;
-        project_saved_exercise(&tx, game, 0, "g1h1", "Winning trade", &exercise, false)?;
+        project_saved_exercise(&tx, game, 0, "g1f1", "Winning trade", &exercise, false)?;
         tx.commit()?;
 
         let archived: String = db.query_row(

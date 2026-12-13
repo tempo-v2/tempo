@@ -396,10 +396,12 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
         } else {
             catalog::withdraw_game_material_at(tx, game, finding.ply)?;
         }
-        (if existing.is_none() { "published" } else { "duplicate" }, Some(card))
+        let outcome = if played { "played" } else if existing.is_none() { "published" } else { "duplicate" };
+        (outcome, Some(card))
     };
-    if let Some(existing) = predecessor_card {
-        settle_material_audit(tx, &existing, if outcome == "published" { "replaced" } else { "withdrawn" })?;
+    if let Some(predecessor) = predecessor_card {
+        let replaced = existing.is_none() && matches!(outcome, "published" | "played");
+        settle_material_audit(tx, &predecessor, if replaced { "replaced" } else { "withdrawn" })?;
     }
     tx.execute(
         "INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome,card)

@@ -1,6 +1,7 @@
 //! Stopped, restartable reconciliation of accepted exercise versions.
 use crate::{catalog, chess, full_line::PublishedExercise, full_line_store, game_puzzles, games};
 use anyhow::{Context, Result, ensure};
+use pgn_reader::shakmaty::Position;
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate, params,
 };
@@ -239,11 +240,15 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
 }
 
 fn archived_move(db: &Connection, game: &str, ply: usize, fen: &str) -> Result<Option<String>> {
-    let (line, _) = games::book_game(db, game)?;
-    let board = chess::position(fen)?;
-    Ok(line.moves().nth(ply).filter(|movement| {
-        chess::parse_move(&board, movement).is_ok_and(|parsed| chess::uci(parsed) == *movement)
-    }))
+    let (line, learner) = games::book_game(db, game)?;
+    let route = line.route();
+    let Some(movement) = route.moves.get(ply) else { return Ok(None); };
+    let Ok(board) = chess::board_at(&route, ply) else { return Ok(None); };
+    let issued = chess::position(fen)?;
+    if board.turn() != learner || chess::position_id(&board) != chess::position_id(&issued) {
+        return Ok(None);
+    }
+    Ok(chess::parse_move(&board, movement).ok().map(chess::uci).filter(|uci| uci == movement))
 }
 
 fn legacy_capture(
@@ -333,4 +338,33 @@ pub(crate) fn link_accepted_study(
         link(tx, game, ply, played, &label, &exercise, false)?;
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_archive_move_requires_the_issued_position() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = crate::db::Database::init(&dir.path().join("wrong-prefix.sqlite3"))?;
+        let pgn = r#"[White "Opponent"]
+[Black "Learner"]
+
+1. d4 e5 1/2-1/2"#;
+        let game = games::archive_game(chess::parse_pgn(pgn, false, 1)?.remove(0)?, "Learner")?;
+        games::accept_game(&db, &game)?;
+        let after = |first| -> Result<String> {
+            let board = pgn_reader::shakmaty::Chess::default();
+            let movement = chess::parse_move(&board, first)?;
+            Ok(chess::fen(&board.play(movement)?))
+        };
+        let correct = after("d2d4")?;
+        let wrong = after("e2e4")?;
+        assert!(chess::parse_move(&chess::position(&wrong)?, "e7e5").is_ok());
+        assert_eq!(archived_move(&db, &game.game.id, 1, &correct)?.as_deref(), Some("e7e5"));
+        assert_eq!(archived_move(&db, &game.game.id, 1, &wrong)?, None);
+        Ok(())
+    }
 }

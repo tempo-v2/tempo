@@ -887,8 +887,9 @@ pub(crate) mod tests {
 
     pub(crate) fn run_mate_scan(db: &mut Connection, game: &str, scan: i64) -> Result<()> {
         let deadline = crate::capture_publication::test_support::test_deadline();
-        let bytes = prepare_tactics(db, game, Detector::Mate, scanner::MATE_VERSION, deadline)?;
-        run_fixture_scan(db, game, scan, Detector::Mate, &bytes)
+        let (version, _) = job_store::detector_checkpoint(db, scan)?;
+        let bytes = prepare_tactics(db, game, Detector::Mate, version, deadline)?;
+        run_fixture_scan(db, game, scan, Detector::Mate, version, &bytes)
     }
 
     pub(crate) fn run_capture_scan(db: &mut Connection, game: &str) -> Result<()> {
@@ -904,7 +905,7 @@ pub(crate) mod tests {
             [],
         )?;
         let scan = db.last_insert_rowid();
-        run_fixture_scan(db, game, scan, Detector::Capture, &bytes)?;
+        run_fixture_scan(db, game, scan, Detector::Capture, scanner::CAPTURE_V1, &bytes)?;
         db.execute("UPDATE jobs SET status='done' WHERE id=?1", [scan])?;
         Ok(())
     }
@@ -914,6 +915,7 @@ pub(crate) mod tests {
         game: &str,
         scan: i64,
         detector: Detector,
+        version: i64,
         bytes: &[u8],
     ) -> Result<()> {
         let findings = serde_json::Deserializer::from_slice(bytes)
@@ -931,7 +933,7 @@ pub(crate) mod tests {
             &DetectorBatch {
                 job: scan,
                 game: game.to_owned(),
-                version: 1,
+                version,
                 detector,
                 file,
                 before: 0,
@@ -1235,7 +1237,7 @@ pub(crate) mod tests {
         };
         let output = collect_tactics(&db, address, detector, alternate, deadline())?;
         let job = stage(&db, 1, job_store::scan_operation(detector, false))?;
-        run_fixture_scan(&mut db, address, job, detector, &output)?;
+        run_fixture_scan(&mut db, address, job, detector, detector.current_version(), &output)?;
         let work = capture_publication::next(&db, 0)?.expect("saved detector finding");
         assert_eq!(work.game, *address);
         assert_eq!(work.fen, FEN);
