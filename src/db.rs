@@ -214,9 +214,9 @@ impl Database {
                                WHERE name IN ('first_piece','verified_motif'))
                         AND EXISTS(SELECT 1 FROM pragma_table_info('simple_game_tactic_work')
                             WHERE name='exchange_variations')
-                        AND 3=(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN
+                        AND 4=(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN
                             ('game_puzzle_study_rebind','game_puzzle_study_occurrence_version',
-                             'game_puzzle_study_occurrence_day'))",
+                             'game_puzzle_study_occurrence_day','game_puzzle_study_alias'))",
             [],
             |row| row.get::<_, bool>(0),
         )?)
