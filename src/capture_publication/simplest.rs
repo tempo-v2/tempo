@@ -789,6 +789,10 @@ pub(crate) fn prepare(
     } else {
         exchange::Progress::default()
     };
+    if progress.reviewed == Some(exchange::ReviewedMotif::ReviewOnly) {
+        ensure!(matches!(evidence, Evidence::Terminal), "Unexpected finalization payload");
+        return Ok(Prepared::Shared(None, false));
+    }
     if progress.pending.is_some() {
         return accept_exchange_probe(
             progress, evidence, followups, found.engine.as_deref(),
@@ -908,7 +912,7 @@ pub(crate) fn prepare(
     );
     let check_exchange = match progress.reviewed {
         Some(exchange::ReviewedMotif::Exchange) => true,
-        Some(exchange::ReviewedMotif::Ordinary) => false,
+        Some(exchange::ReviewedMotif::Ordinary | exchange::ReviewedMotif::ReviewOnly) => false,
         None => !safe_capture,
     };
     if shared && check_exchange && let Some(candidates) = &candidates.exchange {
@@ -1167,18 +1171,15 @@ pub(crate) fn apply(
                 }
                 games::missed_tactics::accept_material_verdict(tx, &work.game, work.ply, found.revision)?;
             }
-            if eligible && *may_enroll {
+            if eligible {
                 let mut progress = load_exchange_progress(tx, id)?;
-                progress.reviewed = Some(*motif);
+                progress.reviewed = Some(if *may_enroll { *motif } else { exchange::ReviewedMotif::ReviewOnly });
                 tx.execute(
                     "UPDATE simple_game_tactic_work SET review_saved=1,exchange_step=exchange_step+1,
                      retry_at=?2,exchange_progress=?3 WHERE id=?1",
                     params![id, now, serde_json::to_string(&progress)?],
                 )?;
             } else {
-                if eligible {
-                    catalog::accept_material_verdict(tx, &work.game, work.ply, found.revision)?;
-                }
                 tx.execute("UPDATE simple_game_tactic_work SET outcome='kept' WHERE id=?1", params![id])?;
             }
             "kept"
@@ -1343,7 +1344,9 @@ fn finish_shared(
         // An unresolved or ineligible reassessment cannot discard a previously
         // accepted lesson. The destination still fences old worker proposals.
         catalog::accept_material_verdict(tx, game, *ply, found.revision)?;
-        games::missed_tactics::accept_material_verdict(tx, game, *ply, found.revision)?;
+        if !found.review_saved {
+            games::missed_tactics::accept_material_verdict(tx, game, *ply, found.revision)?;
+        }
         return Ok("kept");
     };
     let roots: Vec<_> = lesson.branches.iter().map(|branch| branch.moves[0].as_str()).collect();
@@ -1980,6 +1983,83 @@ mod tests {
         assert!(tx.query_row("SELECT found FROM game_puzzle_collection WHERE game=?1 AND ply=0",
             [game], |row| row.get::<_, bool>(0))?);
         tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn review_only_exchange_commits_and_replays_without_catalog() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("review-only-exchange.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let game = "review-only-exchange";
+        let fen = "6k1/8/4p3/3q4/8/8/8/3R2K1 w - - 0 1";
+        let played = "g1f1";
+        let board = chess::position(fen)?;
+        let tx = db.transaction()?;
+        games::test_puzzle_game(&tx, game, None)?;
+        record(&tx, 2, game, &SimpleFinding {
+            exchange: None, ply: 0, position: chess::position_id(&board), fen: fen.into(),
+            played: played.into(), legal: chess::legal(&board), captures: vec![], forks: vec![],
+            lines: vec![],
+        }, false)?;
+        let id = tx.last_insert_rowid();
+        let frame = scores(&board, &[("d1d5", 100), ("g1h2", 75), (played, -100)]);
+        tx.execute("UPDATE simple_game_tactic_work SET cursor=?2,scores=?3,engine='fixture' WHERE id=?1",
+            params![id, frame.len(), serde_json::to_string(&frame)?])?;
+        tx.commit()?;
+
+        let work = occurrence(&db, id)?.context("Games review work")?.work;
+        let prepared = Prepared::SharedReview {
+            review: Review { missed: Some(Missed {
+                motif: "Winning exchange", moves: vec!["d1d5".into(), "e6d5".into()],
+                played_cp: Some(-100), chosen_cp: 100, best_cp: 100,
+            }), ..Review::default() },
+            gain: Some(4), may_enroll: false, motif: exchange::ReviewedMotif::Exchange,
+        };
+        db.flush_prepared_statement_cache();
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Insert { table_name: "catalog_game_material_verdicts" } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let tx = db.transaction()?;
+        assert_eq!(apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?, "kept");
+        tx.commit()?;
+        let tx = db.transaction()?;
+        let before = tx.total_changes();
+        assert_eq!(apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?, "kept");
+        assert_eq!(tx.total_changes(), before);
+        tx.commit()?;
+        let read_review = |db: &Connection| -> Result<(String, i16, i64)> {
+            Ok(db.query_row(
+                "SELECT m.movement,e.material_gain,m.best_cp FROM missed_game_tactics m
+                 JOIN game_review_exercise e ON e.game=m.game_id AND e.ply=m.ply
+                 WHERE m.game_id=?1 AND m.ply=0", [game],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        };
+        let accepted = read_review(&db)?;
+        assert_eq!(accepted, ("d1d5".into(), 4, 100));
+        assert_eq!(games::missed_tactics::material_verdict_revision(&db, game, 0)?, 2);
+        assert_eq!(catalog::material_verdict_revision(&db, game, 0)?, 0);
+
+        let seal = occurrence(&db, id)?.context("Separate Catalog verdict work")?.work;
+        let prepared = prepare(&db, &seal, &Evidence::Terminal, &[], Instant::now() + Duration::from_secs(5))?;
+        assert!(matches!(prepared, Prepared::Shared(None, false)));
+        let tx = db.transaction()?;
+        assert!(apply(&tx, &seal, &prepared, PublicationPermit::Probe, 0).is_err());
+        tx.rollback()?;
+        assert_eq!(read_review(&db)?, accepted);
+
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        let tx = db.transaction()?;
+        assert_eq!(apply(&tx, &seal, &prepared, PublicationPermit::Probe, 0)?, "kept");
+        tx.commit()?;
+        assert_eq!(read_review(&db)?, accepted);
+        assert_eq!(catalog::material_verdict_revision(&db, game, 0)?, 2);
+        assert!(!game_puzzles::has_occurrence(&db, game, 0)?);
+        assert!(!catalog::active_game_material(&db, game, 0)?);
         Ok(())
     }
 

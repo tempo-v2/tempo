@@ -29,6 +29,7 @@ pub(super) struct Checked {
 pub(crate) enum ReviewedMotif {
     Ordinary,
     Exchange,
+    ReviewOnly,
 }
 
 #[derive(Default, Serialize, Deserialize)]
