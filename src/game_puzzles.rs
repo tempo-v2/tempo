@@ -686,44 +686,53 @@ fn enroll(
             return Ok(Some(card.clone()));
         }
     }
-    let canonical = full_line_store::game_study_card(tx, puzzle)?
-        .filter(|(_, version)| *version == publication.version);
-    let legacy = if canonical.is_none() {
-        match &binding {
-            Some(StudyBinding { card, owned: false, .. }) => Some(card.clone()),
-            None => crate::catalog::game_study_candidate(tx, &publication.game, publication.ply)?,
-            _ => None,
-        }
-    } else {
-        None
+    if let Some((card, version)) = full_line_store::game_study_card(tx, puzzle)?
+        && version == publication.version
+    {
+        let owned = binding.as_ref().is_some_and(|binding| binding.owned && binding.card == card);
+        return enroll_canonical(tx, puzzle, &publication, card, owned);
+    }
+    let legacy = match &binding {
+        Some(StudyBinding { card, owned: false, .. }) => Some(card.clone()),
+        None => crate::catalog::game_study_candidate(tx, &publication.game, publication.ply)?,
+        _ => None,
     };
-    let matched = if let Some(card) = legacy {
+    if let Some(card) = legacy {
+        if let Some(binding) = full_line_store::matching_card_binding(tx, &card, puzzle, &publication.version)? {
+            if binding.puzzle != puzzle
+                && let Some(canonical) = exact_study_publication(tx, &binding.puzzle, &binding.version)?
+            {
+                return enroll_canonical(tx, &binding.puzzle, &canonical, card, false);
+            }
+            return save_study_enrollment(tx, puzzle, &publication, card, false, &binding.puzzle, &binding.version);
+        }
         if let Some((key, version)) = full_line_store::game_study_binding_for_card(tx, &card)?
             && key != puzzle
             && exact_study_publication(tx, &key, &version)?.is_some()
         {
             return Ok(None);
         }
-        full_line_store::matching_card_binding(tx, &card, puzzle, &publication.version)?
-            .map(|binding| (card, binding))
-    } else {
-        None
-    };
-    let (card, owned, bound_puzzle, bound_version) = if let Some((card, version)) = canonical {
-        adopt_canonical_study_address(tx, &card, puzzle, &version)?;
-        let owned = binding.as_ref().is_some_and(|binding| binding.owned && binding.card == card);
-        (card, owned, puzzle.to_owned(), version)
-    } else if let Some((card, binding)) = matched {
-        (card, false, binding.puzzle, binding.version)
-    } else {
-        let card = full_line_store::register_game_study_card(tx, puzzle, &publication.version)?;
-        tx.execute(
-            "UPDATE cards SET source_game_id=?2,source_ply=?3
-             WHERE id=?1 AND (source_game_id IS NOT ?2 OR source_ply IS NOT ?3)",
-            params![card, publication.game, publication.ply],
-        )?;
-        (card, true, puzzle.to_owned(), publication.version.clone())
-    };
+    }
+    let card = full_line_store::register_game_study_card(tx, puzzle, &publication.version)?;
+    tx.execute(
+        "UPDATE cards SET source_game_id=?2,source_ply=?3
+         WHERE id=?1 AND (source_game_id IS NOT ?2 OR source_ply IS NOT ?3)",
+        params![card, publication.game, publication.ply],
+    )?;
+    save_study_enrollment(tx, puzzle, &publication, card, true, puzzle, &publication.version)
+}
+
+fn enroll_canonical(
+    tx: &Transaction<'_>, puzzle: &str, publication: &StudyPublication, card: String, owned: bool,
+) -> Result<Option<String>> {
+    adopt_canonical_study_address(tx, &card, puzzle, &publication.version)?;
+    save_study_enrollment(tx, puzzle, publication, card, owned, puzzle, &publication.version)
+}
+
+fn save_study_enrollment(
+    tx: &Transaction<'_>, puzzle: &str, publication: &StudyPublication, card: String, owned: bool,
+    bound_puzzle: &str, bound_version: &str,
+) -> Result<Option<String>> {
     if !crate::catalog::study_available(tx, &card)? {
         return Ok(None);
     }
@@ -1688,8 +1697,11 @@ mod tests {
             "SELECT game_played_day FROM prepared_queue WHERE card_id=?1", [&card], |r| r.get::<_, String>(0),
         )?, today);
         assert!(matches!(finish(&mut db, 3, &canonical, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
-        assert!(matches!(finish(&mut db, 4, &alias, None)?, GamePuzzleStudyEffect::Unavailable));
+        assert!(matches!(finish(&mut db, 4, &alias, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
         assert_eq!(pending(&db)?, obligation);
+        assert!(matches!(finish(&mut db, 5, &alias, None)?, GamePuzzleStudyEffect::ReviewQueued));
+        assert_ne!(pending(&db)?, obligation);
+        assert!(study_binding(&db, alias.key())?.is_none());
         assert_eq!(crate::db::learning_snapshot(&db, &card)?, learned);
         assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_tactics_grade", [], |r| r.get::<_, i64>(0))?, 1);
         Ok(())
@@ -1748,47 +1760,53 @@ mod tests {
 
     #[test]
     fn game_study_migration_enables_unfinished_launches_and_preserves_completed_receipts() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("retained.sqlite3");
-        let mut db = crate::Database::predecessor(&path, crate::db::GAME_PUZZLE_COLLECTION_SCHEMA)?;
-        let tx = db.transaction()?;
-        let exercise = PublishedExercise::from_source(
-            "game-puzzle", "retained-test", "v1".into(),
-            Route { fen: MATE_FEN.into(), moves: vec!["f7e8".into()] },
-        )?;
-        full_line_store::publish(&tx, &exercise)?;
-        tx.execute(
-            "INSERT INTO game_puzzle_collection VALUES('retained',7,?1,'v1','2025-01-01',0,'Mate',1)",
-            [exercise.key()],
-        )?;
-        for (id, result) in [
-            (1, Some(r#"{"rating":"Good","repeat":"None","due_day":null}"#)),
-            (2, None),
-            (3, None),
+        for version in [
+            crate::db::GAME_PUZZLE_COLLECTION_SCHEMA,
+            crate::db::GAME_MATERIAL_VERDICT_SCHEMA,
         ] {
-            tx.execute(
-                "INSERT INTO lichess_plays(id,puzzle,version,mode,ply,result)
-                 VALUES(?1,?2,'v1','practice',?3,?4)",
-                params![id,exercise.key(),i64::from(result.is_some()),result],
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("retained.sqlite3");
+            let mut db = crate::Database::predecessor(&path, version)?;
+            let tx = db.transaction()?;
+            let exercise = PublishedExercise::from_source(
+                "game-puzzle", "retained-test", "v1".into(),
+                Route { fen: MATE_FEN.into(), moves: vec!["f7e8".into()] },
             )?;
-            let request = id.to_string();
-            tx.execute("INSERT INTO lichess_starts VALUES(?1,?2,1,?3,'v1')",
-                params![request,exercise.key(),id])?;
-            if id != 3 {
-                tx.execute("INSERT INTO game_puzzle_launches VALUES(?1)", [request])?;
+            full_line_store::publish(&tx, &exercise)?;
+            tx.execute(
+                "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate)
+                 VALUES('retained',7,?1,'v1','2025-01-01',0,'Mate',1)",
+                [exercise.key()],
+            )?;
+            for (id, result) in [
+                (1, Some(r#"{"rating":"Good","repeat":"None","due_day":null}"#)),
+                (2, None),
+                (3, None),
+            ] {
+                tx.execute(
+                    "INSERT INTO lichess_plays(id,puzzle,version,mode,ply,result)
+                     VALUES(?1,?2,'v1','practice',?3,?4)",
+                    params![id,exercise.key(),i64::from(result.is_some()),result],
+                )?;
+                let request = id.to_string();
+                tx.execute("INSERT INTO lichess_starts VALUES(?1,?2,1,?3,'v1')",
+                    params![request,exercise.key(),id])?;
+                if id != 3 {
+                    tx.execute("INSERT INTO game_puzzle_launches VALUES(?1)", [request])?;
+                }
             }
+            tx.commit()?;
+            drop(db);
+            crate::Database::migrate_games(&path)?;
+            let db = crate::Database::init(&path)?;
+            assert_eq!(db.query_row("SELECT id FROM lichess_plays WHERE game_study=1", [],
+                |row| row.get::<_,i64>(0))?, 2);
+            assert!(full_line_store::load(&db, 1)?.result.is_some());
+            assert_eq!(db.query_row("SELECT count(*) FROM learning", [],
+                |row| row.get::<_,i64>(0))?, 0);
+            assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_tactics_grade", [],
+                |row| row.get::<_,i64>(0))?, 0);
         }
-        tx.commit()?;
-        drop(db);
-        crate::Database::migrate_games(&path)?;
-        let db = crate::Database::init(&path)?;
-        assert_eq!(db.query_row("SELECT id FROM lichess_plays WHERE game_study=1", [],
-            |row| row.get::<_,i64>(0))?, 2);
-        assert!(full_line_store::load(&db, 1)?.result.is_some());
-        assert_eq!(db.query_row("SELECT count(*) FROM learning", [],
-            |row| row.get::<_,i64>(0))?, 0);
-        assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_tactics_grade", [],
-            |row| row.get::<_,i64>(0))?, 0);
         Ok(())
     }
 
