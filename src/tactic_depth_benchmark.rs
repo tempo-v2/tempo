@@ -8,15 +8,25 @@ use std::{
 };
 
 use crate::{
-    capture_publication, catalog, chess, db, full_line::Branch, full_line_store, game_mates,
+    capture_publication, catalog, chess, db,
+    full_line::{Branch, PublishedExercise},
+    full_line_store, game_mates,
 };
 
 pub(crate) fn cohort(connection: &Connection) -> Result<Value> {
-    const SAMPLE: usize = 150;
     let deadline = Instant::now() + Duration::from_secs(30);
     connection.progress_handler(500, Some(move || Instant::now() >= deadline));
-    let snapshot = connection.unchecked_transaction()?;
-    let ids = catalog::benchmark_game_tactic_ids(&snapshot)?;
+    let result = connection
+        .unchecked_transaction()
+        .map_err(Into::into)
+        .and_then(|snapshot| export(&snapshot, deadline));
+    connection.progress_handler(0, None::<fn() -> bool>);
+    result
+}
+
+fn export(snapshot: &Connection, deadline: Instant) -> Result<Value> {
+    const SAMPLE: usize = 150;
+    let ids = catalog::benchmark_game_tactic_ids(snapshot)?;
     let population = ids.len();
     let mut ids = ids
         .into_iter()
@@ -33,29 +43,60 @@ pub(crate) fn cohort(connection: &Connection) -> Result<Value> {
             Instant::now() < deadline,
             "Benchmark cohort deadline expired"
         );
-        let material = catalog::retained_game_material(&snapshot, &id)?;
-        let line = full_line_store::retained_material_line(&snapshot, &id)?;
-        let mate = game_mates::is_cataloged_mate(&snapshot, &id)?;
+        let material = catalog::retained_game_material(snapshot, &id)?;
+        let line = full_line_store::retained_material_line(snapshot, &id)?;
+        let mate = game_mates::is_cataloged_mate(snapshot, &id)?;
         let mut positions = BTreeMap::<String, Vec<String>>::new();
-        let board = chess::position(&material.route.fen)?;
+        let route = chess::validate_solver_route(material.route)?;
+        let board = chess::position(&route.fen)?;
         let root_fen = chess::fen(&board);
         let proof = if mate {
             chess::mates::prove(&board, deadline)?
         } else {
-            let mut branches = vec![Branch {
-                moves: material.route.moves.clone(),
-                endings: vec![],
-                checkmate_finish: false,
-            }];
-            if let Some(encoded) = line.as_ref().and_then(|line| line.branches.as_ref()) {
-                branches.extend(serde_json::from_str::<Vec<Branch>>(encoded)?);
+            None
+        };
+        let mate_verified = matches_exact_answers(proof.as_ref(), &material.answers);
+        let branches = if let Some(line) = &line {
+            ensure!(
+                chess::validate_solver_route(line.publication.route.clone())? == route,
+                "Benchmark publication and Catalog route differ"
+            );
+            if let Some(encoded) = &line.branches {
+                let branches = serde_json::from_str::<Vec<Branch>>(encoded)?;
+                PublishedExercise::from_source(
+                    "exercise",
+                    &id,
+                    line.publication.version.clone(),
+                    route.clone(),
+                )?
+                .with_branches(branches.clone())?;
+                branches
+            } else {
+                vec![main_branch(&route)]
             }
-            for branch in branches {
+        } else {
+            vec![main_branch(&route)]
+        };
+        let root_moves = chess::legal(&board);
+        ensure!(
+            !material.answers.is_empty()
+                && material
+                    .answers
+                    .iter()
+                    .all(|answer| root_moves.contains(answer)),
+            "Benchmark card has invalid issued answers"
+        );
+        if !mate {
+            for branch in &branches {
                 let route = chess::Route {
-                    fen: material.route.fen.clone(),
-                    moves: branch.moves,
+                    fen: root_fen.clone(),
+                    moves: branch.moves.clone(),
                 };
                 for ply in (0..route.moves.len()).step_by(2) {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "Benchmark cohort deadline expired"
+                    );
                     let position = chess::board_at(&route, ply)?;
                     let moves = positions.entry(chess::fen(&position)).or_default();
                     moves.push(route.moves[ply].clone());
@@ -67,8 +108,7 @@ pub(crate) fn cohort(connection: &Connection) -> Result<Value> {
                     }
                 }
             }
-            None
-        };
+        }
         let positions = positions
             .into_iter()
             .map(|(fen, mut issued)| {
@@ -88,11 +128,44 @@ pub(crate) fn cohort(connection: &Connection) -> Result<Value> {
             .collect::<Result<Vec<_>>>()?;
         cards.push(
             json!({"card": id, "version": line.map(|line| line.publication.version),
-            "mate": mate, "mate_proof": proof, "positions": positions}),
+            "mate": mate, "mate_proof": proof, "mate_verified": mate_verified, "positions": positions,
+                "fen": root_fen, "issued": material.answers, "route": route, "branches": branches}),
         );
     }
     Ok(
-        json!({"format": 1, "dataset": db::dataset(&snapshot)?, "population": population,
+        json!({"format": 2, "dataset": db::dataset(snapshot)?, "population": population,
         "cards": cards}),
     )
+}
+
+fn main_branch(route: &chess::Route) -> Branch {
+    Branch {
+        moves: route.moves.clone(),
+        endings: vec![],
+        checkmate_finish: false,
+    }
+}
+
+fn matches_exact_answers(proof: Option<&chess::mates::Proof>, answers: &[String]) -> bool {
+    let Some(proof) = proof else {
+        return false;
+    };
+    !answers.is_empty()
+        && proof.routes.len() == answers.len()
+        && proof.routes.iter().all(|route| answers.contains(&route[0]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registered_mate_requires_proof_of_the_issued_answers() -> Result<()> {
+        let board = chess::position("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1")?;
+        let proof = chess::mates::prove(&board, Instant::now() + Duration::from_secs(1))?;
+        assert!(matches_exact_answers(proof.as_ref(), &["d1d8".into()]));
+        assert!(!matches_exact_answers(proof.as_ref(), &["d1d7".into()]));
+        assert!(!matches_exact_answers(None, &["d1d8".into()]));
+        Ok(())
+    }
 }
