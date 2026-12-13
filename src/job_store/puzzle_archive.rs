@@ -120,21 +120,17 @@ pub(crate) fn puzzle_archive_paused(db: &Connection) -> Result<bool> {
     )
 }
 
-/// A paused archive admits only these already staged lanes, even before sealing.
-pub(super) fn draining_archive_jobs(db: &Connection) -> Result<[Option<i64>; 2]> {
-    let mut jobs: [Option<i64>; 2] = db.query_row(
-        "SELECT mate_job,material_job FROM game_puzzle_archive WHERE singleton=1",
-        [],
-        |row| Ok([row.get(0)?, row.get(1)?]),
-    )?;
-    for slot in &mut jobs {
-        if let Some(job) = *slot
-            && !game_payload_store::output_held(db, job)?
-        {
-            *slot = None;
-        }
-    }
-    Ok(jobs)
+/// The retained detector lease can be drained even if archive control is unavailable.
+pub(super) fn draining_collection_job(db: &Connection) -> Result<Option<i64>> {
+    let Some(job) = game_payload_store::fresh_detector_owner(db)? else {
+        return Ok(None);
+    };
+    let operation: Option<String> = db.query_row(
+        "SELECT operation FROM jobs WHERE id=?1 AND status='queued' AND deferred_intake IS NULL",
+        [job],
+        |row| row.get(0),
+    ).optional()?;
+    Ok(operation.as_deref().filter(|op| collection_archive_op(op)).map(|_| job))
 }
 
 #[derive(serde::Deserialize)]
@@ -487,6 +483,52 @@ mod tests {
             "Test must actually deny the optional read"
         );
         assert_eq!(claim(&mut db, None, true, true)?.unwrap().id, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn unavailable_collection_control_still_drains_the_holder_before_ordinary_detector_admission()
+    -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("holder.sqlite3");
+        let mut db = crate::Database::init(&path)?;
+        let dataset = crate::db::dataset(&db)?;
+        let tx = db.transaction()?;
+        seed_puzzle_collection(&tx)?;
+        tx.commit()?;
+        let holder = claim(&mut db, None, true, true)?.unwrap();
+        assert_eq!(holder.operation, "collection_mate_all");
+        puzzle_archive_control(&mut db, PuzzleArchiveControl {
+            dataset,
+            revision: 0,
+            paused: true,
+            retry_recent: false,
+        })?;
+        let tx = db.transaction()?;
+        yield_turn(&tx, holder.id, None, 0)?;
+        tx.commit()?;
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status,detector_version,deferred_intake,tactic_detector)
+             VALUES('archive','','mate_new','queued',1,'detector','mate')",
+            [],
+        )?;
+        let ordinary = db.last_insert_rowid();
+        drop(db);
+
+        let mut db = crate::Database::open(&path)?;
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "game_puzzle_archive", .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert!(puzzle_archive_paused(&db).is_err());
+        assert!(!game_payload_store::output_available(&db, "detector")?);
+        assert_eq!(claim(&mut db, None, true, true)?.map(|job| job.id), Some(holder.id));
+        complete(&mut db, holder.id, &holder.provider, &holder.username, None)?;
+        assert!(game_payload_store::output_available(&db, "detector")?);
+        assert_eq!(claim(&mut db, None, true, true)?.map(|job| job.id), Some(ordinary));
+        complete(&mut db, ordinary, "archive", "", None)?;
+        assert!(claim(&mut db, None, true, true)?.is_none(), "No unadmitted archive turn may start");
         Ok(())
     }
 

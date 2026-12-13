@@ -77,6 +77,7 @@ case "${1:-develop}" in
     check_boundary job_store::puzzle_archive::tests::paused_preseal_turn_drains_and_failed_collection_seal_releases_the_ordinary_slot
     check_boundary job_store::puzzle_archive::tests::failed_unattached_complete_proposal_is_reclaimed_before_ordinary_admission
     check_boundary job_store::puzzle_archive::tests::unavailable_collection_control_does_not_block_ordinary_claims
+    check_boundary job_store::puzzle_archive::tests::unavailable_collection_control_still_drains_the_holder_before_ordinary_detector_admission
     check_boundary catalog::tests::personal_tactics_page_skips_both_retired_and_game_rows
     check_boundary capture_publication::simplest::tests::collection_permissions_do_not_read_runner_control_or_gate_ordinary_work
     check_boundary capture_publication::simplest::tests::collection_intake_honors_the_mate_verdict_and_owner_operations

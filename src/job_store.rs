@@ -812,20 +812,21 @@ pub(crate) fn claim(
     if let Some(failed) = failed {
         fail_turn(&tx, failed)?;
     }
-    // Losing the optional control closes only new collection archive turns.
-    let (collection_paused, draining) = match puzzle_archive_paused(&tx) {
-        Ok(false) => (false, [None; 2]),
-        Ok(true) => (true, draining_archive_jobs(&tx).unwrap_or([None; 2])),
-        Err(_) => (true, [None; 2]),
+    // Losing control closes new archive turns. The admitted holder still drains.
+    let collection_paused = puzzle_archive_paused(&tx).unwrap_or(true);
+    let draining = if collection_paused && allow_archive_scan {
+        draining_collection_job(&tx)?
+    } else {
+        None
     };
     let ready = tx.query_row(
         "SELECT ready_order,id FROM jobs INDEXED BY jobs_ready_order
          WHERE status='queued' AND deferred_intake IS NULL
-           AND (NOT ?3 OR operation NOT IN ('collection_mate_all','collection_material_all') OR id IS ?4 OR id IS ?5)
+           AND (NOT ?3 OR operation NOT IN ('collection_mate_all','collection_material_all') OR id IS ?4)
            AND (?1 OR operation NOT IN ('mate_audit','mate_backfill'))
            AND (?2 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_audit','mate_backfill','compare_game','mate_review_recovery'))))
          ORDER BY ready_order,id LIMIT 1",
-        params![allow_mate_maintenance, allow_archive_scan, collection_paused, draining[0], draining[1]],
+        params![allow_mate_maintenance, allow_archive_scan, collection_paused, draining],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
     ).optional()?;
     let mut candidate = ready.map(|key| (key, None));
