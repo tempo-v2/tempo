@@ -31,6 +31,7 @@ const ARCHIVE_TURN_INTERVAL: Duration = Duration::from_millis(100);
 const ARCHIVE_APPLY_FINDINGS: usize = 4;
 
 const MATE_REVIEW_SEED_RETRY: Duration = Duration::from_secs(1);
+const COLLECTION_INTAKE_INTERVAL: Duration = Duration::from_secs(1);
 const MATE_APPLY_INTERVAL: Duration = Duration::from_millis(500);
 
 fn daily_sync_day(now: NaiveDateTime) -> NaiveDate {
@@ -128,6 +129,8 @@ pub fn worker(
     let mut next_sync_check = Instant::now();
     let mut next_archive_turn = Instant::now();
     let mut next_mate_seed = Some(Instant::now());
+    let mut next_collection_scan = Instant::now();
+    let mut next_collection_reuse = next_collection_scan;
     while !*shutdown.borrow() {
         if let Some(job) = deferred {
             match yield_turn(&writer, Instant::now() + CLAIM_WAIT, job, None, 0) {
@@ -164,6 +167,29 @@ pub fn worker(
                     }
                 }
             }
+        }
+        if Instant::now() >= next_collection_scan {
+            if let Err(error) = writer.archive_write(
+                Instant::now() + CLAIM_WAIT,
+                job_store::advance_puzzle_intake,
+            ) && !turn_can_resume(&error)
+            {
+                eprintln!("Could not admit puzzle collection scans: {error:#}");
+            }
+            next_collection_scan = Instant::now() + COLLECTION_INTAKE_INTERVAL;
+        }
+        if Instant::now() >= next_collection_reuse {
+            if let Err(error) = writer.archive_write(Instant::now() + CLAIM_WAIT, |tx| {
+                crate::capture_publication::simplest::advance_collection_reuse(
+                    tx,
+                    Utc::now().timestamp(),
+                    crate::game_pipeline::collection_admission(tx),
+                )
+            }) && !turn_can_resume(&error)
+            {
+                eprintln!("Could not reuse scored puzzle evidence: {error:#}");
+            }
+            next_collection_reuse = Instant::now() + COLLECTION_INTAKE_INTERVAL;
         }
         let allow_mate_maintenance = mate_maintenance.is_none_or(|due| Instant::now() >= due);
         match claim_worker_turn(
@@ -370,7 +396,11 @@ fn detector_turn(
                 .transpose()?,
         };
         let released = batch.finished;
-        let audits = db.prepare_material_audits(&batch, deadline)?;
+        let audits = if job_store::collection_op(&job.operation) {
+            game_pipeline::MaterialAudits::new()
+        } else {
+            db.prepare_material_audits(&batch, deadline)?
+        };
         if mate_maintenance_job && !batch.findings.is_empty() {
             writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch, &audits))?;
             *mate_maintenance = Some(Instant::now() + MATE_APPLY_INTERVAL);
@@ -434,7 +464,13 @@ fn detector_turn(
         }
         return Ok(true);
     }
-    let produce = || db.tactic_plan(&game, detector, version, deadline);
+    let produce = || {
+        if job_store::collection_op(&job.operation) {
+            db.collection_tactic_plan(&game, detector, version, deadline)
+        } else {
+            db.tactic_plan(&game, detector, version, deadline)
+        }
+    };
     let file = if paced_writer {
         staging.paced_output_until(writer, id, Kind::Detector, &game, deadline, produce)?
     } else {
@@ -1638,6 +1674,157 @@ mod tests {
     }
 
     #[test]
+    fn collection_scan_worker_advances_mates_when_material_reuse_is_denied() -> Result<()> {
+        use crate::{Database, chess, games};
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("collection-reuse-denied.sqlite3");
+        let admit_game = |db: &Connection, moves: &str| -> Result<String> {
+            let pgn = format!(
+                r#"[White "Learner"]
+[Black "Other"]
+[Result "1-0"]
+[SetUp "1"]
+[FEN "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1"]
+
+1. {moves} 1-0"#
+            );
+            let parsed = chess::parse_pgn(&pgn, false, 1)?.remove(0)?;
+            let game = games::archive_game(parsed, "Learner")?;
+            let games::Acceptance::Added(id) = games::accept_game(db, &game)? else {
+                bail!("fixture game must be accepted");
+            };
+            Ok(id)
+        };
+        let predecessor = Database::predecessor(&path, crate::db::GAME_PUZZLE_COLLECTION_SCHEMA - 1)?;
+        let first_game = admit_game(&predecessor, "Qg7#")?;
+        let cutoff = games::archive_end(&predecessor)?;
+        drop(predecessor);
+        Database::migrate_games(&path)?;
+        let db = Database::open(&path)?;
+        let recent_game = admit_game(&db, "Qe8#")?;
+        let recent_ordinal = games::archive_end(&db)?;
+        assert!(recent_ordinal > cutoff);
+
+        let denied = Arc::new(AtomicUsize::new(0));
+        let denied_turns = Arc::clone(&denied);
+        let guarded = Database::open(&path)?;
+        guarded.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "game_puzzle_reuse_pending", .. } => {
+                denied_turns.fetch_add(1, Ordering::Relaxed);
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let _enter = runtime.enter();
+        let (stopping, stop) = tokio::sync::watch::channel(false);
+        let (writer, writer_thread) = Writer::start_joinable(guarded, None, stop.clone())?;
+        let (staging, reclaim_thread) = Staging::start_joinable(&path, writer.clone(), stop.clone())?;
+        let (ready, _observed) = tokio::sync::watch::channel(false);
+        let runner = writer.clone();
+        let task = runtime.spawn_blocking(move || worker(&path, runner, staging, stop, ready));
+        let result = (|| -> Result<()> {
+            let settled = |operation: &str, ordinal: i64| -> Result<bool> {
+                Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM jobs
+                     WHERE operation=?1 AND status='done'
+                       AND json_extract(cursor,'$.v2.through')=?2
+                       AND json_extract(cursor,'$.v2.after_ordinal')=?2)",
+                    (operation, ordinal), |row| row.get(0),
+                )?)
+            };
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !settled("collection_mate_all", cutoff)?
+                || !settled("collection_mate_live", recent_ordinal)?
+            {
+                ensure!(Instant::now() < deadline, "archive and recent mate scans did not settle under denied material reuse");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(denied.load(Ordering::Relaxed) > 0, "the material reuse operation must reach its denied read");
+            for game in [first_game, recent_game] {
+                assert!(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND mate=1 AND found=1)",
+                    [game], |row| row.get::<_, bool>(0),
+                )?);
+            }
+            Ok(())
+        })();
+        stopping.send_replace(true);
+        runtime.block_on(task)??;
+        writer.close();
+        reclaim_thread.join().expect("reclaim worker panicked")?;
+        writer_thread.join().expect("writer panicked")?;
+        result
+    }
+
+    #[test]
+    fn ordinary_mate_checkpoint_commits_when_collection_is_unavailable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&dir.path().join("ordinary-mate.sqlite3"))?;
+        let batch = sealed_maintenance_batch(&mut db)?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER deny_collection_publication BEFORE INSERT ON game_puzzle_collection
+             BEGIN SELECT RAISE(ABORT,'collection is independently unavailable'); END;"
+        )?;
+        assert_eq!(job_store::claim(&mut db, None, true, true)?.unwrap().id, batch.job);
+        game_pipeline::apply_detector(&mut db, &batch)?;
+        assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings", [], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_collection", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT status FROM jobs WHERE id=?1", [batch.job], |r| r.get::<_, String>(0))?, "queued");
+        Ok(())
+    }
+
+    #[test]
+    fn collection_mate_seal_and_apply_need_no_material_audit_or_study() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("collection-mate.sqlite3");
+        let mut db = crate::Database::init(&path)?;
+        let initial = sealed_maintenance_batch(&mut db)?;
+        db.execute(
+            "UPDATE jobs SET operation='collection_mate_all',archive_scan_child=1,
+                cursor=?2 WHERE id=?1",
+            (initial.job, serde_json::to_string(&ArchiveCheckpoint::from_legacy(
+                crate::games::archive_end(&db)?, String::new(),
+            ))?),
+        )?;
+        let mut guarded = crate::Database::open(&path)?;
+        guarded.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "game_mate_audit" | "tactics" | "cards" |
+                "learning" | "attempts" | "prepared_queue", .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let deadline = Instant::now() + GAME_TURN;
+        assert!(game_pipeline::prepare_tactics(&guarded, &initial.game, Detector::Mate,
+            initial.version, deadline).is_err(), "The ordinary producer would read retained audit state");
+        let bytes = game_pipeline::prepare_collection_tactics(&guarded, &initial.game, Detector::Mate,
+            initial.version, deadline)?;
+        assert!(!bytes.is_empty());
+        let job = job_store::claim(&mut guarded, None, true, true)?.unwrap();
+        assert_eq!(job.id, initial.job);
+        let batch = game_pipeline::DetectorBatch {
+            findings: serde_json::Deserializer::from_slice(&bytes).into_iter()
+                .collect::<std::result::Result<_, _>>()?,
+            cursor: Some("new checkpoint".into()),
+            ..initial
+        };
+        let tx = guarded.transaction()?;
+        game_pipeline::apply_detector_in(&tx, &batch, &game_pipeline::MaterialAudits::new())?;
+        tx.commit()?;
+        assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_collection", [], |row| row.get::<_, i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings", [], |row| row.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM tactics", [], |row| row.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT cursor FROM jobs WHERE id=?1", [job.id], |row| row.get::<_, String>(0))?, "new checkpoint");
+        Ok(())
+    }
+
+    #[test]
     fn retained_mate_backfill_yields_to_writer_and_applies_without_queue() -> Result<()> {
         use crate::{Database, games, queue_store::{self, MaintenanceOrder}};
         use std::sync::mpsc;
@@ -1793,6 +1980,7 @@ mod tests {
         recovery.apply(&tx, resumed.id)?;
         tx.commit()?;
         // Recreate the earlier schema-94 candidate that had staged the job.
+        Database::remove_game_puzzle_fixture(&db)?;
         db.execute_batch(
             "ALTER TABLE simple_game_tactic_work DROP COLUMN exchange_variations;
              DROP TABLE game_material_mate_facts;
@@ -1845,6 +2033,9 @@ mod tests {
 
         Database::migrate_games(&path)?;
         let db = Database::open(&path)?;
+        // Isolate failure settlement of the predecessor recovery job from
+        // independent collection admission while measuring the ready clock.
+        db.execute("UPDATE game_puzzle_archive SET paused=1 WHERE singleton=1", [])?;
         db.execute(
             "INSERT INTO jobs(provider,username,operation,status)
              VALUES ('pgn','','upload','queued')",

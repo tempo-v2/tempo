@@ -238,8 +238,19 @@ pub(crate) fn worker_retained_offer(db: &Connection, now: i64) -> Result<Value> 
     Ok(reply)
 }
 
-pub(crate) fn worker_shared_offer(db: &Connection, now: i64) -> Result<Value> {
-    simplest::offer(db, now)
+/// The collection owner grants admission only for archived collection work.
+#[derive(Clone, Copy)]
+pub(crate) enum CollectionAdmission {
+    RecentOnly,
+    RecentAndArchive,
+}
+
+pub(crate) fn worker_shared_offer(
+    db: &Connection,
+    now: i64,
+    collection: CollectionAdmission,
+) -> Result<Value> {
+    simplest::offer(db, now, collection)
 }
 
 fn next_candidate(db: &Connection, now: i64) -> Result<Option<Candidate>> {
@@ -1287,7 +1298,7 @@ fn fork_lesson(
 }
 
 /// Exact opponent mate proof vetoes a material answer even if its engine score is favorable.
-fn allows_short_mate(board: &Chess, answer: &str, deadline: Instant) -> Result<bool> {
+pub(crate) fn allows_short_mate(board: &Chess, answer: &str, deadline: Instant) -> Result<bool> {
     let after = board.clone().play(chess::parse_move(board, answer)?)?;
     chess::mates::has_short_mate(&after, deadline).map_err(|_| Unavailable.into())
 }
@@ -5175,10 +5186,10 @@ pub(crate) fn migrate_material_verdicts(tx: &Transaction<'_>, deadline: Instant)
     tx.execute_batch(
         "INSERT INTO game_material_review_verdicts
              SELECT game_id,ply,max(revision) FROM simple_game_tactic_work
-             WHERE review_saved=1 GROUP BY game_id,ply;
+             WHERE collection_detector_revision IS NULL AND review_saved=1 GROUP BY game_id,ply;
          INSERT INTO catalog_game_material_verdicts
              SELECT game_id,ply,max(revision) FROM simple_game_tactic_work
-             WHERE outcome IS NOT NULL GROUP BY game_id,ply;",
+             WHERE collection_detector_revision IS NULL AND outcome IS NOT NULL GROUP BY game_id,ply;",
     )?;
     let mut statement = tx.prepare(
         r#"SELECT m.game_id,m.ply,coalesce(m.fen,a.fen),m.played_move

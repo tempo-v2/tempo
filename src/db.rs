@@ -28,8 +28,9 @@ pub(crate) const OPENING_CORRECTION_SCHEMA: i32 = 91;
 pub(crate) const SIMPLE_GAME_TACTICS_SCHEMA: i32 = 92;
 const QUEUE_REBUILD_SCHEMA: i32 = 93;
 const MISSED_MATE_REVIEW_SCHEMA: i32 = 94;
-const GAME_MATERIAL_SAFETY_SCHEMA: i32 = 95;
-pub(crate) const SCHEMA: i32 = 96;
+const GAME_MATERIAL_MATE_SCHEMA: i32 = 95;
+pub(crate) const GAME_PUZZLE_COLLECTION_SCHEMA: i32 = 96;
+pub(crate) const SCHEMA: i32 = 97;
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
     card TEXT PRIMARY KEY REFERENCES tactics(id)
 ) STRICT, WITHOUT ROWID;";
@@ -192,23 +193,42 @@ impl Database {
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
             ensure!(
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
-                        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')
-                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
-                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')
-                        AND (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
-                            ('game_material_mate_facts','catalog_game_material_verdicts','game_material_review_verdicts'))=3
-                        AND EXISTS(SELECT 1 FROM pragma_table_info('simple_game_tactic_work')
-                            WHERE name='exchange_variations')",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )?,
+                Self::current_game_layout(&db)?,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this earlier candidate database"
             );
             return Ok(db);
         }
         Self::create(path, SCHEMA)
+    }
+
+    fn current_game_layout(db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
+                        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_puzzle_collection')
+                        AND EXISTS(SELECT 1 FROM pragma_table_info('simple_game_tactic_work')
+                            WHERE name='exchange_variations')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    /// Restore the collection-free predecessor layout in a disposable migration fixture.
+    #[cfg(test)]
+    pub(crate) fn remove_game_puzzle_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "DROP TABLE game_puzzle_launches;
+             DROP TABLE game_puzzle_reuse_pending;
+             DROP TABLE game_puzzle_archive;
+             DROP TABLE game_puzzle_collection;
+             DROP INDEX simple_collection_archive_pending;
+             DROP INDEX simple_tactic_study_unpaused_archive;
+             DROP INDEX tactic_personal_listed;
+             ALTER TABLE simple_game_tactic_work DROP COLUMN collection_detector_revision;",
+        )?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -614,8 +634,11 @@ impl Database {
         if version >= MISSED_MATE_REVIEW_SCHEMA {
             db.execute_batch(include_str!("missed_mate_review.sql"))?;
         }
-        if version >= GAME_MATERIAL_SAFETY_SCHEMA {
+        if version >= GAME_MATERIAL_MATE_SCHEMA {
             db.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
+        }
+        if version >= GAME_PUZZLE_COLLECTION_SCHEMA {
+            db.execute_batch(include_str!("game_puzzle_collection.sql"))?;
         }
         if version >= SCHEMA {
             db.execute_batch(include_str!("material_verdicts.sql"))?;
@@ -623,6 +646,13 @@ impl Database {
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
+    }
+
+    pub(crate) fn with_read_snapshot<T>(
+        db: &Connection, read: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let snapshot = db.unchecked_transaction()?;
+        read(&snapshot)
     }
 
     pub(crate) fn version(db: &Connection) -> Result<i32> {
@@ -634,9 +664,10 @@ impl Database {
         let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
         if version == SCHEMA {
+            ensure!(Self::current_game_layout(&db)?, "earlier candidate layout is unsupported");
             return Ok(());
         }
-        if version != GAME_MATERIAL_SAFETY_SCHEMA {
+        if version < GAME_MATERIAL_MATE_SCHEMA {
             Self::migrate_through_missed_mate_review(path)?;
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -645,14 +676,18 @@ impl Database {
                 tx.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
                 crate::capture_publication::retire_unsafe_material(&tx)?;
             }
-            GAME_MATERIAL_SAFETY_SCHEMA => {}
+            GAME_MATERIAL_MATE_SCHEMA | GAME_PUZZLE_COLLECTION_SCHEMA => {}
             _ => anyhow::bail!("Game migration is incomplete"),
+        }
+        if version < GAME_PUZZLE_COLLECTION_SCHEMA {
+            tx.execute_batch(include_str!("game_puzzle_collection.sql"))?;
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         tx.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
         let material_verdicts = crate::capture_publication::migrate_material_verdicts(&tx, deadline);
         tx.progress_handler(0, None::<fn() -> bool>);
         material_verdicts?;
+        ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         Ok(())

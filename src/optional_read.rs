@@ -103,6 +103,8 @@ pub enum Reader {
     MoveGlyphs,
     MissedTactics,
     TacticScanStatus,
+    GamePuzzleCollection,
+    GamePuzzleArchive,
     OpeningPatterns,
 }
 

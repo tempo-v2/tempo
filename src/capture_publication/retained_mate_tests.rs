@@ -92,7 +92,7 @@ fn finish_root_scores(db: &mut Connection, game: &str) -> Result<Work> {
     )?;
     tx.commit()?;
     loop {
-        let next = offer(db, 0)?;
+        let next = offer(db, 0, CollectionAdmission::RecentAndArchive)?;
         let work: Work = serde_json::from_value(next["work"].clone())?;
         let Some(movement) = next["root"].as_str() else {
             return Ok(work);
@@ -170,7 +170,7 @@ fn retained_mate_receipt_fences_review_and_catalog_in_both_orders() -> Result<()
             assert_eq!(review_rows(&mut db)?[0]["movement"], CAPTURE, "{order:?}");
         }
 
-        let next = offer(&db, 0)?;
+        let next = offer(&db, 0, CollectionAdmission::RecentAndArchive)?;
         let lesson: Work = serde_json::from_value(next["work"].clone())?;
         let prepared_lesson = prepare(&db, &lesson, &Evidence::Terminal, &[], test_deadline())?;
         if order == AcceptanceOrder::BeforeLessonCommit {
@@ -240,7 +240,7 @@ fn schema_95_migration_preserves_empty_verdict_authority_without_worker_replay()
     assert_eq!(games::missed_tactics::material_verdict_revision(&db, "pending", 0)?, 0);
     assert_eq!(catalog::material_verdict_revision(&db, "pending", 0)?, 0);
     assert_eq!(db.query_row("SELECT count(*) FROM missed_game_tactics", [], |r| r.get::<_, i64>(0))?, 0);
-    let pending: Work = serde_json::from_value(offer(&db, 0)?["work"].clone())?;
+    let pending: Work = serde_json::from_value(offer(&db, 0, CollectionAdmission::RecentAndArchive)?["work"].clone())?;
     assert_eq!(pending.game, "pending");
     assert!(matches!(pending.kind, FindingKind::Simple { cursor: 0, generation: 0, .. }));
     Ok(())
@@ -280,7 +280,7 @@ fn older_scored_mate_fences_both_destinations() -> Result<()> {
     }
     assert_eq!(capture_publication::submit(&mut db, &legacy, &legacy_evidence, test_deadline())?, "kept");
 
-    let work: Work = serde_json::from_value(offer(&db, 0)?["work"].clone())?;
+    let work: Work = serde_json::from_value(offer(&db, 0, CollectionAdmission::RecentAndArchive)?["work"].clone())?;
     let tx = db.transaction()?;
     catalog::accept_material_verdict(&tx, &game, 0, 2)?;
     tx.commit()?;
@@ -343,7 +343,7 @@ fn exchange_root_variation_is_addressed_and_fenced_by_engine_generation() -> Res
         }),
     }, false)?;
     tx.commit()?;
-    let reply = offer(&db, 0)?;
+    let reply = offer(&db, 0, CollectionAdmission::RecentAndArchive)?;
     assert_eq!(reply["exchange_variation"], true);
     assert_eq!(reply["history"]["start"], fen);
     let work: Work = serde_json::from_value(reply["work"].clone())?;
@@ -359,7 +359,7 @@ fn exchange_root_variation_is_addressed_and_fenced_by_engine_generation() -> Res
         Ok(db.query_row("SELECT exchange_variations FROM simple_game_tactic_work", [], |row| row.get(0))?)
     };
     assert_eq!(persisted(&db)?, Some(json!({(root):[root,"e6d5"]}).to_string()));
-    let next = offer(&db, 0)?;
+    let next = offer(&db, 0, CollectionAdmission::RecentAndArchive)?;
     let second_root = next["root"].as_str().context("next legal root")?;
     let second: Work = serde_json::from_value(next["work"].clone())?;
     let prepared = prepare(&db, &second, &score("v2", second_root), &[], test_deadline())?;

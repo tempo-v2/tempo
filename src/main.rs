@@ -20,6 +20,7 @@ mod game_departure;
 mod game_feedback;
 mod game_ir;
 mod game_mates;
+mod game_puzzles;
 mod game_opening_review;
 mod game_payload_migration;
 mod game_payload_store;
@@ -78,6 +79,7 @@ mod study_card_actions;
 mod study_disclosure;
 mod study_store;
 mod tactic_audit;
+mod tactic_depth_benchmark;
 mod tactic_capture;
 mod tactic_evidence;
 mod tactic_import;
@@ -1529,6 +1531,30 @@ async fn pack_start(
 ) -> ApiResult {
     api.pack_start(input).await
 }
+async fn game_puzzle_collection(
+    State(api): State<application::GamePuzzleCollection>,
+    Query(input): Query<game_puzzles::Browse>,
+) -> ViewResult {
+    api.read(input).await
+}
+async fn game_puzzle_start(
+    State(api): State<application::GamePuzzleStart>,
+    Json(input): Json<game_puzzles::Start>,
+) -> ApiResult {
+    api.start(input).await
+}
+async fn game_puzzle_archive(
+    State(api): State<application::GamePuzzleArchive>,
+    Query(input): Query<db::interactive::queries::GamePuzzleArchiveQuery>,
+) -> ViewResult {
+    api.read(input).await
+}
+async fn game_puzzle_archive_control(
+    State(api): State<application::GamePuzzleArchiveControl>,
+    Json(input): Json<job_store::PuzzleArchiveControl>,
+) -> ApiResult {
+    api.control(input).await
+}
 async fn pack_move(
     State(api): State<application::PackMove>,
     Json(input): Json<full_line::Move>,
@@ -2280,6 +2306,9 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/tactics/packs", get(pack_index))
         .route("/api/tactics/packs/{theme}", get(pack_theme))
         .route("/api/tactics/packs/{theme}/{band}", get(pack_members))
+        .route("/api/tactics/game-puzzles", get(game_puzzle_collection))
+        .route("/api/tactics/game-puzzles/start", post(game_puzzle_start))
+        .route("/api/tactics/game-puzzles/archive", get(game_puzzle_archive).post(game_puzzle_archive_control))
         .route("/api/tactics/plays", get(pack_pending).post(pack_start))
         .route("/api/tactics/plays/{play}", get(pack_resume))
         .route("/api/tactics/plays/move", post(pack_move))
@@ -2654,6 +2683,11 @@ async fn main() -> Result<()> {
             let mut database = Database::init(path)?;
             let report = lichess_catalog::import(&mut database, Path::new(artifact))?;
             println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
+        [command, db] if command == "export-game-tactic-depth-cohort" => {
+            let db = Database::read(Path::new(db))?;
+            println!("{}", tactic_depth_benchmark::cohort(&db)?);
             Ok(())
         }
         [command, db] if command == "audit-game-material" => {

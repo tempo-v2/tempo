@@ -1873,11 +1873,58 @@ pub(crate) fn tactic_origin(db: &Connection, card: &str) -> Result<Option<(Strin
     ).optional()?)
 }
 
+/// Address the active, already-qualified material recipe owned by this occurrence.
+pub(crate) fn game_material_recipe(
+    db: &Connection, game: &str, ply: usize, fen: &str, played: &str,
+) -> Result<Option<(String, Vec<crate::full_line::Branch>)>> {
+    let saved: Option<(String, Option<String>, Option<String>, bool)> = db.query_row(
+        "SELECT CASE WHEN l.card IS NULL THEN 'Hanging piece' ELSE t.name END,
+                CASE WHEN octet_length(c.answers)<=4096 THEN c.answers END,
+                CASE WHEN octet_length(v.branches)<=65536 THEN v.branches END,l.card IS NOT NULL
+         FROM tactics t JOIN cards c ON c.id=t.id
+         LEFT JOIN lichess_cards l ON l.card=t.id
+         LEFT JOIN lichess_versions v ON v.puzzle=l.puzzle AND v.version=l.version AND v.fen=c.fen
+         WHERE t.game_id=?1 AND t.game_ply=?2 AND c.fen=?3 AND c.played_move=?4
+           AND t.retired=0 AND c.quarantined=0 AND c.kind='tactic'
+           AND ((l.card IS NULL AND t.game_discovery=0) OR v.branches IS NOT NULL)",
+        params![game, ply, fen, played], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    ).optional()?;
+    let Some((motif, Some(answers), branches, full_line)) = saved else { return Ok(None) };
+    let Ok(answers) = serde_json::from_str::<Vec<String>>(&answers) else { return Ok(None) };
+    if answers.iter().any(|root| root == played) {
+        return Ok(None);
+    }
+    let branches = if let Some(branches) = branches {
+        let Ok(branches) = serde_json::from_str::<Vec<crate::full_line::Branch>>(&branches) else { return Ok(None) };
+        let roots = branches.iter().filter_map(|branch| branch.moves.first()).collect::<std::collections::BTreeSet<_>>();
+        if roots != answers.iter().collect() {
+            return Ok(None);
+        }
+        branches
+    } else if full_line {
+        return Ok(None);
+    } else {
+        answers.into_iter().map(|movement| crate::full_line::Branch {
+            moves: vec![movement], endings: Vec::new(), checkmate_finish: false,
+        }).collect()
+    };
+    Ok(Some((motif, branches)))
+}
+
+#[cfg(test)]
 pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
-    let mut q = db.prepare(
+    tactics_page(db, after, "tactic_listed", "")
+}
+
+pub(crate) fn personal_tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
+    tactics_page(db, after, "tactic_personal_listed", "AND game_id IS NULL")
+}
+
+fn tactics_page(db: &Connection, after: &str, index: &str, predicate: &str) -> Result<Vec<Tactic>> {
+    let mut q = db.prepare(&format!(
         "WITH page AS MATERIALIZED (
              SELECT id,name,route,game_id,game_ply,source_url
-             FROM tactics WHERE id>?1 AND retired=0 ORDER BY id LIMIT 100
+             FROM tactics INDEXED BY {index} WHERE id>?1 AND retired=0 {predicate} ORDER BY id LIMIT 100
          )
          SELECT page.id,page.name,
                 CASE WHEN v.fen IS NULL THEN page.route
@@ -1887,7 +1934,7 @@ pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
          LEFT JOIN lichess_cards b ON b.card=page.id
          LEFT JOIN lichess_versions v ON v.puzzle=b.puzzle AND v.version=b.version
          ORDER BY page.id",
-    )?;
+    ))?;
     Ok(q.query_map([after], tactic_row)?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -2457,6 +2504,18 @@ fn decode_retained_material((card, route, answers): RetainedMaterialRow) -> Resu
         route: serde_json::from_str(&route)?,
         answers: serde_json::from_str(&answers)?,
     })
+}
+
+/// Enumerate the active game-generated cohort for a stopped benchmark snapshot.
+pub(crate) fn benchmark_game_tactic_ids(db: &Connection) -> Result<Vec<String>> {
+    const MAX_CARDS: usize = 50_000;
+    let mut query = db.prepare(
+        "SELECT id FROM tactics WHERE game_id IS NOT NULL AND retired=0 ORDER BY id LIMIT ?1",
+    )?;
+    let ids = query.query_map([MAX_CARDS + 1], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(ids.len() <= MAX_CARDS, "Benchmark cohort exceeds the inventory bound");
+    Ok(ids)
 }
 
 /// One bounded Catalog row at a time for the stopped material safety migration.
@@ -3223,6 +3282,51 @@ mod tests {
         assert_ne!(independent, id);
         assert_eq!(branch_repertoire(&db, &other_line, "white")?, id);
         assert_eq!(branch_repertoire(&db, &independent, "white")?, independent);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn personal_tactics_page_skips_both_retired_and_game_rows() -> Result<()> {
+        use axum::{ServiceExt, body::Body, http::{Request, StatusCode}};
+        use std::sync::Arc;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("personal-tactics");
+        let db = crate::db::Database::init(&path)?;
+        db.execute_batch(
+            r#"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO tactics(id,name,route,retired,game_id,game_ply)
+             SELECT printf('a%05d',i),'Past','{"fen":"","moves":[]}',0,printf('game%05d',i),0 FROM n
+             UNION ALL SELECT printf('b%05d',i),'Retired','{"fen":"","moves":[]}',1,NULL,NULL FROM n;
+             INSERT INTO tactics(id,name,route) VALUES('c','Personal','{"fen":"","moves":[]}');"#,
+        )?;
+        db.progress_handler(256, Some(|| true));
+        let page = personal_tactics(&db, "")?;
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, "c");
+        db.progress_handler(0, None::<fn() -> bool>);
+        assert_eq!(tactics(&db, "a09999")?[0].source_game.as_deref(), Some("game10000"));
+
+        let writer = crate::writer::Writer::start(db, None)?;
+        let app = Arc::new(crate::application::Runtime::new(path, writer, None));
+        let routes = crate::router(directory.path(), 0, app);
+        let request = |uri| {
+            Request::builder().uri(uri).header("host", "127.0.0.1:0").body(Body::empty())
+        };
+        async fn send<S>(mut routes: S, request: Request<Body>) -> Result<axum::response::Response>
+        where
+            S: ServiceExt<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible>,
+        {
+            Ok(routes.call(request).await?)
+        }
+        let reply = send(routes.clone(), request("/api/tactics")?).await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(reply.into_body(), 16_384).await?;
+        let rows: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], "c");
+        let reply = send(routes, request("/api/tactics/library")?).await?;
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
         Ok(())
     }
 

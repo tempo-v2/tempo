@@ -1054,6 +1054,34 @@ impl PackStart {
     }
 }
 
+store_capability!(GamePuzzleCollection, Query<crate::game_puzzles::Browse, crate::game_puzzles::Page>, queries::game_puzzle_collection, database);
+impl GamePuzzleCollection {
+    pub(super) async fn read(&self, input: crate::game_puzzles::Browse) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(GamePuzzleStart, Command<crate::game_puzzles::Start, study::FullLineView>, commands::game_puzzle_start, writer);
+impl GamePuzzleStart {
+    pub(super) async fn start(&self, input: crate::game_puzzles::Start) -> ApiResult {
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
+    }
+}
+
+store_capability!(GamePuzzleArchive, Query<queries::GamePuzzleArchiveQuery, queries::GamePuzzleArchiveStatus>, queries::game_puzzle_archive, database);
+impl GamePuzzleArchive {
+    pub(super) async fn read(&self, input: queries::GamePuzzleArchiveQuery) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(GamePuzzleArchiveControl, Command<job_store::PuzzleArchiveControl, job_store::PuzzleArchiveReceipt>, commands::game_puzzle_archive, writer);
+impl GamePuzzleArchiveControl {
+    pub(super) async fn control(&self, input: job_store::PuzzleArchiveControl) -> ApiResult {
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
+    }
+}
+
 store_capability!(PackMove, Command<full_line::Move, full_line::MoveReply>, commands::pack_move, writer);
 
 impl PackMove {

@@ -89,7 +89,6 @@ fn collect_tactics(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     ensure!(Instant::now() < deadline, "Games turn timed out.");
-    let (mainline, learner) = games::book_game(db, game)?;
     // The v1 mate format can settle a retained material audit. The
     // application supplies only the addressed audit facts to its intake.
     let audit = if detector == Detector::Mate {
@@ -97,6 +96,22 @@ fn collect_tactics(
     } else {
         Default::default()
     };
+    collect_proofs(db, game, scan, audit, deadline)
+}
+
+pub(crate) fn prepare_collection_tactics(
+    db: &Connection, game: &str, detector: Detector, version: i64, deadline: Instant,
+) -> Result<Vec<u8>> {
+    ensure!(matches!(detector, Detector::Mate | Detector::Simple), "Unsupported collection detector");
+    collect_proofs(db, game, scanner::tactic_program(detector, version)?, Default::default(), deadline)
+}
+
+fn collect_proofs(
+    db: &Connection, game: &str, scan: TacticProgram,
+    audit: std::collections::BTreeMap<usize, bool>, deadline: Instant,
+) -> Result<Vec<u8>> {
+    ensure!(Instant::now() < deadline, "Games turn timed out.");
+    let (mainline, learner) = games::book_game(db, game)?;
     let decisions = scanner::decisions(&mainline, learner)?;
     let mut bytes = Vec::new();
     scan(&decisions, deadline, &mut |mut finding| {
@@ -272,6 +287,13 @@ pub(crate) fn apply_detector_in(
     let before = tx.total_changes();
     let checkpoint = batch.checkpoint();
     job_store::advance_detector_window(tx, &checkpoint)?;
+    let collection_scope = job_store::collection_scan_scope(tx, batch.job)?;
+    let collection_only = collection_scope.is_some();
+    let day = if collection_only && batch.detector == scanner::Detector::Mate && !batch.findings.is_empty() {
+        games::archived_source_day(tx, &batch.game)?
+    } else {
+        None
+    };
     let mut found = 0;
     for observation in &batch.findings {
         ensure!(
@@ -280,6 +302,10 @@ pub(crate) fn apply_detector_in(
         );
         match observation {
             Observation::Mate(finding) => {
+                if collection_only {
+                    crate::game_puzzles::publish_mate(tx, &batch.game, day, finding)?;
+                    continue;
+                }
                 found += game_mates::publish(tx, &batch.game, finding)?;
                 crate::capture_publication::settle_fork_mate_prerequisite(
                     tx,
@@ -288,6 +314,7 @@ pub(crate) fn apply_detector_in(
                     false,
                 )?;
             }
+            Observation::NoShortMate { .. } if collection_only => {}
             Observation::NoShortMate { ply, capture } => {
                 crate::capture_publication::finish_material_audit(
                     tx,
@@ -346,7 +373,14 @@ pub(crate) fn apply_detector_in(
                 found += games::record_capture(tx, &batch.game, batch.version, capture)?;
             }
             Observation::Simple(finding) => {
-                found += capture_publication::simplest::record(tx, batch.version, &batch.game, finding, checkpoint.archive)?;
+                if let Some(archive) = collection_scope {
+                    let accepted_mate = game_mates::has_accepted_mate(tx, &batch.game, finding.ply)?;
+                    found += capture_publication::simplest::record_collection(
+                        tx, batch.version, &batch.game, finding, archive, accepted_mate,
+                    )?;
+                } else {
+                    found += capture_publication::simplest::record(tx, batch.version, &batch.game, finding, checkpoint.archive)?;
+                }
             }
             Observation::Material(finding) => {
                 let detector = batch.detector.tactic().expect("validated material detector");
@@ -426,6 +460,19 @@ pub(crate) fn feed_feedback_in(
     }
     job_store::yield_turn(tx, job, None, 0)?;
     Ok(())
+}
+
+/// Resolve the Runner's archive permission at composition, preserving recent
+/// collection and ordinary work when optional archive control is unavailable.
+pub(crate) fn collection_admission(
+    db: &rusqlite::Connection,
+) -> crate::capture_publication::CollectionAdmission {
+    use crate::capture_publication::CollectionAdmission;
+    if crate::job_store::puzzle_archive_paused(db).unwrap_or(true) {
+        CollectionAdmission::RecentOnly
+    } else {
+        CollectionAdmission::RecentAndArchive
+    }
 }
 
 #[cfg(test)]
