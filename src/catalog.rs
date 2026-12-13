@@ -1886,7 +1886,6 @@ pub(crate) fn game_material_recipe(
          LEFT JOIN lichess_versions v ON v.puzzle=l.puzzle AND v.version=l.version AND v.fen=c.fen
          WHERE t.game_id=?1 AND t.game_ply=?2 AND c.fen=?3 AND c.played_move=?4
            AND t.retired=0 AND c.quarantined=0 AND c.kind='tactic'
-           AND NOT EXISTS(SELECT 1 FROM game_mate_findings m WHERE m.game_id=?1 AND m.ply=?2)
            AND ((l.card IS NULL AND t.game_discovery=0) OR v.branches IS NOT NULL)",
         params![game, ply, fen, played], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).optional()?;

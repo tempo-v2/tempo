@@ -3,7 +3,7 @@ use super::{CollectionAdmission, PublicationPermit, StaleWork, Unavailable};
 use crate::{
     catalog,
     chess::{self, forks, line_tactics},
-    db, game_mates, game_tactic_feedback, games,
+    db, game_mates, game_puzzles, game_tactic_feedback, games,
     scanner::SimpleFinding,
     tactic_qualification::{self, Decision, Evidence},
     tactic_worker_protocol::{Failure, FindingKind, Root, Score, ScoredPosition, Side, Work},
@@ -40,7 +40,14 @@ pub(crate) fn record(
 const COLLECTION_SLOT: i64 = i64::MAX;
 const COLLECTION_POLICY: &str = "collection-material-v1";
 
-pub(crate) fn record_collection(tx: &Transaction<'_>, detector_revision: i64, game: &str, finding: &SimpleFinding, archive: bool) -> Result<usize> {
+pub(crate) fn record_collection(
+    tx: &Transaction<'_>,
+    detector_revision: i64,
+    game: &str,
+    finding: &SimpleFinding,
+    archive: bool,
+    accepted_mate: bool,
+) -> Result<usize> {
     // A predecessor fresh-review turn may already have offered this
     // occurrence before the frozen archive lane reached it.
     let adopted = tx.execute(
@@ -51,13 +58,15 @@ pub(crate) fn record_collection(tx: &Transaction<'_>, detector_revision: i64, ga
     if adopted != 0 {
         return Ok(adopted);
     }
-    let existing: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND ply=?2)
-             OR EXISTS(SELECT 1 FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=?3)
-             OR EXISTS(SELECT 1 FROM game_mate_findings WHERE game_id=?1 AND ply=?2)",
-        params![game, finding.ply, COLLECTION_SLOT], |row| row.get(0),
+    if accepted_mate || game_puzzles::has_occurrence(tx, game, finding.ply)? {
+        return Ok(0);
+    }
+    let already_recorded: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=?3)",
+        params![game, finding.ply, COLLECTION_SLOT],
+        |row| row.get(0),
     )?;
-    if existing {
+    if already_recorded {
         return Ok(0);
     }
     if let Some((motif, branches)) = catalog::game_material_recipe(tx, game, finding.ply, &finding.fen, &finding.played)? {
@@ -962,8 +971,7 @@ pub(crate) fn apply(
                     &found.played, &work.fen, lesson.branches.clone(), false)?;
                 "published"
             } else {
-                tx.execute("DELETE FROM game_puzzle_collection WHERE game=?1 AND ply=?2 AND mate=0",
-                    params![work.game, work.ply])?;
+                game_puzzles::withdraw_material(tx, &work.game, work.ply)?;
                 "kept"
             };
             tx.execute("UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1", params![id, outcome])?;
@@ -1202,12 +1210,12 @@ mod tests {
         for game in ["collection", "ordinary", "recent-reuse", "archive-reuse"] {
             games::test_puzzle_game(&tx, game, None)?;
         }
-        record_collection(&tx, 1, "collection", &finding, true)?;
+        record_collection(&tx, 1, "collection", &finding, true, false)?;
         record(&tx, 1, "ordinary", &finding, true)?;
         tx.execute("UPDATE simple_game_tactic_work SET review_saved=1 WHERE game_id='ordinary'", [])?;
         for (game, archive) in [("recent-reuse", false), ("archive-reuse", true)] {
             record(&tx, 1, game, &finding, archive)?;
-            record_collection(&tx, 1, game, &finding, archive)?;
+            record_collection(&tx, 1, game, &finding, archive, false)?;
         }
         tx.execute("UPDATE simple_tactic_phase SET reviewed_first=1", [])?;
         tx.execute("UPDATE simple_tactic_scheduling SET fresh_turns=?1 WHERE review_saved=1", [FRESH_TURNS])?;
@@ -1253,6 +1261,81 @@ mod tests {
     }
 
     #[test]
+    fn collection_intake_honors_the_mate_verdict_and_owner_operations() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        // Runtime authorization can identify a table read but not which Rust
+        // owner issued SQL when both paths share the same transaction.
+        let (production, _) = include_str!("simplest.rs").split_once("#[cfg(test)]\nmod tests").unwrap();
+        for foreign_table in ["game_mate_findings", "game_puzzle_collection"] {
+            assert!(!production.contains(foreign_table), "Intake accessed foreign table {foreign_table}");
+        }
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("collection-intake.sqlite3");
+        let db = db::Database::init(&path)?;
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let board = chess::position(fen)?;
+        let finding = SimpleFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            fen: fen.into(),
+            played: "e1e2".into(),
+            legal: chess::legal(&board),
+            captures: vec!["a1a5".into()],
+            forks: vec![],
+            lines: vec![],
+        };
+        for game in ["suppressed", "recipe", "withdrawn", "protected"] {
+            games::test_puzzle_game(&db, game, None)?;
+        }
+        for game in ["suppressed", "recipe"] {
+            db.execute("INSERT INTO tactics(id,name,route,game_id,game_ply) VALUES
+                (?1,'Hanging piece','{}',?1,0)", [game])?;
+            db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers,played_move)
+                VALUES (?1,'tactic','Hanging piece','white',?2,?3,'[\"a1a5\"]','e1e2')",
+                params![game, fen, finding.position])?;
+        }
+        db.execute("INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome)
+            VALUES ('suppressed',0,?1,1,'covered')", [&finding.position])?;
+        let suppressed = game_mates::has_accepted_mate(&db, "suppressed", 0)?;
+        let recipe = game_mates::has_accepted_mate(&db, "recipe", 0)?;
+        assert!(suppressed);
+        assert!(!recipe);
+        drop(db);
+
+        let mut db = db::Database::open(&path)?;
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "game_mate_findings" | "learning" | "attempts" | "prepared_queue", .. } =>
+                Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let tx = db.transaction()?;
+        assert_eq!(record_collection(&tx, 1, "suppressed", &finding, false, suppressed)?, 0);
+        assert_eq!(record_collection(&tx, 1, "recipe", &finding, false, recipe)?, 1);
+        assert_eq!(record_collection(&tx, 1, "recipe", &finding, false, recipe)?, 0);
+        assert!(!game_puzzles::has_occurrence(&tx, "suppressed", 0)?);
+        assert!(game_puzzles::has_occurrence(&tx, "recipe", 0)?);
+        for (game, mate) in [("withdrawn", false), ("protected", true)] {
+            assert_eq!(record_collection(&tx, 1, game, &finding, false, false)?, 1);
+            let branch = crate::full_line::Branch {
+                moves: vec!["a1a5".into()], endings: Vec::new(), checkmate_finish: false,
+            };
+            game_puzzles::publish(&tx, game, 0, None, "Hanging piece", &finding.played, fen, vec![branch], mate)?;
+            let offered = offer(&tx, 0, CollectionAdmission::RecentOnly)?;
+            let work: Work = serde_json::from_value(offered["work"].clone())?;
+            assert_eq!(work.game, game);
+            assert_eq!(apply(&tx, &work, &Prepared::Collection(None), PublicationPermit::Probe, 0)?, "kept");
+            assert_eq!(game_puzzles::has_occurrence(&tx, game, 0)?, mate);
+            let before = tx.total_changes();
+            assert_eq!(apply(&tx, &work, &Prepared::Collection(None), PublicationPermit::Probe, 0)?, "kept");
+            assert_eq!(tx.total_changes(), before);
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
     fn collection_qualifies_found_and_missed_with_exact_score_resume() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("material.sqlite3");
@@ -1268,8 +1351,8 @@ mod tests {
                 ply: 0, position: chess::position_id(&board), fen: fen.into(), played: played.into(),
                 legal: legal.clone(), captures: vec!["a1a5".into()], forks: vec![], lines: vec![],
             };
-            assert_eq!(record_collection(&tx, 1, name, &finding, true)?, 1);
-            assert_eq!(record_collection(&tx, 1, name, &finding, true)?, 0);
+            assert_eq!(record_collection(&tx, 1, name, &finding, true, false)?, 1);
+            assert_eq!(record_collection(&tx, 1, name, &finding, true, false)?, 0);
             tx.commit()?;
             let mut completed = false;
             for index in 0..=legal.len() {

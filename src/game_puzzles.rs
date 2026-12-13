@@ -13,6 +13,25 @@ use serde::{Deserialize, Serialize};
 
 const PAGE_SIZE: usize = 25;
 
+/// Whether Catalog has published this exact occurrence.
+pub(crate) fn has_occurrence(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND ply=?2)",
+        params![game, ply],
+        |row| row.get(0),
+    )?)
+}
+
+/// Withdraw a material collection entry without affecting a published mate
+/// or the version already issued to an active practice attempt.
+pub(crate) fn withdraw_material(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
+    tx.execute(
+        "DELETE FROM game_puzzle_collection WHERE game=?1 AND ply=?2 AND mate=0",
+        params![game, ply],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn publish(
     tx: &Transaction<'_>,
     game: &str,

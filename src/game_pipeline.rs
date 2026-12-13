@@ -374,8 +374,10 @@ pub(crate) fn apply_detector_in(
             }
             Observation::Simple(finding) => {
                 if let Some(archive) = collection_scope {
-                    found += capture_publication::simplest::record_collection(tx, batch.version, &batch.game,
-                        finding, archive)?;
+                    let accepted_mate = game_mates::has_accepted_mate(tx, &batch.game, finding.ply)?;
+                    found += capture_publication::simplest::record_collection(
+                        tx, batch.version, &batch.game, finding, archive, accepted_mate,
+                    )?;
                 } else {
                     found += capture_publication::simplest::record(tx, batch.version, &batch.game, finding, checkpoint.archive)?;
                 }
