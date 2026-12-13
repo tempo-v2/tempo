@@ -76,127 +76,52 @@ pub(super) fn conclude(
         .iter()
         .take_while(|root| cp(root, side).is_some_and(|score| best - score <= EQUIVALENT_CP))
         .collect();
-    let local_proof = |root: &Root| candidates.roots.iter().find(|proof| {
-        proof.gain >= 1 && proof.witness.first() == Some(&root.first_move)
-    });
-    let Some(primary) = near.iter().copied().find(|root| local_proof(root).is_some()) else {
+    let mut exchange_roots = Vec::new();
+    for root in &near {
+        if let Some(proof) = candidates.roots.iter().find(|proof| {
+            proof.gain >= 1 && proof.witness.first() == Some(&root.first_move)
+        }) {
+            let target = chess::parse_move(board, &root.first_move)?.to();
+            exchange_roots.push((*root, target, proof.gain));
+        }
+    }
+    let Some((_, target, _)) = exchange_roots.first() else {
         return Ok(Conclusion::Inapplicable);
     };
     if claimable_draw(board, candidates)? {
         return Ok(Conclusion::Unresolved);
     }
-    let target = chess::parse_move(board, &primary.first_move)?.to();
-    let original = exchanges::balance(board, board.turn());
+    let covers_near_best = exchange_roots.len() == near.len()
+        && exchange_roots.iter().all(|(_, square, _)| square == target);
     let mut demos = Vec::new();
-    let mut forced = Vec::new();
-    let mut exchange_roots = Vec::new();
-    for root in &near {
-        if let Some(proof) = local_proof(root)
-            && chess::parse_move(board, &root.first_move)?.to() == target
-        {
-            exchange_roots.push((*root, proof.gain));
-        }
-    }
-    let review_only = exchange_roots.len() != near.len();
-    if review_only || !teaching {
-        exchange_roots.truncate(1);
-    }
-    for (root, local_gain) in exchange_roots {
-        let Some(pv) = variations.get(&root.first_move) else {
-            return Ok(Conclusion::Unresolved);
-        };
-        if super::allows_short_mate(board, &root.first_move, deadline)? {
-            return Ok(Conclusion::Unresolved);
-        }
-        let Some(demo) = demonstration(board, pv, target, original)?
-            .filter(|proof| proof.gain <= local_gain) else {
-            return Ok(Conclusion::Unresolved);
-        };
-        let mut position = board.clone();
-        for (ply, movement) in demo.moves.iter().enumerate() {
-            if ply % 2 == 1 {
-                let mut roots = position
-                    .legal_moves()
-                    .into_iter()
-                    .filter(|movement| !on_square(*movement, target))
-                    .map(chess::uci)
-                    .collect::<Vec<_>>();
-                roots.sort_unstable();
-                if !roots.is_empty() {
-                    let probe = ExchangeProbe {
-                        fen: chess::fen(&position),
-                        roots,
-                        defense: true,
-                    };
-                    let Some(result) = checked.iter().find(|entry| entry.probe == probe) else {
-                        return Ok(
-                            if checked.iter().filter(|entry| entry.probe.defense).count()
-                                < DEFENSE_LIMIT
-                            {
-                                Conclusion::Probe(probe)
-                            } else {
-                                Conclusion::Unresolved
-                            },
-                        );
-                    };
-                    if cp(&result.root, side).is_none()
-                        || !survives(&position, &result.variation, board.turn(), original, demo.gain)?
-                    {
-                        return Ok(Conclusion::Unresolved);
-                    }
-                }
+    for (root, target, local_gain) in exchange_roots {
+        let proof = match variations.get(&root.first_move) {
+            Some(pv) if !super::allows_short_mate(board, &root.first_move, deadline)? => {
+                qualify_demo(board, target, local_gain, pv, checked, side)?
             }
-            position.play_unchecked(chess::parse_move(&position, movement)?);
-        }
-        // A declining reply before the next recapture also needs validation.
-        if demo.moves.len() % 2 == 1
-            && position
-                .legal_moves()
-                .into_iter()
-                .any(|movement| on_square(movement, target))
-        {
-            let mut roots = position
-                .legal_moves()
-                .into_iter()
-                .filter(|movement| !on_square(*movement, target))
-                .map(chess::uci)
-                .collect::<Vec<_>>();
-            roots.sort_unstable();
-            if !roots.is_empty() {
-                let probe = ExchangeProbe {
-                    fen: chess::fen(&position),
-                    roots,
-                    defense: true,
-                };
-                let Some(result) = checked.iter().find(|entry| entry.probe == probe) else {
-                    return Ok(
-                        if checked.iter().filter(|entry| entry.probe.defense).count()
-                            < DEFENSE_LIMIT
-                        {
-                            Conclusion::Probe(probe)
-                        } else {
-                            Conclusion::Unresolved
-                        },
-                    );
-                };
-                if cp(&result.root, side).is_none()
-                    || !survives(&position, &result.variation, board.turn(), original, demo.gain)?
-                {
-                    return Ok(Conclusion::Unresolved);
-                }
+            _ => QualifiedDemo::Unresolved,
+        };
+        match proof {
+            QualifiedDemo::Verified(demonstration) if !teaching || !covers_near_best => {
+                return Ok(Conclusion::Review {
+                    demonstration,
+                    may_enroll: covers_near_best && root.first_move == lines[0].first_move,
+                });
             }
+            QualifiedDemo::Verified(demonstration) => demos.push(demonstration),
+            QualifiedDemo::Probe(probe) => return Ok(Conclusion::Probe(probe)),
+            QualifiedDemo::Unresolved if teaching && covers_near_best => return Ok(Conclusion::Unresolved),
+            QualifiedDemo::Unresolved => {}
         }
-        forced.push(demo.moves.clone());
-        demos.push(demo);
     }
-    if review_only || !teaching {
-        return Ok(Conclusion::Review {
-            demonstration: demos.remove(0),
-            may_enroll: !review_only,
-        });
+    if demos.is_empty() {
+        return Ok(Conclusion::Unresolved);
     }
     let mut branches = Vec::with_capacity(demos.len());
-    for moves in forced {
+    let original = exchanges::balance(board, board.turn());
+    for proof in &demos {
+        let moves = &proof.moves;
+        let target = chess::parse_move(board, &moves[0])?.to();
         let mut accepted = 1;
         let mut endings = Vec::new();
         let mut position = board.clone();
@@ -286,6 +211,60 @@ pub(super) fn conclude(
         });
     }
     Ok(Conclusion::Ready(branches, demos))
+}
+
+enum QualifiedDemo {
+    Verified(Demonstration),
+    Probe(ExchangeProbe),
+    Unresolved,
+}
+
+fn qualify_demo(
+    board: &Chess,
+    target: Square,
+    local_gain: i16,
+    pv: &[String],
+    checked: &[Checked],
+    side: Side,
+) -> Result<QualifiedDemo> {
+    let original = exchanges::balance(board, board.turn());
+    let Some(demo) = demonstration(board, pv, target, original)?
+        .filter(|proof| proof.gain <= local_gain) else {
+        return Ok(QualifiedDemo::Unresolved);
+    };
+    let mut position = board.clone();
+    for ply in 0..=demo.moves.len() {
+        let movement = demo.moves.get(ply);
+        if ply % 2 == 1 {
+            let legal = position.legal_moves();
+            // The principal variation checks the counterplay after the exchange.
+            // While a recapture remains available, test declining it separately.
+            if movement.is_some() || legal.iter().any(|&reply| on_square(reply, target)) {
+                let mut roots = legal.into_iter().filter(|&reply| !on_square(reply, target))
+                    .map(chess::uci).collect::<Vec<_>>();
+                roots.sort_unstable();
+                if !roots.is_empty() {
+                    let probe = ExchangeProbe { fen: chess::fen(&position), roots, defense: true };
+                    let Some(result) = checked.iter().find(|entry| entry.probe == probe) else {
+                        return Ok(if checked.iter().filter(|entry| entry.probe.defense).count() < DEFENSE_LIMIT {
+                            QualifiedDemo::Probe(probe)
+                        } else {
+                            QualifiedDemo::Unresolved
+                        });
+                    };
+                    if cp(&result.root, side).is_none()
+                        || !survives(&position, &result.variation, board.turn(), original, demo.gain)?
+                    {
+                        return Ok(QualifiedDemo::Unresolved);
+                    }
+                }
+            }
+        }
+        if let Some(movement) = movement {
+            position.play_unchecked(chess::parse_move(&position, movement)?);
+        }
+    }
+    Ok(QualifiedDemo::Verified(demo))
 }
 
 fn claimable_draw(board: &Chess, candidates: &ExchangeCandidates) -> Result<bool> {
@@ -384,6 +363,48 @@ mod tests {
         let original = exchanges::balance(&board, board.turn());
         let pv = ["f4d5", "b1b2", "e2f3"].map(str::to_owned);
         assert!(demonstration(&board, &pv, target, original)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn refuted_primary_exchange_does_not_hide_a_sound_near_best_capture() -> Result<()> {
+        let fen = "6k1/8/4p3/R2q4/8/8/8/1r1R1NK1 w - - 0 1";
+        let board = chess::position(fen)?;
+        let primary = "a5d5";
+        let alternative = "d1d5";
+        let score = |movement: &str, white| Root {
+            first_move: movement.into(), score: Score::Centipawns { white },
+        };
+        let frame = [score(primary, 100), score(alternative, 80), score("g1f2", 40)];
+        let line = |first: &str, follow: &str| [first, "e6d5", follow, "g8f7", "g1g2"].map(str::to_owned).to_vec();
+        let variations = BTreeMap::from([
+            (primary.into(), line(primary, alternative)),
+            (alternative.into(), line(alternative, primary)),
+        ]);
+        let candidates = ExchangeCandidates {
+            start: fen.into(), history: Vec::new(), complete: true,
+            roots: [primary, alternative].into_iter().map(|root| ExchangeCandidate {
+                gain: 5, witness: variations[root][..3].to_vec(),
+            }).collect(),
+        };
+        let mut checked = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for continuation in [["b1d1", "g1f2"], ["b1b2", "g1h1"]] {
+            let Conclusion::Probe(probe) = conclude(&board, &candidates, &frame, &variations, &checked, false, deadline)? else {
+                anyhow::bail!("expected the strongest off-square reply for each root");
+            };
+            assert!(probe.roots.iter().any(|movement| movement == continuation[0]));
+            checked.push(Checked {
+                probe, root: score(continuation[0], 100), variation: continuation.map(str::to_owned).to_vec(),
+            });
+        }
+        let Conclusion::Review { demonstration, may_enroll } =
+            conclude(&board, &candidates, &frame, &variations, &checked, false, deadline)? else {
+                anyhow::bail!("the second exchange should qualify for Games review");
+            };
+        assert_eq!(demonstration.moves, variations[alternative][..3]);
+        assert_eq!(demonstration.gain, 5);
+        assert!(!may_enroll);
         Ok(())
     }
 

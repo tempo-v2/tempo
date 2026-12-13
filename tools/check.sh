@@ -180,6 +180,7 @@ case "${1:-develop}" in
     check_boundary scanner::tests::exchange_revision_emits_standalone_candidates_with_reversible_history
     check_boundary capture_publication::exchange::tests::supplied_continuation_can_refute_a_gain_after_two_plies
     check_boundary capture_publication::exchange::tests::a_proved_line_cannot_overstate_the_gain_that_survives_counterplay
+    check_boundary capture_publication::exchange::tests::refuted_primary_exchange_does_not_hide_a_sound_near_best_capture
     check_boundary capture_publication::exchange::tests::complete_later_evidence_grades_recaptures_and_quiet_ties_stop_at_the_previous_decision
     check_boundary chess::exchanges::tests::legal_exchange_orders_and_control_positions
     check_boundary chess::exchanges::tests::a_forced_recapture_cannot_be_declined_out_of_check

@@ -147,7 +147,8 @@ permitted once after an engine change.
 
 Games can show a proved exchange with a gain of at least one material point
 when that capture is within 30 centipawns of best and the played move falls
-more than 30 centipawns below best. Study
+more than 30 centipawns below best. When a candidate fails its continuation
+check, Games can still accept another qualifying capture. Study
 enrollment additionally requires independent proof of a gain on the same
 square for every root within 30 centipawns of best. The graded route includes
 later captures only when the complete legal-root frame fits the published branch.
