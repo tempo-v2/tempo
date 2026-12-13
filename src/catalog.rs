@@ -3299,15 +3299,19 @@ mod tests {
         let request = |uri| {
             Request::builder().uri(uri).header("host", "127.0.0.1:0").body(Body::empty())
         };
-        let mut mounted = routes.clone();
-        let reply = mounted.call(request("/api/tactics")?).await?;
+        async fn send<S>(mut routes: S, request: Request<Body>) -> Result<axum::response::Response>
+        where
+            S: ServiceExt<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible>,
+        {
+            Ok(routes.call(request).await?)
+        }
+        let reply = send(routes.clone(), request("/api/tactics")?).await?;
         assert_eq!(reply.status(), StatusCode::OK);
         let body = axum::body::to_bytes(reply.into_body(), 16_384).await?;
         let rows: serde_json::Value = serde_json::from_slice(&body)?;
         assert_eq!(rows.as_array().unwrap().len(), 1);
         assert_eq!(rows[0]["id"], "c");
-        let mut mounted = routes;
-        let reply = mounted.call(request("/api/tactics/library")?).await?;
+        let reply = send(routes, request("/api/tactics/library")?).await?;
         assert_eq!(reply.status(), StatusCode::NOT_FOUND);
         Ok(())
     }
