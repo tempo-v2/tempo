@@ -105,6 +105,10 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     assert.deepEqual(archiveRequests, [""]);
 
     const archiveTable = document.querySelector('table[aria-label="Game archive"]');
+    const archiveRegion = document.querySelector('[aria-label="Game details"]');
+    const tasks = [...archiveRegion.querySelectorAll("summary, table")];
+    assert.equal(tasks[0].textContent, "Import games", "import is reachable before paging the archive");
+    assert.ok(tasks.includes(archiveTable));
     const archivePages = document.querySelector('nav[aria-label="Game archive pages"]');
     const sortGame = archiveTable.querySelector("thead button");
     const nextPage = [...archivePages.querySelectorAll("button")].find(button => button.textContent === "Next");
