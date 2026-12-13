@@ -941,6 +941,113 @@ mod tests {
         Ok(())
     }
 
+    fn bury_game_miss_around_legacy_revision(bury_first: bool) -> Result<()> {
+        use crate::{full_line::{Branch, PublishedExercise}, game_puzzles};
+        use std::time::{Duration, Instant};
+
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("bury-game-miss.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let day = learning::day_at(now)?;
+        let fen = "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1";
+        let proof = chess::mates::prove(&chess::position(fen)?, Instant::now() + Duration::from_secs(2))?.unwrap();
+        let branch = |index: usize| Branch {
+            moves: proof.routes[index].clone(), endings: Vec::new(), checkmate_finish: true,
+        };
+        let route = chess::Route { fen: fen.into(), moves: proof.routes[0].clone() };
+        let legacy = PublishedExercise::from_source("legacy-game", "bury", "v1".into(), route.clone())?
+            .with_branches(vec![branch(0)])?;
+        let revised = PublishedExercise::from_source("legacy-game", "bury", "v2".into(), route)?
+            .with_branches(vec![branch(0), branch(1)])?;
+        let first = &legacy.route().moves[0];
+        let tx = db.transaction()?;
+        let card = catalog::apply_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+            name: "Legacy game tactic", route: legacy.route(), answers: &legacy.route().moves,
+            source: Some(("bury", 7, first)),
+        })?)?;
+        full_line_store::bind_existing_card(&tx, &legacy, &card)?;
+        game_puzzles::publish(&tx, "bury", 7, Some(day.parse()?), "Mate", first, fen, vec![branch(0)], false)?;
+        let (puzzle, version): (String, String) = tx.query_row(
+            "SELECT puzzle,version FROM game_puzzle_collection WHERE (game,ply)=('bury',7)",
+            [], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(game_puzzles::enroll_issued(&tx, &puzzle, &version)?.as_deref(), Some(card.as_str()));
+        let due = now + 7 * 86_400;
+        tx.execute("INSERT INTO learning VALUES (?1,2,3,?2,?3)", (&card, now, due))?;
+        let obligation: i64 = tx.query_row("INSERT INTO attempts(card_id) VALUES (?1) RETURNING id",
+            [&card], |row| row.get(0))?;
+        assert!(queue_store::admit_game_puzzle_miss(&tx, &card, obligation, now)?);
+        tx.commit()?;
+        let learning = db::learning_snapshot(&db, &card)?;
+
+        prepare(&mut db, now)?;
+        let active = next(&mut db, now)?.unwrap();
+        let issued = current(&db, None, now)?.unwrap();
+        assert_eq!(issued.card, card);
+        let work = issued.work.unwrap();
+        let issued_marker = |db: &Connection| -> Result<Option<(bool, i64)>> {
+            Ok(db.query_row("SELECT immediate,obligation FROM queue_issued WHERE work=?1",
+                [work], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+        };
+        assert_eq!(issued_marker(&db)?, Some((true, obligation)));
+        assert_eq!(db.query_row("SELECT tactic_charged FROM daily_day WHERE day=?1",
+            [&day], |row| row.get::<_, i64>(0))?, 0);
+
+        let withdraw = |db: &mut Connection| -> Result<()> {
+            let tx = db.transaction()?;
+            catalog::revise_game_fork(&tx, &card, &revised, "Revised legacy game tactic")?;
+            tx.commit()?;
+            Ok(())
+        };
+        let bury = |db: &mut Connection| {
+            let command = intent(db, 1, Action::Bury { activity: issued.address.clone(), day: day.clone() })?;
+            apply_at(db, command, now)
+        };
+        let pending = |db: &Connection| -> Result<Option<(bool, bool, i64)>> {
+            Ok(db.query_row(
+                "SELECT immediate,available_after=(SELECT selected+1 FROM queue_state),obligation
+                 FROM queue_pending WHERE card_id=?1", [&card],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).optional()?)
+        };
+        let receipt = if bury_first {
+            let receipt = bury(&mut db)?;
+            let requeued = pending(&db)?;
+            withdraw(&mut db)?;
+            assert_eq!(pending(&db)?, None, "Revision must fence an already buried game miss");
+            assert_eq!(requeued, Some((true, true, obligation)), "Bury preserves the kind, spacing and identity");
+            receipt
+        } else {
+            withdraw(&mut db)?;
+            let saved_lease = issued_marker(&db)?;
+            assert_eq!(next(&mut db, now)?.unwrap().attempt, active.attempt);
+            let receipt = bury(&mut db)?;
+            assert_eq!(pending(&db)?, None, "Bury cannot restore a game miss after its binding changed");
+            assert_eq!(saved_lease, None);
+            receipt
+        };
+        assert!(matches!(receipt, Receipt::Buried { .. }));
+        assert_eq!(issued_marker(&db)?, None);
+        assert_eq!(db::learning_snapshot(&db, &card)?, learning);
+        let changes = db.total_changes();
+        assert_eq!(serde_json::to_value(bury(&mut db)?)?, serde_json::to_value(receipt)?);
+        assert_eq!(db.total_changes(), changes);
+        let (tomorrow, _) = learning::next_study_day(now)?;
+        prepare(&mut db, tomorrow)?;
+        assert!(next(&mut db, tomorrow)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn buried_game_miss_is_fenced_by_later_legacy_revision() -> Result<()> {
+        bury_game_miss_around_legacy_revision(true)
+    }
+
+    #[test]
+    fn legacy_revision_prevents_bury_from_restoring_a_game_miss() -> Result<()> {
+        bury_game_miss_around_legacy_revision(false)
+    }
+
     #[test]
     fn bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order() -> Result<()> {
         let files = tempfile::tempdir()?;

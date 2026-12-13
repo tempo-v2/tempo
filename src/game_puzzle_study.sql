@@ -40,7 +40,9 @@ UPDATE lichess_plays SET game_study=1 WHERE result IS NULL AND id IN (
     SELECT s.play FROM game_puzzle_launches g JOIN lichess_starts s ON s.request=g.request
 );
 ALTER TABLE queue_pending ADD COLUMN immediate INTEGER NOT NULL DEFAULT 0
-    CHECK(immediate IN (0,1));
+    CHECK(immediate IN (0,1) AND (immediate=0 OR kind='tactic'));
+ALTER TABLE queue_issued ADD COLUMN immediate INTEGER NOT NULL DEFAULT 0
+    CHECK(immediate IN (0,1) AND (immediate=0 OR kind='tactic'));
 
 -- Queue's due projection uses current collection authority. An expired
 -- legacy card loses only this exemption when the publication is withdrawn.
@@ -68,6 +70,7 @@ CREATE TRIGGER invalidate_superseded_game_study_miss
 AFTER UPDATE OF card,publication_current ON game_puzzle_study
 WHEN old.publication_current=1 AND (old.card<>new.card OR new.publication_current=0) BEGIN
     DELETE FROM queue_pending WHERE card_id=old.card AND immediate=1;
+    DELETE FROM queue_issued WHERE card_id=old.card AND immediate=1;
 END;
 
 -- Full-line binding changes fence the addressed Store projection before the

@@ -229,6 +229,7 @@ impl Database {
              ALTER TABLE prepared_queue DROP COLUMN game_recency_exempt;
              ALTER TABLE lichess_plays DROP COLUMN game_study;
              ALTER TABLE queue_pending DROP COLUMN immediate;
+             ALTER TABLE queue_issued DROP COLUMN immediate;
              DROP TABLE game_puzzle_launches;
              DROP TABLE game_puzzle_reuse_pending;
              DROP TABLE game_puzzle_archive;

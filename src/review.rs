@@ -1331,6 +1331,12 @@ mod tests {
                 )?;
             }
             test_day(&mut db)?;
+            if predecessor.is_some() {
+                db.execute_batch(
+                    "ALTER TABLE queue_pending ADD COLUMN immediate INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE queue_issued ADD COLUMN immediate INTEGER NOT NULL DEFAULT 0;",
+                )?;
+            }
             let issued = next(
                 &mut db,
                 Next {
@@ -1341,7 +1347,9 @@ mod tests {
             .unwrap();
             if predecessor.is_some() {
                 db.execute_batch(
-                    "ALTER TABLE opening_session_run DROP COLUMN issued_repertoire_label;",
+                    "ALTER TABLE opening_session_run DROP COLUMN issued_repertoire_label;
+                     ALTER TABLE queue_pending DROP COLUMN immediate;
+                     ALTER TABLE queue_issued DROP COLUMN immediate;",
                 )?;
                 db::Database::remove_card_action_fixture(&db)?;
             }

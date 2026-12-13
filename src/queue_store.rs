@@ -438,7 +438,7 @@ fn issue(
             " AND (?9 IS NULL OR q.card_id IS NULL OR q.opening_focus=?9)",
         )
     } else {
-        ("", "", "")
+        (",immediate", ",q.immediate IS 1", "")
     };
     let pending_guard = if preserve_pending { " AND 0" } else { "" };
     let query = format!(
@@ -1044,12 +1044,13 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
         if let Some((kind, card)) = lease
             && (kind != "opening" || opening_current(db, &card)?)
         {
+            let (column, immediate) = if kind == "tactic" { (",immediate", ",q.immediate") } else { ("", "") };
             let inserted = db.execute(
-                "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
+                &format!("INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation{column})
                  SELECT q.card_id,q.kind,q.availability,(SELECT selected+1 FROM queue_state WHERE singleton=1),
-                    ?2,q.obligation FROM queue_issued q
+                    ?2,q.obligation{immediate} FROM queue_issued q
                  CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-                 WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability",
+                 WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability"),
                 params![work, now],
             )?;
             if inserted != 0 && kind == "opening" {
@@ -1666,7 +1667,7 @@ mod tests {
                     ],
                     "prepared_queue_state" => &["ready", "singleton"],
                     "queue_issued" => &["availability", "card_id", "kind", "work"],
-                    "queue_pending" => &["accepted_at", "available_after", "card_id", "obligation"],
+                    "queue_pending" => &["accepted_at", "available_after", "card_id", "immediate", "obligation"],
                     "queue_state" => &["selected", "singleton"],
                     "study_order_state" => &["basis", "captured_revision", "revision", "singleton"],
                     _ => &[],
