@@ -134,7 +134,7 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
   </div>;
 }
 
-function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, startAt }) {
+function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, startAt, onJumpSettled }) {
   const [filter, setFilter] = useState("all");
   const [pages, setPages] = useState([null]);
   const [snapshot, setSnapshot] = useState(null);
@@ -258,7 +258,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   useEffect(() => {
     if (!startAt || startAt.dataset !== dataset || recovering || play || openedAddress.current === startAt) return;
     openedAddress.current = startAt;
-    void start(startAt);
+    void start(startAt).finally(() => onJumpSettled?.());
   }, [startAt, dataset, recovering, play]);
 
   if (play) {

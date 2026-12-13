@@ -1270,8 +1270,8 @@ const tacticBacklogs = [
 ];
 
 export function Tactics({ openGame, sounds, openCapture, captured, overlayOpen, libraryJump, onLibraryJump,
-  playbackDelayMs, showLichessAnalysis, onEditCard }) {
-  const [page, setPage] = useState("packs");
+  playbackDelayMs, showLichessAnalysis, onEditCard, gamePuzzleJump, onGamePuzzleJump }) {
+  const [page, setPage] = useState(gamePuzzleJump ? "games" : "packs");
   const [gameTab, setGameTab] = useState("puzzles");
   const libraryButton = useRef(null);
   const openingCapture = Boolean(libraryJump && captured?.id === libraryJump);
@@ -1299,7 +1299,8 @@ export function Tactics({ openGame, sounds, openCapture, captured, overlayOpen, 
         <button aria-pressed={gameTab === "puzzles"} onClick={() => setGameTab("puzzles")}>Puzzles</button>
         <button aria-pressed={gameTab === "study"} onClick={() => setGameTab("study")}>Scheduled Study</button>
       </div>
-      {gameTab === "puzzles" && <GamePuzzleCollection sounds={sounds} openGame={openGame} overlayOpen={overlayOpen} />}
+      {gameTab === "puzzles" && <GamePuzzleCollection sounds={sounds} openGame={openGame} overlayOpen={overlayOpen}
+        startAt={gamePuzzleJump} onJumpSettled={() => onGamePuzzleJump?.(null)} />}
     </>}
     {backlog && <Study key={backlog.source} tacticBacklog={backlog} sounds={sounds} overlayOpen={overlayOpen}
       playbackDelayMs={playbackDelayMs} showLichessAnalysis={showLichessAnalysis}

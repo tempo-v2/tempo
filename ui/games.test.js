@@ -495,6 +495,7 @@ test("mounted Games opens a confirmed tactic and replays the proved continuation
   const finding = { ...game, ply: 0, played: "a1a2", movement: "a1e1", motif: "Pin",
     continuation: ["a1e1", "e8f7", "e1e5"], exercise: { puzzle: "fixture:tactic", revision: "v2" } };
   const reads = [];
+  const launched = [];
   t.mock.method(globalThis, "fetch", async path => {
     const request = new URL(path, "http://tempo.test");
     reads.push(request.pathname);
@@ -527,7 +528,7 @@ test("mounted Games opens a confirmed tactic and replays the proved continuation
   };
   try {
     const Games = await gamesComponent();
-    await act(async () => root.render(createElement(Games, { sounds: { cancel() {}, play() {} } })));
+    await act(async () => root.render(createElement(Games, { sounds: { cancel() {}, play() {} }, onPracticeTactic: entry => launched.push(entry) })));
     assert.ok(!reads.includes("/api/games/missed-tactics"));
     await click("Missed tactics");
     assert.match(document.body.textContent, /previous archive scan used older tactic detectors/);
@@ -536,7 +537,8 @@ test("mounted Games opens a confirmed tactic and replays the proved continuation
     await click("Pin · Learner vs Opponent");
     const panel = document.querySelector('[aria-label="Review missed tactic"]');
     assert.match(panel.textContent, /Re1 Kf7 Rxe5/);
-    assert.ok(button("Practice tactic"));
+    await click("Practice tactic");
+    assert.deepEqual(launched.map(({ puzzle, revision }) => [puzzle, revision]), [["fixture:tactic", "v2"]]);
     await click("Show tactic · Re1");
     assert.equal(button("Show tactic · Re1").getAttribute("aria-pressed"), "true");
     await click("All games");
