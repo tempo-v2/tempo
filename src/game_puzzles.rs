@@ -1502,14 +1502,139 @@ mod tests {
         Ok(())
     }
 
+    fn corrected_retained_date_fences_game_offer(
+        source: Option<crate::queue_store::TacticSource>, replace_recipe: bool,
+    ) -> Result<()> {
+        use crate::game_tactic_publication::{QualifiedGameTactic, publish_qualified_game_tactic};
+        use crate::games::missed_tactics::Verdict;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("retained-date.sqlite3");
+        let now = chrono::Utc::now().timestamp();
+        let day = crate::learning::day_at(now)?;
+        let recent = day.parse::<chrono::NaiveDate>()?.pred_opt().unwrap();
+        let expired = crate::daily_store::game_puzzle_start(&day)?
+            .parse::<chrono::NaiveDate>()?.pred_opt().unwrap();
+        let game = "retained-correction";
+        let label = PuzzleTheme::MateInOne.label();
+        let proof = chess::mates::prove(&chess::position(MATE_FEN)?, Instant::now() + Duration::from_secs(2))?.unwrap();
+        assert!(proof.routes.len() > 1);
+        let movement = &proof.routes[0][0];
+        let exercise = |version: &str, count| PublishedExercise::from_source(
+            "exercise", "retained-date", version.to_owned(), Route { fen: MATE_FEN.into(), moves: proof.routes[0].clone() },
+        )?.with_branches(proof.routes.iter().take(count).map(|moves| Branch {
+            moves: moves.clone(), endings: vec![], checkmate_finish: true,
+        }).collect());
+        let old = exercise("1", 1)?;
+        let revised = exercise("2", 2)?;
+        let current = if replace_recipe { &revised } else { &old };
+
+        let mut predecessor = crate::Database::predecessor(&path, crate::db::GAME_MATERIAL_VERDICT_SCHEMA)?;
+        let tx = predecessor.transaction()?;
+        crate::games::test_puzzle_game(&tx, game, Some(&recent.to_string()))?;
+        let card = crate::catalog::apply_tactic(&tx, &crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+            name: label, route: old.route(), answers: &old.route().moves,
+            source: Some((game, 7, movement)),
+        })?)?;
+        full_line_store::bind_existing_card(&tx, &old, &card)?;
+        crate::catalog::extend_game_puzzle_recency(&tx, &card, Some(recent))?;
+        tx.execute(
+            "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate,first_piece,verified_motif)
+             VALUES(?1,7,?2,?3,?4,1,?5,1,'queen',?5)",
+            (game, old.key(), old.version(), recent.to_string(), label),
+        )?;
+        tx.execute("INSERT INTO learning VALUES(?1,2.0,3.0,?2,?3)", (&card, now - 172800, now - 86400))?;
+        tx.commit()?;
+        drop(predecessor);
+        crate::Database::migrate_games(&path)?;
+
+        let mut db = crate::Database::init(&path)?;
+        let dataset = crate::db::dataset(&db)?;
+        let schedule = crate::db::learning_snapshot(&db, &card)?;
+        assert!(schedule.is_some());
+        assert!(study_binding(&db, old.key())?.is_none());
+        let launch = || Start {
+            dataset: dataset.clone(), puzzle: old.key().to_owned(), revision: old.version().to_owned(),
+            request: "12345678-9012-3456-7890-123456789012".into(), practice: true,
+        };
+        let issued = serde_json::to_value(start(&mut db, launch())?)?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        assert_eq!(crate::daily_store::order::head(&db, &day)?.unwrap().card, card);
+
+        let mut publisher = crate::Database::open(&path)?;
+        publisher.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
+                if matches!(table_name, "attempts" | "game_puzzle_study_seed" | "jobs") => Authorization::Deny,
+            AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name } if matches!(table_name, "learning" | "game_puzzle_study") => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let correct = |db: &mut Connection, date, replace| -> Result<()> {
+            let tx = db.transaction()?;
+            publish_qualified_game_tactic(&tx, QualifiedGameTactic {
+                game, ply: 7, played: movement, label, theme: PuzzleTheme::MateInOne, day: Some(date),
+                exercise: current, demonstration: &current.route().moves, material_gain: None,
+                verdict: Verdict::Mate, existing_study_card: (!replace).then_some(card.as_str()),
+            })?;
+            tx.commit()?;
+            Ok(())
+        };
+        correct(&mut publisher, expired, replace_recipe)?;
+        let writes = publisher.total_changes();
+        correct(&mut publisher, expired, false)?;
+        assert_eq!(publisher.total_changes(), writes, "Re-linking the accepted correction writes nothing");
+        assert_eq!(serde_json::to_value(start(&mut db, launch())?)?, issued);
+        assert!(study_binding(&db, current.key())?.is_none());
+        let next = || crate::study::Next { dataset: Some(dataset.clone()), after: None };
+        let offer = |db: &mut Connection| if source.is_none() {
+            crate::review::next_at(db, next(), now)
+        } else {
+            crate::review::next_requested(db, (next(), source))
+        };
+        match offer(&mut db) {
+            Ok(None) => (),
+            Err(error) if source.is_none() && error.is::<crate::review::Preparing>() => (),
+            Ok(Some(_)) => panic!("An already scheduled game remained eligible after its accepted date correction"),
+            Err(error) => return Err(error),
+        }
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        assert!(offer(&mut db)?.is_none());
+        assert_eq!(db.query_row(
+            "SELECT game_played_day FROM prepared_queue WHERE card_id=?1", [&card], |row| row.get::<_, String>(0),
+        )?, expired.to_string());
+        assert_eq!(crate::db::learning_snapshot(&db, &card)?, schedule);
+
+        correct(&mut publisher, recent, false)?;
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let restored = offer(&mut db)?.unwrap();
+        assert_eq!(crate::study_store::test_attempt_card(&db, restored.attempt)?, card);
+        let crate::study::Activity::FullLine { puzzle, .. } = restored.activity else {
+            panic!("The recovered card must retain its verified full line");
+        };
+        let issued_version = full_line_store::load(&db, puzzle.play)?.version;
+        assert_eq!(issued_version, current.version());
+        Ok(())
+    }
+
     #[test]
     fn corrected_game_date_fences_prepared_daily_next_before_intake() -> Result<()> {
-        corrected_date_fences_game_offer(None)
+        corrected_date_fences_game_offer(None)?;
+        for replace_recipe in [false, true] {
+            corrected_retained_date_fences_game_offer(None, replace_recipe)?;
+        }
+        Ok(())
     }
 
     #[test]
     fn corrected_game_date_fences_explicit_games_backlog_before_intake() -> Result<()> {
-        corrected_date_fences_game_offer(Some(crate::queue_store::TacticSource::Games))
+        let games = Some(crate::queue_store::TacticSource::Games);
+        corrected_date_fences_game_offer(games)?;
+        for replace_recipe in [false, true] {
+            corrected_retained_date_fences_game_offer(games, replace_recipe)?;
+        }
+        Ok(())
     }
 
     #[test]
