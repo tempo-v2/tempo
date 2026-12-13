@@ -272,6 +272,16 @@ pub(crate) fn apply_detector_in(
     let before = tx.total_changes();
     let checkpoint = batch.checkpoint();
     job_store::advance_detector_window(tx, &checkpoint)?;
+    let collects = crate::db::Database::version(tx)? >= crate::db::GAME_PUZZLE_COLLECTION_SCHEMA;
+    let collection_only = collects && tx.query_row(
+        "SELECT operation FROM jobs WHERE id=?1", [batch.job],
+        |row| Ok(job_store::collection_op(row.get_ref(0)?.as_str()?)),
+    )?;
+    let day = if collects && batch.detector == scanner::Detector::Mate && !batch.findings.is_empty() {
+        games::archived_source_day(tx, &batch.game)?
+    } else {
+        None
+    };
     let mut found = 0;
     for observation in &batch.findings {
         ensure!(
@@ -280,6 +290,12 @@ pub(crate) fn apply_detector_in(
         );
         match observation {
             Observation::Mate(finding) => {
+                if collects {
+                    crate::game_puzzles::publish_mate(tx, &batch.game, day, finding)?;
+                }
+                if collection_only {
+                    continue;
+                }
                 found += game_mates::publish(tx, &batch.game, finding)?;
                 crate::capture_publication::settle_fork_mate_prerequisite(
                     tx,
@@ -288,6 +304,7 @@ pub(crate) fn apply_detector_in(
                     false,
                 )?;
             }
+            Observation::NoShortMate { .. } if collection_only => {}
             Observation::NoShortMate { ply, capture } => {
                 crate::capture_publication::finish_material_audit(
                     tx,
@@ -346,7 +363,11 @@ pub(crate) fn apply_detector_in(
                 found += games::record_capture(tx, &batch.game, batch.version, capture)?;
             }
             Observation::Simple(finding) => {
-                found += capture_publication::simplest::record(tx, batch.version, &batch.game, finding, checkpoint.archive)?;
+                if collection_only {
+                    found += capture_publication::simplest::record_collection(tx, &batch.game, finding)?;
+                } else {
+                    found += capture_publication::simplest::record(tx, batch.version, &batch.game, finding, checkpoint.archive)?;
+                }
             }
             Observation::Material(finding) => {
                 let detector = batch.detector.tactic().expect("validated material detector");

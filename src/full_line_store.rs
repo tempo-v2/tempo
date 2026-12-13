@@ -410,22 +410,39 @@ pub fn start_published(
         )
         .optional()?
     };
-    let id = if let Some(id) = existing {
-        id
+    if let Some(id) = existing {
+        return save_start(db, request, puzzle, practice, revision, id);
+    }
+    let learned: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lichess_cards WHERE puzzle=?1)",
+        [puzzle], |r| r.get(0),
+    )?;
+    ensure!(learned == practice, Conflict::Attempt);
+    if practice {
+        start_practice(db, request, puzzle, version, revision)
     } else {
-        let learned: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM lichess_cards WHERE puzzle=?1)",
-            [puzzle],
-            |r| r.get(0),
-        )?;
-        ensure!(learned == practice, Conflict::Attempt);
-        let mode = if practice { "practice" } else { "first" };
         db.execute(
-            "INSERT INTO lichess_plays(puzzle,version,mode) VALUES (?1,?2,?3)",
-            params![puzzle, version, mode],
+            "INSERT INTO lichess_plays(puzzle,version,mode) VALUES (?1,?2,'first')",
+            params![puzzle, version],
         )?;
-        db.last_insert_rowid()
-    };
+        save_start(db, request, puzzle, false, revision, db.last_insert_rowid())
+    }
+}
+
+/// Issue an addressed, already-published exercise without enrollment.
+pub(crate) fn start_practice(
+    db: &Transaction<'_>, request: &str, puzzle: &str, version: &str, revision: &str,
+) -> Result<FullLineView> {
+    db.execute(
+        "INSERT INTO lichess_plays(puzzle,version,mode) VALUES (?1,?2,'practice')",
+        params![puzzle, version],
+    )?;
+    save_start(db, request, puzzle, true, revision, db.last_insert_rowid())
+}
+
+fn save_start(
+    db: &Transaction<'_>, request: &str, puzzle: &str, practice: bool, revision: &str, id: i64,
+) -> Result<FullLineView> {
     db.execute(
         "INSERT INTO lichess_starts(request,puzzle,practice,play,revision) VALUES (?1,?2,?3,?4,?5)",
         params![request, puzzle, practice, id, revision],

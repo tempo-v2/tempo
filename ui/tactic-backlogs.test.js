@@ -56,6 +56,10 @@ test("mounted Tactics issues only the selected backlog and resumes an active car
           return Response.json({ dataset });
         case "/api/tactics/packs":
           return Response.json({ dataset, revision: null, themes: [] });
+        case "/api/tactics/game-puzzles?dataset=" + dataset:
+          return Response.json({ dataset, rows: [], next: null });
+        case "/api/tactics/game-puzzles/archive?dataset=" + dataset:
+          return Response.json({ phase: "complete", revision: 0 });
         case "/api/study":
           return Response.json(active);
         case "/api/study/next?source=captured":
@@ -90,6 +94,11 @@ test("mounted Tactics issues only the selected backlog and resumes an active car
     assert.match(document.body.textContent, /No due or new puzzles are ready in this backlog/);
 
     await click("From your games");
+    assert.deepEqual(requests.splice(0).map(request => request.path).sort(), [
+      "/api/context", "/api/tactics/game-puzzles?dataset=" + dataset,
+      "/api/tactics/game-puzzles/archive?dataset=" + dataset,
+    ].sort());
+    await click("Scheduled Study");
     assert.deepEqual(requests.splice(0), [...reads("/api/study", "/api/context"), next("games")]);
     assert.match(document.body.textContent, /White to move/);
     assert.ok(button("Reveal answer"));

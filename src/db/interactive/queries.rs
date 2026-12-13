@@ -363,3 +363,8 @@ query!(
     CaptureReceipt,
     |db, (request, dataset)| crate::tactic_capture::recover(db, &dataset, &request)
 );
+
+query!(game_puzzle_collection, crate::game_puzzles::Browse, crate::game_puzzles::Page,
+       GamePuzzleCollection, crate::game_puzzles::browse);
+query!(game_puzzle_archive, job_store::PuzzleArchiveQuery, job_store::PuzzleArchiveStatus,
+       GamePuzzleArchive, job_store::puzzle_archive_status);

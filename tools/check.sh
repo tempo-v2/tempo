@@ -68,6 +68,9 @@ case "${1:-develop}" in
     check_boundary jobs::tests::migrated_mate_recovery_restores_review_only_and_resumes
     check_boundary jobs::tests::migrated_mate_recovery_rejects_illegal_archived_move_at_checkpoint
     check_boundary jobs::tests::tactic_scan_status_follows_only_current_tactic_lanes
+    check_boundary job_store::puzzle_archive::tests::migration_preserves_jobs_and_pause_survives_restart_without_reseeding
+    check_boundary capture_publication::simplest::tests::collection_qualifies_found_and_missed_with_exact_score_resume
+    check_boundary game_puzzles::tests::mounted_practice_is_blind_replayable_and_independent_of_archive_and_study
     check_boundary jobs::tests::retained_archive_cursor_and_completion_yield_to_the_foreground_writer
     check_boundary daily_store::tests::game_offer_worker_publishes_under_its_own_sql_capability
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation

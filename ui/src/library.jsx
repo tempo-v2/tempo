@@ -8,6 +8,7 @@ import { SimilarMoves } from "./similar_moves.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Study } from "./study.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
+import { GamePuzzleCollection } from "./game_puzzles.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
@@ -1271,10 +1272,11 @@ const tacticBacklogs = [
 export function Tactics({ openGame, sounds, openCapture, captured, overlayOpen, libraryJump, onLibraryJump,
   playbackDelayMs, showLichessAnalysis, onEditCard }) {
   const [page, setPage] = useState("packs");
+  const [gameTab, setGameTab] = useState("puzzles");
   const libraryButton = useRef(null);
   const openingCapture = Boolean(libraryJump && captured?.id === libraryJump);
   const visiblePage = openingCapture ? "library" : page;
-  const backlog = tacticBacklogs.find(item => item.source === visiblePage);
+  const backlog = tacticBacklogs.find(item => item.source === visiblePage && (visiblePage !== "games" || gameTab === "study"));
   useLayoutEffect(() => {
     if (!openingCapture) return;
     setPage("library");
@@ -1291,14 +1293,21 @@ export function Tactics({ openGame, sounds, openCapture, captured, overlayOpen, 
       <button className="primary" onClick={openCapture}>Capture</button>
     </div>
     {visiblePage === "packs" && <TacticPacks sounds={sounds} overlayOpen={overlayOpen} />}
-    {visiblePage === "library" && <TacticLibrary openGame={openGame} sounds={sounds} captured={captured} />}
+    {visiblePage === "library" && <TacticLibrary sounds={sounds} captured={captured} />}
+    {visiblePage === "games" && <>
+      <div className="controls" aria-label="Game tactics view">
+        <button aria-pressed={gameTab === "puzzles"} onClick={() => setGameTab("puzzles")}>Puzzles</button>
+        <button aria-pressed={gameTab === "study"} onClick={() => setGameTab("study")}>Scheduled Study</button>
+      </div>
+      {gameTab === "puzzles" && <GamePuzzleCollection sounds={sounds} openGame={openGame} overlayOpen={overlayOpen} />}
+    </>}
     {backlog && <Study key={backlog.source} tacticBacklog={backlog} sounds={sounds} overlayOpen={overlayOpen}
       playbackDelayMs={playbackDelayMs} showLichessAnalysis={showLichessAnalysis}
       onOpenGame={openGame} onEditCard={onEditCard} />}
   </section>;
 }
 
-function TacticLibrary({ openGame, sounds, captured }) {
+function TacticLibrary({ sounds, captured }) {
   const list = useList("tactics");
   const [problem, setProblem] = useState(captured);
   const { desktop, ref: details } = useBoardDetails(problem?.id);
@@ -1324,7 +1333,6 @@ function TacticLibrary({ openGame, sounds, captured }) {
           {problem.source_url && <a href={problem.source_url} target="_blank" rel="noreferrer">
             {problem.source_url.startsWith("https://lichess.org/") ? "Open on Lichess" : "Open on Chess.com"}
           </a>}
-          {openGame && problem.source_game && <button onClick={() => openGame(problem.source_game, problem.source_ply)}>View source game</button>}
         </Replay>
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Puzzle details">

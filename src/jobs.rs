@@ -128,6 +128,7 @@ pub fn worker(
     let mut next_sync_check = Instant::now();
     let mut next_archive_turn = Instant::now();
     let mut next_mate_seed = Some(Instant::now());
+    let mut next_collection_seed = Some(Instant::now());
     while !*shutdown.borrow() {
         if let Some(job) = deferred {
             match yield_turn(&writer, Instant::now() + CLAIM_WAIT, job, None, 0) {
@@ -161,6 +162,18 @@ pub fn worker(
                     next_mate_seed = Some(Instant::now() + MATE_REVIEW_SEED_RETRY);
                     if !turn_can_resume(&error) {
                         eprintln!("Could not seed mate review recovery: {error:#}");
+                    }
+                }
+            }
+        }
+        if next_collection_seed.is_some_and(|due| Instant::now() >= due) {
+            match writer.archive_write(Instant::now() + CLAIM_WAIT, job_store::seed_puzzle_collection) {
+                Ok(true) => next_collection_seed = None,
+                Ok(false) => next_collection_seed = Some(Instant::now() + MATE_REVIEW_SEED_RETRY),
+                Err(error) => {
+                    next_collection_seed = Some(Instant::now() + MATE_REVIEW_SEED_RETRY);
+                    if !turn_can_resume(&error) {
+                        eprintln!("Could not admit puzzle qualification: {error:#}");
                     }
                 }
             }
@@ -370,7 +383,11 @@ fn detector_turn(
                 .transpose()?,
         };
         let released = batch.finished;
-        let audits = db.prepare_material_audits(&batch, deadline)?;
+        let audits = if job_store::collection_op(&job.operation) {
+            game_pipeline::MaterialAudits::new()
+        } else {
+            db.prepare_material_audits(&batch, deadline)?
+        };
         if mate_maintenance_job && !batch.findings.is_empty() {
             writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch, &audits))?;
             *mate_maintenance = Some(Instant::now() + MATE_APPLY_INTERVAL);

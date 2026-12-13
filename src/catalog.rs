@@ -1873,11 +1873,43 @@ pub(crate) fn tactic_origin(db: &Connection, card: &str) -> Result<Option<(Strin
     ).optional()?)
 }
 
+/// Address the active, already-qualified material recipe owned by this occurrence.
+pub(crate) fn game_material_recipe(
+    db: &Connection, game: &str, ply: usize, fen: &str, played: &str,
+) -> Result<Option<(String, Vec<crate::full_line::Branch>)>> {
+    let saved: Option<(String, String, Option<String>)> = db.query_row(
+        "SELECT CASE WHEN l.card IS NULL THEN 'Hanging piece' ELSE t.name END,
+                CASE WHEN octet_length(c.answers)<=4096 THEN c.answers END,
+                CASE WHEN octet_length(v.branches)<=65536 THEN v.branches END
+         FROM tactics t JOIN cards c ON c.id=t.id
+         LEFT JOIN lichess_cards l ON l.card=t.id
+         LEFT JOIN lichess_versions v ON v.puzzle=l.puzzle AND v.version=l.version AND v.fen=c.fen
+         WHERE t.game_id=?1 AND t.game_ply=?2 AND c.fen=?3 AND c.played_move=?4
+           AND t.retired=0 AND c.quarantined=0 AND c.kind='tactic'
+           AND NOT EXISTS(SELECT 1 FROM game_mate_findings m WHERE m.game_id=?1 AND m.ply=?2)
+           AND (l.card IS NULL OR v.branches IS NOT NULL)",
+        params![game, ply, fen, played], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    let Some((motif, answers, branches)) = saved else { return Ok(None) };
+    let answers: Vec<String> = serde_json::from_str(&answers)?;
+    if answers.iter().any(|root| root == played) {
+        return Ok(None);
+    }
+    let branches = if let Some(branches) = branches {
+        serde_json::from_str(&branches)?
+    } else {
+        answers.into_iter().map(|movement| crate::full_line::Branch {
+            moves: vec![movement], endings: Vec::new(), checkmate_finish: false,
+        }).collect()
+    };
+    Ok(Some((motif, branches)))
+}
+
 pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
     let mut q = db.prepare(
         "WITH page AS MATERIALIZED (
              SELECT id,name,route,game_id,game_ply,source_url
-             FROM tactics WHERE id>?1 AND retired=0 ORDER BY id LIMIT 100
+             FROM tactics WHERE id>?1 AND retired=0 AND game_id IS NULL ORDER BY id LIMIT 100
          )
          SELECT page.id,page.name,
                 CASE WHEN v.fen IS NULL THEN page.route

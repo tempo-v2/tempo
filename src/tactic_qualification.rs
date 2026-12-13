@@ -62,6 +62,12 @@ pub(crate) fn qualify_capture_at_depth<'a>(
 ) -> Result<(Decision<'a>, Option<Vec<String>>)> {
     let lines = qualification_frame_at_depth(board, candidates, evidence, depth)?;
     let ordinary = unique_decision(board, candidates, lines);
+    let group = same_piece_answers(board, candidates, lines)?.filter(|group| !group.iter().any(|root| root == played));
+    Ok((ordinary, group))
+}
+
+/// Compare a complete, already validated score frame for one material gain.
+pub(crate) fn same_piece_answers(board: &Chess, candidates: &[String], lines: &[Root]) -> Result<Option<Vec<String>>> {
     let best = &lines[0];
     let decisive = |score| match score {
         Score::Centipawns { white } => {
@@ -71,7 +77,7 @@ pub(crate) fn qualify_capture_at_depth<'a>(
         Score::Mate { .. } => false,
     };
     if !decisive(best.score) || !candidates.contains(&best.first_move) {
-        return Ok((ordinary, None));
+        return Ok(None);
     }
 
     let target = chess::parse_move(board, &best.first_move)?.to();
@@ -84,16 +90,15 @@ pub(crate) fn qualify_capture_at_depth<'a>(
     }
     let one_lesson = group.len() >= 2
         && group.first() == Some(&best.first_move)
-        && !group.iter().any(|root| root == played)
         && lines
             .iter()
             .take_while(|root| best.score.equivalent_to(root.score))
             .all(|root| group.contains(&root.first_move));
     if one_lesson {
         group[1..].sort_unstable();
-        return Ok((ordinary, Some(group)));
+        return Ok(Some(group));
     }
-    Ok((ordinary, None))
+    Ok(None)
 }
 
 fn qualification_frame<'a>(

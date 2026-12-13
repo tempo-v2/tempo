@@ -34,6 +34,52 @@ pub(crate) fn record(
     )?)
 }
 
+// A distinct qualification policy over the same sealed candidates and root protocol.
+const COLLECTION_REVISION: i64 = 2;
+
+pub(crate) fn record_collection(tx: &Transaction<'_>, game: &str, finding: &SimpleFinding) -> Result<usize> {
+    let existing: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND ply=?2)
+             OR EXISTS(SELECT 1 FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=2)",
+        params![game, finding.ply], |row| row.get(0),
+    )?;
+    if existing {
+        return Ok(0);
+    }
+    if let Some((motif, branches)) = catalog::game_material_recipe(tx, game, finding.ply, &finding.fen, &finding.played)? {
+        let day = games::archived_source_day(tx, game)?;
+        crate::game_puzzles::publish(tx, game, finding.ply, day, &motif, &finding.played,
+            &finding.fen, branches, false)?;
+        return Ok(1);
+    }
+    let shared: Option<(i64, bool)> = tx.query_row(
+        "SELECT id,review_saved FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=1",
+        params![game, finding.ply], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    match shared {
+        Some((id, true)) => reuse_shared_frame(tx, id, true),
+        Some((id, false)) => Ok(tx.execute("INSERT OR IGNORE INTO game_puzzle_reuse_pending(work) VALUES (?1)", [id])?),
+        None => Ok(tx.execute(
+            "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,archive,review_saved)
+             VALUES (?1,?2,2,?3,?4,?5,?6,?7,1,1) ON CONFLICT(game_id,ply,revision) DO NOTHING",
+            params![game, finding.ply, finding.position, finding.played, finding.fen,
+                serde_json::to_string(finding)?, serde_json::to_string(&finding.legal)?],
+        )?),
+    }
+}
+
+fn reuse_shared_frame(tx: &Transaction<'_>, id: i64, archive: bool) -> Result<usize> {
+    Ok(tx.execute(
+        "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
+             archive,review_saved,scores,engine,cursor)
+         SELECT game_id,ply,2,position_id,played,fen,candidates,legal,?2,1,scores,engine,json_array_length(legal)
+         FROM simple_game_tactic_work WHERE id=?1 AND revision=1 AND engine IS NOT NULL
+             AND json_array_length(scores)=json_array_length(legal)
+         ON CONFLICT(game_id,ply,revision) DO NOTHING",
+        params![id, archive],
+    )?)
+}
+
 #[derive(Deserialize)]
 struct Candidates {
     captures: Vec<String>,
@@ -173,6 +219,7 @@ pub(super) fn offer(db: &Connection, now: i64) -> Result<Value> {
 }
 
 fn next_id(db: &Connection, now: i64, reviewed_first: bool) -> Result<Option<i64>> {
+    let archive_paused = crate::job_store::puzzle_archive_paused(db)?;
     for reviewed in [reviewed_first, !reviewed_first] {
         let (fresh_turns, deferred_archive) = db.query_row(
             "SELECT fresh_turns,deferred_archive FROM simple_tactic_scheduling WHERE review_saved=?1",
@@ -196,7 +243,16 @@ fn next_id(db: &Connection, now: i64, reviewed_first: bool) -> Result<Option<i64
         };
         for archive in [archive_first, !archive_first] {
             for sql in queries {
-                let head = db.query_row(sql, params![archive, now], |row| row.get(0)).optional()?;
+                let head = if reviewed && archive && archive_paused {
+                    db.query_row(
+                        "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_unpaused_archive
+                         WHERE outcome IS NULL AND review_saved=1 AND archive=1 AND revision<>2 AND retry_at<=?1
+                         ORDER BY retry_at,id LIMIT 1",
+                        [now], |row| row.get(0),
+                    ).optional()?
+                } else {
+                    db.query_row(sql, params![archive, now], |row| row.get(0)).optional()?
+                };
                 if head.is_some() {
                     return Ok(head);
                 }
@@ -212,7 +268,7 @@ pub(super) fn owns_review(db: &Connection, game: &str, ply: usize) -> Result<boo
     }
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work
-            WHERE game_id=?1 AND ply=?2 AND review_saved=1)",
+            WHERE game_id=?1 AND ply=?2 AND revision<>2 AND review_saved=1)",
         params![game, ply],
         |row| row.get(0),
     )?)
@@ -224,7 +280,7 @@ pub(super) fn owns_publication(db: &Connection, game: &str, ply: usize) -> Resul
     }
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work
-            WHERE game_id=?1 AND ply=?2 AND outcome IS NOT NULL)",
+            WHERE game_id=?1 AND ply=?2 AND revision<>2 AND outcome IS NOT NULL)",
         params![game, ply],
         |row| row.get(0),
     )?)
@@ -333,6 +389,7 @@ fn best_material(
     candidates: &Candidates,
     lines: &[Root],
     played: &str,
+    allow_found: bool,
     deadline: Instant,
 ) -> Result<Option<(Choice, i64, i64)>> {
     let side = if board.turn() == Color::White {
@@ -352,7 +409,7 @@ fn best_material(
         .find(|line| line.first_move == played)
         .context("Missing scored game move")?
         .score;
-    if cp(played_score).is_some_and(|played| best - played <= tactic_qualification::EQUIVALENT_CP) {
+    if !allow_found && cp(played_score).is_some_and(|played| best - played <= tactic_qualification::EQUIVALENT_CP) {
         return Ok(None);
     }
 
@@ -487,6 +544,7 @@ pub(crate) enum Prepared {
     Review(Review),
     SaveFollowups(String),
     Finish(Option<Lesson>),
+    Collection(Option<CollectionLesson>),
 }
 
 #[derive(Default)]
@@ -502,6 +560,19 @@ struct Missed {
     played_cp: Option<i64>,
     chosen_cp: i64,
     best_cp: i64,
+}
+
+pub(crate) struct CollectionLesson {
+    motif: &'static str,
+    branches: Vec<crate::full_line::Branch>,
+}
+
+impl CollectionLesson {
+    fn captures(motif: &'static str, answers: Vec<String>) -> Self {
+        Self { motif, branches: answers.into_iter().map(|movement| crate::full_line::Branch {
+            moves: vec![movement], endings: Vec::new(), checkmate_finish: false,
+        }).collect() }
+    }
 }
 
 pub(crate) enum Lesson {
@@ -584,15 +655,18 @@ pub(crate) fn prepare(
     };
     let lines = tactic_qualification::validated_roots(&board, &chess::legal(&board), DEPTH, &frame)
         .map_err(super::InvalidEvidence)?;
+    let collection = found.revision == COLLECTION_REVISION;
     let mate = game_mates::scored_mate(&board, lines)
-        || game_mates::has_accepted_mate(db, &work.game, work.ply)?
-        || super::retained_learner_mate(db, &work.game, work.ply, &work.fen, &found.played, &board)?
+        || (!collection && (game_mates::has_accepted_mate(db, &work.game, work.ply)?
+            || super::retained_learner_mate(db, &work.game, work.ply, &work.fen, &found.played, &board)?))
         || chess::mates::prove(&board, deadline)
             .map_err(|_| Unavailable)?
             .is_some();
-    let reviewing = cursor == found.legal.len();
+    let reviewing = !collection && cursor == found.legal.len();
     let empty = || {
-        if reviewing {
+        if collection {
+            Prepared::Collection(None)
+        } else if reviewing {
             Prepared::Review(Review::default())
         } else {
             Prepared::Finish(None)
@@ -603,7 +677,7 @@ pub(crate) fn prepare(
     }
 
     let candidates: Candidates = serde_json::from_str(&found.candidates)?;
-    let chosen = best_material(&board, &candidates, lines, &found.played, deadline)?;
+    let chosen = best_material(&board, &candidates, lines, &found.played, collection, deadline)?;
     if reviewing {
         let mut review = Review::default();
         if let Some(best) = lines.first().filter(|best| {
@@ -642,6 +716,20 @@ pub(crate) fn prepare(
     };
     let movement = &choice.payoff.movements[0];
     if candidates.captures.contains(movement) {
+        if collection {
+            if let Some(answers) = tactic_qualification::same_piece_answers(&board, &candidates.captures, lines)?
+                && super::safe_answers(&board, &answers, deadline)?
+            {
+                return Ok(Prepared::Collection(Some(CollectionLesson::captures(choice.motif.label(), answers))));
+            }
+            if matches!(choice.motif, Motif::Capture) {
+                let accepted = tactic_qualification::leads_by_clear_margin(lines, movement)
+                    && super::safe_answers(&board, &[movement.clone()], deadline)?;
+                return Ok(Prepared::Collection(accepted.then(|| CollectionLesson::captures(
+                    choice.motif.label(), vec![movement.clone()],
+                ))));
+            }
+        } else {
         let (decision, grouped) = tactic_qualification::qualify_capture_at_depth(
             &board,
             &candidates.captures,
@@ -663,15 +751,16 @@ pub(crate) fn prepare(
                 }),
             ));
         }
+        }
     }
     if !tactic_qualification::leads_by_clear_margin(lines, movement) {
-        return Ok(Prepared::Finish(None));
+        return Ok(empty());
     }
     ensure!(
         followups.len() <= crate::tactic_worker_protocol::TACTIC_FOLLOWUP_LIMIT,
         super::InvalidEvidence(anyhow::anyhow!("Too many tactic follow-ups"))
     );
-    let saved_followups = cursor == found.legal.len() + 2;
+    let saved_followups = cursor == found.legal.len() + if collection { 1 } else { 2 };
     let persisted: Vec<ScoredPosition>;
     let followups = if saved_followups {
         ensure!(
@@ -693,7 +782,7 @@ pub(crate) fn prepare(
             let targets = forks::verified_targets(&board, &root)?;
             let payoff = match super::scored_fork(&board, &root, followups, deadline)? {
                 super::ScoredFork::Need(fen) => return Ok(Prepared::NeedPosition(fen)),
-                super::ScoredFork::Unproved => return Ok(Prepared::Finish(None)),
+                super::ScoredFork::Unproved => return Ok(empty()),
                 super::ScoredFork::Proved(payoff) => payoff,
             };
             if !saved_followups && !followups.is_empty() {
@@ -714,7 +803,15 @@ pub(crate) fn prepare(
     };
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
     if !super::safe_material_route(&board, &payoff.movements, &payoff.endings, deadline)? {
-        return Ok(Prepared::Finish(None));
+        return Ok(empty());
+    }
+    if collection {
+        return Ok(Prepared::Collection(Some(CollectionLesson {
+            motif: label,
+            branches: vec![crate::full_line::Branch {
+                moves: payoff.movements, endings: payoff.endings, checkmate_finish: false,
+            }],
+        })));
     }
     let moves = serde_json::to_string(&(&payoff.movements, &payoff.endings))?;
     let version = chess::id(&["simple-game-tactic-v1", &work.token, &moves, label]);
@@ -768,6 +865,10 @@ pub(crate) fn apply(
                 "UPDATE simple_game_tactic_work SET cursor=cursor+1,review_saved=1,failures=0,retry_at=?2 WHERE id=?1",
                 params![id, now],
             )?;
+            if crate::db::Database::version(tx)? >= crate::db::GAME_PUZZLE_COLLECTION_SCHEMA {
+                let waited = tx.execute("DELETE FROM game_puzzle_reuse_pending WHERE work=?1", [id])? != 0;
+                reuse_shared_frame(tx, id, waited || found.archive)?;
+            }
             "kept"
         }
         Prepared::SaveFollowups(frames) => {
@@ -784,6 +885,20 @@ pub(crate) fn apply(
                 "UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1",
                 params![id, outcome],
             )?;
+            outcome
+        }
+        Prepared::Collection(lesson) => {
+            let outcome = if let Some(lesson) = lesson {
+                let day = games::archived_source_day(tx, &work.game)?;
+                crate::game_puzzles::publish(tx, &work.game, work.ply, day, lesson.motif,
+                    &found.played, &work.fen, lesson.branches.clone(), false)?;
+                "published"
+            } else {
+                tx.execute("DELETE FROM game_puzzle_collection WHERE game=?1 AND ply=?2 AND mate=0",
+                    params![work.game, work.ply])?;
+                "kept"
+            };
+            tx.execute("UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1", params![id, outcome])?;
             outcome
         }
         Prepared::Replay(_) | Prepared::NeedPosition(_) => return Err(StaleWork.into()),
@@ -996,6 +1111,63 @@ mod tests {
     }
 
     #[test]
+    fn collection_qualifies_found_and_missed_with_exact_score_resume() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("material.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let board = chess::position(fen)?;
+        let roots = scores(&board, &[("a1a5", 400)]);
+        let legal = chess::legal(&board);
+        for (name, played, found) in [("found", "a1a5", true), ("missed", "e1e2", false)] {
+            let tx = db.transaction()?;
+            games::test_puzzle_game(&tx, name, None)?;
+            let finding = SimpleFinding {
+                ply: 0, position: chess::position_id(&board), fen: fen.into(), played: played.into(),
+                legal: legal.clone(), captures: vec!["a1a5".into()], forks: vec![], lines: vec![],
+            };
+            assert_eq!(record_collection(&tx, name, &finding)?, 1);
+            assert_eq!(record_collection(&tx, name, &finding)?, 0);
+            tx.commit()?;
+            let mut completed = false;
+            for index in 0..=legal.len() {
+                let next = offer(&db, 0)?;
+                let work: Work = serde_json::from_value(next["work"].clone())?;
+                let evidence = if let Some(root) = next["root"].as_str() {
+                    Evidence::Evaluated {
+                        depth: DEPTH, engine: "fixture".into(),
+                        lines: roots.iter().filter(|line| line.first_move == root).cloned().collect(),
+                    }
+                } else {
+                    Evidence::Terminal
+                };
+                assert_eq!(work.game, name);
+                let prepared = prepare(&db, &work, &evidence, &[], Instant::now() + Duration::from_secs(2))?;
+                let tx = db.transaction()?;
+                completed = apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)? == "published";
+                let before = tx.total_changes();
+                apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?;
+                assert_eq!(tx.total_changes(), before, "A committed unit replays with zero writes");
+                tx.commit()?;
+                if index == 0 {
+                    db.execute("UPDATE game_puzzle_archive SET paused=1", [])?;
+                    assert!(offer(&db, 0)?["work"].is_null());
+                    drop(db);
+                    db = db::Database::open(&path)?;
+                    assert!(offer(&db, 0)?["work"].is_null());
+                    db.execute("UPDATE game_puzzle_archive SET paused=0", [])?;
+                }
+            }
+            assert!(completed);
+            assert_eq!(db.query_row("SELECT found FROM game_puzzle_collection WHERE game=?1", [name], |r| r.get::<_, bool>(0))?, found);
+        }
+        for table in ["tactics", "cards", "learning", "prepared_queue", "attempts", "missed_game_tactics"] {
+            assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0))?, 0, "{table}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn direct_capture_at_thirty_beats_the_higher_scored_fork() -> Result<()> {
         let board = chess::position(FORK_AND_CAPTURE)?;
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1006,13 +1178,13 @@ mod tests {
         };
         for (gap, expected) in [(30, "d8d4"), (31, "d8h4")] {
             let lines = scores(&board, &[("d8h4", 400), ("d8d4", 400 - gap)]);
-            let (choice, best, _) = best_material(&board, &candidates, &lines, "a7a6", deadline)?
+            let (choice, best, _) = best_material(&board, &candidates, &lines, "a7a6", false, deadline)?
                 .context("Expected a material opportunity")?;
             assert_eq!(choice.payoff.movements[0], expected);
             assert_eq!(best, 400);
         }
         let equivalent_play = scores(&board, &[("d8h4", 400), ("d8d4", 375), ("a7a6", 370)]);
-        assert!(best_material(&board, &candidates, &equivalent_play, "a7a6", deadline)?.is_none());
+        assert!(best_material(&board, &candidates, &equivalent_play, "a7a6", false, deadline)?.is_none());
         Ok(())
     }
 
