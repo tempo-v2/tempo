@@ -300,37 +300,26 @@ pub struct Decision {
     board: Chess,
     played: Move,
     uci: String,
-    history_start: Arc<str>,
-    history_offset: usize,
-    mainline: Arc<Vec<String>>,
+    mainline: Arc<Mainline>,
 }
 
 pub fn decisions(game: &Mainline, learner: Color) -> Result<Vec<Decision>> {
     let mut board = chess::position(game.start())?;
     let mut decisions = Vec::new();
-    let mainline: Arc<Vec<String>> = Arc::new(game.moves().collect());
-    let mut history_start: Arc<str> = chess::fen(&board).into();
-    let mut history_offset = 0;
-    for (ply, uci) in mainline.iter().enumerate() {
-        let played = chess::parse_move(&board, uci)?;
+    let mainline = Arc::new(game.clone());
+    for (ply, uci) in game.moves().enumerate() {
+        let played = chess::parse_move(&board, &uci)?;
         if board.turn() == learner {
             decisions.push(Decision {
                 ply,
                 position: chess::position_id(&board),
                 board: board.clone(),
                 played,
-                uci: uci.clone(),
-                history_start: history_start.clone(),
-                history_offset,
+                uci,
                 mainline: Arc::clone(&mainline),
             });
         }
-        let irreversible = board.is_irreversible(played);
         board.play_unchecked(played);
-        if irreversible {
-            history_offset = ply + 1;
-            history_start = chess::fen(&board).into();
-        }
     }
     Ok(decisions)
 }
@@ -459,15 +448,23 @@ fn scan_lines(decisions: &[Decision], family: Family, deadline: Instant, emit: E
 }
 
 fn scan_simple(decisions: &[Decision], deadline: Instant, emit: Emit<'_>) -> Result<()> {
-    scan_simple_material(decisions, deadline, emit, false)
+    scan_simple_material(decisions, deadline, emit, None)
 }
 
 fn scan_simple_exchanges(decisions: &[Decision], deadline: Instant, emit: Emit<'_>) -> Result<()> {
-    scan_simple_material(decisions, deadline, emit, true)
+    let Some(first) = decisions.first() else { return Ok(()); };
+    let mut history = ExchangeHistory {
+        board: chess::position(first.mainline.start())?,
+        start: first.mainline.start().to_owned(),
+        moves: first.mainline.moves().collect(),
+        offset: 0,
+        cursor: 0,
+    };
+    scan_simple_material(decisions, deadline, emit, Some(&mut history))
 }
 
 fn scan_simple_material(
-    decisions: &[Decision], deadline: Instant, emit: Emit<'_>, include_exchanges: bool,
+    decisions: &[Decision], deadline: Instant, emit: Emit<'_>, mut history: Option<&mut ExchangeHistory>,
 ) -> Result<()> {
     for_positions(decisions, deadline, emit, |decision| {
         let board = &decision.board;
@@ -482,7 +479,9 @@ fn scan_simple_material(
         for family in [Family::Pin, Family::Skewer, Family::Discovery] {
             lines.extend(line_tactics::roots(board, family, deadline)?);
         }
-        let exchange = include_exchanges.then(|| exchange_candidates(decision, &captures, deadline)).flatten();
+        let exchange = history.as_mut()
+            .map(|history| exchange_candidates(decision, &captures, history, deadline))
+            .transpose()?.flatten();
         Ok((!captures.is_empty() || !forks.is_empty() || !lines.is_empty() || exchange.is_some()).then(|| {
             let mut legal = chess::legal(board);
             legal.sort_unstable();
@@ -501,7 +500,34 @@ fn scan_simple_material(
     })
 }
 
-fn exchange_candidates(decision: &Decision, clean_captures: &[String], deadline: Instant) -> Option<ExchangeCandidates> {
+struct ExchangeHistory {
+    board: Chess,
+    start: String,
+    moves: Vec<String>,
+    offset: usize,
+    cursor: usize,
+}
+
+impl ExchangeHistory {
+    fn advance(&mut self, ply: usize, deadline: Instant) -> Result<()> {
+        for movement in &self.moves[self.cursor..ply] {
+            ensure!(Instant::now() < deadline, "Games turn timed out.");
+            let movement = chess::parse_move(&self.board, movement)?;
+            let irreversible = self.board.is_irreversible(movement);
+            self.board.play_unchecked(movement);
+            self.cursor += 1;
+            if irreversible {
+                self.offset = self.cursor;
+                self.start = chess::fen(&self.board);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn exchange_candidates(
+    decision: &Decision, clean_captures: &[String], history: &mut ExchangeHistory, deadline: Instant,
+) -> Result<Option<ExchangeCandidates>> {
     let board = &decision.board;
     let mut captures = board.legal_moves();
     captures.retain(|movement| movement.is_capture());
@@ -525,12 +551,16 @@ fn exchange_candidates(decision: &Decision, clean_captures: &[String], deadline:
             _ => {}
         }
     }
-    (!roots.is_empty()).then(|| ExchangeCandidates {
-        start: decision.history_start.to_string(),
-        history: decision.mainline[decision.history_offset..decision.ply].to_vec(),
+    if roots.is_empty() {
+        return Ok(None);
+    }
+    history.advance(decision.ply, deadline)?;
+    Ok(Some(ExchangeCandidates {
+        start: history.start.clone(),
+        history: history.moves[history.offset..decision.ply].to_vec(),
         roots,
         complete,
-    })
+    }))
 }
 
 fn scan_mates(decisions: &[Decision], deadline: Instant, emit: Emit<'_>) -> Result<()> {

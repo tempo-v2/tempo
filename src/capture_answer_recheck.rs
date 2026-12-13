@@ -136,7 +136,11 @@ pub(super) fn apply(
                     return Err(super::PendingMateAudit.into());
                 }
                 game_mates::MaterialClaim::Open => {
-                    apply_qualified(tx, candidate, evidence, answers, permit)?
+                    if game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)? {
+                        "kept"
+                    } else {
+                        apply_qualified(tx, candidate, evidence, answers, permit)?
+                    }
                 }
                 _ => "kept",
             },

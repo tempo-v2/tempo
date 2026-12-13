@@ -912,11 +912,6 @@ pub(crate) fn publish(
         let Some(PreparedMaterial::CaptureAnswerRecheck(decision)) = prepared else {
             return Err(StaleWork.into());
         };
-        let decision = if accepted_mate && !learner_mate {
-            &answer_recheck::RecheckDecision::Unchanged
-        } else {
-            decision
-        };
         return answer_recheck::apply(tx, &candidate, evidence, decision, permit);
     }
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
