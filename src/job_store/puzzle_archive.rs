@@ -235,6 +235,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recent_lane_retry_preserves_the_saved_cursor_and_archive_pause() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("recent.sqlite3");
+        let mut db = crate::Database::init(&path)?;
+        let dataset = crate::db::dataset(&db)?;
+        crate::games::test_puzzle_game(&db, "recent", None)?;
+        let tx = db.transaction()?;
+        advance_puzzle_intake(&tx)?;
+        tx.commit()?;
+        puzzle_archive_control(
+            &mut db,
+            PuzzleArchiveControl {
+                dataset: dataset.clone(),
+                revision: 0,
+                paused: true,
+                retry_recent: false,
+            },
+        )?;
+        let job: i64 = db.query_row("SELECT live_mate_job FROM game_puzzle_archive", [], |r| {
+            r.get(0)
+        })?;
+        let cursor = checkpoint(1, 1);
+        db.execute(
+            "UPDATE jobs SET status='failed',cursor=?2 WHERE id=?1",
+            params![job, cursor],
+        )?;
+        drop(db);
+        let mut db = crate::Database::open(&path)?;
+        assert!(state(&db)?.recent_failed);
+        let retry = || PuzzleArchiveControl {
+            dataset: dataset.clone(),
+            revision: 1,
+            paused: true,
+            retry_recent: true,
+        };
+        let accepted = puzzle_archive_control(&mut db, retry())?;
+        assert!(!accepted.recent_failed);
+        assert_eq!(accepted.phase, "paused");
+        assert_eq!(
+            puzzle_archive_control(&mut db, retry())?.revision,
+            accepted.revision
+        );
+        let actual = db.query_row("SELECT status,cursor FROM jobs WHERE id=?1", [job], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        assert_eq!(actual, ("queued".into(), cursor));
+        Ok(())
+    }
+
+    #[test]
     fn unavailable_collection_control_does_not_block_ordinary_claims() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let dir = tempfile::tempdir()?;

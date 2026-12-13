@@ -72,6 +72,7 @@ case "${1:-develop}" in
     check_boundary jobs::tests::collection_mate_seal_and_apply_need_no_material_audit_or_study
     check_boundary jobs::tests::ordinary_mate_checkpoint_commits_when_collection_is_unavailable
     check_boundary job_store::puzzle_archive::tests::paused_collection_does_not_consume_user_job_capacity
+    check_boundary job_store::puzzle_archive::tests::recent_lane_retry_preserves_the_saved_cursor_and_archive_pause
     check_boundary job_store::puzzle_archive::tests::unavailable_collection_control_does_not_block_ordinary_claims
     check_boundary catalog::tests::personal_tactics_page_skips_both_retired_and_game_rows
     check_boundary capture_publication::simplest::tests::collection_qualifies_found_and_missed_with_exact_score_resume
