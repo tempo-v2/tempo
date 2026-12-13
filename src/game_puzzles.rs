@@ -66,6 +66,23 @@ pub(crate) fn withdraw_material(tx: &Transaction<'_>, game: &str, ply: usize) ->
     Ok(())
 }
 
+/// Refresh only the date of an enrolled, still-current exact binding.
+fn refresh_study_played_day(
+    tx: &Transaction<'_>, puzzle: &str, played_day: Option<chrono::NaiveDate>,
+) -> Result<()> {
+    let binding: Option<(String, String, String)> = tx.query_row(
+        "SELECT card,bound_puzzle,bound_version FROM game_puzzle_study
+         WHERE puzzle=?1 AND publication_current=1 AND withdrawn=0",
+        [puzzle], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    if let Some((card, bound_puzzle, bound_version)) = binding
+        && full_line_store::card_binding_matches(tx, &card, &bound_puzzle, &bound_version)?
+    {
+        crate::catalog::publish_game_puzzle_day(tx, &card, played_day)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn publish(
     tx: &Transaction<'_>,
     game: &str,
@@ -95,15 +112,21 @@ pub(crate) fn publish(
     )?
     .with_branches(branches)?;
     full_line_store::publish(tx, &exercise)?;
-    let supersedes: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection
-             WHERE (game,ply)=(?1,?2) AND version<>?3 AND (mate=0 OR ?4))",
-        params![game, ply, exercise.version(), mate],
-        |row| row.get(0),
-    )?;
-    if supersedes {
-        suspend_publication_study(tx, game, ply)?;
-    }
+    let date = played_day.map(|day| day.to_string()).unwrap_or_default();
+    let previous: Option<(String, String)> = tx.query_row(
+        "SELECT version,played_day FROM game_puzzle_collection
+         WHERE (game,ply)=(?1,?2) AND (mate=0 OR ?3)",
+        params![game, ply, mate],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    let refresh_date = match previous {
+        Some((version, previous_day)) if version == exercise.version() => previous_day != date,
+        Some(_) => {
+            suspend_publication_study(tx, game, ply)?;
+            false
+        }
+        None => false,
+    };
     let changed = tx.execute(
         "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
@@ -113,10 +136,12 @@ pub(crate) fn publish(
            AND (game_puzzle_collection.version,game_puzzle_collection.played_day,
                 game_puzzle_collection.found,game_puzzle_collection.motif,game_puzzle_collection.mate)
                IS NOT (excluded.version,excluded.played_day,excluded.found,excluded.motif,excluded.mate)",
-        params![game, ply, exercise.key(), exercise.version(),
-            played_day.map(|day| day.to_string()).unwrap_or_default(), found, motif, mate],
+        params![game, ply, exercise.key(), exercise.version(), date, found, motif, mate],
     )?;
     if changed != 0 {
+        if refresh_date {
+            refresh_study_played_day(tx, exercise.key(), played_day)?;
+        }
         tx.execute(
             "INSERT INTO game_puzzle_study_intake
              SELECT puzzle,played_day FROM game_puzzle_collection WHERE puzzle=?1
