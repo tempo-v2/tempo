@@ -1415,24 +1415,38 @@ pub(crate) fn prepare_material_audit_safety(
 /// Walk the eligible game material in one stopped snapshot.
 pub(crate) fn audit_game_material(
     db: &Connection,
+    unsafe_card: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    audit_game_material_before(db, Instant::now() + Duration::from_secs(100), unsafe_card)
+}
+
+fn audit_game_material_before(
+    db: &Connection,
+    deadline: Instant,
     mut unsafe_card: impl FnMut(&str) -> Result<()>,
 ) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(100);
-    let mut after = String::new();
-    while let Some(material) = catalog::next_retained_game_material(db, &after)? {
-        ensure!(Instant::now() < deadline, Unavailable);
-        after.clone_from(&material.card);
-        if !game_mates::is_cataloged_mate(db, &material.card)?
-            && !retained_material_is_safe(
-                &material,
-                crate::full_line_store::retained_material_line(db, &material.card)?.as_ref(),
-                deadline,
-            )?
-        {
-            unsafe_card(&material.card)?;
+    // Both callers own a stopped migration or a disposable read snapshot.
+    db.progress_handler(500, Some(move || Instant::now() >= deadline));
+    let result = (|| {
+        let mut after = String::new();
+        while let Some(material) = catalog::next_retained_game_material(db, &after)? {
+            ensure!(Instant::now() < deadline, Unavailable);
+            after.clone_from(&material.card);
+            if !game_mates::is_cataloged_mate(db, &material.card)?
+                && !retained_material_is_safe(
+                    &material,
+                    crate::full_line_store::retained_material_line(db, &material.card)?.as_ref(),
+                    deadline,
+                )?
+            {
+                unsafe_card(&material.card)?;
+            }
         }
-    }
-    Ok(())
+        ensure!(Instant::now() < deadline, Unavailable);
+        Ok(())
+    })();
+    db.progress_handler(0, None::<fn() -> bool>);
+    result
 }
 
 /// Stopped repair for grades and engine verdicts accepted by an older release.
@@ -3062,6 +3076,20 @@ mod tests {
         let committed_changes = db.total_changes();
         assert_eq!(submit(&mut db, &work, &scores, test_deadline())?, outcome);
         assert_eq!(db.total_changes(), committed_changes);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_stopped_material_audit_cannot_complete_even_without_candidates() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db = Database::init(&directory.path().join("db"))?;
+        let error = audit_game_material_before(&db, Instant::now(), |_| {
+            panic!("No retained game material")
+        }).unwrap_err();
+        assert!(error.is::<Unavailable>() || error.downcast_ref::<rusqlite::Error>().is_some_and(|sqlite| {
+            sqlite.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+        }));
+        assert_eq!(Database::version(&db)?, 95);
         Ok(())
     }
 

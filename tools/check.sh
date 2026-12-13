@@ -128,6 +128,7 @@ case "${1:-develop}" in
     check_boundary chess::mates::tests::shortest_distance_and_all_roots_are_proved
     check_boundary capture_publication::tests::capture_publication_rejects_a_favorable_engine_score_for_a_back_rank_blunder
     check_boundary capture_publication::tests::schema_95_withdraws_the_unsafe_capture_and_preserves_accepted_work
+    check_boundary capture_publication::tests::expired_stopped_material_audit_cannot_complete_even_without_candidates
     check_boundary game_pipeline::tests::mates_from_real_import_deduplicate_and_issue_every_shortest_branch
     check_boundary game_pipeline::tests::retained_single_answer_stays_pinned_when_its_game_card_becomes_mate_in_two
     check_boundary game_pipeline::tests::sealed_fork_resumes_with_its_saved_revision
