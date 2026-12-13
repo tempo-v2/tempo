@@ -383,6 +383,7 @@ fn schema_88_opening_pass_migrates_with_its_active_run_and_receipt() -> Result<(
     // The issued exercise and receipt have the predecessor wire and storage
     // shape. Remove the newer projection columns and safety ledger to exercise migration.
     let path = fixture._directory.path().join("italian-pass.sqlite3");
+    db::Database::remove_game_puzzle_fixture(&fixture.db)?;
     fixture.db.execute_batch(
         "ALTER TABLE study_order_entry DROP COLUMN opening_singleton;
          ALTER TABLE study_order_entry DROP COLUMN opening_prepared;

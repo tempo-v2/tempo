@@ -261,7 +261,7 @@ async fn imported_line_motifs_publish_and_issue_through_real_workers() -> Result
             ensure!(delivered <= 1024, "Too many offers for five positions");
             ensure!(work.ply == 0, "The learner has only one turn in each game");
             qualify(&socket, work, &next, example).await?;
-            committed = db.query_row("SELECT count(*) FROM simple_game_tactic_work WHERE outcome IS NOT NULL",
+            committed = db.query_row("SELECT count(*) FROM simple_game_tactic_work WHERE outcome IS NOT NULL AND collection_detector_revision IS NULL",
                 [], |r| r.get::<_, usize>(0))?;
         }
         ensure!(committed == new_findings + retained_findings, "Missing completed occurrence verdicts");
