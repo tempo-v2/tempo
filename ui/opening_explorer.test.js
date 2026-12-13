@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { Chess } from "chess.js";
 import { mastersResults } from "./src/opening_explorer.js";
 
@@ -17,7 +18,8 @@ test("Masters retry releases a held HTTP error body", async t => {
       start(controller) {
         controller.enqueue(new TextEncoder().encode("Unavailable"));
       },
-      cancel() {
+      async cancel() {
+        await setImmediate();
         active--;
       },
     }), { status: 503 });
