@@ -2,6 +2,7 @@
 CREATE TABLE game_puzzle_study (
     puzzle TEXT PRIMARY KEY,
     card TEXT NOT NULL UNIQUE REFERENCES cards(id),
+    publication_version TEXT NOT NULL,
     bound_puzzle TEXT NOT NULL,
     bound_version TEXT NOT NULL,
     owned INTEGER NOT NULL CHECK(owned IN (0,1)),
@@ -10,9 +11,13 @@ CREATE TABLE game_puzzle_study (
     needs_rebind INTEGER NOT NULL DEFAULT 0 CHECK(needs_rebind IN (0,1) AND needs_rebind+publication_current<=1)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX game_puzzle_study_rebind ON game_puzzle_study(puzzle) WHERE needs_rebind=1;
+CREATE INDEX game_puzzle_collection_study_day
+    ON game_puzzle_collection(puzzle,version,played_day DESC,game,ply);
 
+-- Several saved occurrences can teach the same published exercise. Catalog
+-- reconciles this coalesced marker when addressed occurrences change.
 CREATE TABLE game_puzzle_study_intake (
-    puzzle TEXT PRIMARY KEY REFERENCES game_puzzle_collection(puzzle) ON DELETE CASCADE,
+    puzzle TEXT PRIMARY KEY,
     played_day TEXT NOT NULL
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX game_puzzle_study_intake_recent
@@ -68,8 +73,9 @@ END;
 -- A superseded collection attempt cannot become a pending review of a
 -- replacement publication, even when both share a legacy Study card.
 CREATE TRIGGER invalidate_superseded_game_study_miss
-AFTER UPDATE OF card,publication_current ON game_puzzle_study
-WHEN old.publication_current=1 AND (old.card<>new.card OR new.publication_current=0) BEGIN
+AFTER UPDATE OF card,publication_version,publication_current ON game_puzzle_study
+WHEN old.publication_current=1 AND (old.card<>new.card
+    OR old.publication_version<>new.publication_version OR new.publication_current=0) BEGIN
     DELETE FROM queue_pending WHERE card_id=old.card AND immediate=1;
     DELETE FROM queue_issued WHERE card_id=old.card AND immediate=1;
 END;

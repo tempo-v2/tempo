@@ -1792,6 +1792,100 @@ mod tests {
     }
 
     #[test]
+    fn removed_game_puzzles_can_finish_tactics_without_study_effects() -> Result<()> {
+        use crate::{full_line, game_puzzles, scanner::MateFinding};
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        for (removed, solved) in [(true, true), (true, false), (false, false)] {
+            let files = tempfile::tempdir()?;
+            let mut db = db::Database::init(&files.path().join("removed-game-puzzle.sqlite3"))?;
+            let dataset = db::dataset(&db)?;
+            let now = chrono::Utc::now().timestamp();
+            let day = learning::day_at(now)?;
+            let fen = "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1";
+            let board = chess::position(fen)?;
+            let proof = chess::mates::prove(&board, Instant::now() + Duration::from_secs(2))?.unwrap();
+            let solved_move = proof.routes[0][0].clone();
+            let tx = db.transaction()?;
+            game_puzzles::publish_mate(&tx, "game", Some(day.parse()?), &MateFinding {
+                ply: 7, position: chess::position_id(&board), fen: fen.into(),
+                played: solved_move.clone(), covered: false, proof,
+            })?;
+            assert!(game_puzzles::prepare_study(&tx, &daily_store::game_puzzle_start(&day)?, &day)?);
+            let version: String = tx.query_row("SELECT version FROM game_puzzle_collection", [], |row| row.get(0))?;
+            tx.commit()?;
+
+            let finish = |db: &mut Connection, play, played, surface| {
+                review::move_full_line_at(db, full_line::Move {
+                    dataset: dataset.clone(), play, step: 0, played,
+                }, surface, now)
+            };
+            prepare(&mut db, now)?;
+            let selected = next(&mut db, now)?.unwrap();
+            let study::Activity::FullLine { puzzle: study_play, .. } = selected.activity else {
+                panic!("Study should issue the game puzzle");
+            };
+            let issued = current(&db, None, now)?.unwrap();
+            if removed {
+                let mark = intent(&db, 1, Action::Mark { activity: issued.address })?;
+                assert!(matches!(apply_at(&mut db, mark, now)?, Receipt::Marked));
+                finish(&mut db, study_play.play, Some(solved_move.clone()), review::FullLineSurface::Study)?;
+                let marked = list(&mut db, PageQuery { dataset: dataset.clone(), before: None })?;
+                let target = marked_target(&db, marked[0].id)?.unwrap();
+                let remove = intent(&db, 2, Action::RemoveTactic { target })?;
+                assert!(matches!(apply_at(&mut db, remove, now)?, Receipt::Removed));
+            } else {
+                let bury = intent(&db, 3, Action::Bury { activity: issued.address, day: day.clone() })?;
+                assert!(matches!(apply_at(&mut db, bury, now)?, Receipt::Buried { .. }));
+            }
+            assert_eq!(queue_store::permanently_held(&db, &issued.card)?, removed);
+            let learning = db::learning_snapshot(&db, &issued.card)?;
+            let tactics = game_puzzles::start(&mut db, serde_json::from_value(json!({
+                "dataset":dataset, "puzzle":study_play.puzzle, "revision":version,
+                "request":"e087dbcf-3219-4cfa-a729-000000000004", "practice":true,
+            }))?)?;
+            let settle = |db: &mut Connection| -> Result<serde_json::Value> {
+                Ok(serde_json::to_value(finish(
+                    db, tactics.play, solved.then(|| solved_move.clone()),
+                    review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card },
+                )?.view)?)
+            };
+            let receipt = settle(&mut db)?;
+            assert_eq!(receipt["result"]["rating"], if solved { "Good" } else { "Again" });
+            assert_eq!(
+                receipt["result"]["game_study"], if removed { "unavailable" } else { "review_queued" },
+                "Permanent removal must block the Study effect of a completed Tactics puzzle",
+            );
+            let writes = db.total_changes();
+            assert_eq!(settle(&mut db)?, receipt);
+            assert_eq!(db.total_changes(), writes);
+            assert_eq!(db.query_row("SELECT count(*) FROM attempts", [], |row| row.get::<_, i64>(0))?, 1);
+
+            let (grades, pending): (i64, i64) = db.query_row(
+                "SELECT (SELECT count(*) FROM game_puzzle_tactics_grade), (SELECT count(*) FROM queue_pending)",
+                [], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if removed {
+                assert!(receipt["result"]["due_day"].is_null());
+                assert_eq!((grades, pending), (0, 0));
+                assert_eq!(db::learning_snapshot(&db, &issued.card)?, learning);
+            } else {
+                assert!(receipt["result"]["due_day"].is_string());
+                assert_eq!((grades, pending), (1, 1));
+                assert_ne!(db::learning_snapshot(&db, &issued.card)?, learning);
+                assert_eq!(db.query_row(
+                    "SELECT immediate,available_after,obligation FROM queue_pending WHERE card_id=?1",
+                    [&issued.card], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+                )?, (true, queue_store::GAME_PUZZLE_MISS_PRIORITY, -tactics.play));
+            }
+            prepare(&mut db, now)?;
+            assert!(next(&mut db, now)?.is_none(), "The held puzzle is unavailable in current Study");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn removing_a_game_tactic_requires_consent_for_the_new_blind_attempt() -> Result<()> {
         let files = tempfile::tempdir()?;
         let mut db = db::Database::init(&files.path().join("remove-race.sqlite3"))?;

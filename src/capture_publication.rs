@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 #[path = "capture_answer_recheck.rs"]
 mod answer_recheck;
 mod line_qualification;
+pub(crate) mod exchange;
 pub(crate) mod simplest;
 pub(crate) use line_qualification::record as record_line;
 
@@ -502,7 +503,7 @@ pub(crate) fn prepare_submission(
     if let Some(outcome) = candidate.result {
         return Ok(Some(PreparedMaterial::Committed(outcome)));
     }
-    let shared_publication = simplest::owns_publication(db, &work.game, work.ply)?;
+    let shared_publication = catalog::material_verdict_revision(db, &work.game, work.ply)? > 0;
     if candidate.capture_answer_recheck {
         ensure!(
             followups.is_empty(),
@@ -515,11 +516,6 @@ pub(crate) fn prepare_submission(
     let Evidence::Evaluated { engine, lines, .. } = evidence else {
         return Err(InvalidEvidence(anyhow::anyhow!("No complete tactic evaluation")).into());
     };
-    if answer_recheck::reports_mate(db, &work.game, work.ply)? {
-        tactic_qualification::qualify(&board, &candidate.roots, evidence)
-            .map_err(InvalidEvidence)?;
-        return Ok(None);
-    }
     let (decision, capture_answers) = if work.kind == FindingKind::Capture {
         tactic_qualification::qualify_capture(&board, &candidate.roots, &candidate.played, evidence)
             .map_err(InvalidEvidence)?
@@ -535,7 +531,10 @@ pub(crate) fn prepare_submission(
     {
         return Ok(Some(PreparedMaterial::MateTakesPrecedence));
     }
-    if shared_publication {
+    if shared_publication
+        || (db::Database::version(db)? >= db::GAME_MATERIAL_VERDICT_SCHEMA
+            && game_mates::has_material_mate(db, &work.game, work.ply, &work.fen, &candidate.played)?)
+    {
         return Ok(None);
     }
     if work.kind == FindingKind::Capture {
@@ -907,19 +906,29 @@ pub(crate) fn publish(
         return Ok(result);
     }
     let learner_mate = prepared_learner_mate(prepared);
-    if !learner_mate && simplest::owns_publication(tx, &work.game, work.ply)? {
+    let material_authority = db::Database::version(tx)? >= db::GAME_MATERIAL_VERDICT_SCHEMA;
+    if learner_mate && material_authority {
+        game_mates::accept_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
+        crate::game_puzzles::withdraw_material(tx, &work.game, work.ply)?;
+    }
+    if !learner_mate && catalog::material_verdict_revision(tx, &work.game, work.ply)? > 0 {
         settle_replaced_material(tx, &candidate, evidence)?;
         return Ok("kept".to_owned());
     }
-    let shared_review = learner_mate && simplest::owns_review(tx, &work.game, work.ply)?;
-    if shared_review {
-        simplest::withdraw_material_review(tx, &work.game, work.ply)?;
+    if material_authority && learner_mate {
+        games::missed_tactics::withdraw_material_review(tx, &work.game, work.ply)?;
     }
+    let accepted_mate = material_authority
+        && game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
     if candidate.capture_answer_recheck {
         let Some(PreparedMaterial::CaptureAnswerRecheck(decision)) = prepared else {
             return Err(StaleWork.into());
         };
-        return answer_recheck::apply(tx, &candidate, evidence, decision, permit);
+        let result = answer_recheck::apply(tx, &candidate, evidence, decision, permit)?;
+        if material_authority && matches!(result.as_str(), "published" | "revised") {
+            crate::game_tactic_reconcile::link_accepted_study(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
+        }
+        return Ok(result);
     }
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
     let decision = tactic_qualification::qualify(&board, &candidate.roots, evidence)
@@ -932,25 +941,9 @@ pub(crate) fn publish(
     let answer = verified_move.filter(|&best| best != candidate.played);
     let claim = game_mates::material_claim(tx, &work.game, work.ply)?;
     let held = claim != game_mates::MaterialClaim::Open;
-    let opposite_reports_mate = |other| {
-        saved_opposite_mate(tx, other, &work.game, work.ply, &work.fen, &candidate.played, &board)
-    };
-    let mate_precedence = !held
-        && (learner_mate
-            || answer_recheck::reports_mate(tx, &work.game, work.ply)?
-            || line_qualification::reports_mate(tx, &candidate)?
-            || match work.kind {
-                FindingKind::Capture => {
-                    fork_reports_mate(tx, &work.game, work.ply)? || opposite_reports_mate(FindingKind::Fork)?
-                }
-                FindingKind::Fork => opposite_reports_mate(FindingKind::Capture)?,
-                FindingKind::Simple { .. } => unreachable!("separate simple tactic submission"),
-                FindingKind::Line(_) => fork_reports_mate(tx, &work.game, work.ply)?
-                    || opposite_reports_mate(FindingKind::Capture)?
-                    || opposite_reports_mate(FindingKind::Fork)?,
-            });
+    let mate_precedence = !held && (learner_mate || accepted_mate);
     if candidate.recheck {
-        if shared_review && mate_precedence && catalog::active_game_material(tx, &work.game, work.ply)? {
+        if material_authority && mate_precedence && catalog::active_game_material(tx, &work.game, work.ply)? {
             permit.require()?;
             catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
         }
@@ -968,6 +961,9 @@ pub(crate) fn publish(
             learner_mate,
             permit,
         )?;
+        if material_authority && outcome == "published" {
+            crate::game_tactic_reconcile::link_accepted_study(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
+        }
         ensure!(
             tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
             "Fork recheck exceeds its transaction row budget"
@@ -1011,7 +1007,11 @@ pub(crate) fn publish(
         if catalog::active_game_material(tx, &work.game, work.ply)? {
             permit.require()?;
         }
-        let removed = catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
+        let removed = if material_authority {
+            crate::game_tactic_publication::withdraw_material(tx, &work.game, work.ply)?
+        } else {
+            catalog::withdraw_game_material_at(tx, &work.game, work.ply)?
+        };
         ("best_outside_candidates", removed)
     } else {
         match work.kind {
@@ -1050,6 +1050,9 @@ pub(crate) fn publish(
     if matches!(outcome, "published" | "narrowed") {
         let day = games::archived_source_day(tx, &work.game)?;
         catalog::publish_game_puzzle_day(tx, &card, day)?;
+        if material_authority {
+            crate::game_tactic_reconcile::link_accepted_study(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
+        }
     }
     let encoded = serde_json::to_string(evidence)?;
     if work.kind == FindingKind::Capture {
@@ -1082,16 +1085,15 @@ pub(crate) fn publish(
                 learner_mate
             ],
         )?;
-        if !simplest::owns_review(tx, &work.game, work.ply)? {
-            if let Some(movement) = verified_move {
-                let root = candidate.forks.iter().find(|root| root.movement == movement)
-                    .context("Verified fork does not identify a detector root")?;
-                games::publish_fork_review(tx, &work.game, work.ply, root.piece, movement)?;
-            }
-            if let Some(movement) = better_capture(&board, &candidate.played, decision)? {
-                games::publish_better_capture(tx, &work.game, work.ply, movement)?;
-            }
-        }
+        let verified = verified_move.map(|movement| {
+            candidate.forks.iter().find(|root| root.movement == movement)
+                .map(|root| (root.piece, movement))
+                .context("Verified fork does not identify a detector root")
+        }).transpose()?;
+        let better = better_capture(&board, &candidate.played, decision)?;
+        games::missed_tactics::project_retained_fork_review(
+            tx, &work.game, work.ply, verified, better, outcome == "published",
+        )?;
     }
     ensure!(
         tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
@@ -1261,6 +1263,7 @@ fn finish_fork_recheck(
     Ok(outcome)
 }
 
+#[cfg(test)]
 fn fork_reports_mate(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM fork_findings WHERE game_id=?1 AND ply=?2 AND learner_mate=1)
@@ -1619,30 +1622,7 @@ fn saved_frame(db: &Connection, finding: &Candidate) -> Result<Option<Evidence>>
     Ok(serde_json::from_str(&encoded).ok())
 }
 
-fn saved_opposite_mate(
-    db: &Connection,
-    kind: FindingKind,
-    game: &str,
-    ply: usize,
-    fen: &str,
-    played: &str,
-    board: &Chess,
-) -> Result<bool> {
-    let Some(finding) = addressed_material_finding(db, kind, game, ply, fen, played, board)? else {
-        return Ok(false);
-    };
-    let Some(evidence) = saved_frame(db, &finding)? else {
-        return Ok(false);
-    };
-    let legal = chess::legal(board);
-    Ok(
-        tactic_qualification::validated_roots(board, &legal, finding.work.depth, &evidence)
-            .is_ok_and(|lines| game_mates::scored_mate(board, lines)),
-    )
-}
-
-// These are accepted mate facts from the predecessor publication owner. Read
-// only the addressed occurrence metadata and its bounded committed evidence.
+// Decode predecessor evidence only during stopped migration.
 fn retained_learner_mate(
     db: &Connection,
     game: &str,
@@ -1772,9 +1752,14 @@ fn settle_capture_material_audit(
     let Some(card) = game_mates::audit_card(tx, game, ply)? else {
         return Ok(());
     };
-    if answer_recheck::reports_mate(tx, game, ply)? {
+    if game_mates::has_material_mate(tx, game, ply, &card.fen, &card.played)? {
         settle_fork_mate_prerequisite(tx, game, ply, false)?;
         game_mates::settle_material_audit(tx, &card.card, "withdrawn")?;
+        return Ok(());
+    }
+    if catalog::material_verdict_revision(tx, game, ply)? >= crate::scanner::SHARED_MATERIAL_VERSION {
+        settle_fork_mate_prerequisite(tx, game, ply, false)?;
+        game_mates::settle_material_audit(tx, &card.card, "replaced")?;
         return Ok(());
     }
     let board = checked_position(&card.fen, &card.position, &card.played)?;
@@ -1797,16 +1782,6 @@ fn settle_capture_material_audit(
     };
     let capture = saved(capture_finding.as_ref())?;
     let fork = saved(fork_finding.as_ref())?;
-    if fork_reports_mate(tx, game, ply)?
-        || [&capture, &fork]
-            .into_iter()
-            .flatten()
-            .any(|(evidence, _)| scores_report_mate(&board, evidence))
-    {
-        settle_fork_mate_prerequisite(tx, game, ply, false)?;
-        game_mates::settle_material_audit(tx, &card.card, "withdrawn")?;
-        return Ok(());
-    }
     let observed_capture = observed_capture.filter(|observed| {
         let candidate = observed.finding;
         candidate.ply == ply
@@ -1909,6 +1884,13 @@ fn settle_capture_material_audit(
         catalog::release_retained_game_tactic(tx, &card.card)?;
         let day = games::archived_source_day(tx, game)?;
         catalog::publish_game_puzzle_day(tx, &card.card, day)?;
+    }
+    if settled && db::Database::version(tx)? >= db::GAME_MATERIAL_VERDICT_SCHEMA {
+        if outcome == "withdrawn" {
+            crate::game_tactic_publication::withdraw_material(tx, game, ply)?;
+        } else {
+            crate::game_tactic_reconcile::link_accepted_study(tx, game, ply, &card.fen, &card.played)?;
+        }
     }
     Ok(())
 }
@@ -2132,8 +2114,7 @@ mod tests {
         let (qualification, _) = include_str!("capture_publication.rs")
             .split_once("#[cfg(test)]\nmod tests")
             .expect("qualification source ends before the tests");
-        assert!(qualification.contains("games::publish_better_capture("));
-        assert!(qualification.contains("games::publish_fork_review("));
+        assert!(qualification.contains("games::missed_tactics::project_retained_fork_review("));
         assert!(
             !qualification.contains("game_better_captures") && !qualification.contains("game_fork_review"),
             "qualification must use the Games replay intake"
@@ -2190,11 +2171,8 @@ mod tests {
 
         let directory = tempfile::tempdir_in("/tmp")?;
         let path = directory.path().join("db");
-        let predecessor = Database::predecessor(&path, 91)?;
-        existing(&predecessor, Some(FEN))?;
-        drop(predecessor);
-        Database::migrate_games(&path)?;
         let mut db = Database::init(&path)?;
+        existing(&db, Some(FEN))?;
 
         let fen = "4k3/2q5/1B2n3/7r/6N1/8/8/4R1K1 w - - 0 1";
         let pgn = format!(
@@ -2212,6 +2190,7 @@ mod tests {
             1,
             &game,
             &crate::scanner::SimpleFinding {
+                exchange: None,
                 ply: 0,
                 position: chess::position_id(&board),
                 fen: fen.into(),
@@ -4532,16 +4511,19 @@ mod tests {
         assert_eq!(old_feedback["best_score"]["white"], -300);
 
         let new_attempt = issue(&db)?;
-        assert!(crate::full_line_store::for_review(&db, new_attempt)?.is_none());
-        let new_answer = review::answer(
+        let new_play = crate::full_line_store::for_review(&db, new_attempt)?
+            .context("Converted capture uses its published exercise")?;
+        let new_answer = review::move_full_line(
             &mut db,
-            AnswerIntentV1 {
+            crate::full_line::Move {
                 dataset: dataset.clone(),
-                attempt: new_attempt,
-                action: AnswerAction::Play(played.into()),
+                play: new_play,
+                step: 0,
+                played: Some(played.into()),
             },
+            review::FullLineSurface::Study,
         )?;
-        assert_eq!(serde_json::to_value(new_answer)?["rating"], "Again");
+        assert_eq!(new_answer.view.result.unwrap().rating.label(), "Again");
         let new_feedback: Value =
             serde_json::from_slice(&comparison.execute((dataset, new_attempt)).await?)?;
         assert_eq!(
@@ -5039,21 +5021,26 @@ mod tests {
                 now,
             )?
             .unwrap();
-            assert!(matches!(
-                view.activity,
-                crate::study::Activity::SingleAnswer { result: None, .. }
-            ));
-            assert!(study_store::settled_tactic_root(&db, view.attempt)?.is_none());
-            let answer = || AnswerIntentV1 {
-                attempt: view.attempt,
-                dataset: view.dataset.clone(),
-                action: AnswerAction::Play(movement.into()),
+            let crate::study::Activity::FullLine { puzzle, .. } = view.activity else {
+                anyhow::bail!("Newly issued game exercise should use the published branches");
             };
-            let accepted = serde_json::to_value(review::answer(&mut db, answer())?)?;
-            assert_eq!(accepted["rating"], rating);
-            assert_eq!(accepted["answers"], json!([best, alternate]));
+            assert!(puzzle.result.is_none() && puzzle.solution.is_none());
+            assert!(study_store::settled_tactic_root(&db, view.attempt)?.is_none());
+            let exercise = crate::full_line_store::game_exercise_for_card(
+                &db, &study_store::test_attempt_card(&db, view.attempt)?,
+            )?.context("Shared published exercise")?;
+            let answers = exercise.branches().iter().map(|branch| branch.moves[0].as_str()).collect::<Vec<_>>();
+            assert_eq!(answers, [best, alternate]);
+            let answer = || crate::full_line::Move {
+                play: puzzle.play,
+                dataset: view.dataset.clone(),
+                step: 0,
+                played: Some(movement.into()),
+            };
+            let accepted = serde_json::to_value(review::move_full_line(&mut db, answer(), review::FullLineSurface::Study)?)?;
+            assert_eq!(accepted["result"]["rating"], rating);
             let display = if rating == "Good" { movement } else { best };
-            assert_eq!(accepted["display_move"], display);
+            assert_eq!(accepted["solution"]["moves"][0], display);
             let miss = study_store::settled_tactic_root(&db, view.attempt)?;
             if rating == "Again" {
                 let miss = miss.unwrap();
@@ -5073,7 +5060,7 @@ mod tests {
             }
             let writes = db.total_changes();
             assert_eq!(
-                serde_json::to_value(review::answer(&mut db, answer())?)?,
+                serde_json::to_value(review::move_full_line(&mut db, answer(), review::FullLineSurface::Study)?)?,
                 accepted
             );
             assert_eq!(db.total_changes(), writes);
@@ -5221,4 +5208,69 @@ mod tests {
         assert_eq!(status(&db)?["removed"], 1);
         Ok(())
     }
+}
+
+/// Import accepted destination authority and mate facts without replaying a worker.
+pub(crate) fn migrate_material_verdicts(tx: &Transaction<'_>, deadline: Instant) -> Result<()> {
+    tx.execute_batch(include_str!("material_verdicts.sql"))?;
+    tx.execute_batch(
+        "INSERT INTO game_material_review_verdicts
+             SELECT game_id,ply,max(revision) FROM simple_game_tactic_work
+             WHERE collection_detector_revision IS NULL AND review_saved=1 GROUP BY game_id,ply;
+         INSERT INTO catalog_game_material_verdicts
+             SELECT game_id,ply,max(revision) FROM simple_game_tactic_work
+             WHERE collection_detector_revision IS NULL AND outcome IS NOT NULL GROUP BY game_id,ply;",
+    )?;
+    let mut statement = tx.prepare(
+        r#"SELECT m.game_id,m.ply,coalesce(m.fen,a.fen),m.played_move
+         FROM capture_qualification q JOIN missed_captures m USING(game_id,ply,detector_version)
+         LEFT JOIN archived_capture_positions a USING(game_id,ply,detector_version)
+         LEFT JOIN capture_answer_recheck r USING(game_id,ply)
+         WHERE q.outcome IS NOT NULL AND coalesce(m.fen,a.fen) IS NOT NULL
+           AND (r.outcome='mate_precedence' OR instr(q.evidence,'"mate"')>0)
+         UNION
+         SELECT f.game_id,f.ply,f.fen,f.played_move FROM fork_findings f
+         LEFT JOIN fork_payoff_recheck r USING(game_id,ply)
+         WHERE f.outcome IS NOT NULL AND
+           (f.learner_mate=1 OR r.learner_mate=1 OR instr(f.evidence,'"mate"')>0)
+         UNION
+         SELECT game_id,ply,fen,played_move FROM line_tactic_findings WHERE learner_mate=1"#,
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        ensure!(Instant::now() < deadline, "Material verdict migration expired");
+        let game: String = row.get(0)?;
+        let ply: usize = row.get(1)?;
+        let fen: String = row.get(2)?;
+        let played: String = row.get(3)?;
+        let board = chess::position(&fen)?;
+        if retained_learner_mate(tx, &game, ply, &fen, &played, &board)? {
+            game_mates::accept_material_mate(tx, &game, ply, &fen, &played)?;
+        }
+    }
+    let mut statement = tx.prepare(
+        r#"SELECT game_id,ply,fen,played,engine,scores FROM simple_game_tactic_work
+           WHERE review_saved=1 AND engine IS NOT NULL AND instr(scores,'"mate"')>0"#,
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        ensure!(Instant::now() < deadline, "Material verdict migration expired");
+        let game: String = row.get(0)?;
+        let ply: usize = row.get(1)?;
+        let fen: String = row.get(2)?;
+        let played: String = row.get(3)?;
+        let board = chess::position(&fen)?;
+        let frame = Evidence::Evaluated {
+            depth: FORK_COMPARISON_DEPTH,
+            engine: row.get(4)?,
+            lines: serde_json::from_str(&row.get::<_, String>(5)?)?,
+        };
+        if tactic_qualification::validated_roots(
+            &board, &chess::legal(&board), FORK_COMPARISON_DEPTH, &frame,
+        ).is_ok_and(|lines| game_mates::scored_mate(&board, lines)) {
+            game_mates::accept_material_mate(tx, &game, ply, &fen, &played)?;
+        }
+    }
+    ensure!(Instant::now() < deadline, "Material verdict migration expired");
+    Ok(())
 }

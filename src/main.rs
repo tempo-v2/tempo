@@ -52,6 +52,8 @@ mod opening_study_branches;
 mod study_marks;
 use opening_study as opening_session;
 mod game_tactic_feedback;
+mod game_tactic_publication;
+mod game_tactic_reconcile;
 #[cfg(test)]
 mod game_tactic_integration;
 mod move_glyph_batch;
@@ -1139,6 +1141,14 @@ async fn read_tactic_feedback(
     Query(query): Query<db::interactive::tactic_feedback::Request>,
 ) -> ViewResult {
     api.read(query.dataset, attempt).await
+}
+
+async fn read_tactic_demonstration(
+    State(api): State<application::ReadTacticDemonstration>,
+    UrlPath(play): UrlPath<i64>,
+    Query(query): Query<db::interactive::tactic_feedback::Request>,
+) -> ViewResult {
+    api.read(query.dataset, play).await
 }
 
 async fn read_move_glyphs(
@@ -2311,6 +2321,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/tactics/game-puzzles/archive", get(game_puzzle_archive).post(game_puzzle_archive_control))
         .route("/api/tactics/plays", get(pack_pending).post(pack_start))
         .route("/api/tactics/plays/{play}", get(pack_resume))
+        .route("/api/tactics/demonstrations/{play}", get(read_tactic_demonstration))
         .route("/api/tactics/plays/move", post(pack_move))
         .route("/api/study/puzzle-move", post(study_puzzle_move))
         .route("/api/study", get(current))

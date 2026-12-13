@@ -98,6 +98,7 @@ pub enum Reader {
     StudyCardNotes,
     OpeningRemovalPreview,
     TacticFeedback,
+    TacticDemonstration,
     TacticForEdit,
     TacticTitle,
     MoveGlyphs,

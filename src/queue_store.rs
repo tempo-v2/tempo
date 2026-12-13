@@ -169,17 +169,20 @@ pub fn can_repeat(db: &Connection, card: &str) -> Result<bool> {
     crate::catalog::study_available(db, card)
 }
 
+/// The addressed card was removed from Study through a permanent hold.
+pub(crate) fn permanently_held(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM study_card_holds WHERE card=?1 AND until_day IS NULL)",
+        [card],
+        |row| row.get(0),
+    )?)
+}
+
 /// Save only this failed target. In particular, accepting Again never draws,
 /// charges, or reserves other targets to fill a speculative repeat deck.
 /// The saved draw counts subsequent real target selections, not context moves.
 pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Result<RepeatOutcome> {
-    if !can_repeat(db, card)?
-        || db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM study_card_holds WHERE card=?1 AND until_day IS NULL)",
-            [card],
-            |row| row.get::<_, bool>(0),
-        )?
-    {
+    if !can_repeat(db, card)? || permanently_held(db, card)? {
         return Ok(RepeatOutcome::None);
     }
     if let Some(obligation) = db
@@ -221,13 +224,7 @@ impl GamePuzzleMiss {
 pub(crate) fn admit_game_puzzle_miss(
     db: &Connection, card: &str, miss: GamePuzzleMiss, now: i64,
 ) -> Result<bool> {
-    if !can_repeat(db, card)?
-        || db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM study_card_holds WHERE card=?1 AND until_day IS NULL)",
-            [card],
-            |row| row.get::<_, bool>(0),
-        )?
-    {
+    if !can_repeat(db, card)? || permanently_held(db, card)? {
         return Ok(false);
     }
     seed_card(db, card, true)?;

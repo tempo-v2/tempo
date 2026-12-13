@@ -6,7 +6,8 @@ proved tactic use the same replay controls. Scan archive submits an explicit
 background scan of older games. The revision-aware progress read distinguishes an
 older scan, current candidate scanning, a finished candidate scan and a failed
 scan. Qualification pending covers all unfinished Games verdicts in the active
-dataset. A failure of the progress read leaves confirmed results usable.
+dataset. Game Puzzles identifies an earlier detector after its retained work
+settles. A failed progress read leaves confirmed results usable.
 
 ## Qualification
 
@@ -50,13 +51,26 @@ is no miss. Among proved moves within 30 CP, a safe immediate capture wins.
 Other motifs rank by the longest shortest conversion among legal defenses,
 then engine score and canonical move order. The optional teaching continuation
 may require separate fork payoff evidence. Accepted follow-up scores are saved
-before paced publication so a deferred Study offer does not rerun the engine. Games receives the accepted finding
-before that work or Queue pacing can affect Study publication.
+before publication so exact retries reuse the same receipts.
 
-Study uses the existing unique-root rule and the same-piece decisive capture
-exception. One occurrence owns one material lesson version. Publication
-preserves prior issued versions, receipts and Learning, and uses the existing
-90-day eligibility window. Games browsing reads only dataset identity,
+Games review commits the addressed finding once the root comparison and
+its legal demonstration are complete. Later learner choices and fork payoff
+searches belong to the Study phase and can retry independently. When the
+Games result cannot support a Study exercise, the empty Catalog verdict
+settles in its own retryable turn. A paced publication turn binds the
+accepted exercise to Study and Game Puzzles, then offers the exact practice
+link to the existing Games finding. An unavailable or divergent Games replay
+leaves the exercise available. An occurrence is Found if the played move is
+an accepted root. Misses appear in Games → Missed tactics with replay and a
+practice link when a matching exercise is available. Both Found and Missed
+enter the existing 90-day Study eligibility policy, with the usual holds
+and daily allowance exemption.
+Collection practice uses the same branches and remains ungraded. Publication
+preserves issued versions, receipts and Learning. Linking a retained recipe
+preserves its typed theme and comparison without recording a new qualification
+verdict. Publication writes the addressed
+eligibility projection without waiting for a prepared order.
+Games browsing reads only dataset identity,
 addressed archive headers and saved display facts. It admits one physical read
 with the usual optional-read deadline and steps budget, with 25 findings per page.
 The list reloads only while mounted and visible, and closes obsolete requests
@@ -89,6 +103,16 @@ Revision 1 applies mismatch facts. Revision 2 also updates Drill prefix
 counts and records the original report version. The displayed comparison is
 current while both the comparator and authored basis match.
 
+The Games review and Catalog each accept a verdict revision for the exact game
+and ply in the same transaction as its effects. An accepted empty verdict
+reserves the same authority as a published finding. Retained submissions read
+those destination-owned facts. They can settle their original receipt without
+changing a destination that already accepted the shared verdict. An accepted mate
+at the exact game, ply, FEN and played move takes precedence, including when it
+arrives after an ordinary material verdict. The stopped schema 98 migration
+imports the accepted authority and mate facts from predecessor rows. It leaves
+the Runner work, score cursors, and receipts in place.
+
 Retained material jobs keep their original depth-10 qualification, comparison
 frames and exact receipts. When a retained job changes published content or
 availability, it still uses the existing Queue offer interval. A retained
@@ -113,6 +137,33 @@ Queue deferral waits 250 ms, an ambiguous reply waits two seconds, and an
 empty lane polls again after five seconds. Drain finishes when both lanes
 have reported idle within that poll interval and any unresolved submissions
 have settled.
+
+The shared material detector's revision 2 includes Winning exchange. Its
+12-ply, 10,000-node Chess search evaluates legal captures on one square.
+Root scoring uses the archived reversible prefix. The worker saves legal
+principal variations and checks the strongest off-square defense before
+accepting a positive material ledger. Each saved probe advances an addressed
+checkpoint. A generation mismatch clears both the ranking and continuation
+evidence. A game occurrence can spend at most 24 off-square searches and
+64 later-learner root searches in one generation. A second generation is
+permitted once after an engine change.
+
+Games can show a proved exchange with a gain of at least one material point
+when that capture is within 30 centipawns of best and the played move falls
+more than 30 centipawns below best. When a candidate fails its continuation
+check, Games can still accept another qualifying capture. Study
+enrollment additionally requires independent proof of a gain on the same
+square for every root within 30 centipawns of best. The graded route includes
+later captures only when the complete legal-root frame fits the published branch.
+Post-answer feedback can replay up to 12 validated plies, including a final
+opponent reply. Games waits for its own exchange proof to complete.
+
+Schema 98 reconciles saved exercise versions in indexed batches of 32
+occurrences. Each committed batch preserves its cursor, and serving waits
+for the stopped reconciliation to finish. A previously issued version
+remains addressable. Retained review rows without a shared lesson remain
+in the review archive. New imports and explicit archive scans use the shared
+revision. Accepted older scan jobs retain their inputs and checkpoints.
 
 ## Pins, skewers and discoveries
 
@@ -310,6 +361,56 @@ and archive reads are independent of this view. The panel refreshes while
 visible and discards stale responses. Repertoire feedback and Add line are
 unavailable while the alternate board branch is displayed.
 
+
+## Browse verified game puzzles
+
+In Tactics → From your games → Puzzles, Catalog owns the collection query.
+Outcome describes whether the original move matched any published answer.
+Theme is the published motif. First-move piece is Chess's role for the first
+move of the canonical published solution, including pawn for a promotion.
+An alternate valid answer may start with a different piece. The collection
+filters combine by intersection across the entire collection. Date bounds are
+inclusive local calendar dates as saved on the source game. An undated game
+appears only when no date bounds are set. These filters belong to the current
+view and work independently of Scheduled Study.
+
+Catalog records the first-move piece and authoritative theme with the
+occurrence and exact version during its existing atomic publication. Chess
+defines the accepted motif vocabulary. A reused, qualified full-line recipe
+without theme evidence remains playable as Unclassified. Display titles have
+no bearing on filter membership or publication.
+
+Schema 97 writes the new piece and verified motif projections and preserves
+the original legacy labels, practice identities and immutable versions. The
+stopped migration walks at most 128 occurrence addresses in memory at a time.
+It reads only their exact published versions. The published mate family uses
+the canonical route length. Material recovery uses a Chess proof matching
+the canonical route, with up to 10 ms per material puzzle and 20 seconds
+total for the optional proofs. Missing, ambiguous and timed-out proofs yield
+Unclassified. An unreadable published root rolls back the migration. The
+schema change requires no Games archive rescan, provider, engine, or Study
+reads.
+
+`GET /api/tactics/game-puzzles` checks the dataset and accepts optional
+`filter` (found or missed), `motif` (exact value), `piece` (chess role),
+`from`, `through`, and the opaque `after` cursor. It seeks by the selected
+equality prefix and date range, returns at most 25 rows with one additional
+row read to determine continuation, and uses at most 32 distinct motif
+seeks for the collection-wide theme choices. Each page is one fresh SQLite
+snapshot. An empty match returns an empty page. The existing interactive
+lane admits one physical read plus one queued delivery per query class and
+enforces a 250 ms deadline, 2 million SQL steps and 2 MiB JSON. The read uses
+only dataset identity and the Catalog projection, with zero writes and no
+access to routes, Games archives, detector state, Study or Queue. Rows never
+include solution moves.
+
+The browser keys result delivery by dataset, filters and cursor. Changing
+a filter returns to page one and cancels obsolete reads. The visible first
+page refreshes every five seconds. Later pages load on navigation and retry. Hide themes and pieces removes those two filters and conceals
+their hints. Outcome and date continue to apply. Practice continuation
+uses the displayed filtered order and its cursor. Practice start retains
+its exact puzzle, edition and request identity, and existing play recovery
+continues independently of browsing and archive status.
 
 ## Due puzzles
 

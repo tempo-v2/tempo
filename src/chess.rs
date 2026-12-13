@@ -1,3 +1,5 @@
+pub(crate) mod exchanges;
+
 pub mod forks;
 pub(crate) mod line_tactics;
 pub(crate) mod mates;
@@ -22,6 +24,92 @@ const MODE: CastlingMode = CastlingMode::Standard;
 pub struct Route {
     pub fen: String,
     pub moves: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PuzzleTheme {
+    MateInOne,
+    MateInTwo,
+    HangingPiece,
+    WinningExchange,
+    Fork(forks::ForkPiece),
+    Line(line_tactics::Kind),
+    Unclassified,
+}
+
+impl PuzzleTheme {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::MateInOne => "Mate in 1",
+            Self::MateInTwo => "Mate in 2",
+            Self::HangingPiece => "Hanging piece",
+            Self::WinningExchange => "Winning exchange",
+            Self::Fork(piece) => piece.label(),
+            Self::Line(kind) => kind.label(),
+            Self::Unclassified => "Unclassified",
+        }
+    }
+}
+
+/// Recover a theme only when the exact canonical route exhibits that motif.
+pub(crate) fn recover_material_theme(
+    board: &Chess,
+    movement: Move,
+    moves: &[String],
+    deadline: Instant,
+) -> Result<PuzzleTheme> {
+    use line_tactics::{Kind, Root};
+
+    let mut theme = None;
+    for kind in [
+        Kind::Skewer,
+        Kind::Pin,
+        Kind::DiscoveredCheck,
+        Kind::DiscoveredAttack,
+    ] {
+        let root = Root {
+            movement: moves[0].clone(),
+            kind,
+        };
+        if line_tactics::prove(board, &root, deadline)?
+            .is_some_and(|proof| proof.payoff.movements == moves)
+            && theme.replace(PuzzleTheme::Line(kind)).is_some()
+        {
+            return Ok(PuzzleTheme::Unclassified);
+        }
+    }
+
+    if matches!(moves.len(), 3 | 5)
+        && let Some(fork) = forks::root_for_move(board, movement, deadline)?
+        && let Some(draft) = forks::payoff(board, &fork, deadline)?
+        && draft.movements[..2] == moves[..2]
+        && let Some(proof) = forks::scored_capture(board, &moves[..2], &moves[2], deadline)?
+        && (proof.movements == moves
+            || (moves.len() == 5
+                && proof.movements.len() == 5
+                && proof.movements[..4] == moves[..4]
+                && proof.endings.contains(&moves[4])))
+    {
+        return Ok(if theme.is_some() {
+            PuzzleTheme::Unclassified
+        } else {
+            PuzzleTheme::Fork(fork.piece)
+        });
+    }
+    if let Some(theme) = theme {
+        return Ok(theme);
+    }
+
+    Ok(
+        if moves.len() == 1
+            && clean_piece_capture(board, movement)
+            && !board.clone().play(movement)?.is_game_over()
+        {
+            PuzzleTheme::HangingPiece
+        } else {
+            PuzzleTheme::Unclassified
+        },
+    )
 }
 
 /// The exact position and moves already disclosed by the decision owner.

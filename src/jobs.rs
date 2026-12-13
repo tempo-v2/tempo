@@ -1297,8 +1297,11 @@ mod tests {
             })?;
             assert_eq!(next.id, fresh);
             run(&read, &writer, &feed, &staging, &next, deadline(), &mut pacing)?;
-            let expected = [("compare_all", 2), ("mate_all", 1), ("simple_tactics_all", 1)].into_iter()
-                .map(|(operation, version)| (operation.to_owned(), version)).collect::<Vec<_>>();
+            let expected = [
+                ("compare_all", Detector::Repertoire.current_version()),
+                ("mate_all", Detector::Mate.current_version()),
+                ("simple_tactics_all", Detector::Simple.current_version()),
+            ].into_iter().map(|(operation, version)| (operation.to_owned(), version)).collect::<Vec<_>>();
             assert_eq!(lanes(fresh)?, expected);
             Ok(())
         })();
@@ -1721,15 +1724,19 @@ mod tests {
             };
             Ok(id)
         };
-        let predecessor = Database::predecessor(&path, crate::db::GAME_PUZZLE_COLLECTION_SCHEMA - 1)?;
+        let mut predecessor = Database::predecessor(&path, crate::db::GAME_PUZZLE_COLLECTION_SCHEMA)?;
         let first_game = admit_game(&predecessor, "Qg7#")?;
         let cutoff = games::archive_end(&predecessor)?;
+        predecessor.execute("UPDATE game_puzzle_archive SET through_ordinal=?1 WHERE singleton=1", [cutoff])?;
+        let recent_game = admit_game(&predecessor, "Qe8#")?;
+        let recent_ordinal = games::archive_end(&predecessor)?;
+        assert!(recent_ordinal > cutoff);
+        let tx = predecessor.transaction()?;
+        job_store::advance_puzzle_intake(&tx)?;
+        tx.commit()?;
         drop(predecessor);
         Database::migrate_games(&path)?;
         let db = Database::open(&path)?;
-        let recent_game = admit_game(&db, "Qe8#")?;
-        let recent_ordinal = games::archive_end(&db)?;
-        assert!(recent_ordinal > cutoff);
 
         let denied = Arc::new(AtomicUsize::new(0));
         let denied_turns = Arc::clone(&denied);
@@ -1784,24 +1791,34 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_mate_checkpoint_commits_when_collection_is_unavailable() -> Result<()> {
+    fn ordinary_mate_checkpoint_commits_when_optional_collection_control_is_unavailable() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut db = crate::Database::init(&dir.path().join("ordinary-mate.sqlite3"))?;
         let batch = sealed_maintenance_batch(&mut db)?;
-        db.execute_batch(
-            "CREATE TEMP TRIGGER deny_collection_publication BEFORE INSERT ON game_puzzle_collection
-             BEGIN SELECT RAISE(ABORT,'collection is independently unavailable'); END;"
+        let Observation::Mate(finding) = &batch.findings[0] else { panic!("mate fixture") };
+        let tx = db.transaction()?;
+        crate::games::publish_fork_review(
+            &tx, &batch.game, finding.ply, crate::chess::forks::ForkPiece::Knight, &finding.played,
         )?;
+        crate::games::publish_better_capture(&tx, &batch.game, finding.ply, &finding.played)?;
+        tx.commit()?;
         assert_eq!(job_store::claim(&mut db, None, true, true)?.unwrap().id, batch.job);
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { table_name: "game_puzzle_archive", .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
         game_pipeline::apply_detector(&mut db, &batch)?;
         assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings", [], |r| r.get::<_, i64>(0))?, 1);
-        assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_collection", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_collection", [], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_fork_review", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_better_captures", [], |r| r.get::<_, i64>(0))?, 0);
         assert_eq!(db.query_row("SELECT status FROM jobs WHERE id=?1", [batch.job], |r| r.get::<_, String>(0))?, "queued");
         Ok(())
     }
 
     #[test]
-    fn collection_mate_seal_and_apply_need_no_material_audit_or_study() -> Result<()> {
+    fn collection_mate_seal_and_shared_apply_need_no_material_audit_or_learning() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("collection-mate.sqlite3");
@@ -1815,18 +1832,33 @@ mod tests {
             ))?),
         )?;
         let mut guarded = crate::Database::open(&path)?;
+        // SQLite prepares child-key checks when inserting a card. Keep those
+        // constraints live while denying every policy read of the Study tables.
+        guarded.execute_batch(
+            "ALTER TABLE attempts RENAME TO constraint_attempts;
+             ALTER TABLE learning RENAME TO constraint_learning;
+             CREATE VIEW attempts AS SELECT * FROM constraint_attempts;
+             CREATE VIEW learning AS SELECT * FROM constraint_learning;",
+        )?;
         guarded.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read { table_name: "game_mate_audit" | "tactics" | "cards" |
-                "learning" | "attempts" | "prepared_queue", .. } => Authorization::Deny,
+            AuthAction::Read { table_name: "constraint_attempts" | "constraint_learning", column_name: "card_id" }
+                if context.accessor.is_none() => Authorization::Allow,
+            AuthAction::Read { table_name: "game_mate_audit" | "learning" | "attempts"
+                | "constraint_attempts" | "constraint_learning", .. }
+            | AuthAction::Insert { table_name: "constraint_attempts" | "constraint_learning" }
+            | AuthAction::Update { table_name: "constraint_attempts" | "constraint_learning", .. }
+            | AuthAction::Delete { table_name: "constraint_attempts" | "constraint_learning" } => Authorization::Deny,
             _ => Authorization::Allow,
         }));
+        assert!(guarded.prepare("SELECT card_id FROM attempts").is_err());
+        assert!(guarded.prepare("SELECT card_id FROM learning").is_err());
         let deadline = Instant::now() + GAME_TURN;
         assert!(game_pipeline::prepare_tactics(&guarded, &initial.game, Detector::Mate,
             initial.version, deadline).is_err(), "The ordinary producer would read retained audit state");
         let bytes = game_pipeline::prepare_collection_tactics(&guarded, &initial.game, Detector::Mate,
-            initial.version, deadline)?;
+            initial.version, deadline).context("prepare retained mate collection")?;
         assert!(!bytes.is_empty());
-        let job = job_store::claim(&mut guarded, None, true, true)?.unwrap();
+        let job = job_store::claim(&mut guarded, None, true, true).context("claim retained mate collection")?.unwrap();
         assert_eq!(job.id, initial.job);
         let batch = game_pipeline::DetectorBatch {
             findings: serde_json::Deserializer::from_slice(&bytes).into_iter()
@@ -1835,11 +1867,11 @@ mod tests {
             ..initial
         };
         let tx = guarded.transaction()?;
-        game_pipeline::apply_detector_in(&tx, &batch, &game_pipeline::MaterialAudits::new())?;
+        game_pipeline::apply_detector_in(&tx, &batch, &game_pipeline::MaterialAudits::new()).context("apply retained mate collection")?;
         tx.commit()?;
         assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_collection", [], |row| row.get::<_, i64>(0))?, 1);
-        assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings", [], |row| row.get::<_, i64>(0))?, 0);
-        assert_eq!(db.query_row("SELECT count(*) FROM tactics", [], |row| row.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings", [], |row| row.get::<_, i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM tactics", [], |row| row.get::<_, i64>(0))?, 1);
         assert_eq!(db.query_row("SELECT cursor FROM jobs WHERE id=?1", [job.id], |row| row.get::<_, String>(0))?, "new checkpoint");
         Ok(())
     }
@@ -2002,7 +2034,18 @@ mod tests {
         // Recreate the earlier schema-94 candidate that had staged the job.
         Database::remove_game_puzzle_fixture(&db)?;
         db.execute_batch(
-            "DROP TABLE game_material_mate_withdrawals;
+            "ALTER TABLE simple_game_tactic_work DROP COLUMN exchange_variations;
+             ALTER TABLE simple_game_tactic_work DROP COLUMN exchange_step;
+             ALTER TABLE simple_game_tactic_work DROP COLUMN exchange_progress;
+             DROP TABLE game_review_exercise;
+             DROP TABLE game_tactic_demonstrations;
+             DROP TABLE game_tactic_reconciliation;
+             DROP TABLE archived_review_only_game_tactics;
+             DROP TABLE archived_game_puzzle_membership;
+             DROP TABLE game_material_mate_facts;
+             DROP TABLE catalog_game_material_verdicts;
+             DROP TABLE game_material_review_verdicts;
+             DROP TABLE game_material_mate_withdrawals;
              DROP TABLE mate_review_recovery_pending;
              PRAGMA user_version=94;",
         )?;

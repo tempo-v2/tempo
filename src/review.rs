@@ -160,6 +160,10 @@ fn settle_game_puzzle(
         outcome.game_study = Some(GamePuzzleStudyEffect::Unavailable);
         return Ok(());
     };
+    if queue_store::permanently_held(tx, &card)? {
+        outcome.game_study = Some(GamePuzzleStudyEffect::Unavailable);
+        return Ok(());
+    }
     let day = learning::day_at(now)?;
     let first_grade = crate::game_puzzles::record_tactics_grade(tx, &issued.puzzle, &day, play)?;
     let missed = matches!(rating, Rating::Again);

@@ -1,14 +1,13 @@
 //! Finite policy recheck of committed missed-capture findings.
 use super::{
     Candidate, Evidence, GameTacticQualification, InvalidEvidence, PreparedMaterial, PublicationPermit, catalog,
-    checked_position, chess, fork_reports_mate, game_mates, games, params,
-    publish_capture_feedback, saved_opposite_mate, scores_report_mate, supersede_fork_recheck,
+    checked_position, chess, game_mates, games, params,
+    publish_capture_feedback, scores_report_mate, supersede_fork_recheck,
     tactic_qualification,
 };
 use crate::{
     db::{CAPTURE_ANSWER_SCHEMA, Database},
     queue_store,
-    tactic_worker_protocol::FindingKind,
     writer::Unavailable,
 };
 use anyhow::{Result, ensure};
@@ -33,7 +32,8 @@ pub(super) fn state(db: &Connection, game: &str, ply: usize) -> Result<Option<Op
         .optional()?)
 }
 
-pub(super) fn reports_mate(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+#[cfg(test)]
+fn reports_mate(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     if !available(db)? {
         return Ok(false);
     }
@@ -136,19 +136,7 @@ pub(super) fn apply(
                     return Err(super::PendingMateAudit.into());
                 }
                 game_mates::MaterialClaim::Open => {
-                    let board =
-                        checked_position(&work.fen, &candidate.position, &candidate.played)?;
-                    if fork_reports_mate(tx, &work.game, work.ply)?
-                        || saved_opposite_mate(
-                            tx,
-                            FindingKind::Fork,
-                            &work.game,
-                            work.ply,
-                            &work.fen,
-                            &candidate.played,
-                            &board,
-                        )?
-                    {
+                    if game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)? {
                         "kept"
                     } else {
                         apply_qualified(tx, candidate, evidence, answers, permit)?
@@ -296,6 +284,7 @@ pub(super) fn status(db: &Connection) -> Result<Option<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tactic_worker_protocol::FindingKind;
     use crate::{
         capture_publication::{self, submit_with_permit, worker_retained_offer},
         catalog::TacticInput,

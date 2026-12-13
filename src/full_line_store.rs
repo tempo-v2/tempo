@@ -5,7 +5,7 @@ use crate::{
     full_line::{Branch, InitialCard, Move, MoveReply, PublishedExercise, Step, Surface},
     study::{Conflict, FullLineOutcome, FullLineView},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::Position;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -279,6 +279,13 @@ pub(crate) fn card_binding_matches(db: &Connection, card: &str, puzzle: &str, ve
     )?)
 }
 
+pub(crate) fn game_study_card(db: &Connection, puzzle: &str) -> Result<Option<(String, String)>> {
+    Ok(db.query_row(
+        "SELECT card,version FROM lichess_cards WHERE puzzle=?1",
+        [puzzle], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?)
+}
+
 pub fn issue_review(db: &Connection, card: &str, review: i64) -> Result<()> {
     db.execute("INSERT INTO lichess_plays(puzzle,version,mode,review) SELECT puzzle,version,'study',?2 FROM lichess_cards WHERE card=?1",
         params![card,review])?;
@@ -478,6 +485,18 @@ fn save_start(
         params![request, puzzle, practice, id, revision],
     )?;
     view(db, id)
+}
+
+/// Read only the addressed canonical route of one game puzzle for stopped backfill.
+pub(crate) fn published_game_puzzle_route(
+    tx: &Transaction<'_>, puzzle: &str, version: &str,
+) -> Result<Route> {
+    let (fen, moves): (String, String) = tx.query_row(
+        "SELECT fen,moves FROM lichess_versions WHERE puzzle=?1 AND version=?2",
+        params![puzzle, version],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(Route { fen, moves: serde_json::from_str(&moves)? })
 }
 
 /// Publish once inside the catalog import transaction. Issued rows retain this version.
@@ -925,4 +944,54 @@ fn route_ply(
         ply -= count;
     }
     None
+}
+
+pub(crate) fn current_game_exercise_key(db: &Connection, card: &str) -> Result<String> {
+    Ok(db.query_row("SELECT puzzle FROM lichess_cards WHERE card=?1", [card], |row| row.get(0))
+        .optional()?.unwrap_or_else(|| format!("exercise:{card}")))
+}
+
+pub(crate) fn game_exercise_for_card(
+    db: &Connection,
+    card: &str,
+) -> Result<Option<PublishedExercise>> {
+    let address: Option<(String, String)> = db.query_row(
+        "SELECT puzzle,version FROM lichess_cards WHERE card=?1", [card],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    match address {
+        Some((puzzle, version)) => game_exercise(db, &puzzle, &version),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn game_exercise(
+    db: &Connection, puzzle: &str, version: &str,
+) -> Result<Option<PublishedExercise>> {
+    let saved: Option<(String, String, Option<String>)> = db.query_row(
+        "SELECT fen,moves,branches FROM lichess_versions WHERE puzzle=?1 AND version=?2",
+        params![puzzle, version], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?;
+    saved.map(|(fen, moves, branches)| {
+        let (namespace, local) = puzzle.split_once(':').context("Invalid game exercise key")?;
+        let exercise = PublishedExercise::from_source(namespace, local, version.to_owned(), Route {
+            fen, moves: serde_json::from_str(&moves)?,
+        })?;
+        match branches {
+            Some(branches) => exercise.with_branches(serde_json::from_str(&branches)?),
+            None => Ok(exercise),
+        }
+    }).transpose()
+}
+
+
+pub(crate) fn settled_feedback_address(
+    db: &Connection, play: i64,
+) -> Result<Option<(String, String, String)>> {
+    Ok(db.query_row(
+        "SELECT p.puzzle,p.version,coalesce(p.branch,json_extract(v.moves,'$[0]'))
+         FROM lichess_plays p JOIN lichess_versions v USING(puzzle,version)
+         WHERE p.id=?1 AND p.result IS NOT NULL AND p.mode IN ('study','practice')",
+        [play], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?)
 }
