@@ -54,35 +54,19 @@ pub(crate) fn publish_qualified_game_tactic(
     }
     catalog::extend_game_puzzle_recency(tx, &card, day)?;
     crate::game_puzzles::link_exercise(tx, game, ply, day, label, played, exercise, mate)?;
-    if answers.iter().any(|answer| answer == played) {
-        missed_tactics::withdraw(
-            tx,
-            game,
-            ply,
-            match verdict {
-                Verdict::Mate => i64::MAX,
-                Verdict::Material { revision, .. } => revision,
-            },
-        )?;
-    } else {
-        missed_tactics::publish(
-            tx,
-            missed_tactics::Finding {
-                game,
-                ply,
-                played,
-                motif: label,
-                continuation: demonstration,
-            },
-            verdict,
-        )?;
+    let found = answers.iter().any(|answer| answer == played);
+    if mate {
+        if found {
+            missed_tactics::withdraw(tx, game, ply, i64::MAX)?;
+        } else {
+            missed_tactics::publish(tx, missed_tactics::Finding {
+                game, ply, played, motif: label, continuation: demonstration,
+            }, Verdict::Mate)?;
+        }
+    }
+    if !found {
         missed_tactics::attach_exercise(
-            tx,
-            game,
-            ply,
-            exercise.key(),
-            exercise.version(),
-            material_gain,
+            tx, game, ply, exercise.key(), exercise.version(), material_gain,
         )?;
     }
     Ok(())

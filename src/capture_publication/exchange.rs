@@ -25,8 +25,16 @@ pub(super) struct Checked {
     pub variation: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum ReviewedMotif {
+    Ordinary,
+    Exchange,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Progress {
+    #[serde(default)]
+    pub(super) reviewed: Option<ReviewedMotif>,
     pub pending: Option<ExchangeProbe>,
     pub checked: Vec<Checked>,
 }

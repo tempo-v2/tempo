@@ -1,6 +1,6 @@
 //! Games projection of accepted tactic findings. Browsing never advances analysis.
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 const PAGE_SIZE: usize = 25;
@@ -167,6 +167,28 @@ pub(crate) fn save_material_gain(
         params![game, ply, gain],
     )?;
     Ok(())
+}
+
+/// Check the already committed Games classification before binding practice.
+pub(crate) fn matches_shared_review(
+    db: &Connection, game: &str, ply: usize, revision: i64, played: &str,
+    motif: &str, roots: &[&str], demonstration: Option<&[String]>,
+) -> Result<bool> {
+    if material_verdict_revision(db, game, ply)? != revision {
+        return Ok(false);
+    }
+    let finding: Option<(i64, bool, String, String, String)> = db.query_row(
+        "SELECT revision,mate,movement,motif,continuation FROM missed_game_tactics WHERE game_id=?1 AND ply=?2",
+        params![game, ply], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    ).optional()?;
+    if roots.contains(&played) {
+        return Ok(finding.is_none());
+    }
+    let Some((saved_revision, mate, root, saved_motif, route)) = finding else {
+        return Ok(false);
+    };
+    Ok(!mate && saved_revision == revision && saved_motif == motif && roots.contains(&root.as_str())
+        && demonstration.map(serde_json::to_string).transpose()?.is_none_or(|moves| moves == route))
 }
 
 pub(crate) fn browse(db: &mut Connection, query: Query) -> Result<Page> {
