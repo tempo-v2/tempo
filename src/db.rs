@@ -1642,6 +1642,7 @@ mod tests {
             db.execute("INSERT INTO learning VALUES(?1,1,1,?2,?2)", (card, now - 1))?;
         }
         while !queue_store::seed_batch(&mut db)? {}
+        Database::add_game_study_queue_fixture(&db)?;
         daily_store::prepare_required_test_day(&mut db, now)?;
         let first = review::next_at(
             &mut db,
@@ -1684,6 +1685,7 @@ mod tests {
         let retained_basis = order_basis(&db)?;
         let retained_target = prepared_target(&db)?;
         assert_eq!(retained_basis.2, Some(retained_basis.1));
+        Database::remove_game_study_queue_fixture(&db)?;
 
         let archive = |db: &Connection, pgn| -> Result<String> {
             let pgn = chess::parse_pgn(pgn, false, 1)?.remove(0)?;
