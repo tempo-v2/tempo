@@ -71,6 +71,21 @@ pub struct Work {
     pub depth: u8,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PositionHistory {
+    pub start: String,
+    pub moves: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExchangeProbe {
+    pub fen: String,
+    pub roots: Vec<String>,
+    pub defense: bool,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {

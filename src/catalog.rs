@@ -1874,27 +1874,28 @@ pub(crate) fn tactic_origin(db: &Connection, card: &str) -> Result<Option<(Strin
 }
 
 pub(crate) struct GameMaterialRecipe {
+    pub label: String,
     pub theme: chess::PuzzleTheme,
     pub branches: Vec<crate::full_line::Branch>,
 }
 
 /// Address the active, already-qualified material recipe owned by this occurrence.
-/// A saved full-line recipe proves the route but has no authoritative theme.
+/// A predecessor capture retains its typed theme when bound to published branches.
 pub(crate) fn game_material_recipe(
     db: &Connection, game: &str, ply: usize, fen: &str, played: &str,
 ) -> Result<Option<GameMaterialRecipe>> {
-    let saved: Option<(Option<String>, Option<String>, bool)> = db.query_row(
-        "SELECT CASE WHEN octet_length(c.answers)<=4096 THEN c.answers END,
-                CASE WHEN octet_length(v.branches)<=65536 THEN v.branches END,l.card IS NOT NULL
+    let saved: Option<(String, Option<String>, Option<String>, bool, bool)> = db.query_row(
+        "SELECT t.name,CASE WHEN octet_length(c.answers)<=4096 THEN c.answers END,
+                CASE WHEN octet_length(v.branches)<=65536 THEN v.branches END,l.card IS NOT NULL,t.game_discovery
          FROM tactics t JOIN cards c ON c.id=t.id
          LEFT JOIN lichess_cards l ON l.card=t.id
          LEFT JOIN lichess_versions v ON v.puzzle=l.puzzle AND v.version=l.version AND v.fen=c.fen
          WHERE t.game_id=?1 AND t.game_ply=?2 AND c.fen=?3 AND c.played_move=?4
            AND t.retired=0 AND c.quarantined=0 AND c.kind='tactic'
            AND ((l.card IS NULL AND t.game_discovery=0) OR v.branches IS NOT NULL)",
-        params![game, ply, fen, played], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        params![game, ply, fen, played], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     ).optional()?;
-    let Some((Some(answers), branches, full_line)) = saved else { return Ok(None) };
+    let Some((label, Some(answers), branches, full_line, discovery)) = saved else { return Ok(None) };
     let Ok(answers) = serde_json::from_str::<Vec<String>>(&answers) else { return Ok(None) };
     if answers.iter().any(|root| root == played) {
         return Ok(None);
@@ -1905,7 +1906,8 @@ pub(crate) fn game_material_recipe(
         if roots != answers.iter().collect() {
             return Ok(None);
         }
-        (chess::PuzzleTheme::Unclassified, branches)
+        let theme = if discovery { chess::PuzzleTheme::Unclassified } else { chess::PuzzleTheme::HangingPiece };
+        (theme, branches)
     } else if full_line {
         return Ok(None);
     } else {
@@ -1914,7 +1916,7 @@ pub(crate) fn game_material_recipe(
         }).collect();
         (chess::PuzzleTheme::HangingPiece, branches)
     };
-    Ok(Some(GameMaterialRecipe { theme, branches }))
+    Ok(Some(GameMaterialRecipe { label, theme, branches }))
 }
 
 #[cfg(test)]
@@ -2479,7 +2481,8 @@ pub(crate) fn capture_queue_impact(
 
 pub(crate) fn active_game_material(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tactics WHERE game_id=?1 AND game_ply=?2 AND retired=0)",
+        "SELECT EXISTS(SELECT 1 FROM tactics WHERE game_id=?1 AND game_ply=?2 AND retired=0
+            AND NOT EXISTS(SELECT 1 FROM game_mate_cards WHERE card=tactics.id))",
         params![game, ply],
         |row| row.get(0),
     )?)
@@ -2659,7 +2662,8 @@ fn revise_game_line(
 
 pub(crate) fn withdraw_game_material_at(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.execute(
-        "UPDATE tactics SET retired=1 WHERE game_id=?1 AND game_ply=?2 AND retired=0",
+        "UPDATE tactics SET retired=1 WHERE game_id=?1 AND game_ply=?2 AND retired=0
+            AND NOT EXISTS(SELECT 1 FROM game_mate_cards WHERE card=tactics.id)",
         params![game, ply],
     )? == 1)
 }
@@ -3043,14 +3047,20 @@ pub fn qualify_game_tactic(
     } else {
         archive_game_tactic_content(db, &id)?;
     }
-    db.execute(
-        "UPDATE tactics SET route=?2 WHERE id=?1",
-        params![id, plan.route],
-    )?;
-    db.execute(
-        "UPDATE cards SET answers=?2 WHERE id=?1",
-        params![id, plan.answers],
-    )?;
+    if crate::full_line_store::published_version(db, &id)?.is_some() {
+        let key = crate::full_line_store::current_game_exercise_key(db, &id)?;
+        let (namespace, local) = key.split_once(':').context("Invalid game exercise key")?;
+        let exercise = crate::full_line::PublishedExercise::from_source(
+            namespace, local, chess::id(&["retained-capture", &plan.answers]),
+            Route { fen: fen.to_owned(), moves: vec![answers[0].clone()] },
+        )?.with_branches(answers.iter().map(|movement| crate::full_line::Branch {
+            moves: vec![movement.clone()], endings: vec![], checkmate_finish: false,
+        }).collect())?;
+        revise_game_line(db, &id, &exercise, answers, "Hanging piece")?;
+    } else {
+        db.execute("UPDATE tactics SET route=?2 WHERE id=?1", params![id, plan.route])?;
+        db.execute("UPDATE cards SET answers=?2 WHERE id=?1", params![id, plan.answers])?;
+    }
     Ok(if answers.len() == 1 {
         GameTacticQualification::Narrowed
     } else {
@@ -3358,4 +3368,48 @@ mod tests {
         assert!(tactics(&db, "b")?.is_empty());
         Ok(())
     }
+}
+
+/// The latest accepted verdict, including a verdict with no published content.
+pub(crate) fn material_verdict_revision(
+    db: &rusqlite::Connection,
+    game: &str,
+    ply: usize,
+) -> anyhow::Result<i64> {
+    if crate::db::Database::version(db)? < crate::db::SCHEMA {
+        return Ok(0);
+    }
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT revision FROM catalog_game_material_verdicts WHERE game_id=?1 AND ply=?2), 0)",
+        rusqlite::params![game, ply],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn accept_material_verdict(
+    tx: &rusqlite::Transaction<'_>,
+    game: &str,
+    ply: usize,
+    revision: i64,
+) -> anyhow::Result<()> {
+    tx.execute(
+        "INSERT INTO catalog_game_material_verdicts(game_id,ply,revision) VALUES(?1,?2,?3)
+         ON CONFLICT(game_id,ply) DO UPDATE SET revision=excluded.revision
+         WHERE excluded.revision>revision",
+        rusqlite::params![game, ply, revision],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn extend_game_puzzle_recency(
+    db: &Connection, card: &str, day: Option<chrono::NaiveDate>,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO game_puzzle_day VALUES(?1,?2)
+         ON CONFLICT(card) DO UPDATE SET played_day=excluded.played_day
+         WHERE excluded.played_day IS NOT NULL AND
+            (played_day IS NULL OR excluded.played_day>played_day)",
+        (card, day.map(|day| day.to_string())),
+    )?;
+    Ok(())
 }

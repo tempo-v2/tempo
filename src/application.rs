@@ -1216,6 +1216,17 @@ store_capability!(ReadTacticFeedback,
     Query<(String, i64), Option<crate::game_tactic_feedback::View>>,
     db::interactive::tactic_feedback::query, database);
 
+store_capability!(ReadTacticDemonstration,
+    Query<(String, i64), Option<crate::game_tactic_feedback::Demonstration>>,
+    db::interactive::tactic_feedback::demonstration_query, database);
+
+impl ReadTacticDemonstration {
+    pub(super) async fn read(&self, dataset: String, play: i64) -> ViewResult {
+        let bytes = self.0.execute((dataset, play)).await.map_err(ApiError)?;
+        Ok(private_note_response(json_view(bytes)))
+    }
+}
+
 impl ReadTacticFeedback {
     pub(super) async fn read(&self, dataset: String, attempt: i64) -> ViewResult {
         let bytes = self.0.execute((dataset, attempt)).await.map_err(ApiError)?;

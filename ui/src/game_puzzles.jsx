@@ -11,6 +11,8 @@ const pieces = {
   pawn: "Pawn", knight: "Knight", bishop: "Bishop", rook: "Rook", queen: "Queen", king: "King",
 };
 const phases = {
+  idle: "Archive scan has not started",
+  previous: "Archive was scanned with an earlier detector",
   scanning: "Scanning your game archive…",
   qualifying: "Verifying tactics from your games…",
   pausing: "Pausing after the current game…",
@@ -81,7 +83,8 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
     setIssue(null);
     try {
       const reply = await commandAttempt(archiveURL, intent);
-      if (reply?.revision !== intent.revision + 1 || reply.paused !== intent.paused) {
+      if (reply?.revision !== intent.revision + 1 || typeof reply.paused !== "boolean" ||
+          (!intent.retry_recent && reply.paused !== intent.paused)) {
         throw new Error("Could not confirm the archive command.");
       }
       setAccepted({ revision: reply.revision, retryRecent: intent.retry_recent, paused: reply.paused });
@@ -99,6 +102,23 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
     }
   }
 
+  async function scanArchive() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPending({ scan: true });
+    setIssue(null);
+    try {
+      const receipt = await commandAttempt("games/jobs", { provider: "archive", operation: "scan" });
+      if (!Number.isSafeInteger(receipt?.id) || receipt.id <= 0) throw new Error("Could not confirm the archive scan.");
+      setRefresh(value => value + 1);
+    } catch (error) {
+      setIssue(error.message);
+    } finally {
+      inFlight.current = false;
+      setPending(null);
+    }
+  }
+
   const current = status && status.revision >= (accepted?.revision ?? 0) ? status : null;
   const active = current?.phase === "scanning" || current?.phase === "qualifying";
   const paused = ["paused", "pausing"].includes(current?.phase);
@@ -110,7 +130,9 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
   return <div className="controls">
     {!current && accepted && <span role="status">{confirmation}</span>}
     <span role="status">{current ? phases[current.phase] : "Archive status unavailable"}</span>
-    {action && !pending && <button onClick={() => control({ dataset, revision: current.revision, paused: active })}>{action}</button>}
+    {action && current?.retained_controls !== false && !pending && <button onClick={() => control({ dataset, revision: current.revision, paused: active })}>{action}</button>}
+    {current?.retained_controls === false && !active && !pending &&
+      <button onClick={scanArchive}>Scan archive</button>}
     {current?.recent_failed && !pending && <button onClick={() => control({
       dataset, revision: current.revision, retry_recent: true, paused,
     })}>Retry recent game qualification</button>}
@@ -123,7 +145,7 @@ function themeOf(entry) {
   return entry.motif.trim() || "Unclassified";
 }
 
-function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }) {
+function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, startAt, onJumpSettled }) {
   const [filter, setFilter] = useState("all");
   const [theme, setTheme] = useState("");
   const [piece, setPiece] = useState("");
@@ -138,6 +160,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
   const [recovering, setRecovering] = useState(true);
   const [moveRecovery, setMoveRecovery] = useState(0);
   const running = useRef(false);
+  const requested = useRef(startAt);
+  requested.current = startAt;
   const [nextEntry, setNextEntry] = useState(false);
   const invalidRange = from && through && from > through;
   const params = new URLSearchParams({ dataset });
@@ -241,6 +265,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
         { first: startPrefix, last: [...startPrefix, []] });
       signal.throwIfAborted();
       if (pending) return await start(pending.command.entry, pending.command);
+      if (requested.current?.dataset === dataset) return;
       const saved = JSON.parse(sessionStorage.getItem(storageKey));
       if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") await loadPlay(saved.play, saved.entry, signal);
     } catch (error) {
@@ -258,16 +283,30 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
     if (visible.page.rows.length) void start(visible.page.rows[0]);
   }, [nextEntry, visible]);
 
+  const openedAddress = useRef(null);
+  useEffect(() => {
+    if (!startAt || startAt.dataset !== dataset || recovering || startState?.command ||
+        startState?.recover || startState?.recoverMoves || openedAddress.current === startAt) return;
+    if (play && play.entry.game === startAt.game && play.entry.ply === startAt.ply &&
+        play.entry.puzzle === startAt.puzzle && play.entry.revision === startAt.revision) {
+      openedAddress.current = startAt;
+      onJumpSettled?.();
+      return;
+    }
+    openedAddress.current = startAt;
+    void start(startAt).finally(() => onJumpSettled?.());
+  }, [startAt, dataset, recovering, play, startState]);
+
   const rows = visible?.page?.rows ?? [];
   const motifs = snapshot?.page?.motifs ?? [];
   const themeOptions = theme && !motifs.includes(theme) ? [...motifs, theme] : motifs;
 
   if (play) {
     const { view, entry } = play;
-    const index = rows.findIndex(item => item.puzzle === entry.puzzle);
+    const index = rows.findIndex(item => item.game === entry.game && item.ply === entry.ply);
     const following = index >= 0 && rows[index + 1];
     const nextPage = index >= 0 && visible?.page?.next;
-    return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds}
+    return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds} allowDemonstration
       onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
       holdContinuation={overlayOpen} heading={<>
         <button onClick={leave}>Back to game puzzles</button>
@@ -349,7 +388,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
     {visible?.page && <>
       {visible.page.rows.length === 0 && <p>No playable game puzzles match this filter yet.</p>}
       <ul className="game-puzzle-list">
-        {rows.map(entry => <li key={entry.puzzle}>
+        {rows.map(entry => <li key={`${entry.game}:${entry.ply}`}>
           <button className="puzzle-row" disabled={recovering || startState?.pending || Boolean(startState?.command)} onClick={() => start(entry)}>
             <strong>{blind ? "Game puzzle" : themeOf(entry) + " · " + pieces[entry.first_piece]}</strong>
             <span className={entry.found ? "found" : "missed"}>{entry.found ? "Found" : "Missed"}</span>

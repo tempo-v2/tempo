@@ -71,11 +71,12 @@ case "${1:-develop}" in
     check_boundary jobs::tests::tactic_scan_status_follows_only_current_tactic_lanes
     check_boundary db::interactive::queries::tests::mounted_archive_control_commits_and_replays_when_qualification_status_is_denied
     check_boundary job_store::puzzle_archive::tests::migration_preserves_jobs_and_pause_survives_restart_without_reseeding
-    check_boundary jobs::tests::collection_mate_seal_and_apply_need_no_material_audit_or_study
+    check_boundary jobs::tests::collection_mate_seal_and_shared_apply_need_no_material_audit_or_learning
     check_boundary jobs::tests::collection_scan_worker_advances_mates_when_material_reuse_is_denied
-    check_boundary jobs::tests::ordinary_mate_checkpoint_commits_when_collection_is_unavailable
+    check_boundary jobs::tests::ordinary_mate_checkpoint_commits_when_optional_collection_control_is_unavailable
     check_boundary job_store::puzzle_archive::tests::paused_collection_does_not_consume_user_job_capacity
     check_boundary job_store::puzzle_archive::tests::recent_lane_retry_preserves_the_saved_cursor_and_archive_pause
+    check_boundary job_store::puzzle_archive::tests::completed_retained_jobs_do_not_control_a_current_archive_scan
     check_boundary job_store::puzzle_archive::tests::paused_preseal_turn_drains_and_failed_collection_seal_releases_the_ordinary_slot
     check_boundary job_store::puzzle_archive::tests::failed_unattached_complete_proposal_is_reclaimed_before_ordinary_admission
     check_boundary job_store::puzzle_archive::tests::unavailable_collection_control_does_not_block_ordinary_claims
@@ -84,6 +85,12 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::tests::collection_permissions_do_not_read_runner_control_or_gate_ordinary_work
     check_boundary capture_publication::simplest::tests::collection_intake_honors_the_mate_verdict_and_owner_operations
     check_boundary capture_publication::simplest::tests::collection_qualifies_found_and_missed_with_exact_score_resume
+    check_boundary capture_publication::simplest::tests::current_mate_precedence_commits_without_practice_membership_lookup
+    check_boundary capture_publication::simplest::tests::retained_collection_mate_withdrawal_uses_queue_pacing
+    check_boundary games::missed_tactics::tests::retained_review_rewording_preserves_accepted_scores
+    check_boundary game_tactic_reconcile::tests::retained_archive_move_requires_the_issued_position
+    check_boundary game_tactic_reconcile::tests::stopped_and_retained_capture_linking_preserve_catalog_theme
+    check_boundary games::missed_tactics::tests::retained_review_browse_uses_the_selected_exercise_continuation
     check_boundary game_puzzles::tests::browse_filters_seek_across_retained_pages_without_other_state
     check_boundary game_puzzles::tests::mounted_practice_is_blind_replayable_and_independent_of_archive_and_study
     check_boundary jobs::tests::retained_archive_cursor_and_completion_yield_to_the_foreground_writer
@@ -152,13 +159,35 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::sealed_fork_resumes_with_its_saved_revision
     check_boundary game_pipeline::tests::a_substituted_detector_uses_the_same_seal_and_material_intake
     check_boundary capture_publication::simplest::tests::direct_capture_at_thirty_beats_the_higher_scored_fork
-    check_boundary capture_publication::simplest::tests::review_commits_before_study_pacing_and_is_independent_of_legacy_payloads
+    check_boundary capture_publication::simplest::tests::games_review_is_independent_and_retained_publishers_use_accepted_verdicts
+    check_boundary capture_publication::simplest::tests::current_review_keeps_better_captures_during_retained_catalog_settlement
+    check_boundary capture_publication::simplest::tests::near_best_safe_capture_remains_visible_without_a_unique_study_answer
+    check_boundary capture_publication::simplest::tests::review_only_exchange_commits_and_replays_without_catalog
+    check_boundary capture_publication::simplest::tests::retained_collection_settles_catalog_independently_of_games_review
+    check_boundary capture_publication::simplest::tests::qualified_exchange_enrolls_without_a_matching_games_projection
+    check_boundary capture_publication::simplest::tests::same_piece_found_verdict_is_fixed_before_study_enrollment
     check_boundary capture_publication::simplest::tests::ready_archive_continuation_gets_a_turn_after_eight_fresh_commits
     check_boundary capture_publication::simplest::tests::deferred_study_and_game_review_get_turns_across_both_origins
     check_boundary capture_publication::tests::tactic_socket_reviews_shared_games_while_predecessor_remains_deferred
     check_boundary tests::ready_qualification_lanes_alternate_and_replay_independently -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary tests::qualification_drain_rechecks_an_expired_empty_offer -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary capture_publication::simplest::retained_mate_tests::retained_mate_receipt_fences_review_and_catalog_in_both_orders
+    check_boundary capture_publication::simplest::retained_mate_tests::schema_95_migration_preserves_empty_verdict_authority_without_worker_replay
+    check_boundary capture_publication::simplest::retained_mate_tests::older_scored_mate_fences_both_destinations
+    check_boundary capture_publication::simplest::retained_mate_tests::exact_mate_survives_material_withdrawal
+    check_boundary capture_publication::simplest::retained_mate_tests::accepted_exact_mate_replays_without_practice_reads
+    check_boundary capture_publication::simplest::retained_mate_tests::exchange_root_variation_is_addressed_and_fenced_by_engine_generation
+    check_boundary capture_publication::simplest::retained_mate_tests::shared_exchange_publishes_the_same_version_for_games_study_and_collection
+    check_boundary capture_publication::simplest::retained_mate_tests::shared_fork_enrollment_keeps_the_games_verdict_and_uses_one_version
+    check_boundary scanner::tests::exchange_revision_emits_standalone_candidates_with_reversible_history
+    check_boundary capture_publication::exchange::tests::supplied_continuation_can_refute_a_gain_after_two_plies
+    check_boundary capture_publication::exchange::tests::a_proved_line_cannot_overstate_the_gain_that_survives_counterplay
+    check_boundary capture_publication::exchange::tests::refuted_primary_exchange_does_not_hide_a_sound_near_best_capture
+    check_boundary capture_publication::exchange::tests::complete_later_evidence_grades_recaptures_and_quiet_ties_stop_at_the_previous_decision
+    check_boundary chess::exchanges::tests::legal_exchange_orders_and_control_positions
+    check_boundary chess::exchanges::tests::a_forced_recapture_cannot_be_declined_out_of_check
+    check_boundary chess::exchanges::tests::incomplete_search_cannot_confirm_a_capture
+    check_boundary chess::exchanges::tests::special_capture_deltas_and_check_evasions
     check_boundary game_tactic_integration::imported_line_motifs_publish_and_issue_through_real_workers
     check_boundary game_tactic_integration::archive_rescan_keeps_issued_capture_feedback_and_settles_the_new_verdict
     check_boundary capture_publication::line_qualification::tests::qualified_fork_replaces_only_the_current_motif_in_either_order

@@ -1,12 +1,12 @@
 import { boardGlyphs, MoveGlyphs, useMoveGlyphs } from "./move_glyphs.jsx";
 import { GameTacticComparison, remainingSubmittedGlyphs } from "./game_tactic_feedback.jsx";
 import { useSuccessContinuation } from "./success_continuation.js";
-import React, { useId, useLayoutEffect, useRef, useState } from "react";
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ActionMenuButton } from "./floating_actions.jsx";
 import { answerPresentation, ExerciseFeedback } from "./exercise_feedback.jsx";
-import { commandAttempt } from "./api.js";
+import { api, commandAttempt, visibleRead } from "./api.js";
 import { MoveSteps, AnalysisBoard, play, position } from "./board.jsx";
 import { isMove, SavedStudyDecision } from "./answer-journal.js";
 import { moveCue } from "./sounds.js";
@@ -201,9 +201,33 @@ export async function recoverPuzzleActions(scope, {
   return false;
 }
 
+function useTacticDemonstration(view, reading) {
+  const [saved, setSaved] = useState(null);
+  const fen = view.result && view.solution.fen;
+  const key = fen ? JSON.stringify([view.dataset, view.play, fen, view.solution.moves]) : null;
+  const completed = Boolean(key && saved?.key === key);
+  useEffect(() => {
+    if (!reading || !key || completed) return;
+    return visibleRead(async signal => {
+      try {
+        const [dataset, playId, , settledMoves] = JSON.parse(key);
+        const proof = await api(`tactics/demonstrations/${playId}?dataset=${encodeURIComponent(dataset)}`, undefined, signal);
+        if (signal.aborted || !Number.isInteger(proof?.gain) || proof.gain < 1 ||
+            !Array.isArray(proof.moves) || proof.moves.length < 1 || proof.moves.length > 12 ||
+            !proof.moves.every(isMove) || !settledMoves.every((move, ply) => proof.moves[ply] === move)) return;
+        const route = { fen, moves: proof.moves };
+        position(route);
+        setSaved({ key, route, gain: proof.gain });
+      } catch { /* The published solution remains available. */ }
+    });
+  }, [reading, key, fen, completed]);
+  return completed ? saved : null;
+}
+
 export function PuzzleBoard({
   tacticFeedback, view, scope, sounds, onView, onRefresh, continuation, heading, children, onSolved,
   onStaleDataset, beginDelivery, admitMove, blocked = false, holdContinuation, pauseContinuation, cardActions,
+  allowDemonstration = false,
 }) {
   const [delivery, setDelivery] = useState(null);
   const inFlight = useRef(null);
@@ -294,7 +318,10 @@ export function PuzzleBoard({
   // The receipt remains at the failed decision. Only its presentation applies
   // the shown answer; rendering or resuming this result never submits a move.
   const failed = view.result?.rating === "Again";
-  const payoff = finished && view.payoff ? payoffDescription(view.solution) : null;
+  const demonstration = useTacticDemonstration(view,
+    allowDemonstration && reviewPly !== null && !blocked && !holdContinuation);
+  const reviewRoute = demonstration?.route ?? view.solution;
+  const payoff = finished && view.payoff && !demonstration ? payoffDescription(view.solution) : null;
   const answerIndex = finished ? (failed ? view.step : 2 * Math.floor((view.step - 1) / 2)) : null;
   const answerFen = finished ? (failed ? view.fen : position(view.solution, answerIndex).fen()) : null;
   const answers = finished ? [view.solution.moves[answerIndex]] : [];
@@ -304,20 +331,22 @@ export function PuzzleBoard({
   // identifying the learner's accepted answer in the shared feedback.
   const feedbackIndex = finished ? (failed ? answerIndex : view.step - 1) : null;
   const displayedIndex = reviewPly === null ? feedbackIndex : reviewPly === 0 ? null : reviewPly - 1;
-  const showAnnotations = displayedIndex !== null && !blocked && !holdContinuation;
+  const showAnnotations = displayedIndex !== null && displayedIndex < (view.solution?.moves.length ?? 0)
+    && (!demonstration || reviewRoute.moves[displayedIndex] === view.solution.moves[displayedIndex])
+    && !blocked && !holdContinuation;
   const annotations = useMoveGlyphs("puzzle", view.dataset, view.play, displayedIndex, showAnnotations);
   const submittedGlyphs = remainingSubmittedGlyphs(annotations,
     failed && view.step === 0 && displayedIndex === 0 ? tacticFeedback : null);
   const reviewing = reviewPly !== null;
-  const shownGame = reviewing ? position(view.solution, Math.max(0, reviewPly - 1)) :
+  const shownGame = reviewing ? position(reviewRoute, Math.max(0, reviewPly - 1)) :
     failed ? presentation.game : new Chess(view.fen);
-  const reviewMove = reviewPly > 0 ? play(shownGame, view.solution.moves[reviewPly - 1]) : null;
+  const reviewMove = reviewPly > 0 ? play(shownGame, reviewRoute.moves[reviewPly - 1]) : null;
   const shownMove = reviewing ? reviewMove && [reviewMove.from, reviewMove.to] : failed ? presentation.lastMove : lastMove;
   const board = <AnalysisBoard game={shownGame} orientation={view.color}
     threatActive={reviewing} threatScope={reviewing ? decision : flipIdentity}
     badges={showAnnotations ? boardGlyphs(shownMove, shownGame, annotations?.move) : null}
     legal={view.legal} identity={`${flipIdentity}/${view.step}`} flipIdentity={flipIdentity} shortcutScope={shortcutScope}
-    timeline={reviewing ? { ply: reviewPly, end: view.solution.moves.length, seek } : undefined}
+    timeline={reviewing ? { ply: reviewPly, end: reviewRoute.moves.length, seek } : undefined}
     shortcutsBlocked={blocked || holdContinuation}
     lastMove={shownMove} shapes={!reviewing ? [...(presentation?.shapes ?? []), ...(tacticFeedback?.shapes ?? [])] : []}
     onRejectedMove={() => sounds.play("illegal")}
@@ -331,7 +360,7 @@ export function PuzzleBoard({
     {finished
       ? <ExerciseFeedback fen={answerFen} answers={answers} rating={view.result.rating}>
         {continuation}
-        {view.solution.moves.length > 1 && !reviewing &&
+        {(reviewRoute.moves.length > 1 || allowDemonstration) && !reviewing &&
           <ActionMenuButton group="exercise" onClick={() => seek(feedbackIndex + 1)}>Review solution</ActionMenuButton>}
         {retryControl}
       </ExerciseFeedback>
@@ -341,13 +370,14 @@ export function PuzzleBoard({
         {retryControl}
       </div>}
     {reviewing && <div className="controls" aria-label="Solution review" data-board-shortcuts={shortcutScope}>
-      <MoveSteps ply={reviewPly} end={view.solution.moves.length} seek={seek} />
+      <MoveSteps ply={reviewPly} end={reviewRoute.moves.length} seek={seek} />
       <span>{reviewMove?.san ?? "Starting position"}</span>
       <button onClick={() => setReview(null)}>Close review</button>
     </div>}
     {submittedGlyphs.length > 0 &&
       <p className="feedback">Played in puzzle <MoveGlyphs glyphs={submittedGlyphs} /></p>}
     <GameTacticComparison feedback={tacticFeedback} />
+    {demonstration && <p className="feedback">Winning exchange · +{demonstration.gain} material</p>}
     {cardActions?.(pending || Boolean(issue))}
     {payoff && (failed || payoff.payoff) && <div className="feedback">
       {failed && <p>Solution · {payoff.notation}</p>}

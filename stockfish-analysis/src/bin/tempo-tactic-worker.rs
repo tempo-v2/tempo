@@ -82,6 +82,9 @@ async fn turn(
 ) -> Result<Turn> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut offered_root = None;
+    let mut offered_history = None;
+    let mut exchange_variation = false;
+    let mut exchange_probe: Option<wire::ExchangeProbe> = None;
     let (work, mut root, mut followups, mut next_fen) = match pending.as_ref() {
         Some(Message::Submit {
             work,
@@ -111,9 +114,14 @@ async fn turn(
                 return Ok(Turn::Idle);
             } else {
                 offered_root = reply["root"].as_str().map(str::to_owned);
-                ensure!(offered_root.is_some() || !matches!(work.kind, wire::FindingKind::Simple { .. }),
+                offered_history = serde_json::from_value::<Option<wire::PositionHistory>>(
+                    reply["history"].take(),
+                )?;
+                exchange_probe = serde_json::from_value(reply["exchange_probe"].take())?;
+                ensure!(offered_root.is_some() || exchange_probe.is_some() || !matches!(work.kind, wire::FindingKind::Simple { .. }),
                     "Missing restricted tactic root");
-                let fen = work.fen.clone();
+                exchange_variation = reply["exchange_variation"] == true || exchange_probe.is_some();
+                let fen = exchange_probe.as_ref().map_or_else(|| work.fen.clone(), |probe| probe.fen.clone());
                 (work, None, Vec::new(), Some(fen))
             }
         }
@@ -128,7 +136,9 @@ async fn turn(
             let Ok(permit) = admission.try_acquire() else {
                 break Failure::Busy;
             };
-            let (depth, coverage) = if let Some(movement) = offered_root.take() {
+            let (depth, coverage) = if let Some(probe) = exchange_probe.take() {
+                (work.depth, Coverage::BestOf { moves: probe.roots })
+            } else if let Some(movement) = offered_root.take() {
                 (work.depth, Coverage::Moves { moves: vec![movement] })
             } else if let Some(moves) = comparison.take() {
                 (wire::FORK_COMPARISON_DEPTH, Coverage::Moves { moves })
@@ -140,15 +150,24 @@ async fn turn(
                 };
                 (depth, Coverage::All {})
             };
-            let search = evaluate_roots(engine, &fen, depth, coverage).await;
+            let search = evaluate_roots(
+                engine, &fen, depth, coverage, offered_history.take(), exchange_variation,
+            ).await;
             drop(permit);
-            let evidence = match search? {
+            let mut evidence = match search? {
                 Ok(evidence) => evidence,
                 Err(failure) => break failure,
             };
             if root.is_some() {
                 followups.push(wire::ScoredPosition { fen, evidence });
             } else {
+                if exchange_variation {
+                    let variation = evidence["lines"][0]
+                        .as_object_mut()
+                        .and_then(|line| line.remove("variation"))
+                        .context("Missing exchange root variation")?;
+                    followups.push(wire::ScoredPosition { fen, evidence: variation });
+                }
                 root = Some(evidence);
             }
         }
@@ -258,13 +277,20 @@ async fn evaluate_roots(
     fen: &str,
     depth: u8,
     coverage: Coverage,
+    history: Option<wire::PositionHistory>,
+    exchange_variation: bool,
 ) -> Result<Result<Value, Failure>> {
-    let analysis = engine
-        .analyze(Request {
+    let analysis = match history {
+        Some(history) => engine.analyze_with_history(
+            Request { fen: history.start, options: Options { depth, coverage } },
+            &history.moves,
+            fen,
+        ).await,
+        None => engine.analyze(Request {
             fen: fen.to_owned(),
             options: Options { depth, coverage },
-        })
-        .await;
+        }).await,
+    };
     let analysis = match analysis {
         Ok(analysis @ Analysis::Evaluated { .. }) => analysis,
         Ok(Analysis::Terminal { .. }) => return Ok(Err(Failure::InvalidEvidence)),
@@ -275,9 +301,11 @@ async fn evaluate_roots(
         .as_array_mut()
         .context("Missing scored roots")?
     {
-        line.as_object_mut()
-            .context("Invalid scored root")?
-            .remove("variation");
+        if exchange_variation {
+            line["variation"].as_array_mut().context("Invalid scored variation")?.truncate(14);
+        } else {
+            line.as_object_mut().context("Invalid scored root")?.remove("variation");
+        }
     }
     Ok(Ok(evidence))
 }

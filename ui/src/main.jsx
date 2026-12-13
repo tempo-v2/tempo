@@ -178,6 +178,7 @@ function App({ privateAccess }) {
   const [captureOpener, setCaptureOpener] = useState(null);
   const [captured, setCaptured] = useState(null);
   const [libraryJump, setLibraryJump] = useState(null);
+  const [gamePuzzleJump, setGamePuzzleJump] = useState(null);
   const [game, setGame] = useState(null);
   const [createOpening, setCreateOpening] = useState(false);
   const [draft, setDraft] = useState(null);
@@ -274,7 +275,8 @@ function App({ privateAccess }) {
     setPage("Openings");
     setOpeningTab("Opening Patterns");
   }
-  function openGame(id, ply, dataset) { setGame({ id, ply, dataset }); setPage("Games"); }
+  function openGame(id, ply, dataset) { setGamePuzzleJump(null); setGame({ id, ply, dataset }); setPage("Games"); }
+  function practiceGameTactic(address) { setGamePuzzleJump(address); setPage("Tactics"); }
   function openCapture(event) {
     setNavigationOpen(false);
     showOn("capture");
@@ -400,11 +402,12 @@ function App({ privateAccess }) {
         continuationSettlement={continuationSettlement} onContinuationSaveSettled={continuationSaveSettled} onSaved={() => setDraft(null)} />}
       {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)}
         openGame={openGame} captured={captured}
+        gamePuzzleJump={gamePuzzleJump} onGamePuzzleJump={setGamePuzzleJump}
         libraryJump={libraryJump} onLibraryJump={setLibraryJump}
         onBacklogStudy={setBacklogStudySource}
         playbackDelayMs={openingPlayback.delay} showLichessAnalysis={!privateAccess} onEditCard={editCard} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening}
-        openBoard={openBoard} onOpeningPatterns={openPatterns} settings={() => setPage("Settings")} />}
+        openBoard={openBoard} onOpeningPatterns={openPatterns} onPracticeTactic={practiceGameTactic} settings={() => setPage("Settings")} />}
       {page === "Settings" && <Settings appearance={appearance} sounds={sounds} pieceGlide={pieceGlide} openingPlayback={openingPlayback}
         openExplorer={openingSettings} onBackToOpenings={openingSettings ? openBoard : undefined} />}
     </main></ThreatVisibility>

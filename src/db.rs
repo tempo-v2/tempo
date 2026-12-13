@@ -31,7 +31,7 @@ const MISSED_MATE_REVIEW_SCHEMA: i32 = 94;
 const GAME_MATERIAL_MATE_SCHEMA: i32 = 95;
 pub(crate) const GAME_PUZZLE_COLLECTION_SCHEMA: i32 = 96;
 const GAME_PUZZLE_FILTER_SCHEMA: i32 = 97;
-pub(crate) const SCHEMA: i32 = GAME_PUZZLE_FILTER_SCHEMA;
+pub(crate) const SCHEMA: i32 = 98;
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
     card TEXT PRIMARY KEY REFERENCES tactics(id)
 ) STRICT, WITHOUT ROWID;";
@@ -194,7 +194,7 @@ impl Database {
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
             ensure!(
-                Self::current_game_layout(&db)?,
+                Self::current_game_layout(&db)? && !crate::game_tactic_reconcile::pending(&db)?,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this earlier candidate database"
             );
             return Ok(db);
@@ -209,7 +209,9 @@ impl Database {
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')
                         AND 2=(SELECT count(*) FROM pragma_table_info('game_puzzle_collection')
-                               WHERE name IN ('first_piece','verified_motif'))",
+                               WHERE name IN ('first_piece','verified_motif'))
+                        AND EXISTS(SELECT 1 FROM pragma_table_info('simple_game_tactic_work')
+                            WHERE name='exchange_variations')",
             [],
             |row| row.get::<_, bool>(0),
         )?)
@@ -643,6 +645,9 @@ impl Database {
         if version >= GAME_PUZZLE_FILTER_SCHEMA {
             db.execute_batch(include_str!("game_puzzle_filters.sql"))?;
         }
+        if version >= SCHEMA {
+            db.execute_batch(include_str!("material_verdicts.sql"))?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -665,7 +670,7 @@ impl Database {
         let version = Self::version(&db)?;
         if version == SCHEMA {
             ensure!(Self::current_game_layout(&db)?, "earlier candidate layout is unsupported");
-            return Ok(());
+            return crate::game_tactic_reconcile::finish(&mut db);
         }
         if version < GAME_MATERIAL_MATE_SCHEMA {
             Self::migrate_through_missed_mate_review(path)?;
@@ -677,18 +682,26 @@ impl Database {
                 tx.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
                 crate::capture_publication::retire_unsafe_material(&tx)?;
             }
-            GAME_MATERIAL_MATE_SCHEMA | GAME_PUZZLE_COLLECTION_SCHEMA => {}
+            GAME_MATERIAL_MATE_SCHEMA | GAME_PUZZLE_COLLECTION_SCHEMA | GAME_PUZZLE_FILTER_SCHEMA => {}
             _ => anyhow::bail!("Game migration is incomplete"),
         }
         if previous < GAME_PUZZLE_COLLECTION_SCHEMA {
             tx.execute_batch(include_str!("game_puzzle_collection.sql"))?;
         }
-        tx.execute_batch(include_str!("game_puzzle_filters.sql"))?;
-        crate::game_puzzles::backfill_browse_metadata(&tx)?;
+        if previous < GAME_PUZZLE_FILTER_SCHEMA {
+            tx.execute_batch(include_str!("game_puzzle_filters.sql"))?;
+            crate::game_puzzles::backfill_browse_metadata(&tx)?;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        tx.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
+        let material_verdicts = crate::capture_publication::migrate_material_verdicts(&tx, deadline);
+        tx.progress_handler(0, None::<fn() -> bool>);
+        material_verdicts?;
+        tx.execute("INSERT INTO game_tactic_reconciliation(singleton) VALUES(1)", [])?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
-        Ok(())
+        crate::game_tactic_reconcile::finish(&mut db)
     }
 
     fn migrate_through_missed_mate_review(path: &Path) -> Result<()> {

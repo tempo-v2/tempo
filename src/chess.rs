@@ -1,3 +1,5 @@
+pub(crate) mod exchanges;
+
 pub mod forks;
 pub(crate) mod line_tactics;
 pub(crate) mod mates;
@@ -29,6 +31,7 @@ pub(crate) enum PuzzleTheme {
     MateInOne,
     MateInTwo,
     HangingPiece,
+    WinningExchange,
     Fork(forks::ForkPiece),
     Line(line_tactics::Kind),
     Unclassified,
@@ -40,6 +43,7 @@ impl PuzzleTheme {
             Self::MateInOne => "Mate in 1",
             Self::MateInTwo => "Mate in 2",
             Self::HangingPiece => "Hanging piece",
+            Self::WinningExchange => "Winning exchange",
             Self::Fork(piece) => piece.label(),
             Self::Line(kind) => kind.label(),
             Self::Unclassified => "Unclassified",

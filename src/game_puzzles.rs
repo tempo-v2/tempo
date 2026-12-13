@@ -124,6 +124,14 @@ pub(crate) fn has_occurrence(db: &Connection, game: &str, ply: usize) -> Result<
     )?)
 }
 
+#[cfg(test)]
+pub(crate) fn has_mate_occurrence(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND ply=?2 AND mate=1)",
+        params![game, ply], |row| row.get(0),
+    )?)
+}
+
 /// Withdraw a material collection entry without affecting a published mate
 /// or the version already issued to an active practice attempt.
 pub(crate) fn withdraw_material(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
@@ -148,9 +156,6 @@ pub(crate) fn publish(
     let Some(first) = branches.first() else {
         return Ok(());
     };
-    let found = branches
-        .iter()
-        .any(|branch| branch.moves.first().is_some_and(|root| root == played));
     let version = chess::id(&[fen, &serde_json::to_string(&branches)?]);
     let exercise = PublishedExercise::from_source(
         "game-puzzle",
@@ -162,23 +167,52 @@ pub(crate) fn publish(
         },
     )?
     .with_branches(branches)?;
+    full_line_store::publish(tx, &exercise)?;
+    link_exercise(tx, game, ply, played_day, theme.label(), Some(theme), played, &exercise, mate)
+}
+
+pub(crate) fn link_exercise(
+    tx: &Transaction<'_>,
+    game: &str,
+    ply: usize,
+    played_day: Option<chrono::NaiveDate>,
+    motif: &str,
+    theme: Option<PuzzleTheme>,
+    played: &str,
+    exercise: &PublishedExercise,
+    mate: bool,
+) -> Result<()> {
+    let found = exercise.branches()
+        .iter()
+        .any(|branch| branch.moves.first().is_some_and(|root| root == played));
     let route = exercise.route();
     let piece = Piece::of_move(&route.fen, &route.moves[0])?;
-    full_line_store::publish(tx, &exercise)?;
+    let verified = if let Some(theme) = theme {
+        theme.label().to_owned()
+    } else {
+        let existing: Option<(String, String, String)> = tx.query_row(
+            "SELECT puzzle,version,verified_motif FROM game_puzzle_collection WHERE game=?1 AND ply=?2",
+            params![game, ply], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).optional()?;
+        match existing {
+            Some((puzzle, version, verified)) if full_line_store::published_game_puzzle_route(tx, &puzzle, &version)? == *route => verified,
+            _ => PuzzleTheme::Unclassified.label().to_owned(),
+        }
+    };
     tx.execute(
         "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate,first_piece,verified_motif)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?7)
-         ON CONFLICT(game,ply) DO UPDATE SET version=excluded.version, played_day=excluded.played_day,
-             found=excluded.found,mate=excluded.mate,
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(game,ply) DO UPDATE SET puzzle=excluded.puzzle, version=excluded.version,
+             played_day=excluded.played_day,found=excluded.found,motif=excluded.motif,mate=excluded.mate,
              first_piece=excluded.first_piece,verified_motif=excluded.verified_motif
          WHERE (NOT game_puzzle_collection.mate OR excluded.mate)
-           AND (game_puzzle_collection.version,game_puzzle_collection.played_day,
-                game_puzzle_collection.found,game_puzzle_collection.mate,
+           AND (game_puzzle_collection.puzzle,game_puzzle_collection.version,game_puzzle_collection.played_day,
+                game_puzzle_collection.found,game_puzzle_collection.motif,game_puzzle_collection.mate,
                 game_puzzle_collection.first_piece,game_puzzle_collection.verified_motif)
-               IS NOT (excluded.version,excluded.played_day,excluded.found,
+               IS NOT (excluded.puzzle,excluded.version,excluded.played_day,excluded.found,excluded.motif,
                        excluded.mate,excluded.first_piece,excluded.verified_motif)",
         params![game, ply, exercise.key(), exercise.version(),
-            played_day.map(|day| day.to_string()).unwrap_or_default(), found, theme.label(), mate, piece.name()],
+            played_day.map(|day| day.to_string()).unwrap_or_default(), found, motif, mate, piece.name(), verified],
     )?;
     Ok(())
 }
@@ -437,17 +471,12 @@ pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
         )?
         .ok_or_else(|| Conflict::Attempt.into());
     }
-    let current = tx
-        .query_row(
-            "SELECT version FROM game_puzzle_collection WHERE puzzle=?1",
-            [&input.puzzle],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    ensure!(
-        current.as_deref() == Some(input.revision.as_str()),
-        Conflict::PuzzleChanged
-    );
+    let current: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE puzzle=?1 AND version=?2)",
+        params![input.puzzle, input.revision],
+        |row| row.get(0),
+    )?;
+    ensure!(current, Conflict::PuzzleChanged);
     let view = full_line_store::start_practice(
         &tx,
         &input.request,
@@ -519,14 +548,14 @@ mod tests {
         tx.execute(
             "WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<62)
              INSERT INTO lichess_versions(puzzle,version,fen,moves)
-             SELECT printf('retained-%03d',i),version,fen,moves FROM seq
+             SELECT printf('game-puzzle:retained-%03d',i),version,fen,moves FROM seq
                     CROSS JOIN lichess_versions WHERE puzzle=?1",
             [exercise.key()],
         )?;
         tx.execute(
             "WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<62)
              INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate)
-             SELECT printf('game-%03d',i),0,printf('retained-%03d',i),'1',
+             SELECT printf('game-%03d',i),0,printf('game-puzzle:retained-%03d',i),'1',
                     CASE WHEN i=0 THEN '' WHEN i<30 THEN '2022-01-01' ELSE '2023-01-01' END,
                     i<31, 'Archived presentation label',1 FROM seq",
             [],
@@ -554,7 +583,7 @@ mod tests {
         let noise = crate::Database::open(&path)?;
         assert_eq!(
             noise.query_row(
-                "SELECT motif FROM game_puzzle_collection WHERE game='game-029'",
+                "SELECT motif FROM archived_game_puzzle_membership WHERE game='game-029'",
                 [],
                 |row| row.get::<_, String>(0),
             )?,
@@ -562,12 +591,15 @@ mod tests {
         );
         assert_eq!(
             noise.query_row(
-                "SELECT verified_motif FROM game_puzzle_collection WHERE game='capture'",
+                "SELECT verified_motif FROM archived_game_puzzle_membership WHERE game='capture'",
                 [],
                 |row| row.get::<_, String>(0),
             )?,
             "Hanging piece",
         );
+        // These synthetic addresses have no archived game. Load their migrated
+        // filter values into the browse fixture after verifying the audit copy.
+        noise.execute("INSERT INTO game_puzzle_collection SELECT * FROM archived_game_puzzle_membership", [])?;
         noise.execute(
             "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<12000)
              INSERT INTO lichess_versions(puzzle,version,fen,moves)

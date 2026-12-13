@@ -28,7 +28,7 @@ export function decodeTacticFeedback(value, fen, answer) {
     }
     if (value.arrows.length === 2 && value.arrows[0].join("") === value.arrows[1].join("")) return null;
     const move = (root) => {
-      if (!isMove(root?.first_move) || root.first_move === value.best || !validScore(root.score)) {
+      if (!isMove(root?.first_move) || !validScore(root.score)) {
         throw new Error("Invalid tactic comparison");
       }
       return { san: play(new Chess(fen), root.first_move).san, score: root.score };
@@ -38,6 +38,7 @@ export function decodeTacticFeedback(value, fen, answer) {
     if (value.tried?.first_move === value.game.first_move) return null;
     return { color, depth: value.depth, best: { san: best.san, score: value.best_score }, game, tried,
       submittedGlyphs: tried ? value.tried_glyphs : value.submitted_is_game === true ? value.game_glyphs : [],
+      playedBest: value.game.first_move === value.best,
       differentBest: value.best !== answer,
       glyphs: { best: value.best_glyphs, game: value.game_glyphs, tried: value.tried_glyphs },
       shapes: value.best === answer ? value.arrows.map(([orig, dest]) => ({ orig, dest, brush: "blue" })) : [] };
@@ -104,7 +105,8 @@ export function GameTacticComparison({ feedback, multipleAnswers = false }) {
   return <div className="feedback">
     <p>Stockfish · depth {depth}</p>
     <p>{multipleAnswers || feedback.differentBest ? "Engine preference" : "Best move"} · {best.san}<MoveGlyphs glyphs={glyphs?.best} /> · {scoreText(best.score, color)}</p>
-    <p>Played in your game · {game.san}<MoveGlyphs glyphs={glyphs?.game} /> · {comparisonText(game.score, best.score, color)}</p>
+    {feedback.playedBest ? <p>You played the engine’s best move in your game.</p> :
+      <p>Played in your game · {game.san}<MoveGlyphs glyphs={glyphs?.game} /> · {comparisonText(game.score, best.score, color)}</p>}
     {tried && <p>Tried in Study · {tried.san}<MoveGlyphs glyphs={glyphs?.tried} /> · {comparisonText(tried.score, best.score, color)}</p>}
   </div>;
 }
