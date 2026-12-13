@@ -78,6 +78,11 @@ pub(crate) fn seed_puzzle_collection(tx: &Transaction<'_>) -> Result<bool> {
 }
 
 pub(crate) fn advance_puzzle_intake(tx: &Transaction<'_>) -> Result<()> {
+    // Accepted collection jobs keep their saved scope. New games already
+    // enter the shared material and mate lanes through ordinary intake.
+    if crate::db::Database::version(tx)? >= crate::db::SCHEMA {
+        return Ok(());
+    }
     seed_puzzle_collection(tx)?;
     let (cutoff, mate, material): (i64, Option<i64>, Option<i64>) = tx.query_row(
         "SELECT through_ordinal,live_mate_job,live_material_job FROM game_puzzle_archive WHERE singleton=1",
@@ -145,6 +150,7 @@ pub(crate) struct PuzzleArchiveControl {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ArchiveScanPhase {
+    Idle,
     Pausing,
     Paused,
     Failed,
@@ -156,6 +162,7 @@ pub(crate) struct ArchiveScanStatus {
     pub phase: ArchiveScanPhase,
     pub revision: i64,
     pub recent_failed: bool,
+    pub retained_controls: bool,
 }
 
 pub(crate) fn archive_scan_status(db: &Connection) -> Result<ArchiveScanStatus> {
@@ -173,7 +180,8 @@ pub(crate) fn archive_scan_status(db: &Connection) -> Result<ArchiveScanStatus> 
         (Some(job), Some("queued")) => game_payload_store::output_held(db, job),
         _ => Ok(false),
     };
-    let phase = match (paused, mate.as_deref(), material.as_deref()) {
+    let retained_controls = mate_job.is_some() || material_job.is_some();
+    let retained_phase = match (paused, mate.as_deref(), material.as_deref()) {
         (true, mate, material)
             if draining(mate_job, mate)? || draining(material_job, material)? =>
         {
@@ -182,13 +190,22 @@ pub(crate) fn archive_scan_status(db: &Connection) -> Result<ArchiveScanStatus> 
         (true, _, _) => ArchiveScanPhase::Paused,
         (_, Some("failed"), _) | (_, _, Some("failed")) => ArchiveScanPhase::Failed,
         (_, Some("done"), Some("done")) => ArchiveScanPhase::Scanned,
+        (_, None, None) => ArchiveScanPhase::Idle,
         _ => ArchiveScanPhase::Scanning,
     };
-    Ok(ArchiveScanStatus {
-        phase,
-        revision,
-        recent_failed,
-    })
+    let phase = if crate::db::Database::version(db)? >= crate::db::SCHEMA
+        && matches!(retained_phase, ArchiveScanPhase::Idle | ArchiveScanPhase::Scanned)
+    {
+        match super::tactic_scan_progress(db)?.scan {
+            "scanning" => ArchiveScanPhase::Scanning,
+            "failed" => ArchiveScanPhase::Failed,
+            "scanned" => ArchiveScanPhase::Scanned,
+            _ => retained_phase,
+        }
+    } else {
+        retained_phase
+    };
+    Ok(ArchiveScanStatus { phase, revision, recent_failed, retained_controls })
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]

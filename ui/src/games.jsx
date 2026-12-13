@@ -10,6 +10,7 @@ import { More } from "./library.jsx";
 import { emptyArchive, observeGameArchive } from "./game_archive.js";
 import { decodeGameJobs } from "./game_job_status.js";
 import { ForkReview, forkLabel } from "./fork_review.jsx";
+import { GamePuzzleCollection } from "./game_puzzles.jsx";
 import { MissedTactics } from "./missed_tactics.jsx";
 import { PositionEngineReview } from "./position_engine_review.jsx";
 import { PositionNote } from "./position_note.jsx";
@@ -51,6 +52,7 @@ const dateKey = row => row.played_on?.replaceAll(".", "-") ?? "";
 
 export function Games({ jump, addOpening, settings, sounds, openBoard, onOpeningPatterns }) {
   const [workspace, setWorkspace] = useState(null);
+  const [practiceTactic, setPracticeTactic] = useState(null);
   const [game, setGame] = useState(null);
   const viewingAnalysis = Boolean(workspace && workspace.game === game);
   const [noteAddress, setNoteAddress] = useState(null);
@@ -400,6 +402,14 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const showEngineReview = visibleGame && !example && !variation && ply < game.route.moves.length;
   const requestedAnalysis = showEngineReview && analysisIntent?.game === game && analysisIntent.ply === ply
     ? analysisIntent : null;
+  if (practiceTactic) return <section aria-label="Practice missed tactic">
+    <button onClick={() => setPracticeTactic(null)}>Back to game review</button>
+    <GamePuzzleCollection sounds={sounds} startAt={practiceTactic}
+      openGame={(id, ply, dataset) => {
+        setPracticeTactic(null);
+        openReplay({ id, ply, dataset });
+      }} />
+  </section>;
   if (viewingAnalysis && visibleGame) return <AnalyzeLine
     line={workspace.line} startPly={workspace.ply} sounds={sounds} backLabel="Back to game"
     onBack={() => setWorkspace(null)} />;
@@ -438,13 +448,17 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
         {desktop && visibleGame && <h2>{game.white} vs {game.black}</h2>}
         {visibleGame && example && <section aria-label={example.motif ? "Review missed tactic" : "Review fork"} tabIndex={-1} ref={forkReviewPanel}>
           <h3>{example.motif ?? forkLabel(example.piece)}</h3>
-          <p>{tacticLine ?? (`Verified fork move · ${exampleSan}`)}</p>
+          <p>{tacticLine ?? (`Verified fork move · ${exampleSan}`)}{example.material_gain && ` · +${example.material_gain} material`}</p>
           <div className="controls">
             <button onClick={() => reviewPosition(example.ply)}>{example.motif ? "Before your move" : "Before the fork"}</button>
             <button aria-pressed={!variation && ply > example.ply}
               onClick={() => reviewPosition(example.ply + 1)}>Played continuation · {playedSan}</button>
             <button aria-pressed={Boolean(variation)} onClick={() =>
               showVariation(example.motif ? "tactic" : "fork", example.ply, example.movement, example.continuation)}>{example.motif ? "Show tactic" : "Correct fork"} · {exampleSan}</button>
+            {example.exercise && <button onClick={() => setPracticeTactic({
+              ...example.exercise, dataset: game.dataset, game: game.id, ply: example.ply,
+              motif: example.motif, found: false,
+            })}>Practice tactic</button>}
           </div>
         </section>}
         {visibleGame && <div ref={setControlsTarget} />}

@@ -45,6 +45,8 @@ pub struct CaptureFinding {
 
 pub(crate) const CAPTURE_V1: i64 = 1;
 pub(crate) const MATE_VERSION: i64 = 1;
+pub(crate) const SHARED_MATE_VERSION: i64 = 2;
+pub(crate) const SHARED_MATERIAL_VERSION: i64 = 2;
 
 pub(crate) struct VersionedCapture<'a> {
     pub version: i64,
@@ -214,7 +216,7 @@ pub(crate) const TACTIC_DETECTORS: &[TacticDetector] = &[
         key: "mate",
         admission: Admission::Current,
         operations: ["mate_new", "mate_all"],
-        programs: &[(MATE_VERSION, scan_mates)],
+        programs: &[(SHARED_MATE_VERSION, scan_mates), (MATE_VERSION, scan_mates)],
     },
     TacticDetector {
         detector: Detector::Line(Family::Skewer),
@@ -248,7 +250,7 @@ pub(crate) const TACTIC_DETECTORS: &[TacticDetector] = &[
         key: "simple_tactics",
         admission: Admission::Simplest,
         operations: ["simple_tactics_new", "simple_tactics_all"],
-        programs: &[(1, scan_simple), (2, scan_simple_exchanges)],
+        programs: &[(SHARED_MATERIAL_VERSION, scan_simple_exchanges), (1, scan_simple)],
     },
 ];
 
@@ -625,7 +627,7 @@ mod tests {
             Ok(())
         })?;
         assert_eq!(old_count, 0);
-        assert_eq!(Detector::Simple.current_version(), 1);
+        assert_eq!(Detector::Simple.current_version(), SHARED_MATERIAL_VERSION);
         Ok(())
     }
 }

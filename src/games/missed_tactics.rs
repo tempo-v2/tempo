@@ -9,7 +9,7 @@ pub(crate) struct Finding<'a> {
     pub game: &'a str,
     pub ply: usize,
     pub played: &'a str,
-    pub motif: &'static str,
+    pub motif: &'a str,
     pub continuation: &'a [String],
 }
 
@@ -36,7 +36,7 @@ pub(crate) fn publish(
         .first()
         .ok_or_else(|| anyhow::anyhow!("Missing suggested tactic move"))?;
     ensure!(
-        played != root && continuation.len() <= 5,
+        played != root && continuation.len() <= crate::chess::exchanges::MAX_PLIES,
         "Invalid missed tactic"
     );
     let mate = scores.is_none();
@@ -117,6 +117,28 @@ struct Row {
     played_cp: Option<i64>,
     chosen_cp: Option<i64>,
     best_cp: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    exercise: Option<Exercise>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    material_gain: Option<i16>,
+}
+
+#[derive(Serialize)]
+struct Exercise {
+    puzzle: String,
+    revision: String,
+}
+
+pub(crate) fn attach_exercise(
+    tx: &Transaction<'_>, game: &str, ply: usize, key: &str, version: &str, gain: Option<i16>,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO game_review_exercise VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(game,ply) DO UPDATE SET puzzle=excluded.puzzle,version=excluded.version,
+             material_gain=excluded.material_gain",
+        params![game, ply, key, version, gain],
+    )?;
+    Ok(())
 }
 
 pub(crate) fn browse(db: &mut Connection, query: Query) -> Result<Page> {
@@ -135,8 +157,9 @@ pub(crate) fn browse(db: &mut Connection, query: Query) -> Result<Page> {
     );
     let mut stmt = snapshot.prepare(
         "SELECT f.game_id,substr(g.white,1,128),substr(g.black,1,128),f.ply,f.played,
-                f.movement,f.motif,f.continuation,f.played_cp,f.chosen_cp,f.best_cp
+                f.movement,f.motif,f.continuation,f.played_cp,f.chosen_cp,f.best_cp,e.puzzle,e.version,e.material_gain
          FROM missed_game_tactics f CROSS JOIN games g ON g.id=f.game_id
+         LEFT JOIN game_review_exercise e ON e.game=f.game_id AND e.ply=f.ply
          WHERE (f.game_id,f.ply)>(?1,?2) ORDER BY f.game_id,f.ply LIMIT ?3",
     )?;
     let raw = stmt
@@ -153,6 +176,9 @@ pub(crate) fn browse(db: &mut Connection, query: Query) -> Result<Page> {
                 r.get(8)?,
                 r.get(9)?,
                 r.get(10)?,
+                r.get::<_, Option<String>>(11)?,
+                r.get::<_, Option<String>>(12)?,
+                r.get(13)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -173,6 +199,9 @@ pub(crate) fn browse(db: &mut Connection, query: Query) -> Result<Page> {
                 played_cp,
                 chosen_cp,
                 best_cp,
+                puzzle,
+                revision,
+                material_gain,
             )| {
                 Ok(Row {
                     id,
@@ -186,6 +215,8 @@ pub(crate) fn browse(db: &mut Connection, query: Query) -> Result<Page> {
                     played_cp,
                     chosen_cp,
                     best_cp,
+                    exercise: puzzle.zip(revision).map(|(puzzle, revision)| Exercise { puzzle, revision }),
+                    material_gain,
                 })
             },
         )
@@ -225,5 +256,37 @@ pub(crate) fn accept_material_verdict(
          WHERE excluded.revision>revision",
         rusqlite::params![game, ply, revision],
     )?;
+    Ok(())
+}
+
+/// Reconcile an already accepted exercise without manufacturing engine scores.
+pub(crate) fn project_saved_exercise(
+    tx: &Transaction<'_>, game: &str, ply: usize, played: &str, motif: &str,
+    exercise: &crate::full_line::PublishedExercise, mate: bool,
+) -> Result<()> {
+    let found = exercise.branches().iter().any(|branch| branch.moves[0] == played);
+    let continuation = &exercise.route().moves;
+    let movement = &continuation[0];
+    let exact: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM missed_game_tactics WHERE game_id=?1 AND ply=?2 AND movement=?3 AND mate=?4)",
+        params![game, ply, movement, mate], |row| row.get(0),
+    )?;
+    if !exact || found {
+        tx.execute(
+            "INSERT INTO archived_review_only_game_tactics SELECT * FROM missed_game_tactics WHERE game_id=?1 AND ply=?2",
+            params![game, ply],
+        )?;
+        tx.execute("DELETE FROM missed_game_tactics WHERE game_id=?1 AND ply=?2", params![game, ply])?;
+    }
+    if !found {
+        if !exact {
+            tx.execute(
+                "INSERT INTO missed_game_tactics(game_id,ply,revision,mate,played,movement,motif,continuation)
+                 VALUES(?1,?2,1,?3,?4,?5,?6,?7)",
+                params![game, ply, mate, played, movement, motif, serde_json::to_string(continuation)?],
+            )?;
+        }
+        attach_exercise(tx, game, ply, exercise.key(), exercise.version(), None)?;
+    }
     Ok(())
 }

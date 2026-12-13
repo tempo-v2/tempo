@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use rusqlite::{
-    Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate, params,
+    Connection, Transaction, TransactionBehavior::Immediate, params,
 };
 use serde::{Deserialize, Serialize};
 
@@ -19,6 +19,13 @@ pub(crate) fn has_occurrence(db: &Connection, game: &str, ply: usize) -> Result<
         "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND ply=?2)",
         params![game, ply],
         |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn has_mate_occurrence(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND ply=?2 AND mate=1)",
+        params![game, ply], |row| row.get(0),
     )?)
 }
 
@@ -46,9 +53,6 @@ pub(crate) fn publish(
     let Some(first) = branches.first() else {
         return Ok(());
     };
-    let found = branches
-        .iter()
-        .any(|branch| branch.moves.first().is_some_and(|root| root == played));
     let version = chess::id(&[fen, &serde_json::to_string(&branches)?]);
     let exercise = PublishedExercise::from_source(
         "game-puzzle",
@@ -61,15 +65,31 @@ pub(crate) fn publish(
     )?
     .with_branches(branches)?;
     full_line_store::publish(tx, &exercise)?;
+    link_exercise(tx, game, ply, played_day, motif, played, &exercise, mate)
+}
+
+pub(crate) fn link_exercise(
+    tx: &Transaction<'_>,
+    game: &str,
+    ply: usize,
+    played_day: Option<chrono::NaiveDate>,
+    motif: &str,
+    played: &str,
+    exercise: &PublishedExercise,
+    mate: bool,
+) -> Result<()> {
+    let found = exercise.branches()
+        .iter()
+        .any(|branch| branch.moves.first().is_some_and(|root| root == played));
     tx.execute(
         "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-         ON CONFLICT(game,ply) DO UPDATE SET version=excluded.version, played_day=excluded.played_day,
+         ON CONFLICT(game,ply) DO UPDATE SET puzzle=excluded.puzzle, version=excluded.version, played_day=excluded.played_day,
              found=excluded.found,motif=excluded.motif,mate=excluded.mate
          WHERE (NOT game_puzzle_collection.mate OR excluded.mate)
-           AND (game_puzzle_collection.version,game_puzzle_collection.played_day,
+           AND (game_puzzle_collection.puzzle,game_puzzle_collection.version,game_puzzle_collection.played_day,
                 game_puzzle_collection.found,game_puzzle_collection.motif,game_puzzle_collection.mate)
-               IS NOT (excluded.version,excluded.played_day,excluded.found,excluded.motif,excluded.mate)",
+               IS NOT (excluded.puzzle,excluded.version,excluded.played_day,excluded.found,excluded.motif,excluded.mate)",
         params![game, ply, exercise.key(), exercise.version(),
             played_day.map(|day| day.to_string()).unwrap_or_default(), found, motif, mate],
     )?;
@@ -246,17 +266,12 @@ pub(crate) fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
         )?
         .ok_or_else(|| Conflict::Attempt.into());
     }
-    let current = tx
-        .query_row(
-            "SELECT version FROM game_puzzle_collection WHERE puzzle=?1",
-            [&input.puzzle],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    ensure!(
-        current.as_deref() == Some(input.revision.as_str()),
-        Conflict::PuzzleChanged
-    );
+    let current: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE puzzle=?1 AND version=?2)",
+        params![input.puzzle, input.revision],
+        |row| row.get(0),
+    )?;
+    ensure!(current, Conflict::PuzzleChanged);
     let view = full_line_store::start_practice(
         &tx,
         &input.request,

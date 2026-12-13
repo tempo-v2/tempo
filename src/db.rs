@@ -193,7 +193,7 @@ impl Database {
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
             ensure!(
-                Self::current_game_layout(&db)?,
+                Self::current_game_layout(&db)? && !crate::game_tactic_reconcile::pending(&db)?,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this earlier candidate database"
             );
             return Ok(db);
@@ -665,7 +665,7 @@ impl Database {
         let version = Self::version(&db)?;
         if version == SCHEMA {
             ensure!(Self::current_game_layout(&db)?, "earlier candidate layout is unsupported");
-            return Ok(());
+            return crate::game_tactic_reconcile::finish(&mut db);
         }
         if version < GAME_MATERIAL_MATE_SCHEMA {
             Self::migrate_through_missed_mate_review(path)?;
@@ -687,10 +687,11 @@ impl Database {
         let material_verdicts = crate::capture_publication::migrate_material_verdicts(&tx, deadline);
         tx.progress_handler(0, None::<fn() -> bool>);
         material_verdicts?;
+        tx.execute("INSERT INTO game_tactic_reconciliation(singleton) VALUES(1)", [])?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
-        Ok(())
+        crate::game_tactic_reconcile::finish(&mut db)
     }
 
     fn migrate_through_missed_mate_review(path: &Path) -> Result<()> {

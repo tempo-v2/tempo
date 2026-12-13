@@ -161,14 +161,7 @@ fn retained_mate_receipt_fences_review_and_catalog_in_both_orders() -> Result<()
             accept_mate(&mut db)?;
         }
         apply_shared(&mut db, &review, &prepared_review)?;
-        if matches!(
-            order,
-            AcceptanceOrder::BeforeMigration | AcceptanceOrder::BeforeReviewCommit
-        ) {
-            assert!(review_rows(&mut db)?.is_empty(), "{order:?}");
-        } else {
-            assert_eq!(review_rows(&mut db)?[0]["movement"], CAPTURE, "{order:?}");
-        }
+        assert!(review_rows(&mut db)?.is_empty(), "Review waits for the shared exercise");
 
         let next = offer(&db, 0, CollectionAdmission::RecentAndArchive)?;
         let lesson: Work = serde_json::from_value(next["work"].clone())?;
@@ -367,4 +360,157 @@ fn exchange_root_variation_is_addressed_and_fenced_by_engine_generation() -> Res
     apply_shared(&mut db, &second, &prepared)?;
     assert_eq!(persisted(&db)?, None);
     Ok(())
+}
+
+#[test]
+fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -> Result<()> {
+    use crate::{full_line, full_line_store, game_puzzles, review, study_store};
+    let temp = tempfile::tempdir()?;
+    let mut db = db::Database::init(&temp.path().join("db"))?;
+    let basic = "6k1/8/4p3/3q4/8/8/8/3R2K1 w - - 0 1";
+    let mut fixtures = vec![(false, "Kf1", basic, "d1d5", 1), (true, "Rxd5", basic, "d1d5", 1)];
+    if std::env::var_os("TEMPO_TEST_ANALYSIS").is_some()
+        && std::env::var_os("TEMPO_TEST_STOCKFISH").is_some()
+    {
+        fixtures.push((false, "Kf2", "6k1/8/4pn2/2pb4/4PN2/8/8/3R2K1 w - - 0 1", "e4d5", 3));
+        fixtures.push((false, "Kf1", "6k1/8/4p3/3r4/5N2/8/8/6K1 w - - 0 1", "f4d5", 0));
+    }
+    let mut game_ids = Vec::new();
+    for (index, (found, played_san, fen, best, graded_plies)) in fixtures.into_iter().enumerate() {
+        let day = chrono::Utc::now().date_naive().format("%Y.%m.%d");
+        let pgn = format!("[White \"Learner\"]\n[Black \"Opponent\"]\n[UTCDate \"{day}\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. {played_san} 1/2-1/2");
+        let archived = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+        let games::Acceptance::Added(game) = games::accept_game(&db, &archived)? else {
+            anyhow::bail!("fixture must archive a new game");
+        };
+        let bytes = crate::game_pipeline::prepare_tactics(
+            &db, &game, crate::scanner::Detector::Simple, 2, test_deadline(),
+        )?;
+        let mut findings = serde_json::Deserializer::from_slice(&bytes).into_iter::<crate::scanner::Observation>();
+        let Some(Ok(crate::scanner::Observation::Simple(finding))) = findings.next() else {
+            anyhow::bail!("missing exchange fixture");
+        };
+        let tx = db.transaction()?;
+        record(&tx, 2, &game, &finding, false)?;
+        tx.commit()?;
+        for _ in 0..250 {
+            let offered = offer(&db, 0, CollectionAdmission::RecentAndArchive)?;
+            if offered["work"].is_null() { break; }
+            let work: Work = serde_json::from_value(offered["work"].clone())?;
+            let mut followups = Vec::new();
+            let evidence = if let Some(root) = offered["root"].as_str() {
+                exchange_fixture_score(fen, &[root.into()], best, &mut followups, offered["exchange_variation"] == true)?
+            } else if let Some(probe) = offered.get("exchange_probe") {
+                let probe: crate::tactic_worker_protocol::ExchangeProbe = serde_json::from_value(probe.clone())?;
+                exchange_fixture_score(&probe.fen, &probe.roots, best, &mut followups, true)?
+            } else {
+                Evidence::Terminal
+            };
+            let prepared = prepare(&db, &work, &evidence, &followups, test_deadline())?;
+            let accepted = apply_shared(&mut db, &work, &prepared)?;
+            let before = db.total_changes();
+            let replayed = prepare(&db, &work, &evidence, &followups, test_deadline())?;
+            assert!(matches!(replayed, Prepared::Replay(_)));
+            let _ = accepted;
+            assert_eq!(db.total_changes(), before);
+        }
+        if graded_plies == 0 {
+            assert!(!game_puzzles::has_occurrence(&db, &game, 0)?);
+            assert!(!catalog::active_game_material(&db, &game, 0)?);
+            assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM missed_game_tactics WHERE game_id=?1)",
+                [&game], |r| r.get::<_, bool>(0))?);
+            continue;
+        }
+        let card = chess::id(&["game-puzzle-v1", &game, "0"]);
+        let (puzzle, version, saved_found): (String, String, bool) = db.query_row(
+            "SELECT c.puzzle,c.version,c.found FROM game_puzzle_collection c
+             JOIN lichess_cards s USING(puzzle,version) WHERE c.game=?1 AND c.ply=0 AND s.card=?2",
+            params![game, card], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(saved_found, found);
+        let exercise = full_line_store::game_exercise(&db, &puzzle, &version)?.context("shared exercise")?;
+        let route = &exercise.route().moves;
+        assert!(route.len() >= graded_plies, "expected a graded continuation: {route:?}");
+        let active_review: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM missed_game_tactics WHERE game_id=?1)", [&game], |r| r.get(0),
+        )?;
+        assert_eq!(active_review, !found);
+        let dataset = db::dataset(&db)?;
+        let practice = game_puzzles::start(&mut db, serde_json::from_value(json!({
+            "dataset":dataset,"puzzle":puzzle,"revision":version,
+            "request": format!("11111111-1111-4111-a111-{index:012}"),
+            "practice":true,
+        }))?)?;
+        assert!(practice.solution.is_none());
+        let attempts: i64 = db.query_row("SELECT count(*) FROM attempts", [], |r| r.get(0))?;
+        for step in (0..route.len()).step_by(2) {
+            let reply = review::move_full_line(&mut db, full_line::Move {
+                dataset: dataset.clone(), play: practice.play, step: step as i64, played: Some(route[step].clone()),
+            }, review::FullLineSurface::Tactics { first_card: |_| panic!("practice must stay ungraded") })?;
+            if step + 1 == route.len() {
+                assert_eq!(serde_json::to_value(reply)?["result"]["rating"], "Good");
+            }
+        }
+        assert_eq!(db.query_row("SELECT count(*) FROM attempts", [], |r| r.get::<_, i64>(0))?, attempts);
+        study_store::issue(&db, Some((&card, "tactic")))?;
+        let study_play = full_line_store::for_review(&db, study_store::state(&db)?.unwrap())?.unwrap();
+        assert_ne!(practice.play, study_play);
+        let issued = full_line_store::load(&db, study_play)?;
+        assert_eq!(issued.puzzle, puzzle);
+        for step in (0..route.len()).step_by(2) {
+            let reply = review::move_full_line(&mut db, full_line::Move {
+                dataset: dataset.clone(), play: study_play, step: step as i64, played: Some(route[step].clone()),
+            }, review::FullLineSurface::Study)?;
+            if step + 1 == route.len() {
+                assert_eq!(serde_json::to_value(reply)?["result"]["rating"], "Good");
+            }
+        }
+        game_ids.push(game);
+    }
+    assert_ne!(game_ids[0], game_ids[1]);
+    Ok(())
+}
+
+fn exchange_fixture_score(
+    fen: &str, roots: &[String], best: &str, followups: &mut Vec<ScoredPosition>, variation: bool,
+) -> Result<Evidence> {
+    use std::{io::Write, process::{Command, Stdio}};
+    if let (Some(cli), Some(engine)) = (std::env::var_os("TEMPO_TEST_ANALYSIS"), std::env::var_os("TEMPO_TEST_STOCKFISH")) {
+        let mut child = Command::new(cli).arg(engine).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        write!(child.stdin.take().context("Stockfish CLI input")?, "{}", json!({
+            "fen":fen,"options":{"depth":DEPTH,"coverage":{"kind":"best_of","moves":roots}},
+        }))?;
+        let output = child.wait_with_output()?;
+        ensure!(output.status.success(), "Stockfish failed: {}", String::from_utf8_lossy(&output.stdout));
+        let mut raw: Value = serde_json::from_slice(&output.stdout)?;
+        let line = raw["lines"][0].as_object_mut().context("Stockfish root variation")?;
+        let mut moves = line.remove("variation").context("Stockfish variation")?;
+        if variation {
+            moves.as_array_mut().context("Stockfish variation moves")?.truncate(14);
+            followups.push(ScoredPosition { fen: fen.into(), evidence: moves });
+        }
+        return Ok(serde_json::from_value(raw)?);
+    }
+    let mut board = chess::position(fen)?;
+    let selected = roots[0].clone();
+    if variation {
+        let mut moves = vec![selected.clone()];
+        board.play_unchecked(chess::parse_move(&board, &selected)?);
+        if selected == best {
+            for movement in ["e6d5", "g1f2", "g8f7"] {
+                board.play_unchecked(chess::parse_move(&board, movement)?);
+                moves.push(movement.into());
+            }
+        } else if let Some(reply) = chess::legal(&board).into_iter().find(|reply| {
+            chess::parse_move(&board, reply).is_ok_and(|movement| !movement.is_capture())
+        }) {
+            moves.push(reply);
+        }
+        followups.push(ScoredPosition { fen: fen.into(), evidence: json!(moves) });
+    }
+    Ok(Evidence::Evaluated {
+        depth: DEPTH, engine: "fixture".into(),
+        lines: vec![Root { first_move: selected.clone(),
+            score: Score::Centipawns { white: if selected == best { 100 } else { 0 } } }],
+    })
 }

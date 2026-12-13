@@ -56,7 +56,7 @@ pub(crate) fn evaluate(board: &Chess, capture: Move, budget: &mut Budget) -> Res
     }
 }
 
-fn balance(board: &Chess, learner: Color) -> i16 {
+pub(crate) fn balance(board: &Chess, learner: Color) -> i16 {
     let side = |color| -> i16 {
         Role::ALL
             .into_iter()

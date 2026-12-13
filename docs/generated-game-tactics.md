@@ -50,13 +50,17 @@ is no miss. Among proved moves within 30 CP, a safe immediate capture wins.
 Other motifs rank by the longest shortest conversion among legal defenses,
 then engine score and canonical move order. The optional teaching continuation
 may require separate fork payoff evidence. Accepted follow-up scores are saved
-before paced publication so a deferred Study offer does not rerun the engine. Games receives the accepted finding
-before that work or Queue pacing can affect Study publication.
+before publication so exact retries reuse the same receipts.
 
-Study uses the existing unique-root rule and the same-piece decisive capture
-exception. One occurrence owns one material lesson version. Publication
-preserves prior issued versions, receipts and Learning, and uses the existing
-90-day eligibility window. Games browsing reads only dataset identity,
+The Game Puzzles collection and Study bind the same published exercise
+version. An occurrence is Found if the played move is an accepted root.
+Other published occurrences appear in Games → Missed tactics with replay
+and a practice link. Both Found and Missed enter the existing 90-day Study
+eligibility policy, with the usual holds and daily allowance exemption.
+Collection practice uses the same branches and remains ungraded. Publication
+preserves issued versions, receipts and Learning, and writes the addressed
+eligibility projection without waiting for a prepared order.
+Games browsing reads only dataset identity,
 addressed archive headers and saved display facts. It admits one physical read
 with the usual optional-read deadline and steps budget, with 25 findings per page.
 The list reloads only while mounted and visible, and closes obsolete requests
@@ -95,7 +99,7 @@ reserves the same authority as a published finding. Retained submissions read
 those destination-owned facts. They can settle their original receipt without
 changing a destination that already accepted the shared verdict. An accepted mate
 at the exact game, ply, FEN and played move takes precedence, including when it
-arrives after an ordinary material verdict. The stopped schema 96 migration
+arrives after an ordinary material verdict. The stopped schema 97 migration
 imports the accepted authority and mate facts from predecessor rows. It leaves
 the Runner work, score cursors, and receipts in place.
 
@@ -124,12 +128,29 @@ empty lane polls again after five seconds. Drain finishes when both lanes
 have reported idle within that poll interval and any unresolved submissions
 have settled.
 
-The exchange candidate program uses a shared 10,000-node, 12-ply legal
-capture search on one destination square. Exchange observations carry the
-reversible game prefix and a bounded local witness. The companion validates
-the history against the addressed position and can save a legal root variation
-with its score. An engine generation change clears both. Revision 1 remains
-the admitted program while exchange continuation qualification is incomplete.
+The shared material detector's revision 2 includes Winning exchange. Its
+12-ply, 10,000-node Chess search evaluates legal captures on one square.
+Root scoring uses the archived reversible prefix. The worker saves legal
+principal variations and checks the strongest off-square defense before
+accepting a positive material ledger. Each saved probe advances an addressed
+checkpoint. A generation mismatch clears both the ranking and continuation
+evidence. A game occurrence can spend at most 24 off-square searches and
+64 later-learner root searches in one generation. A second generation is
+permitted once after an engine change.
+
+An exchange needs an independently proved material gain of at least one
+point for every root within 30 centipawns of best, all on the same square.
+The graded route includes later captures only where the complete legal-root
+frame fits the published branch. Optional post-answer feedback replays up to
+12 validated plies, including a final opponent reply. An unfinished or
+refuted exchange cannot publish one side of the lesson.
+
+Schema 97 reconciles saved exercise versions in indexed batches of 32
+occurrences. Each committed batch preserves its cursor, and serving waits
+for the stopped reconciliation to finish. A previously issued version
+remains addressable. Retained review rows without a shared lesson remain
+in the review archive. New imports and explicit archive scans use the shared
+revision. Accepted older scan jobs retain their inputs and checkpoints.
 
 ## Pins, skewers and discoveries
 

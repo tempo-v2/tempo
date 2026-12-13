@@ -302,11 +302,14 @@ pub(crate) fn apply_detector_in(
         );
         match observation {
             Observation::Mate(finding) => {
-                if collection_only {
+                if crate::db::Database::version(tx)? >= crate::db::SCHEMA {
+                    found += game_mates::publish_shared(tx, &batch.game, finding)?;
+                } else if collection_only {
                     crate::game_puzzles::publish_mate(tx, &batch.game, day, finding)?;
                     continue;
+                } else {
+                    found += game_mates::publish(tx, &batch.game, finding)?;
                 }
-                found += game_mates::publish(tx, &batch.game, finding)?;
                 crate::capture_publication::settle_fork_mate_prerequisite(
                     tx,
                     &batch.game,
@@ -373,13 +376,15 @@ pub(crate) fn apply_detector_in(
                 found += games::record_capture(tx, &batch.game, batch.version, capture)?;
             }
             Observation::Simple(finding) => {
-                if let Some(archive) = collection_scope {
+                if let Some(archive) = collection_scope
+                    && batch.version != scanner::SHARED_MATERIAL_VERSION
+                {
                     let accepted_mate = game_mates::has_accepted_mate(tx, &batch.game, finding.ply)?;
                     found += capture_publication::simplest::record_collection(
                         tx, batch.version, &batch.game, finding, archive, accepted_mate,
                     )?;
                 } else {
-                    found += capture_publication::simplest::record(tx, batch.version, &batch.game, finding, checkpoint.archive)?;
+                    found += capture_publication::simplest::record(tx, batch.version, &batch.game, finding, collection_scope.unwrap_or(checkpoint.archive))?;
                 }
             }
             Observation::Material(finding) => {

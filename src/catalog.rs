@@ -3039,14 +3039,20 @@ pub fn qualify_game_tactic(
     } else {
         archive_game_tactic_content(db, &id)?;
     }
-    db.execute(
-        "UPDATE tactics SET route=?2 WHERE id=?1",
-        params![id, plan.route],
-    )?;
-    db.execute(
-        "UPDATE cards SET answers=?2 WHERE id=?1",
-        params![id, plan.answers],
-    )?;
+    if crate::full_line_store::published_version(db, &id)?.is_some() {
+        let key = crate::full_line_store::current_game_exercise_key(db, &id)?;
+        let (namespace, local) = key.split_once(':').context("Invalid game exercise key")?;
+        let exercise = crate::full_line::PublishedExercise::from_source(
+            namespace, local, chess::id(&["retained-capture", &plan.answers]),
+            Route { fen: fen.to_owned(), moves: vec![answers[0].clone()] },
+        )?.with_branches(answers.iter().map(|movement| crate::full_line::Branch {
+            moves: vec![movement.clone()], endings: vec![], checkmate_finish: false,
+        }).collect())?;
+        revise_game_line(db, &id, &exercise, answers, "Hanging piece")?;
+    } else {
+        db.execute("UPDATE tactics SET route=?2 WHERE id=?1", params![id, plan.route])?;
+        db.execute("UPDATE cards SET answers=?2 WHERE id=?1", params![id, plan.answers])?;
+    }
     Ok(if answers.len() == 1 {
         GameTacticQualification::Narrowed
     } else {
@@ -3383,6 +3389,19 @@ pub(crate) fn accept_material_verdict(
          ON CONFLICT(game_id,ply) DO UPDATE SET revision=excluded.revision
          WHERE excluded.revision>revision",
         rusqlite::params![game, ply, revision],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn extend_game_puzzle_recency(
+    db: &Connection, card: &str, day: Option<chrono::NaiveDate>,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO game_puzzle_day VALUES(?1,?2)
+         ON CONFLICT(card) DO UPDATE SET played_day=excluded.played_day
+         WHERE excluded.played_day IS NOT NULL AND
+            (played_day IS NULL OR excluded.played_day>played_day)",
+        (card, day.map(|day| day.to_string())),
     )?;
     Ok(())
 }

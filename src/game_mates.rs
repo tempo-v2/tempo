@@ -5,7 +5,7 @@ use crate::{
     scanner::MateFinding,
     tactic_worker_protocol::{Root, Score, Side},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use pgn_reader::shakmaty::{Chess, Color, Position};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::BTreeMap;
@@ -331,6 +331,93 @@ pub(crate) fn accept_material_mate(
         "INSERT INTO game_material_mate_facts(game_id,ply,fen,played) VALUES(?1,?2,?3,?4)
          ON CONFLICT DO NOTHING",
         params![game, ply, fen, played],
+    )?;
+    Ok(())
+}
+
+/// Current mate publication uses the same exercise intake for scheduled and
+/// on-demand practice, including when the learner played a shortest mate.
+pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -> Result<usize> {
+    use crate::game_tactic_publication::{QualifiedGameTactic, publish_qualified_game_tactic};
+    let accepted: Option<String> = tx.query_row(
+        "SELECT outcome FROM game_mate_findings WHERE game_id=?1 AND ply=?2",
+        params![game, finding.ply], |row| row.get(0),
+    ).optional()?;
+    if accepted.as_deref() == Some("covered")
+        || (accepted.is_some() && crate::game_puzzles::has_mate_occurrence(tx, game, finding.ply)?)
+    {
+        return Ok(0);
+    }
+    let board = chess::position(&finding.fen)?;
+    let proof = &finding.proof;
+    ensure!(
+        chess::position_id(&board) == finding.position
+            && chess::uci(chess::parse_move(&board, &finding.played)?) == finding.played
+            && matches!(proof.distance, 1 | 2)
+            && !proof.routes.is_empty()
+            && proof.routes.iter().all(|moves| moves.len() == usize::from(proof.distance) * 2 - 1),
+        "Invalid archived mate finding"
+    );
+    let played = proof.accepts(&finding.played);
+    let day = crate::games::archived_source_day(tx, game)?;
+    let label = if proof.distance == 1 { "Mate in 1" } else { "Mate in 2" };
+    let existing: Option<String> = tx.query_row(
+        "SELECT card FROM game_mate_cards WHERE position_id=?1", [&finding.position], |row| row.get(0),
+    ).optional()?;
+    let (outcome, card) = if finding.covered && !played {
+        crate::games::missed_tactics::withdraw_material_review(tx, game, finding.ply)?;
+        catalog::withdraw_game_material_at(tx, game, finding.ply)?;
+        crate::game_puzzles::withdraw_material(tx, game, finding.ply)?;
+        ("covered", None)
+    } else {
+        let card = existing.clone().unwrap_or_else(|| chess::id(&["game-puzzle-v1", game, &finding.ply.to_string()]));
+        let exercise = if existing.is_some() {
+            crate::full_line_store::game_exercise_for_card(tx, &card)?.context("Missing deduplicated mate solution")?
+        } else {
+            let key = crate::full_line_store::current_game_exercise_key(tx, &card)?;
+            let (namespace, id) = key.split_once(':').context("Invalid game exercise key")?;
+            PublishedExercise::from_source(namespace, id, "short-mate-1".to_owned(), chess::Route {
+                fen: finding.fen.clone(), moves: proof.routes[0].clone(),
+            })?.with_branches(proof.routes.iter().map(|moves| Branch {
+                moves: moves.clone(), endings: vec![], checkmate_finish: true,
+            }).collect())?
+        };
+        publish_qualified_game_tactic(tx, QualifiedGameTactic {
+            game, ply: finding.ply, played: &finding.played, label, day, exercise: &exercise,
+            demonstration: &proof.routes[0], material_gain: None, scores: None, existing_study_card: existing.as_deref(),
+        })?;
+        if existing.is_none() {
+            tx.execute(
+                "INSERT INTO game_mate_cards(position_id,card,distance) VALUES (?1,?2,?3)",
+                params![finding.position, card, proof.distance],
+            )?;
+        } else {
+            catalog::withdraw_game_material_at(tx, game, finding.ply)?;
+        }
+        (if existing.is_none() { "published" } else { "duplicate" }, Some(card))
+    };
+    if let Some(existing) = catalog_card(tx, game, finding.ply)? {
+        settle_material_audit(tx, &existing, if outcome == "published" { "replaced" } else { "withdrawn" })?;
+    }
+    tx.execute(
+        "INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome,card)
+         VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT DO NOTHING",
+        params![game, finding.ply, finding.position, proof.distance, outcome, card],
+    )?;
+    Ok(1)
+}
+
+pub(crate) fn record_reconciled_mate(
+    tx: &Transaction<'_>, game: &str, ply: usize, played: &str, card: &str,
+    exercise: &PublishedExercise,
+) -> Result<()> {
+    let position = chess::position_id(&chess::position(&exercise.route().fen)?);
+    let found = exercise.branches().iter().any(|branch| branch.moves[0] == played);
+    tx.execute(
+        "INSERT INTO game_mate_findings(game_id,ply,position_id,distance,outcome,card)
+         VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT DO NOTHING",
+        params![game, ply, position, exercise.route().moves.len().div_ceil(2),
+            if found { "played" } else { "published" }, card],
     )?;
     Ok(())
 }

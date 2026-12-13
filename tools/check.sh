@@ -151,7 +151,7 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::sealed_fork_resumes_with_its_saved_revision
     check_boundary game_pipeline::tests::a_substituted_detector_uses_the_same_seal_and_material_intake
     check_boundary capture_publication::simplest::tests::direct_capture_at_thirty_beats_the_higher_scored_fork
-    check_boundary capture_publication::simplest::tests::review_commits_before_study_pacing_and_is_independent_of_legacy_payloads
+    check_boundary capture_publication::simplest::tests::unpaired_review_is_withheld_and_retained_publishers_use_accepted_verdicts
     check_boundary capture_publication::simplest::tests::ready_archive_continuation_gets_a_turn_after_eight_fresh_commits
     check_boundary capture_publication::simplest::tests::deferred_study_and_game_review_get_turns_across_both_origins
     check_boundary capture_publication::tests::tactic_socket_reviews_shared_games_while_predecessor_remains_deferred
@@ -162,6 +162,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::retained_mate_tests::older_scored_mate_fences_both_destinations
     check_boundary capture_publication::simplest::retained_mate_tests::exact_mate_survives_material_withdrawal
     check_boundary capture_publication::simplest::retained_mate_tests::exchange_root_variation_is_addressed_and_fenced_by_engine_generation
+    check_boundary capture_publication::simplest::retained_mate_tests::shared_exchange_publishes_the_same_version_for_games_study_and_collection
     check_boundary scanner::tests::exchange_revision_emits_standalone_candidates_with_reversible_history
     check_boundary chess::exchanges::tests::legal_exchange_orders_and_control_positions
     check_boundary chess::exchanges::tests::incomplete_search_cannot_confirm_a_capture

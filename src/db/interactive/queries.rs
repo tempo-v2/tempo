@@ -377,6 +377,7 @@ pub(crate) struct GamePuzzleArchiveStatus {
     phase: &'static str,
     revision: i64,
     recent_failed: bool,
+    retained_controls: bool,
 }
 
 pub(crate) fn game_puzzle_archive_status(
@@ -388,19 +389,25 @@ pub(crate) fn game_puzzle_archive_status(
     db::check_dataset(&snapshot, &query.dataset)?;
     let scan = job_store::archive_scan_status(&snapshot)?;
     let phase = match scan.phase {
+        ArchiveScanPhase::Idle => "idle",
         ArchiveScanPhase::Pausing => "pausing",
         ArchiveScanPhase::Paused => "paused",
         ArchiveScanPhase::Failed => "failed",
         ArchiveScanPhase::Scanning => "scanning",
         ArchiveScanPhase::Scanned => {
-            if crate::capture_publication::simplest::archive_collection_pending(&snapshot)? {
+            if crate::capture_publication::simplest::archive_collection_pending(&snapshot)?
+                || (db::Database::version(&snapshot)? >= db::SCHEMA
+                    && crate::capture_publication::simplest::review_pending(&snapshot)?)
+            {
                 "qualifying"
             } else {
                 "complete"
             }
         }
     };
-    Ok(GamePuzzleArchiveStatus { phase, revision: scan.revision, recent_failed: scan.recent_failed })
+    Ok(GamePuzzleArchiveStatus { phase, revision: scan.revision, recent_failed: scan.recent_failed,
+        retained_controls: scan.retained_controls,
+    })
 }
 
 query!(game_puzzle_archive, GamePuzzleArchiveQuery, GamePuzzleArchiveStatus,

@@ -493,7 +493,7 @@ test("mounted Games opens a confirmed tactic and replays the proved continuation
     route: { fen: "4k3/8/8/4n3/8/8/8/R6K w - - 0 1", moves: ["a1a2"] },
   };
   const finding = { ...game, ply: 0, played: "a1a2", movement: "a1e1", motif: "Pin",
-    continuation: ["a1e1", "e8f7", "e1e5"] };
+    continuation: ["a1e1", "e8f7", "e1e5"], exercise: { puzzle: "fixture:tactic", revision: "v2" } };
   const reads = [];
   t.mock.method(globalThis, "fetch", async path => {
     const request = new URL(path, "http://tempo.test");
@@ -536,6 +536,7 @@ test("mounted Games opens a confirmed tactic and replays the proved continuation
     await click("Pin · Learner vs Opponent");
     const panel = document.querySelector('[aria-label="Review missed tactic"]');
     assert.match(panel.textContent, /Re1 Kf7 Rxe5/);
+    assert.ok(button("Practice tactic"));
     await click("Show tactic · Re1");
     assert.equal(button("Show tactic · Re1").getAttribute("aria-pressed"), "true");
     await click("All games");

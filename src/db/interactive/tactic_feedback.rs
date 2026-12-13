@@ -38,6 +38,30 @@ fn read(
     )
 }
 
+pub(crate) fn demonstration_query(
+    database: PathBuf,
+) -> Query<(String, i64), Option<crate::capture_publication::exchange::Demonstration>> {
+    Query { database, slot: Reader::TacticDemonstration, read: demonstration }
+}
+
+fn demonstration(
+    db: &mut Connection,
+    (dataset, play): (String, i64),
+) -> Result<Option<crate::capture_publication::exchange::Demonstration>> {
+    use rusqlite::{OptionalExtension, params};
+    let tx = db.transaction()?;
+    ensure!(db::dataset(&tx)? == dataset, Conflict::Dataset);
+    let result: Option<String> = tx.query_row(
+        "SELECT d.demonstration FROM lichess_plays p
+         JOIN lichess_versions v USING(puzzle,version)
+         JOIN game_tactic_demonstrations d ON d.puzzle=p.puzzle AND d.version=p.version
+            AND d.root=coalesce(p.branch,json_extract(v.moves,'$[0]'))
+         WHERE p.id=?1 AND p.result IS NOT NULL AND p.mode IN ('study','practice')",
+        params![play], |row| row.get(0),
+    ).optional()?;
+    Ok(result.as_deref().map(serde_json::from_str).transpose()?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

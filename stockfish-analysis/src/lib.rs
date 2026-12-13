@@ -53,6 +53,7 @@ pub enum Coverage {
     All {},
     Top { count: u8 },
     Moves { moves: Vec<String> },
+    BestOf { moves: Vec<String> },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -402,6 +403,7 @@ impl Search {
             .into_iter()
             .map(|play| UciMove::from_move(play, MODE))
             .collect();
+        let strongest_only = matches!(&options.coverage, Coverage::BestOf { .. });
         let (roots, lines, restricted) = match options.coverage {
             Coverage::All {} => {
                 let count = legal.len();
@@ -412,7 +414,7 @@ impl Search {
                 (legal, count, false)
             }
             Coverage::Top { .. } => return Err(invalid("top count must be between 1 and 10")),
-            Coverage::Moves { moves } => {
+            Coverage::Moves { moves } | Coverage::BestOf { moves } => {
                 if moves.is_empty() || moves.len() > MAX_ROOTS {
                     return Err(invalid("expected a nonempty set of legal moves"));
                 }
@@ -425,7 +427,7 @@ impl Search {
                         return Err(invalid("candidate moves must be legal and distinct"));
                     }
                 }
-                let count = roots.len();
+                let count = if strongest_only { 1 } else { roots.len() };
                 (roots, count, true)
             }
         };

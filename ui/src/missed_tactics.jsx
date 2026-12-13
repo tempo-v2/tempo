@@ -12,8 +12,10 @@ function decode(data, dataset) {
     if (typeof row.id !== "string" || !Number.isInteger(row.ply) || row.ply < 0 || row.ply >= 1024 ||
         typeof row.white !== "string" || typeof row.black !== "string" || typeof row.motif !== "string" ||
         !movePattern.test(row.played) || !Array.isArray(row.continuation) ||
-        row.continuation.length < 1 || row.continuation.length > 5 ||
+        row.continuation.length < 1 || row.continuation.length > 12 ||
         !row.continuation.every(move => movePattern.test(move)) ||
+        (row.exercise !== undefined && (typeof row.exercise?.puzzle !== "string" || typeof row.exercise?.revision !== "string")) ||
+        (row.material_gain !== undefined && (!Number.isInteger(row.material_gain) || row.material_gain < 1)) ||
         row.continuation[0] !== row.movement || row.played === row.movement) {
       throw new Error("The missed tactics reply contained an invalid move.");
     }

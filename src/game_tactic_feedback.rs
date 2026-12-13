@@ -106,7 +106,7 @@ fn insert(
     let Evidence::Evaluated { depth, lines, .. } = evidence else {
         anyhow::bail!("Missing evaluated tactic scores");
     };
-    ensure!(lines.first().is_some_and(|root| root.first_move == best) && played != best);
+    ensure!(lines.first().is_some_and(|root| root.first_move == best));
     let scores = serde_json::to_string(lines)?;
     match markup {
         Markup::Capture => {
@@ -171,7 +171,7 @@ pub(crate) fn read(
         .next()
         .filter(|root| root.first_move == best)
         .ok_or_else(|| anyhow::anyhow!("Missing best tactic score"))?;
-    let mut game = None;
+    let mut game = (played == best.first_move).then(|| best.clone());
     let mut tried = None;
     for root in lines {
         if root.first_move == played {
@@ -276,4 +276,28 @@ mod tests {
         assert_eq!(feedback(None)?["arrows"], json!([]));
         Ok(())
     }
+}
+
+pub(crate) fn publish_demonstrations(
+    tx: &rusqlite::Transaction<'_>,
+    exercise: &crate::full_line::PublishedExercise,
+    demonstrations: &[crate::capture_publication::exchange::Demonstration],
+) -> Result<()> {
+    ensure!(demonstrations.len() == exercise.branches().len(), "Missing branch demonstration");
+    for (branch, proof) in exercise.branches().iter().zip(demonstrations) {
+        ensure!(
+            proof.gain >= 1 && proof.moves.starts_with(&branch.moves)
+                && proof.moves.len() <= crate::chess::exchanges::MAX_PLIES,
+            "Invalid exchange demonstration"
+        );
+        crate::chess::board_at(&crate::chess::Route {
+            fen: exercise.route().fen.clone(), moves: proof.moves.clone(),
+        }, proof.moves.len())?;
+        tx.execute(
+            "INSERT INTO game_tactic_demonstrations VALUES(?1,?2,?3,?4)
+             ON CONFLICT DO NOTHING",
+            params![exercise.key(), exercise.version(), branch.moves[0], serde_json::to_string(proof)?],
+        )?;
+    }
+    Ok(())
 }

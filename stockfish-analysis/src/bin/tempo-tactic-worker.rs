@@ -84,6 +84,7 @@ async fn turn(
     let mut offered_root = None;
     let mut offered_history = None;
     let mut exchange_variation = false;
+    let mut exchange_probe: Option<wire::ExchangeProbe> = None;
     let (work, mut root, mut followups, mut next_fen) = match pending.as_ref() {
         Some(Message::Submit {
             work,
@@ -116,10 +117,11 @@ async fn turn(
                 offered_history = serde_json::from_value::<Option<wire::PositionHistory>>(
                     reply["history"].take(),
                 )?;
-                ensure!(offered_root.is_some() || !matches!(work.kind, wire::FindingKind::Simple { .. }),
+                exchange_probe = serde_json::from_value(reply["exchange_probe"].take())?;
+                ensure!(offered_root.is_some() || exchange_probe.is_some() || !matches!(work.kind, wire::FindingKind::Simple { .. }),
                     "Missing restricted tactic root");
-                exchange_variation = reply["exchange_variation"] == true;
-                let fen = work.fen.clone();
+                exchange_variation = reply["exchange_variation"] == true || exchange_probe.is_some();
+                let fen = exchange_probe.as_ref().map_or_else(|| work.fen.clone(), |probe| probe.fen.clone());
                 (work, None, Vec::new(), Some(fen))
             }
         }
@@ -134,7 +136,9 @@ async fn turn(
             let Ok(permit) = admission.try_acquire() else {
                 break Failure::Busy;
             };
-            let (depth, coverage) = if let Some(movement) = offered_root.take() {
+            let (depth, coverage) = if let Some(probe) = exchange_probe.take() {
+                (work.depth, Coverage::BestOf { moves: probe.roots })
+            } else if let Some(movement) = offered_root.take() {
                 (work.depth, Coverage::Moves { moves: vec![movement] })
             } else if let Some(moves) = comparison.take() {
                 (wire::FORK_COMPARISON_DEPTH, Coverage::Moves { moves })

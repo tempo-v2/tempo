@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 #[path = "capture_answer_recheck.rs"]
 mod answer_recheck;
 mod line_qualification;
+pub(crate) mod exchange;
 pub(crate) mod simplest;
 pub(crate) use line_qualification::record as record_line;
 
@@ -908,6 +909,7 @@ pub(crate) fn publish(
     let material_authority = db::Database::version(tx)? >= db::SCHEMA;
     if learner_mate && material_authority {
         game_mates::accept_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
+        crate::game_puzzles::withdraw_material(tx, &work.game, work.ply)?;
     }
     if !learner_mate && catalog::material_verdict_revision(tx, &work.game, work.ply)? > 0 {
         settle_replaced_material(tx, &candidate, evidence)?;
@@ -923,7 +925,11 @@ pub(crate) fn publish(
         let Some(PreparedMaterial::CaptureAnswerRecheck(decision)) = prepared else {
             return Err(StaleWork.into());
         };
-        return answer_recheck::apply(tx, &candidate, evidence, decision, permit);
+        let result = answer_recheck::apply(tx, &candidate, evidence, decision, permit)?;
+        if material_authority && matches!(result.as_str(), "published" | "revised") {
+            crate::game_tactic_reconcile::link_accepted_study(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
+        }
+        return Ok(result);
     }
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
     let decision = tactic_qualification::qualify(&board, &candidate.roots, evidence)
@@ -956,6 +962,9 @@ pub(crate) fn publish(
             learner_mate,
             permit,
         )?;
+        if material_authority && outcome == "published" {
+            crate::game_tactic_reconcile::link_accepted_study(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
+        }
         ensure!(
             tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
             "Fork recheck exceeds its transaction row budget"
@@ -999,7 +1008,11 @@ pub(crate) fn publish(
         if catalog::active_game_material(tx, &work.game, work.ply)? {
             permit.require()?;
         }
-        let removed = catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
+        let removed = if material_authority {
+            crate::game_tactic_publication::withdraw_material(tx, &work.game, work.ply)?
+        } else {
+            catalog::withdraw_game_material_at(tx, &work.game, work.ply)?
+        };
         ("best_outside_candidates", removed)
     } else {
         match work.kind {
@@ -1038,6 +1051,9 @@ pub(crate) fn publish(
     if matches!(outcome, "published" | "narrowed") {
         let day = games::archived_source_day(tx, &work.game)?;
         catalog::publish_game_puzzle_day(tx, &card, day)?;
+        if material_authority {
+            crate::game_tactic_reconcile::link_accepted_study(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
+        }
     }
     let encoded = serde_json::to_string(evidence)?;
     if work.kind == FindingKind::Capture {
@@ -1865,6 +1881,13 @@ fn settle_capture_material_audit(
         catalog::release_retained_game_tactic(tx, &card.card)?;
         let day = games::archived_source_day(tx, game)?;
         catalog::publish_game_puzzle_day(tx, &card.card, day)?;
+    }
+    if settled && db::Database::version(tx)? >= db::SCHEMA {
+        if outcome == "withdrawn" {
+            crate::game_tactic_publication::withdraw_material(tx, game, ply)?;
+        } else {
+            crate::game_tactic_reconcile::link_accepted_study(tx, game, ply, &card.fen, &card.played)?;
+        }
     }
     Ok(())
 }

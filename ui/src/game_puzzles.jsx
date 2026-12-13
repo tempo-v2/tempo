@@ -8,6 +8,7 @@ const base = "tactics/game-puzzles";
 const archiveURL = base + "/archive";
 const filters = [["all", "All"], ["found", "Found"], ["missed", "Missed"]];
 const phases = {
+  idle: "Archive scan has not started",
   scanning: "Scanning your game archive…",
   qualifying: "Verifying tactics from your games…",
   pausing: "Pausing after the current game…",
@@ -94,6 +95,23 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
     }
   }
 
+  async function scanArchive() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPending({ scan: true });
+    setIssue(null);
+    try {
+      const receipt = await commandAttempt("games/jobs", { provider: "archive", operation: "scan" });
+      if (!Number.isSafeInteger(receipt?.id) || receipt.id <= 0) throw new Error("Could not confirm the archive scan.");
+      setRefresh(value => value + 1);
+    } catch (error) {
+      setIssue(error.message);
+    } finally {
+      inFlight.current = false;
+      setPending(null);
+    }
+  }
+
   const current = status && status.revision >= (accepted?.revision ?? 0) ? status : null;
   const active = current?.phase === "scanning" || current?.phase === "qualifying";
   const paused = ["paused", "pausing"].includes(current?.phase);
@@ -105,7 +123,9 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
   return <div className="controls">
     {!current && accepted && <span role="status">{confirmation}</span>}
     <span role="status">{current ? phases[current.phase] : "Archive status unavailable"}</span>
-    {action && !pending && <button onClick={() => control({ dataset, revision: current.revision, paused: active })}>{action}</button>}
+    {action && current?.retained_controls !== false && !pending && <button onClick={() => control({ dataset, revision: current.revision, paused: active })}>{action}</button>}
+    {current?.retained_controls === false && !active && !pending &&
+      <button onClick={scanArchive}>Scan archive</button>}
     {current?.recent_failed && !pending && <button onClick={() => control({
       dataset, revision: current.revision, retry_recent: true, paused,
     })}>Retry recent game qualification</button>}
@@ -114,7 +134,7 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
   </div>;
 }
 
-function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }) {
+function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, startAt }) {
   const [filter, setFilter] = useState("all");
   const [pages, setPages] = useState([null]);
   const [snapshot, setSnapshot] = useState(null);
@@ -234,10 +254,17 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
     if (visible.page.rows.length) void start(visible.page.rows[0]);
   }, [nextEntry, visible]);
 
+  const openedAddress = useRef(null);
+  useEffect(() => {
+    if (!startAt || startAt.dataset !== dataset || recovering || play || openedAddress.current === startAt) return;
+    openedAddress.current = startAt;
+    void start(startAt);
+  }, [startAt, dataset, recovering, play]);
+
   if (play) {
     const { view, entry } = play;
     const rows = visible?.page?.rows ?? [];
-    const index = rows.findIndex(item => item.puzzle === entry.puzzle);
+    const index = rows.findIndex(item => item.game === entry.game && item.ply === entry.ply);
     const following = index >= 0 && rows[index + 1];
     const nextPage = index >= 0 && visible?.page?.next;
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds}
@@ -285,7 +312,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
     {visible?.page && <>
       {visible.page.rows.length === 0 && <p>No playable game puzzles match this filter yet.</p>}
       <ul className="items">
-        {visible.page.rows.map(entry => <li key={entry.puzzle}>
+        {visible.page.rows.map(entry => <li key={`${entry.game}:${entry.ply}`}>
           <button disabled={recovering || startState?.pending || Boolean(startState?.command)} onClick={() => start(entry)}>
             {entry.played_day || "Undated game"} · Move {Math.floor(entry.ply / 2) + 1} · {entry.found ? "Found" : "Missed"}
           </button>

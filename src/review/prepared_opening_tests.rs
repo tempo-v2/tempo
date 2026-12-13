@@ -389,7 +389,14 @@ fn schema_88_opening_pass_migrates_with_its_active_run_and_receipt() -> Result<(
          ALTER TABLE study_order_entry DROP COLUMN opening_prepared;
          ALTER TABLE queue_opening_pass DROP COLUMN opening_prepared;
          ALTER TABLE simple_game_tactic_work DROP COLUMN exchange_variations;
-         DROP TABLE game_material_mate_facts;
+             ALTER TABLE simple_game_tactic_work DROP COLUMN exchange_step;
+             ALTER TABLE simple_game_tactic_work DROP COLUMN exchange_progress;
+         DROP TABLE game_review_exercise;
+             DROP TABLE game_tactic_demonstrations;
+             DROP TABLE game_tactic_reconciliation;
+             DROP TABLE archived_review_only_game_tactics;
+             DROP TABLE archived_game_puzzle_membership;
+             DROP TABLE game_material_mate_facts;
          DROP TABLE catalog_game_material_verdicts;
          DROP TABLE game_material_review_verdicts;
          DROP TABLE game_material_mate_withdrawals;
