@@ -352,6 +352,22 @@ mod tests {
         assert!(crate::uploads::reclaim_payload(&mut db, &[], 0)?);
         assert!(!game_payload_store::output_held(&db, job.id)?);
         assert!(game_payload_store::output_available(&db, "detector")?);
+        let dataset = crate::db::dataset(&db)?;
+        puzzle_archive_control(
+            &mut db,
+            PuzzleArchiveControl {
+                dataset,
+                revision: 0,
+                paused: true,
+                retry_recent: false,
+            },
+        )?;
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status,detector_version,deferred_intake,tactic_detector)
+             VALUES('archive','','mate_new','queued',1,'detector','mate')", [],
+        )?;
+        let expected = db.last_insert_rowid();
+        assert_eq!(claim(&mut db, None, true, true)?.unwrap().id, expected);
         Ok(())
     }
 
