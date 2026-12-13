@@ -1270,13 +1270,18 @@ const tacticBacklogs = [
 ];
 
 export function Tactics({ openGame, sounds, captured, overlayOpen, libraryJump, onLibraryJump,
-  playbackDelayMs, showLichessAnalysis, onEditCard }) {
+  playbackDelayMs, onBacklogStudy, showLichessAnalysis, onEditCard }) {
   const [page, setPage] = useState("packs");
   const [gameTab, setGameTab] = useState("puzzles");
   const libraryButton = useRef(null);
   const openingCapture = Boolean(libraryJump && captured?.id === libraryJump);
   const visiblePage = openingCapture ? "library" : page;
   const backlog = tacticBacklogs.find(item => item.source === visiblePage && (visiblePage !== "games" || gameTab === "study"));
+  useEffect(() => {
+    if (!backlog || !onBacklogStudy) return;
+    onBacklogStudy(backlog.source);
+    return () => onBacklogStudy(null);
+  }, [backlog, onBacklogStudy]);
   useLayoutEffect(() => {
     if (!openingCapture) return;
     setPage("library");

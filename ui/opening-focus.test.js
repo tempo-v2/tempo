@@ -8,6 +8,7 @@ import { Chess } from "chess.js";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { installBoardGeometry } from "./board-fixture.js";
 
 const scopePath = "/api/study/opening-focus";
 const journalKey = "tempo.opening-focus:original";
@@ -26,6 +27,7 @@ test("mounted Opening study settles the original start before starting a differe
     loader: { ".css": "empty" }, write: false,
   });
   for (const scenario of [
+    { label: "playback follows mounted recall and backlog Study", playback: true, names: ["First line", "Second line"] },
     { label: "accepted start with a lost reply and an unavailable Study status", accepted: true,
       failStatus: true, names: ["First line", "Second line"] },
     { label: "accepted start with renamed display labels", accepted: true, names: ["Former line title", "Renamed line"] },
@@ -68,7 +70,10 @@ test("mounted Opening study settles the original start before starting a differe
       });
       const globals = {
         window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true,
-        requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+        requestAnimationFrame: scenario.playback
+          ? callback => setTimeout(() => callback(performance.now()), 1)
+          : callback => setTimeout(callback, 0),
+        cancelAnimationFrame: id => clearTimeout(id),
         getComputedStyle: () => ({ getPropertyValue: () => "" }),
         ResizeObserver: class { observe() {} disconnect() {} },
         sessionStorage: storage(session), localStorage: storage(new Map([["tempo-v2-board-sounds", "false"]])),
@@ -76,6 +81,11 @@ test("mounted Opening study settles the original start before starting a differe
       const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
       for (const [key, value] of Object.entries(globals)) {
         Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+      }
+      const restoreGeometry = scenario.playback ? installBoardGeometry(window) : null;
+      if (scenario.playback) {
+        t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1000 });
+        t.mock.method(performance, "now", () => Date.now());
       }
 
       let dataset = "original";
@@ -104,6 +114,9 @@ test("mounted Opening study settles the original start before starting a differe
       const additions = [];
       const additionDeliveries = [];
       const drills = [];
+      const playbackReads = [];
+      let playbackDelay = 100;
+      let playbackUnavailable = false;
       const stops = [];
       const nexts = [];
       const countsReads = [];
@@ -128,7 +141,11 @@ test("mounted Opening study settles the original start before starting a differe
         const url = new URL(path, "http://tempo.test");
         switch (url.pathname) {
           case "/api/context": return Response.json({ dataset: contextDataset ?? dataset });
-          case "/api/settings/opening-playback": return Response.json({ delay_ms: 100 });
+          case "/api/settings/opening-playback":
+            playbackReads.push(options.method ?? "GET");
+            return playbackUnavailable
+              ? Response.json({ error: "Pause unavailable" }, { status: 503 })
+              : Response.json({ delay_ms: playbackDelay });
           case "/api/study": return Response.json(activeStudy ? current : null);
           case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
           case "/api/study/counts": {
@@ -248,9 +265,24 @@ test("mounted Opening study settles the original start before starting a differe
             drills.push(intent);
             if (intent.dataset !== dataset) return stale();
             recallDeliveries += 1;
+            if (scenario.playback) {
+              return Response.json({ session_id: intent.session_id, incarnation: "issued", color: "white",
+                revision: 0, status: "playing", fen: route.fen, revealed_uci: "e2e4", legal_moves: ["e2e4"] });
+            }
             return Response.json({ session_id: intent.session_id, incarnation: "issued", color: "white",
               revision: 0, status: "empty", fen: "", legal_moves: [] });
           }
+          case "/api/drill/move": {
+            const intent = JSON.parse(options.body);
+            assert.deepEqual(intent, { session_id: drills[0].session_id, incarnation: "issued", revision: 0, uci: "e2e4" });
+            const position = new Chess(route.fen);
+            position.move("e4");
+            position.move("e5");
+            return Response.json({ session_id: intent.session_id, incarnation: "issued", color: "white",
+              revision: 1, status: "playing", fen: position.fen(), last_move: "e7e5", legal_moves: ["g1f3"],
+              playback: { before: route.fen, moves: ["e2e4", "e7e5"], reset: false } });
+          }
+          case "/api/tactics/packs": return Response.json({ dataset, revision: null, themes: [] });
           case "/api/drill/restart":
             return Response.json({ code: "drill_session_expired", error: "Session expired." }, { status: 409 });
           case "/api/drill/stop": return Response.json(null);
@@ -281,7 +313,7 @@ test("mounted Opening study settles the original start before starting a differe
       });
       const until = async (predicate, label) => {
         for (let tick = 0; tick < 70 && !predicate(); tick += 1) {
-          await act(() => new Promise(resolve => setTimeout(resolve, 10)));
+          await act(() => scenario.playback ? t.mock.timers.tick(10) : new Promise(resolve => setTimeout(resolve, 10)));
         }
         assert.ok(predicate(), label);
       };
@@ -347,6 +379,56 @@ test("mounted Opening study settles the original start before starting a differe
           return;
         }
         await chooseLine(scenario.names[0]);
+        if (scenario.playback) {
+          const foreground = () => act(async () => window.dispatchEvent(new window.Event("focus")));
+          await foreground();
+          assert.deepEqual(playbackReads, ["GET"], "the opening selector does not read the pause");
+
+          const tick = ms => act(async () => t.mock.timers.tick(ms));
+          playbackUnavailable = true;
+          await click("Recall learned moves");
+          assert.equal(recallDeliveries, 1, "an unavailable optional value does not block Drill start");
+          assert.deepEqual(playbackReads, ["GET", "GET"], "entering scoped Drill looks up the pause");
+          playbackUnavailable = false;
+          playbackDelay = 750;
+          await foreground();
+          assert.deepEqual(playbackReads, ["GET", "GET", "GET"], "focused Drill refreshes the pause");
+          playbackUnavailable = true;
+          await foreground();
+          assert.equal(playbackReads.length, 4);
+
+          const fen = () => document.querySelector('[aria-label="Interactive chessboard"]').getAttribute("data-fen");
+          await click("Play shown move");
+          const preview = fen();
+          assert.notEqual(preview, route.fen);
+          await tick(180);
+          await tick(1);
+          await tick(100);
+          assert.equal(fen(), preview, "the old 100 ms pause cannot release the automatic reply");
+          await tick(649);
+          assert.equal(fen(), preview);
+          await tick(1);
+          assert.notEqual(fen(), preview, "the saved 750 ms pause controls the automatic reply");
+          await tick(180);
+          await tick(1);
+
+          playbackUnavailable = false;
+          await click("Openings");
+          await foreground();
+          assert.equal(playbackReads.length, 4, "leaving Drill stops its focus reads");
+          await click("Tactics");
+          assert.equal(playbackReads.length, 4, "the pack browser leaves pause lookup inactive");
+          await click("Captured");
+          assert.equal(playbackReads.length, 5, "the mounted backlog Study reads on entry");
+          await foreground();
+          assert.equal(playbackReads.length, 6, "the mounted backlog Study refreshes on focus");
+          await click("Packs");
+          await foreground();
+          assert.equal(playbackReads.length, 6, "leaving backlog Study stops its focus reads");
+          assert.deepEqual(scopeEffects, []);
+          assert.deepEqual(unexpected, []);
+          return;
+        }
         trace.length = 0;
         if (scenario.switchDuringBasis) {
           switchDuringBasis = true;
@@ -565,6 +647,7 @@ test("mounted Opening study settles the original start before starting a differe
       } finally {
         recovery.resolve();
         await act(async () => root.unmount());
+        restoreGeometry?.();
         for (const [key, descriptor] of Object.entries(previous)) {
           if (descriptor) Object.defineProperty(globalThis, key, descriptor);
           else delete globalThis[key];
