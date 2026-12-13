@@ -205,10 +205,21 @@ pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Resu
 // Selected positions are nonnegative; this priority precedes all spaced work.
 pub(crate) const GAME_PUZZLE_MISS_PRIORITY: i64 = -1;
 
+/// Use a distinct obligation namespace for Tactics receipts. Ordinary
+/// attempts use positive SQLite row identifiers.
+pub(crate) struct GamePuzzleMiss(i64);
+
+impl GamePuzzleMiss {
+    pub(crate) fn for_play(play: i64) -> Result<Self> {
+        ensure!(play > 0, "Invalid game puzzle play");
+        Ok(Self(-play))
+    }
+}
+
 /// Admit an external game-puzzle miss ahead of spaced retries. Each
 /// acceptance owns its own work identity, even when it replaces pending work.
 pub(crate) fn admit_game_puzzle_miss(
-    db: &Connection, card: &str, acceptance: i64, now: i64,
+    db: &Connection, card: &str, miss: GamePuzzleMiss, now: i64,
 ) -> Result<bool> {
     if !can_repeat(db, card)?
         || db.query_row(
@@ -227,7 +238,7 @@ pub(crate) fn admit_game_puzzle_miss(
          ON CONFLICT(card_id) DO UPDATE SET availability=excluded.availability,
              available_after=excluded.available_after,accepted_at=excluded.accepted_at,
              obligation=excluded.obligation,immediate=excluded.immediate",
-        params![card, acceptance, now, GAME_PUZZLE_MISS_PRIORITY],
+        params![card, miss.0, now, GAME_PUZZLE_MISS_PRIORITY],
     )? == 1)
 }
 

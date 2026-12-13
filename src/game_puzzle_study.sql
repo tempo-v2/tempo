@@ -29,12 +29,12 @@ INSERT INTO game_puzzle_study_seed VALUES(1,'','',-1);
 CREATE TABLE game_puzzle_tactics_grade (
     puzzle TEXT NOT NULL,
     study_day TEXT NOT NULL,
-    attempt INTEGER NOT NULL UNIQUE REFERENCES attempts(id),
+    play INTEGER NOT NULL UNIQUE REFERENCES lichess_plays(id),
     PRIMARY KEY(puzzle,study_day)
 ) STRICT, WITHOUT ROWID;
 
 ALTER TABLE lichess_plays ADD COLUMN game_study INTEGER NOT NULL DEFAULT 0
-    CHECK(game_study IN (0,1) AND (game_study=0 OR mode='practice'));
+    CHECK(game_study IN (0,1) AND (game_study=0 OR (mode='practice' AND review IS NULL)));
 -- Carry the purpose of unfinished launches through the stopped migration.
 UPDATE lichess_plays SET game_study=1 WHERE result IS NULL AND id IN (
     SELECT s.play FROM game_puzzle_launches g JOIN lichess_starts s ON s.request=g.request

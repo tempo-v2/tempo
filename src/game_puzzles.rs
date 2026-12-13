@@ -421,6 +421,18 @@ pub(crate) fn enroll_issued(
     }
 }
 
+/// Accept at most one scheduled grade per game puzzle and Study day. The
+/// originating Tactics play owns the durable assessment and replay receipt.
+pub(crate) fn record_tactics_grade(
+    tx: &Transaction<'_>, puzzle: &str, day: &str, play: i64,
+) -> Result<bool> {
+    Ok(tx.execute(
+        "INSERT INTO game_puzzle_tactics_grade(puzzle,study_day,play) VALUES (?1,?2,?3)
+         ON CONFLICT(puzzle,study_day) DO NOTHING",
+        (puzzle, day, play),
+    )? == 1)
+}
+
 /// At most four predecessor rows and four addressed publications per turn.
 pub(crate) fn prepare_study(
     tx: &Transaction<'_>, first_day: &str, day: &str,
@@ -525,6 +537,19 @@ mod tests {
         let accepted = proof.routes.last().unwrap()[0].clone();
         assert!(proof.routes.len() > 1);
         let tx = db.transaction()?;
+        let legacy = PublishedExercise::from_source(
+            "legacy-game", "older-game", "v1".into(),
+            Route { fen: MATE_FEN.into(), moves: proof.routes[0].clone() },
+        )?.with_branches(proof.routes.iter().map(|moves| Branch {
+            moves: moves.clone(), endings: Vec::new(), checkmate_finish: true,
+        }).collect())?;
+        let legacy_card = crate::catalog::apply_tactic(&tx, &crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+            name: "Saved game tactic", route: legacy.route(), answers: &legacy.route().moves,
+            source: Some(("older-game", 7, &accepted)),
+        })?)?;
+        full_line_store::bind_existing_card(&tx, &legacy, &legacy_card)?;
+        crate::games::test_puzzle_game(&tx, "older-game", Some("2022-01-01"))?;
+        tx.execute("INSERT INTO position_notes VALUES ('older-game',7,1,'Private game note')", [])?;
         publish_mate(
             &tx,
             "older-game",
@@ -652,7 +677,7 @@ mod tests {
             None,
         ));
         let routes = crate::router(root.path(), 0, app);
-        let send = |url: String, body: Option<Value>| {
+        let request = |url: String, body: Option<Value>| {
             let routes = routes.clone();
             async move {
                 let request = Request::builder().uri(url).header("host", "127.0.0.1:0");
@@ -666,13 +691,15 @@ mod tests {
                 let reply = response(routes, request).await?;
                 let status = reply.status();
                 let bytes = axum::body::to_bytes(reply.into_body(), 16_384).await?;
-                assert_eq!(
-                    status,
-                    StatusCode::OK,
-                    "{}",
-                    String::from_utf8_lossy(&bytes)
-                );
-                Ok::<Value, anyhow::Error>(serde_json::from_slice(&bytes)?)
+                Ok::<_, anyhow::Error>((status, serde_json::from_slice::<Value>(&bytes)?))
+            }
+        };
+        let send = |url, body| {
+            let reply = request(url, body);
+            async move {
+                let (status, value) = reply.await?;
+                assert_eq!(status, StatusCode::OK, "{value}");
+                Ok::<_, anyhow::Error>(value)
             }
         };
         assert_eq!(
@@ -728,9 +755,24 @@ mod tests {
             send("/api/tactics/plays/move".into(), Some(command)).await?,
             solved
         );
+        let first_play = first["play"].as_i64().unwrap();
+        let feedback = request(format!("/api/study/tactic-feedback/{first_play}?dataset={dataset}"), None).await?;
+        let glyphs = request(format!("/api/move-glyphs/study/{first_play}?dataset={dataset}&step=0"), None).await?;
+        let answer = request("/api/study/answer".into(), Some(json!({
+            "dataset":dataset, "attempt":first_play, "played":null,
+        }))).await?;
+        let note = request(format!("/api/study/notes/{first_play}?dataset={dataset}"), None).await?;
+        assert_eq!(
+            (feedback, glyphs, (answer.0, &answer.1["code"]), (note.0, &note.1["code"])),
+            ((StatusCode::OK, Value::Null), (StatusCode::OK, Value::Null),
+             (StatusCode::CONFLICT, &json!("stale_attempt")), (StatusCode::NOT_FOUND, &json!("note_missing"))),
+            "A Tactics play cannot authorize Study receipt or note access",
+        );
         assert_eq!(count(&db, "learning")?, 1);
-        assert_eq!(count(&db, "attempts")?, 1);
+        assert_eq!(count(&db, "attempts")?, 0);
         assert_eq!(count(&db, "game_puzzle_tactics_grade")?, 1);
+        assert_eq!(db.query_row("SELECT play FROM game_puzzle_tactics_grade", [], |row| row.get::<_, i64>(0))?, first_play);
+        assert_eq!(db.query_row("SELECT card FROM game_puzzle_study", [], |row| row.get::<_, String>(0))?, legacy_card);
         assert_eq!(count(&db, "queue_pending")?, 0);
         let prior: (f32, f32, i64) = db.query_row(
             "SELECT stability,difficulty,due_at FROM learning", [],
@@ -746,9 +788,13 @@ mod tests {
         assert_eq!(missed["result"]["rating"], "Again");
         assert_eq!(missed["result"]["game_study"], "review_queued");
         assert_eq!(send("/api/tactics/plays/move".into(), Some(reveal)).await?, missed);
-        assert_eq!(count(&db, "attempts")?, 2);
+        assert_eq!(count(&db, "attempts")?, 0);
         assert_eq!(count(&db, "game_puzzle_tactics_grade")?, 1);
         assert_eq!(count(&db, "queue_pending")?, 1);
+        let pending = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT obligation FROM queue_pending", [], |row| row.get(0))?)
+        };
+        assert_eq!(pending(&db)?, -play_again["play"].as_i64().unwrap());
         assert_eq!(db.query_row(
             "SELECT stability,difficulty,due_at FROM learning", [],
             |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
@@ -764,6 +810,8 @@ mod tests {
         let selected = send("/api/study/next".into(), Some(json!({"dataset":dataset,"after":null}))).await?;
         assert_eq!(selected["activity_mode"], "full_line");
         let attempt = selected["attempt"].as_i64().unwrap();
+        assert!(attempt > 0);
+        assert_eq!(count(&db, "attempts")?, 1);
         let play = crate::full_line_store::for_review(&db, attempt)?.unwrap();
         let study = crate::full_line_store::resume(&db, play)?;
         assert_eq!(study.puzzle, row["puzzle"].as_str().unwrap());
@@ -777,14 +825,14 @@ mod tests {
             "dataset":dataset,"play":another["play"],"step":0,"played":"f7f6"
         }))).await?;
         assert_eq!(wrong["result"]["game_study"], "review_queued");
-        let pending = |db: &Connection| -> Result<i64> {
-            Ok(db.query_row("SELECT obligation FROM queue_pending", [], |row| row.get(0))?)
-        };
         let current_miss = pending(&db)?;
+        assert_eq!(current_miss, -another["play"].as_i64().unwrap());
         let solved_in_study = send("/api/study/puzzle-move".into(), Some(json!({
             "dataset":dataset,"play":play,"step":0,"played":accepted
         }))).await?;
         assert_eq!(solved_in_study["result"]["rating"], "Good");
+        let note = send(format!("/api/study/notes/{attempt}?dataset={dataset}"), None).await?;
+        assert_eq!(note["text"], "Private game note");
         assert_eq!(pending(&db)?, current_miss, "Finishing earlier work preserves the newer miss");
         assert_eq!(count(&db, "game_puzzle_tactics_grade")?, 1);
         assert_eq!(opening_revision(&db)?, before_openings);
@@ -1236,7 +1284,7 @@ mod tests {
         assert!(enroll_issued(&tx, &puzzle, &version)?.is_none());
         assert!(!crate::catalog::study_available(&tx, &card)?);
         tx.execute("UPDATE cards SET retired=0 WHERE id=?1", [&card])?;
-        assert!(crate::queue_store::admit_game_puzzle_miss(&tx, &card, 123, 1)?);
+        assert!(crate::queue_store::admit_game_puzzle_miss(&tx, &card, crate::queue_store::GamePuzzleMiss::for_play(123)?, 1)?);
         tx.commit()?;
         let now = chrono::Utc::now().timestamp();
         let dataset = crate::db::dataset(&db)?;
@@ -1247,7 +1295,7 @@ mod tests {
         }, now)?.unwrap();
         let old_play = full_line_store::for_review(&db, study.attempt)?.unwrap();
         let tx = db.transaction()?;
-        assert!(crate::queue_store::admit_game_puzzle_miss(&tx, &card, 124, 2)?);
+        assert!(crate::queue_store::admit_game_puzzle_miss(&tx, &card, crate::queue_store::GamePuzzleMiss::for_play(124)?, 2)?);
         publish(&tx, "versioned", 7, Some(day.parse()?), "Mate", &first.moves[0], MATE_FEN,
             vec![first.clone(),alternate], false)?;
         assert!(!crate::catalog::study_available(&tx, &card)?);

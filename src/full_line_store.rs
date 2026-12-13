@@ -773,14 +773,16 @@ pub fn commit_move(
     action: &str,
     step: Step,
     result: Option<FullLineOutcome>,
-    reviewed: Option<i64>,
 ) -> Result<FullLineView> {
     let result = result
         .map(|value| serde_json::to_string(&value))
         .transpose()?;
-    db.execute(
-        "UPDATE lichess_plays SET ply=?2,result=?3,final_move=?4,branch=?5 WHERE id=?1",
+    // A terminal move may settle only the attempt already bound to this play.
+    let reviewed: Option<i64> = db.query_row(
+        "UPDATE lichess_plays SET ply=?2,result=?3,final_move=?4,branch=?5 WHERE id=?1
+         RETURNING CASE WHEN result IS NOT NULL THEN review END",
         params![input.play, step.ply, result, step.final_move, step.branch],
+        |row| row.get(0),
     )?;
     let reply = view(db, input.play)?;
     let saved = serde_json::to_string(&reply)?;

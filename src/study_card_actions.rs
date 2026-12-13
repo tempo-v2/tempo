@@ -1044,9 +1044,10 @@ mod tests {
         assert_eq!(game_puzzles::enroll_issued(&tx, &puzzle, &version)?.as_deref(), Some(card.as_str()));
         let due = now + 7 * 86_400;
         tx.execute("INSERT INTO learning VALUES (?1,2,3,?2,?3)", (&card, now, due))?;
-        let obligation: i64 = tx.query_row("INSERT INTO attempts(card_id) VALUES (?1) RETURNING id",
-            [&card], |row| row.get(0))?;
-        assert!(queue_store::admit_game_puzzle_miss(&tx, &card, obligation, now)?);
+        let tactics_play = 1;
+        let obligation = -tactics_play;
+        let miss = queue_store::GamePuzzleMiss::for_play(tactics_play)?;
+        assert!(queue_store::admit_game_puzzle_miss(&tx, &card, miss, now)?);
         tx.commit()?;
         let learning = db::learning_snapshot(&db, &card)?;
 

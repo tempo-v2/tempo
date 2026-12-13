@@ -96,7 +96,6 @@ pub(crate) fn move_full_line_at(
         issued.ply,
         &action,
     )?;
-    let mut reviewed = None;
     let result = if let Some(rating) = step.rating {
         let mut outcome = crate::study::FullLineOutcome {
             rating,
@@ -105,7 +104,7 @@ pub(crate) fn move_full_line_at(
             game_study: None,
         };
         if issued.game_study {
-            reviewed = settle_game_puzzle(&tx, &issued, rating, now, &mut outcome)?;
+            settle_game_puzzle(&tx, input.play, &issued, rating, now, &mut outcome)?;
         } else if issued.mode != "practice" {
             let first = issued.mode == "first";
             let (card, attempt) = if first {
@@ -134,52 +133,44 @@ pub(crate) fn move_full_line_at(
             if study {
                 finish_attempt(&tx, attempt, now)?;
             }
-            reviewed = Some(attempt);
         }
         Some(outcome)
     } else {
         None
     };
-    let view = full_line_store::commit_move(&tx, &input, &encoded, step, result, reviewed)?;
+    let view = full_line_store::commit_move(&tx, &input, &encoded, step, result)?;
     tx.commit()?;
     Ok(full_line::MoveReply { view, before_fen })
 }
 
 fn settle_game_puzzle(
     tx: &Transaction<'_>,
+    play: i64,
     issued: &full_line_store::Play,
     rating: Rating,
     now: i64,
     outcome: &mut crate::study::FullLineOutcome,
-) -> Result<Option<i64>> {
+) -> Result<()> {
     use crate::study::GamePuzzleStudyEffect;
     let Some(card) = crate::game_puzzles::enroll_issued(tx, &issued.puzzle, &issued.version)? else {
         outcome.game_study = Some(GamePuzzleStudyEffect::Unavailable);
-        return Ok(None);
+        return Ok(());
     };
     let day = learning::day_at(now)?;
-    let graded: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM game_puzzle_tactics_grade WHERE puzzle=?1 AND study_day=?2)",
-        (&issued.puzzle, &day),
-        |row| row.get(0),
-    )?;
+    let first_grade = crate::game_puzzles::record_tactics_grade(tx, &issued.puzzle, &day, play)?;
     let missed = matches!(rating, Rating::Again);
-    if graded && !missed {
+    if !first_grade && !missed {
         outcome.game_study = Some(GamePuzzleStudyEffect::AlreadyCounted);
-        return Ok(None);
+        return Ok(());
     }
 
-    let attempt = insert_game_puzzle_attempt(tx, &card)?;
-    if !graded {
+    if first_grade {
         let (_, due_at) = save_rating(tx, &card, rating, now, None)?;
         outcome.due_day = Some(learning::day_at(due_at)?);
-        tx.execute(
-            "INSERT INTO game_puzzle_tactics_grade VALUES (?1,?2,?3)",
-            (&issued.puzzle, &day, attempt),
-        )?;
     }
     outcome.game_study = Some(if missed {
-        if queue_store::admit_game_puzzle_miss(tx, &card, attempt, now)? {
+        let miss = queue_store::GamePuzzleMiss::for_play(play)?;
+        if queue_store::admit_game_puzzle_miss(tx, &card, miss, now)? {
             GamePuzzleStudyEffect::ReviewQueued
         } else {
             GamePuzzleStudyEffect::Unavailable
@@ -187,14 +178,7 @@ fn settle_game_puzzle(
     } else {
         GamePuzzleStudyEffect::Scheduled
     });
-    Ok(Some(attempt))
-}
-
-fn insert_game_puzzle_attempt(db: &Connection, card: &str) -> Result<i64> {
-    Ok(db.query_row(
-        "INSERT INTO attempts(card_id) VALUES (?1) RETURNING id",
-        [card], |row| row.get(0),
-    )?)
+    Ok(())
 }
 
 /// The application coordinates Learning and Queue; neither owner calls Study.
