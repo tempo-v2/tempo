@@ -84,6 +84,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::tests::collection_permissions_do_not_read_runner_control_or_gate_ordinary_work
     check_boundary capture_publication::simplest::tests::collection_intake_honors_the_mate_verdict_and_owner_operations
     check_boundary capture_publication::simplest::tests::collection_qualifies_found_and_missed_with_exact_score_resume
+    check_boundary game_puzzles::tests::browse_filters_seek_across_retained_pages_without_other_state
     check_boundary game_puzzles::tests::mounted_practice_is_blind_replayable_and_independent_of_archive_and_study
     check_boundary jobs::tests::retained_archive_cursor_and_completion_yield_to_the_foreground_writer
     check_boundary daily_store::tests::game_offer_worker_publishes_under_its_own_sql_capability

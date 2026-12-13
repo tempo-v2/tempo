@@ -716,6 +716,8 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
 .progress-bar { display: grid; gap: 0.35rem; margin-top: 0.75rem; }
 .progress-bar progress { width: 100%; accent-color: var(--accent); }
 
+.game-puzzle-filters { align-items: end; }
+.game-puzzle-filters label { display: grid; gap: .25rem; min-width: 0; max-width: 100%; }
 .game-puzzle-list { padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
 .puzzle-row {
   display: grid;

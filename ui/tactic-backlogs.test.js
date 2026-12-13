@@ -103,8 +103,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       color: "white", legal: ["e2e4"],
     };
     const found = { puzzle: "game-puzzle:one", revision: "first", game: "game-1", ply: 7,
-      found: true, motif: "Mate in 1", played_day: "2022-01-01" };
-    const following = { ...found, puzzle: "game-puzzle:two", game: "game-2", motif: "Hanging piece", ply: 11 };
+      found: true, motif: "Mate in 1", first_piece: "queen", played_day: "2022-01-01" };
+    const following = { ...found, puzzle: "game-puzzle:two", game: "game-2", motif: "Hanging piece", first_piece: "rook", ply: 11 };
     const board = new Chess("7k/5Q2/6K1/8/8/8/8/8 w - - 0 1");
     const gameView = { dataset, mode: "practice", play: 73, puzzle: found.puzzle, color: "white",
       fen: board.fen(), legal: board.moves({ verbose: true }).map(move => move.lan),
@@ -119,6 +119,18 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       const method = options?.method ?? "GET";
       const body = options?.body ? JSON.parse(options.body) : undefined;
       requests.push(body ? { method, path, body } : { method, path });
+      if (path.startsWith("/api/tactics/game-puzzles?")) {
+        const params = new URLSearchParams(path.split("?")[1]);
+        const motifs = ["Hanging piece", "Mate in 1", "Skewer"];
+        const rows = [found, following].filter(entry =>
+          (params.get("filter") !== "missed") &&
+          (!params.has("motif") || entry.motif === params.get("motif")) &&
+          (!params.has("piece") || entry.first_piece === params.get("piece")) &&
+          (!params.has("from") || entry.played_day >= params.get("from")) &&
+          (!params.has("through") || entry.played_day <= params.get("through")));
+        const next = params.get("motif") === "Hanging piece" && !params.has("after") ? "older" : null;
+        return Response.json({ dataset, rows, motifs, next });
+      }
       switch (path) {
         case "/api/context":
           return Response.json({ dataset });
@@ -126,9 +138,6 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
           return Response.json({ dataset, revision: null, themes: [] });
         case "/api/tactics":
           return Response.json([{ id: "personal-tactic", name: "Saved personal puzzle" }]);
-        case "/api/tactics/game-puzzles?dataset=" + dataset:
-        case "/api/tactics/game-puzzles?dataset=" + dataset + "&filter=found":
-          return Response.json({ dataset, rows: [found, following], next: "older" });
         case "/api/tactics/game-puzzles/start":
           assert.equal(body.practice, true);
           if (body.puzzle === following.puzzle) {
@@ -176,6 +185,18 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       await act(async () => { button(label).click(); });
       await flush();
     };
+    const change = async (selector, value) => {
+      const element = document.querySelector(selector);
+      assert.ok(element, selector);
+      await act(async () => {
+        Object.defineProperty(element, "value", { value, configurable: true });
+        element.dispatchEvent(new window.Event("change", { bubbles: true }));
+        delete element.value;
+      });
+      await flush();
+    };
+    const themeSelect = "section[aria-label='Game puzzle collection'] select:first-child";
+    const chooseTheme = value => change(themeSelect, value);
     const reads = (...paths) => paths.map(path => ({ method: "GET", path }));
     const next = source => ({
       method: "POST", path: "/api/study/next?source=" + source, body: { after: null, dataset },
@@ -205,15 +226,33 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     ].sort());
     assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
     assert.equal(document.querySelectorAll(".puzzle-row").length, 2);
-    await click("Show themes");
-    await click("Hanging piece (1)");
+    await click("Show themes and pieces");
+    assert.ok([...document.querySelector(themeSelect).options].some(option => option.value === "Skewer"));
+    await chooseTheme("Hanging piece");
     assert.equal(document.querySelectorAll(".puzzle-row").length, 1);
-    assert.match(document.querySelector(".puzzle-row").textContent, /Hanging pieceFoundMove 6/);
-    await click("Hide themes");
+    assert.match(document.querySelector(".puzzle-row").textContent, /Hanging piece · RookFoundMove 6/);
+    await click("Next page");
+    assert.match(requests.at(-1).path, /motif=Hanging\+piece&after=older$/);
+    await click("Found");
+    assert.match(requests.at(-1).path, /filter=found&motif=Hanging\+piece$/);
+    await change("label:nth-of-type(2) select", "rook");
+    assert.match(requests.at(-1).path, /filter=found&motif=Hanging\+piece&piece=rook$/);
+    await click("Missed");
+    assert.match(document.body.textContent, /No playable game puzzles match/);
+    await click("All");
+    await click("Hide themes and pieces");
     assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
     assert.equal(document.querySelectorAll(".puzzle-row").length, 2);
-    await click("Show themes");
-    assert.deepEqual(requests, []);
+    await click("Show themes and pieces");
+    assert.deepEqual(requests.splice(0), reads(
+      "/api/tactics/game-puzzles?dataset=" + dataset + "&motif=Hanging+piece",
+      "/api/tactics/game-puzzles?dataset=" + dataset + "&motif=Hanging+piece&after=older",
+      "/api/tactics/game-puzzles?dataset=" + dataset + "&filter=found&motif=Hanging+piece",
+      "/api/tactics/game-puzzles?dataset=" + dataset + "&filter=found&motif=Hanging+piece&piece=rook",
+      "/api/tactics/game-puzzles?dataset=" + dataset + "&filter=missed&motif=Hanging+piece&piece=rook",
+      "/api/tactics/game-puzzles?dataset=" + dataset + "&motif=Hanging+piece&piece=rook",
+      "/api/tactics/game-puzzles?dataset=" + dataset,
+    ));
     await click("Pause archive qualification");
     assert.match(document.body.textContent, /Lost archive delivery/);
     await click("Retry");
@@ -255,18 +294,18 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.equal(moves.length, 2, "Returning to the collection recovers a move even after its play pointer is gone");
     assert.deepEqual(moves[0], moves[1]);
 
-    await click("Show themes");
-    await click("Mate in 1 (1)");
-    await click("Mate in 1FoundMove 42022-01-01Practice →");
+    await click("Show themes and pieces");
+    await chooseTheme("Mate in 1");
+    await click("Mate in 1 · QueenFoundMove 42022-01-01Practice →");
     await click("Reveal answer");
     assert.ok(button("View source game"));
     assert.equal(button("Next puzzle"), undefined);
     await click("Back to game puzzles");
-    await click("All themes (2)");
+    await chooseTheme("");
     assert.ok(!requests.some(request => request.path.startsWith("/api/study/next")), "Practice spends no scheduled work");
     assert.deepEqual(opened, []);
 
-    await click("Mate in 1FoundMove 42022-01-01Practice →");
+    await click("Mate in 1 · QueenFoundMove 42022-01-01Practice →");
     await click("Reveal answer");
     assert.ok(button("View source game"));
     await click("Next puzzle");

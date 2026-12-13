@@ -6,12 +6,81 @@ use crate::{
     study::{Conflict, FullLineView},
 };
 use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::Role;
 use rusqlite::{
     Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate, params,
 };
 use serde::{Deserialize, Serialize};
 
 const PAGE_SIZE: usize = 25;
+const MAX_MOTIFS: usize = 32;
+const MAX_MOTIF_BYTES: usize = 80;
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Piece {
+    Pawn,
+    Knight,
+    Bishop,
+    Rook,
+    Queen,
+    King,
+}
+
+impl Piece {
+    fn of_move(fen: &str, movement: &str) -> Result<Self> {
+        let board = chess::position(fen)?;
+        Ok(match chess::parse_move(&board, movement)?.role() {
+            Role::Pawn => Self::Pawn,
+            Role::Knight => Self::Knight,
+            Role::Bishop => Self::Bishop,
+            Role::Rook => Self::Rook,
+            Role::Queen => Self::Queen,
+            Role::King => Self::King,
+        })
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pawn => "pawn",
+            Self::Knight => "knight",
+            Self::Bishop => "bishop",
+            Self::Rook => "rook",
+            Self::Queen => "queen",
+            Self::King => "king",
+        }
+    }
+}
+
+pub(crate) fn backfill_first_pieces(tx: &Transaction<'_>) -> Result<()> {
+    let mut last = (String::new(), -1_i64);
+    let mut read = tx.prepare(
+        "SELECT game,ply,puzzle,version FROM game_puzzle_collection
+         WHERE (game,ply)>(?1,?2) ORDER BY game,ply LIMIT 128",
+    )?;
+    let mut write =
+        tx.prepare("UPDATE game_puzzle_collection SET first_piece=?3 WHERE game=?1 AND ply=?2")?;
+    loop {
+        let rows = read
+            .query_map(params![last.0, last.1], |row| {
+                Ok((
+                    (row.get(0)?, row.get(1)?),
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        for (key, puzzle, version) in rows {
+            let (fen, movement) = full_line_store::published_root_move(tx, &puzzle, &version)?;
+            let piece = Piece::of_move(&fen, &movement)?;
+            write.execute(params![key.0, key.1, piece.name()])?;
+            last = key;
+        }
+    }
+}
 
 /// Whether Catalog has published this exact occurrence.
 pub(crate) fn has_occurrence(db: &Connection, game: &str, ply: usize) -> Result<bool> {
@@ -60,18 +129,25 @@ pub(crate) fn publish(
         },
     )?
     .with_branches(branches)?;
+    let route = exercise.route();
+    let piece = Piece::of_move(&route.fen, &route.moves[0])?;
+    ensure!(
+        !motif.is_empty() && motif.len() <= MAX_MOTIF_BYTES,
+        "Invalid puzzle motif"
+    );
     full_line_store::publish(tx, &exercise)?;
     tx.execute(
-        "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
+        "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate,first_piece)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT(game,ply) DO UPDATE SET version=excluded.version, played_day=excluded.played_day,
-             found=excluded.found,motif=excluded.motif,mate=excluded.mate
+             found=excluded.found,motif=excluded.motif,mate=excluded.mate,first_piece=excluded.first_piece
          WHERE (NOT game_puzzle_collection.mate OR excluded.mate)
            AND (game_puzzle_collection.version,game_puzzle_collection.played_day,
-                game_puzzle_collection.found,game_puzzle_collection.motif,game_puzzle_collection.mate)
-               IS NOT (excluded.version,excluded.played_day,excluded.found,excluded.motif,excluded.mate)",
+                game_puzzle_collection.found,game_puzzle_collection.motif,game_puzzle_collection.mate,
+                game_puzzle_collection.first_piece)
+               IS NOT (excluded.version,excluded.played_day,excluded.found,excluded.motif,excluded.mate,excluded.first_piece)",
         params![game, ply, exercise.key(), exercise.version(),
-            played_day.map(|day| day.to_string()).unwrap_or_default(), found, motif, mate],
+            played_day.map(|day| day.to_string()).unwrap_or_default(), found, motif, mate, piece.name()],
     )?;
     Ok(())
 }
@@ -120,11 +196,15 @@ enum Filter {
     Missed,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Browse {
     dataset: String,
     filter: Option<Filter>,
+    motif: Option<String>,
+    piece: Option<Piece>,
+    from: Option<String>,
+    through: Option<String>,
     after: Option<String>,
 }
 
@@ -135,6 +215,7 @@ struct Entry {
     played_day: String,
     found: bool,
     motif: String,
+    first_piece: String,
     game: String,
     ply: usize,
 }
@@ -143,6 +224,7 @@ struct Entry {
 pub(crate) struct Page {
     dataset: String,
     rows: Vec<Entry>,
+    motifs: Vec<String>,
     next: Option<String>,
 }
 
@@ -162,31 +244,99 @@ pub(crate) fn browse(db: &mut Connection, input: Browse) -> Result<Page> {
         })
         .transpose()?;
     let (day, game, ply) = after.unwrap_or_else(|| ("9999-99-99".into(), String::new(), 0));
-    let (index, predicate, found) = match input.filter {
-        None => ("game_puzzle_collection_day", "AND ?5 IS NULL", None),
-        Some(filter) => (
-            "game_puzzle_collection_found",
-            "AND found=?5",
-            Some(matches!(filter, Filter::Found)),
-        ),
-    };
+    ensure!(
+        input
+            .motif
+            .as_ref()
+            .is_none_or(|value| !value.is_empty() && value.len() <= MAX_MOTIF_BYTES),
+        "Invalid puzzle motif"
+    );
+    for date in [input.from.as_deref(), input.through.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        ensure!(
+            date.len() == 10
+                && !date.starts_with('-')
+                && date
+                    .parse::<chrono::NaiveDate>()
+                    .is_ok_and(|parsed| parsed.to_string() == date),
+            "Invalid puzzle date"
+        );
+    }
+    let from = input.from.as_deref().unwrap_or(if input.through.is_some() {
+        "0000-01-01"
+    } else {
+        ""
+    });
+    let through = input.through.as_deref().unwrap_or("9999-12-31");
+    ensure!(from <= through, "Invalid puzzle date range");
+
+    // A matching equality prefix and date range keeps the seek bounded even
+    // when almost all published occurrences fail one of the selected filters.
+    let mut suffix = String::new();
+    let mut predicates = String::new();
+    for (enabled, part, predicate) in [
+        (input.motif.is_some(), "_motif", " AND motif=?5"),
+        (input.piece.is_some(), "_piece", " AND first_piece=?6"),
+        (input.filter.is_some(), "_found", " AND found=?7"),
+    ] {
+        if enabled {
+            suffix.push_str(part);
+            predicates.push_str(predicate);
+        }
+    }
+    if suffix.is_empty() {
+        suffix.push_str("_day");
+    }
+    let found = input.filter.map(|filter| matches!(filter, Filter::Found));
     let mut query = tx.prepare(&format!(
-        "SELECT puzzle,version,played_day,found,motif,game,ply FROM game_puzzle_collection INDEXED BY {index}
-         WHERE (played_day,game,ply)<(?1,?2,?3) {predicate}
+        "SELECT puzzle,version,played_day,found,motif,game,ply,first_piece
+         FROM game_puzzle_collection INDEXED BY game_puzzle_collection{suffix}
+         WHERE (played_day,game,ply)<(?1,?2,?3)
+           AND played_day>=?8 AND played_day<=?9{predicates}
          ORDER BY played_day DESC,game DESC,ply DESC LIMIT ?4"
     ))?;
     let mut rows = query
-        .query_map(params![day, game, ply, PAGE_SIZE + 1, found], |row| {
-            Ok(Entry {
-                puzzle: row.get(0)?,
-                revision: row.get(1)?,
-                played_day: row.get(2)?,
-                found: row.get(3)?,
-                motif: row.get(4)?,
-                game: row.get(5)?,
-                ply: row.get(6)?,
-            })
-        })?
+        .query_map(
+            params![
+                day,
+                game,
+                ply,
+                PAGE_SIZE + 1,
+                input.motif,
+                input.piece.map(Piece::name),
+                found,
+                from,
+                through
+            ],
+            |row| {
+                Ok(Entry {
+                    puzzle: row.get(0)?,
+                    revision: row.get(1)?,
+                    played_day: row.get(2)?,
+                    found: row.get(3)?,
+                    motif: row.get(4)?,
+                    game: row.get(5)?,
+                    ply: row.get(6)?,
+                    first_piece: row.get(7)?,
+                })
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    // One indexed seek per distinct facet value, independent of occurrence count.
+    let mut motifs_query = tx.prepare(
+        "WITH RECURSIVE choices(motif) AS (
+             SELECT min(motif) FROM game_puzzle_collection INDEXED BY game_puzzle_collection_motif
+             UNION ALL
+             SELECT (SELECT min(motif) FROM game_puzzle_collection INDEXED BY game_puzzle_collection_motif
+                     WHERE motif > choices.motif)
+             FROM choices WHERE choices.motif IS NOT NULL LIMIT ?1
+         )
+         SELECT motif FROM choices WHERE motif IS NOT NULL",
+    )?;
+    let motifs = motifs_query
+        .query_map([MAX_MOTIFS], |row| row.get(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let more = rows.len() > PAGE_SIZE;
     rows.truncate(PAGE_SIZE);
@@ -203,6 +353,7 @@ pub(crate) fn browse(db: &mut Connection, input: Browse) -> Result<Page> {
     Ok(Page {
         dataset: input.dataset,
         rows,
+        motifs,
         next,
     })
 }
@@ -301,6 +452,159 @@ mod tests {
     const MATE_FEN: &str = "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1";
 
     #[tokio::test]
+    async fn browse_filters_seek_across_retained_pages_without_other_state() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("filters.sqlite3");
+        let mut db = crate::Database::predecessor(&path, 96)?;
+        let dataset = crate::db::dataset(&db)?;
+        let tx = db.transaction()?;
+        // The predecessor had no first-piece projection. Its exact version
+        // supplies the canonical solver move, even when the motif is misleading.
+        let chessboard = chess::position(MATE_FEN)?;
+        let proof =
+            chess::mates::prove(&chessboard, Instant::now() + Duration::from_secs(2))?.unwrap();
+        let exercise = PublishedExercise::from_source(
+            "game-puzzle",
+            "retained",
+            "1".into(),
+            Route {
+                fen: MATE_FEN.into(),
+                moves: proof.routes[0].clone(),
+            },
+        )?;
+        full_line_store::publish(&tx, &exercise)?;
+        tx.execute(
+            "WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<62)
+             INSERT INTO lichess_versions(puzzle,version,fen,moves)
+             SELECT printf('retained-%03d',i),version,fen,moves FROM seq
+                    CROSS JOIN lichess_versions WHERE puzzle=?1",
+            [exercise.key()],
+        )?;
+        tx.execute(
+            "WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<62)
+             INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate)
+             SELECT printf('game-%03d',i),0,printf('retained-%03d',i),'1',
+                    CASE WHEN i=0 THEN '' WHEN i<30 THEN '2022-01-01' ELSE '2023-01-01' END,
+                    i<31, CASE WHEN i=62 THEN 'Mate in 1' ELSE 'Skewer' END,1 FROM seq",
+            [],
+        )?;
+        tx.commit()?;
+        drop(db);
+        crate::Database::migrate_games(&path)?;
+        crate::Database::migrate_games(&path)?;
+
+        let noise = crate::Database::open(&path)?;
+        noise.execute(
+            "WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM seq WHERE i<12000)
+             INSERT INTO lichess_versions(puzzle,version,fen,moves)
+             SELECT printf('noise-%05d',i),'1','irrelevant fen','bad moves' FROM seq",
+            [],
+        )?;
+        noise.execute(
+            "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate,first_piece)
+             SELECT puzzle,0,puzzle,version,'2022-01-01',1,'Skewer',0,'king'
+             FROM lichess_versions WHERE puzzle GLOB 'noise-*'",
+            [],
+        )?;
+        let mut guarded = crate::Database::read(&path)?;
+        guarded.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name: "game_puzzle_collection",
+                ..
+            }
+            | AuthAction::Read {
+                table_name: "metadata",
+                column_name: "dataset",
+            }
+            | AuthAction::Select
+            | AuthAction::Recursive
+            | AuthAction::Transaction { .. }
+            | AuthAction::Function {
+                function_name: "min",
+            } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
+        let steps = Arc::new(AtomicUsize::new(0));
+        let progress = steps.clone();
+        guarded.progress_handler(
+            100,
+            Some(move || progress.fetch_add(100, Ordering::Relaxed) > 4_000),
+        );
+        let filtered = |after| Browse {
+            dataset: dataset.clone(),
+            motif: Some("Skewer".into()),
+            piece: Some(Piece::Queen),
+            filter: Some(Filter::Found),
+            through: Some("2022-01-01".into()),
+            after,
+            ..Browse::default()
+        };
+        let page = browse(&mut guarded, filtered(None))?;
+        assert_eq!(page.motifs, ["Mate in 1", "Skewer"]);
+        assert_eq!(page.rows.len(), 25);
+        assert_eq!(page.rows[0].game, "game-029");
+        assert!(
+            page.rows
+                .iter()
+                .all(|row| row.first_piece == "queen" && row.found)
+        );
+        let after = page.next.clone().expect("a second matching page");
+        steps.store(0, Ordering::Relaxed);
+        let second = browse(&mut guarded, filtered(Some(after.clone())))?;
+        assert_eq!(
+            second
+                .rows
+                .iter()
+                .map(|row| row.game.as_str())
+                .collect::<Vec<_>>(),
+            ["game-004", "game-003", "game-002", "game-001"]
+        );
+        assert!(second.next.is_none());
+        steps.store(0, Ordering::Relaxed);
+        assert!(
+            browse(
+                &mut guarded,
+                Browse {
+                    piece: Some(Piece::Rook),
+                    ..filtered(None)
+                }
+            )?
+            .rows
+            .is_empty()
+        );
+
+        let writer = crate::writer::Writer::start(crate::Database::open(&path)?, None)?;
+        let routes = crate::router(
+            root.path(),
+            0,
+            Arc::new(crate::application::Runtime::new(path, writer.clone(), None)),
+        );
+        let mut url = reqwest::Url::parse("http://127.0.0.1/api/tactics/game-puzzles")?;
+        url.query_pairs_mut()
+            .append_pair("dataset", &dataset)
+            .append_pair("filter", "found")
+            .append_pair("motif", "Skewer")
+            .append_pair("piece", "queen")
+            .append_pair("through", "2022-01-01")
+            .append_pair("after", &after);
+        let request = Request::builder()
+            .uri(format!("{}?{}", url.path(), url.query().unwrap()))
+            .header("host", "127.0.0.1:0")
+            .body(Body::empty())?;
+        let reply = response(routes, request).await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(reply.into_body(), 16_384).await?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes)?,
+            serde_json::to_value(second)?
+        );
+        writer.close();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn mounted_practice_is_blind_replayable_and_independent_of_archive_and_study()
     -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -393,7 +697,7 @@ mod tests {
             Browse {
                 dataset: dataset.clone(),
                 filter: Some(Filter::Found),
-                after: None,
+                ..Browse::default()
             },
         )?)?;
         assert_eq!(page["rows"][0]["game"], "older-game");

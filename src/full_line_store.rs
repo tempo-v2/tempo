@@ -453,6 +453,17 @@ fn save_start(
     view(db, id)
 }
 
+/// Read the canonical first move of one immutable publication during stopped backfill.
+pub(crate) fn published_root_move(
+    tx: &Transaction<'_>, puzzle: &str, version: &str,
+) -> Result<(String, String)> {
+    Ok(tx.query_row(
+        "SELECT fen,json_extract(moves,'$[0]') FROM lichess_versions WHERE puzzle=?1 AND version=?2",
+        params![puzzle, version],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
+}
+
 /// Publish once inside the catalog import transaction. Issued rows retain this version.
 pub fn publish(db: &Transaction<'_>, exercise: &PublishedExercise) -> Result<()> {
     let moves = serde_json::to_string(&exercise.route().moves)?;
