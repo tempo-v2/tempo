@@ -446,14 +446,14 @@ pub(crate) fn start_practice(
     save_start(db, request, puzzle, true, revision, db.last_insert_rowid())
 }
 
+pub(crate) const START_GAME_PRACTICE_SQL: &str =
+    "INSERT INTO lichess_plays(puzzle,version,mode,game_study) VALUES (?1,?2,'practice',1)";
+
 /// Issue an already validated game publication with durable grading intent.
 pub(crate) fn start_game_practice(
     db: &Transaction<'_>, request: &str, puzzle: &str, version: &str,
 ) -> Result<FullLineView> {
-    db.execute(
-        "INSERT INTO lichess_plays(puzzle,version,mode,game_study) VALUES (?1,?2,'practice',1)",
-        params![puzzle, version],
-    )?;
+    db.execute(START_GAME_PRACTICE_SQL, params![puzzle, version])?;
     save_start(db, request, puzzle, true, version, db.last_insert_rowid())
 }
 
@@ -651,8 +651,7 @@ pub(crate) fn register_game_study_card(
             (&initial.id, &route.fen), |row| row.get::<_, bool>(0),
         )?, "A game Study revision must keep the issued position");
         db.execute(
-            "UPDATE cards SET answers=?2,retired=0 WHERE id=?1
-             AND (answers IS NOT ?2 OR retired<>0)",
+            "UPDATE cards SET answers=?2 WHERE id=?1 AND answers IS NOT ?2",
             (&initial.id, serde_json::to_string(&[first])?),
         )?;
         ensure!(db.execute(

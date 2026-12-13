@@ -2,7 +2,9 @@
 CREATE TABLE game_puzzle_study (
     puzzle TEXT PRIMARY KEY,
     card TEXT NOT NULL UNIQUE REFERENCES cards(id),
-    owned INTEGER NOT NULL CHECK(owned IN (0,1))
+    owned INTEGER NOT NULL CHECK(owned IN (0,1)),
+    withdrawn INTEGER NOT NULL DEFAULT 0 CHECK(withdrawn IN (0,1) AND withdrawn<=owned),
+    publication_current INTEGER NOT NULL DEFAULT 1 CHECK(publication_current IN (0,1))
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE game_puzzle_study_intake (
@@ -57,4 +59,12 @@ WHEN new.game_recency_exempt<>old.game_recency_exempt AND new.active=1 AND new.d
     UPDATE daily_clock SET coverage=coverage+1 WHERE singleton=1;
     UPDATE daily_day SET due_head=NULL,due_coverage=NULL
       WHERE day=(SELECT current_day FROM daily_clock) AND due_head IS NOT NULL;
+END;
+
+-- A superseded collection attempt cannot become a pending review of a
+-- replacement publication, even when both share a legacy Study card.
+CREATE TRIGGER invalidate_superseded_game_study_miss
+AFTER UPDATE OF publication_current ON game_puzzle_study
+WHEN old.publication_current=1 AND new.publication_current=0 BEGIN
+    DELETE FROM queue_pending WHERE card_id=new.card AND immediate=1;
 END;

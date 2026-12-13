@@ -200,12 +200,16 @@ pub fn worker(
                     crate::game_puzzles::prepare_study(tx, &first, &day)
                 })
             })();
-            if let Err(error) = result
-                && !turn_can_resume(&error)
-            {
-                eprintln!("Could not prepare game puzzles for Study: {error:#}");
-            }
-            next_collection_study = Instant::now() + COLLECTION_INTAKE_INTERVAL;
+            next_collection_study = Instant::now() + match result {
+                Ok(true) => COLLECTION_INTAKE_INTERVAL,
+                Ok(false) => Duration::from_secs(15),
+                Err(error) => {
+                    if !turn_can_resume(&error) {
+                        eprintln!("Could not prepare game puzzles for Study: {error:#}");
+                    }
+                    COLLECTION_INTAKE_INTERVAL
+                }
+            };
         }
         let allow_mate_maintenance = mate_maintenance.is_none_or(|due| Instant::now() >= due);
         match claim_worker_turn(

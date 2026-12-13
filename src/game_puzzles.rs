@@ -22,20 +22,46 @@ pub(crate) fn has_occurrence(db: &Connection, game: &str, ply: usize) -> Result<
     )?)
 }
 
+/// A withdrawn or changed publication fences unissued Study work. The
+/// Catalog member retains its identity and already issued boards keep their version.
+fn suspend_publication_study(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
+    let binding: Option<(String, bool)> = tx.query_row(
+        "SELECT s.card,s.owned FROM game_puzzle_collection p JOIN game_puzzle_study s USING(puzzle)
+         WHERE (p.game,p.ply)=(?1,?2)",
+        params![game, ply],
+        |row| Ok((row.get(0)?,row.get(1)?)),
+    ).optional()?;
+    let Some((card, owned)) = binding else { return Ok(()) };
+    tx.execute(
+        "UPDATE game_puzzle_study SET publication_current=0 WHERE card=?1 AND publication_current=1",
+        [&card],
+    )?;
+    if owned {
+        tx.execute(
+            "UPDATE game_puzzle_study SET withdrawn=1
+             WHERE card=?1 AND EXISTS(SELECT 1 FROM cards WHERE id=?1 AND retired=0)",
+            [&card],
+        )?;
+        tx.execute("UPDATE cards SET retired=1 WHERE id=?1 AND retired=0", [&card])?;
+    }
+    Ok(())
+}
+
 /// Withdraw a material collection entry without affecting a published mate
 /// or the version already issued to an active practice attempt.
 pub(crate) fn withdraw_material(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
-    tx.execute(
-        "UPDATE cards SET retired=1 WHERE id IN (
-             SELECT s.card FROM game_puzzle_collection p JOIN game_puzzle_study s USING(puzzle)
-             WHERE (p.game,p.ply)=(?1,?2) AND p.mate=0 AND s.owned=1
-         ) AND retired=0",
+    let material: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE (game,ply)=(?1,?2) AND mate=0)",
         params![game, ply],
+        |row| row.get(0),
     )?;
-    tx.execute(
-        "DELETE FROM game_puzzle_collection WHERE game=?1 AND ply=?2 AND mate=0",
-        params![game, ply],
-    )?;
+    if material {
+        suspend_publication_study(tx, game, ply)?;
+        tx.execute(
+            "DELETE FROM game_puzzle_collection WHERE game=?1 AND ply=?2 AND mate=0",
+            params![game, ply],
+        )?;
+    }
     Ok(())
 }
 
@@ -68,6 +94,15 @@ pub(crate) fn publish(
     )?
     .with_branches(branches)?;
     full_line_store::publish(tx, &exercise)?;
+    let supersedes: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection
+             WHERE (game,ply)=(?1,?2) AND version<>?3 AND (mate=0 OR ?4))",
+        params![game, ply, exercise.version(), mate],
+        |row| row.get(0),
+    )?;
+    if supersedes {
+        suspend_publication_study(tx, game, ply)?;
+    }
     let changed = tx.execute(
         "INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate)
          VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
@@ -302,34 +337,54 @@ fn study_publication(db: &Connection, puzzle: &str) -> Result<Option<StudyPublic
     ).optional()?)
 }
 
-fn study_binding(db: &Connection, puzzle: &str) -> Result<Option<(String, bool)>> {
+struct StudyBinding {
+    card: String,
+    owned: bool,
+    withdrawn: bool,
+}
+
+fn study_binding(db: &Connection, puzzle: &str) -> Result<Option<StudyBinding>> {
     Ok(db.query_row(
-        "SELECT card,owned FROM game_puzzle_study WHERE puzzle=?1",
-        [puzzle], |row| Ok((row.get(0)?, row.get(1)?)),
+        "SELECT card,owned,withdrawn FROM game_puzzle_study WHERE puzzle=?1",
+        [puzzle], |row| Ok(StudyBinding {
+            card: row.get(0)?, owned: row.get(1)?, withdrawn: row.get(2)?,
+        }),
     ).optional()?)
 }
 
-fn enroll(tx: &Transaction<'_>, puzzle: &str, publication: StudyPublication) -> Result<String> {
+enum StudyIntake {
+    Publication,
+    Play,
+}
+
+fn enroll(
+    tx: &Transaction<'_>, puzzle: &str, publication: StudyPublication, intake: StudyIntake,
+) -> Result<Option<String>> {
     let binding = study_binding(tx, puzzle)?;
-    if let Some((card, true)) = &binding {
-        if full_line_store::published_version(tx, card)?.as_deref() == Some(&publication.version)
-            && crate::catalog::study_available(tx, card)?
-        {
+    if let Some(StudyBinding { card, owned: true, withdrawn }) = &binding {
+        if *withdrawn && matches!(intake, StudyIntake::Publication) {
+            let restored = tx.execute("UPDATE cards SET retired=0 WHERE id=?1 AND quarantined=0", [card])?;
+            if restored == 0 {
+                return Ok(None);
+            }
+        } else if !crate::catalog::study_available(tx, card)? {
+            return Ok(None);
+        }
+        if !*withdrawn && full_line_store::published_version(tx, card)?.as_deref() == Some(&publication.version) {
             crate::catalog::publish_game_puzzle_day(tx, card, publication.day.parse().ok())?;
-            return Ok(card.clone());
+            return Ok(Some(card.clone()));
         }
     }
-    let legacy = if let Some((card, false)) = &binding {
-        Some(card.clone())
-    } else if binding.is_none() {
-        crate::catalog::game_study_candidate(tx, &publication.game, publication.ply)?
-    } else {
-        None
+    let legacy = match &binding {
+        Some(StudyBinding { card, owned: false, .. }) => Some(card.clone()),
+        None => crate::catalog::game_study_candidate(tx, &publication.game, publication.ply)?,
+        _ => None,
     };
     let (card, owned) = match legacy {
-        Some(card) if crate::catalog::study_available(tx, &card)?
-            && full_line_store::matching_card_solution(tx, &card, puzzle, &publication.version)? =>
-        {
+        Some(card) if full_line_store::matching_card_solution(tx, &card, puzzle, &publication.version)? => {
+            if !crate::catalog::study_available(tx, &card)? {
+                return Ok(None);
+            }
             (card, false)
         }
         _ => {
@@ -341,16 +396,17 @@ fn enroll(tx: &Transaction<'_>, puzzle: &str, publication: StudyPublication) -> 
                  WHERE id=?1 AND (source_game_id IS NOT ?2 OR source_ply IS NOT ?3)",
                 params![card, publication.game, publication.ply],
             )?;
-            crate::catalog::publish_game_puzzle_day(tx, &card, publication.day.parse().ok())?;
             (card, true)
         }
     };
+    crate::catalog::publish_game_puzzle_day(tx, &card, publication.day.parse().ok())?;
     tx.execute(
-        "INSERT INTO game_puzzle_study VALUES (?1,?2,?3)
-         ON CONFLICT(puzzle) DO UPDATE SET card=excluded.card,owned=excluded.owned",
+        "INSERT INTO game_puzzle_study(puzzle,card,owned) VALUES (?1,?2,?3)
+         ON CONFLICT(puzzle) DO UPDATE SET card=excluded.card,owned=excluded.owned,
+             withdrawn=0,publication_current=1",
         params![puzzle,card,owned],
     )?;
-    Ok(card)
+    Ok(Some(card))
 }
 
 /// A superseded or withdrawn exercise can settle its original board but
@@ -359,7 +415,7 @@ pub(crate) fn enroll_issued(
     tx: &Transaction<'_>, puzzle: &str, version: &str,
 ) -> Result<Option<String>> {
     match study_publication(tx, puzzle)? {
-        Some(publication) if publication.version == version => Ok(Some(enroll(tx, puzzle, publication)?)),
+        Some(publication) if publication.version == version => enroll(tx, puzzle, publication, StudyIntake::Play),
         _ => Ok(None),
     }
 }
@@ -367,14 +423,22 @@ pub(crate) fn enroll_issued(
 /// At most four predecessor rows and four addressed publications per turn.
 pub(crate) fn prepare_study(
     tx: &Transaction<'_>, first_day: &str, day: &str,
-) -> Result<()> {
+) -> Result<bool> {
+    let (mut played, mut game, mut ply): (String, String, i64) = tx.query_row(
+        "SELECT played_day,game,ply FROM game_puzzle_study_seed WHERE singleton=1",
+        [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    )?;
+    if played.as_str() < first_day {
+        played = first_day.to_owned();
+        game.clear();
+        ply = -1;
+    }
     let predecessors: Vec<(String, String, String, i64)> = tx.prepare(
-        "SELECT p.puzzle,p.played_day,p.game,p.ply
-         FROM game_puzzle_collection p INDEXED BY game_puzzle_collection_day
-         WHERE p.played_day BETWEEN ?1 AND ?2 AND (p.played_day,p.game,p.ply)>(
-             SELECT played_day,game,ply FROM game_puzzle_study_seed WHERE singleton=1)
-         ORDER BY p.played_day,p.game,p.ply LIMIT 4",
-    )?.query_map([first_day, day], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?
+        "SELECT puzzle,played_day,game,ply
+         FROM game_puzzle_collection INDEXED BY game_puzzle_collection_day
+         WHERE (played_day,game,ply)>(?1,?2,?3) AND played_day<=?4
+         ORDER BY played_day,game,ply LIMIT 4",
+    )?.query_map((&played,&game,ply,day), |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (puzzle, played, _, _) in &predecessors {
         tx.execute(
@@ -392,16 +456,17 @@ pub(crate) fn prepare_study(
         "SELECT puzzle FROM game_puzzle_study_intake INDEXED BY game_puzzle_study_intake_recent
          ORDER BY played_day DESC,puzzle LIMIT 4",
     )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    let progressed = !predecessors.is_empty() || !pending.is_empty();
     for puzzle in pending {
         if let Some(publication) = study_publication(tx, &puzzle)?
             && ((first_day..=day).contains(&publication.day.as_str())
                 || study_binding(tx, &puzzle)?.is_some())
         {
-            enroll(tx, &puzzle, publication)?;
+            enroll(tx, &puzzle, publication, StudyIntake::Publication)?;
         }
         tx.execute("DELETE FROM game_puzzle_study_intake WHERE puzzle=?1", [&puzzle])?;
     }
-    Ok(())
+    Ok(progressed)
 }
 
 #[cfg(test)]
@@ -457,6 +522,14 @@ mod tests {
                 proof,
             },
         )?;
+        let two_fen = "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+        let two_board = chess::position(two_fen)?;
+        let two_proof = chess::mates::prove(&two_board, Instant::now() + Duration::from_secs(2))?.unwrap();
+        assert_eq!(two_proof.distance, 2);
+        publish_mate(&tx, "two-move-game", Some("2022-01-02".parse()?), &crate::scanner::MateFinding {
+            ply: 7, position: chess::position_id(&two_board), fen: two_fen.into(),
+            played: "d6c6".into(), covered: false, proof: two_proof,
+        })?;
         tx.commit()?;
 
         // SQLite authorizes the nullable review FK at prepare time. Prove the
@@ -467,7 +540,7 @@ mod tests {
             |row| row.get(0),
         )?;
         let mut explain =
-            db.prepare(&format!("EXPLAIN {}", full_line_store::START_PRACTICE_SQL))?;
+            db.prepare(&format!("EXPLAIN {}", full_line_store::START_GAME_PRACTICE_SQL))?;
         let instructions = explain
             .query_map(("example", "version"), |row| {
                 Ok((
@@ -494,12 +567,45 @@ mod tests {
         );
         drop(explain);
 
-        let deny = |ctx: AuthContext<'_>| match ctx.action {
-            AuthAction::Read { table_name: "games" | "jobs" | "game_puzzle_archive", .. }
-            | AuthAction::Insert { table_name: "games" | "jobs" | "game_puzzle_archive" }
-            | AuthAction::Update { table_name: "games" | "jobs" | "game_puzzle_archive", .. }
-            | AuthAction::Delete { table_name: "games" | "jobs" | "game_puzzle_archive" } => Authorization::Deny,
-            _ => Authorization::Allow,
+        let settling = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let phase = settling.clone();
+        let deny = move |ctx: AuthContext<'_>| {
+            let terminal = phase.load(std::sync::atomic::Ordering::Relaxed);
+            match ctx.action {
+                AuthAction::Read { table_name: "attempts", column_name: "id" } => Authorization::Allow,
+                AuthAction::Read { table_name: "games" | "jobs" | "game_puzzle_archive", .. } =>
+                    Authorization::Deny,
+                AuthAction::Read {
+                    table_name: "cards" | "learning" | "attempts" | "prepared_queue"
+                        | "lichess_cards" | "game_puzzle_study" | "game_puzzle_tactics_grade",
+                    ..
+                } if !terminal => Authorization::Deny,
+                // SQLite prepares triggered statements before testing WHEN.
+                // Only these opening-only trigger bodies get that permission.
+                AuthAction::Insert { .. } | AuthAction::Update { .. } | AuthAction::Delete { .. }
+                    if terminal && matches!(ctx.accessor,
+                        Some("opening_catalog_card_insert" | "coverage_card_insert"
+                            | "opening_study_branches_new_replies" | "opening_study_branches_changed_replies")
+                    ) => Authorization::Allow,
+                AuthAction::Insert { table_name }
+                | AuthAction::Update { table_name, .. }
+                | AuthAction::Delete { table_name }
+                    if !matches!(table_name,
+                        "lichess_plays" | "lichess_moves" | "lichess_starts" | "game_puzzle_launches"
+                    ) && !(terminal && matches!(table_name,
+                        "cards" | "lichess_cards" | "learning" | "attempts" | "prepared_queue"
+                        | "game_puzzle_study" | "game_puzzle_tactics_grade" | "game_puzzle_day"
+                        | "daily_clock" | "daily_due" | "daily_day" | "daily_new"
+                        | "daily_new_size" | "daily_due_size"
+                        | "study_order_state" | "study_order_entry" | "queue_pending"
+                        | "queue_issued" | "queue_state" | "study" | "queue_opening_pass"
+                        | "opening_game_lease"
+                    )) => {
+                        eprintln!("Unexpected write to {table_name} via {:?}", ctx.accessor);
+                        Authorization::Deny
+                    }
+                _ => Authorization::Allow,
+            }
         };
         // A fresh handle prevents statement-cache hits from bypassing the authorizer.
         let mut guarded = crate::Database::open(&path)?;
@@ -578,6 +684,23 @@ mod tests {
         };
         assert_eq!(count(&db, "learning")?, 0, "Start is blind and ungraded");
         assert_eq!(count(&db, "queue_pending")?, 0);
+        let two_page = send(format!("/api/tactics/game-puzzles?dataset={dataset}&filter=missed"), None).await?;
+        let two = &two_page["rows"][0];
+        let two_start = send("/api/tactics/game-puzzles/start".into(), Some(json!({
+            "dataset":dataset,"puzzle":two["puzzle"],"revision":two["revision"],
+            "practice":true,"request":"01234567-0123-4567-89ab-0123456789ae"
+        }))).await?;
+        let partial = send("/api/tactics/plays/move".into(), Some(json!({
+            "dataset":dataset,"play":two_start["play"],"step":0,"played":"c5f2"
+        }))).await?;
+        assert!(partial["result"].is_null() && partial["solution"].is_null());
+        assert_eq!(count(&db, "learning")?, 0);
+        assert_eq!(count(&db, "attempts")?, 0);
+        let opening_revision = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT source FROM opening_study_branch_basis", [], |row| row.get(0))?)
+        };
+        let before_openings = opening_revision(&db)?;
+        settling.store(true, std::sync::atomic::Ordering::Relaxed);
         let command = json!({"dataset":dataset,"play":first["play"],"step":0,"played":accepted});
         let solved = send("/api/tactics/plays/move".into(), Some(command.clone())).await?;
         assert_eq!(solved["result"]["rating"], "Good");
@@ -646,6 +769,7 @@ mod tests {
         assert_eq!(solved_in_study["result"]["rating"], "Good");
         assert_eq!(pending(&db)?, current_miss, "Finishing earlier work preserves the newer miss");
         assert_eq!(count(&db, "game_puzzle_tactics_grade")?, 1);
+        assert_eq!(opening_revision(&db)?, before_openings);
         writer.close();
         Ok(())
     }
@@ -800,6 +924,66 @@ mod tests {
             panic!("The scheduled game should retain its full line");
         };
         assert_eq!(issued.puzzle, puzzle);
+        Ok(())
+    }
+
+    #[test]
+    fn game_study_exhausted_cursor_does_not_scan_the_recent_archive() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&directory.path().join("intake-bound.sqlite3"))?;
+        db.execute_batch(
+            "WITH RECURSIVE sample(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM sample WHERE n<10000)
+             INSERT INTO lichess_versions(puzzle,version,fen,moves) SELECT printf('g%05d',n),'v','x','[]' FROM sample;
+             INSERT INTO game_puzzle_collection
+             SELECT puzzle,0,puzzle,version,'2026-12-13',0,'fixture',0 FROM lichess_versions;
+             UPDATE game_puzzle_study_seed SET played_day='2026-12-13',game='g10000',ply=0;",
+        )?;
+        let steps = Arc::new(AtomicUsize::new(0));
+        let counter = steps.clone();
+        db.progress_handler(1, Some(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+            false
+        }));
+        let tx = db.transaction()?;
+        assert!(!prepare_study(&tx, "2026-09-15", "2026-12-13")?);
+        tx.commit()?;
+        assert!(steps.load(Ordering::Relaxed) < 300, "Idle seed must seek past its cursor");
+        Ok(())
+    }
+
+    #[test]
+    fn retired_or_superseded_game_publications_do_not_accept_stale_study_work() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&root.path().join("version.sqlite3"))?;
+        let day = "2026-12-13";
+        let board = chess::position(MATE_FEN)?;
+        let proof = chess::mates::prove(&board, Instant::now()+Duration::from_secs(2))?.unwrap();
+        let first = Branch { moves: proof.routes[0].clone(), endings: Vec::new(), checkmate_finish: true };
+        let alternate = Branch { moves: proof.routes[1].clone(), endings: Vec::new(), checkmate_finish: true };
+        let tx = db.transaction()?;
+        publish(&tx, "versioned", 7, Some(day.parse()?), "Mate", &first.moves[0], MATE_FEN,
+            vec![first.clone()], false)?;
+        let (puzzle, version): (String, String) = tx.query_row(
+            "SELECT puzzle,version FROM game_puzzle_collection", [], |row| Ok((row.get(0)?,row.get(1)?)),
+        )?;
+        let card = enroll_issued(&tx, &puzzle, &version)?.unwrap();
+        tx.execute("UPDATE cards SET retired=1 WHERE id=?1", [&card])?;
+        assert!(enroll_issued(&tx, &puzzle, &version)?.is_none());
+        assert!(!crate::catalog::study_available(&tx, &card)?);
+        tx.execute("UPDATE cards SET retired=0 WHERE id=?1", [&card])?;
+        assert!(crate::queue_store::admit_game_puzzle_miss(&tx, &card, 123, 1)?);
+        publish(&tx, "versioned", 7, Some(day.parse()?), "Mate", &first.moves[0], MATE_FEN,
+            vec![first.clone(),alternate], false)?;
+        assert!(!crate::catalog::study_available(&tx, &card)?);
+        assert!(enroll_issued(&tx, &puzzle, &version)?.is_none());
+        assert_eq!(tx.query_row("SELECT count(*) FROM queue_pending", [], |row| row.get::<_,i64>(0))?, 0);
+        prepare_study(&tx, day, day)?;
+        assert!(crate::catalog::study_available(&tx, &card)?);
+        let published = full_line_store::published_version(&tx, &card)?.unwrap();
+        assert_ne!(published, version);
+        assert_eq!(enroll_issued(&tx, &puzzle, &published)?.as_deref(), Some(card.as_str()));
+        tx.commit()?;
         Ok(())
     }
 
