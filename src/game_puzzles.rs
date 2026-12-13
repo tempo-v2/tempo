@@ -861,31 +861,49 @@ pub(crate) fn prepare_study(
     }
     // Repair durable version fences even after the predecessor cursor has
     // passed the occurrence. Keep room for ordinary publication intake.
-    let mut pending: Vec<String> = tx.prepare(
-        "SELECT puzzle FROM game_puzzle_study INDEXED BY game_puzzle_study_rebind
+    let mut pending: Vec<(String, Option<(String, String)>)> = tx.prepare(
+        "SELECT puzzle,alias_puzzle,alias_version FROM game_puzzle_study INDEXED BY game_puzzle_study_rebind
          WHERE needs_rebind=1 ORDER BY puzzle LIMIT 2",
-    )?.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    )?.query_map([], |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?.zip(row.get(2)?))))?
+        .collect::<rusqlite::Result<_>>()?;
     let rebinds = pending.len();
     let new: Vec<String> = tx.prepare(
         "SELECT puzzle FROM game_puzzle_study_intake INDEXED BY game_puzzle_study_intake_recent
          ORDER BY played_day DESC,puzzle LIMIT ?1",
     )?.query_map([4 - rebinds], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
     for puzzle in new {
-        if !pending.contains(&puzzle) {
-            pending.push(puzzle);
+        if !pending.iter().any(|(key, alias)| key == &puzzle || alias.as_ref().is_some_and(|(key, _)| key == &puzzle)) {
+            pending.push((puzzle, None));
         }
     }
     let progressed = !predecessors.is_empty() || !pending.is_empty();
-    for (index, puzzle) in pending.into_iter().enumerate() {
-        if let Some(publication) = study_publication(tx, &puzzle, None)?
+    for (index, (puzzle, alias)) in pending.into_iter().enumerate() {
+        // The old card can lose its canonical publication without invalidating
+        // the distinct, verified exercise still listed at its previous alias.
+        let target = match study_publication(tx, &puzzle, None)? {
+            Some(publication) => Some((puzzle.as_str(), publication)),
+            None => match &alias {
+                Some((key, version)) => study_publication(tx, key, Some(version))?
+                    .map(|publication| (key.as_str(), publication)),
+                None => None,
+            },
+        };
+        if let Some((key, publication)) = target
             && ((first_day..=day).contains(&publication.day.as_str())
-                || study_binding(tx, &puzzle)?.is_some())
+                || study_binding(tx, key)?.is_some())
         {
-            enroll(tx, &puzzle, publication)?;
+            enroll(tx, key, publication)?;
+            if key != puzzle {
+                tx.execute("DELETE FROM game_puzzle_study_intake WHERE puzzle=?1", [key])?;
+            }
         }
         tx.execute("DELETE FROM game_puzzle_study_intake WHERE puzzle=?1", [&puzzle])?;
         if index < rebinds {
-            tx.execute("UPDATE game_puzzle_study SET needs_rebind=0 WHERE puzzle=?1 AND needs_rebind=1", [&puzzle])?;
+            tx.execute(
+                "UPDATE game_puzzle_study SET needs_rebind=0,alias_puzzle=NULL,alias_version=NULL
+                 WHERE puzzle=?1 AND needs_rebind=1",
+                [&puzzle],
+            )?;
         }
     }
     Ok(progressed)
