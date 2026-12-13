@@ -1602,27 +1602,36 @@ mod tests {
                         row.get::<_, i64>(3)?, row.get::<_, i64>(4)?)),
         )?, (0, 0, 0, 0, 0));
         let next = || crate::study::Next { dataset: Some(dataset.clone()), after: None };
-        let offer = |db: &mut Connection| if source.is_none() {
-            crate::review::next_at(db, next(), now)
+        let offer = |db: &mut Connection, when| if source.is_none() {
+            crate::review::next_at(db, next(), when)
         } else {
             crate::review::next_requested(db, (next(), source))
         };
-        match offer(&mut db) {
+        match offer(&mut db, now) {
             Ok(None) => (),
             Err(error) if source.is_none() && error.is::<crate::review::Preparing>() => (),
             Ok(Some(_)) => panic!("An already scheduled game remained eligible after its accepted date correction"),
             Err(error) => return Err(error),
         }
         crate::daily_store::prepare_test_day(&mut db, now)?;
-        assert!(offer(&mut db)?.is_none());
+        assert!(offer(&mut db, now)?.is_none());
         assert_eq!(db.query_row(
             "SELECT game_played_day FROM prepared_queue WHERE card_id=?1", [&card], |row| row.get::<_, String>(0),
         )?, expired.to_string());
         assert_eq!(crate::db::learning_snapshot(&db, &card)?, schedule);
 
         correct(&mut publisher, recent, false)?;
-        crate::daily_store::prepare_test_day(&mut db, now)?;
-        let restored = offer(&mut db)?.unwrap();
+        let restore_at = if source.is_none() && replace_recipe {
+            assert!(db.query_row(
+                "SELECT p.availability_version>d.high_water FROM prepared_queue p CROSS JOIN daily_day d
+                 WHERE p.card_id=?1 AND d.day=?2", (&card, &day), |row| row.get::<_, bool>(0),
+            )?, "The revised exercise stays beyond the current day's prepared intake fence");
+            crate::learning::next_study_day(now)?.0
+        } else {
+            now
+        };
+        crate::daily_store::prepare_test_day(&mut db, restore_at)?;
+        let restored = offer(&mut db, restore_at)?.unwrap();
         assert_eq!(crate::study_store::test_attempt_card(&db, restored.attempt)?, card);
         let crate::study::Activity::FullLine { puzzle, .. } = restored.activity else {
             panic!("The recovered card must retain its verified full line");
