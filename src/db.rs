@@ -378,6 +378,7 @@ impl Database {
     pub(crate) fn add_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(STUDY_SUMMARY_BUCKET)?;
         Self::add_opening_focus_fixture(db)?;
+        Self::add_game_study_queue_fixture(db)?;
         db.execute_batch(
             "ALTER TABLE prepared_queue ADD COLUMN tactic_source TEXT;
              ALTER TABLE prepared_queue ADD COLUMN tactic_hold_until TEXT;
@@ -396,6 +397,7 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn remove_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
         Self::remove_opening_focus_fixture(db)?;
+        Self::remove_game_study_queue_fixture(db)?;
         db.execute_batch(
             "ALTER TABLE attempts DROP COLUMN summary_bucket;
              DROP INDEX prepared_immediate_tactic;
@@ -409,6 +411,27 @@ impl Database {
              ALTER TABLE prepared_queue DROP COLUMN tactic_hold_until;
              ALTER TABLE prepared_queue DROP COLUMN tactic_source;
              ALTER TABLE study_order_entry DROP COLUMN affects_kind_order;",
+        )?;
+        Ok(())
+    }
+
+    /// Borrow neutral Queue columns while issuing or preparing old test data.
+    #[cfg(test)]
+    pub(crate) fn add_game_study_queue_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "ALTER TABLE prepared_queue ADD COLUMN game_recency_exempt INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE queue_pending ADD COLUMN immediate INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE queue_issued ADD COLUMN immediate INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_game_study_queue_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "ALTER TABLE prepared_queue DROP COLUMN game_recency_exempt;
+             ALTER TABLE queue_pending DROP COLUMN immediate;
+             ALTER TABLE queue_issued DROP COLUMN immediate;",
         )?;
         Ok(())
     }
