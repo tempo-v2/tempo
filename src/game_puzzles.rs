@@ -929,6 +929,109 @@ mod tests {
     }
 
     #[test]
+    fn legacy_card_due_exemption_tracks_current_collection_publication() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&directory.path().join("legacy-game.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let day = crate::learning::day_at(now)?;
+        let oldest = crate::daily_store::game_puzzle_start(&day)?;
+        let played_day = oldest.parse::<chrono::NaiveDate>()?.pred_opt().unwrap();
+        let route = Route { fen: MATE_FEN.into(), moves: vec!["f7e8".into()] };
+        let branch = Branch {
+            moves: route.moves.clone(),
+            endings: Vec::new(),
+            checkmate_finish: true,
+        };
+        let legacy = PublishedExercise::from_source("legacy-game", "legacy", "v1".into(), route)?
+            .with_branches(vec![branch.clone()])?;
+        let tx = db.transaction()?;
+        let plan = crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+            name: "Legacy game puzzle",
+            route: legacy.route(),
+            answers: &legacy.route().moves,
+            source: Some(("legacy", 7, "f7e8")),
+        })?;
+        let card = crate::catalog::apply_tactic(&tx, &plan)?;
+        full_line_store::bind_existing_card(&tx, &legacy, &card)?;
+        crate::catalog::publish_game_puzzle_day(&tx, &card, Some(played_day))?;
+        tx.execute(
+            "INSERT INTO learning VALUES(?1,2.0,3.0,?2,?3)",
+            (&card, now - 300, now - 60),
+        )?;
+        tx.commit()?;
+
+        let prepare_due = |db: &mut Connection, when| -> Result<bool> {
+            while !crate::queue_store::seed_batch(db)? {}
+            crate::daily_store::prepare_test_day(db, when)?;
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM daily_due q
+                    JOIN daily_day d ON (d.day,d.due_head)=(q.day,q.generation)
+                    WHERE d.day=?1 AND q.card_id=?2)",
+                (&crate::learning::day_at(when)?, &card),
+                |row| row.get(0),
+            )?)
+        };
+        let publish_collection = |db: &mut Connection| -> Result<()> {
+            let tx = db.transaction()?;
+            publish(
+                &tx, "legacy", 7, Some(played_day), "Mate", "f7e8", MATE_FEN,
+                vec![branch.clone()], false,
+            )?;
+            let (puzzle, version): (String, String) = tx.query_row(
+                "SELECT puzzle,version FROM game_puzzle_collection WHERE (game,ply)=('legacy',7)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(enroll_issued(&tx, &puzzle, &version)?.as_deref(), Some(card.as_str()));
+            assert!(!study_binding(&tx, &puzzle)?.unwrap().owned);
+            tx.commit()?;
+            Ok(())
+        };
+        let original_due = prepare_due(&mut db, now)?;
+        publish_collection(&mut db)?;
+        let enrolled_due = prepare_due(&mut db, now)?;
+
+        let tx = db.transaction()?;
+        withdraw_material(&tx, "legacy", 7)?;
+        tx.commit()?;
+        assert!(crate::catalog::study_available(&db, &card)?);
+        let withdrawn_due = prepare_due(&mut db, now)?;
+
+        db.execute("DELETE FROM prepared_queue WHERE card_id=?1", [&card])?;
+        db.execute("UPDATE prepared_queue_state SET ready=0,cursor=''", [])?;
+        // Today's sequence fence can exclude a newly seeded projection for
+        // unrelated reasons. Read Due after rollover as well.
+        let tomorrow = crate::learning::next_study_day(now)?.0;
+        let reseeded_due = prepare_due(&mut db, tomorrow)?;
+        assert_eq!(
+            [original_due, enrolled_due, withdrawn_due, reseeded_due],
+            [false, true, false, false],
+            "An aged legacy card requires current collection authority before and after reseeding",
+        );
+        let dataset = crate::db::dataset(&db)?;
+        assert!(crate::review::next_at(&mut db, crate::study::Next {
+            dataset: Some(dataset.clone()), after: None,
+        }, tomorrow)?.is_none());
+
+        publish_collection(&mut db)?;
+        assert!(prepare_due(&mut db, tomorrow)?);
+        assert_eq!(
+            db.query_row(
+                "SELECT stability,difficulty,last_at,due_at FROM learning WHERE card_id=?1",
+                [&card],
+                |row| Ok((row.get::<_, f64>(0)?, row.get::<_, f64>(1)?, row.get(2)?, row.get(3)?)),
+            )?,
+            (2.0, 3.0, now - 300, now - 60),
+        );
+        let review = crate::review::next_at(&mut db, crate::study::Next {
+            dataset: Some(dataset), after: None,
+        }, tomorrow)?.unwrap();
+        assert_eq!(crate::study_store::test_attempt_card(&db, review.attempt)?, card);
+        assert!(matches!(review.activity, crate::study::Activity::FullLine { .. }));
+        Ok(())
+    }
+
+    #[test]
     fn game_study_exhausted_cursor_does_not_scan_the_recent_archive() -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let directory = tempfile::tempdir()?;

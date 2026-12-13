@@ -38,20 +38,21 @@ UPDATE lichess_plays SET game_study=1 WHERE result IS NULL AND id IN (
 ALTER TABLE queue_pending ADD COLUMN immediate INTEGER NOT NULL DEFAULT 0
     CHECK(immediate IN (0,1));
 
--- Queue's due projection uses the collection admission fact, while
--- unfamiliar work still uses the archived game day.
+-- Queue's due projection uses current collection authority. An expired
+-- legacy card loses only this exemption when the publication is withdrawn.
 ALTER TABLE prepared_queue ADD COLUMN game_recency_exempt INTEGER NOT NULL DEFAULT 0
     CHECK(game_recency_exempt IN (0,1));
 CREATE TRIGGER project_game_study_membership AFTER INSERT ON game_puzzle_study BEGIN
-    UPDATE prepared_queue SET game_recency_exempt=1 WHERE card_id=new.card;
+    UPDATE prepared_queue SET game_recency_exempt=new.publication_current WHERE card_id=new.card;
 END;
-CREATE TRIGGER project_game_study_rebinding AFTER UPDATE OF card ON game_puzzle_study
-WHEN old.card<>new.card BEGIN
-    UPDATE prepared_queue SET game_recency_exempt=(card_id=new.card)
+CREATE TRIGGER project_game_study_rebinding
+AFTER UPDATE OF card,publication_current ON game_puzzle_study
+WHEN old.card<>new.card OR old.publication_current<>new.publication_current BEGIN
+    UPDATE prepared_queue SET game_recency_exempt=(card_id=new.card AND new.publication_current=1)
         WHERE card_id IN(old.card,new.card);
 END;
 CREATE TRIGGER project_game_study_on_queue_seed AFTER INSERT ON prepared_queue
-WHEN EXISTS(SELECT 1 FROM game_puzzle_study WHERE card=new.card_id) BEGIN
+WHEN EXISTS(SELECT 1 FROM game_puzzle_study WHERE card=new.card_id AND publication_current=1) BEGIN
     UPDATE prepared_queue SET game_recency_exempt=1 WHERE card_id=new.card_id;
 END;
 CREATE TRIGGER invalidate_game_study_due AFTER UPDATE OF game_recency_exempt ON prepared_queue
