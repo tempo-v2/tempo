@@ -383,6 +383,7 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
                 moves: moves.clone(), endings: vec![], checkmate_finish: true,
             }).collect())?
         };
+        crate::games::reconcile_material_review(tx, game, finding.ply, None, None)?;
         publish_qualified_game_tactic(tx, QualifiedGameTactic {
             game, ply: finding.ply, played: &finding.played, label, day, exercise: &exercise,
             demonstration: &proof.routes[0], material_gain: None, verdict: crate::games::missed_tactics::Verdict::Mate, existing_study_card: existing.as_deref(),

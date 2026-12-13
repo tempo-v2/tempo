@@ -163,6 +163,7 @@ pub(crate) struct ArchiveScanStatus {
     pub revision: i64,
     pub recent_failed: bool,
     pub retained_controls: bool,
+    pub retained_paused: bool,
 }
 
 pub(crate) fn archive_scan_status(db: &Connection) -> Result<ArchiveScanStatus> {
@@ -203,7 +204,7 @@ pub(crate) fn archive_scan_status(db: &Connection) -> Result<ArchiveScanStatus> 
     } else {
         retained_phase
     };
-    Ok(ArchiveScanStatus { phase, revision, recent_failed, retained_controls })
+    Ok(ArchiveScanStatus { phase, revision, recent_failed, retained_controls, retained_paused: paused })
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]
@@ -235,15 +236,6 @@ pub(crate) fn puzzle_archive_control(
         input.revision == revision && (!input.retry_recent || paused == input.paused),
         crate::study::Conflict::Submission
     );
-    if !input.retry_recent && (mate.is_some() || material.is_some())
-        && crate::db::Database::version(&tx)? >= crate::db::SCHEMA
-    {
-        let current_retained: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE id IN (?1,?2) AND status<>'done')",
-            params![mate, material], |row| row.get(0),
-        )?;
-        ensure!(current_retained, crate::study::Conflict::Submission);
-    }
     tx.execute(
         "UPDATE game_puzzle_archive SET paused=?1,revision=revision+1,last_recent_retry=?2 WHERE singleton=1",
         params![input.paused, input.retry_recent],
@@ -274,7 +266,6 @@ mod tests {
     fn completed_retained_jobs_do_not_control_a_current_archive_scan() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut db = crate::Database::init(&dir.path().join("archive-controls.sqlite3"))?;
-        let dataset = crate::db::dataset(&db)?;
         let tx = db.transaction()?;
         seed_puzzle_collection(&tx)?;
         tx.execute(
@@ -289,10 +280,6 @@ mod tests {
         let scanning = archive_scan_status(&db)?;
         assert_eq!(scanning.phase, ArchiveScanPhase::Scanning);
         assert!(!scanning.retained_controls);
-        let stale_pause = puzzle_archive_control(&mut db, PuzzleArchiveControl {
-            dataset, revision: scanning.revision, paused: true, retry_recent: false,
-        });
-        assert!(matches!(stale_pause, Err(error) if error.is::<crate::study::Conflict>()));
         db.execute("UPDATE jobs SET status='failed' WHERE id=?1", [scan])?;
         let failed = archive_scan_status(&db)?;
         assert_eq!(failed.phase, ArchiveScanPhase::Failed);

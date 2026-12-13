@@ -268,7 +268,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     if (!startAt || startAt.dataset !== dataset || recovering || startState?.command ||
         startState?.recover || startState?.recoverMoves || openedAddress.current === startAt) return;
     if (play && play.entry.game === startAt.game && play.entry.ply === startAt.ply &&
-        play.entry.revision === startAt.revision) {
+        play.entry.puzzle === startAt.puzzle && play.entry.revision === startAt.revision) {
       openedAddress.current = startAt;
       onJumpSettled?.();
       return;

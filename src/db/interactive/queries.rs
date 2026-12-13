@@ -388,25 +388,31 @@ pub(crate) fn game_puzzle_archive_status(
     let snapshot = db.transaction()?;
     db::check_dataset(&snapshot, &query.dataset)?;
     let scan = job_store::archive_scan_status(&snapshot)?;
-    let phase = match scan.phase {
-        ArchiveScanPhase::Idle => "idle",
-        ArchiveScanPhase::Pausing => "pausing",
-        ArchiveScanPhase::Paused => "paused",
-        ArchiveScanPhase::Failed => "failed",
-        ArchiveScanPhase::Scanning => "scanning",
-        ArchiveScanPhase::Scanned => {
-            if crate::capture_publication::simplest::archive_collection_pending(&snapshot)?
-                || (db::Database::version(&snapshot)? >= db::SCHEMA
-                    && crate::capture_publication::simplest::review_pending(&snapshot)?)
-            {
-                "qualifying"
-            } else {
-                "complete"
+    let retained_qualification = !scan.retained_controls
+        && crate::capture_publication::simplest::archive_collection_pending(&snapshot)?;
+    let phase = if retained_qualification {
+        if scan.retained_paused { "paused" } else { "qualifying" }
+    } else {
+        match scan.phase {
+            ArchiveScanPhase::Idle => "idle",
+            ArchiveScanPhase::Pausing => "pausing",
+            ArchiveScanPhase::Paused => "paused",
+            ArchiveScanPhase::Failed => "failed",
+            ArchiveScanPhase::Scanning => "scanning",
+            ArchiveScanPhase::Scanned => {
+                if db::Database::version(&snapshot)? >= db::SCHEMA
+                    && crate::capture_publication::simplest::archive_shared_pending(&snapshot)?
+                {
+                    "qualifying"
+                } else {
+                    "complete"
+                }
             }
         }
     };
-    Ok(GamePuzzleArchiveStatus { phase, revision: scan.revision, recent_failed: scan.recent_failed,
-        retained_controls: scan.retained_controls,
+    Ok(GamePuzzleArchiveStatus {
+        phase, revision: scan.revision, recent_failed: scan.recent_failed,
+        retained_controls: scan.retained_controls || retained_qualification,
     })
 }
 
@@ -486,8 +492,11 @@ mod tests {
         let (code, initial) = status().await?;
         assert_eq!(code, StatusCode::OK);
         assert_eq!(initial["phase"], "qualifying");
+        assert_eq!(initial["retained_controls"], true);
         assert_eq!(control(0, true).await?, (StatusCode::OK, json!({"revision":1,"paused":true})));
-        assert_eq!(status().await?.1["phase"], "paused");
+        let paused = status().await?.1;
+        assert_eq!(paused["phase"], "paused");
+        assert_eq!(paused["retained_controls"], true);
 
         let resumed = (StatusCode::OK, json!({"revision":2,"paused":false}));
         assert_eq!(control(1, false).await?, resumed);
@@ -507,6 +516,14 @@ mod tests {
         assert_eq!(status().await?.1["phase"], "qualifying");
         setup.execute("UPDATE simple_game_tactic_work SET outcome='rejected' WHERE archive=1", [])?;
         assert_eq!(status().await?.1["phase"], "complete");
+        setup.execute(
+            "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,review_saved,position_id,played,fen,candidates,legal)
+             VALUES ('scanned-game',0,2,1,1,'unused','unused','unused','[]','[]')",
+            [],
+        )?;
+        let current = status().await?.1;
+        assert_eq!(current["phase"], "qualifying");
+        assert_eq!(current["retained_controls"], false);
         Ok(())
     }
 }

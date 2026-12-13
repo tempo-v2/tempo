@@ -156,6 +156,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::tests::direct_capture_at_thirty_beats_the_higher_scored_fork
     check_boundary capture_publication::simplest::tests::games_review_is_independent_and_retained_publishers_use_accepted_verdicts
     check_boundary capture_publication::simplest::tests::current_review_keeps_better_captures_and_fences_pending_predecessors
+    check_boundary capture_publication::simplest::tests::near_best_safe_capture_remains_visible_without_a_unique_study_answer
     check_boundary capture_publication::simplest::tests::ready_archive_continuation_gets_a_turn_after_eight_fresh_commits
     check_boundary capture_publication::simplest::tests::deferred_study_and_game_review_get_turns_across_both_origins
     check_boundary capture_publication::tests::tactic_socket_reviews_shared_games_while_predecessor_remains_deferred

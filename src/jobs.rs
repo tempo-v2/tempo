@@ -1772,6 +1772,13 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut db = crate::Database::init(&dir.path().join("ordinary-mate.sqlite3"))?;
         let batch = sealed_maintenance_batch(&mut db)?;
+        let Observation::Mate(finding) = &batch.findings[0] else { panic!("mate fixture") };
+        let tx = db.transaction()?;
+        crate::games::publish_fork_review(
+            &tx, &batch.game, finding.ply, crate::chess::forks::ForkPiece::Knight, &finding.played,
+        )?;
+        crate::games::publish_better_capture(&tx, &batch.game, finding.ply, &finding.played)?;
+        tx.commit()?;
         assert_eq!(job_store::claim(&mut db, None, true, true)?.unwrap().id, batch.job);
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
@@ -1781,6 +1788,8 @@ mod tests {
         game_pipeline::apply_detector(&mut db, &batch)?;
         assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings", [], |r| r.get::<_, i64>(0))?, 1);
         assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_collection", [], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_fork_review", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_better_captures", [], |r| r.get::<_, i64>(0))?, 0);
         assert_eq!(db.query_row("SELECT status FROM jobs WHERE id=?1", [batch.job], |r| r.get::<_, String>(0))?, "queued");
         Ok(())
     }

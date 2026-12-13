@@ -41,8 +41,9 @@ DROP TABLE game_puzzle_collection_previous;
 CREATE INDEX game_puzzle_collection_day ON game_puzzle_collection(played_day,game,ply);
 CREATE INDEX game_puzzle_collection_found ON game_puzzle_collection(found,played_day,game,ply);
 CREATE INDEX game_puzzle_collection_exercise ON game_puzzle_collection(puzzle,version);
+-- Two receipts for each of 88 probes, plus the Games review receipt.
 ALTER TABLE simple_game_tactic_work ADD COLUMN exchange_step INTEGER NOT NULL DEFAULT 0
-    CHECK(exchange_step BETWEEN 0 AND 176);
+    CHECK(exchange_step BETWEEN 0 AND 177);
 ALTER TABLE simple_game_tactic_work ADD COLUMN exchange_progress TEXT
     CHECK(exchange_progress IS NULL OR octet_length(exchange_progress) <= 131072);
 CREATE TABLE game_tactic_demonstrations (

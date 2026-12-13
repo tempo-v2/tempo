@@ -872,20 +872,36 @@ pub(crate) fn prepare(
     }
 
     let candidates: Candidates = serde_json::from_str(&found.candidates)?;
+    let chosen = best_material(&board, &candidates, lines, &found.played, collection || shared, deadline)?;
+    let played = lines.iter().find(|root| root.first_move == found.played)
+        .filter(|root| matches!(root.score, Score::Centipawns { .. }));
+    let ordinary_miss = chosen.as_ref().filter(|(_, best, played_cp)|
+        played.is_none() || best - played_cp > tactic_qualification::EQUIVALENT_CP
+    ).map(|(choice, best_cp, played_cp)| Missed {
+        motif: choice.motif.label(),
+        moves: choice.payoff.movements.clone(),
+        played_cp: played.map(|_| *played_cp),
+        chosen_cp: choice.cp,
+        best_cp: *best_cp,
+    });
     let review = if shared || reviewing {
-        Some(review_marks(&board, &candidates, lines, &found.played)?)
+        let mut review = review_marks(&board, &candidates, lines, &found.played)?;
+        review.missed = ordinary_miss;
+        Some(review)
     } else {
         None
     };
     let empty = || without_lesson(review.clone());
-    if shared && let Some(candidates) = &candidates.exchange {
+    let safe_capture = chosen.as_ref().is_some_and(|(choice, _, _)|
+        choice.payoff.forced_plies == 1 && candidates.captures.contains(&choice.payoff.movements[0])
+    );
+    if shared && !safe_capture && let Some(candidates) = &candidates.exchange {
         let saved: Option<String> = db.query_row(
             "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1", [id], |row| row.get(0),
         )?;
         let variations = saved.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
         match exchange::conclude(&board, candidates, lines, &variations, &progress.checked, deadline)? {
-            exchange::Conclusion::Inapplicable => {}
-            exchange::Conclusion::Unresolved => return Ok(empty()),
+            exchange::Conclusion::Inapplicable | exchange::Conclusion::Unresolved => {}
             exchange::Conclusion::Probe(probe) => {
                 let mut progress = progress;
                 progress.pending = Some(probe);
@@ -920,21 +936,8 @@ pub(crate) fn prepare(
             Prepared::Collection(Some(lesson))
         }
     };
-    let chosen = best_material(&board, &candidates, lines, &found.played, collection || shared, deadline)?;
     if reviewing {
-        let mut review = review.unwrap_or_default();
-        review.missed = chosen.map(|(choice, best_cp, played_cp)| Missed {
-            motif: choice.motif.label(),
-            moves: choice.payoff.movements,
-            played_cp: lines
-                .iter()
-                .find(|r| r.first_move == found.played)
-                .filter(|r| matches!(r.score, Score::Centipawns { .. }))
-                .map(|_| played_cp),
-            chosen_cp: choice.cp,
-            best_cp,
-        });
-        return Ok(Prepared::Review(review));
+        return Ok(Prepared::Review(review.unwrap_or_default()));
     }
     let Some((choice, _, _)) = chosen else {
         return Ok(empty());
@@ -1170,6 +1173,10 @@ pub(crate) fn apply(
                 && found.revision > games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)?
             {
                 save_review_marks(tx, &found, review)?;
+                if lesson.is_none() && review.missed.is_some() {
+                    save_missed_review(tx, &found, review.missed.as_ref())?;
+                    games::missed_tactics::accept_material_verdict(tx, &work.game, work.ply, found.revision)?;
+                }
             }
             if let Some(lesson) = lesson.as_ref().filter(|_| mark_review) {
                 save_shared_review(tx, &found, lesson)?;
@@ -1868,6 +1875,43 @@ mod tests {
     }
 
     #[test]
+    fn near_best_safe_capture_remains_visible_without_a_unique_study_answer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("safe-capture.sqlite3"))?;
+        let tx = db.transaction()?;
+        let game = "safe-capture";
+        let fen = "6k1/r7/4p3/3r4/5N2/8/8/R5K1 w - - 0 1";
+        let board = chess::position(fen)?;
+        let quiet = "g1f2";
+        let clean = "a1a7";
+        let exchange = "f4d5";
+        assert!(chess::clean_piece_capture(&board, chess::parse_move(&board, clean)?));
+        let finding = SimpleFinding {
+            exchange: Some(crate::scanner::ExchangeCandidates {
+                start: fen.into(), history: vec![], complete: true,
+                roots: vec![crate::scanner::ExchangeCandidate { gain: 2, witness: vec![exchange.into(), "e6d5".into()] }],
+            }),
+            ply: 0, position: chess::position_id(&board), fen: fen.into(), played: quiet.into(),
+            legal: chess::legal(&board), captures: vec![clean.into()], forks: vec![], lines: vec![],
+        };
+        games::test_puzzle_game(&tx, game, None)?;
+        record(&tx, 2, game, &finding, false)?;
+        let id = tx.last_insert_rowid();
+        let frame = scores(&board, &[(exchange, 400), (clean, 390), (quiet, 100)]);
+        tx.execute("UPDATE simple_game_tactic_work SET cursor=?2,scores=?3,engine='fixture' WHERE id=?1",
+            params![id, frame.len(), serde_json::to_string(&frame)?])?;
+        let work = occurrence(&tx, id)?.context("Current material work")?.work;
+        let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], Instant::now() + Duration::from_secs(5))?;
+        assert_eq!(apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?, "kept");
+        assert_eq!(tx.query_row("SELECT movement FROM missed_game_tactics WHERE game_id=?1",
+            [game], |row| row.get::<_, String>(0))?, clean);
+        assert!(!catalog::active_game_material(&tx, game, 0)?);
+        assert!(!game_puzzles::has_occurrence(&tx, game, 0)?);
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
     fn current_review_keeps_better_captures_and_fences_pending_predecessors() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut db = db::Database::init(&dir.path().join("material-review.sqlite3"))?;
@@ -1902,6 +1946,8 @@ mod tests {
                 params![id, frame.len() + usize::from(id == prior), serde_json::to_string(&frame)?, id == prior],
             )?;
         }
+        let last_probe = 2 * (exchange::DEFENSE_LIMIT + exchange::TEACHING_LIMIT);
+        tx.execute("UPDATE simple_game_tactic_work SET exchange_step=?2 WHERE id=?1", params![current, last_probe])?;
         let work = occurrence(&tx, current)?.context("Current material work")?.work;
         let accepted = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
         assert_eq!(apply(&tx, &work, &accepted, PublicationPermit::Probe, 0)?, "kept");
@@ -1909,6 +1955,8 @@ mod tests {
             |row| row.get::<_, String>(0))?, "b6c7");
         assert_eq!(catalog::material_verdict_revision(&tx, game, 0)?, 0);
         assert_eq!(games::missed_tactics::material_verdict_revision(&tx, game, 0)?, 2);
+        assert_eq!(tx.query_row("SELECT exchange_step FROM simple_game_tactic_work WHERE id=?1",
+            [current], |row| row.get::<_, usize>(0))?, last_probe + 1);
         let prior = occurrence(&tx, prior)?.context("Retained material work")?.work;
         assert_eq!(apply(&tx, &prior, &Prepared::Finish(None), PublicationPermit::Probe, 0)?, "kept");
         crate::game_tactic_reconcile::link_accepted_study(&tx, game, 0, fen, &finding.played)?;
@@ -2397,6 +2445,19 @@ pub(crate) fn review_pending(db: &Connection) -> Result<bool> {
           WHERE outcome IS NULL AND review_saved=0 AND cursor=0)
          OR EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation
           WHERE outcome IS NULL AND review_saved=0 AND cursor>0)",
+        [], |row| row.get(0),
+    )?)
+}
+
+
+pub(crate) fn archive_shared_pending(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_tactic_review_ready
+          WHERE archive=1 AND outcome IS NULL AND review_saved=0 AND cursor=0)
+         OR EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_tactic_review_continuation
+          WHERE archive=1 AND outcome IS NULL AND review_saved=0 AND cursor>0)
+         OR EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_tactic_study_ready
+          WHERE archive=1 AND outcome IS NULL AND review_saved=1)",
         [], |row| row.get(0),
     )?)
 }
