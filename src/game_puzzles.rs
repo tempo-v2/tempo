@@ -325,10 +325,10 @@ pub(crate) fn link_exercise(
                 drop_unlisted_study_candidate(tx, puzzle)?;
             }
         }
-        if address_changed {
-            refresh_study_publication(tx, exercise.key(), exercise.version())?;
-        } else if previous.as_ref().is_some_and(|(_, _, prior_date)| prior_date != &date) {
+        if previous.as_ref().is_some_and(|(_, _, prior_date)| prior_date != &date) {
             refresh_corrected_study_date(tx, exercise.key(), exercise.version())?;
+        } else if address_changed {
+            refresh_study_publication(tx, exercise.key(), exercise.version())?;
         }
         tx.execute(
             "INSERT INTO game_puzzle_study_intake
