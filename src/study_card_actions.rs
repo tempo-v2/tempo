@@ -941,6 +941,70 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn marking_a_blind_game_puzzle_keeps_its_motif_in_tactics() -> Result<()> {
+        use crate::{full_line, game_puzzles, scanner::MateFinding};
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        let files = tempfile::tempdir()?;
+        let mut db = db::Database::init(&files.path().join("marked-game-puzzle.sqlite3"))?;
+        let dataset = db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        let day = learning::day_at(now)?;
+        let fen = "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+        let board = chess::position(fen)?;
+        let proof = chess::mates::prove(&board, Instant::now() + Duration::from_secs(2))?.unwrap();
+        assert_eq!(proof.distance, 2);
+        let solution = proof.routes[0].clone();
+        let tx = db.transaction()?;
+        game_puzzles::publish_mate(&tx, "game", Some(day.parse()?), &MateFinding {
+            ply: 7, position: chess::position_id(&board), fen: fen.into(),
+            played: solution[0].clone(), covered: false, proof,
+        })?;
+        assert!(game_puzzles::prepare_study(&tx, &daily_store::game_puzzle_start(&day)?, &day)?);
+        tx.commit()?;
+
+        prepare(&mut db, now)?;
+        let active = next(&mut db, now)?.unwrap();
+        let study::Activity::FullLine { puzzle: blind, .. } = active.activity else {
+            panic!("Study should issue the game puzzle");
+        };
+        assert!(blind.result.is_none() && blind.solution.is_none());
+        let mark = intent(&db, 1, Action::Mark { activity: current(&db, None, now)?.unwrap().address })?;
+        assert!(matches!(apply_at(&mut db, mark, now)?, Receipt::Marked));
+        let marked = list(&mut db, PageQuery { dataset: dataset.clone(), before: None })?;
+        assert_eq!(marked.len(), 1);
+        assert!(marked[0].current);
+        assert_eq!(marked[0].title, "Game puzzle", "Blind Marked entries keep a neutral title");
+
+        let browse = |db: &mut Connection| -> Result<serde_json::Value> {
+            Ok(serde_json::to_value(game_puzzles::browse(
+                db, serde_json::from_value(json!({"dataset":dataset}))?,
+            )?)?)
+        };
+        let page = browse(&mut db)?;
+        let entry = &page["rows"][0];
+        assert_eq!(entry["puzzle"], blind.puzzle);
+        let mut tactics = game_puzzles::start(&mut db, serde_json::from_value(json!({
+            "dataset":dataset, "puzzle":entry["puzzle"], "revision":entry["revision"],
+            "request":"e087dbcf-3219-4cfa-a729-000000000002", "practice":true,
+        }))?)?;
+        assert!(tactics.result.is_none() && tactics.solution.is_none());
+        for played in solution.into_iter().step_by(2) {
+            tactics = review::move_full_line_at(&mut db, full_line::Move {
+                dataset: dataset.clone(), play: tactics.play, step: tactics.step, played: Some(played),
+            }, review::FullLineSurface::Tactics {
+                first_card: crate::lichess_play::first_card,
+            }, now)?.view;
+        }
+        assert!(matches!(tactics.result.unwrap().rating, learning::Rating::Good));
+        let finished = browse(&mut db)?;
+        assert_eq!(finished["rows"][0]["puzzle"], tactics.puzzle);
+        assert_eq!(finished["rows"][0]["motif"], "Mate in 2");
+        Ok(())
+    }
+
     enum GameMissBury {
         BeforeRevision,
         AfterRevision,

@@ -283,6 +283,7 @@ case "${1:-develop}" in
     check_boundary book_miss::tests::retained_forward_preview_is_verified_on_upgrade_and_stale_route_leaves_study_available
     check_boundary review::tests::tactical_answer_replay_owns_the_cutover_reply
     check_boundary study_card_actions::tests::bury_replays_across_reopen_and_returns_via_tomorrows_prepared_order
+    check_boundary study_card_actions::tests::marking_a_blind_game_puzzle_keeps_its_motif_in_tactics
     check_boundary study_card_actions::tests::buried_game_miss_is_fenced_by_later_legacy_revision
     check_boundary study_card_actions::tests::legacy_revision_prevents_bury_from_restoring_a_game_miss
     check_boundary study_card_actions::tests::current_game_miss_returns_above_due_work_after_bury_expires
