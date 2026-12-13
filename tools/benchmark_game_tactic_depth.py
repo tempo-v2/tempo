@@ -1,35 +1,195 @@
 #!/usr/bin/env python3
 """Run paired Stockfish searches over a fixed exported Tempo cohort.
 
-The only writable path is the benchmark checkpoint database. Stop with
+Persistent writes are limited to the benchmark checkpoint and its lock. Stop with
 Control-C or SIGTERM, then repeat the command to resume.
 """
 import argparse
+from contextlib import closing
 import fcntl
 import hashlib
 import json
+import os
+import re
+import selectors
 from pathlib import Path
 import signal
 import sqlite3
+import stat
+import subprocess
 import sys
+import tempfile
 import time
-import zipfile
 
 DEPTHS = (14, 16, 18)
-RUNNER_SHA = "a6ace6235ac62f73961853ab7f215b50bbe4dd01cfe87e182ec92cea5035dd85"
+SEARCH_SECONDS = 5
+WRAPPER_SECONDS = 7
+REAP_SECONDS = 2
+MAX_COHORT_BYTES = 4 * 1024 * 1024
+MAX_REPLY_BYTES = 512 * 1024
+MAX_CHECKPOINT_BYTES = 256 * 1024 * 1024
+MAX_ROOTS = 256
+MAX_BENCHMARK_ROOTS = 25_000
+UCI_MOVE = re.compile(r"[a-h][1-8][a-h][1-8][nbrq]?")
+IDENTITY_SQL = "CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT)"
+SEARCHES_SQL = (
+    "CREATE TABLE searches (fen TEXT, depth INTEGER, root TEXT, "
+    "attempt INTEGER, complete INTEGER, result TEXT, "
+    "PRIMARY KEY(fen, depth, root, attempt)) WITHOUT ROWID"
+)
 
 
-def load_probe(archive):
-    with zipfile.ZipFile(archive) as zipped:
-        names = [n for n in zipped.namelist() if n.endswith("/tempo_depth_probe.py")]
-        if len(names) != 1:
-            raise ValueError("Expected one bundled tempo_depth_probe.py")
-        source = zipped.read(names[0])
-    if hashlib.sha256(source).hexdigest() != RUNNER_SHA:
-        raise ValueError("Unexpected version of the evidence runner")
-    probe = {"__name__": "bundled_depth_probe"}
-    exec(compile(source, "tempo_depth_probe.py", "exec"), probe)
-    return probe["analyse"]
+def moves_valid(moves):
+    return (
+        isinstance(moves, list)
+        and 0 < len(moves) <= MAX_ROOTS
+        and all(isinstance(move, str) and UCI_MOVE.fullmatch(move) for move in moves)
+        and len(moves) == len(set(moves))
+    )
+
+
+def load_cohort(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as file:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Cohort must be a regular file")
+        source = file.read(MAX_COHORT_BYTES + 1)
+    if len(source) > MAX_COHORT_BYTES:
+        raise ValueError("Cohort exceeds the 4 MiB input budget")
+    cohort = json.loads(source)
+    if not isinstance(cohort, dict) or cohort.get("format") != 2:
+        raise ValueError("Expected a format 2 exported cohort")
+    cards = cohort.get("cards")
+    if not isinstance(cards, list) or not 0 < len(cards) <= 150:
+        raise ValueError("Expected one to 150 exported cards")
+    roots_by_fen = {}
+    card_ids = set()
+    for card in cards:
+        if not isinstance(card, dict):
+            raise ValueError("Malformed card in cohort")
+        key = card.get("card")
+        if not isinstance(key, str) or not 0 < len(key) <= 256 or key in card_ids:
+            raise ValueError("Missing or duplicate card identity")
+        card_ids.add(key)
+        mate = card.get("mate")
+        positions = card.get("positions")
+        if type(mate) is not bool or not isinstance(positions, list) or len(positions) > 128:
+            raise ValueError("Malformed card position list")
+        if mate:
+            if positions:
+                raise ValueError("Mate cards use exact proofs only")
+            continue
+        if not positions:
+            raise ValueError("Material card has no solver positions")
+        root_count = 0
+        position_fens = set()
+        for position in positions:
+            if not isinstance(position, dict):
+                raise ValueError("Malformed solver position")
+            fen, legal = position.get("fen"), position.get("legal")
+            if (
+                not isinstance(fen, str) or not fen.isascii()
+                or not 0 < len(fen) <= 256 or any(ord(char) < 32 or ord(char) == 127 for char in fen)
+                or fen in position_fens or not moves_valid(legal)
+                or type(position.get("root")) is not bool
+            ):
+                raise ValueError("Malformed or duplicate solver position")
+            position_fens.add(fen)
+            root_count += position["root"]
+            roots = frozenset(legal)
+            if roots_by_fen.setdefault(fen, roots) != roots:
+                raise ValueError("Mismatch between legal roots for shared position")
+        if root_count != 1:
+            raise ValueError("Material card must have exactly one solver root position")
+    if sum(map(len, roots_by_fen.values())) > MAX_BENCHMARK_ROOTS:
+        raise ValueError("Cohort exceeds the root work budget")
+    return cohort, hashlib.sha256(source).hexdigest()
+
+
+def binary_pin(path):
+    path = path.resolve(strict=True)
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode) or not os.access(path, os.X_OK):
+        raise ValueError(f"Not an executable file: {path}")
+    if not 0 < info.st_size <= 256 * 1024 * 1024:
+        raise ValueError(f"Executable exceeds the fingerprint budget: {path}")
+    with path.open("rb") as binary:
+        return path, hashlib.file_digest(binary, "sha256").hexdigest()
+
+
+def native_analysis(analyzer, engine, fen, depth, root, expected):
+    request = json.dumps({
+        "fen": fen,
+        "options": {
+            "depth": depth,
+            "coverage": {"kind": "moves", "moves": [root]} if root else {"kind": "all"},
+        },
+    }).encode()
+    if len(request) > 1024:
+        raise ValueError("Analysis request exceeds benchmark budget")
+    start = time.monotonic()
+    deadline = start + WRAPPER_SECONDS
+    reply = bytearray()
+    # The small finite request is written before spawning, so no pipe write can
+    # wait on the analyzer. The wrapper starts Stockfish in this process group.
+    with tempfile.TemporaryFile() as stdin:
+        stdin.write(request)
+        stdin.seek(0)
+        child = subprocess.Popen(
+            [analyzer, engine], stdin=stdin, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, start_new_session=True,
+        )
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(child.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise TimeoutError("Native analyzer exceeded wrapper deadline")
+                    chunk = os.read(child.stdout.fileno(), min(8192, MAX_REPLY_BYTES + 1 - len(reply)))
+                    if not chunk:
+                        break
+                    reply.extend(chunk)
+                    if len(reply) > MAX_REPLY_BYTES:
+                        raise ValueError("Native analyzer exceeded benchmark response budget")
+            child.wait(timeout=max(0, deadline - time.monotonic()))
+        except BaseException:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait(timeout=REAP_SECONDS)
+            raise
+        finally:
+            child.stdout.close()
+
+    frame = json.loads(reply)
+    if not isinstance(frame, dict):
+        raise ValueError("Native analyzer returned a malformed frame")
+    complete = False
+    if child.returncode == 0 and frame.get("status") == "evaluated":
+        lines = frame.get("lines")
+        expected_roots = set(expected)
+        if (
+            frame.get("depth") != depth
+            or not isinstance(lines, list)
+            or len(lines) != len(expected_roots)
+            or any(not isinstance(line, dict) or not isinstance(line.get("first_move"), str) for line in lines)
+            or {line["first_move"] for line in lines} != expected_roots
+        ):
+            raise ValueError("Native analysis returned mismatched root coverage or depth")
+        complete = True
+    elif child.returncode != 1 or frame.get("status") != "error":
+        raise ValueError("Unexpected native analyzer exit or response")
+    return {
+        "complete_requested_evidence": complete,
+        "wall_ms": (time.monotonic() - start) * 1000,
+        "analysis": frame,
+    }
+
+
+def mate_verified(card):
+    return card.get("mate_verified") is True and isinstance(card.get("mate_proof"), dict)
 
 
 def work_items(cohort):
@@ -54,29 +214,109 @@ def work_items(cohort):
                     yield fen, depth, root, [root]
 
 
-def open_checkpoint(path, identity):
-    db = sqlite3.connect(path)
-    with db:
-        db.execute("CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT)")
-        db.execute("CREATE TABLE IF NOT EXISTS searches (fen TEXT, depth INTEGER, root TEXT, "
-                   "attempt INTEGER, complete INTEGER, result TEXT, "
-                   "PRIMARY KEY(fen, depth, root, attempt)) WITHOUT ROWID")
-        db.execute("INSERT OR IGNORE INTO identity VALUES (1, ?)", (identity,))
-        if db.execute("SELECT value FROM identity").fetchone()[0] != identity:
-            raise ValueError("Checkpoint belongs to another cohort or engine")
-    return db
+def check_regular(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("Benchmark paths must be regular files without aliases")
+    if info.st_size > MAX_CHECKPOINT_BYTES:
+        raise ValueError("Checkpoint exceeds the 256 MiB file budget")
+    return info.st_dev, info.st_ino
 
 
-def search(db, analyse, engine, items, pass_index):
+def checkpoint_uri(path, mode):
+    return path.as_uri() + "?mode=" + mode
+
+
+def verify_schema(db, identity):
+    tables = db.execute("SELECT sql FROM sqlite_schema ORDER BY name LIMIT 3").fetchall()
+    if tables != [(IDENTITY_SQL,), (SEARCHES_SQL,)]:
+        raise ValueError("Path does not contain a benchmark checkpoint schema")
+    if db.execute("SELECT value FROM identity WHERE id=1").fetchone() != (identity,):
+        raise ValueError("Checkpoint belongs to another cohort, analyzer, engine, or policy")
+
+
+def validate_existing(path, identity):
+    try:
+        signature = check_regular(path)
+    except FileNotFoundError:
+        return None
+    # New checkpoints use rollback-journal mode. This inspection cannot recover
+    # a journal or write sidecars to a non-benchmark database.
+    with closing(sqlite3.connect(checkpoint_uri(path, "ro") + "&immutable=1", uri=True)) as db:
+        verify_schema(db, identity)
+    if check_regular(path) != signature:
+        raise ValueError("Checkpoint path changed during validation")
+    return signature
+
+
+def open_checkpoint(path, identity, summary_only):
+    initial = validate_existing(path, identity)
+    if summary_only:
+        if initial is None:
+            raise ValueError("Checkpoint does not exist")
+        db = sqlite3.connect(checkpoint_uri(path, "ro"), uri=True)
+        try:
+            db.execute("BEGIN")
+            verify_schema(db, identity)
+            if check_regular(path) != initial:
+                raise ValueError("Checkpoint path changed during summary")
+            return db, None
+        except BaseException:
+            db.close()
+            raise
+
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_NOFOLLOW | os.O_WRONLY | os.O_NONBLOCK, 0o600)
+    db = None
+    try:
+        info = os.fstat(lock_fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Benchmark lock must be a regular file without aliases")
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("A search runner already owns this checkpoint") from None
+        if validate_existing(path, identity) != initial:
+            raise ValueError("Checkpoint path changed before acquisition")
+        if initial is None:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+            os.close(fd)
+            initial = check_regular(path)
+            db = sqlite3.connect(checkpoint_uri(path, "rw"), uri=True)
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(IDENTITY_SQL)
+                db.execute(SEARCHES_SQL)
+                db.execute("INSERT INTO identity VALUES (1, ?)", (identity,))
+        else:
+            db = sqlite3.connect(checkpoint_uri(path, "rw"), uri=True)
+        if check_regular(path) != initial:
+            raise ValueError("Checkpoint path changed during acquisition")
+        verify_schema(db, identity)
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        max_pages = MAX_CHECKPOINT_BYTES // page_size
+        if db.execute(f"PRAGMA max_page_count={max_pages}").fetchone()[0] != max_pages:
+            raise ValueError("Could not impose the checkpoint file budget")
+        return db, lock_fd
+    except BaseException:
+        if db is not None:
+            db.close()
+        os.close(lock_fd)
+        raise
+
+
+def search(db, analyzer, engine, items, pass_index, paused):
     total = len(items)
     for index, (fen, depth, root, expected) in enumerate(items, 1):
+        if paused():
+            return
         tries, complete = db.execute(
             "SELECT count(*), coalesce(max(complete), 0) FROM searches "
             "WHERE fen=? AND depth=? AND root=?", (fen, depth, root)
         ).fetchone()
         if complete or tries != pass_index:
             continue
-        result = analyse(engine, fen, depth, [root] if root else [], len(expected), expected, 5)
+        result = native_analysis(analyzer, engine, fen, depth, root, expected)
         with db:
             db.execute("INSERT INTO searches VALUES (?, ?, ?, ?, ?, ?)", (
                 fen, depth, root, tries + 1, result["complete_requested_evidence"],
@@ -104,61 +344,62 @@ def summarize(db, cohort):
             "FROM searches WHERE depth=? AND root<>''", (depth,)
         ).fetchone()
         stats[depth] = {"material_cards": len(material), "complete": completed,
-                        "search_attempts": attempts, "worker_seconds_before_reap": round(seconds, 3)}
-    return {"cohort_size": len(cohort["cards"]), "exact_mate_cards": len(cohort["cards"]) - len(material),
-            "independent": stats}
+                        "search_attempts": attempts, "worker_seconds_through_reap": round(seconds, 3)}
+    mates = [card for card in cohort["cards"] if card["mate"]]
+    verified = sum(map(mate_verified, mates))
+    return {
+        "report_kind": "preliminary_search_coverage",
+        "cohort_size": len(cohort["cards"]),
+        "exact_mate_cards": verified,
+        "unverified_mate_cards": len(mates) - verified,
+        "independent": stats,
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cohort", type=Path)
-    parser.add_argument("evidence_zip", type=Path)
+    parser.add_argument("analyzer", type=Path)
     parser.add_argument("engine", type=Path)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--summary-only", action="store_true")
     args = parser.parse_args()
-    source = args.cohort.read_bytes()
-    cohort = json.loads(source)
-    if cohort["format"] != 1:
-        parser.error("Unrecognized cohort format")
-    engine = args.engine.resolve(strict=True)
-    identity = json.dumps({
-        "format": 1, "cohort": hashlib.sha256(source).hexdigest(),
-        "engine": hashlib.sha256(engine.read_bytes()).hexdigest(), "probe": RUNNER_SHA,
-        "depths": DEPTHS, "deadline_seconds": 5,
-    }, sort_keys=True)
-    checkpoint_lock = None
-    if not args.summary_only:
-        checkpoint_lock = args.checkpoint.with_suffix(args.checkpoint.suffix + ".lock").open("ab")
-        try:
-            fcntl.flock(checkpoint_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            parser.error("A search runner already owns this checkpoint")
-    if args.summary_only:
-        db = sqlite3.connect(args.checkpoint.resolve().as_uri() + "?mode=ro", uri=True)
-        if db.execute("SELECT value FROM identity").fetchone()[0] != identity:
-            parser.error("Checkpoint belongs to another cohort or engine")
-    else:
-        db = open_checkpoint(args.checkpoint, identity)
+    try:
+        cohort, cohort_sha = load_cohort(args.cohort)
+        analyzer, analyzer_sha = binary_pin(args.analyzer)
+        engine, engine_sha = binary_pin(args.engine)
+        checkpoint = args.checkpoint.parent.resolve(strict=True) / args.checkpoint.name
+        identity = json.dumps({
+            "format": 2, "cohort": cohort_sha, "engine": engine_sha, "analyzer": analyzer_sha,
+            "depths": DEPTHS, "deadline_seconds": SEARCH_SECONDS,
+            "wrapper_seconds": WRAPPER_SECONDS, "reap_seconds": REAP_SECONDS,
+        }, sort_keys=True)
+        db, lock_fd = open_checkpoint(checkpoint, identity, args.summary_only)
+    except (OSError, ValueError, sqlite3.Error) as error:
+        parser.error(str(error))
+    pause_requested = False
 
     def pause(_number, _frame):
-        raise KeyboardInterrupt
+        nonlocal pause_requested
+        pause_requested = True
 
     signal.signal(signal.SIGTERM, pause)
+    signal.signal(signal.SIGINT, pause)
     try:
         if not args.summary_only:
-            analyse = load_probe(args.evidence_zip)
             items = list(work_items(cohort))
             for pass_index in range(2):
-                search(db, analyse, engine, items, pass_index)
-    except KeyboardInterrupt:
-        print("Paused. Completed searches are saved.", file=sys.stderr)
-        return 130
+                search(db, analyzer, engine, items, pass_index, lambda: pause_requested)
+                if pause_requested:
+                    print("Paused. Completed searches are saved.", file=sys.stderr)
+                    return 130
     finally:
-        print(json.dumps(summarize(db, cohort), indent=2))
-        db.close()
-        if checkpoint_lock is not None:
-            checkpoint_lock.close()
+        try:
+            print(json.dumps(summarize(db, cohort), indent=2))
+        finally:
+            db.close()
+            if lock_fd is not None:
+                os.close(lock_fd)
     return 0
 
 

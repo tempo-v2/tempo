@@ -5,8 +5,9 @@ Tempo binary from the candidate revision, then export the cohort.
 
 ```sh
 cargo build --locked --bin tempo
+cargo build --locked -p tempo-stockfish-analysis --bin tempo-stockfish-analysis
 target/debug/tempo export-game-tactic-depth-cohort /path/to/snapshot.sqlite3 > cohort.json
-python3 tools/benchmark_game_tactic_depth.py cohort.json /path/to/evidence.zip /path/to/stockfish searches.sqlite3
+python3 tools/benchmark_game_tactic_depth.py cohort.json target/debug/tempo-stockfish-analysis /path/to/stockfish searches.sqlite3
 ```
 
 The export samples up to 150 active game-generated cards using a fixed hash order.
@@ -17,17 +18,26 @@ export leaves the database untouched.
 
 The runner alternates depths 14, 16, and 18 for individually restricted moves.
 For up to 20 distinct follow-up positions it also runs whole-position depths 10
-and 14. It uses the supplied evidence runner with one fresh engine process per
-search, one thread, 16 MiB of hash, a five-second search deadline, and 100 ms
-between searches. Failed searches get one pass through the retry list. The
-checkpoint binds the cohort bytes, runner and engine hashes, and search policy.
+and 14. Tempo's native analysis CLI launches one fresh engine process per
+search with one thread, 16 MiB of hash, and a five-second search deadline. The
+benchmark accepts up to 4 MiB of cohort data, 25,000 distinct position and root
+pairs, 512 KiB per analyzer reply, and a 256 MiB SQLite checkpoint file. It enforces a seven-second wrapper
+deadline and aborts the run after terminating the analysis process group if
+that deadline or the reply limit is exceeded. Normal searches include a
+100 ms cooldown. Reported engine failures get one pass through the retry list.
 
-Pause with Control-C or SIGTERM and resume with the same command. A concurrent
-search process is rejected. Add `--summary-only` to read progress during a run.
+The checkpoint binds the cohort bytes, analyzer and engine hashes, and search
+policy. Use a new checkpoint for this native runner. Prior ZIP-runner
+checkpoints cannot be resumed here. The supplied evidence archive remains a
+reference for comparisons.
+
+Pause with Control-C or SIGTERM and resume with the same command. The active
+search settles before pause. A concurrent runner is rejected. Add `--summary-only` to read progress during a run.
 The checkpoint contains raw search evidence, including incomplete attempts.
 Keep it local if it contains personal game positions.
 
-The completion report measures search coverage and time to engine output. Use
+The preliminary coverage report measures search coverage and wall time through
+process reap. It reports missing or unmatched exact mate proofs separately. Use
 the full qualification rules to adjudicate answer and continuation changes.
 The report alone does not measure Study latency or authorize a production
 depth change.
