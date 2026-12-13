@@ -414,6 +414,15 @@ fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -
             };
             let prepared = prepare(&db, &work, &evidence, &followups, test_deadline())?;
             let accepted = apply_shared(&mut db, &work, &prepared)?;
+            if matches!(prepared, Prepared::SharedReview { .. }) && demonstration_plies != 0 {
+                assert!(!catalog::active_game_material(&db, &game, 0)?);
+                assert!(!game_puzzles::has_occurrence(&db, &game, 0)?);
+                let visible_review = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM missed_game_tactics WHERE game_id=?1 AND ply=0)",
+                    [&game], |r| r.get::<_, bool>(0),
+                )?;
+                assert_eq!(visible_review, !found);
+            }
             let before = db.total_changes();
             let replayed = prepare(&db, &work, &evidence, &followups, test_deadline())?;
             assert!(matches!(replayed, Prepared::Replay(_)));

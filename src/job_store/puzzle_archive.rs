@@ -227,20 +227,18 @@ pub(crate) fn puzzle_archive_control(
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
     )?;
     if input.revision.checked_add(1) == Some(revision)
-        && input.paused == paused
+        && (input.retry_recent || input.paused == paused)
         && input.retry_recent == last_recent
     {
         return Ok(PuzzleArchiveReceipt { revision, paused });
     }
-    ensure!(
-        input.revision == revision && (!input.retry_recent || paused == input.paused),
-        crate::study::Conflict::Submission
-    );
+    ensure!(input.revision == revision, crate::study::Conflict::Submission);
+    let next_paused = if input.retry_recent { paused } else { input.paused };
     tx.execute(
         "UPDATE game_puzzle_archive SET paused=?1,revision=revision+1,last_recent_retry=?2 WHERE singleton=1",
-        params![input.paused, input.retry_recent],
+        params![next_paused, input.retry_recent],
     )?;
-    if input.retry_recent || !input.paused {
+    if input.retry_recent || !next_paused {
         for job in [mate, material].into_iter().flatten() {
             let detector: Option<String> = tx.query_row(
                 "UPDATE jobs SET status='queued',error=NULL WHERE id=?1 AND status='failed' RETURNING tactic_detector",
@@ -254,7 +252,7 @@ pub(crate) fn puzzle_archive_control(
     tx.commit()?;
     Ok(PuzzleArchiveReceipt {
         revision: revision + 1,
-        paused: input.paused,
+        paused: next_paused,
     })
 }
 
@@ -450,7 +448,7 @@ mod tests {
     fn recent_lane_retry_preserves_the_saved_cursor_and_archive_pause() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("recent.sqlite3");
-        let mut db = crate::Database::init(&path)?;
+        let mut db = crate::Database::predecessor(&path, crate::db::GAME_PUZZLE_COLLECTION_SCHEMA)?;
         let dataset = crate::db::dataset(&db)?;
         crate::games::test_puzzle_game(&db, "recent", None)?;
         let tx = db.transaction()?;
@@ -473,20 +471,25 @@ mod tests {
             "UPDATE jobs SET status='failed',cursor=?2 WHERE id=?1",
             params![job, cursor],
         )?;
+        db.execute("UPDATE jobs SET status='done' WHERE id IN (
+            SELECT mate_job FROM game_puzzle_archive UNION SELECT material_job FROM game_puzzle_archive
+        )", [])?;
         drop(db);
+        crate::Database::migrate_games(&path)?;
         let mut db = crate::Database::open(&path)?;
         assert!(archive_scan_status(&db)?.recent_failed);
         let retry = || PuzzleArchiveControl {
             dataset: dataset.clone(),
             revision: 1,
-            paused: true,
+            paused: false,
             retry_recent: true,
         };
         let accepted = puzzle_archive_control(&mut db, retry())?;
         assert_eq!(accepted, PuzzleArchiveReceipt { revision: 2, paused: true });
         let status = archive_scan_status(&db)?;
         assert!(!status.recent_failed);
-        assert_eq!(status.phase, ArchiveScanPhase::Paused);
+        assert_eq!(status.phase, ArchiveScanPhase::Scanned);
+        assert!(status.retained_paused);
         assert_eq!(
             puzzle_archive_control(&mut db, retry())?,
             accepted

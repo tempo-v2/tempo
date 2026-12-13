@@ -77,7 +77,8 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
     setIssue(null);
     try {
       const reply = await commandAttempt(archiveURL, intent);
-      if (reply?.revision !== intent.revision + 1 || reply.paused !== intent.paused) {
+      if (reply?.revision !== intent.revision + 1 || typeof reply.paused !== "boolean" ||
+          (!intent.retry_recent && reply.paused !== intent.paused)) {
         throw new Error("Could not confirm the archive command.");
       }
       setAccepted({ revision: reply.revision, retryRecent: intent.retry_recent, paused: reply.paused });

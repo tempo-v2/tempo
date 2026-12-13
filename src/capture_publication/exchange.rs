@@ -35,7 +35,7 @@ pub(super) enum Conclusion {
     Inapplicable,
     Unresolved,
     Probe(ExchangeProbe),
-    Review(Demonstration),
+    Review { demonstration: Demonstration, may_enroll: bool },
     Ready(Vec<Branch>, Vec<Demonstration>),
 }
 
@@ -52,6 +52,7 @@ pub(super) fn conclude(
     lines: &[Root],
     variations: &BTreeMap<String, Vec<String>>,
     checked: &[Checked],
+    teaching: bool,
     deadline: Instant,
 ) -> Result<Conclusion> {
     let side = if board.turn().is_white() {
@@ -92,7 +93,7 @@ pub(super) fn conclude(
         }
     }
     let review_only = exchange_roots.len() != near.len();
-    if review_only {
+    if review_only || !teaching {
         exchange_roots.truncate(1);
     }
     for root in exchange_roots {
@@ -182,8 +183,11 @@ pub(super) fn conclude(
         forced.push(demo.moves.clone());
         demos.push(demo);
     }
-    if review_only {
-        return Ok(Conclusion::Review(demos.remove(0)));
+    if review_only || !teaching {
+        return Ok(Conclusion::Review {
+            demonstration: demos.remove(0),
+            may_enroll: !review_only,
+        });
     }
     let mut branches = Vec::with_capacity(demos.len());
     for moves in forced {
@@ -386,7 +390,9 @@ mod tests {
             score: Score::Centipawns { white },
         };
         let variations = BTreeMap::from([("e4d5".into(), pv.to_vec())]);
-        for (has_quiet_tie, root_tie) in [(false, false), (true, false), (false, true)] {
+        for (has_quiet_tie, root_tie, teaching) in [
+            (false, false, true), (true, false, true), (false, true, true), (false, false, false),
+        ] {
             let mut roots = vec![score("e4d5".into(), 488)];
             if root_tie {
                 roots.push(score("g1f2".into(), 458));
@@ -401,22 +407,25 @@ mod tests {
                     &roots,
                     &variations,
                     &checked,
+                    teaching,
                     deadline,
                 )? {
-                    Conclusion::Review(demo) => {
-                        assert!(root_tie);
-                        assert_eq!(demo.moves, pv[..5]);
+                    Conclusion::Review { demonstration, may_enroll } => {
+                        assert!(root_tie || !teaching);
+                        assert_eq!(may_enroll, !root_tie);
+                        assert_eq!(demonstration.moves, pv[..5]);
                         finished = true;
                         break;
                     }
                     Conclusion::Ready(branches, demo) => {
-                        assert!(!root_tie);
+                        assert!(!root_tie && teaching);
                         assert_eq!(demo[0].moves, pv[..5]);
                         assert_eq!(branches[0].moves.len(), if has_quiet_tie { 1 } else { 5 });
                         finished = true;
                         break;
                     }
                     Conclusion::Probe(probe) => {
+                        assert!(teaching || probe.defense, "Games must not request an optional teaching probe");
                         let mut probe_position = chess::position(&probe.fen)?;
                         let first = probe.roots[0].clone();
                         let expected =
