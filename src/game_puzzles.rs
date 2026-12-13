@@ -1571,7 +1571,7 @@ mod tests {
             | AuthAction::Delete { table_name } if matches!(table_name, "learning" | "game_puzzle_study") => Authorization::Deny,
             _ => Authorization::Allow,
         }));
-        let correct = |db: &mut Connection, date, replace| -> Result<()> {
+        let correct = |db: &mut Connection, date: chrono::NaiveDate, replace: bool| -> Result<()> {
             let tx = db.transaction()?;
             publish_qualified_game_tactic(&tx, QualifiedGameTactic {
                 game, ply: 7, played: movement, label, theme: PuzzleTheme::MateInOne, day: Some(date),
