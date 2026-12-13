@@ -205,8 +205,10 @@ fn drop_unlisted_study_candidate(tx: &Transaction<'_>, puzzle: &str) -> Result<(
     )?;
     if !listed {
         tx.execute("DELETE FROM game_puzzle_study_intake WHERE puzzle=?1", [puzzle])?;
+        // A binding fence may still need to recover a live exact alias.
         let stale_reuse: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM game_puzzle_study WHERE puzzle=?1 AND owned=0 AND publication_current=0)",
+            "SELECT EXISTS(SELECT 1 FROM game_puzzle_study
+             WHERE puzzle=?1 AND owned=0 AND publication_current=0 AND needs_rebind=0)",
             [puzzle], |row| row.get(0),
         )?;
         if stale_reuse {
