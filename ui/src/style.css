@@ -660,3 +660,28 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
 .queue-rebuild { margin-top: 1rem; }
 .progress-bar { display: grid; gap: 0.35rem; margin-top: 0.75rem; }
 .progress-bar progress { width: 100%; accent-color: var(--accent); }
+
+.game-puzzle-list { padding: 0; list-style: none; font-variant-numeric: tabular-nums; }
+.puzzle-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 6rem 6rem 9rem auto;
+  align-items: center;
+  width: 100%;
+  text-align: left;
+  gap: .5rem;
+  padding: .8rem 1rem;
+  border: 1px solid transparent;
+  border-bottom-color: var(--divider);
+  border-radius: 0;
+  overflow-wrap: anywhere;
+}
+.puzzle-row:is(:hover, :focus-visible) { background: var(--hover); }
+.puzzle-row span { color: var(--muted); }
+.puzzle-row .missed, .puzzle-row .found { font-weight: 600; }
+.puzzle-row .missed { border-left: .25rem solid var(--warning); padding-left: .5rem; }
+.puzzle-row .found { color: var(--positive); padding-left: .75rem; }
+.puzzle-row strong:last-child { color: var(--positive); }
+@media (max-width: 46rem) {
+  .puzzle-row { grid-template-columns: 1fr auto; gap: .25rem; padding: .75rem; }
+  .puzzle-row strong:last-child { grid-column: 1 / -1; }
+}
