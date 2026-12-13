@@ -876,6 +876,107 @@ mod tests {
         })
     }
 
+    fn corrected_date_fences_game_offer(source: Option<crate::queue_store::TacticSource>) -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("game-date.sqlite3");
+        let mut db = crate::Database::init(&path)?;
+        let dataset = crate::db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        let day = crate::learning::day_at(now)?;
+        let first_day = crate::daily_store::game_puzzle_start(&day)?;
+        let recent = day.parse::<chrono::NaiveDate>()?.pred_opt().unwrap().to_string();
+        let expired = first_day.parse::<chrono::NaiveDate>()?.pred_opt().unwrap().to_string();
+        let tx = db.transaction()?;
+        publish_test_mate(&tx, "corrected", &recent)?;
+        assert!(prepare_study(&tx, &first_day, &day)?);
+        let (puzzle, version, card): (String, String, String) = tx.query_row(
+            "SELECT p.puzzle,p.version,s.card FROM game_puzzle_collection p JOIN game_puzzle_study s USING(puzzle)",
+            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        tx.commit()?;
+
+        let launch = || Start {
+            dataset: dataset.clone(), puzzle: puzzle.clone(), revision: version.clone(),
+            request: "12345678-9012-3456-7890-123456789012".into(), practice: true,
+        };
+        let issued = serde_json::to_value(start(&mut db, launch())?)?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        assert_eq!(crate::daily_store::order::head(&db, &day)?.unwrap().card, card);
+
+        let mut publisher = crate::Database::open(&path)?;
+        publisher.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
+            | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
+                if matches!(table_name, "learning" | "attempts" | "games" | "jobs"
+                    | "game_puzzle_study_seed" | "queue_pending" | "queue_issued" | "queue_state") =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        let correct = |db: &mut Connection, date: &str| -> Result<()> {
+            let tx = db.transaction()?;
+            publish_test_mate(&tx, "corrected", date)?;
+            tx.commit()?;
+            Ok(())
+        };
+        correct(&mut publisher, &expired)?;
+        let changes = publisher.total_changes();
+        correct(&mut publisher, &expired)?;
+        assert_eq!(publisher.total_changes(), changes, "Publication replay writes nothing");
+        let changes = db.total_changes();
+        assert_eq!(serde_json::to_value(start(&mut db, launch())?)?, issued);
+        assert_eq!(db.total_changes(), changes, "Start keeps its issued receipt across a date correction");
+
+        let next = || crate::study::Next { dataset: Some(dataset.clone()), after: None };
+        if source.is_none() {
+            match crate::review::next_at(&mut db, next(), now) {
+                Ok(None) => (),
+                Err(error) if error.is::<crate::review::Preparing>() => (),
+                Ok(Some(_)) => panic!("The published Daily order offered a game with a corrected expired date"),
+                Err(error) => return Err(error),
+            }
+            crate::daily_store::prepare_test_day(&mut db, now)?;
+        }
+        let offer = if source.is_none() {
+            crate::review::next_at(&mut db, next(), now)?
+        } else {
+            crate::review::next_requested(&mut db, (next(), source))?
+        };
+        assert!(offer.is_none(), "Queue offered a game with a corrected expired date");
+        assert_eq!(
+            db.query_row(
+                "SELECT p.version,q.game_played_day,i.played_day FROM game_puzzle_collection p
+                 JOIN game_puzzle_study_intake i USING(puzzle) JOIN prepared_queue q ON q.card_id=?2
+                 WHERE p.puzzle=?1",
+                (&puzzle, &card), |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+            )?,
+            (version, expired.clone(), expired),
+        );
+        assert_eq!(db.query_row("SELECT count(*) FROM attempts", [], |row| row.get::<_, i64>(0))?, 0);
+
+        correct(&mut publisher, &recent)?;
+        let offer = if source.is_none() {
+            crate::daily_store::prepare_test_day(&mut db, now)?;
+            crate::review::next_at(&mut db, next(), now)?
+        } else {
+            crate::review::next_requested(&mut db, (next(), source))?
+        }.unwrap();
+        assert_eq!(crate::study_store::test_attempt_card(&db, offer.attempt)?, card);
+        Ok(())
+    }
+
+    #[test]
+    fn corrected_game_date_fences_prepared_daily_next_before_intake() -> Result<()> {
+        corrected_date_fences_game_offer(None)
+    }
+
+    #[test]
+    fn corrected_game_date_fences_explicit_games_backlog_before_intake() -> Result<()> {
+        corrected_date_fences_game_offer(Some(crate::queue_store::TacticSource::Games))
+    }
+
     #[test]
     fn game_intake_offers_recent_puzzles_after_regular_work_and_captures() -> Result<()> {
         let directory = tempfile::tempdir()?;

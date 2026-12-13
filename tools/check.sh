@@ -86,6 +86,8 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::tests::collection_qualifies_found_and_missed_with_exact_score_resume
     check_boundary game_puzzles::tests::mounted_game_puzzle_grades_once_and_prepares_an_immediate_review
     check_boundary game_puzzles::tests::game_intake_offers_recent_puzzles_after_regular_work_and_captures
+    check_boundary game_puzzles::tests::corrected_game_date_fences_prepared_daily_next_before_intake
+    check_boundary game_puzzles::tests::corrected_game_date_fences_explicit_games_backlog_before_intake
     check_boundary game_puzzles::tests::game_study_migration_enables_unfinished_launches_and_preserves_completed_receipts
     check_boundary game_puzzles::tests::older_game_reenters_normal_scheduling_and_next_day_can_grade_again
     check_boundary game_puzzles::tests::legacy_card_due_exemption_tracks_current_collection_publication
