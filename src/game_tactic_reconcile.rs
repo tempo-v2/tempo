@@ -163,11 +163,12 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
     } else if let Some((card, label, fen, played, false)) = &study {
         let mate = crate::game_mates::is_cataloged_mate(tx, card)?;
         let exercise = match full_line_store::game_exercise_for_card(tx, card)? {
-            Some(exercise) if !exercise.branches().is_empty() => Some(exercise),
+            Some(exercise) if !exercise.branches().is_empty() => Some((exercise, None)),
             Some(_) => None,
-            None => legacy_capture(tx, game, ply, card, fen, played)?,
+            None => legacy_capture(tx, game, ply, card, fen, played)?
+                .map(|(exercise, theme)| (exercise, Some(theme))),
         };
-        if let Some(exercise) = exercise {
+        if let Some((exercise, theme)) = exercise {
             let played = if played.is_empty() {
                 archived_move(tx, game, ply, &exercise.route().fen)?.unwrap_or_default()
             } else {
@@ -181,7 +182,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
                 label
             };
             if !played.is_empty() {
-                link(tx, game, ply, &played, label, &exercise, mate, None)?;
+                link(tx, game, ply, &played, label, &exercise, mate, theme)?;
                 linked = true;
             }
         }
@@ -264,8 +265,8 @@ fn legacy_capture(
     card: &str,
     fen: &str,
     played: &str,
-) -> Result<Option<PublishedExercise>> {
-    let Some(catalog::GameMaterialRecipe { branches, .. }) = catalog::game_material_recipe(tx, game, ply, fen, played)? else {
+) -> Result<Option<(PublishedExercise, chess::PuzzleTheme)>> {
+    let Some(catalog::GameMaterialRecipe { branches, theme, .. }) = catalog::game_material_recipe(tx, game, ply, fen, played)? else {
         return Ok(None);
     };
     let Some(first) = branches.first() else {
@@ -284,7 +285,7 @@ fn legacy_capture(
     .with_branches(branches)?;
     full_line_store::bind_existing_card(tx, &exercise, card)?;
     crate::game_tactic_feedback::bind_saved_capture_feedback(tx, card, &exercise)?;
-    Ok(Some(exercise))
+    Ok(Some((exercise, theme)))
 }
 
 fn link(
@@ -340,7 +341,7 @@ pub(crate) fn link_accepted_study(
     };
     let exercise = match full_line_store::game_exercise_for_card(tx, &card)? {
         Some(exercise) => Some(exercise),
-        None => legacy_capture(tx, game, ply, &card, fen, played)?,
+        None => legacy_capture(tx, game, ply, &card, fen, played)?.map(|(exercise, _)| exercise),
     };
     if let Some(exercise) = exercise {
         let theme = (!matches!(theme, chess::PuzzleTheme::Unclassified)).then_some(theme);
@@ -357,6 +358,43 @@ pub(crate) fn link_accepted_study(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopped_and_retained_capture_linking_preserve_catalog_theme() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("retained-theme.sqlite3");
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let admit_legacy = |db: &mut Connection, san: &str, played: &str| -> Result<String> {
+            let pgn = format!("[White \"Learner\"]\n[Black \"Other\"]\n[UTCDate \"2025.12.01\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. {san} 1/2-1/2");
+            let archived = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
+            let games::Acceptance::Added(game) = games::accept_game(db, &archived)? else {
+                anyhow::bail!("Expected a distinct game occurrence");
+            };
+            let tx = db.transaction()?;
+            assert!(matches!(catalog::qualify_game_tactic(&tx, &game, 0, fen, played, Some(&["a1a5".into()]))?,
+                catalog::GameTacticQualification::Published));
+            tx.commit()?;
+            Ok(game)
+        };
+        let mut db = crate::db::Database::predecessor(&path, 97)?;
+        let stopped = admit_legacy(&mut db, "Ke2", "e1e2")?;
+        assert!(!game_puzzles::has_occurrence(&db, &stopped, 0)?);
+        drop(db);
+        crate::db::Database::migrate_games(&path)?;
+        let mut db = crate::db::Database::init(&path)?;
+        let retained = admit_legacy(&mut db, "Kf1", "e1f1")?;
+        let tx = db.transaction()?;
+        link_accepted_study(&tx, &retained, 0, fen, "e1f1")?;
+        tx.commit()?;
+        let dataset = crate::db::dataset(&db)?;
+        let page = game_puzzles::browse(&mut db, serde_json::from_value(serde_json::json!({
+            "dataset": dataset, "motif": "Hanging piece", "piece": "rook",
+        }))?)?;
+        let rows = serde_json::to_value(page)?;
+        let games = rows["rows"].as_array().unwrap().iter().map(|row| row["game"].as_str().unwrap()).collect::<BTreeSet<_>>();
+        assert_eq!(games, BTreeSet::from([stopped.as_str(), retained.as_str()]));
+        Ok(())
+    }
 
     #[test]
     fn retained_archive_move_requires_the_issued_position() -> Result<()> {

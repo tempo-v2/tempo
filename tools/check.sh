@@ -89,6 +89,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::tests::retained_collection_mate_withdrawal_uses_queue_pacing
     check_boundary games::missed_tactics::tests::retained_review_rewording_preserves_accepted_scores
     check_boundary game_tactic_reconcile::tests::retained_archive_move_requires_the_issued_position
+    check_boundary game_tactic_reconcile::tests::stopped_and_retained_capture_linking_preserve_catalog_theme
     check_boundary games::missed_tactics::tests::retained_review_browse_uses_the_selected_exercise_continuation
     check_boundary game_puzzles::tests::browse_filters_seek_across_retained_pages_without_other_state
     check_boundary game_puzzles::tests::mounted_practice_is_blind_replayable_and_independent_of_archive_and_study
