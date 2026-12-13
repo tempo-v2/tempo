@@ -633,15 +633,15 @@ pub(crate) enum Prepared {
     Restart,
     NeedPosition(String),
     Review(Review),
-    ExchangeReview(Option<(Missed, i16)>),
+    ExchangeReview(Option<(Missed, i16)>, Review),
     SaveFollowups(String),
     Finish(Option<Lesson>),
     Collection(Option<CollectionLesson>),
     ExchangeCheckpoint(String),
-    Shared(Option<SharedLesson>, bool),
+    Shared(Option<SharedLesson>, bool, Option<Review>),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Review {
     learner_mate: bool,
     missed: Option<Missed>,
@@ -649,6 +649,7 @@ pub(crate) struct Review {
     better_capture: Option<String>,
 }
 
+#[derive(Clone)]
 pub(crate) struct Missed {
     motif: &'static str,
     moves: Vec<String>,
@@ -702,7 +703,7 @@ fn accept_exchange_probe(
         if generation == 0 {
             return Ok(Prepared::Restart);
         }
-        return Ok(Prepared::Shared(None, false));
+        return Ok(Prepared::Shared(None, false, None));
     }
     ensure!(lines.len() == 1 && probe.roots.contains(&lines[0].first_move), invalid());
     let board = chess::position(&probe.fen)?;
@@ -816,7 +817,7 @@ pub(crate) fn prepare(
             .is_some_and(|previous| previous != engine)
         {
             return Ok(if shared && found.generation != 0 {
-                Prepared::Shared(None, false)
+                Prepared::Shared(None, false, None)
             } else { Prepared::Restart });
         }
         scores.push(line[0].clone());
@@ -855,9 +856,9 @@ pub(crate) fn prepare(
         || chess::mates::prove(&board, deadline).map_err(|_| Unavailable)?.is_some());
     let mate = accepted_mate || new_mate;
     let reviewing = !collection && !shared && cursor == found.legal.len();
-    let empty = || {
+    let without_lesson = |review| {
         if shared || (collection && new_mate) {
-            Prepared::Shared(None, new_mate)
+            Prepared::Shared(None, new_mate, review)
         } else if collection {
             Prepared::Collection(None)
         } else if reviewing {
@@ -867,10 +868,16 @@ pub(crate) fn prepare(
         }
     };
     if mate {
-        return Ok(empty());
+        return Ok(without_lesson(None));
     }
 
     let candidates: Candidates = serde_json::from_str(&found.candidates)?;
+    let review = if shared || reviewing {
+        Some(review_marks(&board, &candidates, lines, &found.played)?)
+    } else {
+        None
+    };
+    let empty = || without_lesson(review.clone());
     if shared && let Some(candidates) = &candidates.exchange {
         let saved: Option<String> = db.query_row(
             "SELECT exchange_variations FROM simple_game_tactic_work WHERE id=?1", [id], |row| row.get(0),
@@ -894,12 +901,13 @@ pub(crate) fn prepare(
                             motif: "Winning exchange", moves: demonstration.moves,
                             played_cp: played, chosen_cp: best, best_cp: best,
                         }, demonstration.gain)),
+                    review.unwrap_or_default(),
                 ));
             }
             exchange::Conclusion::Ready(branches, demonstrations) => {
                 return Ok(Prepared::Shared(Some(SharedLesson {
                     motif: "Winning exchange", branches, demonstrations, markup: None, evidence: frame,
-                }), false));
+                }), false, review));
             }
         }
     }
@@ -907,32 +915,14 @@ pub(crate) fn prepare(
         if shared {
             Prepared::Shared(Some(SharedLesson {
                 motif: lesson.motif, branches: lesson.branches, demonstrations: vec![], markup, evidence: frame.clone(),
-            }), false)
+            }), false, review.clone())
         } else {
             Prepared::Collection(Some(lesson))
         }
     };
     let chosen = best_material(&board, &candidates, lines, &found.played, collection || shared, deadline)?;
     if reviewing {
-        let mut review = Review::default();
-        if let Some(best) = lines.first().filter(|best| {
-            !candidates.forks.is_empty()
-                && tactic_qualification::leads_by_clear_margin(lines, &best.first_move)
-        }) {
-            review.verified_fork = candidates
-                .forks
-                .iter()
-                .find(|fork| fork.movement == best.first_move)
-                .cloned();
-            if review.verified_fork.is_none() {
-                review.better_capture = super::better_capture(
-                    &board,
-                    &found.played,
-                    Decision::BestOutsideCandidates(&best.first_move),
-                )?
-                .map(str::to_owned);
-            }
-        }
+        let mut review = review.unwrap_or_default();
         review.missed = chosen.map(|(choice, best_cp, played_cp)| Missed {
             motif: choice.motif.label(),
             moves: choice.payoff.movements,
@@ -1112,13 +1102,14 @@ pub(crate) fn apply(
             )?;
             "kept"
         }
-        Prepared::ExchangeReview(missed) => {
+        Prepared::ExchangeReview(missed, review_marks) => {
             let allowed = !game_mates::has_accepted_mate(tx, &work.game, work.ply)?
                 && !game_puzzles::has_mate_occurrence(tx, &work.game, work.ply)?
                 && !game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?;
             if allowed {
                 let review = games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)?;
                 if found.revision > review {
+                    save_review_marks(tx, &found, review_marks)?;
                     save_missed_review(tx, &found, missed.as_ref().map(|(review, _)| review))?;
                     if let Some((_, gain)) = missed {
                         games::missed_tactics::save_material_gain(tx, &work.game, work.ply, *gain)?;
@@ -1139,7 +1130,9 @@ pub(crate) fn apply(
             "kept"
         }
         Prepared::Finish(lesson) => {
-            let outcome = if found.revision > catalog::material_verdict_revision(tx, &work.game, work.ply)? {
+            let outcome = if found.revision > catalog::material_verdict_revision(tx, &work.game, work.ply)?
+                && found.revision >= games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)?
+            {
                 let outcome = finish(tx, &found, lesson.as_ref(), permit)?;
                 catalog::accept_material_verdict(tx, &work.game, work.ply, found.revision)?;
                 outcome
@@ -1167,13 +1160,18 @@ pub(crate) fn apply(
             )?;
             "kept"
         }
-        Prepared::Shared(lesson, mate) => {
-            if let Some(lesson) = lesson.as_ref().filter(|_| !found.review_saved)
-                && !mate
+        Prepared::Shared(lesson, mate, review) => {
+            let mark_review = !found.review_saved && !mate
                 && !game_mates::has_accepted_mate(tx, &work.game, work.ply)?
                 && !game_puzzles::has_mate_occurrence(tx, &work.game, work.ply)?
-                && !game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?
+                && !game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?;
+            if mark_review
+                && let Some(review) = review
+                && found.revision > games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)?
             {
+                save_review_marks(tx, &found, review)?;
+            }
+            if let Some(lesson) = lesson.as_ref().filter(|_| mark_review) {
                 save_shared_review(tx, &found, lesson)?;
                 tx.execute(
                     "UPDATE simple_game_tactic_work
@@ -1250,6 +1248,29 @@ fn finish_retained_collection(
     catalog::accept_material_verdict(tx, game, *ply, found.revision)?;
     games::missed_tactics::accept_material_verdict(tx, game, *ply, found.revision)?;
     Ok("published")
+}
+
+fn review_marks(board: &Chess, candidates: &Candidates, lines: &[Root], played: &str) -> Result<Review> {
+    let mut review = Review::default();
+    if let Some(best) = lines.first().filter(|best| {
+        !candidates.forks.is_empty()
+            && tactic_qualification::leads_by_clear_margin(lines, &best.first_move)
+    }) {
+        review.verified_fork = candidates
+            .forks
+            .iter()
+            .find(|fork| fork.movement == best.first_move)
+            .cloned();
+        if review.verified_fork.is_none() {
+            review.better_capture = super::better_capture(
+                board,
+                played,
+                Decision::BestOutsideCandidates(&best.first_move),
+            )?
+            .map(str::to_owned);
+        }
+    }
+    Ok(review)
 }
 
 fn shared_demonstration(lesson: &SharedLesson) -> &[String] {
@@ -1484,6 +1505,12 @@ fn save_review(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Res
     {
         return games::missed_tactics::withdraw_material_review(tx, game, *ply);
     }
+    save_review_marks(tx, found, review)?;
+    save_missed_review(tx, found, review.missed.as_ref())
+}
+
+fn save_review_marks(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Result<()> {
+    let Work { game, ply, .. } = &found.work;
     games::reconcile_material_review(
         tx,
         game,
@@ -1493,8 +1520,7 @@ fn save_review(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Res
             .as_ref()
             .map(|fork| (fork.piece, fork.movement.as_str())),
         review.better_capture.as_deref(),
-    )?;
-    save_missed_review(tx, found, review.missed.as_ref())
+    )
 }
 
 fn save_missed_review(tx: &Transaction<'_>, found: &Occurrence, missed: Option<&Missed>) -> Result<()> {
@@ -1822,7 +1848,7 @@ mod tests {
             &tx, game, 0, &finding.played, "Hanging piece", &exercise,
         )?;
         let work: Work = serde_json::from_value(offer(&tx, 0, CollectionAdmission::RecentOnly)?["work"].clone())?;
-        let prepared = Prepared::Shared(None, true);
+        let prepared = Prepared::Shared(None, true, None);
         let before = tx.total_changes();
         let result = apply(&tx, &work, &prepared, PublicationPermit::Probe, 0);
         assert!(matches!(result, Err(error) if error.is::<super::super::NeedsPacing>()));
@@ -1837,6 +1863,60 @@ mod tests {
         let before = tx.total_changes();
         assert_eq!(apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?, "kept");
         assert_eq!(tx.total_changes(), before);
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[test]
+    fn current_review_keeps_better_captures_and_fences_pending_predecessors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("material-review.sqlite3"))?;
+        let game = "review";
+        let fen = "4k3/2q5/1B2n3/7r/6N1/8/8/4R1K1 w - - 0 1";
+        let board = chess::position(fen)?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let finding = SimpleFinding {
+            exchange: None, ply: 0, position: chess::position_id(&board), fen: fen.into(),
+            played: "g1f1".into(), legal: chess::legal(&board), captures: vec!["b6c7".into()],
+            forks: forks::roots(&board, deadline)?, lines: vec![],
+        };
+        let tx = db.transaction()?;
+        games::test_puzzle_game(&tx, game, None)?;
+        record(&tx, 1, game, &finding, false)?;
+        let prior = tx.last_insert_rowid();
+        record(&tx, 2, game, &finding, false)?;
+        let current = tx.last_insert_rowid();
+        let card = chess::id(&["game-puzzle-v1", game, "0"]);
+        let saved = crate::full_line::PublishedExercise::from_source(
+            "game", &card, "old".into(), chess::Route { fen: fen.into(), moves: finding.captures.clone() },
+        )?.with_branches(vec![crate::full_line::Branch {
+            moves: finding.captures.clone(), endings: vec![], checkmate_finish: false,
+        }])?;
+        crate::game_tactic_publication::publish_saved_material(
+            &tx, game, 0, &finding.played, "Old explanation", &saved,
+        )?;
+        let frame = scores(&board, &[("b6c7", 400), ("g4f6", 0)]);
+        for id in [prior, current] {
+            tx.execute(
+                "UPDATE simple_game_tactic_work SET cursor=?2,scores=?3,engine='fixture',review_saved=?4 WHERE id=?1",
+                params![id, frame.len() + usize::from(id == prior), serde_json::to_string(&frame)?, id == prior],
+            )?;
+        }
+        let work = occurrence(&tx, current)?.context("Current material work")?.work;
+        let accepted = prepare(&tx, &work, &Evidence::Terminal, &[], deadline)?;
+        assert_eq!(apply(&tx, &work, &accepted, PublicationPermit::Probe, 0)?, "kept");
+        assert_eq!(tx.query_row("SELECT movement FROM game_better_captures WHERE game_id=?1", [game],
+            |row| row.get::<_, String>(0))?, "b6c7");
+        assert_eq!(catalog::material_verdict_revision(&tx, game, 0)?, 0);
+        assert_eq!(games::missed_tactics::material_verdict_revision(&tx, game, 0)?, 2);
+        let prior = occurrence(&tx, prior)?.context("Retained material work")?.work;
+        assert_eq!(apply(&tx, &prior, &Prepared::Finish(None), PublicationPermit::Probe, 0)?, "kept");
+        crate::game_tactic_reconcile::link_accepted_study(&tx, game, 0, fen, &finding.played)?;
+        assert!(catalog::active_game_material(&tx, game, 0)?);
+        assert_eq!(tx.query_row("SELECT revision FROM missed_game_tactics WHERE game_id=?1", [game],
+            |row| row.get::<_, i64>(0))?, 2);
+        assert_eq!(tx.query_row("SELECT count(*) FROM game_review_exercise WHERE game=?1 AND puzzle IS NOT NULL", [game],
+            |row| row.get::<_, i64>(0))?, 0);
         tx.commit()?;
         Ok(())
     }

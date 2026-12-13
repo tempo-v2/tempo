@@ -76,6 +76,7 @@ case "${1:-develop}" in
     check_boundary jobs::tests::ordinary_mate_checkpoint_commits_when_optional_collection_control_is_unavailable
     check_boundary job_store::puzzle_archive::tests::paused_collection_does_not_consume_user_job_capacity
     check_boundary job_store::puzzle_archive::tests::recent_lane_retry_preserves_the_saved_cursor_and_archive_pause
+    check_boundary job_store::puzzle_archive::tests::completed_retained_jobs_do_not_control_a_current_archive_scan
     check_boundary job_store::puzzle_archive::tests::paused_preseal_turn_drains_and_failed_collection_seal_releases_the_ordinary_slot
     check_boundary job_store::puzzle_archive::tests::failed_unattached_complete_proposal_is_reclaimed_before_ordinary_admission
     check_boundary job_store::puzzle_archive::tests::unavailable_collection_control_does_not_block_ordinary_claims
@@ -154,6 +155,7 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::a_substituted_detector_uses_the_same_seal_and_material_intake
     check_boundary capture_publication::simplest::tests::direct_capture_at_thirty_beats_the_higher_scored_fork
     check_boundary capture_publication::simplest::tests::games_review_is_independent_and_retained_publishers_use_accepted_verdicts
+    check_boundary capture_publication::simplest::tests::current_review_keeps_better_captures_and_fences_pending_predecessors
     check_boundary capture_publication::simplest::tests::ready_archive_continuation_gets_a_turn_after_eight_fresh_commits
     check_boundary capture_publication::simplest::tests::deferred_study_and_game_review_get_turns_across_both_origins
     check_boundary capture_publication::tests::tactic_socket_reviews_shared_games_while_predecessor_remains_deferred
@@ -166,6 +168,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::retained_mate_tests::exchange_root_variation_is_addressed_and_fenced_by_engine_generation
     check_boundary capture_publication::simplest::retained_mate_tests::shared_exchange_publishes_the_same_version_for_games_study_and_collection
     check_boundary scanner::tests::exchange_revision_emits_standalone_candidates_with_reversible_history
+    check_boundary capture_publication::exchange::tests::supplied_continuation_can_refute_a_gain_after_two_plies
     check_boundary capture_publication::exchange::tests::complete_later_evidence_grades_recaptures_and_quiet_ties_stop_at_the_previous_decision
     check_boundary chess::exchanges::tests::legal_exchange_orders_and_control_positions
     check_boundary chess::exchanges::tests::incomplete_search_cannot_confirm_a_capture

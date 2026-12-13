@@ -911,7 +911,11 @@ pub(crate) fn publish(
         game_mates::accept_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
         crate::game_puzzles::withdraw_material(tx, &work.game, work.ply)?;
     }
-    if !learner_mate && catalog::material_verdict_revision(tx, &work.game, work.ply)? > 0 {
+    if !learner_mate
+        && (catalog::material_verdict_revision(tx, &work.game, work.ply)? > 0
+            || games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)?
+                >= crate::scanner::SHARED_MATERIAL_VERSION)
+    {
         settle_replaced_material(tx, &candidate, evidence)?;
         return Ok("kept".to_owned());
     }
@@ -1759,7 +1763,9 @@ fn settle_capture_material_audit(
         game_mates::settle_material_audit(tx, &card.card, "withdrawn")?;
         return Ok(());
     }
-    if catalog::material_verdict_revision(tx, game, ply)? >= crate::scanner::SHARED_MATERIAL_VERSION {
+    if catalog::material_verdict_revision(tx, game, ply)? >= crate::scanner::SHARED_MATERIAL_VERSION
+        || games::missed_tactics::material_verdict_revision(tx, game, ply)? >= crate::scanner::SHARED_MATERIAL_VERSION
+    {
         settle_fork_mate_prerequisite(tx, game, ply, false)?;
         game_mates::settle_material_audit(tx, &card.card, "replaced")?;
         return Ok(());

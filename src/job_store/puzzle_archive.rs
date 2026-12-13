@@ -180,8 +180,9 @@ pub(crate) fn archive_scan_status(db: &Connection) -> Result<ArchiveScanStatus> 
         (Some(job), Some("queued")) => game_payload_store::output_held(db, job),
         _ => Ok(false),
     };
-    let retained_controls = mate_job.is_some() || material_job.is_some();
     let retained_phase = match (paused, mate.as_deref(), material.as_deref()) {
+        (_, None, None) => ArchiveScanPhase::Idle,
+        (_, Some("done") | None, Some("done") | None) => ArchiveScanPhase::Scanned,
         (true, mate, material)
             if draining(mate_job, mate)? || draining(material_job, material)? =>
         {
@@ -189,13 +190,10 @@ pub(crate) fn archive_scan_status(db: &Connection) -> Result<ArchiveScanStatus> 
         }
         (true, _, _) => ArchiveScanPhase::Paused,
         (_, Some("failed"), _) | (_, _, Some("failed")) => ArchiveScanPhase::Failed,
-        (_, Some("done"), Some("done")) => ArchiveScanPhase::Scanned,
-        (_, None, None) => ArchiveScanPhase::Idle,
         _ => ArchiveScanPhase::Scanning,
     };
-    let phase = if crate::db::Database::version(db)? >= crate::db::SCHEMA
-        && matches!(retained_phase, ArchiveScanPhase::Idle | ArchiveScanPhase::Scanned)
-    {
+    let retained_controls = !matches!(retained_phase, ArchiveScanPhase::Idle | ArchiveScanPhase::Scanned);
+    let phase = if crate::db::Database::version(db)? >= crate::db::SCHEMA && !retained_controls {
         match super::tactic_scan_progress(db)?.scan {
             "scanning" => ArchiveScanPhase::Scanning,
             "failed" => ArchiveScanPhase::Failed,
@@ -237,6 +235,15 @@ pub(crate) fn puzzle_archive_control(
         input.revision == revision && (!input.retry_recent || paused == input.paused),
         crate::study::Conflict::Submission
     );
+    if !input.retry_recent && (mate.is_some() || material.is_some())
+        && crate::db::Database::version(&tx)? >= crate::db::SCHEMA
+    {
+        let current_retained: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE id IN (?1,?2) AND status<>'done')",
+            params![mate, material], |row| row.get(0),
+        )?;
+        ensure!(current_retained, crate::study::Conflict::Submission);
+    }
     tx.execute(
         "UPDATE game_puzzle_archive SET paused=?1,revision=revision+1,last_recent_retry=?2 WHERE singleton=1",
         params![input.paused, input.retry_recent],
@@ -262,6 +269,36 @@ pub(crate) fn puzzle_archive_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_retained_jobs_do_not_control_a_current_archive_scan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&dir.path().join("archive-controls.sqlite3"))?;
+        let dataset = crate::db::dataset(&db)?;
+        let tx = db.transaction()?;
+        seed_puzzle_collection(&tx)?;
+        tx.execute(
+            "UPDATE jobs SET status='done' WHERE id IN (
+                SELECT mate_job FROM game_puzzle_archive UNION SELECT material_job FROM game_puzzle_archive
+             )", [],
+        )?;
+        tx.commit()?;
+        let scan = start(&mut db, NewJob::Command(StartJob {
+            provider: "archive".into(), operation: "scan".into(),
+        }), &Admission::Enabled)?;
+        let scanning = archive_scan_status(&db)?;
+        assert_eq!(scanning.phase, ArchiveScanPhase::Scanning);
+        assert!(!scanning.retained_controls);
+        let stale_pause = puzzle_archive_control(&mut db, PuzzleArchiveControl {
+            dataset, revision: scanning.revision, paused: true, retry_recent: false,
+        });
+        assert!(matches!(stale_pause, Err(error) if error.is::<crate::study::Conflict>()));
+        db.execute("UPDATE jobs SET status='failed' WHERE id=?1", [scan])?;
+        let failed = archive_scan_status(&db)?;
+        assert_eq!(failed.phase, ArchiveScanPhase::Failed);
+        assert!(!failed.retained_controls);
+        Ok(())
+    }
 
     #[test]
     fn paused_preseal_turn_drains_and_failed_collection_seal_releases_the_ordinary_slot()

@@ -312,6 +312,11 @@ pub(crate) fn link_accepted_study(
     fen: &str,
     played: &str,
 ) -> Result<()> {
+    if games::missed_tactics::material_verdict_revision(tx, game, ply)?
+        >= crate::scanner::SHARED_MATERIAL_VERSION
+    {
+        return Ok(());
+    }
     let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
     let recipe = catalog::game_material_recipe(tx, game, ply, fen, played)?;
     let Some((label, _)) = recipe else {

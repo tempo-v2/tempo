@@ -335,19 +335,17 @@ fn survives(
     original: i16,
 ) -> Result<bool> {
     let mut position = board.clone();
-    for ply in 0..=2 {
+    for movement in variation {
         if position.is_game_over() {
             return Ok(position.is_checkmate() && position.turn() != learner);
         }
-        if ply == 2 {
-            return Ok(exchanges::balance(&position, learner) - original >= 1);
-        }
-        let Some(movement) = variation.get(ply) else {
-            return Ok(false);
-        };
         position.play_unchecked(chess::parse_move(&position, movement)?);
     }
-    unreachable!()
+    if position.is_game_over() {
+        return Ok(position.is_checkmate() && position.turn() != learner);
+    }
+    Ok(variation.len() >= 2 && !position.is_check()
+        && exchanges::balance(&position, learner) - original >= 1)
 }
 
 #[cfg(test)]
@@ -355,6 +353,18 @@ mod tests {
     use super::*;
     use crate::scanner::ExchangeCandidate;
     use std::time::Duration;
+
+    #[test]
+    fn supplied_continuation_can_refute_a_gain_after_two_plies() -> Result<()> {
+        let fen = "6k1/8/4p3/3r4/1n3N2/8/1Q6/4K3 w - - 0 1";
+        let board = chess::position(fen)?;
+        let root = chess::parse_move(&board, "f4d5")?;
+        let target = root.to();
+        let original = exchanges::balance(&board, board.turn());
+        let pv = ["f4d5", "b4d3", "e1f1", "d3b2"].map(str::to_owned);
+        assert!(demonstration(&board, &pv, target, original)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn complete_later_evidence_grades_recaptures_and_quiet_ties_stop_at_the_previous_decision()
