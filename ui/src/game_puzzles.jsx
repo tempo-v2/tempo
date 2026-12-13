@@ -114,8 +114,14 @@ function ArchiveStatus({ dataset, onDatasetChanged }) {
   </div>;
 }
 
+function themeOf(entry) {
+  return entry.motif.trim() || "Unclassified";
+}
+
 function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }) {
   const [filter, setFilter] = useState("all");
+  const [theme, setTheme] = useState(null);
+  const [blind, setBlind] = useState(true);
   const [pages, setPages] = useState([null]);
   const [snapshot, setSnapshot] = useState(null);
   const [listRetry, setListRetry] = useState(0);
@@ -234,12 +240,19 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
     if (visible.page.rows.length) void start(visible.page.rows[0]);
   }, [nextEntry, visible]);
 
+  const pageRows = visible?.page?.rows ?? [];
+  const counts = new Map();
+  for (const row of pageRows) {
+    const name = themeOf(row);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  const rows = theme ? pageRows.filter(row => themeOf(row) === theme) : pageRows;
+
   if (play) {
     const { view, entry } = play;
-    const rows = visible?.page?.rows ?? [];
     const index = rows.findIndex(item => item.puzzle === entry.puzzle);
     const following = index >= 0 && rows[index + 1];
-    const nextPage = index >= 0 && visible?.page?.next;
+    const nextPage = !theme && index >= 0 && visible?.page?.next;
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds}
       onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
       holdContinuation={overlayOpen} heading={<>
@@ -263,13 +276,17 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
   }
 
   return <section aria-label="Game puzzle collection">
-    <ArchiveStatus dataset={dataset} onDatasetChanged={onDatasetChanged} />
-    <div className="controls" aria-label="Filter game puzzles">
+    <h2>Practice from your games</h2>
+    <p>Found and missed refer to your original move. Practice leaves your Study schedule unchanged.</p>
+    <div className="controls" role="group" aria-label="Filter game puzzles">
+      <strong>In game</strong>
       {filters.map(([value, label]) => <button key={value} aria-pressed={filter === value} onClick={() => {
         setNextEntry(false);
+        setTheme(null);
         setFilter(value);
         setPages([null]);
-      }}>{label}</button>)}
+      }} className={filter === value ? "primary" : ""}>{label}</button>)}
+      <button onClick={() => { setTheme(null); setBlind(!blind); }}>{blind ? "Show themes" : "Hide themes"}</button>
     </div>
     {startState?.pending && <p role="status">Opening puzzle…</p>}
     {startState?.issue && <p role="alert">{startState.issue} {startState.command &&
@@ -284,24 +301,38 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
     {visible?.error && <p role="alert">{visible.error} <button onClick={() => setListRetry(value => value + 1)}>Retry</button></p>}
     {visible?.page && <>
       {visible.page.rows.length === 0 && <p>No playable game puzzles match this filter yet.</p>}
-      <ul className="items">
-        {visible.page.rows.map(entry => <li key={entry.puzzle}>
-          <button disabled={recovering || startState?.pending || Boolean(startState?.command)} onClick={() => start(entry)}>
-            {entry.played_day || "Undated game"} · Move {Math.floor(entry.ply / 2) + 1} · {entry.found ? "Found" : "Missed"}
+      {!blind && pageRows.length > 0 && <div className="controls" role="group" aria-label="Themes on this page">
+        <strong>On this page</strong>
+        <button aria-pressed={!theme} className={!theme ? "selected" : ""} onClick={() => setTheme(null)}>All themes ({pageRows.length})</button>
+        {[...counts].map(([name, count]) => <button key={name} aria-pressed={theme === name}
+          className={theme === name ? "selected" : ""} onClick={() => setTheme(name)}>{name} ({count})</button>)}
+      </div>}
+      {theme && !rows.length && pageRows.length > 0 && <p role="status">No more {theme} puzzles on this page. Choose another theme.</p>}
+      <ul className="game-puzzle-list">
+        {rows.map(entry => <li key={entry.puzzle}>
+          <button className="puzzle-row" disabled={recovering || startState?.pending || Boolean(startState?.command)} onClick={() => start(entry)}>
+            <strong>{blind ? "Game puzzle" : themeOf(entry)}</strong>
+            <span className={entry.found ? "found" : "missed"}>{entry.found ? "Found" : "Missed"}</span>
+            <span>Move {Math.floor(entry.ply / 2) + 1}</span>
+            <span>{entry.played_day || "Undated game"}</span>
+            <strong>Practice →</strong>
           </button>
         </li>)}
       </ul>
       {(pages.length > 1 || visible.page.next) && <div className="controls">
         <button disabled={pages.length === 1} onClick={() => {
           setNextEntry(false);
+          setTheme(null);
           setPages(prior => prior.slice(0, -1));
         }}>Previous page</button>
         <span>Page {pages.length}</span>
         <button disabled={!visible.page.next} onClick={() => {
           setNextEntry(false);
+          setTheme(null);
           setPages(prior => [...prior, visible.page.next]);
         }}>Next page</button>
       </div>}
     </>}
+    <ArchiveStatus dataset={dataset} onDatasetChanged={onDatasetChanged} />
   </section>;
 }
