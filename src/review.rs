@@ -156,14 +156,17 @@ fn settle_game_puzzle(
     outcome: &mut crate::study::FullLineOutcome,
 ) -> Result<()> {
     use crate::study::GamePuzzleStudyEffect;
-    let Some(card) = crate::game_puzzles::enroll_issued(tx, &issued.puzzle, &issued.version)? else {
-        outcome.game_study = Some(GamePuzzleStudyEffect::Unavailable);
-        return Ok(());
+    // Catalog resolves the exact target before Queue can check its hold.
+    tx.execute_batch("SAVEPOINT game_puzzle_enrollment")?;
+    let card = match crate::game_puzzles::enroll_issued(tx, &issued.puzzle, &issued.version)? {
+        Some(card) if !queue_store::permanently_held(tx, &card)? => card,
+        _ => {
+            tx.execute_batch("ROLLBACK TO game_puzzle_enrollment; RELEASE game_puzzle_enrollment")?;
+            outcome.game_study = Some(GamePuzzleStudyEffect::Unavailable);
+            return Ok(());
+        }
     };
-    if queue_store::permanently_held(tx, &card)? {
-        outcome.game_study = Some(GamePuzzleStudyEffect::Unavailable);
-        return Ok(());
-    }
+    tx.execute_batch("RELEASE game_puzzle_enrollment")?;
     let day = learning::day_at(now)?;
     let first_grade = crate::game_puzzles::record_tactics_grade(tx, &card, &day, play)?;
     let missed = matches!(rating, Rating::Again);
