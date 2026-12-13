@@ -6,6 +6,60 @@ import { build } from "esbuild";
 import { parseHTML } from "linkedom";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { Chess } from "chess.js";
+import { installBoardGeometry } from "./board-fixture.js";
+
+function puzzleJournal() {
+  const entries = new Map();
+  function compare(left, right) {
+    for (let i = 0; i < Math.min(left.length, right.length); i++) {
+      if (left[i] === right[i]) continue;
+      if (Array.isArray(left[i])) return 1;
+      if (Array.isArray(right[i])) return -1;
+      return left[i] < right[i] ? -1 : 1;
+    }
+    return left.length - right.length;
+  }
+  const IDBKeyRange = { bound: (first, last, openFirst, openLast) => ({ first, last, openFirst, openLast }) };
+  const indexedDB = {
+    cmp: compare,
+    open() {
+      const request = { result: {
+        close() {},
+        transaction() {
+          const tx = { objectStore() { return store; } };
+          let pending = 0;
+          function call(run) {
+            const request = {};
+            pending++;
+            queueMicrotask(() => {
+              request.result = run();
+              request.onsuccess?.();
+              if (--pending === 0) tx.oncomplete?.();
+            });
+            return request;
+          }
+          function matching({ first, last, openFirst, openLast }) {
+            return [...entries.values()].filter(({ key }) => compare(key, first) >= (openFirst ? 1 : 0) &&
+              compare(key, last) <= (openLast ? -1 : 0)).sort((a, b) => compare(a.key, b.key));
+          }
+          const store = {
+            get: key => call(() => entries.get(JSON.stringify(key))?.command),
+            getAll: (range, limit) => call(() => matching(range).slice(0, limit).map(row => row.command)),
+            getAllKeys: (range, limit) => call(() => matching(range).slice(0, limit).map(row => row.key)),
+            add: (command, key) => call(() => entries.set(JSON.stringify(key), { command, key })),
+            put: (command, key) => call(() => entries.set(JSON.stringify(key), { command, key })),
+            delete: key => call(() => entries.delete(JSON.stringify(key))),
+          };
+          return tx;
+        },
+      } };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    },
+  };
+  return { indexedDB, IDBKeyRange };
+}
 
 test("mounted Tactics issues only the selected backlog and resumes an active card", async t => {
   const { outputFiles: [bundle] } = await build({
@@ -23,9 +77,12 @@ test("mounted Tactics issues only the selected backlog and resumes an active car
   });
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   window.matchMedia = () => Object.assign(new EventTarget(), { matches: true });
-  const storage = { getItem: () => null, setItem() {}, removeItem() {} };
+  t.after(installBoardGeometry(window));
+  const data = new Map();
+  const storage = { getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value),
+    removeItem: key => data.delete(key) };
   const globals = {
-    window, document, sessionStorage: storage, localStorage: storage,
+    window, document, sessionStorage: storage, localStorage: storage, ...puzzleJournal(),
     IS_REACT_ACT_ENVIRONMENT: true,
     requestAnimationFrame: callback => setTimeout(() => callback(performance.now()), 0),
     cancelAnimationFrame: clearTimeout,
@@ -45,8 +102,16 @@ test("mounted Tactics issues only the selected backlog and resumes an active car
       fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
       color: "white", legal: ["e2e4"],
     };
+    const found = { puzzle: "game-puzzle:one", revision: "first", game: "game-1", ply: 7,
+      found: true, motif: "Mate in 1", played_day: "2022-01-01" };
+    const board = new Chess("7k/5Q2/6K1/8/8/8/8/8 w - - 0 1");
+    const gameView = { dataset, mode: "practice", play: 73, puzzle: found.puzzle, color: "white",
+      fen: board.fen(), legal: board.moves({ verbose: true }).map(move => move.lan),
+      step: 0, result: null, solution: null, last_move: null };
     let active = null;
+    let lost = true;
     const requests = [];
+    const opened = [];
     t.mock.method(globalThis, "fetch", async (path, options) => {
       const method = options?.method ?? "GET";
       const body = options?.body ? JSON.parse(options.body) : undefined;
@@ -57,7 +122,19 @@ test("mounted Tactics issues only the selected backlog and resumes an active car
         case "/api/tactics/packs":
           return Response.json({ dataset, revision: null, themes: [] });
         case "/api/tactics/game-puzzles?dataset=" + dataset:
-          return Response.json({ dataset, rows: [], next: null });
+        case "/api/tactics/game-puzzles?dataset=" + dataset + "&filter=found":
+          return Response.json({ dataset, rows: [found], next: null });
+        case "/api/tactics/game-puzzles/start":
+          assert.equal(body.puzzle, found.puzzle);
+          assert.equal(body.practice, true);
+          return Response.json(gameView);
+        case "/api/tactics/plays/move":
+          if (lost) {
+            lost = false;
+            return Response.json({ error: "Lost delivery" }, { status: 503 });
+          }
+          return Response.json({ ...gameView, legal: [], result: { rating: "Again" },
+            solution: { fen: board.fen(), moves: ["f7g7"] }, before_fen: board.fen(), payoff: true });
         case "/api/tactics/game-puzzles/archive?dataset=" + dataset:
           return Response.json({ phase: "complete", revision: 0 });
         case "/api/study":
@@ -84,7 +161,7 @@ test("mounted Tactics issues only the selected backlog and resumes an active car
     });
     const sounds = { play() {}, cancel() {} };
     await act(async () => {
-      root.render(createElement(Notifications, null, createElement(Tactics, { sounds })));
+      root.render(createElement(Notifications, null, createElement(Tactics, { sounds, openGame: (...args) => opened.push(args) })));
     });
     await flush();
     assert.deepEqual(requests.splice(0), reads("/api/tactics/packs", "/api/context"));
@@ -107,6 +184,22 @@ test("mounted Tactics issues only the selected backlog and resumes an active car
     assert.deepEqual(requests, reads("/api/study"));
     assert.match(document.body.textContent, /Continuing your active Study card before the backlog/);
     assert.ok(button("Reveal answer"));
+
+    requests.splice(0);
+    await click("From your games");
+    await click("Puzzles");
+    await click("Found");
+    await click("2022-01-01 · Move 4 · Found");
+    assert.ok(button("Reveal answer"));
+    assert.equal(button("View source game"), undefined);
+    assert.ok(!requests.some(request => request.path === "/api/tactics/plays"), "The pack entry point is independent");
+    await click("Reveal answer");
+    await click("Back to game puzzles");
+    const moves = requests.filter(request => request.path === "/api/tactics/plays/move");
+    assert.equal(moves.length, 2, "Returning to the collection recovers a move even after its play pointer is gone");
+    assert.deepEqual(moves[0], moves[1]);
+    assert.ok(!requests.some(request => request.path.startsWith("/api/study/next")), "Practice spends no scheduled work");
+    assert.deepEqual(opened, []);
   } finally {
     await act(async () => { root.unmount(); });
     for (const name of Object.keys(globals)) {
