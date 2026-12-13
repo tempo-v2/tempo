@@ -208,7 +208,8 @@ impl Database {
                         AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
                         AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')
-                        AND EXISTS(SELECT 1 FROM pragma_table_info('game_puzzle_collection') WHERE name='first_piece')",
+                        AND 2=(SELECT count(*) FROM pragma_table_info('game_puzzle_collection')
+                               WHERE name IN ('first_piece','verified_motif'))",
             [],
             |row| row.get::<_, bool>(0),
         )?)
@@ -683,7 +684,7 @@ impl Database {
             tx.execute_batch(include_str!("game_puzzle_collection.sql"))?;
         }
         tx.execute_batch(include_str!("game_puzzle_filters.sql"))?;
-        crate::game_puzzles::backfill_first_pieces(&tx)?;
+        crate::game_puzzles::backfill_browse_metadata(&tx)?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;

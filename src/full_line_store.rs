@@ -453,15 +453,16 @@ fn save_start(
     view(db, id)
 }
 
-/// Read the canonical first move of one immutable publication during stopped backfill.
-pub(crate) fn published_root_move(
+/// Read only the addressed canonical route of one game puzzle for stopped backfill.
+pub(crate) fn published_game_puzzle_route(
     tx: &Transaction<'_>, puzzle: &str, version: &str,
-) -> Result<(String, String)> {
-    Ok(tx.query_row(
-        "SELECT fen,json_extract(moves,'$[0]') FROM lichess_versions WHERE puzzle=?1 AND version=?2",
+) -> Result<Route> {
+    let (fen, moves): (String, String) = tx.query_row(
+        "SELECT fen,moves FROM lichess_versions WHERE puzzle=?1 AND version=?2",
         params![puzzle, version],
         |row| Ok((row.get(0)?, row.get(1)?)),
-    )?)
+    )?;
+    Ok(Route { fen, moves: serde_json::from_str(&moves)? })
 }
 
 /// Publish once inside the catalog import transaction. Issued rows retain this version.
