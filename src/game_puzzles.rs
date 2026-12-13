@@ -2064,6 +2064,7 @@ mod tests {
         assert_eq!(pending(&db)?, 0);
         assert!(crate::db::learning_snapshot(&db, &recovered.card)?.is_none());
 
+        while !crate::queue_store::seed_batch(&mut db)? {}
         crate::daily_store::prepare_test_day(&mut db, now)?;
         let next = crate::review::next_at(&mut db, Next { dataset: Some(dataset), after: None }, now)?.unwrap();
         assert_eq!(crate::study_store::test_attempt_card(&db, next.attempt)?, recovered.card);
