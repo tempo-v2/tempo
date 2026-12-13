@@ -31,8 +31,10 @@ policy. Each run copies at most 256 MiB per executable to a private temporary
 directory and fingerprints the copied bytes. The runner uses those copies
 throughout the run, including retries, then removes them. A later invocation
 with different executable bytes rejects the checkpoint. Use a new checkpoint
-for this revision. Previous checkpoints do not attest to isolated executable
-copies. The supplied evidence archive remains a reference for comparisons.
+for this revision. It checks the analyzer identity, depth, root coverage,
+typed score and variation before recording a complete search. Previous
+checkpoints do not attest to all these checks. The supplied evidence archive
+remains a reference for comparisons.
 
 Pause with Control-C or SIGTERM and resume with the same command. The active
 search settles before pause. A concurrent runner is rejected. Add `--summary-only` to read progress during a run.

@@ -119,7 +119,8 @@ class BenchmarkBoundaryTests(unittest.TestCase):
             "request = json.load(sys.stdin)\n"
             "engine = subprocess.check_output([sys.argv[1]]).decode()\n"
             "print(json.dumps(dict(status='evaluated', depth=request['options']['depth'],"
-            " engine={name!r} + ':' + engine, lines=[dict(first_move='e2e4')])))\n"
+            " engine='Stockfish ' + {name!r} + ':' + engine, lines=[dict(first_move='e2e4',"
+            " variation=['e2e4'], score=dict(kind='centipawns', white=15))])))\n"
         )
         replacement_analyzer.write_text(template.format(replace_sources="", name="replacement"))
         replacement_engine.write_text("#!/bin/sh\nprintf '%s' replacement\n")
@@ -141,11 +142,42 @@ class BenchmarkBoundaryTests(unittest.TestCase):
                 "SELECT depth, complete, json_extract(result, '$.analysis.engine') "
                 "FROM searches ORDER BY depth"
             ).fetchall()
-            self.assertEqual(rows, [(depth, 1, "original:original") for depth in (14, 16, 18)])
+            self.assertEqual(rows, [(depth, 1, "Stockfish original:original") for depth in (14, 16, 18)])
         db.close()
         restarted = subprocess.run(command, capture_output=True, timeout=5)
         self.assertEqual(restarted.returncode, 2, restarted.stderr)
         self.assertIn(b"Checkpoint belongs to another", restarted.stderr)
+
+    def test_cli_rejects_malformed_success_frames_without_checkpoint_receipts(self):
+        base = {"first_move": "e2e4", "variation": ["e2e4"], "score": {"kind": "centipawns", "white": 15}}
+        cases = {
+            "root-only": ({"first_move": "e2e4"}, "Stockfish fixture"),
+            "wrong-engine": (base, "Other engine"),
+            "bad-score": (dict(base, score={"kind": "centipawns", "white": 2 ** 31}), "Stockfish fixture"),
+            "bad-mate": (dict(base, score={"kind": "mate", "winner": "white", "moves": 0}), "Stockfish fixture"),
+            "bad-pv": (dict(base, variation=["d2d4"]), "Stockfish fixture"),
+            "noncanonical-pv": (dict(base, variation=["e2e4", "a7a8Q"]), "Stockfish fixture"),
+        }
+        for name, (line, engine) in cases.items():
+            with self.subTest(name=name):
+                analyzer = self.path / (name + "-analyzer")
+                checkpoint = self.path / (name + ".sqlite3")
+                analyzer.write_text(
+                    f"#!{sys.executable}\nimport json, sys\n"
+                    "request = json.load(sys.stdin)\n"
+                    f"print(json.dumps(dict(status='evaluated', engine={engine!r},"
+                    f" depth=request['options']['depth'], lines={[line]!r})))\n"
+                )
+                analyzer.chmod(0o700)
+                result = subprocess.run(
+                    [sys.executable, benchmark.__file__, self.cohort, analyzer, sys.executable, checkpoint],
+                    capture_output=True, timeout=5,
+                )
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(b"Native analysis returned", result.stderr)
+                with sqlite3.connect(checkpoint) as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM searches").fetchone(), (0,))
+                db.close()
 
     def test_native_wrapper_stops_on_timeout_and_reply_budget(self):
         wrapper = self.path / "wrapper"

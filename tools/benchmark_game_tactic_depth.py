@@ -30,6 +30,7 @@ MAX_REPLY_BYTES = 512 * 1024
 MAX_BINARY_BYTES = 256 * 1024 * 1024
 MAX_CHECKPOINT_BYTES = 256 * 1024 * 1024
 MAX_ROOTS = 256
+MAX_VARIATION_PLIES = 256
 MAX_BENCHMARK_ROOTS = 25_000
 UCI_MOVE = re.compile(r"[a-h][1-8][a-h][1-8][nbrq]?")
 IDENTITY_SQL = "CREATE TABLE identity (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT)"
@@ -135,6 +136,61 @@ def binary_pin(path, copied_path=None):
         return path, digest.hexdigest()
 
 
+def native_score_valid(score):
+    if not isinstance(score, dict):
+        return False
+    if score.get("kind") == "centipawns":
+        return (
+            score.keys() == {"kind", "white"}
+            and type(score["white"]) is int
+            and -(2 ** 31) <= score["white"] < 2 ** 31
+        )
+    if score.get("kind") == "mate":
+        return (
+            score.keys() == {"kind", "winner", "moves"}
+            and score["winner"] in ("white", "black")
+            and type(score["moves"]) is int
+            and 0 < score["moves"] <= 2 ** 31
+        )
+    return False
+
+
+def native_line_valid(line):
+    if not isinstance(line, dict) or line.keys() != {"first_move", "variation", "score"}:
+        return False
+    variation = line["variation"]
+    return (
+        isinstance(variation, list)
+        and 0 < len(variation) <= MAX_VARIATION_PLIES
+        and all(
+            isinstance(move, str) and UCI_MOVE.fullmatch(move) and move[:2] != move[2:4]
+            for move in variation
+        )
+        and line["first_move"] == variation[0]
+        and native_score_valid(line["score"])
+    )
+
+
+def validate_native_frame(frame, depth, expected):
+    engine = frame.get("engine")
+    if (
+        frame.keys() != {"status", "engine", "depth", "lines"}
+        or not isinstance(engine, str)
+        or not engine.startswith("Stockfish ")
+        or not engine.isprintable()
+        or not 0 < len(engine.removeprefix("Stockfish ").encode()) <= 128
+        or type(frame["depth"]) is not int
+        or frame["depth"] != depth
+    ):
+        raise ValueError("Native analysis returned mismatched engine identity or depth")
+    lines = frame["lines"]
+    if not isinstance(lines, list) or not all(map(native_line_valid, lines)):
+        raise ValueError("Native analysis returned malformed scores or variations")
+    expected_roots = set(expected)
+    if len(lines) != len(expected_roots) or {line["first_move"] for line in lines} != expected_roots:
+        raise ValueError("Native analysis returned mismatched root coverage")
+
+
 def native_analysis(analyzer, engine, fen, depth, root, expected):
     request = json.dumps({
         "fen": fen,
@@ -186,16 +242,7 @@ def native_analysis(analyzer, engine, fen, depth, root, expected):
         raise ValueError("Native analyzer returned a malformed frame")
     complete = False
     if child.returncode == 0 and frame.get("status") == "evaluated":
-        lines = frame.get("lines")
-        expected_roots = set(expected)
-        if (
-            frame.get("depth") != depth
-            or not isinstance(lines, list)
-            or len(lines) != len(expected_roots)
-            or any(not isinstance(line, dict) or not isinstance(line.get("first_move"), str) for line in lines)
-            or {line["first_move"] for line in lines} != expected_roots
-        ):
-            raise ValueError("Native analysis returned mismatched root coverage or depth")
+        validate_native_frame(frame, depth, expected)
         complete = True
     elif child.returncode != 1 or frame.get("status") != "error":
         raise ValueError("Unexpected native analyzer exit or response")
@@ -394,7 +441,7 @@ def run(args, parser, directory):
         engine, engine_sha = binary_pin(args.engine, directory / "stockfish" if directory else None)
         checkpoint = args.checkpoint.parent.resolve(strict=True) / args.checkpoint.name
         identity = json.dumps({
-            "format": 3, "cohort": cohort_sha, "engine": engine_sha, "analyzer": analyzer_sha,
+            "format": 4, "cohort": cohort_sha, "engine": engine_sha, "analyzer": analyzer_sha,
             "depths": DEPTHS, "deadline_seconds": SEARCH_SECONDS,
             "wrapper_seconds": WRAPPER_SECONDS, "reap_seconds": REAP_SECONDS,
         }, sort_keys=True)
