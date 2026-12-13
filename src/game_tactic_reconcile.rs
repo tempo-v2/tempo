@@ -99,7 +99,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
     let mut linked = false;
     if let Some(card) = shared_mate {
         if let Some(exercise) = full_line_store::game_exercise_for_card(tx, &card)?
-            && let Some(played) = archived_move(tx, game, ply)?
+            && let Some(played) = archived_move(tx, game, ply, &exercise.route().fen)?
         {
             link(
                 tx,
@@ -119,8 +119,8 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
     } else if let Some((puzzle, version, label, _, true)) = &collection
         && let Some((card, _, _, _, false)) = &study
         && !crate::game_mates::is_cataloged_mate(tx, card)?
-        && let Some(played) = archived_move(tx, game, ply)?
         && let Some(saved) = full_line_store::game_exercise(tx, puzzle, version)?
+        && let Some(played) = archived_move(tx, game, ply, &saved.route().fen)?
     {
         let key = full_line_store::current_game_exercise_key(tx, card)?;
         let (namespace, local) = key.split_once(':').context("Invalid game exercise key")?;
@@ -167,7 +167,7 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
         };
         if let Some(exercise) = exercise {
             let played = if played.is_empty() {
-                archived_move(tx, game, ply)?.unwrap_or_default()
+                archived_move(tx, game, ply, &exercise.route().fen)?.unwrap_or_default()
             } else {
                 played.to_owned()
             };
@@ -185,8 +185,8 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
         }
     } else if study.is_none()
         && let Some((puzzle, version, label, _, mate)) = &collection
-        && let Some(played) = archived_move(tx, game, ply)?
         && let Some(exercise) = full_line_store::game_exercise(tx, puzzle, version)?
+        && let Some(played) = archived_move(tx, game, ply, &exercise.route().fen)?
     {
         let board = chess::position(&exercise.route().fen)?;
         let position = chess::position_id(&board);
@@ -238,9 +238,12 @@ fn reconcile(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
     Ok(())
 }
 
-fn archived_move(db: &Connection, game: &str, ply: usize) -> Result<Option<String>> {
+fn archived_move(db: &Connection, game: &str, ply: usize, fen: &str) -> Result<Option<String>> {
     let (line, _) = games::book_game(db, game)?;
-    Ok(line.moves().nth(ply))
+    let board = chess::position(fen)?;
+    Ok(line.moves().nth(ply).filter(|movement| {
+        chess::parse_move(&board, movement).is_ok_and(|parsed| chess::uci(parsed) == *movement)
+    }))
 }
 
 fn legacy_capture(

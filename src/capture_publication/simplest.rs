@@ -1351,7 +1351,7 @@ fn finish_shared(
     let roots: Vec<_> = lesson.branches.iter().map(|branch| branch.moves[0].as_str()).collect();
     let demonstration = lesson.demonstrations.first();
     if !games::missed_tactics::matches_shared_review(
-        tx, game, *ply, found.revision, &found.played, lesson.motif, &roots,
+        tx, game, *ply, found.revision, &found.played, &roots,
         demonstration.map(|proof| proof.moves.as_slice()),
     )? {
         catalog::accept_material_verdict(tx, game, *ply, found.revision)?;

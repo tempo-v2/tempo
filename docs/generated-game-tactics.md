@@ -141,12 +141,13 @@ evidence. A game occurrence can spend at most 24 off-square searches and
 64 later-learner root searches in one generation. A second generation is
 permitted once after an engine change.
 
-An exchange needs an independently proved material gain of at least one
-point for every root within 30 centipawns of best, all on the same square.
-The graded route includes later captures only where the complete legal-root
-frame fits the published branch. Optional post-answer feedback replays up to
-12 validated plies, including a final opponent reply. An unfinished or
-refuted exchange cannot publish one side of the lesson.
+Games can show a proved best exchange with a gain of at least one material
+point when the played move falls more than 30 centipawns below best. Study
+enrollment additionally requires independent proof of a gain on the same
+square for every root within 30 centipawns of best. The graded route includes
+later captures only when the complete legal-root frame fits the published branch.
+Post-answer feedback can replay up to 12 validated plies, including a final
+opponent reply. Games waits for its own exchange proof to complete.
 
 Schema 97 reconciles saved exercise versions in indexed batches of 32
 occurrences. Each committed batch preserves its cursor, and serving waits

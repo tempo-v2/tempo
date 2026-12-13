@@ -369,6 +369,79 @@ fn exchange_root_variation_is_addressed_and_fenced_by_engine_generation() -> Res
 }
 
 #[test]
+fn shared_fork_enrollment_keeps_the_games_verdict_and_uses_one_version() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut db = db::Database::init(&temp.path().join("fork"))?;
+    let fen = "r2qr1k1/ppp2p1p/6p1/5b2/2PN4/PQ6/1P2P1PP/R1B1KB1R b KQ - 0 15";
+    let root = "d8h4";
+    let board = chess::position(fen)?;
+    let game = "verified-fork";
+    games::test_puzzle_game(&db, game, None)?;
+    let finding = SimpleFinding {
+        exchange: None, ply: 0, position: chess::position_id(&board), fen: fen.into(),
+        played: "a7a6".into(), legal: chess::legal(&board), captures: vec![],
+        forks: forks::roots(&board, test_deadline())?, lines: vec![],
+    };
+    let tx = db.transaction()?;
+    record(&tx, 2, game, &finding, false)?;
+    tx.commit()?;
+    let mut payoff = false;
+    for _ in 0..=finding.legal.len() + 4 {
+        let offered = offer(&db, 0, CollectionAdmission::RecentAndArchive)?;
+        if offered["work"].is_null() { break; }
+        let work: Work = serde_json::from_value(offered["work"].clone())?;
+        let evidence = if let Some(movement) = offered["root"].as_str() {
+            let Evidence::Evaluated { depth, engine, mut lines } =
+                fixture_evidence(&work, root)? else { unreachable!() };
+            lines.retain(|line| line.first_move == movement);
+            Evidence::Evaluated { depth, engine, lines }
+        } else {
+            Evidence::Terminal
+        };
+        let mut prepared = prepare(&db, &work, &evidence, &[], test_deadline())?;
+        if let Prepared::NeedPosition(next) = prepared {
+            payoff = true;
+            let score_at = Work { fen: next.clone(), depth: crate::tactic_worker_protocol::TACTIC_QUALIFICATION_DEPTH, ..work.clone() };
+            let scored = fixture_evidence(&score_at, "h4d4")?;
+            prepared = prepare(&db, &work, &evidence, &[ScoredPosition {
+                fen: next, evidence: serde_json::to_value(scored)?,
+            }], test_deadline())?;
+        }
+        apply_shared(&mut db, &work, &prepared)?;
+        if matches!(prepared, Prepared::SharedReview { .. }) {
+            assert_eq!(db.query_row("SELECT motif FROM missed_game_tactics WHERE game_id=?1", [game],
+                |row| row.get::<_, String>(0))?, "Fork");
+            db.execute("UPDATE missed_game_tactics SET motif='Verified fork' WHERE game_id=?1", [game])?;
+        }
+        let before = db.total_changes();
+        apply_shared(&mut db, &work, &prepared)?;
+        assert_eq!(db.total_changes(), before);
+    }
+    assert!(payoff);
+    let card = chess::id(&["game-puzzle-v1", game, "0"]);
+    let (puzzle, version, title): (String, String, String) = db.query_row(
+        "SELECT l.puzzle,l.version,t.name FROM game_puzzle_collection c
+         JOIN lichess_cards l USING(puzzle,version) JOIN tactics t ON t.id=l.card
+         JOIN game_review_exercise g ON g.game=c.game AND g.ply=c.ply AND g.version=l.version AND g.puzzle=l.puzzle
+         WHERE c.game=?1 AND l.card=?2", params![game, card],
+        |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+    )?;
+    assert_eq!(title, "Queen fork");
+    let dataset = db::dataset(&db)?;
+    let play = game_puzzles::start(&mut db, serde_json::from_value(json!({
+        "dataset": dataset, "puzzle": puzzle, "revision": version,
+        "request": "11111111-1111-4111-a111-000000000998", "practice": true,
+    }))?)?;
+    crate::study_store::issue(&db, Some((&card, "tactic")))?;
+    let attempt = crate::study_store::state(&db)?.context("Study attempt")?;
+    let study = crate::full_line_store::for_review(&db, attempt)?.context("Study play")?;
+    assert_ne!(study, play.play);
+    assert_eq!(crate::full_line_store::load(&db, study)?.puzzle, puzzle);
+    assert_eq!(play.puzzle, puzzle);
+    Ok(())
+}
+
+#[test]
 fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -> Result<()> {
     use crate::{full_line, full_line_store, game_puzzles, review, study_store};
     let temp = tempfile::tempdir()?;

@@ -169,6 +169,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::retained_mate_tests::exact_mate_survives_material_withdrawal
     check_boundary capture_publication::simplest::retained_mate_tests::exchange_root_variation_is_addressed_and_fenced_by_engine_generation
     check_boundary capture_publication::simplest::retained_mate_tests::shared_exchange_publishes_the_same_version_for_games_study_and_collection
+    check_boundary capture_publication::simplest::retained_mate_tests::shared_fork_enrollment_keeps_the_games_verdict_and_uses_one_version
     check_boundary scanner::tests::exchange_revision_emits_standalone_candidates_with_reversible_history
     check_boundary capture_publication::exchange::tests::supplied_continuation_can_refute_a_gain_after_two_plies
     check_boundary capture_publication::exchange::tests::complete_later_evidence_grades_recaptures_and_quiet_ties_stop_at_the_previous_decision
