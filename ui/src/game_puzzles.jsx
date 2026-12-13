@@ -237,7 +237,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
       continuation={<>
         <p>{entry.motif} · {entry.found ? "Found in game" : "Missed in game"}</p>
         <button onClick={() => openGame(entry.game, entry.ply, dataset)}>View source game</button>
-        {(following || nextPage) && <button disabled={startState?.pending} onClick={() => {
+        {(following || nextPage) && <button disabled={startState?.pending || Boolean(startState?.command)} onClick={() => {
           if (following) void start(following);
           else {
             leave();

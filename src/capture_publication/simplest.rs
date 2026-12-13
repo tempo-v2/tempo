@@ -40,13 +40,13 @@ pub(crate) fn record(
 const COLLECTION_SLOT: i64 = i64::MAX;
 const COLLECTION_POLICY: &str = "collection-material-v1";
 
-pub(crate) fn record_collection(tx: &Transaction<'_>, detector_revision: i64, game: &str, finding: &SimpleFinding) -> Result<usize> {
+pub(crate) fn record_collection(tx: &Transaction<'_>, detector_revision: i64, game: &str, finding: &SimpleFinding, archive: bool) -> Result<usize> {
     // A predecessor fresh-review turn may already have offered this
     // occurrence before the frozen archive lane reached it.
     let adopted = tx.execute(
         "UPDATE simple_game_tactic_work SET archive=1
-         WHERE game_id=?1 AND ply=?2 AND revision=?3 AND archive=0 AND outcome IS NULL",
-        params![game, finding.ply, COLLECTION_SLOT],
+         WHERE game_id=?1 AND ply=?2 AND revision=?3 AND archive=0 AND outcome IS NULL AND ?4",
+        params![game, finding.ply, COLLECTION_SLOT, archive],
     )?;
     if adopted != 0 {
         return Ok(adopted);
@@ -71,15 +71,44 @@ pub(crate) fn record_collection(tx: &Transaction<'_>, detector_revision: i64, ga
         params![game, finding.ply, detector_revision], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     match shared {
-        Some((id, true)) => reuse_shared_frame(tx, id, true),
-        Some((id, false)) => Ok(tx.execute("INSERT OR IGNORE INTO game_puzzle_reuse_pending(work) VALUES (?1)", [id])?),
+        Some((id, true)) => reuse_shared_frame(tx, id, archive),
+        Some((id, false)) => Ok(tx.execute(
+            "INSERT INTO game_puzzle_reuse_pending(work,archive) VALUES (?1,?2)
+             ON CONFLICT(work) DO UPDATE SET archive=1 WHERE excluded.archive=1 AND archive=0", params![id, archive],
+        )?),
         None => Ok(tx.execute(
             "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,archive,review_saved,collection_detector_revision)
-             VALUES (?1,?2,?8,?3,?4,?5,?6,?7,1,1,?9) ON CONFLICT(game_id,ply,revision) DO NOTHING",
+             VALUES (?1,?2,?8,?3,?4,?5,?6,?7,?10,1,?9) ON CONFLICT(game_id,ply,revision) DO NOTHING",
             params![game, finding.ply, finding.position, finding.played, finding.fen,
-                serde_json::to_string(finding)?, serde_json::to_string(&finding.legal)?, COLLECTION_SLOT, detector_revision],
+                serde_json::to_string(finding)?, serde_json::to_string(&finding.legal)?, COLLECTION_SLOT, detector_revision, archive],
         )?),
     }
+}
+
+/// Each turn reads at most four exact shared score receipts. Ordinary review
+/// commits independently, including when this intake or its writer is unavailable.
+pub(crate) fn advance_collection_reuse(tx: &Transaction<'_>, now: i64) -> Result<()> {
+    let paused = crate::job_store::puzzle_archive_paused(tx)?;
+    for archive in [false, true] {
+        if archive && paused { break; }
+        let mut query = tx.prepare(
+            "SELECT p.work,w.review_saved FROM game_puzzle_reuse_pending p
+             CROSS JOIN simple_game_tactic_work w ON w.id=p.work
+             WHERE p.archive=?1 AND p.retry_at<=?2 ORDER BY p.retry_at,p.work LIMIT 2",
+        )?;
+        let work = query.query_map(params![archive, now], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, reviewed) in work {
+            if reviewed {
+                reuse_shared_frame(tx, id, archive)?;
+                tx.execute("DELETE FROM game_puzzle_reuse_pending WHERE work=?1", [id])?;
+            } else {
+                tx.execute("UPDATE game_puzzle_reuse_pending SET retry_at=?2 WHERE work=?1", params![id, now + 60])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn reuse_shared_frame(tx: &Transaction<'_>, id: i64, archive: bool) -> Result<usize> {
@@ -891,10 +920,6 @@ pub(crate) fn apply(
                 "UPDATE simple_game_tactic_work SET cursor=cursor+1,review_saved=1,failures=0,retry_at=?2 WHERE id=?1",
                 params![id, now],
             )?;
-            if crate::db::Database::version(tx)? >= crate::db::GAME_PUZZLE_COLLECTION_SCHEMA {
-                let waited = tx.execute("DELETE FROM game_puzzle_reuse_pending WHERE work=?1", [id])? != 0;
-                reuse_shared_frame(tx, id, waited || found.archive)?;
-            }
             "kept"
         }
         Prepared::SaveFollowups(frames) => {
@@ -1152,8 +1177,8 @@ mod tests {
                 ply: 0, position: chess::position_id(&board), fen: fen.into(), played: played.into(),
                 legal: legal.clone(), captures: vec!["a1a5".into()], forks: vec![], lines: vec![],
             };
-            assert_eq!(record_collection(&tx, 1, name, &finding)?, 1);
-            assert_eq!(record_collection(&tx, 1, name, &finding)?, 0);
+            assert_eq!(record_collection(&tx, 1, name, &finding, true)?, 1);
+            assert_eq!(record_collection(&tx, 1, name, &finding, true)?, 0);
             tx.commit()?;
             let mut completed = false;
             for index in 0..=legal.len() {

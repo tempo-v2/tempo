@@ -6,15 +6,55 @@ const LANES: [(&str, Detector); 2] = [
     ("collection_material_all", Detector::Simple),
 ];
 
+const LIVE_LANES: [(&str, Detector); 2] = [
+    ("collection_mate_live", Detector::Mate),
+    ("collection_material_live", Detector::Simple),
+];
+
 pub(crate) fn collection_op(operation: &str) -> bool {
     collection_detector(operation).is_some()
+}
+
+pub(crate) fn collection_archive_op(operation: &str) -> bool {
+    LANES.iter().any(|(name, _)| *name == operation)
 }
 
 pub(super) fn collection_detector(operation: &str) -> Option<(Detector, bool)> {
     LANES
         .iter()
+        .chain(&LIVE_LANES)
         .find(|(name, _)| *name == operation)
         .map(|(_, detector)| (*detector, true))
+}
+
+fn checkpoint(after: i64, through: i64) -> String {
+    serde_json::json!({"v2": {
+        "through": through, "after_ordinal": after, "legacy_after_id": null
+    }})
+    .to_string()
+}
+
+fn enqueue_lanes(
+    tx: &Transaction<'_>,
+    lanes: [(&str, Detector); 2],
+    cursor: &str,
+) -> Result<[i64; 2]> {
+    let mut jobs = [0; 2];
+    for (slot, (operation, detector)) in jobs.iter_mut().zip(lanes) {
+        tx.execute(
+            "INSERT INTO jobs(provider,username,operation,status,detector_version,deferred_intake,
+                intake_visible,archive_scan_child,tactic_detector,cursor)
+             VALUES ('archive','',?1,'queued',?2,'detector',0,1,?3,?4)",
+            params![
+                operation,
+                detector.current_version(),
+                detector.tactic().map(|kind| kind.key),
+                cursor
+            ],
+        )?;
+        *slot = tx.last_insert_rowid();
+    }
+    Ok(jobs)
 }
 
 pub(crate) fn seed_puzzle_collection(tx: &Transaction<'_>) -> Result<bool> {
@@ -29,30 +69,48 @@ pub(crate) fn seed_puzzle_collection(tx: &Transaction<'_>) -> Result<bool> {
     if paused {
         return Ok(false);
     }
-    let cursor = serde_json::json!({"v2": {
-        "through": through, "after_ordinal": 0, "legacy_after_id": null
-    }})
-    .to_string();
-    let mut jobs = Vec::with_capacity(LANES.len());
-    for (operation, detector) in LANES {
-        tx.execute(
-            "INSERT INTO jobs(provider,username,operation,status,detector_version,deferred_intake,
-                intake_visible,archive_scan_child,tactic_detector,cursor)
-             VALUES ('archive','',?1,'queued',?2,'detector',0,1,?3,?4)",
-            params![
-                operation,
-                detector.current_version(),
-                detector.tactic().map(|kind| kind.key),
-                cursor
-            ],
-        )?;
-        jobs.push(tx.last_insert_rowid());
-    }
+    let [mate, material] = enqueue_lanes(tx, LANES, &checkpoint(0, through))?;
     tx.execute(
         "UPDATE game_puzzle_archive SET mate_job=?1,material_job=?2 WHERE singleton=1",
-        params![jobs[0], jobs[1]],
+        params![mate, material],
     )?;
     Ok(true)
+}
+
+pub(crate) fn advance_puzzle_intake(tx: &Transaction<'_>) -> Result<()> {
+    seed_puzzle_collection(tx)?;
+    let (cutoff, mate, material): (i64, Option<i64>, Option<i64>) = tx.query_row(
+        "SELECT through_ordinal,live_mate_job,live_material_job FROM game_puzzle_archive WHERE singleton=1",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let through = crate::games::archive_end(tx)?;
+    if through > cutoff {
+        if let (Some(mate), Some(material)) = (mate, material) {
+            for job in [mate, material] {
+                let prior: Option<i64> = tx.query_row(
+                    "SELECT json_extract(cursor,'$.v2.through') FROM jobs WHERE id=?1 AND status='done'",
+                    [job], |row| row.get(0),
+                ).optional()?;
+                if let Some(prior) = prior.filter(|prior| *prior < through) {
+                    tx.execute(
+                        "UPDATE jobs SET status='queued',deferred_intake='detector',cursor=?2,
+                            ready_order=(SELECT last_order+1 FROM job_ready_clock WHERE singleton=1)
+                         WHERE id=?1",
+                        params![job, checkpoint(prior, through)],
+                    )?;
+                }
+            }
+        } else {
+            let [mate, material] = enqueue_lanes(tx, LIVE_LANES, &checkpoint(cutoff, through))?;
+            tx.execute("UPDATE game_puzzle_archive SET live_mate_job=?1,live_material_job=?2 WHERE singleton=1",
+                params![mate, material])?;
+        }
+    }
+    crate::capture_publication::simplest::advance_collection_reuse(
+        tx,
+        chrono::Utc::now().timestamp(),
+    )?;
+    Ok(())
 }
 
 pub(crate) fn puzzle_archive_paused(db: &Connection) -> Result<bool> {
@@ -111,7 +169,7 @@ fn state(db: &Connection) -> Result<PuzzleArchiveStatus> {
         (_, Some("done"), Some("done")) => {
             let pending: bool = db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM simple_game_tactic_work INDEXED BY simple_collection_archive_pending
-                 WHERE collection_detector_revision IS NOT NULL AND archive=1 AND outcome IS NULL) OR EXISTS(SELECT 1 FROM game_puzzle_reuse_pending)", [], |row| row.get(0),
+                 WHERE collection_detector_revision IS NOT NULL AND archive=1 AND outcome IS NULL) OR EXISTS(SELECT 1 FROM game_puzzle_reuse_pending WHERE archive=1)", [], |row| row.get(0),
             )?;
             if pending { "qualifying" } else { "complete" }
         }

@@ -167,16 +167,12 @@ pub fn worker(
             }
         }
         if next_collection_seed.is_some_and(|due| Instant::now() >= due) {
-            match writer.archive_write(Instant::now() + CLAIM_WAIT, job_store::seed_puzzle_collection) {
-                Ok(true) => next_collection_seed = None,
-                Ok(false) => next_collection_seed = Some(Instant::now() + MATE_REVIEW_SEED_RETRY),
-                Err(error) => {
-                    next_collection_seed = Some(Instant::now() + MATE_REVIEW_SEED_RETRY);
-                    if !turn_can_resume(&error) {
-                        eprintln!("Could not admit puzzle qualification: {error:#}");
-                    }
-                }
+            if let Err(error) = writer.archive_write(Instant::now() + CLAIM_WAIT, job_store::advance_puzzle_intake)
+                && !turn_can_resume(&error)
+            {
+                eprintln!("Could not admit puzzle qualification: {error:#}");
             }
+            next_collection_seed = Some(Instant::now() + MATE_REVIEW_SEED_RETRY);
         }
         let allow_mate_maintenance = mate_maintenance.is_none_or(|due| Instant::now() >= due);
         match claim_worker_turn(
@@ -1658,6 +1654,23 @@ mod tests {
         crate::game_payload_store::stage_fixture(db, "mates", Kind::Detector, &bytes)?;
         game_pipeline::seal_detector(db, job, game_id, "mates")?;
         Ok(batch)
+    }
+
+    #[test]
+    fn ordinary_mate_checkpoint_commits_when_collection_is_unavailable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&dir.path().join("ordinary-mate.sqlite3"))?;
+        let batch = sealed_maintenance_batch(&mut db)?;
+        db.execute_batch(
+            "CREATE TEMP TRIGGER deny_collection_publication BEFORE INSERT ON game_puzzle_collection
+             BEGIN SELECT RAISE(ABORT,'collection is independently unavailable'); END;"
+        )?;
+        assert_eq!(job_store::claim(&mut db, None, true, true)?.unwrap().id, batch.job);
+        game_pipeline::apply_detector(&mut db, &batch)?;
+        assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings", [], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_collection", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT status FROM jobs WHERE id=?1", [batch.job], |r| r.get::<_, String>(0))?, "queued");
+        Ok(())
     }
 
     #[test]

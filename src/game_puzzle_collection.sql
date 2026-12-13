@@ -19,7 +19,9 @@ CREATE TABLE game_puzzle_archive (
     paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
     revision INTEGER NOT NULL DEFAULT 0,
     mate_job INTEGER REFERENCES jobs(id),
-    material_job INTEGER REFERENCES jobs(id)
+    material_job INTEGER REFERENCES jobs(id),
+    live_mate_job INTEGER REFERENCES jobs(id),
+    live_material_job INTEGER REFERENCES jobs(id)
 ) STRICT;
 INSERT INTO game_puzzle_archive(singleton,through_ordinal)
     SELECT 1,coalesce(max(ordinal),0) FROM games;
@@ -39,8 +41,11 @@ CREATE INDEX simple_tactic_study_unpaused_archive
     WHERE outcome IS NULL AND review_saved=1 AND archive=1 AND collection_detector_revision IS NULL;
 
 CREATE TABLE game_puzzle_reuse_pending (
-    work INTEGER PRIMARY KEY REFERENCES simple_game_tactic_work(id)
+    work INTEGER PRIMARY KEY REFERENCES simple_game_tactic_work(id),
+    archive INTEGER NOT NULL CHECK(archive IN (0,1)),
+    retry_at INTEGER NOT NULL DEFAULT 0
 ) STRICT;
+CREATE INDEX game_puzzle_reuse_ready ON game_puzzle_reuse_pending(archive,retry_at,work);
 
 
 CREATE TABLE game_puzzle_launches (
@@ -53,5 +58,5 @@ DROP INDEX jobs_active_user;
 CREATE INDEX jobs_active_user ON jobs(status,provider,operation,username,id)
     WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
       AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
-      AND operation NOT IN ('collection_mate_all','collection_material_all')
+      AND operation NOT IN ('collection_mate_all','collection_material_all','collection_mate_live','collection_material_live')
       AND status IN ('queued','running');

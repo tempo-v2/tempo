@@ -445,7 +445,7 @@ pub fn views(db: &Connection) -> Result<Vec<JobView>> {
                 SELECT id FROM jobs INDEXED BY jobs_active_user
                 WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
                    AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
-                   AND operation NOT IN ('collection_mate_all','collection_material_all') AND status IN ('queued','running')
+                   AND operation NOT IN ('collection_mate_all','collection_material_all','collection_mate_live','collection_material_live') AND status IN ('queued','running')
                 LIMIT 4
             )
          )
@@ -476,7 +476,7 @@ fn user_job_capacity_available(db: &Connection) -> Result<bool> {
         "SELECT EXISTS(SELECT 1 FROM jobs INDEXED BY jobs_active_user
          WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
                    AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
-                   AND operation NOT IN ('collection_mate_all','collection_material_all') AND status IN ('queued','running')
+                   AND operation NOT IN ('collection_mate_all','collection_material_all','collection_mate_live','collection_material_live') AND status IN ('queued','running')
          LIMIT 1 OFFSET 3)",
         [],
         |r| r.get::<_, bool>(0).map(|full| !full),
@@ -499,7 +499,7 @@ fn active_user_job(
             "SELECT id FROM jobs INDEXED BY jobs_active_user
              WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
                    AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
-                   AND operation NOT IN ('collection_mate_all','collection_material_all') AND status IN ('queued','running')
+                   AND operation NOT IN ('collection_mate_all','collection_material_all','collection_mate_live','collection_material_live') AND status IN ('queued','running')
                AND provider=?1 AND operation=?2 AND username=?3
              ORDER BY status,id LIMIT 1",
             params![provider, operation, username],
@@ -1280,8 +1280,8 @@ pub(crate) fn advance_detector_window(
                AND window_offset=?4 AND detector_version=?5 AND status='running'
                AND (operation=?8 OR (?8='mate_all' AND operation='mate_backfill')
                                  OR (?8='mate_new' AND operation='mate_audit')
-                                 OR (?8='mate_all' AND operation='collection_mate_all')
-                                 OR (?8='simple_tactics_all' AND operation='collection_material_all'))",
+                                 OR (?8='mate_all' AND operation IN ('collection_mate_all','collection_mate_live'))
+                                 OR (?8='simple_tactics_all' AND operation IN ('collection_material_all','collection_material_live')))",
             params![
                 batch.job,
                 sealed_game,

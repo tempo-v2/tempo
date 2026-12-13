@@ -287,12 +287,14 @@ pub(crate) fn apply_detector_in(
     let before = tx.total_changes();
     let checkpoint = batch.checkpoint();
     job_store::advance_detector_window(tx, &checkpoint)?;
-    let collects = crate::db::Database::version(tx)? >= crate::db::GAME_PUZZLE_COLLECTION_SCHEMA;
-    let collection_only = collects && tx.query_row(
-        "SELECT operation FROM jobs WHERE id=?1", [batch.job],
-        |row| Ok(job_store::collection_op(row.get_ref(0)?.as_str()?)),
+    let collection_operation: Option<String> = tx.query_row(
+        "SELECT operation FROM jobs WHERE id=?1", [batch.job], |row| {
+            let operation: String = row.get(0)?;
+            Ok(job_store::collection_op(&operation).then_some(operation))
+        },
     )?;
-    let day = if collects && batch.detector == scanner::Detector::Mate && !batch.findings.is_empty() {
+    let collection_only = collection_operation.is_some();
+    let day = if collection_only && batch.detector == scanner::Detector::Mate && !batch.findings.is_empty() {
         games::archived_source_day(tx, &batch.game)?
     } else {
         None
@@ -305,10 +307,8 @@ pub(crate) fn apply_detector_in(
         );
         match observation {
             Observation::Mate(finding) => {
-                if collects {
-                    crate::game_puzzles::publish_mate(tx, &batch.game, day, finding)?;
-                }
                 if collection_only {
+                    crate::game_puzzles::publish_mate(tx, &batch.game, day, finding)?;
                     continue;
                 }
                 found += game_mates::publish(tx, &batch.game, finding)?;
@@ -378,8 +378,9 @@ pub(crate) fn apply_detector_in(
                 found += games::record_capture(tx, &batch.game, batch.version, capture)?;
             }
             Observation::Simple(finding) => {
-                if collection_only {
-                    found += capture_publication::simplest::record_collection(tx, batch.version, &batch.game, finding)?;
+                if let Some(operation) = &collection_operation {
+                    found += capture_publication::simplest::record_collection(tx, batch.version, &batch.game,
+                        finding, job_store::collection_archive_op(operation))?;
                 } else {
                     found += capture_publication::simplest::record(tx, batch.version, &batch.game, finding, checkpoint.archive)?;
                 }
