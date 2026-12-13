@@ -275,6 +275,7 @@ mod tests {
             "An admitted pre-seal turn still drains"
         );
 
+        crate::games::test_puzzle_game(&db, "game", None)?;
         let bytes = b"test detector seal";
         game_payload_store::reserve_output(
             &db,
