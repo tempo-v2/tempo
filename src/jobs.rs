@@ -31,6 +31,7 @@ const ARCHIVE_TURN_INTERVAL: Duration = Duration::from_millis(100);
 const ARCHIVE_APPLY_FINDINGS: usize = 4;
 
 const MATE_REVIEW_SEED_RETRY: Duration = Duration::from_secs(1);
+const COLLECTION_INTAKE_INTERVAL: Duration = Duration::from_secs(1);
 const MATE_APPLY_INTERVAL: Duration = Duration::from_millis(500);
 
 fn daily_sync_day(now: NaiveDateTime) -> NaiveDate {
@@ -128,7 +129,8 @@ pub fn worker(
     let mut next_sync_check = Instant::now();
     let mut next_archive_turn = Instant::now();
     let mut next_mate_seed = Some(Instant::now());
-    let mut next_collection_seed = Some(Instant::now());
+    let mut next_collection_scan = Instant::now();
+    let mut next_collection_reuse = next_collection_scan;
     while !*shutdown.borrow() {
         if let Some(job) = deferred {
             match yield_turn(&writer, Instant::now() + CLAIM_WAIT, job, None, 0) {
@@ -166,20 +168,28 @@ pub fn worker(
                 }
             }
         }
-        if next_collection_seed.is_some_and(|due| Instant::now() >= due) {
+        if Instant::now() >= next_collection_scan {
+            if let Err(error) = writer.archive_write(
+                Instant::now() + CLAIM_WAIT,
+                job_store::advance_puzzle_intake,
+            ) && !turn_can_resume(&error)
+            {
+                eprintln!("Could not admit puzzle collection scans: {error:#}");
+            }
+            next_collection_scan = Instant::now() + COLLECTION_INTAKE_INTERVAL;
+        }
+        if Instant::now() >= next_collection_reuse {
             if let Err(error) = writer.archive_write(Instant::now() + CLAIM_WAIT, |tx| {
-                job_store::advance_puzzle_intake(tx)?;
                 crate::capture_publication::simplest::advance_collection_reuse(
                     tx,
                     Utc::now().timestamp(),
                     crate::game_pipeline::collection_admission(tx),
                 )
-            })
-                && !turn_can_resume(&error)
+            }) && !turn_can_resume(&error)
             {
-                eprintln!("Could not admit puzzle qualification: {error:#}");
+                eprintln!("Could not reuse scored puzzle evidence: {error:#}");
             }
-            next_collection_seed = Some(Instant::now() + MATE_REVIEW_SEED_RETRY);
+            next_collection_reuse = Instant::now() + COLLECTION_INTAKE_INTERVAL;
         }
         let allow_mate_maintenance = mate_maintenance.is_none_or(|due| Instant::now() >= due);
         match claim_worker_turn(
@@ -1661,6 +1671,96 @@ mod tests {
         crate::game_payload_store::stage_fixture(db, "mates", Kind::Detector, &bytes)?;
         game_pipeline::seal_detector(db, job, game_id, "mates")?;
         Ok(batch)
+    }
+
+    #[test]
+    fn collection_scan_worker_advances_mates_when_material_reuse_is_denied() -> Result<()> {
+        use crate::{Database, chess, games};
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("collection-reuse-denied.sqlite3");
+        let admit_game = |db: &Connection, moves: &str| -> Result<String> {
+            let pgn = format!(
+                r#"[White "Learner"]
+[Black "Other"]
+[Result "1-0"]
+[SetUp "1"]
+[FEN "7k/5Q2/6K1/8/8/8/8/8 w - - 0 1"]
+
+1. {moves} 1-0"#
+            );
+            let parsed = chess::parse_pgn(&pgn, false, 1)?.remove(0)?;
+            let game = games::archive_game(parsed, "Learner")?;
+            let games::Acceptance::Added(id) = games::accept_game(db, &game)? else {
+                bail!("fixture game must be accepted");
+            };
+            Ok(id)
+        };
+        let predecessor = Database::predecessor(&path, crate::db::GAME_PUZZLE_COLLECTION_SCHEMA - 1)?;
+        let first_game = admit_game(&predecessor, "Qg7#")?;
+        let cutoff = games::archive_end(&predecessor)?;
+        drop(predecessor);
+        Database::migrate_games(&path)?;
+        let db = Database::open(&path)?;
+        let recent_game = admit_game(&db, "Qe8#")?;
+        let recent_ordinal = games::archive_end(&db)?;
+        assert!(recent_ordinal > cutoff);
+
+        let denied = Arc::new(AtomicUsize::new(0));
+        let denied_turns = Arc::clone(&denied);
+        let guarded = Database::open(&path)?;
+        guarded.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "game_puzzle_reuse_pending", .. } => {
+                denied_turns.fetch_add(1, Ordering::Relaxed);
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
+        let _enter = runtime.enter();
+        let (stopping, stop) = tokio::sync::watch::channel(false);
+        let (writer, writer_thread) = Writer::start_joinable(guarded, None, stop.clone())?;
+        let (staging, reclaim_thread) = Staging::start_joinable(&path, writer.clone(), stop.clone())?;
+        let (ready, _observed) = tokio::sync::watch::channel(false);
+        let runner = writer.clone();
+        let task = runtime.spawn_blocking(move || worker(&path, runner, staging, stop, ready));
+        let result = (|| -> Result<()> {
+            let settled = |operation: &str, ordinal: i64| -> Result<bool> {
+                Ok(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM jobs
+                     WHERE operation=?1 AND status='done'
+                       AND json_extract(cursor,'$.v2.through')=?2
+                       AND json_extract(cursor,'$.v2.after_ordinal')=?2)",
+                    (operation, ordinal), |row| row.get(0),
+                )?)
+            };
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !settled("collection_mate_all", cutoff)?
+                || !settled("collection_mate_live", recent_ordinal)?
+            {
+                ensure!(Instant::now() < deadline, "archive and recent mate scans did not settle under denied material reuse");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(denied.load(Ordering::Relaxed) > 0, "the material reuse operation must reach its denied read");
+            for game in [first_game, recent_game] {
+                assert!(db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND mate=1 AND found=1)",
+                    [game], |row| row.get::<_, bool>(0),
+                )?);
+            }
+            Ok(())
+        })();
+        stopping.send_replace(true);
+        runtime.block_on(task)??;
+        writer.close();
+        reclaim_thread.join().expect("reclaim worker panicked")?;
+        writer_thread.join().expect("writer panicked")?;
+        result
     }
 
     #[test]

@@ -71,6 +71,7 @@ case "${1:-develop}" in
     check_boundary db::interactive::queries::tests::mounted_archive_control_commits_and_replays_when_qualification_status_is_denied
     check_boundary job_store::puzzle_archive::tests::migration_preserves_jobs_and_pause_survives_restart_without_reseeding
     check_boundary jobs::tests::collection_mate_seal_and_apply_need_no_material_audit_or_study
+    check_boundary jobs::tests::collection_scan_worker_advances_mates_when_material_reuse_is_denied
     check_boundary jobs::tests::ordinary_mate_checkpoint_commits_when_collection_is_unavailable
     check_boundary job_store::puzzle_archive::tests::paused_collection_does_not_consume_user_job_capacity
     check_boundary job_store::puzzle_archive::tests::recent_lane_retry_preserves_the_saved_cursor_and_archive_pause
