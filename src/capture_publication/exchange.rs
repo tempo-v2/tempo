@@ -30,7 +30,7 @@ pub(super) struct Progress {
     pub checked: Vec<Checked>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Demonstration {
     pub moves: Vec<String>,
     pub gain: i16,

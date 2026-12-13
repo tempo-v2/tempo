@@ -358,6 +358,7 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
             && proof.routes.iter().all(|moves| moves.len() == usize::from(proof.distance) * 2 - 1),
         "Invalid archived mate finding"
     );
+    let predecessor_card = catalog_card(tx, game, finding.ply)?;
     let played = proof.accepts(&finding.played);
     let day = crate::games::archived_source_day(tx, game)?;
     let label = if proof.distance == 1 { "Mate in 1" } else { "Mate in 2" };
@@ -396,7 +397,7 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
         }
         (if existing.is_none() { "published" } else { "duplicate" }, Some(card))
     };
-    if let Some(existing) = catalog_card(tx, game, finding.ply)? {
+    if let Some(existing) = predecessor_card {
         settle_material_audit(tx, &existing, if outcome == "published" { "replaced" } else { "withdrawn" })?;
     }
     tx.execute(

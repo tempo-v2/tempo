@@ -374,7 +374,7 @@ fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -
     let temp = tempfile::tempdir()?;
     let mut db = db::Database::init(&temp.path().join("db"))?;
     let basic = "6k1/8/4p3/3q4/8/8/8/3R2K1 w - - 0 1";
-    let mut fixtures = vec![(false, "Kf1", basic, "d1d5", 1), (true, "Rxd5", basic, "d1d5", 1)];
+    let mut fixtures = vec![(false, "Kf1", basic, "d1d5", 2), (true, "Rxd5", basic, "d1d5", 2)];
     if std::env::var_os("TEMPO_TEST_ANALYSIS").is_some()
         && std::env::var_os("TEMPO_TEST_STOCKFISH").is_some()
     {
@@ -382,7 +382,7 @@ fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -
         fixtures.push((false, "Kf1", "6k1/8/4p3/3r4/5N2/8/8/6K1 w - - 0 1", "f4d5", 0));
     }
     let mut game_ids = Vec::new();
-    for (index, (found, played_san, fen, best, graded_plies)) in fixtures.into_iter().enumerate() {
+    for (index, (found, played_san, fen, best, demonstration_plies)) in fixtures.into_iter().enumerate() {
         let day = chrono::Utc::now().date_naive().format("%Y.%m.%d");
         let pgn = format!("[White \"Learner\"]\n[Black \"Opponent\"]\n[UTCDate \"{day}\"]\n[SetUp \"1\"]\n[FEN \"{fen}\"]\n\n1. {played_san} 1/2-1/2");
         let archived = games::archive_game(chess::parse_pgn(&pgn, false, 1)?.remove(0)?, "Learner")?;
@@ -420,7 +420,7 @@ fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -
             let _ = accepted;
             assert_eq!(db.total_changes(), before);
         }
-        if graded_plies == 0 {
+        if demonstration_plies == 0 {
             assert!(!game_puzzles::has_occurrence(&db, &game, 0)?);
             assert!(!catalog::active_game_material(&db, &game, 0)?);
             assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM missed_game_tactics WHERE game_id=?1)",
@@ -436,7 +436,13 @@ fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -
         assert_eq!(saved_found, found);
         let exercise = full_line_store::game_exercise(&db, &puzzle, &version)?.context("shared exercise")?;
         let route = &exercise.route().moves;
-        assert!(route.len() >= graded_plies, "expected a graded continuation: {route:?}");
+        let saved: String = db.query_row(
+            "SELECT demonstration FROM game_tactic_demonstrations WHERE puzzle=?1 AND version=?2 AND root=?3",
+            params![puzzle, version, best], |row| row.get(0),
+        )?;
+        let proof: exchange::Demonstration = serde_json::from_str(&saved)?;
+        assert!(proof.moves.len() >= demonstration_plies, "expected a full exchange demonstration: {proof:?}");
+        assert!(proof.moves.starts_with(route));
         let active_review: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM missed_game_tactics WHERE game_id=?1)", [&game], |r| r.get(0),
         )?;

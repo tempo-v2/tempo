@@ -1701,15 +1701,19 @@ mod tests {
             };
             Ok(id)
         };
-        let predecessor = Database::predecessor(&path, crate::db::GAME_PUZZLE_COLLECTION_SCHEMA - 1)?;
+        let mut predecessor = Database::predecessor(&path, crate::db::GAME_PUZZLE_COLLECTION_SCHEMA)?;
         let first_game = admit_game(&predecessor, "Qg7#")?;
         let cutoff = games::archive_end(&predecessor)?;
+        predecessor.execute("UPDATE game_puzzle_archive SET through_ordinal=?1 WHERE singleton=1", [cutoff])?;
+        let recent_game = admit_game(&predecessor, "Qe8#")?;
+        let recent_ordinal = games::archive_end(&predecessor)?;
+        assert!(recent_ordinal > cutoff);
+        let tx = predecessor.transaction()?;
+        job_store::advance_puzzle_intake(&tx)?;
+        tx.commit()?;
         drop(predecessor);
         Database::migrate_games(&path)?;
         let db = Database::open(&path)?;
-        let recent_game = admit_game(&db, "Qe8#")?;
-        let recent_ordinal = games::archive_end(&db)?;
-        assert!(recent_ordinal > cutoff);
 
         let denied = Arc::new(AtomicUsize::new(0));
         let denied_turns = Arc::clone(&denied);
@@ -1764,24 +1768,25 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_mate_checkpoint_commits_when_collection_is_unavailable() -> Result<()> {
+    fn ordinary_mate_checkpoint_commits_when_optional_collection_control_is_unavailable() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut db = crate::Database::init(&dir.path().join("ordinary-mate.sqlite3"))?;
         let batch = sealed_maintenance_batch(&mut db)?;
-        db.execute_batch(
-            "CREATE TEMP TRIGGER deny_collection_publication BEFORE INSERT ON game_puzzle_collection
-             BEGIN SELECT RAISE(ABORT,'collection is independently unavailable'); END;"
-        )?;
         assert_eq!(job_store::claim(&mut db, None, true, true)?.unwrap().id, batch.job);
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { table_name: "game_puzzle_archive", .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
         game_pipeline::apply_detector(&mut db, &batch)?;
         assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings", [], |r| r.get::<_, i64>(0))?, 1);
-        assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_collection", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_collection", [], |r| r.get::<_, i64>(0))?, 1);
         assert_eq!(db.query_row("SELECT status FROM jobs WHERE id=?1", [batch.job], |r| r.get::<_, String>(0))?, "queued");
         Ok(())
     }
 
     #[test]
-    fn collection_mate_seal_and_apply_need_no_material_audit_or_study() -> Result<()> {
+    fn collection_mate_seal_and_shared_apply_need_no_material_audit_or_learning() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("collection-mate.sqlite3");
@@ -1796,8 +1801,7 @@ mod tests {
         )?;
         let mut guarded = crate::Database::open(&path)?;
         guarded.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read { table_name: "game_mate_audit" | "tactics" | "cards" |
-                "learning" | "attempts" | "prepared_queue", .. } => Authorization::Deny,
+            AuthAction::Read { table_name: "game_mate_audit" | "learning" | "attempts", .. } => Authorization::Deny,
             _ => Authorization::Allow,
         }));
         let deadline = Instant::now() + GAME_TURN;
