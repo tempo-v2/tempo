@@ -180,10 +180,13 @@ fn drop_unlisted_study_candidate(tx: &Transaction<'_>, puzzle: &str) -> Result<(
     )?;
     if !listed {
         tx.execute("DELETE FROM game_puzzle_study_intake WHERE puzzle=?1", [puzzle])?;
-        tx.execute(
-            "DELETE FROM game_puzzle_study WHERE puzzle=?1 AND owned=0 AND publication_current=0",
-            [puzzle],
+        let stale_reuse: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM game_puzzle_study WHERE puzzle=?1 AND owned=0 AND publication_current=0)",
+            [puzzle], |row| row.get(0),
         )?;
+        if stale_reuse {
+            tx.execute("DELETE FROM game_puzzle_study WHERE puzzle=?1", [puzzle])?;
+        }
     }
     Ok(())
 }
@@ -1501,6 +1504,7 @@ mod tests {
     #[test]
     fn shared_occurrences_keep_one_card_and_the_newest_exact_date_until_the_last_withdrawal() -> Result<()> {
         use crate::study::{GamePuzzleStudyEffect, Next};
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
         let directory = tempfile::tempdir()?;
         let mut db = crate::Database::init(&directory.path().join("shared-game.sqlite3"))?;
@@ -1524,7 +1528,44 @@ mod tests {
         }
         assert!(prepare_study(&tx, &crate::daily_store::game_puzzle_start(&today)?, &today)?);
         assert_eq!(study_binding(&tx, exercise.key())?.unwrap().card, card);
+        publish(&tx, "unbound", 7, None, PuzzleTheme::Unclassified, movement, MATE_FEN,
+            exercise.branches().to_vec(), false)?;
         tx.commit()?;
+
+        let withdraw = |db: &mut Connection, game: &str, enrolled: bool| -> Result<()> {
+            let tx = db.transaction()?;
+            tx.flush_prepared_statement_cache();
+            let deleting = AtomicBool::new(false);
+            tx.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Select => {
+                    deleting.store(false, Relaxed);
+                    Authorization::Allow
+                }
+                AuthAction::Delete { table_name: "game_puzzle_collection" } => {
+                    deleting.store(true, Relaxed);
+                    Authorization::Allow
+                }
+                AuthAction::Read { table_name: "game_puzzle_collection", .. } if !deleting.load(Relaxed) =>
+                    Authorization::Deny,
+                AuthAction::Read { table_name, .. } | AuthAction::Insert { table_name }
+                | AuthAction::Update { table_name, .. } | AuthAction::Delete { table_name }
+                    if !enrolled && matches!(table_name, "attempts" | "learning" | "cards" | "lichess_cards"
+                        | "prepared_queue" | "queue_pending" | "queue_issued" | "daily_clock" | "daily_day") =>
+                    Authorization::Deny,
+                _ => Authorization::Allow,
+            }));
+            assert!(has_occurrence(&tx, game, 7).is_err());
+            withdraw_material(&tx, game, 7)?;
+            let writes = tx.total_changes();
+            withdraw_material(&tx, game, 7)?;
+            assert_eq!(tx.total_changes(), writes, "A repeated withdrawal has no effects");
+            tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+            tx.commit()?;
+            Ok(())
+        };
+        withdraw(&mut db, "unbound", false)?;
+        assert!(!has_occurrence(&db, "unbound", 7)?);
+
         let finish = |db: &mut Connection, id, played| -> Result<_> {
             let play = start(db, Start {
                 dataset: dataset.clone(), puzzle: exercise.key().into(), revision: exercise.version().into(),
@@ -1546,9 +1587,7 @@ mod tests {
             )?)
         };
         assert_eq!(projection(&db)?, (today.clone(), true, 1));
-        let tx = db.transaction()?;
-        withdraw_material(&tx, "earlier", 7)?;
-        tx.commit()?;
+        withdraw(&mut db, "earlier", true)?;
         assert_eq!(projection(&db)?, (today.clone(), true, 1));
         assert!(matches!(finish(&mut db, 3, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
 
@@ -1560,9 +1599,7 @@ mod tests {
         assert_eq!(db.query_row(
             "SELECT count(*) FROM queue_issued WHERE card_id=?1 AND immediate=1", [&card], |row| row.get::<_, i64>(0),
         )?, 1);
-        let tx = db.transaction()?;
-        withdraw_material(&tx, "later", 7)?;
-        tx.commit()?;
+        withdraw(&mut db, "later", true)?;
         assert_eq!(projection(&db)?, (today, false, 0));
         assert_eq!(db.query_row(
             "SELECT count(*) FROM queue_issued WHERE card_id=?1 AND immediate=1", [&card], |row| row.get::<_, i64>(0),
