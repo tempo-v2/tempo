@@ -547,14 +547,14 @@ mod tests {
         tx.execute(
             "WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<62)
              INSERT INTO lichess_versions(puzzle,version,fen,moves)
-             SELECT printf('retained-%03d',i),version,fen,moves FROM seq
+             SELECT printf('game-puzzle:retained-%03d',i),version,fen,moves FROM seq
                     CROSS JOIN lichess_versions WHERE puzzle=?1",
             [exercise.key()],
         )?;
         tx.execute(
             "WITH RECURSIVE seq(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM seq WHERE i<62)
              INSERT INTO game_puzzle_collection(game,ply,puzzle,version,played_day,found,motif,mate)
-             SELECT printf('game-%03d',i),0,printf('retained-%03d',i),'1',
+             SELECT printf('game-%03d',i),0,printf('game-puzzle:retained-%03d',i),'1',
                     CASE WHEN i=0 THEN '' WHEN i<30 THEN '2022-01-01' ELSE '2023-01-01' END,
                     i<31, 'Archived presentation label',1 FROM seq",
             [],

@@ -451,7 +451,7 @@ fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -
     if std::env::var_os("TEMPO_TEST_ANALYSIS").is_some()
         && std::env::var_os("TEMPO_TEST_STOCKFISH").is_some()
     {
-        fixtures.push((false, "Kf2", "6k1/8/4pn2/2pb4/4PN2/8/8/3R2K1 w - - 0 1", "e4d5", 3));
+        fixtures.push((false, "Kf2", "6k1/p6p/4pn2/3b4/4PN2/8/8/3R2K1 w - - 0 1", "e4d5", 5));
         fixtures.push((false, "Kf1", "6k1/8/4p3/3r4/5N2/8/8/6K1 w - - 0 1", "f4d5", 0));
     }
     let mut game_ids = Vec::new();
@@ -519,12 +519,14 @@ fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -
             continue;
         }
         let card = chess::id(&["game-puzzle-v1", &game, "0"]);
-        let (puzzle, version, saved_found): (String, String, bool) = db.query_row(
-            "SELECT c.puzzle,c.version,c.found FROM game_puzzle_collection c
+        let (puzzle, version, saved_found, theme, piece): (String, String, bool, String, String) = db.query_row(
+            "SELECT c.puzzle,c.version,c.found,c.verified_motif,c.first_piece FROM game_puzzle_collection c
              JOIN lichess_cards s USING(puzzle,version) WHERE c.game=?1 AND c.ply=0 AND s.card=?2",
-            params![game, card], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            params![game, card], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         assert_eq!(saved_found, found);
+        assert_eq!(theme, "Winning exchange");
+        assert_eq!(piece, if best == "d1d5" { "rook" } else { "pawn" });
         let exercise = full_line_store::game_exercise(&db, &puzzle, &version)?.context("shared exercise")?;
         let route = &exercise.route().moves;
         let saved: String = db.query_row(
