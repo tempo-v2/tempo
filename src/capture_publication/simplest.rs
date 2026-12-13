@@ -1159,7 +1159,6 @@ pub(crate) fn apply(
         }
         Prepared::SharedReview { review, gain, may_enroll, motif } => {
             let eligible = !game_mates::has_accepted_mate(tx, &work.game, work.ply)?
-                && !game_puzzles::has_mate_occurrence(tx, &work.game, work.ply)?
                 && !game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?;
             if eligible && found.revision > games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)? {
                 save_review(tx, &found, review)?;
@@ -1920,6 +1919,7 @@ mod tests {
 
     #[test]
     fn near_best_safe_capture_remains_visible_without_a_unique_study_answer() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let dir = tempfile::tempdir()?;
         let mut db = db::Database::init(&dir.path().join("safe-capture.sqlite3"))?;
         let tx = db.transaction()?;
@@ -1946,7 +1946,14 @@ mod tests {
             params![id, frame.len(), serde_json::to_string(&frame)?])?;
         let work = occurrence(&tx, id)?.context("Current material work")?.work;
         let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], Instant::now() + Duration::from_secs(5))?;
+        tx.flush_prepared_statement_cache();
+        tx.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "game_puzzle_collection", .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert!(game_puzzles::has_mate_occurrence(&tx, game, 0).is_err());
         assert_eq!(apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?, "kept");
+        tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         assert_eq!(tx.query_row("SELECT movement FROM missed_game_tactics WHERE game_id=?1",
             [game], |row| row.get::<_, String>(0))?, clean);
         assert!(!catalog::active_game_material(&tx, game, 0)?);

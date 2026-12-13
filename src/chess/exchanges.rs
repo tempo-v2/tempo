@@ -96,7 +96,7 @@ impl Search {
             return Err(Result::Unresolved);
         }
         replies.sort_unstable_by_key(|&reply| uci(reply));
-        let mut best = (!checked).then(stop);
+        let mut best = (!checked && replies.len() < count).then(stop);
         let learner_turn = board.turn() == self.learner;
         for reply in replies {
             let mut next = board.clone();
@@ -201,6 +201,17 @@ mod tests {
         assert_eq!(
             evaluate(&checked, parse_move(&checked, "d1d5")?, &mut budget()),
             Result::Unresolved
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_forced_recapture_cannot_be_declined_out_of_check() -> anyhow::Result<()> {
+        let board = position("b6k/1np2B2/P1P3K1/8/8/8/8/8 w - - 0 1")?;
+        let root = parse_move(&board, "a6b7")?;
+        assert_eq!(
+            evaluate(&board, root, &mut budget()),
+            Result::Settled { gain: 5, moves: ["a6b7", "a8b7", "c6b7"].map(str::to_owned).to_vec() }
         );
         Ok(())
     }

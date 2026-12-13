@@ -176,6 +176,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::exchange::tests::supplied_continuation_can_refute_a_gain_after_two_plies
     check_boundary capture_publication::exchange::tests::complete_later_evidence_grades_recaptures_and_quiet_ties_stop_at_the_previous_decision
     check_boundary chess::exchanges::tests::legal_exchange_orders_and_control_positions
+    check_boundary chess::exchanges::tests::a_forced_recapture_cannot_be_declined_out_of_check
     check_boundary chess::exchanges::tests::incomplete_search_cannot_confirm_a_capture
     check_boundary chess::exchanges::tests::special_capture_deltas_and_check_evasions
     check_boundary game_tactic_integration::imported_line_motifs_publish_and_issue_through_real_workers
