@@ -1321,8 +1321,7 @@ fn finish_shared(
 ) -> Result<&'static str> {
     use crate::{full_line::PublishedExercise, game_tactic_publication::{QualifiedGameTactic, publish_qualified_game_tactic}};
     let Work { game, ply, fen, .. } = &found.work;
-    let accepted_mate = game_mates::has_accepted_mate(tx, game, *ply)?
-        || game_puzzles::has_mate_occurrence(tx, game, *ply)?;
+    let accepted_mate = game_mates::has_accepted_mate(tx, game, *ply)?;
     let withdraw = !accepted_mate
         && (new_mate || game_mates::has_material_mate(tx, game, *ply, fen, &found.played)?);
     if withdraw && found.collection && catalog::active_game_material(tx, game, *ply)? {
@@ -1824,6 +1823,73 @@ mod tests {
         ] {
             assert_eq!(db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0))?, expected, "{table}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn current_mate_precedence_commits_without_practice_membership_lookup() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("mate-review.sqlite3"))?;
+        let tx = db.transaction()?;
+        let game = "mate-review";
+        let fen = "4k3/8/3K4/2Q5/8/8/8/8 w - - 0 1";
+        let board = chess::position(fen)?;
+        let played = "d6c6";
+        let prior = vec!["d6e6".into()];
+        games::test_puzzle_game(&tx, game, None)?;
+        games::missed_tactics::publish(
+            &tx, games::missed_tactics::Finding {
+                game, ply: 0, played, motif: "Earlier material", continuation: &prior,
+            }, games::missed_tactics::Verdict::Material { revision: 1, scores: None },
+        )?;
+        game_puzzles::publish(&tx, game, 0, None, "Earlier material", played, fen, vec![
+            crate::full_line::Branch { moves: prior, endings: vec![], checkmate_finish: false },
+        ], false)?;
+        let legal = chess::legal(&board);
+        record(&tx, 2, game, &SimpleFinding {
+            exchange: None, ply: 0, position: chess::position_id(&board), fen: fen.into(),
+            played: played.into(), legal: legal.clone(), captures: vec![], forks: vec![], lines: vec![],
+        }, false)?;
+        let id = tx.last_insert_rowid();
+        let frame: Vec<_> = legal.into_iter().map(|movement| Root {
+            score: if movement == "c5f5" { Score::Mate { winner: Side::White, moves: 2 } }
+                else { Score::Centipawns { white: 0 } },
+            first_move: movement,
+        }).collect();
+        tx.execute("UPDATE simple_game_tactic_work SET cursor=?2,scores=?3,engine='fixture' WHERE id=?1",
+            params![id, frame.len(), serde_json::to_string(&frame)?])?;
+        let work = occurrence(&tx, id)?.context("Current material work")?.work;
+        let prepared = prepare(&tx, &work, &Evidence::Terminal, &[], Instant::now() + Duration::from_secs(5))?;
+        assert!(matches!(prepared, Prepared::Shared(None, true)));
+        tx.flush_prepared_statement_cache();
+        let withdrawal = AtomicBool::new(false);
+        tx.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+            AuthAction::Select => {
+                withdrawal.store(false, Relaxed);
+                Authorization::Allow
+            }
+            AuthAction::Delete { table_name: "game_puzzle_collection" } => {
+                withdrawal.store(true, Relaxed);
+                Authorization::Allow
+            }
+            AuthAction::Read { table_name: "game_puzzle_collection", .. } if !withdrawal.load(Relaxed) =>
+                Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert!(game_puzzles::has_mate_occurrence(&tx, game, 0).is_err());
+        assert_eq!(apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?, "kept");
+        assert!(game_mates::has_material_mate(&tx, game, 0, fen, played)?);
+        assert_eq!(tx.query_row("SELECT count(*) FROM missed_game_tactics WHERE game_id=?1",
+            [game], |row| row.get::<_, i64>(0))?, 0);
+        let before = tx.total_changes();
+        assert_eq!(apply(&tx, &work, &prepared, PublicationPermit::Probe, 0)?, "kept");
+        assert_eq!(tx.total_changes(), before);
+        tx.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert!(!game_puzzles::has_occurrence(&tx, game, 0)?);
+        tx.commit()?;
         Ok(())
     }
 
