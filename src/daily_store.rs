@@ -2976,8 +2976,24 @@ fn prepare_test_tactic_lanes(db: &mut Connection, now: i64) -> Result<(Day, Cloc
 
 #[cfg(test)]
 pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
-    prepare_required_test_day(db, now)?;
-    game_openings::prepare_test(db, now)
+    if Database::version(db)? == crate::db::SCHEMA {
+        prepare_required_test_day(db, now)?;
+        return game_openings::prepare_test(db, now);
+    }
+
+    // The test fixture creates work with today's planner, then exercises an
+    // actual older database layout. Both fields are neutral for predecessor
+    // work. Remove them before the fixture runs the stopped migration.
+    db.execute_batch(
+        "ALTER TABLE prepared_queue ADD COLUMN game_recency_exempt INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE queue_pending ADD COLUMN immediate INTEGER NOT NULL DEFAULT 0;",
+    )?;
+    let result = prepare_required_test_day(db, now).and_then(|_| game_openings::prepare_test(db, now));
+    db.execute_batch(
+        "ALTER TABLE prepared_queue DROP COLUMN game_recency_exempt;
+         ALTER TABLE queue_pending DROP COLUMN immediate;",
+    )?;
+    result
 }
 
 #[cfg(test)]
