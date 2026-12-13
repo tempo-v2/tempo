@@ -182,38 +182,36 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
   }
 
   useEffect(() => visibleRead(async signal => {
-    const first = [scope, dataset, "move"];
-    const page = { first, last: [...first, []] };
     let issue;
+    let recoveringMoves = true;
     try {
+      const first = [scope, dataset, "move"];
       const complete = await recoverPuzzleActions(scope, {
-        dataset, page, signal,
+        dataset, page: { first, last: [...first, []] }, signal,
         onFailure: error => { issue ??= error; },
       });
       if (signal.aborted) return;
       if (issue) throw issue;
       if (!complete) {
         setMoveRecovery(value => value + 1);
+        return;
       }
-    } catch (error) {
-      if (!signal.aborted) setStartState({ issue: error.message, recoverMoves: true });
-    }
-  }), [dataset, moveRecovery]);
-
-  useEffect(() => visibleRead(async signal => {
-    try {
-      const first = [scope, dataset, "start"];
-      const pending = await nextPuzzleCommand(scope, undefined, dataset, undefined, { first, last: [...first, []] });
+      recoveringMoves = false;
+      const startPrefix = [scope, dataset, "start"];
+      const pending = await nextPuzzleCommand(scope, undefined, dataset, undefined,
+        { first: startPrefix, last: [...startPrefix, []] });
       signal.throwIfAborted();
       if (pending) return await start(pending.command.entry, pending.command);
       const saved = JSON.parse(sessionStorage.getItem(storageKey));
       if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") await loadPlay(saved.play, saved.entry, signal);
     } catch (error) {
-      if (!signal.aborted) setStartState({ issue: error.message, recover: true });
+      if (signal.aborted) return;
+      if (error.code === "stale_dataset") onDatasetChanged();
+      else setStartState({ issue: error.message, recoverMoves: recoveringMoves, recover: !recoveringMoves });
     } finally {
       if (!signal.aborted) setRecovering(false);
     }
-  }), [dataset]);
+  }), [dataset, moveRecovery]);
 
   const [nextEntry, setNextEntry] = useState(false);
   useEffect(() => {
