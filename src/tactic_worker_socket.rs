@@ -395,7 +395,11 @@ fn dispatch(
             db.progress_handler(100, Some(move || Instant::now() >= deadline));
             let snapshot = db.unchecked_transaction()?;
             if matches!(request, Request::NextShared) {
-                capture_publication::worker_shared_offer(&snapshot, now)
+                capture_publication::worker_shared_offer(
+                    &snapshot,
+                    now,
+                    crate::game_pipeline::collection_admission(&snapshot),
+                )
             } else {
                 capture_publication::worker_retained_offer(&snapshot, now)
             }

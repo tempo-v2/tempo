@@ -1,0 +1,307 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { commandAttempt, readViewWithRetry, visibleRead } from "./api.js";
+import { decodePuzzle, deliverPuzzleCommand, PuzzleBoard, recoverPuzzleActions } from "./puzzle_play.jsx";
+import { nextPuzzleCommand, savePuzzleCommand } from "./puzzle-journal.js";
+
+const scope = "game-puzzles";
+const base = "tactics/game-puzzles";
+const archiveURL = base + "/archive";
+const filters = [["all", "All"], ["found", "Found"], ["missed", "Missed"]];
+const phases = {
+  scanning: "Scanning your game archive…",
+  qualifying: "Verifying tactics from your games…",
+  pausing: "Pausing after the current game…",
+  paused: "Archive qualification paused",
+  complete: "Archive qualification complete",
+  failed: "Archive qualification needs a retry",
+};
+
+function decodePage(value, dataset) {
+  if (value?.dataset !== dataset || !Array.isArray(value.rows) || value.rows.length > 25 ||
+      !(value.next === null || typeof value.next === "string") || value.rows.some(row =>
+        typeof row.puzzle !== "string" || typeof row.revision !== "string" ||
+        typeof row.game !== "string" || !Number.isSafeInteger(row.ply) || row.ply < 0 ||
+        typeof row.found !== "boolean" || typeof row.motif !== "string" || typeof row.played_day !== "string")) {
+    throw new Error("Could not read the game puzzle list.");
+  }
+  return value;
+}
+
+export function GamePuzzleCollection(props) {
+  const [dataset, setDataset] = useState(null);
+  const [issue, setIssue] = useState(null);
+  const [reload, setReload] = useState(0);
+  const refreshDataset = useCallback(() => {
+    setDataset(null);
+    setIssue(null);
+    setReload(value => value + 1);
+  }, []);
+  useEffect(() => visibleRead(async signal => {
+    try {
+      const context = await readViewWithRetry("context", signal);
+      if (typeof context?.dataset !== "string" || !context.dataset) throw new Error("Could not identify the Tempo dataset.");
+      if (!signal.aborted) setDataset(context.dataset);
+    } catch (error) {
+      if (!signal.aborted) setIssue(error.message);
+    }
+  }), [reload]);
+  if (issue) return <p role="alert">{issue} <button onClick={refreshDataset}>Retry</button></p>;
+  if (!dataset) return <p role="status">Loading game puzzles…</p>;
+  return <Collection key={dataset} {...props} dataset={dataset} onDatasetChanged={refreshDataset} />;
+}
+
+function ArchiveStatus({ dataset, onDatasetChanged }) {
+  const [status, setStatus] = useState(null);
+  const [issue, setIssue] = useState(null);
+  const [pending, setPending] = useState(null);
+  const [accepted, setAccepted] = useState(null);
+  const [refresh, setRefresh] = useState(0);
+  const inFlight = useRef(false);
+  useEffect(() => visibleRead(async signal => {
+    try {
+      const reply = await readViewWithRetry(archiveURL + "?" + new URLSearchParams({ dataset }), signal);
+      if (!Object.hasOwn(phases, reply?.phase) || !Number.isSafeInteger(reply.revision)) throw new Error("Invalid archive status.");
+      if (!signal.aborted) setStatus(current => current?.revision > reply.revision ? current : reply);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.code === "stale_dataset") onDatasetChanged();
+      else setStatus(null);
+    }
+  }, 5000), [dataset, onDatasetChanged, refresh]);
+
+  async function control(intent) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPending(intent);
+    setIssue(null);
+    try {
+      const reply = await commandAttempt(archiveURL, intent);
+      if (reply?.revision !== intent.revision + 1 || reply.paused !== intent.paused) {
+        throw new Error("Could not confirm the archive command.");
+      }
+      setAccepted({ revision: reply.revision, retryRecent: intent.retry_recent, paused: reply.paused });
+      setPending(null);
+      setRefresh(value => value + 1);
+    } catch (error) {
+      if (error.code === "stale_dataset") onDatasetChanged();
+      else if (error.code === "answer_conflict") {
+        setPending(null);
+        setIssue("Archive status changed. Try again after it refreshes.");
+        setRefresh(value => value + 1);
+      } else setIssue(error.message);
+    } finally {
+      inFlight.current = false;
+    }
+  }
+
+  const current = status && status.revision >= (accepted?.revision ?? 0) ? status : null;
+  const active = current?.phase === "scanning" || current?.phase === "qualifying";
+  const paused = ["paused", "pausing"].includes(current?.phase);
+  const action = active ? "Pause archive qualification" :
+    paused ? "Resume archive qualification" :
+    current?.phase === "failed" ? "Retry archive qualification" : null;
+  const confirmation = accepted?.retryRecent ? "Recent game qualification retry accepted" :
+    accepted?.paused ? "Archive pause accepted" : "Archive resume accepted";
+  return <div className="controls">
+    {!current && accepted && <span role="status">{confirmation}</span>}
+    <span role="status">{current ? phases[current.phase] : "Archive status unavailable"}</span>
+    {action && !pending && <button onClick={() => control({ dataset, revision: current.revision, paused: active })}>{action}</button>}
+    {current?.recent_failed && !pending && <button onClick={() => control({
+      dataset, revision: current.revision, retry_recent: true, paused,
+    })}>Retry recent game qualification</button>}
+    {pending && !issue && <span role="status">Confirming archive command…</span>}
+    {issue && <span role="alert">{issue} {pending && <button onClick={() => control(pending)}>Retry</button>}</span>}
+  </div>;
+}
+
+function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }) {
+  const [filter, setFilter] = useState("all");
+  const [pages, setPages] = useState([null]);
+  const [snapshot, setSnapshot] = useState(null);
+  const [listRetry, setListRetry] = useState(0);
+  const [play, setPlay] = useState(null);
+  const [startState, setStartState] = useState(null);
+  const [recovering, setRecovering] = useState(true);
+  const [moveRecovery, setMoveRecovery] = useState(0);
+  const running = useRef(false);
+  const viewIdentity = JSON.stringify([dataset, filter, pages.at(-1)]);
+  const visible = snapshot?.identity === viewIdentity ? snapshot : null;
+  const storageKey = "tempo.game-puzzle-play." + dataset;
+
+  function remember(view, entry) {
+    try { sessionStorage.setItem(storageKey, JSON.stringify({ play: view.play, entry })); } catch { /* Journal remains authoritative. */ }
+    setPlay({ view, entry });
+  }
+
+  function leave() {
+    try { sessionStorage.removeItem(storageKey); } catch { /* Storage may be unavailable. */ }
+    setPlay(null);
+    setMoveRecovery(value => value + 1);
+  }
+
+  useEffect(() => {
+    if (play) return;
+    return visibleRead(async signal => {
+      try {
+        const params = new URLSearchParams({ dataset });
+        if (filter !== "all") params.set("filter", filter);
+        if (pages.at(-1)) params.set("after", pages.at(-1));
+        const page = decodePage(await readViewWithRetry(base + "?" + params, signal), dataset);
+        if (!signal.aborted) setSnapshot({ identity: viewIdentity, page });
+      } catch (error) {
+        if (signal.aborted) return;
+        if (error.code === "stale_dataset") onDatasetChanged();
+        else setSnapshot(prior => prior?.identity === viewIdentity && prior?.page
+          ? { ...prior, error: error.message } : { identity: viewIdentity, error: error.message });
+      }
+    }, pages.length === 1 ? 5000 : undefined);
+  }, [viewIdentity, listRetry, Boolean(play)]);
+
+  async function loadPlay(id, entry, signal) {
+    const addressed = { dataset, play: id };
+    const read = async () => decodePuzzle(await readViewWithRetry("tactics/plays/" + id, signal), scope, addressed);
+    let view = await read();
+    const item = await nextPuzzleCommand(scope, undefined, dataset, { play: id });
+    signal?.throwIfAborted();
+    if (item) {
+      await deliverPuzzleCommand(scope, item.command);
+      view = await read();
+    }
+    if (!signal?.aborted && view.puzzle === entry.puzzle) remember(view, entry);
+  }
+
+  async function start(entry, prior) {
+    if (running.current) return;
+    running.current = true;
+    const command = prior ?? {
+      kind: "start", entry, intent: { dataset, puzzle: entry.puzzle, revision: entry.revision,
+        practice: true, request: crypto.randomUUID() },
+    };
+    setStartState({ pending: true });
+    try {
+      const saved = await savePuzzleCommand(scope, command);
+      const view = await deliverPuzzleCommand(scope, saved, accepted => remember(accepted, entry));
+      if (!view) {
+        setStartState({ issue: "This puzzle changed. Choose it again from the refreshed list." });
+        setListRetry(value => value + 1);
+      } else {
+        setStartState(null);
+      }
+    } catch (error) {
+      if (error.code === "stale_dataset") onDatasetChanged();
+      else setStartState({ issue: error.message, command, entry });
+    } finally {
+      running.current = false;
+    }
+  }
+
+  useEffect(() => visibleRead(async signal => {
+    let issue;
+    let recoveringMoves = true;
+    try {
+      const first = [scope, dataset, "move"];
+      const complete = await recoverPuzzleActions(scope, {
+        dataset, page: { first, last: [...first, []] }, signal,
+        onFailure: error => { issue ??= error; },
+      });
+      if (signal.aborted) return;
+      if (issue) throw issue;
+      if (!complete) {
+        setMoveRecovery(value => value + 1);
+        return;
+      }
+      recoveringMoves = false;
+      const startPrefix = [scope, dataset, "start"];
+      const pending = await nextPuzzleCommand(scope, undefined, dataset, undefined,
+        { first: startPrefix, last: [...startPrefix, []] });
+      signal.throwIfAborted();
+      if (pending) return await start(pending.command.entry, pending.command);
+      const saved = JSON.parse(sessionStorage.getItem(storageKey));
+      if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") await loadPlay(saved.play, saved.entry, signal);
+    } catch (error) {
+      if (signal.aborted) return;
+      if (error.code === "stale_dataset") onDatasetChanged();
+      else setStartState({ issue: error.message, recoverMoves: recoveringMoves, recover: !recoveringMoves });
+    } finally {
+      if (!signal.aborted) setRecovering(false);
+    }
+  }), [dataset, moveRecovery]);
+
+  const [nextEntry, setNextEntry] = useState(false);
+  useEffect(() => {
+    if (!nextEntry || !visible?.page) return;
+    setNextEntry(false);
+    if (visible.page.rows.length) void start(visible.page.rows[0]);
+  }, [nextEntry, visible]);
+
+  if (play) {
+    const { view, entry } = play;
+    const rows = visible?.page?.rows ?? [];
+    const index = rows.findIndex(item => item.puzzle === entry.puzzle);
+    const following = index >= 0 && rows[index + 1];
+    const nextPage = index >= 0 && visible?.page?.next;
+    return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds}
+      onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
+      holdContinuation={overlayOpen} heading={<>
+        <button onClick={leave}>Back to game puzzles</button>
+        <h2>Game puzzle</h2>
+      </>}
+      continuation={<>
+        <p>{entry.motif} · {entry.found ? "Found in game" : "Missed in game"}</p>
+        <button onClick={() => openGame(entry.game, entry.ply, dataset)}>View source game</button>
+        {(following || nextPage) && <button disabled={startState?.pending || Boolean(startState?.command)} onClick={() => {
+          if (following) void start(following);
+          else {
+            leave();
+            setPages(prior => [...prior, nextPage]);
+            setNextEntry(true);
+          }
+        }}>Next puzzle</button>}
+        {startState?.issue && <span role="alert">{startState.issue} {startState.command &&
+          <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}</span>}
+      </>} />;
+  }
+
+  return <section aria-label="Game puzzle collection">
+    <ArchiveStatus dataset={dataset} onDatasetChanged={onDatasetChanged} />
+    <div className="controls" aria-label="Filter game puzzles">
+      {filters.map(([value, label]) => <button key={value} aria-pressed={filter === value} onClick={() => {
+        setNextEntry(false);
+        setFilter(value);
+        setPages([null]);
+      }}>{label}</button>)}
+    </div>
+    {startState?.pending && <p role="status">Opening puzzle…</p>}
+    {startState?.issue && <p role="alert">{startState.issue} {startState.command &&
+      <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}
+      {startState.recover && <button onClick={onDatasetChanged}>Retry recovery</button>}
+      {startState.recoverMoves && <button onClick={() => {
+        setStartState(null);
+        setMoveRecovery(value => value + 1);
+      }}>Retry saved moves</button>}
+    </p>}
+    {!visible && <p role="status">Loading game puzzles…</p>}
+    {visible?.error && <p role="alert">{visible.error} <button onClick={() => setListRetry(value => value + 1)}>Retry</button></p>}
+    {visible?.page && <>
+      {visible.page.rows.length === 0 && <p>No playable game puzzles match this filter yet.</p>}
+      <ul className="items">
+        {visible.page.rows.map(entry => <li key={entry.puzzle}>
+          <button disabled={recovering || startState?.pending || Boolean(startState?.command)} onClick={() => start(entry)}>
+            {entry.played_day || "Undated game"} · Move {Math.floor(entry.ply / 2) + 1} · {entry.found ? "Found" : "Missed"}
+          </button>
+        </li>)}
+      </ul>
+      {(pages.length > 1 || visible.page.next) && <div className="controls">
+        <button disabled={pages.length === 1} onClick={() => {
+          setNextEntry(false);
+          setPages(prior => prior.slice(0, -1));
+        }}>Previous page</button>
+        <span>Page {pages.length}</span>
+        <button disabled={!visible.page.next} onClick={() => {
+          setNextEntry(false);
+          setPages(prior => [...prior, visible.page.next]);
+        }}>Next page</button>
+      </div>}
+    </>}
+  </section>;
+}

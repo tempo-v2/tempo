@@ -238,8 +238,19 @@ pub(crate) fn worker_retained_offer(db: &Connection, now: i64) -> Result<Value> 
     Ok(reply)
 }
 
-pub(crate) fn worker_shared_offer(db: &Connection, now: i64) -> Result<Value> {
-    simplest::offer(db, now)
+/// The collection owner grants admission only for archived collection work.
+#[derive(Clone, Copy)]
+pub(crate) enum CollectionAdmission {
+    RecentOnly,
+    RecentAndArchive,
+}
+
+pub(crate) fn worker_shared_offer(
+    db: &Connection,
+    now: i64,
+    collection: CollectionAdmission,
+) -> Result<Value> {
+    simplest::offer(db, now, collection)
 }
 
 fn next_candidate(db: &Connection, now: i64) -> Result<Option<Candidate>> {
@@ -3089,7 +3100,7 @@ mod tests {
         assert!(error.is::<Unavailable>() || error.downcast_ref::<rusqlite::Error>().is_some_and(|sqlite| {
             sqlite.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
         }));
-        assert_eq!(Database::version(&db)?, 95);
+        assert_eq!(Database::version(&db)?, crate::db::SCHEMA);
         Ok(())
     }
 
@@ -3139,7 +3150,7 @@ mod tests {
         Database::migrate_games(&path)?;
         Database::migrate_games(&path)?;
         let mut db = Database::init(&path)?;
-        assert_eq!(Database::version(&db)?, 95);
+        assert_eq!(Database::version(&db)?, crate::db::SCHEMA);
         assert!(catalog::retired_game_tactic(&db, &unsafe_card)?);
         assert!(!catalog::retired_game_tactic(&db, &safe_card)?);
         assert_eq!(db.query_row("SELECT card FROM game_material_mate_withdrawals", [], |row| {

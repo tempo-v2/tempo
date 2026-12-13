@@ -25,6 +25,8 @@ pub fn start(db: &mut Connection, input: Start) -> Result<FullLineView> {
                 .all(|b| b.is_ascii_hexdigit() || b == b'-'),
         "Invalid play request"
     );
+    ensure!(input.puzzle.len() == 5 && input.puzzle.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+        crate::study::Conflict::PackChanged);
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     full_line_store::check_dataset(&tx, &input.dataset)?;
     if let Some(view) = full_line_store::replay_start(

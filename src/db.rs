@@ -28,7 +28,9 @@ pub(crate) const OPENING_CORRECTION_SCHEMA: i32 = 91;
 pub(crate) const SIMPLE_GAME_TACTICS_SCHEMA: i32 = 92;
 const QUEUE_REBUILD_SCHEMA: i32 = 93;
 const MISSED_MATE_REVIEW_SCHEMA: i32 = 94;
-pub(crate) const SCHEMA: i32 = 95;
+const GAME_MATERIAL_MATE_SCHEMA: i32 = 95;
+pub(crate) const GAME_PUZZLE_COLLECTION_SCHEMA: i32 = 96;
+pub(crate) const SCHEMA: i32 = GAME_PUZZLE_COLLECTION_SCHEMA;
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
     card TEXT PRIMARY KEY REFERENCES tactics(id)
 ) STRICT, WITHOUT ROWID;";
@@ -191,19 +193,40 @@ impl Database {
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
             ensure!(
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
-                        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')
-                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
-                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )?,
+                Self::current_game_layout(&db)?,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this earlier candidate database"
             );
             return Ok(db);
         }
         Self::create(path, SCHEMA)
+    }
+
+    fn current_game_layout(db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
+                        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_puzzle_collection')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    /// Restore the collection-free predecessor layout in a disposable migration fixture.
+    #[cfg(test)]
+    pub(crate) fn remove_game_puzzle_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "DROP TABLE game_puzzle_launches;
+             DROP TABLE game_puzzle_reuse_pending;
+             DROP TABLE game_puzzle_archive;
+             DROP TABLE game_puzzle_collection;
+             DROP INDEX simple_collection_archive_pending;
+             DROP INDEX simple_tactic_study_unpaused_archive;
+             DROP INDEX tactic_personal_listed;
+             ALTER TABLE simple_game_tactic_work DROP COLUMN collection_detector_revision;",
+        )?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -609,12 +632,22 @@ impl Database {
         if version >= MISSED_MATE_REVIEW_SCHEMA {
             db.execute_batch(include_str!("missed_mate_review.sql"))?;
         }
-        if version >= SCHEMA {
+        if version >= GAME_MATERIAL_MATE_SCHEMA {
             db.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
+        }
+        if version >= GAME_PUZZLE_COLLECTION_SCHEMA {
+            db.execute_batch(include_str!("game_puzzle_collection.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
+    }
+
+    pub(crate) fn with_read_snapshot<T>(
+        db: &Connection, read: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let snapshot = db.unchecked_transaction()?;
+        read(&snapshot)
     }
 
     pub(crate) fn version(db: &Connection) -> Result<i32> {
@@ -626,13 +659,23 @@ impl Database {
         let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
         if version == SCHEMA {
+            ensure!(Self::current_game_layout(&db)?, "earlier candidate layout is unsupported");
             return Ok(());
         }
-        Self::migrate_through_missed_mate_review(path)?;
+        if version < GAME_MATERIAL_MATE_SCHEMA {
+            Self::migrate_through_missed_mate_review(path)?;
+        }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        ensure!(Self::version(&tx)? == MISSED_MATE_REVIEW_SCHEMA, "Game migration is incomplete");
-        tx.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
-        crate::capture_publication::retire_unsafe_material(&tx)?;
+        match Self::version(&tx)? {
+            MISSED_MATE_REVIEW_SCHEMA => {
+                tx.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
+                crate::capture_publication::retire_unsafe_material(&tx)?;
+            }
+            GAME_MATERIAL_MATE_SCHEMA => {}
+            _ => anyhow::bail!("Game migration is incomplete"),
+        }
+        tx.execute_batch(include_str!("game_puzzle_collection.sql"))?;
+        ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         Ok(())

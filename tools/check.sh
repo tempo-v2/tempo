@@ -68,6 +68,22 @@ case "${1:-develop}" in
     check_boundary jobs::tests::migrated_mate_recovery_restores_review_only_and_resumes
     check_boundary jobs::tests::migrated_mate_recovery_rejects_illegal_archived_move_at_checkpoint
     check_boundary jobs::tests::tactic_scan_status_follows_only_current_tactic_lanes
+    check_boundary db::interactive::queries::tests::mounted_archive_control_commits_and_replays_when_qualification_status_is_denied
+    check_boundary job_store::puzzle_archive::tests::migration_preserves_jobs_and_pause_survives_restart_without_reseeding
+    check_boundary jobs::tests::collection_mate_seal_and_apply_need_no_material_audit_or_study
+    check_boundary jobs::tests::collection_scan_worker_advances_mates_when_material_reuse_is_denied
+    check_boundary jobs::tests::ordinary_mate_checkpoint_commits_when_collection_is_unavailable
+    check_boundary job_store::puzzle_archive::tests::paused_collection_does_not_consume_user_job_capacity
+    check_boundary job_store::puzzle_archive::tests::recent_lane_retry_preserves_the_saved_cursor_and_archive_pause
+    check_boundary job_store::puzzle_archive::tests::paused_preseal_turn_drains_and_failed_collection_seal_releases_the_ordinary_slot
+    check_boundary job_store::puzzle_archive::tests::failed_unattached_complete_proposal_is_reclaimed_before_ordinary_admission
+    check_boundary job_store::puzzle_archive::tests::unavailable_collection_control_does_not_block_ordinary_claims
+    check_boundary job_store::puzzle_archive::tests::unavailable_collection_control_still_drains_the_holder_before_ordinary_detector_admission
+    check_boundary catalog::tests::personal_tactics_page_skips_both_retired_and_game_rows
+    check_boundary capture_publication::simplest::tests::collection_permissions_do_not_read_runner_control_or_gate_ordinary_work
+    check_boundary capture_publication::simplest::tests::collection_intake_honors_the_mate_verdict_and_owner_operations
+    check_boundary capture_publication::simplest::tests::collection_qualifies_found_and_missed_with_exact_score_resume
+    check_boundary game_puzzles::tests::mounted_practice_is_blind_replayable_and_independent_of_archive_and_study
     check_boundary jobs::tests::retained_archive_cursor_and_completion_yield_to_the_foreground_writer
     check_boundary daily_store::tests::game_offer_worker_publishes_under_its_own_sql_capability
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation

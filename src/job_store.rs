@@ -1,3 +1,5 @@
+mod puzzle_archive;
+pub(crate) use puzzle_archive::*;
 use crate::{game_payload_store, providers::Provider, scanner::{Detector, TACTIC_DETECTORS}};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -307,7 +309,7 @@ pub(crate) fn scan_detector(operation: &str) -> Option<(Detector, bool)> {
         "compare_new" => Some((Detector::Repertoire, false)),
         "mate_backfill" => Some((Detector::Mate, true)),
         "mate_audit" => Some((Detector::Mate, false)),
-        _ => TACTIC_DETECTORS.iter().find_map(|item| {
+        _ => puzzle_archive::collection_detector(operation).or_else(|| TACTIC_DETECTORS.iter().find_map(|item| {
             if operation == item.operation(false) {
                 Some((item.detector, false))
             } else if operation == item.operation(true) {
@@ -315,7 +317,7 @@ pub(crate) fn scan_detector(operation: &str) -> Option<(Detector, bool)> {
             } else {
                 None
             }
-        }),
+        })),
     }
 }
 
@@ -442,7 +444,8 @@ pub fn views(db: &Connection) -> Result<Vec<JobView>> {
             ) UNION SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_active_user
                 WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
-                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery' AND status IN ('queued','running')
+                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
+                   AND archive_scan_child=0 AND status IN ('queued','running')
                 LIMIT 4
             )
          )
@@ -472,7 +475,8 @@ fn user_job_capacity_available(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM jobs INDEXED BY jobs_active_user
          WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
-                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery' AND status IN ('queued','running')
+                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
+                   AND archive_scan_child=0 AND status IN ('queued','running')
          LIMIT 1 OFFSET 3)",
         [],
         |r| r.get::<_, bool>(0).map(|full| !full),
@@ -494,7 +498,8 @@ fn active_user_job(
         .query_row(
             "SELECT id FROM jobs INDEXED BY jobs_active_user
              WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
-                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery' AND status IN ('queued','running')
+                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
+                   AND archive_scan_child=0 AND status IN ('queued','running')
                AND provider=?1 AND operation=?2 AND username=?3
              ORDER BY status,id LIMIT 1",
             params![provider, operation, username],
@@ -721,12 +726,22 @@ pub struct FailedTurn {
 }
 
 fn settle_failed_detector_output(tx: &Transaction<'_>, job: i64) -> Result<()> {
-    let detector: Option<String> = tx.query_row(
-        "SELECT tactic_detector FROM jobs WHERE id=?1 AND status='failed'",
-        [job], |row| row.get::<_, Option<String>>(0),
-    ).optional()?.flatten();
-    if let Some(detector) = detector {
-        game_payload_store::park_complete_detector_output(tx, job, &detector)?;
+    let failed: Option<(String, Option<String>)> = tx.query_row(
+        "SELECT operation,tactic_detector FROM jobs WHERE id=?1 AND status='failed'",
+        [job], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if let Some((operation, detector)) = failed {
+        if collection_op(&operation) {
+            // Preserve the last completed game and previously committed facts.
+            // Repeatable collection proofs can regenerate the unfinished game.
+            tx.execute(
+                "UPDATE jobs SET game_payload_id=NULL,detector_game=NULL,window_offset=0 WHERE id=?1",
+                [job],
+            )?;
+            game_payload_store::retire_detector_proposal(tx, job)?;
+        } else if let Some(detector) = detector {
+            game_payload_store::park_complete_detector_output(tx, job, &detector)?;
+        }
     }
     finish_reclaimed_output(tx, job)
 }
@@ -735,6 +750,7 @@ fn next_deferred_detector(
     db: &Connection,
     allow_mate_maintenance: bool,
     allow_archive_scan: bool,
+    collection_paused: bool,
 ) -> Result<Option<(i64, i64)>> {
     if !game_payload_store::output_available(db, "detector")? {
         return Ok(None);
@@ -748,9 +764,10 @@ fn next_deferred_detector(
             "SELECT ready_order,id FROM jobs INDEXED BY jobs_deferred_detector_order
              WHERE tactic_detector=?1 AND status='queued' AND deferred_intake='detector'
                AND (?2 OR operation NOT IN ('mate_audit','mate_backfill'))
+               AND (NOT ?4 OR operation NOT IN ('collection_mate_all','collection_material_all'))
                AND (?3 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation IN ('mate_audit','mate_backfill'))))
              ORDER BY ready_order,id LIMIT 1",
-            params![detector.key, allow_mate_maintenance, allow_archive_scan],
+            params![detector.key, allow_mate_maintenance, allow_archive_scan, collection_paused],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         ).optional()?;
         if let Some(lane) = lane
@@ -795,17 +812,25 @@ pub(crate) fn claim(
     if let Some(failed) = failed {
         fail_turn(&tx, failed)?;
     }
+    // Losing control closes new archive turns. The admitted holder still drains.
+    let collection_paused = puzzle_archive_paused(&tx).unwrap_or(true);
+    let draining = if collection_paused && allow_archive_scan {
+        draining_collection_job(&tx)?
+    } else {
+        None
+    };
     let ready = tx.query_row(
         "SELECT ready_order,id FROM jobs INDEXED BY jobs_ready_order
          WHERE status='queued' AND deferred_intake IS NULL
+           AND (NOT ?3 OR operation NOT IN ('collection_mate_all','collection_material_all') OR id IS ?4)
            AND (?1 OR operation NOT IN ('mate_audit','mate_backfill'))
            AND (?2 OR NOT (provider='archive' AND (archive_scan_child=1 OR operation IN ('scan','mate_audit','mate_backfill','compare_game','mate_review_recovery'))))
          ORDER BY ready_order,id LIMIT 1",
-        params![allow_mate_maintenance, allow_archive_scan],
+        params![allow_mate_maintenance, allow_archive_scan, collection_paused, draining],
         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
     ).optional()?;
     let mut candidate = ready.map(|key| (key, None));
-    if let Some(key) = next_deferred_detector(&tx, allow_mate_maintenance, allow_archive_scan)?
+    if let Some(key) = next_deferred_detector(&tx, allow_mate_maintenance, allow_archive_scan, collection_paused)?
         && candidate.is_none_or(|(head, _)| key < head)
     {
         candidate = Some((key, Some("detector")));
@@ -1255,6 +1280,15 @@ pub(crate) struct DetectorCheckpoint<'a> {
     pub archive: bool,
 }
 
+/// The runner owns whether this checkpoint accepts ordinary findings or
+/// collection-only publication.
+pub(crate) fn collection_scan_scope(db: &Connection, job: i64) -> Result<Option<bool>> {
+    Ok(db.query_row("SELECT operation FROM jobs WHERE id=?1", [job], |row| {
+        let operation = row.get_ref(0)?.as_str()?;
+        Ok(collection_op(operation).then(|| collection_archive_op(operation)))
+    })?)
+}
+
 pub(crate) fn advance_detector_window(
     tx: &Transaction<'_>,
     batch: &DetectorCheckpoint<'_>,
@@ -1270,7 +1304,9 @@ pub(crate) fn advance_detector_window(
              WHERE id=?1 AND detector_game IS ?2 AND game_payload_id IS ?3
                AND window_offset=?4 AND detector_version=?5 AND status='running'
                AND (operation=?8 OR (?8='mate_all' AND operation='mate_backfill')
-                                 OR (?8='mate_new' AND operation='mate_audit'))",
+                                 OR (?8='mate_new' AND operation='mate_audit')
+                                 OR (?8='mate_all' AND operation IN ('collection_mate_all','collection_mate_live'))
+                                 OR (?8='simple_tactics_all' AND operation IN ('collection_material_all','collection_material_live')))",
             params![
                 batch.job,
                 sealed_game,

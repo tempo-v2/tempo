@@ -310,3 +310,6 @@ command!(retry_job, (i64, jobs::Admission), Value, |db,
     job_store::retry(db, id)?;
     Ok(json!({"id":id}))
 });
+
+command!(game_puzzle_start, crate::game_puzzles::Start, crate::study::FullLineView, crate::game_puzzles::start);
+command!(game_puzzle_archive, job_store::PuzzleArchiveControl, job_store::PuzzleArchiveReceipt, job_store::puzzle_archive_control);

@@ -14,9 +14,10 @@ import { nextPuzzleCommand, preparePuzzleCommandImport, resolvePuzzleCommand, sa
 
 const endpoint = {
   tactics: "tactics/plays/move",
+  "game-puzzles": "tactics/plays/move",
   study: "study/puzzle-move",
 };
-const terminalErrors = ["stale_attempt", "answer_conflict", "illegal_move", "pack_changed"];
+const terminalErrors = ["stale_attempt", "answer_conflict", "illegal_move", "pack_changed", "puzzle_changed"];
 
 const pieceNames = { p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen" };
 
@@ -35,9 +36,9 @@ export function decodePuzzle(value, scope, intent, issuedFen) {
   const failed = "The puzzle reply was incomplete. Retry.";
   if (!value || !Number.isSafeInteger(value.play) || value.play < 1 ||
       !Number.isSafeInteger(value.step) || value.step < 0 ||
-      (value.payoff !== undefined && (value.payoff !== true || value.result === null || scope !== "study")) ||
+      (value.payoff !== undefined && (value.payoff !== true || value.result === null || scope === "tactics")) ||
       typeof value.puzzle !== "string" || typeof value.dataset !== "string" ||
-      !(scope === "study" ? value.mode === "study" : ["first", "practice"].includes(value.mode)) ||
+      !(scope === "study" ? value.mode === "study" : scope === "game-puzzles" ? value.mode === "practice" : ["first", "practice"].includes(value.mode)) ||
       !["white", "black"].includes(value.color) || typeof value.fen !== "string" ||
       !Array.isArray(value.legal) || !value.legal.every(isMove) ||
       !(value.step === 0 ? value.last_move === null : isMove(value.last_move)) ||
@@ -102,7 +103,8 @@ function matchesMoveReply(value, { step, played }, afterFen, issuedFen) {
 export async function deliverPuzzleCommand(scope, command, onAccepted, onStaleDataset) {
   let reply = null;
   try {
-    const url = command.kind === "start" ? "tactics/plays" : endpoint[scope];
+    const start = scope === "game-puzzles" ? "tactics/game-puzzles/start" : "tactics/plays";
+    const url = command.kind === "start" ? start : endpoint[scope];
     const body = await commandAttempt(url, command.intent);
     reply = decodePuzzle(body, scope, command.intent, command.issuedFen);
   } catch (error) {
@@ -167,7 +169,7 @@ export async function recoverPuzzleActions(scope, {
     return false;
   }
   if (start && !signal.aborted) {
-    const entry = await savedPuzzleStart(start);
+    const entry = await savedPuzzleStart(start, scope);
     let settled = predecessorReadable;
     if (entry) {
       if (!signal.aborted) settled = await deliverSaved(entry);

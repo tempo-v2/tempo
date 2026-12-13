@@ -32,14 +32,14 @@ async function pending(mode, operation) {
 function commandKey(scope, command) {
   const intent = command?.intent;
   if (typeof intent?.dataset === "string" && intent.dataset) {
-    if (["study", "tactics"].includes(scope) && command.kind === "move" &&
+    if (["study", "tactics", "game-puzzles"].includes(scope) && command.kind === "move" &&
         Number.isSafeInteger(intent.play) && intent.play > 0 &&
         Number.isSafeInteger(intent.step) && intent.step >= 0 &&
         (command.issuedFen === undefined || typeof command.issuedFen === "string" && command.issuedFen) &&
         (intent.played === null || isMove(intent.played))) {
       return [scope, intent.dataset, "move", intent.play, intent.step, intent.played ?? "reveal"];
     }
-    if (scope === "tactics" && command.kind === "start" &&
+    if (["tactics", "game-puzzles"].includes(scope) && command.kind === "start" &&
         typeof intent.request === "string" && /^[a-f0-9-]{36}$/i.test(intent.request) &&
         typeof intent.puzzle === "string" && intent.puzzle &&
         typeof intent.revision === "string" && intent.revision && typeof intent.practice === "boolean") {
@@ -100,11 +100,11 @@ export async function nextPuzzleCommand(scope, after, dataset, decision, { first
   return command ? { command, key: commandKey(scope, command) } : null;
 }
 
-export async function savedPuzzleStart({ dataset, request, revision }) {
-  const key = ["tactics", dataset, "start", request];
+export async function savedPuzzleStart({ dataset, request, revision }, scope = "tactics") {
+  const key = [scope, dataset, "start", request];
   const command = await pending("readonly", store => store.get(key));
   if (command === undefined) return null;
-  if (indexedDB.cmp(key, commandKey("tactics", command)) !== 0 || command.intent.revision !== revision) {
+  if (indexedDB.cmp(key, commandKey(scope, command)) !== 0 || command.intent.revision !== revision) {
     throw new Error("The saved puzzle start does not match this request. Retry.");
   }
   return { command, key };
