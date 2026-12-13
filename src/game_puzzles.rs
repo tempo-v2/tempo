@@ -1991,6 +1991,7 @@ mod tests {
     #[test]
     fn exhausted_intake_recovers_a_live_alias_when_the_new_canonical_version_is_unlisted() -> Result<()> {
         use crate::study::{GamePuzzleStudyEffect, Next};
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("alias-rebind.sqlite3");
@@ -2044,8 +2045,18 @@ mod tests {
         assert_eq!(pending(&db)?, 1);
 
         let mut worker = crate::Database::open(&path)?;
-        worker.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read { table_name: "game_puzzle_collection", .. } => Authorization::Deny,
+        let deleting = AtomicBool::new(false);
+        worker.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+            AuthAction::Select => {
+                deleting.store(false, Relaxed);
+                Authorization::Allow
+            }
+            AuthAction::Delete { table_name: "game_puzzle_collection" } => {
+                deleting.store(true, Relaxed);
+                Authorization::Allow
+            }
+            AuthAction::Read { table_name: "game_puzzle_collection", .. } if !deleting.load(Relaxed) =>
+                Authorization::Deny,
             _ => Authorization::Allow,
         }));
         let tx = worker.transaction()?;
@@ -2056,7 +2067,18 @@ mod tests {
         assert!(exact_study_publication(&db, revised.key(), revised.version())?.is_none());
 
         let tx = worker.transaction()?;
-        assert!(prepare_study(&tx, &first, &day)?, "The rebind must run after the seed and intake are exhausted");
+        assert!(has_occurrence(&tx, "later", 7).is_err());
+        withdraw_material(&tx, "later", 7)?;
+        let writes = tx.total_changes();
+        withdraw_material(&tx, "later", 7)?;
+        assert_eq!(tx.total_changes(), writes, "A repeated withdrawal has no effects");
+        tx.commit()?;
+        assert!(exact_study_publication(&db, canonical.key(), canonical.version())?.is_none());
+        assert!(exact_study_publication(&db, alias.key(), alias.version())?.is_some());
+        assert_eq!(pending(&db)?, 0);
+
+        let tx = worker.transaction()?;
+        assert!(prepare_study(&tx, &first, &day)?, "The canonical withdrawal must preserve the pending exact alias rebind");
         assert!(!prepare_study(&tx, &first, &day)?, "The exact rebind is consumed once");
         tx.commit()?;
         let recovered = study_binding(&db, alias.key())?.expect("The live alias must reenter Study automatically");
