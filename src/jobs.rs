@@ -1792,8 +1792,12 @@ mod tests {
         let tx = db.transaction()?;
         recovery.apply(&tx, resumed.id)?;
         tx.commit()?;
-        // Re-migrate the same schema from the earlier candidate's layout.
-        db.execute_batch("DROP TABLE mate_review_recovery_pending")?;
+        // Recreate the earlier schema-94 candidate that had staged the job.
+        db.execute_batch(
+            "DROP TABLE game_material_mate_withdrawals;
+             DROP TABLE mate_review_recovery_pending;
+             PRAGMA user_version=94;",
+        )?;
         Database::migrate_games(&path)?;
         assert_eq!(rows(&db, jobs_sql)?.len(), before_jobs.len() + 1);
         assert!(rows(&db, "SELECT * FROM mate_review_recovery_pending")?.is_empty());
