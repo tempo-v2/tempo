@@ -95,6 +95,7 @@ case "${1:-develop}" in
     check_boundary game_puzzles::tests::independent_legacy_revisions_fence_game_study_and_recover_current_publication
     check_boundary game_puzzles::tests::game_study_exhausted_cursor_does_not_scan_the_recent_archive
     check_boundary game_puzzles::tests::retired_or_superseded_game_publications_do_not_accept_stale_study_work
+    check_boundary game_puzzles::tests::shared_occurrences_keep_one_card_and_the_newest_exact_date_until_the_last_withdrawal
     check_boundary capture_publication::simplest::tests::current_mate_precedence_commits_without_practice_membership_lookup
     check_boundary capture_publication::simplest::tests::retained_collection_mate_withdrawal_uses_queue_pacing
     check_boundary games::missed_tactics::tests::retained_review_rewording_preserves_accepted_scores

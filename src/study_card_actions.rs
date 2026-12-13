@@ -1036,7 +1036,10 @@ mod tests {
             source: Some(("bury", 7, first)),
         })?)?;
         full_line_store::bind_existing_card(&tx, &legacy, &card)?;
-        game_puzzles::publish(&tx, "bury", 7, Some(day.parse()?), "Mate", first, fen, vec![branch(0)], false)?;
+        game_puzzles::publish(
+            &tx, "bury", 7, Some(day.parse()?), chess::PuzzleTheme::Unclassified,
+            first, fen, vec![branch(0)], false,
+        )?;
         let (puzzle, version): (String, String) = tx.query_row(
             "SELECT puzzle,version FROM game_puzzle_collection WHERE (game,ply)=('bury',7)",
             [], |row| Ok((row.get(0)?, row.get(1)?)),

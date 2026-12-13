@@ -1447,6 +1447,86 @@ mod tests {
     }
 
     #[test]
+    fn shared_occurrences_keep_one_card_and_the_newest_exact_date_until_the_last_withdrawal() -> Result<()> {
+        use crate::study::{GamePuzzleStudyEffect, Next};
+
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&directory.path().join("shared-game.sqlite3"))?;
+        let dataset = crate::db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        let today = crate::learning::day_at(now)?;
+        let newest = today.parse::<chrono::NaiveDate>()?;
+        let oldest = newest.pred_opt().unwrap();
+        let movement = "f7e8";
+        let route = Route { fen: MATE_FEN.into(), moves: vec![movement.into()] };
+        let exercise = PublishedExercise::from_source("exercise", "shared", "1".into(), route)?
+            .with_branches(vec![Branch { moves: vec![movement.into()], endings: vec![], checkmate_finish: true }])?;
+        let tx = db.transaction()?;
+        let card = crate::catalog::apply_tactic(&tx, &crate::catalog::prepare_tactic(crate::catalog::TacticInput {
+            name: "Shared game lesson", route: exercise.route(), answers: &exercise.route().moves,
+            source: Some(("earlier", 7, movement)),
+        })?)?;
+        full_line_store::bind_existing_card(&tx, &exercise, &card)?;
+        for (game, day) in [("earlier", oldest), ("later", newest)] {
+            link_exercise(&tx, game, 7, Some(day), "Shared game lesson", Some(PuzzleTheme::MateInOne), movement, &exercise, false)?;
+        }
+        assert!(prepare_study(&tx, &crate::daily_store::game_puzzle_start(&today)?, &today)?);
+        assert_eq!(study_binding(&tx, exercise.key())?.unwrap().card, card);
+        tx.commit()?;
+        let finish = |db: &mut Connection, id, played| -> Result<_> {
+            let play = start(db, Start {
+                dataset: dataset.clone(), puzzle: exercise.key().into(), revision: exercise.version().into(),
+                request: format!("00000000-0000-0000-0000-{id:012}"), practice: true,
+            })?;
+            Ok(crate::review::move_full_line_at(db, crate::full_line::Move {
+                dataset: dataset.clone(), play: play.play, step: 0, played,
+            }, crate::review::FullLineSurface::Tactics { first_card: crate::lichess_play::first_card }, now)?
+                .view.result.unwrap().game_study.unwrap())
+        };
+        assert!(matches!(finish(&mut db, 1, Some(movement.into()))?, GamePuzzleStudyEffect::Scheduled));
+        assert!(matches!(finish(&mut db, 2, None)?, GamePuzzleStudyEffect::ReviewQueued));
+        let projection = |db: &Connection| -> Result<(String, bool, i64)> {
+            Ok(db.query_row(
+                "SELECT p.game_played_day,p.game_recency_exempt,
+                    (SELECT count(*) FROM queue_pending WHERE card_id=p.card_id AND immediate=1)
+                 FROM prepared_queue p WHERE p.card_id=?1",
+                [&card], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        };
+        assert_eq!(projection(&db)?, (today.clone(), true, 1));
+        let tx = db.transaction()?;
+        withdraw_material(&tx, "earlier", 7)?;
+        tx.commit()?;
+        assert_eq!(projection(&db)?, (today.clone(), true, 1));
+        assert!(matches!(finish(&mut db, 3, Some(movement.into()))?, GamePuzzleStudyEffect::AlreadyCounted));
+
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+        let active = crate::review::next_at(&mut db, Next { dataset: Some(dataset.clone()), after: None }, now)?.unwrap();
+        assert_eq!(crate::study_store::test_attempt_card(&db, active.attempt)?, card);
+        let play = full_line_store::for_review(&db, active.attempt)?.unwrap();
+        assert_eq!(db.query_row(
+            "SELECT count(*) FROM queue_issued WHERE card_id=?1 AND immediate=1", [&card], |row| row.get::<_, i64>(0),
+        )?, 1);
+        let tx = db.transaction()?;
+        withdraw_material(&tx, "later", 7)?;
+        tx.commit()?;
+        assert_eq!(projection(&db)?, (today, false, 0));
+        assert_eq!(db.query_row(
+            "SELECT count(*) FROM queue_issued WHERE card_id=?1 AND immediate=1", [&card], |row| row.get::<_, i64>(0),
+        )?, 0);
+        let snapshot = crate::db::learning_snapshot(&db, &card)?;
+        let settled = crate::review::move_full_line_at(&mut db, crate::full_line::Move {
+            dataset, play, step: 0, played: Some(movement.into()),
+        }, crate::review::FullLineSurface::Study, now)?;
+        assert!(settled.view.result.is_some());
+        // The reused card remains independently available after collection withdrawal.
+        assert_ne!(crate::db::learning_snapshot(&db, &card)?, snapshot);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_tactics_grade", [], |row| row.get::<_, i64>(0))?, 1);
+        Ok(())
+    }
+
+    #[test]
     fn game_intake_offers_recent_puzzles_after_regular_work_and_captures() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut db = crate::Database::init(&directory.path().join("intake.sqlite3"))?;
