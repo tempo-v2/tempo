@@ -91,7 +91,7 @@ fn finish_root_scores(db: &mut Connection, game: &str) -> Result<Work> {
     )?;
     tx.commit()?;
     loop {
-        let next = offer(db, 0)?;
+        let next = offer(db, 0, CollectionAdmission::RecentAndArchive)?;
         let work: Work = serde_json::from_value(next["work"].clone())?;
         let Some(movement) = next["root"].as_str() else {
             return Ok(work);
@@ -169,7 +169,7 @@ fn retained_mate_receipt_fences_review_and_catalog_in_both_orders() -> Result<()
             assert_eq!(review_rows(&mut db)?[0]["movement"], CAPTURE, "{order:?}");
         }
 
-        let next = offer(&db, 0)?;
+        let next = offer(&db, 0, CollectionAdmission::RecentAndArchive)?;
         let lesson: Work = serde_json::from_value(next["work"].clone())?;
         let prepared_lesson = prepare(&db, &lesson, &Evidence::Terminal, &[], test_deadline())?;
         if order == AcceptanceOrder::BeforeLessonCommit {

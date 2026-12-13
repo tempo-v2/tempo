@@ -238,8 +238,19 @@ pub(crate) fn worker_retained_offer(db: &Connection, now: i64) -> Result<Value> 
     Ok(reply)
 }
 
-pub(crate) fn worker_shared_offer(db: &Connection, now: i64) -> Result<Value> {
-    simplest::offer(db, now)
+/// The collection owner grants admission only for archived collection work.
+#[derive(Clone, Copy)]
+pub(crate) enum CollectionAdmission {
+    RecentOnly,
+    RecentAndArchive,
+}
+
+pub(crate) fn worker_shared_offer(
+    db: &Connection,
+    now: i64,
+    collection: CollectionAdmission,
+) -> Result<Value> {
+    simplest::offer(db, now, collection)
 }
 
 fn next_candidate(db: &Connection, now: i64) -> Result<Option<Candidate>> {

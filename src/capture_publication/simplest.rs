@@ -1,5 +1,5 @@
 //! One scored material verdict per versioned game occurrence.
-use super::{PublicationPermit, StaleWork, Unavailable};
+use super::{CollectionAdmission, PublicationPermit, StaleWork, Unavailable};
 use crate::{
     catalog,
     chess::{self, forks, line_tactics},
@@ -87,10 +87,16 @@ pub(crate) fn record_collection(tx: &Transaction<'_>, detector_revision: i64, ga
 
 /// Each turn reads at most four exact shared score receipts. Ordinary review
 /// commits independently, including when this intake or its writer is unavailable.
-pub(crate) fn advance_collection_reuse(tx: &Transaction<'_>, now: i64) -> Result<()> {
-    let paused = crate::job_store::puzzle_archive_paused(tx)?;
-    for archive in [false, true] {
-        if archive && paused { break; }
+pub(crate) fn advance_collection_reuse(
+    tx: &Transaction<'_>,
+    now: i64,
+    collection: CollectionAdmission,
+) -> Result<()> {
+    let origins: &[bool] = match collection {
+        CollectionAdmission::RecentOnly => &[false],
+        CollectionAdmission::RecentAndArchive => &[false, true],
+    };
+    for &archive in origins {
         let mut query = tx.prepare(
             "SELECT p.work,w.review_saved FROM game_puzzle_reuse_pending p
              CROSS JOIN simple_game_tactic_work w ON w.id=p.work
@@ -250,7 +256,11 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
         .transpose()
 }
 
-pub(super) fn offer(db: &Connection, now: i64) -> Result<Value> {
+pub(super) fn offer(
+    db: &Connection,
+    now: i64,
+    collection: CollectionAdmission,
+) -> Result<Value> {
     if db::Database::version(db)? < db::SIMPLE_GAME_TACTICS_SCHEMA {
         return Ok(json!({"status":"ok", "work":null}));
     }
@@ -259,7 +269,7 @@ pub(super) fn offer(db: &Connection, now: i64) -> Result<Value> {
         [],
         |row| row.get(0),
     )?;
-    let id = next_id(db, now, reviewed_first)?;
+    let id = next_id(db, now, reviewed_first, collection)?;
     let Some(found) = id.map(|id| occurrence(db, id)).transpose()?.flatten() else {
         return Ok(json!({"status":"ok", "work":null}));
     };
@@ -273,7 +283,14 @@ pub(super) fn offer(db: &Connection, now: i64) -> Result<Value> {
     Ok(json!({"status":"ok", "work":found.work, "evidence":{"status":"terminal"}}))
 }
 
-fn next_id(db: &Connection, now: i64, reviewed_first: bool) -> Result<Option<i64>> {
+fn next_id(
+    db: &Connection,
+    now: i64,
+    reviewed_first: bool,
+    collection: CollectionAdmission,
+) -> Result<Option<i64>> {
+    let exclude_collection_archive = matches!(collection, CollectionAdmission::RecentOnly)
+        && db::Database::version(db)? >= db::GAME_PUZZLE_COLLECTION_SCHEMA;
     for reviewed in [reviewed_first, !reviewed_first] {
         let (fresh_turns, deferred_archive) = db.query_row(
             "SELECT fresh_turns,deferred_archive FROM simple_tactic_scheduling WHERE review_saved=?1",
@@ -297,8 +314,7 @@ fn next_id(db: &Connection, now: i64, reviewed_first: bool) -> Result<Option<i64
         };
         for archive in [archive_first, !archive_first] {
             for sql in queries {
-                let archive_unavailable = reviewed && archive
-                    && crate::job_store::puzzle_archive_paused(db).unwrap_or(true);
+                let archive_unavailable = reviewed && archive && exclude_collection_archive;
                 let head = if archive_unavailable {
                     db.query_row(
                         "SELECT id FROM simple_game_tactic_work INDEXED BY simple_tactic_study_unpaused_archive
@@ -1163,6 +1179,80 @@ mod tests {
     }
 
     #[test]
+    fn collection_permissions_do_not_read_runner_control_or_gate_ordinary_work() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("collection-admission.sqlite3");
+        let mut db = db::Database::init(&path)?;
+        let fen = "4k3/8/8/n7/8/8/8/R3K3 w - - 0 1";
+        let board = chess::position(fen)?;
+        let finding = SimpleFinding {
+            ply: 0,
+            position: chess::position_id(&board),
+            fen: fen.into(),
+            played: "e1e2".into(),
+            legal: chess::legal(&board),
+            captures: vec!["a1a5".into()],
+            forks: vec![],
+            lines: vec![],
+        };
+        let tx = db.transaction()?;
+        for game in ["collection", "ordinary", "recent-reuse", "archive-reuse"] {
+            games::test_puzzle_game(&tx, game, None)?;
+        }
+        record_collection(&tx, 1, "collection", &finding, true)?;
+        record(&tx, 1, "ordinary", &finding, true)?;
+        tx.execute("UPDATE simple_game_tactic_work SET review_saved=1 WHERE game_id='ordinary'", [])?;
+        for (game, archive) in [("recent-reuse", false), ("archive-reuse", true)] {
+            record(&tx, 1, game, &finding, archive)?;
+            record_collection(&tx, 1, game, &finding, archive)?;
+        }
+        tx.execute("UPDATE simple_tactic_phase SET reviewed_first=1", [])?;
+        tx.execute("UPDATE simple_tactic_scheduling SET fresh_turns=?1 WHERE review_saved=1", [FRESH_TURNS])?;
+        tx.commit()?;
+
+        // Install the authorizer on a fresh connection so statement preparation
+        // detects every attempt to read the Runner's private archive control.
+        drop(db);
+        let mut db = db::Database::open(&path)?;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let denied = Arc::clone(&reads);
+        db.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "game_puzzle_archive", .. } => {
+                denied.fetch_add(1, Ordering::Relaxed);
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        let offered = |permission| -> Result<String> {
+            let reply = super::super::worker_shared_offer(&db, 0, permission)?;
+            let work: Work = serde_json::from_value(reply["work"].clone())?;
+            Ok(work.game)
+        };
+        assert_eq!(offered(CollectionAdmission::RecentOnly)?, "ordinary");
+        assert_eq!(offered(CollectionAdmission::RecentAndArchive)?, "collection");
+        let tx = db.transaction()?;
+        advance_collection_reuse(&tx, 1, CollectionAdmission::RecentOnly)?;
+        let retry_times = || -> Result<(i64, i64)> {
+            Ok(tx.query_row(
+                "SELECT max(CASE WHEN archive=0 THEN retry_at END),
+                        max(CASE WHEN archive=1 THEN retry_at END)
+                 FROM game_puzzle_reuse_pending",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        };
+        assert_eq!(retry_times()?, (61, 0));
+        advance_collection_reuse(&tx, 1, CollectionAdmission::RecentAndArchive)?;
+        assert_eq!(retry_times()?, (61, 61));
+        tx.commit()?;
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "Qualification read Runner archive control");
+        Ok(())
+    }
+
+    #[test]
     fn collection_qualifies_found_and_missed_with_exact_score_resume() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("material.sqlite3");
@@ -1183,7 +1273,7 @@ mod tests {
             tx.commit()?;
             let mut completed = false;
             for index in 0..=legal.len() {
-                let next = offer(&db, 0)?;
+                let next = offer(&db, 0, CollectionAdmission::RecentAndArchive)?;
                 let work: Work = serde_json::from_value(next["work"].clone())?;
                 let evidence = if let Some(root) = next["root"].as_str() {
                     Evidence::Evaluated {
@@ -1203,10 +1293,10 @@ mod tests {
                 tx.commit()?;
                 if index == 0 {
                     db.execute("UPDATE game_puzzle_archive SET paused=1", [])?;
-                    assert!(offer(&db, 0)?["work"].is_null());
+                    assert!(offer(&db, 0, CollectionAdmission::RecentOnly)?["work"].is_null());
                     drop(db);
                     db = db::Database::open(&path)?;
-                    assert!(offer(&db, 0)?["work"].is_null());
+                    assert!(offer(&db, 0, CollectionAdmission::RecentOnly)?["work"].is_null());
                     db.execute("UPDATE game_puzzle_archive SET paused=0", [])?;
                 }
             }
@@ -1265,7 +1355,7 @@ mod tests {
             Ok(())
         };
         let step = |db: &mut Connection, game| -> Result<Work> {
-            let offered = offer(db, 0)?;
+            let offered = offer(db, 0, CollectionAdmission::RecentAndArchive)?;
             let work: Work = serde_json::from_value(offered["work"].clone())?;
             assert_eq!(work.game, game);
             let root = offered["root"].as_str().context("Scored root offer")?;
@@ -1511,7 +1601,7 @@ mod tests {
         tx.commit()?;
         let mut replay = None;
         loop {
-            let next = offer(&writer, 0)?;
+            let next = offer(&writer, 0, CollectionAdmission::RecentAndArchive)?;
             let work: Work = serde_json::from_value(next["work"].clone())?;
             let evidence = if let Some(root) = next["root"].as_str() {
                 Evidence::Evaluated {
@@ -1563,7 +1653,7 @@ mod tests {
         let page = serde_json::to_value(page)?;
         assert_eq!(page["rows"][0]["motif"], "Pin");
         assert_eq!(page["rows"][0]["movement"], "b6c7");
-        let next = offer(&writer, 0)?;
+        let next = offer(&writer, 0, CollectionAdmission::RecentAndArchive)?;
         let work: Work = serde_json::from_value(next["work"].clone())?;
         let prepared = prepare(&writer, &work, &Evidence::Terminal, &[], deadline)?;
         assert!(matches!(prepared, Prepared::Finish(None)));

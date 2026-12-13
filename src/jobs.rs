@@ -167,7 +167,14 @@ pub fn worker(
             }
         }
         if next_collection_seed.is_some_and(|due| Instant::now() >= due) {
-            if let Err(error) = writer.archive_write(Instant::now() + CLAIM_WAIT, job_store::advance_puzzle_intake)
+            if let Err(error) = writer.archive_write(Instant::now() + CLAIM_WAIT, |tx| {
+                job_store::advance_puzzle_intake(tx)?;
+                crate::capture_publication::simplest::advance_collection_reuse(
+                    tx,
+                    Utc::now().timestamp(),
+                    crate::game_pipeline::collection_admission(tx),
+                )
+            })
                 && !turn_can_resume(&error)
             {
                 eprintln!("Could not admit puzzle qualification: {error:#}");

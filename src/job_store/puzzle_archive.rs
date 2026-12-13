@@ -106,10 +106,6 @@ pub(crate) fn advance_puzzle_intake(tx: &Transaction<'_>) -> Result<()> {
                 params![mate, material])?;
         }
     }
-    crate::capture_publication::simplest::advance_collection_reuse(
-        tx,
-        chrono::Utc::now().timestamp(),
-    )?;
     Ok(())
 }
 

@@ -460,6 +460,19 @@ pub(crate) fn feed_feedback_in(
     Ok(())
 }
 
+/// Resolve the Runner's archive permission at composition, preserving recent
+/// collection and ordinary work when optional archive control is unavailable.
+pub(crate) fn collection_admission(
+    db: &rusqlite::Connection,
+) -> crate::capture_publication::CollectionAdmission {
+    use crate::capture_publication::CollectionAdmission;
+    if crate::job_store::puzzle_archive_paused(db).unwrap_or(true) {
+        CollectionAdmission::RecentOnly
+    } else {
+        CollectionAdmission::RecentAndArchive
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::chess;
