@@ -11,10 +11,14 @@ export function Drill({ overlayOpen, playbackDelayMs, opening, onExit }) {
   const practiceColor = opening?.color ?? color;
   return practiceColor ? <Session color={practiceColor} opening={opening} stop={onExit ?? (() => choose(null))}
     overlayOpen={overlayOpen} playbackDelayMs={playbackDelayMs} />
-    : <section><h1>Drill</h1><div className="controls">
-      <button onClick={() => choose("white")}>White</button>
-      <button onClick={() => choose("black")}>Black</button>
-    </div></section>;
+    : <section className="drill-start">
+      <h1>Drill openings</h1>
+      <p>Recall learned moves without changing your review schedule. Choose a side to begin.</p>
+      <div className="controls">
+        <button onClick={() => choose("white")}>White</button>
+        <button onClick={() => choose("black")}>Black</button>
+      </div>
+    </section>;
 }
 
 const filterBodyLimit = 64 * 1024;

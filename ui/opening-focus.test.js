@@ -287,7 +287,11 @@ test("mounted Opening study settles the original start before starting a differe
       };
       async function chooseLine(name) {
         await click("Openings");
-        await click("Library");
+        const active = () => document.querySelector("#main-navigation [aria-current=page]")?.textContent;
+        assert.equal(active(), "Openings");
+        assert.equal(document.querySelectorAll(".app-header button[aria-haspopup=dialog]").length, 1);
+        await click("Repertoires");
+        assert.equal(document.querySelector('nav[aria-label="Openings"] [aria-pressed=true]').textContent, "Repertoires");
         const browse = "Browse moves in Italian (white)";
         await until(() => button(browse), "repertoire choices are available");
         await click(browse);
@@ -295,6 +299,7 @@ test("mounted Opening study settles the original start before starting a differe
         await until(() => button(study), "selected saved line is available");
         if (withdrawn) assert.equal(Boolean(button("Study line " + scenario.names[0])), false, "the old line was withdrawn");
         await click(study);
+        assert.equal(active(), "Openings", "choosing a line stays within Openings");
       }
       const module = { exports: {} };
       new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);

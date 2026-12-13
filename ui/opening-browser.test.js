@@ -1176,7 +1176,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
 
     async function openLibrary() {
       await click("Openings");
-      await click("Library");
+      await click("Repertoires");
     }
     await openLibrary();
     assert.deepEqual(repertoireReads.at(-1), { expected: "A", active: "A" });
@@ -1437,7 +1437,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(document.querySelector("h1").textContent, "Opening Patterns", "detached acceptance cannot navigate");
     assert.equal(session.get(parkedA), JSON.stringify(newerDraft), "a newer parked request for the same continuation survives");
 
-    await click("Library");
+    await click("Repertoires");
     await click("Create a line");
     await playA3();
     await submit("Save opening");
@@ -1753,7 +1753,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.deepEqual(deliveries.at(-1).route, deletedDestination.route);
     assert.equal(local.has(journalKey), false);
 
-    await click("Library");
+    await click("Repertoires");
     manualGame = true;
     session.set("tempo-opening-browser", JSON.stringify({ dataset: "A", game: caroMoves, gamePly: caroMoves.length,
       selected: { id: "saved", color: "white", example_line: "A repertoire" } }));
