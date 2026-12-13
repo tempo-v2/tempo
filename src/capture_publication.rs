@@ -3089,7 +3089,7 @@ mod tests {
         assert!(error.is::<Unavailable>() || error.downcast_ref::<rusqlite::Error>().is_some_and(|sqlite| {
             sqlite.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
         }));
-        assert_eq!(Database::version(&db)?, 95);
+        assert_eq!(Database::version(&db)?, crate::db::SCHEMA);
         Ok(())
     }
 
@@ -3139,7 +3139,7 @@ mod tests {
         Database::migrate_games(&path)?;
         Database::migrate_games(&path)?;
         let mut db = Database::init(&path)?;
-        assert_eq!(Database::version(&db)?, 95);
+        assert_eq!(Database::version(&db)?, crate::db::SCHEMA);
         assert!(catalog::retired_game_tactic(&db, &unsafe_card)?);
         assert!(!catalog::retired_game_tactic(&db, &safe_card)?);
         assert_eq!(db.query_row("SELECT card FROM game_material_mate_withdrawals", [], |row| {
