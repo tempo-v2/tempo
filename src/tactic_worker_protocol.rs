@@ -74,7 +74,7 @@ pub struct Work {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    Next,
+    NextRetained,
     NextShared,
     Status,
     GlyphStatus,

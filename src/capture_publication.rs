@@ -226,9 +226,9 @@ pub fn next(db: &Connection, now: i64) -> Result<Option<Work>> {
     Ok(next_candidate(db, now)?.map(|candidate| candidate.work))
 }
 
-pub(crate) fn worker_offer(db: &Connection, now: i64) -> Result<Value> {
+pub(crate) fn worker_retained_offer(db: &Connection, now: i64) -> Result<Value> {
     let Some(candidate) = next_candidate(db, now)? else {
-        return worker_shared_offer(db, now);
+        return Ok(json!({"status":"ok", "work":null}));
     };
     let evidence = answer_recheck::saved_evidence(db, &candidate)?;
     let mut reply = json!({"status":"ok", "work":candidate.work});
@@ -2030,7 +2030,7 @@ mod tests {
             }
         };
         let legacy: Work =
-            serde_json::from_value(request(wire::Request::Next).await?["work"].clone())?;
+            serde_json::from_value(request(wire::Request::NextRetained).await?["work"].clone())?;
         assert_eq!(legacy.game, "game");
         let evidence = serde_json::to_value(fixture_evidence(&legacy, B)?)?;
         let submit = || {
@@ -2062,8 +2062,17 @@ mod tests {
             } else {
                 offer["evidence"].clone()
             };
-            let reply = request(wire::Request::Submit {work, evidence, followups: vec![]}).await?;
+            let shared_submit = || request(wire::Request::Submit {
+                work: work.clone(), evidence: evidence.clone(), followups: vec![],
+            });
+            let reply = shared_submit().await?;
             assert_eq!(reply["status"], "ok", "{reply}");
+            if cursor == score_count {
+                let version = || reader.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0));
+                let before = version()?;
+                assert_eq!(shared_submit().await?, reply);
+                assert_eq!(version()?, before);
+            }
         }
         assert_eq!(submit().await?, deferred);
         let dataset = db::dataset(&reader)?;
@@ -2085,6 +2094,10 @@ mod tests {
         assert_eq!(accepted["status"], "ok", "{accepted}");
         let before = reader.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
         assert_eq!(submit().await?, accepted);
+        // Shared Study work is still available after the Games verdict, but it
+        // cannot leak through the retained discovery request.
+        assert!(request(wire::Request::NextRetained).await?["work"].is_null());
+        assert!(request(wire::Request::NextShared).await?["work"].is_object());
         assert_eq!(
             reader.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?,
             before
@@ -2597,7 +2610,7 @@ mod tests {
         assert_eq!(version(&reader)?, before);
 
         let current: Work =
-            serde_json::from_value(request(wire::Request::Next).await?["work"].clone())?;
+            serde_json::from_value(request(wire::Request::NextRetained).await?["work"].clone())?;
         assert_eq!(current.ply, unaccepted.ply);
         assert_ne!(current.token, unaccepted.token);
         let published = request(submit(current.clone())).await?;
@@ -2668,7 +2681,7 @@ mod tests {
                 }
             };
             let work: Work =
-                serde_json::from_value(request(wire::Request::Next).await?["work"].clone())?;
+                serde_json::from_value(request(wire::Request::NextRetained).await?["work"].clone())?;
             assert_eq!(work.ply, 0);
             let submit = |work: Work, best: &str| -> Result<wire::Request> {
                 Ok(wire::Request::Submit {
@@ -2701,13 +2714,13 @@ mod tests {
                 json!({"status":"ok"})
             );
             let successor: Work =
-                serde_json::from_value(request(wire::Request::Next).await?["work"].clone())?;
+                serde_json::from_value(request(wire::Request::NextRetained).await?["work"].clone())?;
             assert_eq!(successor.ply, 1);
             let publish = || submit(successor.clone(), B);
             let committed = after_queue_offer(|| request(publish().unwrap())).await?;
             assert_eq!(committed, json!({"status":"ok","outcome":"published"}));
             assert_eq!(request(publish()?).await?, committed);
-            assert!(request(wire::Request::Next).await?["work"].is_null());
+            assert!(request(wire::Request::NextRetained).await?["work"].is_null());
             assert_eq!(status(&reader)?["published"], 1);
         }
         Ok(())
@@ -3227,7 +3240,7 @@ mod tests {
                 | AuthAction::Delete { .. } => Authorization::Deny,
                 _ => Authorization::Allow,
             }));
-            let offer = worker_offer(&reader, 0)?;
+            let offer = worker_retained_offer(&reader, 0)?;
             Ok(serde_json::from_value(offer["work"].clone())?)
         };
         let capture = read_work()?;

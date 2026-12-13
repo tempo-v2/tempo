@@ -248,7 +248,7 @@ async fn imported_line_motifs_publish_and_issue_through_real_workers() -> Result
         let mut delivered = 0;
         let mut committed = 0;
         loop {
-            let next = deliver(&socket, &Request::Next).await?;
+            let next = deliver(&socket, &Request::NextShared).await?;
             ensure!(next["status"] == "ok", "Worker offer: {next}");
             let Some(work) = serde_json::from_value::<Option<Work>>(next["work"].clone())? else {
                 break;
@@ -422,7 +422,7 @@ async fn archive_rescan_keeps_issued_capture_feedback_and_settles_the_new_verdic
         let socket = wire::socket_path(&database);
         let mut submitted = 0;
         loop {
-            let next = deliver(&socket, &Request::Next).await?;
+            let next = deliver(&socket, &Request::NextShared).await?;
             let Some(work) = serde_json::from_value::<Option<Work>>(next["work"].clone())? else {
                 break;
             };
