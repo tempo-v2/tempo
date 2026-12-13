@@ -79,6 +79,7 @@ mod study_card_actions;
 mod study_disclosure;
 mod study_store;
 mod tactic_audit;
+mod tactic_depth_benchmark;
 mod tactic_capture;
 mod tactic_evidence;
 mod tactic_import;
@@ -2682,6 +2683,11 @@ async fn main() -> Result<()> {
             let mut database = Database::init(path)?;
             let report = lichess_catalog::import(&mut database, Path::new(artifact))?;
             println!("{}", serde_json::to_string(&report)?);
+            Ok(())
+        }
+        [command, db] if command == "export-game-tactic-depth-cohort" => {
+            let db = Database::read(Path::new(db))?;
+            println!("{}", tactic_depth_benchmark::cohort(&db)?);
             Ok(())
         }
         [command, db] if command == "audit-game-material" => {

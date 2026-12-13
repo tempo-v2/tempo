@@ -2513,6 +2513,18 @@ fn decode_retained_material((card, route, answers): RetainedMaterialRow) -> Resu
     })
 }
 
+/// Enumerate the active game-generated cohort for a stopped benchmark snapshot.
+pub(crate) fn benchmark_game_tactic_ids(db: &Connection) -> Result<Vec<String>> {
+    const MAX_CARDS: usize = 50_000;
+    let mut query = db.prepare(
+        "SELECT id FROM tactics WHERE game_id IS NOT NULL AND retired=0 ORDER BY id LIMIT ?1",
+    )?;
+    let ids = query.query_map([MAX_CARDS + 1], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(ids.len() <= MAX_CARDS, "Benchmark cohort exceeds the inventory bound");
+    Ok(ids)
+}
+
 /// One bounded Catalog row at a time for the stopped material safety migration.
 pub(crate) fn next_retained_game_material(
     db: &Connection,

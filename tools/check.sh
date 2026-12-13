@@ -10,6 +10,7 @@ case "${1:-develop}" in
     ;;
   typecheck) time cargo check --locked --workspace --tests ;;
   boundary)
+    python3 -B -m unittest discover -s tools -p test_game_tactic_depth_benchmark.py
     output=$(mktemp)
     trap 'rm -f "$output"' EXIT
     check_boundary() {
