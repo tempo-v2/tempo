@@ -628,7 +628,7 @@ impl Database {
     }
 
     pub(crate) fn with_read_snapshot<T>(
-        db: &Connection, read: impl FnOnce(&Connection) -> Result<T>,
+        db: &Connection, read: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
     ) -> Result<T> {
         let snapshot = db.unchecked_transaction()?;
         read(&snapshot)
