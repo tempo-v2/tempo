@@ -235,6 +235,82 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paused_preseal_turn_drains_and_failed_collection_seal_releases_the_ordinary_slot()
+    -> Result<()> {
+        use crate::game_payload_store::Kind;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("collection-output.sqlite3");
+        let mut db = crate::Database::init(&path)?;
+        let dataset = crate::db::dataset(&db)?;
+        let tx = db.transaction()?;
+        seed_puzzle_collection(&tx)?;
+        tx.commit()?;
+        let admitted = claim(&mut db, None, true, true)?.unwrap();
+        assert_eq!(admitted.operation, "collection_mate_all");
+        assert!(game_payload_store::output_held(&db, admitted.id)?);
+        assert_eq!(
+            puzzle_archive_control(
+                &mut db,
+                PuzzleArchiveControl {
+                    dataset,
+                    revision: 0,
+                    paused: true,
+                    retry_recent: false,
+                }
+            )?
+            .phase,
+            "pausing"
+        );
+        let tx = db.transaction()?;
+        yield_turn(&tx, admitted.id, None, 0)?;
+        tx.commit()?;
+        assert!(db.query_row(
+            "SELECT game_payload_id IS NULL FROM jobs WHERE id=?1",
+            [admitted.id],
+            |row| row.get::<_, bool>(0)
+        )?);
+        let reopened = claim(&mut db, None, true, true)?.unwrap();
+        assert_eq!(
+            reopened.id, admitted.id,
+            "An admitted pre-seal turn still drains"
+        );
+
+        let bytes = b"test detector seal";
+        game_payload_store::reserve_output(
+            &db,
+            reopened.id,
+            "retired-seal",
+            "game",
+            Kind::Detector,
+            bytes.len(),
+        )?;
+        game_payload_store::append(&mut db, "retired-seal", 0, bytes)?;
+        let tx = db.transaction()?;
+        seal_detector(&tx, reopened.id, "game", "retired-seal")?;
+        tx.commit()?;
+        assert_eq!(claim(&mut db, None, true, true)?.unwrap().id, reopened.id);
+        let tx = db.transaction()?;
+        fail_turn(
+            &tx,
+            &FailedTurn {
+                job_id: reopened.id,
+                message: "injected collection failure".into(),
+            },
+        )?;
+        tx.commit()?;
+        assert!(!game_payload_store::output_parked(&db, reopened.id)?);
+        assert!(crate::uploads::reclaim_payload(&mut db, &[], 0)?);
+        assert!(!game_payload_store::output_held(&db, reopened.id)?);
+        db.execute(
+            "INSERT INTO jobs(provider,username,operation,status,detector_version,deferred_intake,tactic_detector)
+             VALUES('archive','','mate_new','queued',1,'detector','mate')", [],
+        )?;
+        let expected = db.last_insert_rowid();
+        assert_eq!(claim(&mut db, None, true, true)?.unwrap().id, expected);
+        Ok(())
+    }
+
+    #[test]
     fn recent_lane_retry_preserves_the_saved_cursor_and_archive_pause() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("recent.sqlite3");
