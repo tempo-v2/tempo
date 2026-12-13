@@ -177,9 +177,17 @@ fn retained_mate_receipt_fences_review_and_catalog_in_both_orders() -> Result<()
             accept_mate(&mut db)?;
             assert!(review_rows(&mut db)?.is_empty(), "{order:?}");
         }
+        let card = chess::id(&["game-puzzle-v1", &game, "0"]);
+        let migrated_version = crate::full_line_store::published_version(&db, &card)?;
+        if order == AcceptanceOrder::AfterLessonCommit {
+            assert!(migrated_version.is_some());
+            assert_eq!(catalog::material_verdict_revision(&db, &game, 0)?, 0);
+        }
         let outcome = apply_shared(&mut db, &lesson, &prepared_lesson)?;
         if order == AcceptanceOrder::AfterLessonCommit {
-            assert_eq!(outcome, "kept", "The migrated lesson owns the current version");
+            assert_eq!(outcome, "published");
+            assert_eq!(catalog::material_verdict_revision(&db, &game, 0)?, 1);
+            assert_eq!(crate::full_line_store::published_version(&db, &card)?, migrated_version);
             assert!(catalog::active_game_material(&db, &game, 0)?);
             accept_mate(&mut db)?;
         } else {
