@@ -3274,11 +3274,11 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let db = crate::db::Database::init(&directory.path().join("personal-tactics"))?;
         db.execute_batch(
-            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+            r#"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
              INSERT INTO tactics(id,name,route,retired,game_id,game_ply)
              SELECT printf('a%05d',i),'Past','{"fen":"","moves":[]}',0,printf('game%05d',i),0 FROM n
              UNION ALL SELECT printf('b%05d',i),'Retired','{"fen":"","moves":[]}',1,NULL,NULL FROM n;
-             INSERT INTO tactics(id,name,route) VALUES('c','Personal','{"fen":"","moves":[]}');",
+             INSERT INTO tactics(id,name,route) VALUES('c','Personal','{"fen":"","moves":[]}');"#,
         )?;
         db.progress_handler(256, Some(|| true));
         let page = personal_tactics(&db, "")?;
