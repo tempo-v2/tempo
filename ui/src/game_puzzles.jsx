@@ -121,7 +121,7 @@ function themeOf(entry) {
 function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }) {
   const [filter, setFilter] = useState("all");
   const [theme, setTheme] = useState(null);
-  const [blind, setBlind] = useState(false);
+  const [blind, setBlind] = useState(true);
   const [pages, setPages] = useState([null]);
   const [snapshot, setSnapshot] = useState(null);
   const [listRetry, setListRetry] = useState(0);

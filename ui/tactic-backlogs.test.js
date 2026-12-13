@@ -200,6 +200,9 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
       "/api/context", "/api/tactics/game-puzzles?dataset=" + dataset,
       "/api/tactics/game-puzzles/archive?dataset=" + dataset,
     ].sort());
+    assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
+    assert.equal(document.querySelectorAll(".puzzle-row").length, 2);
+    await click("Show themes");
     await click("Hanging piece (1)");
     assert.equal(document.querySelectorAll(".puzzle-row").length, 1);
     assert.match(document.querySelector(".puzzle-row").textContent, /Hanging pieceFoundMove 6/);
@@ -237,8 +240,9 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await click("From your games");
     await click("Puzzles");
     await click("Found");
-    await click("Mate in 1 (1)");
-    await click("Mate in 1FoundMove 42022-01-01Practice →");
+    assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
+    await click("Game puzzleFoundMove 42022-01-01Practice →");
+    assert.doesNotMatch(document.body.textContent, /Hanging piece|Mate in 1/);
     assert.ok(button("Reveal answer"));
     assert.equal(button("View source game"), undefined);
     assert.ok(!requests.some(request => request.path === "/api/tactics/plays"), "The pack entry point is independent");
@@ -248,6 +252,8 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     assert.equal(moves.length, 2, "Returning to the collection recovers a move even after its play pointer is gone");
     assert.deepEqual(moves[0], moves[1]);
 
+    await click("Show themes");
+    await click("Mate in 1 (1)");
     await click("Mate in 1FoundMove 42022-01-01Practice →");
     await click("Reveal answer");
     assert.ok(button("View source game"));
