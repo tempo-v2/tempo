@@ -70,6 +70,8 @@ case "${1:-develop}" in
     check_boundary jobs::tests::tactic_scan_status_follows_only_current_tactic_lanes
     check_boundary job_store::puzzle_archive::tests::migration_preserves_jobs_and_pause_survives_restart_without_reseeding
     check_boundary jobs::tests::collection_mate_seal_and_apply_need_no_material_audit_or_study
+    check_boundary job_store::puzzle_archive::tests::paused_collection_does_not_consume_user_job_capacity
+    check_boundary catalog::tests::personal_tactics_page_skips_both_retired_and_game_rows
     check_boundary capture_publication::simplest::tests::collection_qualifies_found_and_missed_with_exact_score_resume
     check_boundary game_puzzles::tests::mounted_practice_is_blind_replayable_and_independent_of_archive_and_study
     check_boundary jobs::tests::retained_archive_cursor_and_completion_yield_to_the_foreground_writer

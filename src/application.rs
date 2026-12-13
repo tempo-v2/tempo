@@ -693,6 +693,13 @@ impl Tactics {
     }
 }
 
+store_capability!(PersonalTactics, Query<String, Vec<catalog::Tactic>>, queries::personal_tactics, database);
+impl PersonalTactics {
+    pub(super) async fn list(&self, input: Page) -> ViewResult {
+        self.0.execute(input.after).await.map(json_view).map_err(ApiError)
+    }
+}
+
 static TACTIC_PARSE: std::sync::LazyLock<Arc<Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(Semaphore::new(1)));
 

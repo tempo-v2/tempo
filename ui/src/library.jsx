@@ -1308,7 +1308,7 @@ export function Tactics({ openGame, sounds, openCapture, captured, overlayOpen, 
 }
 
 function TacticLibrary({ sounds, captured }) {
-  const list = useList("tactics");
+  const list = useList("tactics/library");
   const [problem, setProblem] = useState(captured);
   const { desktop, ref: details } = useBoardDetails(problem?.id);
   const [controlsTarget, setControlsTarget] = useState(null);

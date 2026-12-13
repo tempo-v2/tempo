@@ -444,7 +444,8 @@ pub fn views(db: &Connection) -> Result<Vec<JobView>> {
             ) UNION SELECT id FROM (
                 SELECT id FROM jobs INDEXED BY jobs_active_user
                 WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
-                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery' AND status IN ('queued','running')
+                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
+                   AND operation NOT IN ('collection_mate_all','collection_material_all') AND status IN ('queued','running')
                 LIMIT 4
             )
          )
@@ -474,7 +475,8 @@ fn user_job_capacity_available(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS(SELECT 1 FROM jobs INDEXED BY jobs_active_user
          WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
-                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery' AND status IN ('queued','running')
+                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
+                   AND operation NOT IN ('collection_mate_all','collection_material_all') AND status IN ('queued','running')
          LIMIT 1 OFFSET 3)",
         [],
         |r| r.get::<_, bool>(0).map(|full| !full),
@@ -496,7 +498,8 @@ fn active_user_job(
         .query_row(
             "SELECT id FROM jobs INDEXED BY jobs_active_user
              WHERE parent_id IS NULL AND operation NOT IN ('publish','compare_game')
-                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery' AND status IN ('queued','running')
+                   AND operation NOT IN ('mate_audit','mate_backfill') AND operation<>'mate_review_recovery'
+                   AND operation NOT IN ('collection_mate_all','collection_material_all') AND status IN ('queued','running')
                AND provider=?1 AND operation=?2 AND username=?3
              ORDER BY status,id LIMIT 1",
             params![provider, operation, username],

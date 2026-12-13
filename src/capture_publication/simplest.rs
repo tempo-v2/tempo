@@ -41,6 +41,16 @@ const COLLECTION_SLOT: i64 = i64::MAX;
 const COLLECTION_POLICY: &str = "collection-material-v1";
 
 pub(crate) fn record_collection(tx: &Transaction<'_>, detector_revision: i64, game: &str, finding: &SimpleFinding) -> Result<usize> {
+    // A predecessor fresh-review turn may already have offered this
+    // occurrence before the frozen archive lane reached it.
+    let adopted = tx.execute(
+        "UPDATE simple_game_tactic_work SET archive=1
+         WHERE game_id=?1 AND ply=?2 AND revision=?3 AND archive=0 AND outcome IS NULL",
+        params![game, finding.ply, COLLECTION_SLOT],
+    )?;
+    if adopted != 0 {
+        return Ok(adopted);
+    }
     let existing: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM game_puzzle_collection WHERE game=?1 AND ply=?2)
              OR EXISTS(SELECT 1 FROM simple_game_tactic_work WHERE game_id=?1 AND ply=?2 AND revision=?3)

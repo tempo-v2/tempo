@@ -1911,10 +1911,18 @@ pub(crate) fn game_material_recipe(
 }
 
 pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
-    let mut q = db.prepare(
+    tactics_page(db, after, "tactic_listed", "")
+}
+
+pub(crate) fn personal_tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
+    tactics_page(db, after, "tactic_personal_listed", "AND game_id IS NULL")
+}
+
+fn tactics_page(db: &Connection, after: &str, index: &str, predicate: &str) -> Result<Vec<Tactic>> {
+    let mut q = db.prepare(&format!(
         "WITH page AS MATERIALIZED (
              SELECT id,name,route,game_id,game_ply,source_url
-             FROM tactics WHERE id>?1 AND retired=0 AND game_id IS NULL ORDER BY id LIMIT 100
+             FROM tactics INDEXED BY {index} WHERE id>?1 AND retired=0 {predicate} ORDER BY id LIMIT 100
          )
          SELECT page.id,page.name,
                 CASE WHEN v.fen IS NULL THEN page.route
@@ -1924,7 +1932,7 @@ pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
          LEFT JOIN lichess_cards b ON b.card=page.id
          LEFT JOIN lichess_versions v ON v.puzzle=b.puzzle AND v.version=b.version
          ORDER BY page.id",
-    )?;
+    ))?;
     Ok(q.query_map([after], tactic_row)?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -3258,6 +3266,26 @@ mod tests {
         assert_ne!(independent, id);
         assert_eq!(branch_repertoire(&db, &other_line, "white")?, id);
         assert_eq!(branch_repertoire(&db, &independent, "white")?, independent);
+        Ok(())
+    }
+
+    #[test]
+    fn personal_tactics_page_skips_both_retired_and_game_rows() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db = crate::db::Database::init(&directory.path().join("personal-tactics"))?;
+        db.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO tactics(id,name,route,retired,game_id,game_ply)
+             SELECT printf('a%05d',i),'Past','{"fen":"","moves":[]}',0,printf('game%05d',i),0 FROM n
+             UNION ALL SELECT printf('b%05d',i),'Retired','{"fen":"","moves":[]}',1,NULL,NULL FROM n;
+             INSERT INTO tactics(id,name,route) VALUES('c','Personal','{"fen":"","moves":[]}');",
+        )?;
+        db.progress_handler(256, Some(|| true));
+        let page = personal_tactics(&db, "")?;
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, "c");
+        db.progress_handler(0, None::<fn() -> bool>);
+        assert_eq!(tactics(&db, "a09999")?[0].source_game.as_deref(), Some("game10000"));
         Ok(())
     }
 

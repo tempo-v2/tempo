@@ -163,6 +163,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paused_collection_does_not_consume_user_job_capacity() -> Result<()> {
+        let work = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&work.path().join("jobs.sqlite3"))?;
+        let dataset = crate::db::dataset(&db)?;
+        let tx = db.transaction()?;
+        seed_puzzle_collection(&tx)?;
+        tx.commit()?;
+        puzzle_archive_control(
+            &mut db,
+            PuzzleArchiveControl {
+                dataset,
+                revision: 0,
+                paused: true,
+            },
+        )?;
+        db.execute_batch(
+            "INSERT INTO jobs(provider,username,operation,status) VALUES
+             ('pgn','one','upload','queued'),('pgn','two','upload','queued'),('pgn','three','upload','queued');",
+        )?;
+        let public_job = start(
+            &mut db,
+            NewJob::Command(StartJob {
+                provider: "archive".into(),
+                operation: "scan".into(),
+            }),
+            &Admission::Enabled,
+        )?;
+        assert!(public_job > 0);
+        assert!(!user_job_capacity_available(&db)?);
+        assert_eq!(views(&db)?.len(), 4);
+        Ok(())
+    }
+
+    #[test]
     fn migration_preserves_jobs_and_pause_survives_restart_without_reseeding() -> Result<()> {
         let work = tempfile::tempdir()?;
         let path = work.path().join("migration.sqlite3");

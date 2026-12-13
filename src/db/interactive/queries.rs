@@ -368,3 +368,6 @@ query!(game_puzzle_collection, crate::game_puzzles::Browse, crate::game_puzzles:
        GamePuzzleCollection, crate::game_puzzles::browse);
 query!(game_puzzle_archive, job_store::PuzzleArchiveQuery, job_store::PuzzleArchiveStatus,
        GamePuzzleArchive, job_store::puzzle_archive_status);
+
+query!(personal_tactics, String, Vec<catalog::Tactic>, Tactics,
+       |db, after| catalog::personal_tactics(db, &after));
