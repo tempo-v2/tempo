@@ -210,11 +210,11 @@ function useTacticDemonstration(view, reading) {
     if (!reading || !key || completed) return;
     return visibleRead(async signal => {
       try {
-        const [dataset, playId] = JSON.parse(key);
+        const [dataset, playId, , settledMoves] = JSON.parse(key);
         const proof = await api(`tactics/demonstrations/${playId}?dataset=${encodeURIComponent(dataset)}`, undefined, signal);
         if (signal.aborted || !Number.isInteger(proof?.gain) || proof.gain < 1 ||
             !Array.isArray(proof.moves) || proof.moves.length < 1 || proof.moves.length > 12 ||
-            !proof.moves.every(isMove)) return;
+            !proof.moves.every(isMove) || !settledMoves.every((move, ply) => proof.moves[ply] === move)) return;
         const route = { fen, moves: proof.moves };
         position(route);
         setSaved({ key, route, gain: proof.gain });

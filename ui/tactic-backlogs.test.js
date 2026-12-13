@@ -112,6 +112,14 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     const exchangeBoard = new Chess("6k1/8/4p3/3q4/8/8/8/3R2K1 w - - 0 1");
     const exchangeView = { ...gameView, puzzle: following.puzzle, play: 74, fen: exchangeBoard.fen(),
       legal: exchangeBoard.moves({ verbose: true }).map(move => move.lan) };
+    const alternativeBoard = new Chess("6k1/8/4pn2/2pb4/4PN2/8/8/3R2K1 w - - 0 1");
+    const alternativeFen = alternativeBoard.fen();
+    const alternativeMoves = ["e4d5", "f6d5", "f4d5"];
+    for (const move of alternativeMoves) alternativeBoard.move(move);
+    const alternativeView = { ...exchangeView, fen: alternativeBoard.fen(), step: 3,
+      legal: [], result: { rating: "Good" }, last_move: alternativeMoves.at(-1),
+      solution: { fen: alternativeFen, moves: alternativeMoves } };
+    let alternativeFinish = false;
     let active = null;
     let lost = true;
     let lostNext = true;
@@ -139,12 +147,13 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
               lostNext = false;
               return Response.json({ error: "Lost next start" }, { status: 503 });
             }
-            return Response.json(exchangeView);
+            return Response.json(alternativeFinish ? alternativeView : exchangeView);
           }
           assert.equal(body.puzzle, found.puzzle);
           return Response.json(gameView);
         case "/api/tactics/demonstrations/74?dataset=" + dataset:
-          return Response.json({ gain: 4, moves: ["d1d5", "e6d5"] });
+          return Response.json(alternativeFinish ? { gain: 3, moves: ["e4d5", "f6d5", "d1d5"] }
+            : { gain: 4, moves: ["d1d5", "e6d5"] });
         case "/api/tactics/plays/73":
           return Response.json(gameView);
         case "/api/tactics/plays/move":
@@ -321,6 +330,18 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     } finally {
       delete document.hidden;
     }
+
+    await act(async () => root.render(null));
+    storage.removeItem("tempo.game-puzzle-play." + dataset);
+    alternativeFinish = true;
+    await renderJump(false);
+    await flush();
+    await click("Review solution");
+    await flush();
+    assert.equal(requests.filter(request => request.path.includes("/demonstrations/")).length, 2);
+    const alternativeReplay = document.querySelector('[aria-label="Solution review"]');
+    assert.match(alternativeReplay.textContent, /Nxd5/);
+    assert.doesNotMatch(alternativeReplay.textContent, /Rxd5/);
   } finally {
     await act(async () => { root.unmount(); });
     for (const name of Object.keys(globals)) {
