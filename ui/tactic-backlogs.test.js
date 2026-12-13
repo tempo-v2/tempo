@@ -196,7 +196,10 @@ test("mounted Tactics keeps schedule and blind game practice independent and rec
     await flush();
     assert.deepEqual(requests.splice(0), reads("/api/tactics/packs", "/api/context"));
 
+    const selected = () => document.querySelector('nav[aria-label="Tactics"] [aria-pressed=true]')?.textContent;
+    assert.equal(selected(), "Packs");
     await click("Puzzle library");
+    assert.equal(selected(), "Puzzle library");
     assert.deepEqual(requests.splice(0), reads("/api/tactics"));
     assert.ok(button("Saved personal puzzle"));
 

@@ -1806,7 +1806,7 @@ for (const { variant, destination } of [
     });
     try {
       await view.render();
-      await view.click("Gaps");
+      await view.click("Coverage gaps");
       await view.click("Scan a repertoire");
       await view.click(variant ? "Retry same variant save" : "Retry same save");
       assert.deepEqual(attempts.map(body => JSON.parse(body)), [variant
@@ -1818,7 +1818,7 @@ for (const { variant, destination } of [
         values.set("tempo-lean-gap-draft-v1:A", JSON.stringify(draft));
         activeDataset = "A";
       }
-      await view.click("Gaps");
+      await view.click("Coverage gaps");
       await view.click("Scan a repertoire");
       assert.deepEqual(reads, [["B", report],
         [activeDataset, destination === "another report" ? "another-report" : report]]);
