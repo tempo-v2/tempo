@@ -214,7 +214,9 @@ impl Database {
                                WHERE name IN ('first_piece','verified_motif'))
                         AND EXISTS(SELECT 1 FROM pragma_table_info('simple_game_tactic_work')
                             WHERE name='exchange_variations')
-                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='game_puzzle_study_rebind')",
+                        AND 3=(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN
+                            ('game_puzzle_study_rebind','game_puzzle_study_occurrence_version',
+                             'game_puzzle_study_occurrence_day'))",
             [],
             |row| row.get::<_, bool>(0),
         )?)
@@ -227,6 +229,10 @@ impl Database {
             "DROP TABLE game_puzzle_tactics_grade;
              DROP TABLE game_puzzle_study_seed;
              DROP TABLE game_puzzle_study_intake;
+             DROP TRIGGER game_puzzle_study_occurrence_insert;
+             DROP TRIGGER game_puzzle_study_occurrence_update;
+             DROP TRIGGER game_puzzle_study_occurrence_delete;
+             DROP TABLE game_puzzle_study_occurrences;
              DROP TRIGGER fence_revised_full_line_game_study;
              DROP TRIGGER fence_deleted_full_line_game_study;
              DROP TRIGGER invalidate_game_study_due;
@@ -741,7 +747,11 @@ impl Database {
             material_verdicts?;
             tx.execute("INSERT INTO game_tactic_reconciliation(singleton) VALUES(1)", [])?;
         }
-        tx.execute_batch(include_str!("game_puzzle_study.sql"))?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        tx.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
+        let game_study = tx.execute_batch(include_str!("game_puzzle_study.sql"));
+        tx.progress_handler(0, None::<fn() -> bool>);
+        game_study?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
