@@ -371,7 +371,9 @@ fn best_material(
             .map(|score| (&line.first_move, score))
     });
     for (movement, cp) in eligible.clone() {
-        if candidates.captures.contains(movement) {
+        if candidates.captures.contains(movement)
+            && !super::allows_short_mate(board, movement, deadline)?
+        {
             let capture = chess::parse_move(board, movement)?;
             if chess::clean_piece_capture(board, capture)
                 && !board.clone().play(capture)?.is_stalemate()
@@ -403,6 +405,9 @@ fn best_material(
         };
         for (movement, cp) in eligible {
             ensure!(Instant::now() < deadline, Unavailable);
+            if super::allows_short_mate(board, movement, deadline)? {
+                continue;
+            }
             for line in candidates
                 .lines
                 .iter()
@@ -645,10 +650,10 @@ pub(crate) fn prepare(
             DEPTH,
         )?;
         if let Some(answers) = grouped {
-            return Ok(Prepared::Finish(Some(Lesson::Capture {
-                answers,
-                evidence: frame,
-            })));
+            return Ok(Prepared::Finish(
+                super::safe_answers(&board, &answers, deadline)?
+                    .then_some(Lesson::Capture { answers, evidence: frame }),
+            ));
         }
         if matches!(choice.motif, Motif::Capture) {
             return Ok(Prepared::Finish(
@@ -708,6 +713,9 @@ pub(crate) fn prepare(
         Motif::Capture => unreachable!("Capture uses the capture answer contract"),
     };
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
+    if !super::safe_material_route(&board, &payoff.movements, &payoff.endings, deadline)? {
+        return Ok(Prepared::Finish(None));
+    }
     let moves = serde_json::to_string(&(&payoff.movements, &payoff.endings))?;
     let version = chess::id(&["simple-game-tactic-v1", &work.token, &moves, label]);
     let exercise = super::material_exercise(&card, &board, payoff, &version)?;

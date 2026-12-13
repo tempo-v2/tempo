@@ -16,6 +16,14 @@ per game and ply, with safe captures, forks, pins, skewers, discovered attacks
 and discovered checks. The existing short-mate scan owns mate publication.
 A proved short mate, or a winning mate score, suppresses a material verdict.
 
+Both material qualification lanes require their complete Stockfish evidence
+and reject a material move if exact Chess search proves the defender has
+mate in one or two. The final gate checks each accepted capture, every
+solver move in the material continuation and its accepted alternatives.
+A timeout leaves the work available for retry under its existing address.
+A short-mate exercise uses the exact all-defense proof. No engine or proof
+search runs when Study issues or grades a puzzle.
+
 The worker scores one legal root per turn at depth 14, with one engine slot
 and the existing five-second engine deadline. The private handoff retains its
 64 KiB frame and its two-second server deadline. Each accepted turn advances
@@ -85,6 +93,15 @@ Retained material jobs keep their original depth-10 qualification, comparison
 frames and exact receipts. When a retained job changes published content or
 availability, it still uses the existing Queue offer interval. A retained
 submission can replay its accepted result without consulting Queue.
+
+The stopped schema-95 migration checks the published versions of retained
+game material. It retires only cards that fail the short-mate check, records
+their identities and lets the existing Catalog projection invalidate their
+future offers. It preserves issued versions, Learning and accepted receipts.
+The managed rehearsal reads the expected affected cards with
+`tempo audit-game-material DATABASE` on the predecessor snapshot. A late
+held-card release prepares its answer and version safety outside the writer
+and rechecks the exact content before changing availability.
 
 The companion alternates ready turns between shared and retained work,
 starting with shared. Each lane uses its own read-only offer on the private

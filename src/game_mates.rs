@@ -182,6 +182,15 @@ pub(super) fn publish_missed_review(tx: &Transaction<'_>, game: &str, finding: &
     Ok(0)
 }
 
+/// Whether the Catalog version at this card is an already proved short mate.
+pub(crate) fn is_cataloged_mate(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM game_mate_cards WHERE card=?1)",
+        [card],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn publish(tx: &Transaction<'_>, game: &str, finding: &MateFinding) -> Result<usize> {
     let already_saved = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM game_mate_findings WHERE game_id=?1 AND ply=?2)",

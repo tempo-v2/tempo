@@ -2656,6 +2656,14 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&report)?);
             Ok(())
         }
+        [command, db] if command == "audit-game-material" => {
+            let db = Database::read(Path::new(db))?;
+            let snapshot = db.unchecked_transaction()?;
+            capture_publication::audit_game_material(&snapshot, |card| {
+                println!("{}", serde_json::to_string(card)?);
+                Ok(())
+            })
+        }
         [command, db] if command == "audit-authored-puzzles" => print_tactic_audit(db, "").await,
         [command, db, after] if command == "audit-authored-puzzles" => {
             print_tactic_audit(db, after).await
@@ -2705,7 +2713,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: tempo serve NEW_DB [PORT [--no-worker]] | tempo daily-queue-worker DIRECTORY | tempo migrate-games DB | tempo import-lichess-packs DB CATALOG | tempo import-content DB opening|tactic|gap INPUT | tempo audit-authored-puzzles DB [AFTER]"
+            "usage: tempo serve NEW_DB [PORT [--no-worker]] | tempo daily-queue-worker DIRECTORY | tempo migrate-games DB | tempo import-lichess-packs DB CATALOG | tempo import-content DB opening|tactic|gap INPUT | tempo audit-game-material DB | tempo audit-authored-puzzles DB [AFTER]"
         ),
     }
 }

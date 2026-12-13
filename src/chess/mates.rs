@@ -47,6 +47,23 @@ fn exact_two_after(board: &Chess) -> Option<(String, String)> {
     display
 }
 
+pub(crate) fn has_short_mate(board: &Chess, deadline: Instant) -> Result<bool> {
+    ensure!(Instant::now() < deadline, "Mate proof timed out");
+    if mates_in_one(board).next().is_some() {
+        return Ok(true);
+    }
+    for root in board.legal_moves() {
+        ensure!(Instant::now() < deadline, "Mate proof timed out");
+        let mut after = board.clone();
+        after.play_unchecked(root);
+        if exact_two_after(&after).is_some() {
+            return Ok(true);
+        }
+    }
+    ensure!(Instant::now() < deadline, "Mate proof timed out");
+    Ok(false)
+}
+
 pub(crate) fn prove(board: &Chess, deadline: Instant) -> Result<Option<Proof>> {
     ensure!(Instant::now() < deadline, "Mate proof timed out");
     let mut routes: Vec<_> = mates_in_one(board)

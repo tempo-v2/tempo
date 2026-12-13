@@ -37,6 +37,7 @@ pub fn qualify<'a>(
     evidence: &'a Evidence,
 ) -> Result<Decision<'a>> {
     Ok(unique_decision(
+        board,
         candidates,
         qualification_frame(board, candidates, evidence)?,
     ))
@@ -60,7 +61,7 @@ pub(crate) fn qualify_capture_at_depth<'a>(
     depth: u8,
 ) -> Result<(Decision<'a>, Option<Vec<String>>)> {
     let lines = qualification_frame_at_depth(board, candidates, evidence, depth)?;
-    let ordinary = unique_decision(candidates, lines);
+    let ordinary = unique_decision(board, candidates, lines);
     let best = &lines[0];
     let decisive = |score| match score {
         Score::Centipawns { white } => {
@@ -118,8 +119,15 @@ fn qualification_frame_at_depth<'a>(
     Ok(lines)
 }
 
-fn unique_decision<'a>(candidates: &[String], lines: &'a [Root]) -> Decision<'a> {
+fn unique_decision<'a>(board: &Chess, candidates: &[String], lines: &'a [Root]) -> Decision<'a> {
     let best = &lines[0];
+    let solver = match board.turn() {
+        Color::White => crate::tactic_worker_protocol::Side::White,
+        Color::Black => crate::tactic_worker_protocol::Side::Black,
+    };
+    if matches!(best.score, Score::Mate { winner, .. } if winner != solver) {
+        return Decision::BestOutsideCandidates(&best.first_move);
+    }
     if lines
         .iter()
         .skip(1)
