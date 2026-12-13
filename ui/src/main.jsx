@@ -69,7 +69,11 @@ async function settleOpeningStart(journal, saved, intent) {
   return { receipt };
 }
 
-const tabs = ["Study", "Drill", "Openings", "Tactics", "Games", "Settings"];
+const tabs = { Study: "Daily study", Drill: "Drill", Openings: "Openings", Tactics: "Tactics", Games: "Games", Settings: "Settings" };
+const openingTabs = {
+  Browse: "Browse", Library: "Repertoires", "Opening Patterns": "Opening Patterns",
+  Gaps: "Coverage gaps", "Review similar positions": "Review similar positions",
+};
 
 function App({ privateAccess }) {
   const { showOn } = useNotifications();
@@ -82,7 +86,6 @@ function App({ privateAccess }) {
     setNavigationOpen(false);
     if (navigationOpen) navigationToggle.current?.focus({ preventScroll: true });
   }
-  const openingPlayback = useOpeningPlayback(page);
   const pieceGlide = usePieceGlide();
   const [openingEdit, setOpeningEdit] = useState(null);
   const [marked, setMarked] = useState(null);
@@ -95,6 +98,16 @@ function App({ privateAccess }) {
   const [openingStudyBook, setOpeningStudyBook] = useState(null);
   const [openingStudyMode, setOpeningStudyMode] = useState(null);
   const [openingStudyError, setOpeningStudyError] = useState(null);
+  const [backlogStudySource, setBacklogStudySource] = useState(null);
+  const scopedDrill = page === "Opening study" && openingStudy && openingStudyMode === "recall";
+  const mountedStudy = page === "Study" && !openingEdit && !marked;
+  const studyKey = openingEdited ? "edited-return" : "study";
+  let playbackConsumer = null;
+  if (scopedDrill) playbackConsumer = "scoped Drill";
+  if (mountedStudy) playbackConsumer = studyKey;
+  if (page === "Drill" || page === "Settings") playbackConsumer = page;
+  if (page === "Tactics") playbackConsumer = backlogStudySource;
+  const openingPlayback = useOpeningPlayback(playbackConsumer);
   const openingStudySelection = useRef(null);
   const openingStudyDelivery = useRef(null);
   useEffect(() => () => openingStudyDelivery.current?.abort(), []);
@@ -301,9 +314,7 @@ function App({ privateAccess }) {
       // A touch activation in WebKit may blur the toggle before dispatching the tab click.
       if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setNavigationOpen(false);
     }}>
-    <div className="header-actions"><strong>Tempo</strong>
-      <button className="primary" onClick={openCapture}>Capture</button>
-    </div>
+    <strong>Tempo</strong>
     <button className="navigation-toggle" type="button" aria-label="Menu" aria-controls="main-navigation"
       aria-expanded={navigationOpen} ref={navigationToggle} onClick={event => {
         if (!navigationOpen) event.currentTarget.focus({ preventScroll: true });
@@ -312,12 +323,14 @@ function App({ privateAccess }) {
       <span aria-hidden="true">☰</span>
     </button>
     <nav id="main-navigation" className={navigationOpen ? "navigation-open" : undefined} aria-label="Main navigation">
-      {tabs.map((tab) => <button key={tab} onClick={() => { closeNavigation(); setAnalysisStart(null); setCoverageStart(null); openingStudyDelivery.current?.abort(); openingStudySelection.current = null; setPage(tab); setOpeningSettings(false); setOpeningStudy(null); setOpeningStudyBook(null); setOpeningStudyMode(null); if (tab === "Openings")
+      {Object.entries(tabs).map(([tab, label]) => <button key={tab} onClick={() => { closeNavigation(); setAnalysisStart(null); setCoverageStart(null); openingStudyDelivery.current?.abort(); openingStudySelection.current = null; setPage(tab); setOpeningSettings(false); setOpeningStudy(null); setOpeningStudyBook(null); setOpeningStudyMode(null); if (tab === "Openings")
         setOpeningTab("Browse"); setCreateOpening(false); setOpeningEdit(null); setMarked(null); setOpeningEdited(null); }}
-        aria-current={page === tab ? "page" : undefined}>{tab}</button>)}
-    </nav></header>
+        aria-current={(page === "Opening study" ? "Openings" : page) === tab ? "page" : undefined}>{label}</button>)}
+    </nav>
+    <button className="capture-puzzle" aria-haspopup="dialog" onClick={openCapture}>Capture puzzle</button>
+    </header>
     <ThreatVisibility value={!captureOpener}><main>
-      {page === "Opening study" && openingStudy && (openingStudyMode === "recall"
+      {page === "Opening study" && openingStudy && (scopedDrill
         ? <Drill opening={openingStudy} onExit={() => setOpeningStudyMode(null)}
           playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)} />
         : <section>
@@ -354,19 +367,19 @@ function App({ privateAccess }) {
         onBack={() => setMarked(null)}
         onEdit={detail => editCard({ ...detail.target, dataset: marked, kind: detail.kind })}
         onDeleteOpening={detail => editCard({ ...detail.target, dataset: marked, kind: "delete_opening", title: detail.title })} />}
-      {page === "Study" && !openingEdit && !marked && <Study key={openingEdited ? "edited-return" : "study"}
+      {mountedStudy && <Study key={studyKey}
         onOpenGame={openGame} onEditCard={editCard} onMarkedCards={setMarked} openingEdited={openingEdited}
         openingFocusSelection={openingStudy} onOpeningFocusStop={openingStudy ? () => setPage("Opening study") : undefined}
         sounds={sounds} playbackDelayMs={openingPlayback.delay} overlayOpen={Boolean(captureOpener)}
         showLichessAnalysis={!privateAccess}
         onAddOpening={() => addOpening(null)}
         onBrowseTactics={() => setPage("Tactics")} onCapture={privateAccess ? openCapture : undefined} />}
-      {page === "Openings" && <nav aria-label="Openings">{["Browse","Library","Opening Patterns","Gaps","Review similar positions"].map(t=><button key={t} aria-pressed={openingTab===t} onClick={()=> {
+      {page === "Openings" && <nav className="section-nav" aria-label="Openings">{Object.entries(openingTabs).map(([t, label]) =><button key={t} aria-pressed={openingTab===t} onClick={()=> {
         if (t === "Library" && openingTab !== t && isContinuationDraft(draft)) setDraft(null);
         setCoverageStart(null);
         setAnalysisStart(null);
         setOpeningTab(t);
-      }}>{t}</button>)}</nav>}
+      }}>{label}</button>)}</nav>}
       {page === "Openings" && openingTab==="Browse" && <OpeningBrowser
         sounds={sounds} onDraft={openContinuation} onSettings={openExplorerSettings}
         start={analysisStart} onStarted={() => setAnalysisStart(null)}
@@ -386,8 +399,9 @@ function App({ privateAccess }) {
         onBrowserReplacementSettled={browserReplacementSettled}
         continuationSettlement={continuationSettlement} onContinuationSaveSettled={continuationSaveSettled} onSaved={() => setDraft(null)} />}
       {page === "Tactics" && <Tactics sounds={sounds} overlayOpen={Boolean(captureOpener)}
-        openGame={openGame} openCapture={openCapture} captured={captured}
+        openGame={openGame} captured={captured}
         libraryJump={libraryJump} onLibraryJump={setLibraryJump}
+        onBacklogStudy={setBacklogStudySource}
         playbackDelayMs={openingPlayback.delay} showLichessAnalysis={!privateAccess} onEditCard={editCard} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening}
         openBoard={openBoard} onOpeningPatterns={openPatterns} settings={() => setPage("Settings")} />}

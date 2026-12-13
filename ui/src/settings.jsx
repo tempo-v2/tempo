@@ -11,6 +11,7 @@ export function Settings({ appearance, sounds, pieceGlide, openingPlayback, open
   const soundEnabled = useSyncExternalStore(sounds.subscribe, sounds.getEnabled);
   return <section className="settings-page"><h1>Settings</h1>
     {onBackToOpenings && <button type="button" onClick={onBackToOpenings}>Back to opening analysis</button>}
+    <h2>Board and playback</h2>
     <AppearanceSetting appearance={appearance} />
     <label className="settings-toggle">
       <input type="checkbox" checked={soundEnabled} onChange={(event) => sounds.setEnabled(event.target.checked)} />
@@ -18,8 +19,11 @@ export function Settings({ appearance, sounds, pieceGlide, openingPlayback, open
     </label>
     <TimingSetting label="Piece glide duration" description="Applies in this browser."
       range={pieceGlideRange} value={pieceGlide.duration} save={pieceGlide.save} />
+    <TimingSetting label="Opening move pause" description="Wait before each automatic opening move in Study and Drill."
+      range={openingPause} value={openingPlayback.delay} save={openingPlayback.save}
+      saving={openingPlayback.saving} readError={openingPlayback.readError} reload={openingPlayback.reload} />
+    <InstallationSettings />
     <ExplorerSettings focus={openExplorer} />
-    <InstallationSettings openingPlayback={openingPlayback} />
   </section>;
 }
 
@@ -104,7 +108,7 @@ function ExplorerSettings({ focus }) {
   </section>;
 }
 
-function InstallationSettings({ openingPlayback }) {
+function InstallationSettings() {
   const { notify } = useNotifications();
   const [names, setNames] = useState({ chesscom: "", lichess: "" });
   const dirtyNames = useRef(new Set());
@@ -130,9 +134,6 @@ function InstallationSettings({ openingPlayback }) {
   }), [readAttempt]);
   const [readError, setReadError] = useState("");
   return <>
-    <TimingSetting label="Opening move pause" description="Wait before each automatic opening move in Study and Drill."
-      range={openingPause} value={openingPlayback.delay} save={openingPlayback.save}
-      saving={openingPlayback.saving} readError={openingPlayback.readError} reload={openingPlayback.reload} />
     <DailyQueueSettings />
     <BookMissSettings />
     <section aria-labelledby="game-account-settings">

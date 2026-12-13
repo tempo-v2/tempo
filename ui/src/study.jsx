@@ -1343,14 +1343,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       {tacticBacklog ? <h2>{tacticBacklog.label}</h2> : <h1>Study</h1>}
       {!tacticBacklog && <div className="study-queue-summary">
         {!focus && <div className="study-counts">
-          {displayCounts && <div>
-            <span>{formatStudyCount(displayCounts.new)} new</span>
-            {" · "}
-            <span>{formatStudyCount(displayCounts.reviews)} {displayCounts.reviews === 1 ? "review" : "reviews"}</span>
-            {" · "}
-            <span>{formatStudyCount(displayCounts.captured)} captured {displayCounts.captured === 1 ? "puzzle" : "puzzles"}</span>
-            {" · "}
-            <span>{formatStudyCount(displayCounts.games)} game {displayCounts.games === 1 ? "puzzle" : "puzzles"}</span>
+          {displayCounts && <div className="study-totals">
+            <span><strong>{formatStudyCount(displayCounts.new)}</strong> new</span>
+            <span className="count-separator" aria-hidden="true"> · </span>
+            <span><strong>{formatStudyCount(displayCounts.reviews)}</strong> {displayCounts.reviews === 1 ? "review" : "reviews"}</span>
+            <span className="count-separator" aria-hidden="true"> · </span>
+            <span><strong>{formatStudyCount(displayCounts.captured)}</strong> captured {displayCounts.captured === 1 ? "puzzle" : "puzzles"}</span>
+            <span className="count-separator" aria-hidden="true"> · </span>
+            <span><strong>{formatStudyCount(displayCounts.games)}</strong> game {displayCounts.games === 1 ? "puzzle" : "puzzles"}</span>
           </div>}
           {generalSummary && <div className="study-opening-corrections">{openingCorrectionLabel(corrections)}
             {nextPreparing && corrections.state === "updating" && corrections.confirmed !== undefined && " (updating)"}
