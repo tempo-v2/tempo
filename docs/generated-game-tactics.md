@@ -311,6 +311,56 @@ visible and discards stale responses. Repertoire feedback and Add line are
 unavailable while the alternate board branch is displayed.
 
 
+## Browse verified game puzzles
+
+In Tactics → From your games → Puzzles, Catalog owns the collection query.
+Outcome describes whether the original move matched any published answer.
+Theme is the published motif. First-move piece is Chess's role for the first
+move of the canonical published solution, including pawn for a promotion.
+An alternate valid answer may start with a different piece. The collection
+filters combine by intersection across the entire collection. Date bounds are
+inclusive local calendar dates as saved on the source game. An undated game
+appears only when no date bounds are set. These filters belong to the current
+view and work independently of Scheduled Study.
+
+Catalog records the first-move piece and authoritative theme with the
+occurrence and exact version during its existing atomic publication. Chess
+defines the accepted motif vocabulary. A reused, qualified full-line recipe
+without theme evidence remains playable as Unclassified. Display titles have
+no bearing on filter membership or publication.
+
+Schema 97 writes the new piece and verified motif projections and preserves
+the original legacy labels, practice identities and immutable versions. The
+stopped migration walks at most 128 occurrence addresses in memory at a time.
+It reads only their exact published versions. The published mate family uses
+the canonical route length. Material recovery uses a Chess proof matching
+the canonical route, with up to 10 ms per material puzzle and 20 seconds
+total for the optional proofs. Missing, ambiguous and timed-out proofs yield
+Unclassified. An unreadable published root rolls back the migration. The
+schema change requires no Games archive rescan, provider, engine, or Study
+reads.
+
+`GET /api/tactics/game-puzzles` checks the dataset and accepts optional
+`filter` (found or missed), `motif` (exact value), `piece` (chess role),
+`from`, `through`, and the opaque `after` cursor. It seeks by the selected
+equality prefix and date range, returns at most 25 rows with one additional
+row read to determine continuation, and uses at most 32 distinct motif
+seeks for the collection-wide theme choices. Each page is one fresh SQLite
+snapshot. An empty match returns an empty page. The existing interactive
+lane admits one physical read plus one queued delivery per query class and
+enforces a 250 ms deadline, 2 million SQL steps and 2 MiB JSON. The read uses
+only dataset identity and the Catalog projection, with zero writes and no
+access to routes, Games archives, detector state, Study or Queue. Rows never
+include solution moves.
+
+The browser keys result delivery by dataset, filters and cursor. Changing
+a filter returns to page one and cancels obsolete reads. The visible first
+page refreshes every five seconds. Later pages load on navigation and retry. Hide themes and pieces removes those two filters and conceals
+their hints. Outcome and date continue to apply. Practice continuation
+uses the displayed filtered order and its cursor. Practice start retains
+its exact puzzle, edition and request identity, and existing play recovery
+continues independently of browsing and archive status.
+
 ## Due puzzles
 
 Daily Study and Tactics → From your games offer unstarted and scheduled game

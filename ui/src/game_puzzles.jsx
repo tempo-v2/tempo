@@ -7,6 +7,9 @@ const scope = "game-puzzles";
 const base = "tactics/game-puzzles";
 const archiveURL = base + "/archive";
 const filters = [["all", "All"], ["found", "Found"], ["missed", "Missed"]];
+const pieces = {
+  pawn: "Pawn", knight: "Knight", bishop: "Bishop", rook: "Rook", queen: "Queen", king: "King",
+};
 const phases = {
   scanning: "Scanning your game archive…",
   qualifying: "Verifying tactics from your games…",
@@ -18,10 +21,12 @@ const phases = {
 
 function decodePage(value, dataset) {
   if (value?.dataset !== dataset || !Array.isArray(value.rows) || value.rows.length > 25 ||
+      !Array.isArray(value.motifs) || value.motifs.length > 32 || value.motifs.some(motif => typeof motif !== "string") ||
       !(value.next === null || typeof value.next === "string") || value.rows.some(row =>
         typeof row.puzzle !== "string" || typeof row.revision !== "string" ||
         typeof row.game !== "string" || !Number.isSafeInteger(row.ply) || row.ply < 0 ||
-        typeof row.found !== "boolean" || typeof row.motif !== "string" || typeof row.played_day !== "string")) {
+        typeof row.found !== "boolean" || typeof row.motif !== "string" ||
+        !Object.hasOwn(pieces, row.first_piece) || typeof row.played_day !== "string")) {
     throw new Error("Could not read the game puzzle list.");
   }
   return value;
@@ -120,7 +125,10 @@ function themeOf(entry) {
 
 function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }) {
   const [filter, setFilter] = useState("all");
-  const [theme, setTheme] = useState(null);
+  const [theme, setTheme] = useState("");
+  const [piece, setPiece] = useState("");
+  const [from, setFrom] = useState("");
+  const [through, setThrough] = useState("");
   const [blind, setBlind] = useState(true);
   const [pages, setPages] = useState([null]);
   const [snapshot, setSnapshot] = useState(null);
@@ -130,9 +138,23 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
   const [recovering, setRecovering] = useState(true);
   const [moveRecovery, setMoveRecovery] = useState(0);
   const running = useRef(false);
-  const viewIdentity = JSON.stringify([dataset, filter, pages.at(-1)]);
+  const [nextEntry, setNextEntry] = useState(false);
+  const invalidRange = from && through && from > through;
+  const params = new URLSearchParams({ dataset });
+  if (filter !== "all") params.set("filter", filter);
+  if (theme) params.set("motif", theme);
+  if (piece) params.set("piece", piece);
+  if (from) params.set("from", from);
+  if (through) params.set("through", through);
+  if (pages.at(-1)) params.set("after", pages.at(-1));
+  const viewIdentity = params.toString();
   const visible = snapshot?.identity === viewIdentity ? snapshot : null;
   const storageKey = "tempo.game-puzzle-play." + dataset;
+
+  function resetPage() {
+    setNextEntry(false);
+    setPages([null]);
+  }
 
   function remember(view, entry) {
     try { sessionStorage.setItem(storageKey, JSON.stringify({ play: view.play, entry })); } catch { /* Journal remains authoritative. */ }
@@ -146,13 +168,10 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
   }
 
   useEffect(() => {
-    if (play) return;
+    if (play || invalidRange) return;
     return visibleRead(async signal => {
       try {
-        const params = new URLSearchParams({ dataset });
-        if (filter !== "all") params.set("filter", filter);
-        if (pages.at(-1)) params.set("after", pages.at(-1));
-        const page = decodePage(await readViewWithRetry(base + "?" + params, signal), dataset);
+        const page = decodePage(await readViewWithRetry(base + "?" + viewIdentity, signal), dataset);
         if (!signal.aborted) setSnapshot({ identity: viewIdentity, page });
       } catch (error) {
         if (signal.aborted) return;
@@ -161,7 +180,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
           ? { ...prior, error: error.message } : { identity: viewIdentity, error: error.message });
       }
     }, pages.length === 1 ? 5000 : undefined);
-  }, [viewIdentity, listRetry, Boolean(play)]);
+  }, [viewIdentity, listRetry, Boolean(play), Boolean(invalidRange)]);
 
   async function loadPlay(id, entry, signal) {
     const addressed = { dataset, play: id };
@@ -233,26 +252,21 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
     }
   }), [dataset, moveRecovery]);
 
-  const [nextEntry, setNextEntry] = useState(false);
   useEffect(() => {
     if (!nextEntry || !visible?.page) return;
     setNextEntry(false);
     if (visible.page.rows.length) void start(visible.page.rows[0]);
   }, [nextEntry, visible]);
 
-  const pageRows = visible?.page?.rows ?? [];
-  const counts = new Map();
-  for (const row of pageRows) {
-    const name = themeOf(row);
-    counts.set(name, (counts.get(name) ?? 0) + 1);
-  }
-  const rows = theme ? pageRows.filter(row => themeOf(row) === theme) : pageRows;
+  const rows = visible?.page?.rows ?? [];
+  const motifs = snapshot?.page?.motifs ?? [];
+  const themeOptions = theme && !motifs.includes(theme) ? [...motifs, theme] : motifs;
 
   if (play) {
     const { view, entry } = play;
     const index = rows.findIndex(item => item.puzzle === entry.puzzle);
     const following = index >= 0 && rows[index + 1];
-    const nextPage = !theme && index >= 0 && visible?.page?.next;
+    const nextPage = index >= 0 && visible?.page?.next;
     return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds}
       onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
       holdContinuation={overlayOpen} heading={<>
@@ -281,13 +295,46 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
     <div className="controls" role="group" aria-label="Filter game puzzles">
       <strong>In game</strong>
       {filters.map(([value, label]) => <button key={value} aria-pressed={filter === value} onClick={() => {
-        setNextEntry(false);
-        setTheme(null);
+        if (filter === value) return;
         setFilter(value);
-        setPages([null]);
+        resetPage();
       }} className={filter === value ? "primary" : ""}>{label}</button>)}
-      <button onClick={() => { setTheme(null); setBlind(!blind); }}>{blind ? "Show themes" : "Hide themes"}</button>
+      <button onClick={() => {
+        if (!blind && (theme || piece)) {
+          setTheme("");
+          setPiece("");
+          resetPage();
+        }
+        setBlind(!blind);
+      }}>{blind ? "Show themes and pieces" : "Hide themes and pieces"}</button>
     </div>
+    <div className="controls game-puzzle-filters" role="group" aria-label="Game puzzle metadata">
+      {!blind && <>
+        <label>Theme <select value={theme} onChange={event => { setTheme(event.target.value); resetPage(); }}>
+          <option value="">All themes</option>
+          {themeOptions.map(value => <option key={value} value={value}>{value}</option>)}
+        </select></label>
+        <label>First-move piece <select value={piece} onChange={event => { setPiece(event.target.value); resetPage(); }}>
+          <option value="">All pieces</option>
+          {Object.entries(pieces).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select></label>
+      </>}
+      <label>Game date from <input type="date" value={from} onChange={event => {
+        setFrom(event.target.value); resetPage();
+      }} /></label>
+      <label>Through <input type="date" value={through} onChange={event => {
+        setThrough(event.target.value); resetPage();
+      }} /></label>
+      {(filter !== "all" || theme || piece || from || through) && <button onClick={() => {
+        setFilter("all");
+        setTheme("");
+        setPiece("");
+        setFrom("");
+        setThrough("");
+        resetPage();
+      }}>Clear filters</button>}
+    </div>
+    {invalidRange && <p role="alert">The end date must be on or after the start date.</p>}
     {startState?.pending && <p role="status">Opening puzzle…</p>}
     {startState?.issue && <p role="alert">{startState.issue} {startState.command &&
       <button onClick={() => start(startState.entry, startState.command)}>Retry</button>}
@@ -297,21 +344,14 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
         setMoveRecovery(value => value + 1);
       }}>Retry saved moves</button>}
     </p>}
-    {!visible && <p role="status">Loading game puzzles…</p>}
+    {!visible && !invalidRange && <p role="status">Loading game puzzles…</p>}
     {visible?.error && <p role="alert">{visible.error} <button onClick={() => setListRetry(value => value + 1)}>Retry</button></p>}
     {visible?.page && <>
       {visible.page.rows.length === 0 && <p>No playable game puzzles match this filter yet.</p>}
-      {!blind && pageRows.length > 0 && <div className="controls" role="group" aria-label="Themes on this page">
-        <strong>On this page</strong>
-        <button aria-pressed={!theme} className={!theme ? "selected" : ""} onClick={() => setTheme(null)}>All themes ({pageRows.length})</button>
-        {[...counts].map(([name, count]) => <button key={name} aria-pressed={theme === name}
-          className={theme === name ? "selected" : ""} onClick={() => setTheme(name)}>{name} ({count})</button>)}
-      </div>}
-      {theme && !rows.length && pageRows.length > 0 && <p role="status">No more {theme} puzzles on this page. Choose another theme.</p>}
       <ul className="game-puzzle-list">
         {rows.map(entry => <li key={entry.puzzle}>
           <button className="puzzle-row" disabled={recovering || startState?.pending || Boolean(startState?.command)} onClick={() => start(entry)}>
-            <strong>{blind ? "Game puzzle" : themeOf(entry)}</strong>
+            <strong>{blind ? "Game puzzle" : themeOf(entry) + " · " + pieces[entry.first_piece]}</strong>
             <span className={entry.found ? "found" : "missed"}>{entry.found ? "Found" : "Missed"}</span>
             <span>Move {Math.floor(entry.ply / 2) + 1}</span>
             <span>{entry.played_day || "Undated game"}</span>
@@ -322,13 +362,11 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged }
       {(pages.length > 1 || visible.page.next) && <div className="controls">
         <button disabled={pages.length === 1} onClick={() => {
           setNextEntry(false);
-          setTheme(null);
           setPages(prior => prior.slice(0, -1));
         }}>Previous page</button>
         <span>Page {pages.length}</span>
         <button disabled={!visible.page.next} onClick={() => {
           setNextEntry(false);
-          setTheme(null);
           setPages(prior => [...prior, visible.page.next]);
         }}>Next page</button>
       </div>}
