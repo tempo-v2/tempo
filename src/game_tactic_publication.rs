@@ -90,8 +90,8 @@ pub(crate) fn publish_saved_material(
     let day = crate::games::archived_source_day(tx, game)?;
     catalog::extend_game_puzzle_recency(tx, &card, day)?;
     crate::game_puzzles::link_exercise(tx, game, ply, day, motif, theme, played, exercise, false)?;
-    missed_tactics::project_saved_exercise(
-        tx, game, ply, played, motif, exercise, false,
+    missed_tactics::project_retained_material(
+        tx, game, ply, played, motif, exercise,
     )
 }
 

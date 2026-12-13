@@ -332,11 +332,6 @@ pub(crate) fn link_accepted_study(
     fen: &str,
     played: &str,
 ) -> Result<()> {
-    if games::missed_tactics::material_verdict_revision(tx, game, ply)?
-        >= crate::scanner::SHARED_MATERIAL_VERSION
-    {
-        return Ok(());
-    }
     let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
     let recipe = catalog::game_material_recipe(tx, game, ply, fen, played)?;
     let Some(catalog::GameMaterialRecipe { label, theme, .. }) = recipe else {
@@ -348,7 +343,11 @@ pub(crate) fn link_accepted_study(
     };
     if let Some(exercise) = exercise {
         let theme = (!matches!(theme, chess::PuzzleTheme::Unclassified)).then_some(theme);
-        link(tx, game, ply, played, &label, &exercise, false, theme)?;
+        let day = games::archived_source_day(tx, game)?;
+        catalog::extend_game_puzzle_recency(tx, &card, day)?;
+        game_puzzles::link_exercise(tx, game, ply, day, &label, theme, played, &exercise, false)?;
+        catalog::accept_material_verdict(tx, game, ply, 1)?;
+        games::missed_tactics::project_retained_material(tx, game, ply, played, &label, &exercise)?;
     }
     Ok(())
 }

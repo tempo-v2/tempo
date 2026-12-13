@@ -159,9 +159,10 @@ case "${1:-develop}" in
     check_boundary game_pipeline::tests::a_substituted_detector_uses_the_same_seal_and_material_intake
     check_boundary capture_publication::simplest::tests::direct_capture_at_thirty_beats_the_higher_scored_fork
     check_boundary capture_publication::simplest::tests::games_review_is_independent_and_retained_publishers_use_accepted_verdicts
-    check_boundary capture_publication::simplest::tests::current_review_keeps_better_captures_and_fences_pending_predecessors
+    check_boundary capture_publication::simplest::tests::current_review_keeps_better_captures_during_retained_catalog_settlement
     check_boundary capture_publication::simplest::tests::near_best_safe_capture_remains_visible_without_a_unique_study_answer
     check_boundary capture_publication::simplest::tests::review_only_exchange_commits_and_replays_without_catalog
+    check_boundary capture_publication::simplest::tests::retained_collection_settles_catalog_independently_of_games_review
     check_boundary capture_publication::simplest::tests::qualified_exchange_enrolls_without_a_matching_games_projection
     check_boundary capture_publication::simplest::tests::same_piece_found_verdict_is_fixed_before_study_enrollment
     check_boundary capture_publication::simplest::tests::ready_archive_continuation_gets_a_turn_after_eight_fresh_commits

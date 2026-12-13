@@ -175,8 +175,7 @@ pub(crate) fn link_material_exercise(
     tx: &Transaction<'_>, game: &str, ply: usize, revision: i64, roots: &[String],
     exercise: &crate::full_line::PublishedExercise, demonstration: Option<(&[String], i16)>,
 ) -> Result<()> {
-    tx.execute_batch("SAVEPOINT game_review_link")?;
-    let link = (|| -> Result<()> {
+    optional_review_projection(tx, || {
         let finding: Option<(String, String)> = tx.query_row(
             "SELECT movement,continuation FROM missed_game_tactics
              WHERE game_id=?1 AND ply=?2 AND revision=?3 AND mate=0",
@@ -190,10 +189,45 @@ pub(crate) fn link_material_exercise(
             attach_exercise(tx, game, ply, exercise.key(), exercise.version(), demonstration.map(|(_, gain)| gain))?;
         }
         Ok(())
-    })();
-    if let Err(error) = link {
+    })
+}
+
+/// Link retained qualification without replacing a newer Games verdict.
+pub(crate) fn project_retained_material(
+    tx: &Transaction<'_>, game: &str, ply: usize, played: &str, motif: &str,
+    exercise: &crate::full_line::PublishedExercise,
+) -> Result<()> {
+    optional_review_projection(tx, || {
+        if material_verdict_revision(tx, game, ply)? <= 1 {
+            project_saved_exercise(tx, game, ply, played, motif, exercise, false)?;
+            accept_material_verdict(tx, game, ply, 1)?;
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn project_retained_fork_review(
+    tx: &Transaction<'_>, game: &str, ply: usize,
+    verified: Option<(crate::chess::forks::ForkPiece, &str)>, better: Option<&str>,
+) -> Result<()> {
+    optional_review_projection(tx, || {
+        if material_verdict_revision(tx, game, ply)? == 0 {
+            if let Some((piece, movement)) = verified {
+                super::publish_fork_review(tx, game, ply, piece, movement)?;
+            }
+            if let Some(movement) = better {
+                super::publish_better_capture(tx, game, ply, movement)?;
+            }
+        }
+        Ok(())
+    })
+}
+
+fn optional_review_projection(tx: &Transaction<'_>, project: impl FnOnce() -> Result<()>) -> Result<()> {
+    tx.execute_batch("SAVEPOINT game_review_link")?;
+    if let Err(error) = project() {
         tx.execute_batch("ROLLBACK TO game_review_link; RELEASE game_review_link")?;
-        eprintln!("Game tactic published without its optional Games practice link: {error:#}");
+        eprintln!("Game tactic published without its optional Games review projection: {error:#}");
     } else {
         tx.execute_batch("RELEASE game_review_link")?;
     }

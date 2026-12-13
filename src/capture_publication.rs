@@ -911,16 +911,11 @@ pub(crate) fn publish(
         game_mates::accept_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
         crate::game_puzzles::withdraw_material(tx, &work.game, work.ply)?;
     }
-    if !learner_mate
-        && (catalog::material_verdict_revision(tx, &work.game, work.ply)? > 0
-            || games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)?
-                >= crate::scanner::SHARED_MATERIAL_VERSION)
-    {
+    if !learner_mate && catalog::material_verdict_revision(tx, &work.game, work.ply)? > 0 {
         settle_replaced_material(tx, &candidate, evidence)?;
         return Ok("kept".to_owned());
     }
-    let shared_review = learner_mate && games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)? > 0;
-    if shared_review {
+    if material_authority && learner_mate {
         games::missed_tactics::withdraw_material_review(tx, &work.game, work.ply)?;
     }
     let accepted_mate = material_authority
@@ -948,7 +943,7 @@ pub(crate) fn publish(
     let held = claim != game_mates::MaterialClaim::Open;
     let mate_precedence = !held && (learner_mate || accepted_mate);
     if candidate.recheck {
-        if shared_review && mate_precedence && catalog::active_game_material(tx, &work.game, work.ply)? {
+        if material_authority && mate_precedence && catalog::active_game_material(tx, &work.game, work.ply)? {
             permit.require()?;
             catalog::withdraw_game_material_at(tx, &work.game, work.ply)?;
         }
@@ -1090,16 +1085,13 @@ pub(crate) fn publish(
                 learner_mate
             ],
         )?;
-        if games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)? == 0 {
-            if let Some(movement) = verified_move {
-                let root = candidate.forks.iter().find(|root| root.movement == movement)
-                    .context("Verified fork does not identify a detector root")?;
-                games::publish_fork_review(tx, &work.game, work.ply, root.piece, movement)?;
-            }
-            if let Some(movement) = better_capture(&board, &candidate.played, decision)? {
-                games::publish_better_capture(tx, &work.game, work.ply, movement)?;
-            }
-        }
+        let verified = verified_move.map(|movement| {
+            candidate.forks.iter().find(|root| root.movement == movement)
+                .map(|root| (root.piece, movement))
+                .context("Verified fork does not identify a detector root")
+        }).transpose()?;
+        let better = better_capture(&board, &candidate.played, decision)?;
+        games::missed_tactics::project_retained_fork_review(tx, &work.game, work.ply, verified, better)?;
     }
     ensure!(
         tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
@@ -1763,9 +1755,7 @@ fn settle_capture_material_audit(
         game_mates::settle_material_audit(tx, &card.card, "withdrawn")?;
         return Ok(());
     }
-    if catalog::material_verdict_revision(tx, game, ply)? >= crate::scanner::SHARED_MATERIAL_VERSION
-        || games::missed_tactics::material_verdict_revision(tx, game, ply)? >= crate::scanner::SHARED_MATERIAL_VERSION
-    {
+    if catalog::material_verdict_revision(tx, game, ply)? >= crate::scanner::SHARED_MATERIAL_VERSION {
         settle_fork_mate_prerequisite(tx, game, ply, false)?;
         game_mates::settle_material_audit(tx, &card.card, "replaced")?;
         return Ok(());
