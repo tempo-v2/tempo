@@ -292,7 +292,7 @@ mod tests {
                 Authorization::Allow
             }
             AuthAction::Read { table_name: "game_output_lease", column_name: "job" }
-                if reads_jobs.load(Relaxed) => Authorization::Deny,
+                if context.accessor.is_none() && reads_jobs.load(Relaxed) => Authorization::Deny,
             _ => Authorization::Allow,
         }));
         assert_eq!(archive_scan_status(&db)?.phase, ArchiveScanPhase::Pausing);
