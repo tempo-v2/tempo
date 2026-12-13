@@ -1412,7 +1412,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     {actionMenuOpen && annotations && <ActionMenuSlot group="card" keepOpen>{annotations}</ActionMenuSlot>}
   </>);
   const canAnalyze = showLichessAnalysis && !studyCovered && !staleDataset;
-  if (card?.activity_mode === "full_line") return withNote(<PuzzleBoard key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds} tacticFeedback={tacticFeedback}
+  if (card?.activity_mode === "full_line") return withNote(<PuzzleBoard key={`${card.dataset}/${card.puzzle.play}`} view={card.puzzle} scope="study" sounds={sounds} tacticFeedback={tacticFeedback} allowDemonstration
     onView={(puzzle) => run(() => adoptView({ ...card, puzzle }))}
     onRefresh={() => run(refreshOpening)}
     onStaleDataset={invalidateDataset}

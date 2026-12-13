@@ -150,6 +150,8 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
   const [recovering, setRecovering] = useState(true);
   const [moveRecovery, setMoveRecovery] = useState(0);
   const running = useRef(false);
+  const requested = useRef(startAt);
+  requested.current = startAt;
   const viewIdentity = JSON.stringify([dataset, filter, pages.at(-1)]);
   const visible = snapshot?.identity === viewIdentity ? snapshot : null;
   const storageKey = "tempo.game-puzzle-play." + dataset;
@@ -242,6 +244,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
         { first: startPrefix, last: [...startPrefix, []] });
       signal.throwIfAborted();
       if (pending) return await start(pending.command.entry, pending.command);
+      if (requested.current?.dataset === dataset) return;
       const saved = JSON.parse(sessionStorage.getItem(storageKey));
       if (saved?.play > 0 && typeof saved.entry?.puzzle === "string") await loadPlay(saved.play, saved.entry, signal);
     } catch (error) {
@@ -262,10 +265,17 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
 
   const openedAddress = useRef(null);
   useEffect(() => {
-    if (!startAt || startAt.dataset !== dataset || recovering || play || openedAddress.current === startAt) return;
+    if (!startAt || startAt.dataset !== dataset || recovering || startState?.command ||
+        startState?.recover || startState?.recoverMoves || openedAddress.current === startAt) return;
+    if (play && play.entry.game === startAt.game && play.entry.ply === startAt.ply &&
+        play.entry.revision === startAt.revision) {
+      openedAddress.current = startAt;
+      onJumpSettled?.();
+      return;
+    }
     openedAddress.current = startAt;
     void start(startAt).finally(() => onJumpSettled?.());
-  }, [startAt, dataset, recovering, play]);
+  }, [startAt, dataset, recovering, play, startState]);
 
   const pageRows = visible?.page?.rows ?? [];
   const counts = new Map();
@@ -280,7 +290,7 @@ function Collection({ dataset, sounds, openGame, overlayOpen, onDatasetChanged, 
     const index = rows.findIndex(item => item.game === entry.game && item.ply === entry.ply);
     const following = index >= 0 && rows[index + 1];
     const nextPage = !theme && index >= 0 && visible?.page?.next;
-    return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds}
+    return <PuzzleBoard key={view.play} view={view} scope={scope} sounds={sounds} allowDemonstration
       onView={next => remember(next, entry)} onRefresh={() => loadPlay(view.play, entry)}
       holdContinuation={overlayOpen} heading={<>
         <button onClick={leave}>Back to game puzzles</button>

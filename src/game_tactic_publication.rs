@@ -1,5 +1,5 @@
 //! Atomic composition of Catalog enrollment and the Games review projection.
-use crate::{catalog, chess};
+use crate::{catalog, chess, games::missed_tactics::{self, Verdict}};
 use anyhow::{Result, ensure};
 
 /// The published exercise is the answer authority on every game tactic surface.
@@ -12,7 +12,7 @@ pub(crate) struct QualifiedGameTactic<'a> {
     pub exercise: &'a crate::full_line::PublishedExercise,
     pub demonstration: &'a [String],
     pub material_gain: Option<i16>,
-    pub scores: Option<crate::games::missed_tactics::MaterialScores>,
+    pub verdict: Verdict,
     /// Exact mates can reuse a Study card already bound to this exercise.
     pub existing_study_card: Option<&'a str>,
 }
@@ -30,10 +30,10 @@ pub(crate) fn publish_qualified_game_tactic(
         exercise,
         demonstration,
         material_gain,
-        scores,
+        verdict,
         existing_study_card,
     } = tactic;
-    let mate = scores.is_none();
+    let mate = matches!(verdict, Verdict::Mate);
     let answers: Vec<_> = exercise
         .branches()
         .iter()
@@ -55,25 +55,28 @@ pub(crate) fn publish_qualified_game_tactic(
     catalog::extend_game_puzzle_recency(tx, &card, day)?;
     crate::game_puzzles::link_exercise(tx, game, ply, day, label, played, exercise, mate)?;
     if answers.iter().any(|answer| answer == played) {
-        crate::games::missed_tactics::withdraw(
+        missed_tactics::withdraw(
             tx,
             game,
             ply,
-            scores.map_or(i64::MAX, |frame| frame.revision),
+            match verdict {
+                Verdict::Mate => i64::MAX,
+                Verdict::Material { revision, .. } => revision,
+            },
         )?;
     } else {
-        crate::games::missed_tactics::publish(
+        missed_tactics::publish(
             tx,
-            crate::games::missed_tactics::Finding {
+            missed_tactics::Finding {
                 game,
                 ply,
                 played,
                 motif: label,
                 continuation: demonstration,
             },
-            scores,
+            verdict,
         )?;
-        crate::games::missed_tactics::attach_exercise(
+        missed_tactics::attach_exercise(
             tx,
             game,
             ply,
@@ -103,7 +106,7 @@ pub(crate) fn publish_saved_material(
     let day = crate::games::archived_source_day(tx, game)?;
     catalog::extend_game_puzzle_recency(tx, &card, day)?;
     crate::game_puzzles::link_exercise(tx, game, ply, day, motif, played, exercise, false)?;
-    crate::games::missed_tactics::project_saved_exercise(
+    missed_tactics::project_saved_exercise(
         tx, game, ply, played, motif, exercise, false,
     )
 }
@@ -116,6 +119,6 @@ pub(crate) fn withdraw_material(
 ) -> Result<bool> {
     let removed = catalog::withdraw_game_material_at(tx, game, ply)?;
     crate::game_puzzles::withdraw_material(tx, game, ply)?;
-    crate::games::missed_tactics::withdraw_material_review(tx, game, ply)?;
+    missed_tactics::withdraw_material_review(tx, game, ply)?;
     Ok(removed)
 }

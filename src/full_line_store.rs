@@ -883,3 +883,15 @@ pub(crate) fn game_exercise(
         }
     }).transpose()
 }
+
+
+pub(crate) fn settled_feedback_address(
+    db: &Connection, play: i64,
+) -> Result<Option<(String, String, String)>> {
+    Ok(db.query_row(
+        "SELECT p.puzzle,p.version,coalesce(p.branch,json_extract(v.moves,'$[0]'))
+         FROM lichess_plays p JOIN lichess_versions v USING(puzzle,version)
+         WHERE p.id=?1 AND p.result IS NOT NULL AND p.mode IN ('study','practice')",
+        [play], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    ).optional()?)
+}

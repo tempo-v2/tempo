@@ -13,8 +13,14 @@ pub(crate) struct Finding<'a> {
     pub continuation: &'a [String],
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Verdict {
+    Mate,
+    Material { revision: i64, scores: Option<MaterialScores> },
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct MaterialScores {
-    pub revision: i64,
     pub played: Option<i64>,
     pub chosen: i64,
     pub best: i64,
@@ -23,7 +29,7 @@ pub(crate) struct MaterialScores {
 pub(crate) fn publish(
     tx: &Transaction<'_>,
     finding: Finding<'_>,
-    scores: Option<MaterialScores>,
+    verdict: Verdict,
 ) -> Result<usize> {
     let Finding {
         game,
@@ -39,9 +45,11 @@ pub(crate) fn publish(
         played != root && continuation.len() <= crate::chess::exchanges::MAX_PLIES,
         "Invalid missed tactic"
     );
-    let mate = scores.is_none();
-    let revision = scores.as_ref().map_or(1, |scores| scores.revision);
-    Ok(tx.execute(
+    let (mate, revision, scores) = match verdict {
+        Verdict::Mate => (true, 1, None),
+        Verdict::Material { revision, scores } => (false, revision, scores),
+    };
+    let written = tx.execute(
         "INSERT INTO missed_game_tactics
          (game_id,ply,revision,mate,played,movement,motif,continuation,played_cp,chosen_cp,best_cp)
          VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
@@ -63,15 +71,24 @@ pub(crate) fn publish(
             scores.as_ref().map(|s| s.chosen),
             scores.as_ref().map(|s| s.best)
         ],
-    )?)
+    )?;
+    clear_exercise_link(tx, game, ply, written)?;
+    Ok(written)
+}
+
+fn clear_exercise_link(tx: &Transaction<'_>, game: &str, ply: usize, written: usize) -> Result<()> {
+    if written > 0 && crate::db::Database::version(tx)? >= crate::db::SCHEMA {
+        tx.execute("DELETE FROM game_review_exercise WHERE game=?1 AND ply=?2", params![game, ply])?;
+    }
+    Ok(())
 }
 
 pub(crate) fn withdraw(tx: &Transaction<'_>, game: &str, ply: usize, revision: i64) -> Result<()> {
-    tx.execute(
+    let written = tx.execute(
         "DELETE FROM missed_game_tactics WHERE game_id=?1 AND ply=?2 AND revision<=?3 AND mate=0",
         params![game, ply, revision],
     )?;
-    Ok(())
+    clear_exercise_link(tx, game, ply, written)
 }
 
 pub(crate) fn withdraw_material_review(
@@ -82,11 +99,11 @@ pub(crate) fn withdraw_material_review(
 }
 
 pub(crate) fn withdraw_for_mate(tx: &Transaction<'_>, game: &str, ply: usize) -> Result<()> {
-    tx.execute(
+    let written = tx.execute(
         "DELETE FROM missed_game_tactics WHERE game_id=?1 AND ply=?2 AND mate=0",
         params![game, ply],
     )?;
-    Ok(())
+    clear_exercise_link(tx, game, ply, written)
 }
 
 #[derive(Deserialize)]
@@ -137,6 +154,17 @@ pub(crate) fn attach_exercise(
          ON CONFLICT(game,ply) DO UPDATE SET puzzle=excluded.puzzle,version=excluded.version,
              material_gain=excluded.material_gain",
         params![game, ply, key, version, gain],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn save_material_gain(
+    tx: &Transaction<'_>, game: &str, ply: usize, gain: i16,
+) -> Result<()> {
+    tx.execute(
+        "INSERT INTO game_review_exercise(game,ply,material_gain) VALUES(?1,?2,?3)
+         ON CONFLICT(game,ply) DO UPDATE SET material_gain=excluded.material_gain",
+        params![game, ply, gain],
     )?;
     Ok(())
 }
@@ -267,11 +295,11 @@ pub(crate) fn project_saved_exercise(
     let found = exercise.branches().iter().any(|branch| branch.moves[0] == played);
     let continuation = &exercise.route().moves;
     let movement = &continuation[0];
-    let continuation = serde_json::to_string(continuation)?;
+    let encoded = serde_json::to_string(continuation)?;
     let exact: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM missed_game_tactics WHERE game_id=?1 AND ply=?2
             AND movement=?3 AND mate=?4 AND played=?5 AND motif=?6 AND continuation=?7)",
-        params![game, ply, movement, mate, played, motif, continuation], |row| row.get(0),
+        params![game, ply, movement, mate, played, motif, encoded], |row| row.get(0),
     )?;
     if !exact || found {
         tx.execute(
@@ -282,11 +310,8 @@ pub(crate) fn project_saved_exercise(
     }
     if !found {
         if !exact {
-            tx.execute(
-                "INSERT INTO missed_game_tactics(game_id,ply,revision,mate,played,movement,motif,continuation)
-                 VALUES(?1,?2,1,?3,?4,?5,?6,?7)",
-                params![game, ply, mate, played, movement, motif, continuation],
-            )?;
+            let verdict = if mate { Verdict::Mate } else { Verdict::Material { revision: 1, scores: None } };
+            publish(tx, Finding { game, ply, played, motif, continuation }, verdict)?;
         }
         attach_exercise(tx, game, ply, exercise.key(), exercise.version(), None)?;
     }
@@ -314,7 +339,7 @@ mod tests {
         publish(
             &tx, Finding {
                 game, ply: 0, played: "g1h1", motif: "Winning trade", continuation: &old,
-            }, Some(MaterialScores { revision: 1, played: Some(20), chosen: 400, best: 400 }),
+            }, Verdict::Material { revision: 1, scores: Some(MaterialScores { played: Some(20), chosen: 400, best: 400 }) },
         )?;
         project_saved_exercise(&tx, game, 0, "g1h1", "Winning trade", &exercise, false)?;
         tx.commit()?;
@@ -330,6 +355,9 @@ mod tests {
         assert_eq!(rows[0].continuation, exercise.route().moves);
         assert_eq!(rows[0].exercise.as_ref().unwrap().revision, exercise.version());
         assert_eq!(rows[0].chosen_cp, None);
+        assert!(!db.query_row(
+            "SELECT mate FROM missed_game_tactics WHERE game_id=?1 AND ply=0", [game], |row| row.get::<_, bool>(0),
+        )?, "A retained material finding has no scores and still cannot claim mate precedence");
         Ok(())
     }
 }

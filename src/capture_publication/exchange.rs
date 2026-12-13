@@ -5,6 +5,7 @@ use crate::{
         exchanges::{self, MAX_PLIES},
     },
     full_line::Branch,
+    game_tactic_feedback::Demonstration,
     scanner::ExchangeCandidates,
     tactic_qualification::{EQUIVALENT_CP, Root, Score},
     tactic_worker_protocol::{ExchangeProbe, Side},
@@ -30,16 +31,11 @@ pub(super) struct Progress {
     pub checked: Vec<Checked>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Demonstration {
-    pub moves: Vec<String>,
-    pub gain: i16,
-}
-
 pub(super) enum Conclusion {
     Inapplicable,
     Unresolved,
     Probe(ExchangeProbe),
+    Review(Demonstration),
     Ready(Vec<Branch>, Vec<Demonstration>),
 }
 
@@ -76,7 +72,7 @@ pub(super) fn conclude(
     if !candidates
         .roots
         .iter()
-        .any(|root| root.witness.first() == Some(&primary.first_move))
+        .any(|root| root.gain >= 1 && root.witness.first() == Some(&primary.first_move))
     {
         return Ok(Conclusion::Inapplicable);
     }
@@ -87,15 +83,19 @@ pub(super) fn conclude(
     let original = exchanges::balance(board, board.turn());
     let mut demos = Vec::new();
     let mut forced = Vec::new();
-    for root in near {
-        if !candidates
-            .roots
-            .iter()
-            .any(|proof| proof.gain >= 1 && proof.witness.first() == Some(&root.first_move))
-            || chess::parse_move(board, &root.first_move)?.to() != target
-        {
-            return Ok(Conclusion::Unresolved);
+    let mut exchange_roots = Vec::new();
+    for root in &near {
+        if candidates.roots.iter().any(|proof|
+            proof.gain >= 1 && proof.witness.first() == Some(&root.first_move)
+        ) && chess::parse_move(board, &root.first_move)?.to() == target {
+            exchange_roots.push(*root);
         }
+    }
+    let review_only = exchange_roots.len() != near.len();
+    if review_only {
+        exchange_roots.truncate(1);
+    }
+    for root in exchange_roots {
         let Some(pv) = variations.get(&root.first_move) else {
             return Ok(Conclusion::Unresolved);
         };
@@ -181,6 +181,9 @@ pub(super) fn conclude(
         }
         forced.push(demo.moves.clone());
         demos.push(demo);
+    }
+    if review_only {
+        return Ok(Conclusion::Review(demos.remove(0)));
     }
     let mut branches = Vec::with_capacity(demos.len());
     for moves in forced {
@@ -372,9 +375,12 @@ mod tests {
             first_move,
             score: Score::Centipawns { white },
         };
-        let roots = [score("e4d5".into(), 488)];
         let variations = BTreeMap::from([("e4d5".into(), pv.to_vec())]);
-        for has_quiet_tie in [false, true] {
+        for (has_quiet_tie, root_tie) in [(false, false), (true, false), (false, true)] {
+            let mut roots = vec![score("e4d5".into(), 488)];
+            if root_tie {
+                roots.push(score("g1f2".into(), 458));
+            }
             let mut checked = Vec::new();
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut finished = false;
@@ -387,7 +393,14 @@ mod tests {
                     &checked,
                     deadline,
                 )? {
+                    Conclusion::Review(demo) => {
+                        assert!(root_tie);
+                        assert_eq!(demo.moves, pv[..5]);
+                        finished = true;
+                        break;
+                    }
                     Conclusion::Ready(branches, demo) => {
+                        assert!(!root_tie);
                         assert_eq!(demo[0].moves, pv[..5]);
                         assert_eq!(branches[0].moves.len(), if has_quiet_tie { 1 } else { 5 });
                         finished = true;

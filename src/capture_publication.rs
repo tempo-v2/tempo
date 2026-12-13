@@ -2174,11 +2174,8 @@ mod tests {
 
         let directory = tempfile::tempdir_in("/tmp")?;
         let path = directory.path().join("db");
-        let predecessor = Database::predecessor(&path, 91)?;
-        existing(&predecessor, Some(FEN))?;
-        drop(predecessor);
-        Database::migrate_games(&path)?;
         let mut db = Database::init(&path)?;
+        existing(&db, Some(FEN))?;
 
         let fen = "4k3/2q5/1B2n3/7r/6N1/8/8/4R1K1 w - - 0 1";
         let pgn = format!(

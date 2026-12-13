@@ -1800,17 +1800,33 @@ mod tests {
             ))?),
         )?;
         let mut guarded = crate::Database::open(&path)?;
+        // SQLite prepares child-key checks when inserting a card. Keep those
+        // constraints live while denying every policy read of the Study tables.
+        guarded.execute_batch(
+            "ALTER TABLE attempts RENAME TO constraint_attempts;
+             ALTER TABLE learning RENAME TO constraint_learning;
+             CREATE VIEW attempts AS SELECT * FROM constraint_attempts;
+             CREATE VIEW learning AS SELECT * FROM constraint_learning;",
+        )?;
         guarded.authorizer(Some(|context: AuthContext<'_>| match context.action {
-            AuthAction::Read { table_name: "game_mate_audit" | "learning" | "attempts", .. } => Authorization::Deny,
+            AuthAction::Read { table_name: "constraint_attempts" | "constraint_learning", column_name: "card_id" }
+                if context.accessor.is_none() => Authorization::Allow,
+            AuthAction::Read { table_name: "game_mate_audit" | "learning" | "attempts"
+                | "constraint_attempts" | "constraint_learning", .. }
+            | AuthAction::Insert { table_name: "constraint_attempts" | "constraint_learning" }
+            | AuthAction::Update { table_name: "constraint_attempts" | "constraint_learning", .. }
+            | AuthAction::Delete { table_name: "constraint_attempts" | "constraint_learning" } => Authorization::Deny,
             _ => Authorization::Allow,
         }));
+        assert!(guarded.prepare("SELECT card_id FROM attempts").is_err());
+        assert!(guarded.prepare("SELECT card_id FROM learning").is_err());
         let deadline = Instant::now() + GAME_TURN;
         assert!(game_pipeline::prepare_tactics(&guarded, &initial.game, Detector::Mate,
             initial.version, deadline).is_err(), "The ordinary producer would read retained audit state");
         let bytes = game_pipeline::prepare_collection_tactics(&guarded, &initial.game, Detector::Mate,
-            initial.version, deadline)?;
+            initial.version, deadline).context("prepare retained mate collection")?;
         assert!(!bytes.is_empty());
-        let job = job_store::claim(&mut guarded, None, true, true)?.unwrap();
+        let job = job_store::claim(&mut guarded, None, true, true).context("claim retained mate collection")?.unwrap();
         assert_eq!(job.id, initial.job);
         let batch = game_pipeline::DetectorBatch {
             findings: serde_json::Deserializer::from_slice(&bytes).into_iter()
@@ -1819,11 +1835,11 @@ mod tests {
             ..initial
         };
         let tx = guarded.transaction()?;
-        game_pipeline::apply_detector_in(&tx, &batch, &game_pipeline::MaterialAudits::new())?;
+        game_pipeline::apply_detector_in(&tx, &batch, &game_pipeline::MaterialAudits::new()).context("apply retained mate collection")?;
         tx.commit()?;
         assert_eq!(db.query_row("SELECT count(*) FROM game_puzzle_collection", [], |row| row.get::<_, i64>(0))?, 1);
-        assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings", [], |row| row.get::<_, i64>(0))?, 0);
-        assert_eq!(db.query_row("SELECT count(*) FROM tactics", [], |row| row.get::<_, i64>(0))?, 0);
+        assert_eq!(db.query_row("SELECT count(*) FROM game_mate_findings", [], |row| row.get::<_, i64>(0))?, 1);
+        assert_eq!(db.query_row("SELECT count(*) FROM tactics", [], |row| row.get::<_, i64>(0))?, 1);
         assert_eq!(db.query_row("SELECT cursor FROM jobs WHERE id=?1", [job.id], |row| row.get::<_, String>(0))?, "new checkpoint");
         Ok(())
     }

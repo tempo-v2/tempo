@@ -633,6 +633,7 @@ pub(crate) enum Prepared {
     Restart,
     NeedPosition(String),
     Review(Review),
+    ExchangeReview(Option<(Missed, i16)>),
     SaveFollowups(String),
     Finish(Option<Lesson>),
     Collection(Option<CollectionLesson>),
@@ -648,7 +649,7 @@ pub(crate) struct Review {
     better_capture: Option<String>,
 }
 
-struct Missed {
+pub(crate) struct Missed {
     motif: &'static str,
     moves: Vec<String>,
     played_cp: Option<i64>,
@@ -672,7 +673,8 @@ impl CollectionLesson {
 pub(crate) struct SharedLesson {
     motif: &'static str,
     branches: Vec<crate::full_line::Branch>,
-    demonstrations: Vec<exchange::Demonstration>,
+    demonstrations: Vec<game_tactic_feedback::Demonstration>,
+    markup: Option<super::LessonFeedback>,
     evidence: Evidence,
 }
 
@@ -882,17 +884,29 @@ pub(crate) fn prepare(
                 progress.pending = Some(probe);
                 return Ok(Prepared::ExchangeCheckpoint(serde_json::to_string(&progress)?));
             }
+            exchange::Conclusion::Review(demonstration) => {
+                let score = |root: &Root| matches!(root.score, Score::Centipawns { .. }).then(|| root.score.order(side).1);
+                let best = score(&lines[0]).context("Missing best exchange score")?;
+                let played = lines.iter().find(|root| root.first_move == found.played).and_then(score);
+                return Ok(Prepared::ExchangeReview(
+                    (!played.is_some_and(|played| best - played <= tactic_qualification::EQUIVALENT_CP))
+                        .then_some((Missed {
+                            motif: "Winning exchange", moves: demonstration.moves,
+                            played_cp: played, chosen_cp: best, best_cp: best,
+                        }, demonstration.gain)),
+                ));
+            }
             exchange::Conclusion::Ready(branches, demonstrations) => {
                 return Ok(Prepared::Shared(Some(SharedLesson {
-                    motif: "Winning exchange", branches, demonstrations, evidence: frame,
+                    motif: "Winning exchange", branches, demonstrations, markup: None, evidence: frame,
                 }), false));
             }
         }
     }
-    let publishable = |lesson: CollectionLesson| {
+    let publishable = |lesson: CollectionLesson, markup| {
         if shared {
             Prepared::Shared(Some(SharedLesson {
-                motif: lesson.motif, branches: lesson.branches, demonstrations: vec![], evidence: frame.clone(),
+                motif: lesson.motif, branches: lesson.branches, demonstrations: vec![], markup, evidence: frame.clone(),
             }), false)
         } else {
             Prepared::Collection(Some(lesson))
@@ -941,13 +955,13 @@ pub(crate) fn prepare(
             if let Some(answers) = tactic_qualification::same_piece_answers(&board, &candidates.captures, lines)?
                 && super::safe_answers(&board, &answers, deadline)?
             {
-                return Ok(publishable(CollectionLesson::captures(choice.motif.label(), answers)));
+                return Ok(publishable(CollectionLesson::captures(choice.motif.label(), answers), None));
             }
             if matches!(choice.motif, Motif::Capture) {
                 let accepted = tactic_qualification::leads_by_clear_margin(lines, movement)
                     && super::safe_answers(&board, &[movement.clone()], deadline)?;
                 return Ok(if accepted {
-                    publishable(CollectionLesson::captures(choice.motif.label(), vec![movement.clone()]))
+                    publishable(CollectionLesson::captures(choice.motif.label(), vec![movement.clone()]), None)
                 } else { empty() });
             }
         } else {
@@ -1032,7 +1046,7 @@ pub(crate) fn prepare(
             branches: vec![crate::full_line::Branch {
                 moves: payoff.movements, endings: payoff.endings, checkmate_finish: false,
             }],
-        }));
+        }, Some(feedback)));
     }
     let moves = serde_json::to_string(&(&payoff.movements, &payoff.endings))?;
     let version = chess::id(&["simple-game-tactic-v1", &work.token, &moves, label]);
@@ -1098,6 +1112,24 @@ pub(crate) fn apply(
             )?;
             "kept"
         }
+        Prepared::ExchangeReview(missed) => {
+            let allowed = !game_mates::has_accepted_mate(tx, &work.game, work.ply)?
+                && !game_puzzles::has_mate_occurrence(tx, &work.game, work.ply)?
+                && !game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?;
+            if allowed {
+                let review = games::missed_tactics::material_verdict_revision(tx, &work.game, work.ply)?;
+                if found.revision > review {
+                    save_missed_review(tx, &found, missed.as_ref().map(|(review, _)| review))?;
+                    if let Some((_, gain)) = missed {
+                        games::missed_tactics::save_material_gain(tx, &work.game, work.ply, *gain)?;
+                    }
+                    games::missed_tactics::accept_material_verdict(tx, &work.game, work.ply, found.revision)?;
+                }
+                catalog::accept_material_verdict(tx, &work.game, work.ply, found.revision)?;
+            }
+            tx.execute("UPDATE simple_game_tactic_work SET outcome='kept' WHERE id=?1", params![id])?;
+            "kept"
+        }
         Prepared::SaveFollowups(frames) => {
             tx.execute(
                 "UPDATE simple_game_tactic_work SET cursor=cursor+1,followups=?2,
@@ -1136,9 +1168,24 @@ pub(crate) fn apply(
             "kept"
         }
         Prepared::Shared(lesson, mate) => {
-            let outcome = finish_shared(tx, &found, lesson.as_ref(), *mate, permit)?;
-            tx.execute("UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1", params![id, outcome])?;
-            outcome
+            if let Some(lesson) = lesson.as_ref().filter(|_| !found.review_saved)
+                && !mate
+                && !game_mates::has_accepted_mate(tx, &work.game, work.ply)?
+                && !game_puzzles::has_mate_occurrence(tx, &work.game, work.ply)?
+                && !game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &found.played)?
+            {
+                save_shared_review(tx, &found, lesson)?;
+                tx.execute(
+                    "UPDATE simple_game_tactic_work
+                     SET review_saved=1,exchange_step=exchange_step+1,retry_at=?2 WHERE id=?1",
+                    params![id, now],
+                )?;
+                "kept"
+            } else {
+                let outcome = finish_shared(tx, &found, lesson.as_ref(), *mate, permit)?;
+                tx.execute("UPDATE simple_game_tactic_work SET outcome=?2 WHERE id=?1", params![id, outcome])?;
+                outcome
+            }
         }
         Prepared::Collection(lesson) => {
             let outcome = finish_retained_collection(tx, &found, lesson.as_ref(), permit)?;
@@ -1205,6 +1252,48 @@ fn finish_retained_collection(
     Ok("published")
 }
 
+fn shared_demonstration(lesson: &SharedLesson) -> &[String] {
+    lesson.demonstrations.first().map_or(
+        lesson.branches[0].moves.as_slice(), |proof| proof.moves.as_slice(),
+    )
+}
+
+fn shared_scores(found: &Occurrence, lesson: &SharedLesson) -> Result<games::missed_tactics::MaterialScores> {
+    let Evidence::Evaluated { lines, .. } = &lesson.evidence else {
+        anyhow::bail!("Missing shared game tactic evidence");
+    };
+    let side = if chess::position(&found.work.fen)?.turn().is_white() { Side::White } else { Side::Black };
+    let cp = |root: &Root| matches!(root.score, Score::Centipawns { .. }).then(|| root.score.order(side).1);
+    let best = lines.first().and_then(cp).context("Missing best material score")?;
+    let root = &lesson.branches[0].moves[0];
+    let chosen = lines.iter().find(|line| line.first_move == *root).and_then(cp).context("Missing chosen material score")?;
+    let played = lines.iter().find(|line| line.first_move == found.played).and_then(cp);
+    Ok(games::missed_tactics::MaterialScores { played, chosen, best })
+}
+
+fn save_shared_review(tx: &Transaction<'_>, found: &Occurrence, lesson: &SharedLesson) -> Result<()> {
+    use games::missed_tactics::{self, Finding, Verdict};
+    let Work { game, ply, .. } = &found.work;
+    if missed_tactics::material_verdict_revision(tx, game, *ply)? >= found.revision {
+        return Ok(());
+    }
+    if lesson.branches.iter().any(|branch| branch.moves[0] == found.played) {
+        missed_tactics::withdraw(tx, game, *ply, found.revision)?;
+    } else {
+        missed_tactics::publish(tx, Finding {
+            game, ply: *ply, played: &found.played, motif: lesson.motif,
+            continuation: shared_demonstration(lesson),
+        }, Verdict::Material {
+            revision: found.revision,
+            scores: Some(shared_scores(found, lesson)?),
+        })?;
+        if let Some(demo) = lesson.demonstrations.first() {
+            missed_tactics::save_material_gain(tx, game, *ply, demo.gain)?;
+        }
+    }
+    missed_tactics::accept_material_verdict(tx, game, *ply, found.revision)
+}
+
 fn finish_shared(
     tx: &Transaction<'_>, found: &Occurrence, lesson: Option<&SharedLesson>, new_mate: bool,
     permit: PublicationPermit,
@@ -1237,6 +1326,7 @@ fn finish_shared(
         games::missed_tactics::accept_material_verdict(tx, game, *ply, found.revision)?;
         return Ok("kept");
     };
+    permit.require()?;
     let card = chess::id(&["game-puzzle-v1", game, &ply.to_string()]);
     let route = chess::Route { fen: fen.clone(), moves: lesson.branches[0].moves.clone() };
     let version = chess::id(&[
@@ -1247,28 +1337,31 @@ fn finish_shared(
     let (namespace, id) = key.split_once(':').context("Invalid game exercise key")?;
     let exercise = PublishedExercise::from_source(namespace, id, version, route)?
         .with_branches(lesson.branches.clone())?;
-    let Evidence::Evaluated { lines, .. } = &lesson.evidence else {
-        anyhow::bail!("Missing shared game tactic evidence");
-    };
-    let side = if chess::position(fen)?.turn().is_white() { Side::White } else { Side::Black };
-    let cp = |root: &Root| matches!(root.score, Score::Centipawns { .. }).then(|| root.score.order(side).1);
-    let best = lines.first().and_then(cp).context("Missing material score")?;
-    let played_cp = lines.iter().find(|root| root.first_move == found.played).and_then(cp);
+    let scores = shared_scores(found, lesson)?;
     let day = games::archived_source_day(tx, game)?;
-    let demonstration = lesson.demonstrations.first().map_or(
-        exercise.route().moves.as_slice(), |proof| proof.moves.as_slice(),
-    );
+    let demonstration = shared_demonstration(lesson);
     publish_qualified_game_tactic(tx, QualifiedGameTactic {
         game, ply: *ply, played: &found.played, label: lesson.motif, day, exercise: &exercise,
         demonstration, material_gain: lesson.demonstrations.first().map(|proof| proof.gain), existing_study_card: None,
-        scores: Some(games::missed_tactics::MaterialScores { revision: found.revision, played: played_cp, chosen: best, best }),
+        verdict: games::missed_tactics::Verdict::Material {
+            revision: found.revision,
+            scores: Some(scores),
+        },
     })?;
     if !lesson.demonstrations.is_empty() {
         game_tactic_feedback::publish_demonstrations(tx, &exercise, &lesson.demonstrations)?;
     }
-    game_tactic_feedback::publish_capture(
-        tx, &card, fen, &exercise.route().moves[0], exercise.version(), &found.played, &lesson.evidence,
-    )?;
+    let root = &exercise.route().moves[0];
+    let version = exercise.version();
+    let played = &found.played;
+    let evidence = &lesson.evidence;
+    match &lesson.markup {
+        Some(super::LessonFeedback::ForkTargets(targets)) =>
+            game_tactic_feedback::publish(tx, &card, fen, root, version, played, evidence, targets)?,
+        Some(super::LessonFeedback::Arrows(arrows)) =>
+            game_tactic_feedback::publish_with_arrows(tx, &card, fen, root, version, played, evidence, arrows)?,
+        None => game_tactic_feedback::publish_capture(tx, &card, fen, root, version, played, evidence)?,
+    }
     catalog::accept_material_verdict(tx, game, *ply, found.revision)?;
     games::missed_tactics::accept_material_verdict(tx, game, *ply, found.revision)?;
     if matches!(game_mates::material_claim(tx, game, *ply)?,
@@ -1401,11 +1494,12 @@ fn save_review(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Res
             .map(|fork| (fork.piece, fork.movement.as_str())),
         review.better_capture.as_deref(),
     )?;
-    // The shared projection is emitted only with an accepted Catalog lesson.
-    if db::Database::version(tx)? >= db::SCHEMA {
-        return Ok(());
-    }
-    if let Some(review) = &review.missed {
+    save_missed_review(tx, found, review.missed.as_ref())
+}
+
+fn save_missed_review(tx: &Transaction<'_>, found: &Occurrence, missed: Option<&Missed>) -> Result<()> {
+    let Work { game, ply, .. } = &found.work;
+    if let Some(review) = missed {
         games::missed_tactics::publish(
             tx,
             games::missed_tactics::Finding {
@@ -1415,12 +1509,12 @@ fn save_review(tx: &Transaction<'_>, found: &Occurrence, review: &Review) -> Res
                 motif: review.motif,
                 continuation: &review.moves,
             },
-            Some(games::missed_tactics::MaterialScores {
+            games::missed_tactics::Verdict::Material {
                 revision: found.revision,
-                played: review.played_cp,
-                chosen: review.chosen_cp,
-                best: review.best_cp,
-            }),
+                scores: Some(games::missed_tactics::MaterialScores {
+                    played: review.played_cp, chosen: review.chosen_cp, best: review.best_cp,
+                }),
+            },
         )?;
     } else {
         games::missed_tactics::withdraw(tx, game, *ply, found.revision)?;
@@ -1994,7 +2088,7 @@ mod tests {
     }
 
     #[test]
-    fn unpaired_review_is_withheld_and_retained_publishers_use_accepted_verdicts() -> Result<()> {
+    fn games_review_is_independent_and_retained_publishers_use_accepted_verdicts() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("simplest.sqlite3");
@@ -2093,7 +2187,8 @@ mod tests {
             serde_json::from_value(json!({"dataset":dataset}))?,
         )?;
         let page = serde_json::to_value(page)?;
-        assert_eq!(page["rows"], json!([]));
+        assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+        assert!(page["rows"][0].get("exercise").is_none());
         let next = offer(&writer, 0, CollectionAdmission::RecentAndArchive)?;
         let work: Work = serde_json::from_value(next["work"].clone())?;
         let prepared = prepare(&writer, &work, &Evidence::Terminal, &[], deadline)?;

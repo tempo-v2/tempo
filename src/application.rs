@@ -1217,7 +1217,7 @@ store_capability!(ReadTacticFeedback,
     db::interactive::tactic_feedback::query, database);
 
 store_capability!(ReadTacticDemonstration,
-    Query<(String, i64), Option<crate::capture_publication::exchange::Demonstration>>,
+    Query<(String, i64), Option<crate::game_tactic_feedback::Demonstration>>,
     db::interactive::tactic_feedback::demonstration_query, database);
 
 impl ReadTacticDemonstration {

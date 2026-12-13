@@ -434,12 +434,12 @@ async fn archive_rescan_keeps_issued_capture_feedback_and_settles_the_new_verdic
         let (outcome, feedback_records, active_captures): (String, u64, u64) = db.query_row(
             "SELECT outcome,
                     (SELECT count(*) FROM game_tactic_feedback WHERE card=?2),
-                    (SELECT count(*) FROM tactics WHERE id=?2 AND retired=0 AND game_discovery=0)
+                    (SELECT count(*) FROM tactics WHERE id=?2 AND retired=0)
              FROM simple_game_tactic_work WHERE game_id=?1 AND ply=0",
             rusqlite::params![game, card],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        assert_eq!((outcome.as_str(), feedback_records, active_captures), ("published", 1, 1));
+        assert_eq!((outcome.as_str(), feedback_records, active_captures), ("published", 2, 1));
         let feedback: Value = http.get(format!("{origin}/api/study/tactic-feedback/{attempt}?dataset={dataset}"))
             .send().await?.error_for_status()?.json().await?;
         assert_eq!(feedback, old_feedback);

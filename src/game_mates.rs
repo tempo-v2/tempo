@@ -177,7 +177,7 @@ pub(super) fn publish_missed_review(tx: &Transaction<'_>, game: &str, finding: &
         return crate::games::missed_tactics::publish(tx, crate::games::missed_tactics::Finding {
             game, ply: finding.ply, played: &finding.played, continuation: route,
             motif: if finding.proof.distance == 1 { "Mate in 1" } else { "Mate in 2" },
-        }, None);
+        }, crate::games::missed_tactics::Verdict::Mate);
     }
     Ok(0)
 }
@@ -385,7 +385,7 @@ pub(crate) fn publish_shared(tx: &Transaction<'_>, game: &str, finding: &MateFin
         };
         publish_qualified_game_tactic(tx, QualifiedGameTactic {
             game, ply: finding.ply, played: &finding.played, label, day, exercise: &exercise,
-            demonstration: &proof.routes[0], material_gain: None, scores: None, existing_study_card: existing.as_deref(),
+            demonstration: &proof.routes[0], material_gain: None, verdict: crate::games::missed_tactics::Verdict::Mate, existing_study_card: existing.as_deref(),
         })?;
         if existing.is_none() {
             tx.execute(

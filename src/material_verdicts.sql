@@ -63,9 +63,10 @@ CREATE TABLE archived_game_puzzle_membership AS SELECT * FROM game_puzzle_collec
 CREATE TABLE game_review_exercise (
     game TEXT NOT NULL,
     ply INTEGER NOT NULL,
-    puzzle TEXT NOT NULL,
-    version TEXT NOT NULL,
+    puzzle TEXT,
+    version TEXT,
     material_gain INTEGER CHECK(material_gain IS NULL OR material_gain>0),
+    CHECK((puzzle IS NULL) = (version IS NULL)),
     PRIMARY KEY(game,ply),
     FOREIGN KEY(game,ply) REFERENCES missed_game_tactics(game_id,ply) ON DELETE CASCADE
 ) STRICT, WITHOUT ROWID;

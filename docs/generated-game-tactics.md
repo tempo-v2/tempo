@@ -52,8 +52,9 @@ then engine score and canonical move order. The optional teaching continuation
 may require separate fork payoff evidence. Accepted follow-up scores are saved
 before publication so exact retries reuse the same receipts.
 
-The Game Puzzles collection and Study bind the same published exercise
-version. An occurrence is Found if the played move is an accepted root.
+Games review commits the addressed finding after qualification. A separate
+paced turn binds the accepted exercise to Study and Game Puzzles, then
+adds the exact practice link to the existing Games finding. An occurrence is Found if the played move is an accepted root.
 Other published occurrences appear in Games → Missed tactics with replay
 and a practice link. Both Found and Missed enter the existing 90-day Study
 eligibility policy, with the usual holds and daily allowance exemption.

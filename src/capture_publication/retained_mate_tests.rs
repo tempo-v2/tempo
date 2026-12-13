@@ -423,8 +423,17 @@ fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -
         if demonstration_plies == 0 {
             assert!(!game_puzzles::has_occurrence(&db, &game, 0)?);
             assert!(!catalog::active_game_material(&db, &game, 0)?);
-            assert!(!db.query_row("SELECT EXISTS(SELECT 1 FROM missed_game_tactics WHERE game_id=?1)",
-                [&game], |r| r.get::<_, bool>(0))?);
+            use rusqlite::OptionalExtension;
+            let review: Option<(String, Option<String>, i16)> = db.query_row(
+                "SELECT r.movement,e.puzzle,e.material_gain FROM missed_game_tactics r
+                 JOIN game_review_exercise e ON (r.game_id,r.ply)=(e.game,e.ply) WHERE r.game_id=?1",
+                [&game], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).optional()?;
+            if let Some((movement, puzzle, gain)) = review {
+                assert_eq!(movement, best);
+                assert_eq!(puzzle, None);
+                assert!(gain >= 1);
+            }
             continue;
         }
         let card = chess::id(&["game-puzzle-v1", &game, "0"]);
@@ -440,7 +449,7 @@ fn shared_exchange_publishes_the_same_version_for_games_study_and_collection() -
             "SELECT demonstration FROM game_tactic_demonstrations WHERE puzzle=?1 AND version=?2 AND root=?3",
             params![puzzle, version, best], |row| row.get(0),
         )?;
-        let proof: exchange::Demonstration = serde_json::from_str(&saved)?;
+        let proof: crate::game_tactic_feedback::Demonstration = serde_json::from_str(&saved)?;
         assert!(proof.moves.len() >= demonstration_plies, "expected a full exchange demonstration: {proof:?}");
         assert!(proof.moves.starts_with(route));
         let active_review: bool = db.query_row(

@@ -3,7 +3,7 @@ use crate::tactic_qualification::{Evidence, Root, Score};
 use anyhow::{Result, ensure};
 use pgn_reader::shakmaty::{Position, Square};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
 pub(crate) struct View {
@@ -278,10 +278,26 @@ mod tests {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Demonstration {
+    pub(crate) moves: Vec<String>,
+    pub(crate) gain: i16,
+}
+
+pub(crate) fn read_demonstration(
+    db: &Connection, puzzle: &str, version: &str, root: &str,
+) -> Result<Option<Demonstration>> {
+    let saved: Option<String> = db.query_row(
+        "SELECT demonstration FROM game_tactic_demonstrations WHERE puzzle=?1 AND version=?2 AND root=?3",
+        params![puzzle, version, root], |row| row.get(0),
+    ).optional()?;
+    Ok(saved.as_deref().map(serde_json::from_str).transpose()?)
+}
+
 pub(crate) fn publish_demonstrations(
     tx: &rusqlite::Transaction<'_>,
     exercise: &crate::full_line::PublishedExercise,
-    demonstrations: &[crate::capture_publication::exchange::Demonstration],
+    demonstrations: &[Demonstration],
 ) -> Result<()> {
     ensure!(demonstrations.len() == exercise.branches().len(), "Missing branch demonstration");
     for (branch, proof) in exercise.branches().iter().zip(demonstrations) {
