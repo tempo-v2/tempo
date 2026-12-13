@@ -322,6 +322,7 @@ case "${1:-develop}" in
     check_boundary study_card_actions::tests::marking_a_blind_game_puzzle_keeps_its_motif_in_tactics
     check_boundary study_card_actions::tests::removed_game_puzzles_can_finish_tactics_without_study_effects
     check_boundary study_card_actions::tests::retained_removed_game_puzzle_keeps_ready_daily_due_and_exact_tactics_receipt
+    check_boundary study_card_actions::tests::game_puzzle_date_correction_fences_due_on_the_bury_expiry_day
     check_boundary study_card_actions::tests::buried_game_miss_is_fenced_by_later_legacy_revision
     check_boundary study_card_actions::tests::legacy_revision_prevents_bury_from_restoring_a_game_miss
     check_boundary study_card_actions::tests::current_game_miss_returns_above_due_work_after_bury_expires
