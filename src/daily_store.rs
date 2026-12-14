@@ -8378,10 +8378,10 @@ mod tests {
         withdraw(&mut db, "shared-latest")?;
         let publication = crate::full_line_store::card_publication(&db, &learned)?.unwrap();
         let dataset = crate::db::dataset(&db)?;
-        let game_play = crate::game_puzzles::start(&mut db, crate::game_puzzles::Start {
-            dataset: dataset.clone(), puzzle: publication.puzzle, revision: publication.version,
-            request: "00000000-0000-4000-8000-000000000005".to_owned(), practice: true,
-        })?;
+        let game_play = crate::game_puzzles::start(&mut db, serde_json::from_value(json!({
+            "dataset": dataset, "puzzle": publication.puzzle, "revision": publication.version,
+            "request": "00000000-0000-4000-8000-000000000005", "practice": true,
+        }))?)?;
         for (step, played) in [(0, "f2f4"), (2, "f4f5")] {
             let result = review::move_full_line_at(&mut db, crate::full_line::Move {
                 dataset: dataset.clone(), play: game_play.play, step, played: Some(played.to_owned()),
