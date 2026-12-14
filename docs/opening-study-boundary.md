@@ -9,7 +9,7 @@ the lease. A corrupt group can yield its already prepared first target.
 
 ## User behavior
 
-The exercise starts at the authored route's saved context root and proceeds
+The exercise normally starts at the authored route's saved context root and proceeds
 through its issued ordered targets. It never asks an authored suffix beyond
 the last issued target. A learned
 prefix move is recalled on its first contextual encounter that day. The opponent
@@ -66,6 +66,36 @@ scans the retained retry backlog or creates the new day inline. Passive Current
 reads expose an expired unfinished exercise as changed, with no playable prompt,
 so yesterday's deep cursor cannot bypass today's contextual recall. Closing that
 exercise releases its target normally; the next exercise starts from its context.
+
+## Adjacent learned targets
+
+An immediate browser Next after a locally settled, correct terminal opening Play
+and accepted Leave may carry `opening_from: { run, revision }`. The revision is
+the accepted Leave's command address. The client discards this in-memory hint on
+an interrupted handoff and delivers all retries and journal recovery through the
+ordinary operations.
+
+After active-attempt recovery and normal selection, Study owns the optional
+proof inside the existing issuance transaction. It reads one addressed closed
+run, its Leave and preceding answer receipts, the prior line's current version,
+and the highest retained attempt ID. Ordinary issuance appends an attempt, and
+supported live paths retain those IDs. The Leave and correct terminal authored
+Play must be consecutive on the same dataset and Study day. Queue sees only its
+ordinary input, and a failed proof preserves the originally selected pass.
+
+Study compares at most 16 learner steps and checks the addressed current reply
+and daily coverage for each skipped step. Every skipped step must be Replay
+context on the same exact route prefix, and the first selected target must be
+the immediately following introduced learner decision. Chess verifies that
+one legal opponent move connects the accepted final FEN to the complete target
+FEN. A different branch, an alternate answer, missing coverage, stale content,
+or intervening Study issuance uses the ordinary context start.
+
+A proved successor pins the ordinary exercise and creates its target attempt
+through the existing path. Revision zero starts at the original target index
+with one opponent arrival move. Skipped context has no command, receipt,
+coverage, allowance or assessment effect. The arrival is response-only.
+Current and repeated Next resume the saved index without replaying it.
 
 ## Repertoire reminders
 

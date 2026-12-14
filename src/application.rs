@@ -1980,7 +1980,7 @@ impl std::error::Error for StudyPreparationUnavailable {}
 
 pub(super) struct NextReview {
     command: study_storage::StudyCommand<
-        (study::Next, Option<crate::queue_store::TacticSource>),
+        (study::NextWire, Option<crate::queue_store::TacticSource>),
         Option<study::Review>,
     >,
     preparation: Option<tokio::sync::watch::Receiver<()>>,
@@ -1998,7 +1998,7 @@ impl FromRef<App> for NextReview {
 impl NextReview {
     pub(super) async fn next_review(
         &self,
-        input: study::Next,
+        input: study::NextWire,
         source: Option<crate::queue_store::TacticSource>,
     ) -> ApiResult {
         let review = self.command.execute((input, source)).await.map_err(|error| {

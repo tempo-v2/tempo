@@ -379,6 +379,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const recoveryRequested = useRef(false);
   const confirmedHandoff = useRef(null);
   const attemptedHandoff = useRef(null);
+  const adjacentOpening = useRef(null);
   const [counts, invalidateCounts, countsReadState] = useStudyCounts(recoveryDataset, !tacticBacklog && !staleDataset);
   const partialFields = counts ? studyCountFields.filter(field => isPartialStudyCount(counts.latest[field])) : [];
   const displayCounts = counts && Object.fromEntries(studyCountFields.map(field => {
@@ -559,6 +560,13 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const [queuedNext, setQueuedNext] = useState(null);
   const mounted = useRef(true);
   const covered = useRef(studyCovered);
+  useLayoutEffect(() => {
+    adjacentOpening.current = null;
+    const discard = () => { adjacentOpening.current = null; };
+    document.addEventListener("visibilitychange", discard);
+    return () => document.removeEventListener("visibilitychange", discard);
+  }, [recoveryDataset, focus?.request, focusDay, openingFocusSelection?.focusRequest,
+    tacticBacklog?.source, studyCovered, actionMenuOpen, staleDataset]);
   const attemptKey = card ? `${card.dataset}/${card.activity_mode}/${card.attempt}` : null;
   useLayoutEffect(() => sounds.cancel, [sounds, attemptKey]);
   useLayoutEffect(() => {
@@ -573,6 +581,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     setPending(true);
     try { await op(failedNext); retry.current = null; setError(null); }
     catch (error) {
+      adjacentOpening.current = null;
       if (error instanceof SavedStudyDecision) retry.current = refreshOpening;
       setError(error);
       setEpoch((n) => n + 1);
@@ -783,13 +792,21 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       throw Object.assign(new Error(failedNext.message), failedNext);
     }
     if (paused) {
+      adjacentOpening.current = null;
       setQueuedNext({ leave });
       return;
     }
     attemptedHandoff.current = leave;
+    const candidate = adjacentOpening.current;
+    adjacentOpening.current = null;
+    const payload = { after: null, dataset: leave.dataset };
+    if (!failedNext && candidate?.leave === leave && candidate.complete === shownCard.current &&
+        candidate.focusRequest === focusRequestFor(leave.dataset)) {
+      payload.opening_from = { run: leave.run, revision: leave.revision };
+    }
     let view;
     try {
-      view = await requestNext({ after: null, dataset: leave.dataset }, failedNext);
+      view = await requestNext(payload, failedNext);
     } catch (error) {
       if (error.code !== "stale_dataset") throw error;
       attemptedHandoff.current = null;
@@ -856,6 +873,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (entry) replay = () => deliverAnswer(entry, active.fen, invalidateDataset);
     }
     if (!mounted.current || !replay) return;
+    adjacentOpening.current = null;
     retry.current = async () => {
       const view = await replay();
       if (!mounted.current) return;
@@ -875,6 +893,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }
 
   async function resumeStudy() {
+    adjacentOpening.current = null;
     const active = await loadCurrent();
     if (!mounted.current) return;
     const dataset = active?.dataset ?? await refreshDataset();
@@ -1167,12 +1186,16 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     });
   }
 
-  async function applyOpeningAction(active, action) {
+  async function applyOpeningAction(active, action, fresh = true) {
     const intent = { dataset: active.dataset, run: active.opening.run, revision: active.opening.revision, action };
-    retry.current = () => applyOpeningAction(active, action);
+    const candidate = fresh && action.kind === "leave" && adjacentOpening.current?.complete === active
+      ? adjacentOpening.current : null;
+    adjacentOpening.current = candidate;
+    retry.current = () => applyOpeningAction(active, action, false);
     const view = await openingActionDelivery(intent, active, invalidateDataset)();
     if (!mounted.current) return;
     if (view === null) {
+      if (candidate && adjacentOpening.current === candidate) candidate.leave = intent;
       invalidateCorrections.current?.();
       setQueuedNext({ leave: intent });
     } else if (view === undefined || view === settledOpeningLeave) {
@@ -1182,9 +1205,18 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       // The receipt is exact and addresses the same run. Keep its displayed name
       // from the mounted view even when the optional label read is unavailable.
       const { repertoire_label } = active.opening;
-      await adoptView(repertoire_label
+      const displayed = repertoire_label
         ? { ...view, opening: { ...view.opening, repertoire_label } }
-        : view);
+        : view;
+      const { phase, settled_feedback, feedback } = displayed.opening;
+      if (fresh && action.kind === "play" && phase === "complete" && settled_feedback &&
+          feedback.correct && feedback.rating === "Good" && feedback.shown === null &&
+          feedback.moves.length === 1 && !document.hidden && !covered.current && !actionMenuShown.current) {
+        adjacentOpening.current = {
+          complete: displayed, focusRequest: focusRequestFor(displayed.dataset),
+        };
+      }
+      await adoptView(displayed);
     }
   }
 
@@ -1241,6 +1273,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }, [recoveryDataset]);
 
   function manageCard(kind) {
+    adjacentOpening.current = null;
     if (!card) return;
     const dataset = card.dataset;
     const activity = activityAddress(card);

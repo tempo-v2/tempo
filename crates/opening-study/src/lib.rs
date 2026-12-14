@@ -110,11 +110,20 @@ pub enum Invalid {
 
 impl State {
     pub fn new(first: &Step, covered: bool) -> Self {
+        Self::prompt_at(0, first.role(covered))
+    }
+
+    pub fn continue_at(index: usize, step: &Step) -> Option<Self> {
+        (index > 0 && step.target && step.introduced)
+            .then(|| Self::prompt_at(index, Role::Scheduled))
+    }
+
+    fn prompt_at(index: usize, role: Role) -> Self {
         Self {
-            index: 0,
+            index,
             revision: 0,
             phase: Phase::Prompt,
-            role: Some(first.role(covered)),
+            role: Some(role),
             feedback: None,
             repertoire_nudge: false,
         }

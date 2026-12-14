@@ -413,17 +413,148 @@ fn insert_attempt(db: &Connection, content: &Content) -> Result<i64> {
     Ok(db.last_insert_rowid())
 }
 
+const MAX_ADJACENT_PREFIX: usize = 16;
+
+/// A browser address grants no authority. Only the latest retained attempt
+/// and its exact accepted receipts can establish the preceding activity.
+fn adjacent_arrival(
+    db: &Connection,
+    exercise: &Exercise,
+    day: &str,
+    dataset: &str,
+    address: study::OpeningFrom,
+) -> Result<Option<(session::State, chess::Route)>> {
+    let Some(closed_revision) = address.revision.checked_add(1) else {
+        return Ok(None);
+    };
+    if address.run <= 0 || address.revision <= 0 {
+        return Ok(None);
+    }
+    let Some((previous, state, attempt)) = db.query_row(
+        "SELECT exercise,state,attempt FROM opening_session_run
+         WHERE id=?1 AND day=?2 AND settled=1",
+        (address.run, day),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+    ).optional()? else {
+        return Ok(None);
+    };
+    let (Ok(previous), Ok(closed)) = (
+        serde_json::from_str::<Exercise>(&previous),
+        serde_json::from_str::<session::State>(&state),
+    ) else {
+        return Ok(None);
+    };
+    let count = previous.steps.len();
+    if !(1..=MAX_ADJACENT_PREFIX).contains(&count)
+        || closed.phase != Phase::Closed || closed.revision != closed_revision
+        || closed.index != count - 1 || previous.content.len() != count
+        || previous.color != exercise.color || previous.repertoire != exercise.repertoire
+        || exercise.steps.iter().position(|step| step.target) != Some(count)
+    {
+        return Ok(None);
+    }
+    let final_step = &previous.steps[count - 1];
+    if !final_step.target || !final_step.introduced || final_step.opponent.is_some() {
+        return Ok(None);
+    }
+    let Some(state) = session::State::continue_at(count, &exercise.steps[count]) else {
+        return Ok(None);
+    };
+    let Some((line, version)) = &previous.source else {
+        return Ok(None);
+    };
+    let newest = db.query_row("SELECT id FROM attempts ORDER BY id DESC LIMIT 1", [], |row| row.get(0))
+        .optional()?;
+    if newest != Some(attempt) || !study_content::current_line(db, line, version)? {
+        return Ok(None);
+    }
+
+    let receipt = |revision| -> Result<Option<Value>> {
+        let value = db.query_row(
+            "SELECT reply FROM opening_session_receipt WHERE run=?1 AND revision=?2",
+            (address.run, revision), |row| row.get::<_, String>(0),
+        ).optional()?;
+        Ok(value.and_then(|value| serde_json::from_str::<Value>(&value).ok())
+            .filter(|reply| reply["dataset"] == dataset && reply["run"] == address.run
+                && reply["revision"] == revision))
+    };
+    let Some(leave) = receipt(address.revision)? else { return Ok(None); };
+    if leave["action"] != serde_json::json!({"kind":"leave"})
+        || !leave.get("view").is_some_and(Value::is_null)
+    {
+        return Ok(None);
+    }
+    let Some(answer) = receipt(address.revision - 1)? else { return Ok(None); };
+    let view = &answer["view"];
+    let completed = &view["opening"];
+    let feedback = &completed["feedback"];
+    if answer["action"]["kind"] != "play" || answer["action"]["movement"] != final_step.movement
+        || view["dataset"] != dataset || view["study_day"] != day
+        || completed["run"] != address.run || completed["revision"] != address.revision
+        || completed["index"] != count - 1 || completed["phase"] != "complete"
+        || completed["assessment"] != attempt || completed["settled_feedback"] != true
+        || feedback["correct"] != true || feedback["rating"] != "Good"
+        || !feedback.get("shown").is_some_and(Value::is_null)
+        || feedback["moves"] != serde_json::json!([final_step.movement])
+    {
+        return Ok(None);
+    }
+
+    for (index, (old, current)) in previous.steps.iter().zip(&exercise.steps).enumerate() {
+        let (Some(old_content), Some(current_content)) =
+            (&previous.content[index], &exercise.content[index])
+        else {
+            return Ok(None);
+        };
+        if old.fen != current.fen || old.movement != current.movement
+            || index + 1 < count && old.opponent != current.opponent
+            || old_content.card != current_content.card || old_content.position != current_content.position
+            || old_content.version != current_content.version || old_content.epoch != current_content.epoch
+            || current.role(covered(db, exercise, index, day)?) != Role::Replay
+            || !step_current(db, exercise, index)?
+        {
+            return Ok(None);
+        }
+    }
+    let Some(opponent) = &exercise.steps[count - 1].opponent else { return Ok(None); };
+    let Ok(mut board) = chess::position(&exercise.steps[count - 1].fen) else { return Ok(None); };
+    let Ok(learner) = chess::parse_move(&board, &final_step.movement) else { return Ok(None); };
+    board.play_unchecked(learner);
+    let fen = chess::fen(&board);
+    if view["fen"] != fen {
+        return Ok(None);
+    }
+    let Ok(movement) = chess::parse_move(&board, opponent) else { return Ok(None); };
+    board.play_unchecked(movement);
+    if chess::fen(&board) != exercise.steps[count].fen {
+        return Ok(None);
+    }
+    Ok(Some((state, chess::Route { fen, moves: vec![opponent.clone()] })))
+}
+
 #[cfg(test)]
 pub fn start(db: &Connection, card: &str, work: i64, now: i64) -> Result<Review> {
     start_pass(db, card, work, now, None)
 }
 
+#[cfg(test)]
 pub(crate) fn start_pass(
     db: &Connection,
     card: &str,
     work: i64,
     now: i64,
     pass: Option<PassContent>,
+) -> Result<Review> {
+    start_pass_from(db, card, work, now, pass, None)
+}
+
+pub(crate) fn start_pass_from(
+    db: &Connection,
+    card: &str,
+    work: i64,
+    now: i64,
+    pass: Option<PassContent>,
+    predecessor: Option<(&str, study::OpeningFrom)>,
 ) -> Result<Review> {
     ensure!(
         !db.is_autocommit(),
@@ -460,7 +591,15 @@ pub(crate) fn start_pass(
     }
     ensure!(encoded.len() <= MAX_EXERCISE_BYTES, ContextUnavailable);
     let day = learning::day_at(now)?;
-    let state = session::State::new(&exercise.steps[0], covered(db, &exercise, 0, &day)?);
+    let continuation = if let Some((dataset, address)) = predecessor {
+        adjacent_arrival(db, &exercise, &day, dataset, address)?
+    } else {
+        None
+    };
+    let (state, arrival) = match continuation {
+        Some((state, arrival)) => (state, Some(arrival)),
+        None => (session::State::new(&exercise.steps[0], covered(db, &exercise, 0, &day)?), arrival),
+    };
     let target = exercise
         .steps
         .iter()
@@ -952,7 +1091,7 @@ pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
 
 fn content_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
     if let Some((line, version)) = &run.exercise.source {
-        return Ok(study_content::current_line(db, line, version)? && step_current(db, run, index)?);
+        return Ok(study_content::current_line(db, line, version)? && step_current(db, &run.exercise, index)?);
     }
     let target = run
         .exercise
@@ -969,17 +1108,17 @@ fn content_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
     }) {
         return Ok(false);
     }
-    step_current(db, run, index)
+    step_current(db, &run.exercise, index)
 }
 
-fn step_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
-    let Some(issued) = &run.exercise.content[index] else {
+fn step_current(db: &Connection, exercise: &Exercise, index: usize) -> Result<bool> {
+    let Some(issued) = &exercise.content[index] else {
         return Ok(true);
     };
     let current = match read_content(
         db,
-        &run.exercise.repertoire,
-        &run.exercise.color,
+        &exercise.repertoire,
+        &exercise.color,
         &issued.position,
         MAX_EXERCISE_BYTES,
     ) {
