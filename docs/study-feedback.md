@@ -354,8 +354,10 @@ commits with its exact receipt and published puzzle version. Replaying the
 receipt adds no work. The priority offer consumes no daily slot and advances
 neither the ordinary mix nor spaced retries. Bury or an ungraded close releases
 that one-shot priority. The puzzle remains in the Captured backlog, subject to
-its hold. Learned puzzles keep their
-schedules. When these priority offers are exhausted, Captured practice resumes
+its hold. A fresh PGN capture can restore priority as soon as the hold expires
+or promote an existing ungraded reservation. A first accepted grade for the
+same puzzle replaces any unissued capture priority with its Learning schedule.
+When these priority offers are exhausted, Captured practice resumes
 with the oldest due card, then the first unseen card by stable identity. A saved capture takes precedence over a recorded game
 occurrence. Capture acceptance and replacement preserve capture membership.
 The Catalog's published game and ply identify game tactics. Includes eligible
