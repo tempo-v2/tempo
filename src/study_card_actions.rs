@@ -1161,8 +1161,8 @@ mod tests {
             queue_store::prepend_capture(tx, card, yesterday)
         })?;
         let card = accepted["id"].as_str().unwrap();
-        prepare(&mut db, yesterday)?;
-        let attempt = next(&mut db, yesterday)?.unwrap();
+        prepare(&mut db, yesterday).context("prepare capture day")?;
+        let attempt = next(&mut db, yesterday).context("issue priority Capture")?.unwrap();
         let issued = current(&db, None, yesterday)?.unwrap();
         assert_eq!(issued.card, card);
         let command = intent(&db, 1, Action::Bury {
@@ -1170,8 +1170,8 @@ mod tests {
             day: learning::day_at(yesterday)?,
         })?;
         assert!(matches!(apply_at(&mut db, command, yesterday)?, Receipt::Buried { .. }));
-        daily_store::order::prepare_test(&mut db, yesterday)?;
-        assert!(next(&mut db, yesterday)?.is_none());
+        daily_store::order::prepare_test(&mut db, yesterday).context("rebuild after bury")?;
+        assert!(next(&mut db, yesterday).context("skip held capture")?.is_none());
         assert!(db::prior_review(&db, card)?.is_none());
         assert!(!db.query_row(
             "SELECT EXISTS(SELECT 1 FROM queue_pending WHERE card_id=?1)", [card], |row| row.get::<_, bool>(0),
@@ -1179,8 +1179,9 @@ mod tests {
 
         let (release, _) = learning::next_study_day(yesterday)?;
         add_tactic(&db, "ordinary", release - 60)?;
-        prepare(&mut db, today)?;
-        let regular = next(&mut db, today)?.unwrap();
+        queue_store::release_tactic_holds(&db, &daily_store::day_at(today)?)?;
+        prepare(&mut db, today).context("prepare after hold expiry")?;
+        let regular = next(&mut db, today).context("issue ordinary review after expiry")?.unwrap();
         assert_ne!(regular.attempt, attempt.attempt);
         assert_eq!(study_store::test_attempt_card(&db, regular.attempt)?, "ordinary");
         review::answer(&mut db, study::AnswerIntentV1 {
@@ -1191,7 +1192,7 @@ mod tests {
         let captured = review::next_requested(&mut db, (
             Next { after: Some(regular.attempt), dataset: Some(dataset) },
             Some(queue_store::TacticSource::Captured),
-        ))?.unwrap();
+        )).context("resume through Captured practice after expiry")?.unwrap();
         assert_eq!(study_store::test_attempt_card(&db, captured.attempt)?, card);
         Ok(())
     }
