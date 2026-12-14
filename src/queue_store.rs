@@ -230,13 +230,25 @@ pub(crate) fn prepend_capture(tx: &rusqlite::Transaction<'_>, card: &str, now: i
                                  ORDER BY available_after LIMIT 1),?3))-1,?2
          FROM prepared_queue p
          WHERE p.card_id=?1 AND p.kind='tactic' AND p.active=1
-           AND p.tactic_source='captured' AND p.due_at IS NULL AND p.tactic_hold_until IS NULL
-           AND (p.reserved=0 OR EXISTS(SELECT 1 FROM queue_pending q
-                WHERE q.card_id=p.card_id AND q.available_after<?3))
+           AND p.tactic_source='captured' AND p.due_at IS NULL
+           AND (p.tactic_hold_until IS NULL OR p.tactic_hold_until<=?4)
+           AND (p.reserved=0 OR (
+                EXISTS(SELECT 1 FROM queue_pending q
+                       WHERE q.card_id=p.card_id AND q.obligation IS NULL AND q.immediate=0)
+                AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)))
          ON CONFLICT(card_id) DO UPDATE SET
            available_after=excluded.available_after,accepted_at=excluded.accepted_at
-         WHERE queue_pending.available_after<?3",
-        params![card, now, GAME_PUZZLE_MISS_PRIORITY],
+         WHERE queue_pending.obligation IS NULL AND queue_pending.immediate=0",
+        params![card, now, GAME_PUZZLE_MISS_PRIORITY, daily_store::day_at(now)?],
+    )?;
+    Ok(())
+}
+
+/// A hold or independently accepted first grade supersedes an unissued introduction.
+pub(crate) fn cancel_capture_introduction(db: &Connection, card: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM queue_pending WHERE card_id=?1 AND available_after<?2",
+        (card, GAME_PUZZLE_MISS_PRIORITY),
     )?;
     Ok(())
 }
@@ -386,10 +398,7 @@ pub(crate) fn hold_card(
                 [],
             )?;
         } else {
-            db.execute(
-                "DELETE FROM queue_pending WHERE card_id=?1 AND available_after<?2",
-                (card, GAME_PUZZLE_MISS_PRIORITY),
-            )?;
+            cancel_capture_introduction(db, card)?;
             let (personal, unscheduled): (bool, bool) = db
                 .query_row(
                     "SELECT tactic_source IS NOT NULL,due_at IS NULL FROM prepared_queue WHERE card_id=?1",

@@ -1143,8 +1143,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn buried_pgn_capture_returns_as_ordinary_captured_work() -> Result<()> {
+    fn bury_pgn_capture(recapture_on_expiry: bool) -> Result<()> {
         use anyhow::Context;
 
         let fixture = tempfile::tempdir()?;
@@ -1181,11 +1180,29 @@ mod tests {
 
         let (release, _) = learning::next_study_day(yesterday)?;
         add_tactic(&db, "ordinary", release - 60)?;
+        if recapture_on_expiry {
+            let recapture = crate::tactic_capture::Command::<crate::tactic_import::Input> {
+                dataset: dataset.clone(),
+                request: "00000000-0000-4000-8000-000000000002".to_owned(),
+                input: serde_json::from_value(serde_json::json!({"pgn":"1. h4 d5 2. h5 *"}))?,
+            };
+            let key = recapture.key("capture-pgn-v1")?;
+            let prepared = crate::tactic_import::fixture(recapture.input)?;
+            let saved = key.apply_with(&mut db, &prepared, |tx, card| {
+                queue_store::prepend_capture(tx, card, release)
+            })?;
+            assert_eq!(saved["id"], card);
+        }
         queue_store::release_tactic_holds(&db, &daily_store::day_at(today)?)?;
         prepare(&mut db, today).context("prepare after hold expiry")?;
         let regular = next(&mut db, today).context("issue ordinary review after expiry")?.unwrap();
         assert_ne!(regular.attempt, attempt.attempt);
-        assert_eq!(study_store::test_attempt_card(&db, regular.attempt)?, "ordinary");
+        let offered = study_store::test_attempt_card(&db, regular.attempt)?;
+        if recapture_on_expiry {
+            assert_eq!(offered, card);
+            return Ok(());
+        }
+        assert_eq!(offered, "ordinary");
         review::answer(&mut db, study::AnswerIntentV1 {
             attempt: regular.attempt,
             dataset: dataset.clone(),
@@ -1196,6 +1213,50 @@ mod tests {
             Some(queue_store::TacticSource::Captured),
         )).context("resume through Captured practice after expiry")?.unwrap();
         assert_eq!(study_store::test_attempt_card(&db, captured.attempt)?, card);
+        Ok(())
+    }
+
+    #[test]
+    fn buried_pgn_capture_returns_as_ordinary_captured_work() -> Result<()> {
+        bury_pgn_capture(false)?;
+        bury_pgn_capture(true)
+    }
+
+    #[test]
+    fn pgn_capture_promotes_an_ungraded_backlog_reservation() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let mut db = db::Database::init(&fixture.path().join("study.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let capture = |db: &Connection, serial| -> Result<_> {
+            let command = crate::tactic_capture::Command::<crate::tactic_import::Input> {
+                dataset: db::dataset(db)?,
+                request: format!("00000000-0000-4000-8000-{serial:012}"),
+                input: serde_json::from_value(serde_json::json!({"pgn":"1. h4 d5 2. h5 *"}))?,
+            };
+            let key = command.key("capture-pgn-v1")?;
+            Ok((key, crate::tactic_import::fixture(command.input)?))
+        };
+        let (key, prepared) = capture(&db, 1)?;
+        let accepted = key.apply(&mut db, &prepared)?;
+        let card = accepted["id"].as_str().unwrap();
+        prepare(&mut db, now)?;
+        let active = next(&mut db, now)?.unwrap();
+        let issued = current(&db, None, now)?.unwrap();
+        let edit = intent(&db, 1, Action::Edit { activity: issued.address, confirm: true })?;
+        assert!(matches!(apply_at(&mut db, edit, now)?, Receipt::Editor { .. }));
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_pending WHERE card_id=?1)", [card], |row| row.get::<_, bool>(0),
+        )?);
+        add_tactic(&db, "ordinary", now - 60)?;
+        let (key, prepared) = capture(&db, 2)?;
+        let saved = key.apply_with(&mut db, &prepared, |tx, card| {
+            queue_store::prepend_capture(tx, card, now)
+        })?;
+        assert_eq!(saved["id"], card);
+        prepare(&mut db, now)?;
+        let issued = next(&mut db, now)?.unwrap();
+        assert_ne!(issued.attempt, active.attempt);
+        assert_eq!(study_store::test_attempt_card(&db, issued.attempt)?, card);
         Ok(())
     }
 

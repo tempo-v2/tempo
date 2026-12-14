@@ -177,6 +177,7 @@ fn settle_game_puzzle(
 
     if first_grade {
         let (_, due_at) = save_rating(tx, &card, rating, now, None)?;
+        queue_store::cancel_capture_introduction(tx, &card)?;
         outcome.due_day = Some(learning::day_at(due_at)?);
     }
     outcome.game_study = Some(if missed {

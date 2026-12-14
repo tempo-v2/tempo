@@ -325,6 +325,7 @@ case "${1:-develop}" in
     check_boundary study_card_actions::tests::retained_removed_game_puzzle_keeps_ready_daily_due_and_exact_tactics_receipt
     check_boundary study_card_actions::tests::game_puzzle_date_correction_fences_due_on_the_bury_expiry_day
     check_boundary study_card_actions::tests::buried_pgn_capture_returns_as_ordinary_captured_work
+    check_boundary study_card_actions::tests::pgn_capture_promotes_an_ungraded_backlog_reservation
     check_boundary study_card_actions::tests::buried_game_miss_is_fenced_by_later_legacy_revision
     check_boundary study_card_actions::tests::legacy_revision_prevents_bury_from_restoring_a_game_miss
     check_boundary study_card_actions::tests::current_game_miss_returns_above_due_work_after_bury_expires

@@ -8351,7 +8351,8 @@ mod tests {
             capture(&mut db, "00000000-0000-4000-8000-000000000003", "1. h4 d5 2. h5 *")?,
             latest
         );
-        for (game, card) in [("shared-latest", &latest), ("shared-older", &older)] {
+        let learned = capture(&mut db, "00000000-0000-4000-8000-000000000004", "1. f4 d5 2. f5 *")?;
+        for (game, card) in [("shared-latest", &latest), ("shared-older", &older), ("shared-learned", &learned)] {
             let day = day_at(now)?;
             crate::games::test_puzzle_game(&db, game, Some(&day))?;
             let route = crate::full_line_store::card_publication(&db, card)?.unwrap().route;
@@ -8375,6 +8376,24 @@ mod tests {
             Ok(())
         };
         withdraw(&mut db, "shared-latest")?;
+        let publication = crate::full_line_store::card_publication(&db, &learned)?.unwrap();
+        let dataset = crate::db::dataset(&db)?;
+        let game_play = crate::game_puzzles::start(&mut db, crate::game_puzzles::Start {
+            dataset: dataset.clone(), puzzle: publication.puzzle, revision: publication.version,
+            request: "00000000-0000-4000-8000-000000000005".to_owned(), practice: true,
+        })?;
+        for (step, played) in [(0, "f2f4"), (2, "f4f5")] {
+            let result = review::move_full_line_at(&mut db, crate::full_line::Move {
+                dataset: dataset.clone(), play: game_play.play, step, played: Some(played.to_owned()),
+            }, review::FullLineSurface::Tactics {
+                first_card: crate::lichess_play::first_card,
+            }, now)?;
+            if step == 2 {
+                assert!(matches!(result.view.result.unwrap().game_study, Some(crate::study::GamePuzzleStudyEffect::Scheduled)));
+            }
+        }
+        assert!(crate::db::prior_review(&db, &learned)?.is_some());
+
         assert_eq!(state(&db)?, before_capture);
         db.execute("UPDATE cards SET title=CAST(x'ff' AS TEXT) WHERE id=?1", [&latest])?;
         drop(db);
