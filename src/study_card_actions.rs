@@ -1145,6 +1145,8 @@ mod tests {
 
     #[test]
     fn buried_pgn_capture_returns_as_ordinary_captured_work() -> Result<()> {
+        use anyhow::Context;
+
         let fixture = tempfile::tempdir()?;
         let mut db = db::Database::init(&fixture.path().join("study.sqlite3"))?;
         let today = chrono::Utc::now().timestamp();
