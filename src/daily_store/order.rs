@@ -781,13 +781,13 @@ async fn read_pending(
            ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT ?7
          )
          SELECT q.card_id,q.kind,p.availability_version,p.schedule_version,q.available_after,
-          NOT q.immediate AND EXISTS(SELECT 1 FROM daily_due d WHERE d.day=?1 AND d.generation=?2 AND d.card_id=q.card_id),
-          NOT q.immediate AND EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?1 AND n.kind=q.kind
+          q.available_after>=0 AND NOT q.immediate AND EXISTS(SELECT 1 FROM daily_due d WHERE d.day=?1 AND d.generation=?2 AND d.card_id=q.card_id),
+          q.available_after>=0 AND NOT q.immediate AND EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?1 AND n.kind=q.kind
             AND n.generation=CASE q.kind WHEN 'opening' THEN ?3 ELSE ?4 END
             AND CASE q.kind WHEN 'opening' THEN ?5 ELSE ?6 END
             AND n.committed=0 AND n.waiting=0 AND n.card_id=q.card_id AND p.tactic_source IS NULL),
           q.accepted_at,q.obligation,
-          NOT q.immediate AND (p.tactic_source IS NULL OR p.due_at IS NOT NULL),
+          q.available_after>=0 AND NOT q.immediate AND (p.tactic_source IS NULL OR p.due_at IS NOT NULL),
           coalesce(({eligible_scope}) AND p.active=1 AND p.availability_version=q.availability
            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
