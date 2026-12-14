@@ -8308,6 +8308,80 @@ mod tests {
     }
 
     #[test]
+    fn pgn_capture_prepends_the_exact_puzzle_without_advancing_daily_work() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("pgn-priority.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        db.execute("UPDATE new_opening_settings SET tactic_limit=1", [])?;
+        tactic(&db, "ordinary-new", None)?;
+        tactic(&db, "ordinary-review", Some(now - 1))?;
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let active = open_study(&mut db)?.unwrap();
+        let active_card = crate::study_store::test_attempt_card(&db, active.attempt)?;
+        let state = |connection: &Connection| {
+            connection.query_row(
+                "SELECT q.selected,d.tactic_charged,d.mix_balance
+                 FROM queue_state q CROSS JOIN daily_day d",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+            )
+        };
+        let before_capture = state(&db)?;
+        let capture = |connection: &mut Connection, request: &str, pgn: &str| -> Result<String> {
+            let command = crate::tactic_capture::Command::<crate::tactic_import::Input> {
+                dataset: crate::db::dataset(connection)?,
+                request: request.to_owned(),
+                input: serde_json::from_value(json!({"pgn":pgn}))?,
+            };
+            let key = command.key("capture-pgn-v1")?;
+            let prepared = crate::tactic_import::fixture(command.input)?;
+            let accepted = key.apply_with(connection, &prepared, |tx, card| {
+                queue_store::prepend_capture(tx, card, now)
+            })?;
+            let writes = connection.total_changes();
+            assert_eq!(key.apply_with(connection, &prepared, |_, _| panic!("replayed capture"))?, accepted);
+            assert_eq!(connection.total_changes(), writes);
+            Ok(accepted["id"].as_str().unwrap().to_owned())
+        };
+        let older = capture(&mut db, "00000000-0000-4000-8000-000000000001", "1. a4 d5 2. a5 *")?;
+        let latest = capture(&mut db, "00000000-0000-4000-8000-000000000002", "1. h4 d5 2. h5 *")?;
+        assert_eq!(state(&db)?, before_capture);
+        db.execute("UPDATE cards SET title=CAST(x'ff' AS TEXT) WHERE id=?1", [&latest])?;
+        drop(db);
+        let mut db = Database::init(&path)?;
+        assert_eq!(open_study(&mut db)?.unwrap().attempt, active.attempt);
+        let issued = answer_and_next(&mut db, active, "e2e4")?.unwrap();
+        assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, latest);
+        let after_ordinary = state(&db)?;
+        assert_eq!(after_ordinary.0, before_capture.0);
+
+        let finish = |db: &mut Connection, issued: crate::study::Review, moves: [&str; 2]| -> Result<_> {
+            let crate::study::Activity::FullLine { puzzle, .. } = issued.activity else {
+                panic!("Expected the verified capture solution");
+            };
+            for (step, played) in [0, 2].into_iter().zip(moves) {
+                review::move_full_line(db, crate::full_line::Move {
+                    dataset: puzzle.dataset.clone(), play: puzzle.play, step,
+                    played: Some(played.to_owned()),
+                }, review::FullLineSurface::Study)?;
+            }
+            order::prepare_test(db, now)?;
+            Ok(review::next_at(db, Next {
+                after: Some(issued.attempt), dataset: Some(puzzle.dataset),
+            }, now)?.unwrap())
+        };
+        let issued = finish(&mut db, issued, ["h2h4", "h4h5"])?;
+        assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, older);
+        assert_eq!(state(&db)?, after_ordinary);
+        let issued = finish(&mut db, issued, ["a2a4", "a4a5"])?;
+        let expected = if active_card == "ordinary-new" { "ordinary-review" } else { "ordinary-new" };
+        assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, expected);
+        Ok(())
+    }
+
+    #[test]
     fn personal_tactics_are_due_without_using_daily_allocations() -> Result<()> {
         use crate::{full_line::Move, tactic_capture, tactic_import};
 

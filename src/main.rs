@@ -5528,13 +5528,13 @@ mod preview_tests {
     async fn authored_capture_checks_all_solver_variations_independently_of_source_links() -> Result<()> {
         use std::sync::atomic::Ordering::SeqCst;
 
-        async fn submit<S>(mut router: S, command: Value) -> Result<(StatusCode, Value)>
+        async fn submit<S>(mut router: S, path: &str, command: Value) -> Result<(StatusCode, Value)>
         where
             S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
         {
             let request = Request::builder()
                 .method("POST")
-                .uri("/api/tactics/capture")
+                .uri(path)
                 .header("host", "127.0.0.1:0")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(serde_json::to_vec(&command)?))?;
@@ -5555,7 +5555,7 @@ mod preview_tests {
             Runtime::new(database.clone(), writer::Writer::start(db, None)?, None)
                 .with_test_engine(owner),
         );
-        let router = router(Path::new("."), 0, app);
+        let router = router(Path::new("."), 0, app.clone());
         let command = |serial: usize, input| json!({
             "dataset":dataset,
             "request":format!("00000000-0000-4000-8000-{serial:012}"),
@@ -5584,7 +5584,7 @@ mod preview_tests {
                     let mut input = json!({"pgn":pgn,"format":format});
                     input[field] = policy;
                     serial += 1;
-                    let (status, reply) = submit(router.clone(), command(serial, input)).await?;
+                    let (status, reply) = submit(router.clone(), "/api/tactics/capture", command(serial, input)).await?;
                     if mode == 7 {
                         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field} {pgn}: {reply}");
                         assert_eq!(reply["code"], "capture_inconclusive");
@@ -5608,13 +5608,14 @@ mod preview_tests {
         // An older explicit format selects the start when both frames are near-best.
         // Explicitly choosing the old Lichess convention also retains its main-line-only route.
         behavior.store(0, SeqCst);
+        let mut latest = Value::Null;
         for (format, first_move) in [("lichess_pgn", "c2c4"), ("chess_com_puzzle", "e7e5")] {
             serial += 1;
             let input = json!({
                 "pgn":format!("[Link \"{CHAPTER}\"]\n\n1. c4 (1. d4) e5 2. Nc3 *"),
                 "format":format,
             });
-            let (status, older) = submit(router.clone(), command(serial, input)).await?;
+            let (status, older) = submit(router.clone(), "/api/tactics/capture", command(serial, input)).await?;
             assert_eq!(status, StatusCode::OK, "{format}: {older}");
             assert_eq!(older["puzzle"]["route"]["moves"][0], first_move);
             let answers: String = read.query_row(
@@ -5623,7 +5624,20 @@ mod preview_tests {
                 |row| row.get(0),
             )?;
             assert_eq!(serde_json::from_str::<Value>(&answers)?, json!([first_move]));
+            latest = older["id"].clone();
         }
+        let calls_before_study = calls.load(SeqCst);
+        app.test_writer().submit(true, |db| {
+            while !queue_store::seed_batch(db)? {}
+            daily_store::prepare_test_day(db, chrono::Utc::now().timestamp())
+        })?.wait().await?;
+        let (status, response) = submit(
+            router, "/api/study/next?source=captured", json!({"dataset":dataset})
+        ).await?;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let attempt = response["attempt"].as_i64().context("missing issued attempt")?;
+        assert_eq!(crate::study_store::test_attempt_card(&read, attempt)?, latest.as_str().unwrap());
+        assert_eq!(calls.load(SeqCst), calls_before_study);
         engine.abort();
         Ok(())
     }

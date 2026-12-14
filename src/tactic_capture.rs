@@ -130,10 +130,20 @@ impl Key {
         .transpose()
     }
 
-    pub fn apply(
+    #[cfg(test)]
+    pub(crate) fn apply(
         &self,
         database: &mut Connection,
         prepared: &tactic_import::Prepared,
+    ) -> Result<Value> {
+        self.apply_with(database, prepared, |_, _| Ok(()))
+    }
+
+    pub(crate) fn apply_with(
+        &self,
+        database: &mut Connection,
+        prepared: &tactic_import::Prepared,
+        on_accept: impl FnOnce(&rusqlite::Transaction<'_>, &str) -> Result<()>,
     ) -> Result<Value> {
         let tx = database.transaction()?;
         if let Some(reply) = self.receipt(&tx)? {
@@ -146,6 +156,7 @@ impl Key {
             "INSERT INTO tactic_capture_receipts(command,fingerprint,card_id,reply) VALUES (?1,?2,?3,?4)",
             params![self.request, self.fingerprint, puzzle.id, serde_json::to_string(&reply)?],
         )?;
+        on_accept(&tx, &puzzle.id)?;
         tx.commit()?;
         Ok(reply)
     }

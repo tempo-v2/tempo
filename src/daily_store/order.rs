@@ -101,7 +101,7 @@ pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
         .ok_or(Preparing)?;
     let regular = if cursor < size { read_entry(db, generation, cursor)? } else { None };
     if regular.as_ref().is_some_and(|entry| {
-        entry.pending_after == Some(crate::queue_store::GAME_PUZZLE_MISS_PRIORITY)
+        crate::queue_store::is_immediate_priority(entry.pending_after)
     }) {
         return Ok(regular);
     }
@@ -1056,8 +1056,9 @@ impl Input {
             self.introductions -= i64::from(member.introduction);
             entries.push(entry);
         }
+        let mut inserted_captures = 0;
         while entries.len() < WINDOW {
-            let selected = self.selected + entries.len() as i64;
+            let selected = self.selected + entries.len() as i64 - inserted_captures;
             let before = (self.balance, self.reviews, self.introductions);
             let Some(mut entry) = self.choose(selected) else {
                 return (entries, self.lanes_ready && !unavailable, unavailable);
@@ -1119,6 +1120,9 @@ impl Input {
             }
             if entry.affects_kind_order {
                 self.last = Some(entry.kind.clone());
+            }
+            if crate::queue_store::is_capture_priority(entry.pending_after) {
+                inserted_captures += 1;
             }
             entries.push(entry);
         }
@@ -1198,12 +1202,16 @@ impl Input {
     #[cfg(test)]
     fn build(&mut self) -> (Vec<Entry>, bool) {
         let mut entries = Vec::with_capacity(WINDOW);
+        let mut selected = self.selected;
         while entries.len() < WINDOW {
-            let Some(entry) = self.choose(self.selected + entries.len() as i64) else {
+            let Some(entry) = self.choose(selected) else {
                 return (entries, self.lanes_ready);
             };
             if entry.affects_kind_order {
                 self.last = Some(entry.kind.clone());
+            }
+            if !crate::queue_store::is_capture_priority(entry.pending_after) {
+                selected += 1;
             }
             entries.push(entry);
         }
