@@ -349,7 +349,9 @@ and do not replace the existing fresh-count and command-admission checks.
 
 A puzzle accepted through PGN Capture goes to the front of Study and Captured
 practice when it is active, unheld, unissued, and unscheduled. The newest
-eligible capture goes first. An active exercise resumes before it. Capture
+eligible capture goes first in ordinary Study and Captured practice. An active
+exercise resumes before it. The next unissued member of a grouped opening pass
+may be replanned. Explicit opening focus keeps its opening-only scope. Capture
 commits with its exact receipt and published puzzle version. Replaying the
 receipt adds no work. The priority offer consumes no daily slot and advances
 neither the ordinary mix nor spaced retries. Bury or an ungraded close releases

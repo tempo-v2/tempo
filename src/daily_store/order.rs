@@ -1884,6 +1884,39 @@ mod tests {
     }
 
     #[test]
+    fn pgn_capture_keeps_the_active_exercise_and_replans_the_unissued_opening_prefix() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("capture-pass-refill.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        prepare_two_due_opening_moves(&mut db, now)?;
+        let active = crate::review::next_at(&mut db, crate::study::Next { after: None, dataset: None }, now)?
+            .context("issued opening pass")?;
+        let day = day(&db, &day_at(now)?)?.context("current day")?;
+        let prefix = |db: &Connection| -> Result<Vec<String>> {
+            let mut remaining = super::super::CAPTURE_BYTES;
+            Ok(compatible_opening_prefix(db, &day, None, &mut remaining, &|| false)?
+                .into_iter().map(|(entry, _)| entry.card).collect())
+        };
+        let before = prefix(&db)?;
+        assert_eq!(before.len(), 1, "the active pass has one prepared continuation");
+        let capture = crate::tactic_capture::Command::<crate::tactic_import::Input> {
+            dataset: crate::db::dataset(&db)?,
+            request: "00000000-0000-4000-8000-000000000001".to_owned(),
+            input: serde_json::from_value(serde_json::json!({"pgn":"1. h4 d5 2. h5 *"}))?,
+        };
+        let key = capture.key("capture-pgn-v1")?;
+        let prepared = crate::tactic_import::fixture(capture.input)?;
+        key.apply_with(&mut db, &prepared, |tx, card| {
+            crate::queue_store::prepend_capture(tx, card, now)
+        })?;
+        assert!(prefix(&db)?.is_empty(), "the unissued opening continuation can be replanned");
+        let resumed = crate::review::next_at(&mut db, crate::study::Next { after: None, dataset: None }, now)?
+            .context("resumed opening exercise")?;
+        assert_eq!(resumed.attempt, active.attempt);
+        Ok(())
+    }
+
+    #[test]
     fn expired_refill_copy_discards_the_optional_prefix() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
