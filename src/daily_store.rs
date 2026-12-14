@@ -8345,8 +8345,12 @@ mod tests {
             assert_eq!(connection.total_changes(), writes);
             Ok(accepted["id"].as_str().unwrap().to_owned())
         };
-        let older = capture(&mut db, "00000000-0000-4000-8000-000000000001", "1. a4 d5 2. a5 *")?;
-        let latest = capture(&mut db, "00000000-0000-4000-8000-000000000002", "1. h4 d5 2. h5 *")?;
+        let latest = capture(&mut db, "00000000-0000-4000-8000-000000000001", "1. h4 d5 2. h5 *")?;
+        let older = capture(&mut db, "00000000-0000-4000-8000-000000000002", "1. a4 d5 2. a5 *")?;
+        assert_eq!(
+            capture(&mut db, "00000000-0000-4000-8000-000000000003", "1. h4 d5 2. h5 *")?,
+            latest
+        );
         assert_eq!(state(&db)?, before_capture);
         db.execute("UPDATE cards SET title=CAST(x'ff' AS TEXT) WHERE id=?1", [&latest])?;
         drop(db);

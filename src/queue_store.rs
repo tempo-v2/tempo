@@ -221,13 +221,18 @@ pub(crate) fn is_capture_priority(after: Option<i64>) -> bool {
 /// entry supplies the front position, without renumbering any existing work.
 pub(crate) fn prepend_capture(tx: &rusqlite::Transaction<'_>, card: &str, now: i64) -> Result<()> {
     tx.execute(
-        "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,immediate)
-         SELECT card_id,kind,availability_version,
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,immediate)
+         SELECT p.card_id,p.kind,p.availability_version,
                 min(?3,coalesce((SELECT available_after FROM queue_pending
                                  ORDER BY available_after LIMIT 1),?3))-1,?2,1
-         FROM prepared_queue
-         WHERE card_id=?1 AND kind='tactic' AND active=1 AND reserved=0
-           AND tactic_source='captured' AND due_at IS NULL AND tactic_hold_until IS NULL",
+         FROM prepared_queue p
+         WHERE p.card_id=?1 AND p.kind='tactic' AND p.active=1
+           AND p.tactic_source='captured' AND p.due_at IS NULL AND p.tactic_hold_until IS NULL
+           AND (p.reserved=0 OR EXISTS(SELECT 1 FROM queue_pending q
+                WHERE q.card_id=p.card_id AND q.available_after<?3))
+         ON CONFLICT(card_id) DO UPDATE SET
+           available_after=excluded.available_after,accepted_at=excluded.accepted_at
+         WHERE queue_pending.available_after<?3",
         params![card, now, GAME_PUZZLE_MISS_PRIORITY],
     )?;
     Ok(())
