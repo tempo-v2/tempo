@@ -1144,6 +1144,59 @@ mod tests {
     }
 
     #[test]
+    fn buried_pgn_capture_returns_as_ordinary_captured_work() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let mut db = db::Database::init(&fixture.path().join("study.sqlite3"))?;
+        let today = chrono::Utc::now().timestamp();
+        let yesterday = today - 36 * 60 * 60;
+        let dataset = db::dataset(&db)?;
+        let capture = crate::tactic_capture::Command::<crate::tactic_import::Input> {
+            dataset: dataset.clone(),
+            request: "00000000-0000-4000-8000-000000000001".to_owned(),
+            input: serde_json::from_value(serde_json::json!({"pgn":"1. h4 d5 2. h5 *"}))?,
+        };
+        let key = capture.key("capture-pgn-v1")?;
+        let prepared = crate::tactic_import::fixture(capture.input)?;
+        let accepted = key.apply_with(&mut db, &prepared, |tx, card| {
+            queue_store::prepend_capture(tx, card, yesterday)
+        })?;
+        let card = accepted["id"].as_str().unwrap();
+        prepare(&mut db, yesterday)?;
+        let attempt = next(&mut db, yesterday)?.unwrap();
+        let issued = current(&db, None, yesterday)?.unwrap();
+        assert_eq!(issued.card, card);
+        let command = intent(&db, 1, Action::Bury {
+            activity: issued.address,
+            day: learning::day_at(yesterday)?,
+        })?;
+        assert!(matches!(apply_at(&mut db, command, yesterday)?, Receipt::Buried { .. }));
+        daily_store::order::prepare_test(&mut db, yesterday)?;
+        assert!(next(&mut db, yesterday)?.is_none());
+        assert!(db::prior_review(&db, card)?.is_none());
+        assert!(!db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_pending WHERE card_id=?1)", [card], |row| row.get::<_, bool>(0),
+        )?);
+
+        let (release, _) = learning::next_study_day(yesterday)?;
+        add_tactic(&db, "ordinary", release - 60)?;
+        prepare(&mut db, today)?;
+        let regular = next(&mut db, today)?.unwrap();
+        assert_ne!(regular.attempt, attempt.attempt);
+        assert_eq!(study_store::test_attempt_card(&db, regular.attempt)?, "ordinary");
+        review::answer(&mut db, study::AnswerIntentV1 {
+            attempt: regular.attempt,
+            dataset: dataset.clone(),
+            action: study::AnswerAction::Play("e2e4".into()),
+        })?;
+        let captured = review::next_requested(&mut db, (
+            Next { after: Some(regular.attempt), dataset: Some(dataset) },
+            Some(queue_store::TacticSource::Captured),
+        ))?.unwrap();
+        assert_eq!(study_store::test_attempt_card(&db, captured.attempt)?, card);
+        Ok(())
+    }
+
+    #[test]
     fn buried_game_miss_is_fenced_by_later_legacy_revision() -> Result<()> {
         bury_game_miss(GameMissBury::BeforeRevision)
     }

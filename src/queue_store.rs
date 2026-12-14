@@ -1100,6 +1100,7 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
 /// Release exactly the addressed lease. An interrupted exercise is pending
 /// Queue work again, so its next presentation is identical to every other source.
 /// An unfinished target waits for one other actual selection when available.
+/// A one-shot Capture offer returns to its regular source backlog on close.
 /// Completion cannot clear a newer retry obligation saved during assessment.
 pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<()> {
     db.execute_batch("SAVEPOINT queue_finish")?;
@@ -1121,18 +1122,19 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
             && (kind != "opening" || opening_current(db, &card)?)
         {
             let spaced = "(SELECT selected+1 FROM queue_state WHERE singleton=1)";
-            let (column, immediate, after) = if kind == "tactic" {
+            let (column, immediate, after, recovery_guard) = if kind == "tactic" {
                 (",immediate", ",q.immediate",
-                    format!("CASE q.immediate WHEN 1 THEN {GAME_PUZZLE_MISS_PRIORITY} ELSE {spaced} END"))
+                    format!("CASE q.immediate WHEN 1 THEN {GAME_PUZZLE_MISS_PRIORITY} ELSE {spaced} END"),
+                    " AND (q.immediate=0 OR q.obligation IS NOT NULL)")
             } else {
-                ("", "", spaced.to_owned())
+                ("", "", spaced.to_owned(), "")
             };
             let inserted = db.execute(
                 &format!("INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation{column})
                  SELECT q.card_id,q.kind,q.availability,{after},
                     ?2,q.obligation{immediate} FROM queue_issued q
                  CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-                 WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability"),
+                 WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability{recovery_guard}"),
                 params![work, now],
             )?;
             if inserted != 0 && kind == "opening" {
