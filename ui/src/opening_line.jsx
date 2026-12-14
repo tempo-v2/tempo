@@ -83,7 +83,7 @@ export function decodeOpeningLine(body, dataset) {
     const board = new Chess(body.fen);
     const feedback = line.feedback;
     if (line.arrival !== undefined) {
-      if (!prompt || line.index !== 0 || line.revision !== 0 ||
+      if (!prompt || line.revision !== 0 || (line.index !== 0 && line.role !== "scheduled") ||
           !Array.isArray(line.arrival.moves) || line.arrival.moves.length !== 1 ||
           !line.arrival.moves.every(isMove)) throw invalid();
       const arrival = new Chess(line.arrival.fen);

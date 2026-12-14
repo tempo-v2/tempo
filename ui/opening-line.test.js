@@ -442,6 +442,168 @@ test("mounted Study delivers the same opening commands and effects for every tit
         }
       }
     }
+    for (const scenario of ["straight", "lost Next", "reload", "overlay", "hidden", "branch"]) {
+      const module = { exports: {} };
+      new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+      const { Study, Notifications } = module.exports;
+      const board = new Chess();
+      for (const san of ["e4", "e5", "Nf3", "Nc6"]) board.move(san);
+      const position = (opening, interactive = true) => ({
+        dataset, attempt: opening.run, kind: "opening", activity_mode: "opening_line",
+        color: "white", study_day: day, fen: board.fen(), result: null,
+        legal: interactive ? board.moves({ verbose: true }).map(move => move.lan) : [],
+        opening: { assessment: null, feedback: null, role: null, ...opening },
+      });
+      const initial = position({ run, revision: 4, index: 2, prompts: 3, phase: "prompt", role: "scheduled" });
+      board.move("Bc4");
+      const complete = position({ run, revision: 5, index: 2, prompts: 3, phase: "complete",
+        settled_feedback: true, assessment: 21,
+        feedback: { before: initial.fen, moves: ["f1c4"], correct: true, rating: "Good", shown: null },
+      }, false);
+      board.move("Bc5");
+      const successor = position({ run: run + 1, revision: 0, index: 3, prompts: 4, phase: "prompt",
+        role: "scheduled", arrival: { fen: complete.fen, moves: ["f8c5"] },
+      });
+      board.reset();
+      const reset = position({ run: run + 1, revision: 0, index: 0, prompts: 4, phase: "prompt",
+        role: "recall" });
+      const nextBodies = [];
+      const posted = [];
+      const cues = [];
+      const frames = [];
+      const leaveResponse = Promise.withResolvers();
+      const nextResponse = Promise.withResolvers();
+      let current = initial;
+      globalThis.openingJournal = {
+        pending: null, leave: null,
+        async save(entry) { this.pending = entry; return { saved: entry, status: "pending" }; },
+        async resolve() { this.pending = null; },
+        async handoff(intent) { this.pending = null; this.leave = intent; return true; },
+      };
+      const http = t.mock.method(globalThis, "fetch", async (path, options) => {
+        switch (new URL(path, "http://tempo.test").pathname) {
+          case "/api/context": return Response.json({ dataset });
+          case "/api/study": return Response.json(current);
+          case "/api/study/focus": return Response.json(null);
+          case "/api/study/counts":
+            return Response.json({ dataset, day, reviews: 2, new: 0, captured: 0, games: 0, immediate: 0, preparing: false });
+          case "/api/study/opening-label":
+          case "/api/study/game-departure": return Response.json(null);
+          case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
+          case "/api/study/opening-handoff": return Response.json(Boolean(current));
+          case "/api/study/opening-line": {
+            const intent = JSON.parse(options.body);
+            posted.push(intent.action);
+            if (intent.action.kind === "leave") {
+              current = null;
+              await leaveResponse.promise;
+            } else {
+              assert.equal(intent.action.movement, "f1c4");
+              current = complete;
+            }
+            return Response.json({ ...intent, view: current });
+          }
+          case "/api/study/next": {
+            nextBodies.push(JSON.parse(options.body));
+            if (["lost Next", "reload"].includes(scenario)) {
+              const { arrival, ...opening } = successor.opening;
+              current = { ...successor, opening };
+              if (nextBodies.length === 1) return new Promise(() => {});
+            } else {
+              await nextResponse.promise;
+              current = ["branch", "overlay", "hidden"].includes(scenario) ? reset : successor;
+            }
+            return Response.json(current);
+          }
+          default: assert.fail("Unexpected Study request " + path);
+        }
+      });
+      let root = createRoot(document.querySelector("main"));
+      const sounds = { play: cue => cues.push(cue), cancel() {} };
+      const render = overlayOpen => act(async () => root.render(createElement(Notifications, null,
+        createElement(Study, { sounds, playbackDelayMs: 30, overlayOpen }))));
+      const display = () => document.querySelector(".board-display");
+      const interactive = () => document.querySelector('[aria-label="Interactive chessboard"]')
+        ?.getAttribute("aria-disabled") === "false";
+      const record = () => {
+        if (display()?.dataset.fen) frames.push({ fen: display().dataset.fen, interactive: interactive() });
+      };
+      const observer = new window.MutationObserver(record);
+      observer.observe(document.querySelector("main"), {
+        subtree: true, childList: true, attributes: true, attributeFilter: ["data-fen", "aria-disabled"],
+      });
+      try {
+        await render(false);
+        await until(interactive, "Bc4 is available");
+        await move("f1c4");
+        await until(() => posted.at(-1)?.kind === "leave", "settled Bc4 Leave is delivered");
+        assert.equal(display().dataset.fen, complete.fen);
+        frames.length = 0;
+        cues.length = 0;
+        record();
+        if (scenario === "overlay") await render(true);
+        if (scenario === "hidden") {
+          await act(async () => {
+            Object.defineProperty(document, "hidden", { configurable: true, value: true });
+            document.dispatchEvent(new window.Event("visibilitychange"));
+          });
+        }
+        await act(async () => leaveResponse.resolve());
+        if (["overlay", "hidden"].includes(scenario)) {
+          await until(() => globalThis.openingJournal.leave, "Leave is accepted while motion is held");
+          assert.deepEqual(nextBodies, []);
+          assert.equal(interactive(), false);
+          if (scenario === "overlay") await render(false);
+          else await act(async () => {
+            delete document.hidden;
+            document.dispatchEvent(new window.Event("visibilitychange"));
+          });
+        }
+        await until(() => nextBodies.length > 0, "first Next delivery");
+        assert.deepEqual(nextBodies[0], ["overlay", "hidden"].includes(scenario)
+          ? { dataset, after: null }
+          : { dataset, after: null, opening_from: { run, revision: 5 } });
+        if (scenario === "lost Next") {
+          await until(() => button("Retry next card"), "the committed Next reply times out");
+          await clickAction("Retry next card");
+          await until(interactive, "retry resumes the committed c3 prompt");
+          assert.deepEqual(nextBodies[1], { dataset, after: null });
+          assert.equal(display().dataset.fen, successor.fen);
+          assert.deepEqual(cues, []);
+        } else if (scenario === "reload") {
+          await act(async () => root.unmount());
+          root = createRoot(document.querySelector("main"));
+          await render(false);
+          await until(interactive, "Current resumes the committed c3 prompt after remount");
+          assert.equal(display().dataset.fen, successor.fen);
+          assert.equal(nextBodies.length, 1);
+          assert.deepEqual(cues, []);
+        } else {
+          await act(async () => nextResponse.resolve());
+          await until(interactive, "successor board is interactive");
+          if (scenario === "straight") {
+            assert.equal(display().dataset.fen, successor.fen);
+            assert.ok(frames.some(frame => frame.fen === successor.fen && !frame.interactive),
+              "the Bc5 frame is locked through animation");
+            assert.ok(frames.every(frame => [complete.fen, successor.fen].includes(frame.fen)),
+              JSON.stringify(frames));
+            assert.deepEqual(cues, ["move-opponent"]);
+          } else {
+            assert.equal(display().dataset.fen, reset.fen);
+            assert.deepEqual(cues, []);
+          }
+        }
+        assert.deepEqual(posted.map(action => action.kind), ["play", "leave"],
+          "c3 stays unanswered and the handoff never replays a command");
+      } finally {
+        observer.disconnect();
+        if (scenario === "hidden") delete document.hidden;
+        leaveResponse.resolve();
+        nextResponse.resolve();
+        await act(async () => root.unmount());
+        http.mock.restore();
+      }
+    }
     desktop = true;
     for (const [bucket, captured, games, immediate, expected] of [
       ["immediate", { at_least: 10_000 }, 0, { at_least: 10_000 }, "10,000+ captured puzzles · 0 game puzzles"],

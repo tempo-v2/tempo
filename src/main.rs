@@ -1486,7 +1486,7 @@ struct NextScope {
 async fn next_review(
     State(api): State<application::NextReview>,
     Query(scope): Query<NextScope>,
-    Json(input): Json<study::Next>,
+    Json(input): Json<study::NextWire>,
 ) -> ApiResult {
     api.next_review(input, scope.source).await
 }

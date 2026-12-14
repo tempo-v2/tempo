@@ -77,6 +77,19 @@ pub struct Next {
 }
 
 #[derive(Deserialize)]
+pub struct NextWire {
+    #[serde(flatten)]
+    pub next: Next,
+    pub opening_from: Option<OpeningFrom>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+pub struct OpeningFrom {
+    pub run: i64,
+    pub revision: i64,
+}
+
+#[derive(Deserialize)]
 pub struct AnswerWire {
     attempt: i64,
     dataset: String,

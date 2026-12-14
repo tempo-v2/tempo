@@ -1,7 +1,9 @@
 //! Store capabilities for the interactive Study surface.
 //! Bind each route to one addressed operation before passing it to the handler.
 pub(crate) use super::{Command, Query, StudyCommand};
-use crate::study::{AcceptedView, AnswerIntentV1, Next, Review};
+use crate::study::{AcceptedView, AnswerIntentV1, NextWire, Review};
+#[cfg(test)]
+use crate::study::Next;
 use crate::study_store;
 use crate::{daily_store, full_line, opening_line, optional_read, review, writer::Writer};
 use serde_json::Value;
@@ -9,10 +11,10 @@ use std::path::PathBuf;
 
 pub(crate) fn next(
     writer: Writer,
-) -> StudyCommand<(Next, Option<crate::queue_store::TacticSource>), Option<Review>> {
+) -> StudyCommand<(NextWire, Option<crate::queue_store::TacticSource>), Option<Review>> {
     StudyCommand {
         writer,
-        apply: review::next_requested,
+        apply: review::next_wire,
     }
 }
 
