@@ -8351,6 +8351,30 @@ mod tests {
             capture(&mut db, "00000000-0000-4000-8000-000000000003", "1. h4 d5 2. h5 *")?,
             latest
         );
+        for (game, card) in [("shared-latest", &latest), ("shared-older", &older)] {
+            let day = day_at(now)?;
+            crate::games::test_puzzle_game(&db, game, Some(&day))?;
+            let route = crate::full_line_store::card_publication(&db, card)?.unwrap().route;
+            let exercise = crate::full_line::PublishedExercise::from_source(
+                "capture", card, "1".to_owned(), route,
+            )?;
+            let tx = db.transaction()?;
+            crate::game_puzzles::link_exercise(
+                &tx, game, 0, Some(day.parse()?), "Shared exercise", None, "e2e4", &exercise, false,
+            )?;
+            assert_eq!(
+                crate::game_puzzles::enroll_issued(&tx, exercise.key(), exercise.version())?.as_ref(),
+                Some(card),
+            );
+            tx.commit()?;
+        }
+        let withdraw = |connection: &mut Connection, game| -> Result<()> {
+            let tx = connection.transaction()?;
+            crate::game_puzzles::withdraw_material(&tx, game, 0)?;
+            tx.commit()?;
+            Ok(())
+        };
+        withdraw(&mut db, "shared-latest")?;
         assert_eq!(state(&db)?, before_capture);
         db.execute("UPDATE cards SET title=CAST(x'ff' AS TEXT) WHERE id=?1", [&latest])?;
         drop(db);
@@ -8379,6 +8403,11 @@ mod tests {
         let issued = finish(&mut db, issued, ["h2h4", "h4h5"])?;
         assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, older);
         assert_eq!(state(&db)?, after_ordinary);
+        withdraw(&mut db, "shared-older")?;
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM queue_issued WHERE card_id=?1)",
+            [&older], |row| row.get::<_, bool>(0),
+        )?);
         let issued = finish(&mut db, issued, ["a2a4", "a4a5"])?;
         let expected = if active_card == "ordinary-new" { "ordinary-review" } else { "ordinary-new" };
         assert_eq!(crate::study_store::test_attempt_card(&db, issued.attempt)?, expected);
