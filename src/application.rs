@@ -846,6 +846,7 @@ impl SavePgnCapture {
             Ok(commands::Capture {
                 key,
                 puzzle,
+                placement: commands::CapturePlacement::Next,
                 permit: None,
             })
         })
@@ -988,6 +989,7 @@ impl SaveLichessCapture {
         let capture = commands::Capture {
             key,
             puzzle,
+            placement: commands::CapturePlacement::Backlog,
             permit: Some(permit),
         };
         command_json(self.save.execute_before(capture, deadline).await.map_err(ApiError)?)

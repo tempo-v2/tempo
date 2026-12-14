@@ -101,7 +101,7 @@ pub(crate) fn head(db: &Connection, key: &str) -> Result<Option<Entry>> {
         .ok_or(Preparing)?;
     let regular = if cursor < size { read_entry(db, generation, cursor)? } else { None };
     if regular.as_ref().is_some_and(|entry| {
-        entry.pending_after == Some(crate::queue_store::GAME_PUZZLE_MISS_PRIORITY)
+        crate::queue_store::is_immediate_priority(entry.pending_after)
     }) {
         return Ok(regular);
     }
@@ -781,13 +781,13 @@ async fn read_pending(
            ORDER BY q.available_after,q.accepted_at,q.card_id LIMIT ?7
          )
          SELECT q.card_id,q.kind,p.availability_version,p.schedule_version,q.available_after,
-          NOT q.immediate AND EXISTS(SELECT 1 FROM daily_due d WHERE d.day=?1 AND d.generation=?2 AND d.card_id=q.card_id),
-          NOT q.immediate AND EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?1 AND n.kind=q.kind
+          q.available_after>=0 AND NOT q.immediate AND EXISTS(SELECT 1 FROM daily_due d WHERE d.day=?1 AND d.generation=?2 AND d.card_id=q.card_id),
+          q.available_after>=0 AND NOT q.immediate AND EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?1 AND n.kind=q.kind
             AND n.generation=CASE q.kind WHEN 'opening' THEN ?3 ELSE ?4 END
             AND CASE q.kind WHEN 'opening' THEN ?5 ELSE ?6 END
             AND n.committed=0 AND n.waiting=0 AND n.card_id=q.card_id AND p.tactic_source IS NULL),
           q.accepted_at,q.obligation,
-          NOT q.immediate AND (p.tactic_source IS NULL OR p.due_at IS NOT NULL),
+          q.available_after>=0 AND NOT q.immediate AND (p.tactic_source IS NULL OR p.due_at IS NOT NULL),
           coalesce(({eligible_scope}) AND p.active=1 AND p.availability_version=q.availability
            AND (p.kind='tactic' OR EXISTS(SELECT 1 FROM active_cards WHERE id=p.card_id))
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
@@ -1056,8 +1056,9 @@ impl Input {
             self.introductions -= i64::from(member.introduction);
             entries.push(entry);
         }
+        let mut inserted_captures = 0;
         while entries.len() < WINDOW {
-            let selected = self.selected + entries.len() as i64;
+            let selected = self.selected + entries.len() as i64 - inserted_captures;
             let before = (self.balance, self.reviews, self.introductions);
             let Some(mut entry) = self.choose(selected) else {
                 return (entries, self.lanes_ready && !unavailable, unavailable);
@@ -1119,6 +1120,9 @@ impl Input {
             }
             if entry.affects_kind_order {
                 self.last = Some(entry.kind.clone());
+            }
+            if crate::queue_store::is_capture_priority(entry.pending_after) {
+                inserted_captures += 1;
             }
             entries.push(entry);
         }
@@ -1198,12 +1202,16 @@ impl Input {
     #[cfg(test)]
     fn build(&mut self) -> (Vec<Entry>, bool) {
         let mut entries = Vec::with_capacity(WINDOW);
+        let mut selected = self.selected;
         while entries.len() < WINDOW {
-            let Some(entry) = self.choose(self.selected + entries.len() as i64) else {
+            let Some(entry) = self.choose(selected) else {
                 return (entries, self.lanes_ready);
             };
             if entry.affects_kind_order {
                 self.last = Some(entry.kind.clone());
+            }
+            if !crate::queue_store::is_capture_priority(entry.pending_after) {
+                selected += 1;
             }
             entries.push(entry);
         }
@@ -1872,6 +1880,39 @@ mod tests {
         assert_eq!(checks.get(), 10, "expired after staging the complete group");
         assert_eq!((input.balance, input.reviews, input.introductions, input.remaining), inventory);
         assert_eq!(input.choose(selected + 1).context("ready companion")?.card, second);
+        Ok(())
+    }
+
+    #[test]
+    fn pgn_capture_keeps_the_active_exercise_and_replans_the_unissued_opening_prefix() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = Database::init(&directory.path().join("capture-pass-refill.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        prepare_two_due_opening_moves(&mut db, now)?;
+        let active = crate::review::next_at(&mut db, crate::study::Next { after: None, dataset: None }, now)?
+            .context("issued opening pass")?;
+        let day = day(&db, &day_at(now)?)?.context("current day")?;
+        let prefix = |db: &Connection| -> Result<Vec<String>> {
+            let mut remaining = super::super::CAPTURE_BYTES;
+            Ok(compatible_opening_prefix(db, &day, None, &mut remaining, &|| false)?
+                .into_iter().map(|(entry, _)| entry.card).collect())
+        };
+        let before = prefix(&db)?;
+        assert_eq!(before.len(), 1, "the active pass has one prepared continuation");
+        let capture = crate::tactic_capture::Command::<crate::tactic_import::Input> {
+            dataset: crate::db::dataset(&db)?,
+            request: "00000000-0000-4000-8000-000000000001".to_owned(),
+            input: serde_json::from_value(serde_json::json!({"pgn":"1. h4 d5 2. h5 *"}))?,
+        };
+        let key = capture.key("capture-pgn-v1")?;
+        let prepared = crate::tactic_import::fixture(capture.input)?;
+        key.apply_with(&mut db, &prepared, |tx, card| {
+            crate::queue_store::prepend_capture(tx, card, now)
+        })?;
+        assert!(prefix(&db)?.is_empty(), "the unissued opening continuation can be replanned");
+        let resumed = crate::review::next_at(&mut db, crate::study::Next { after: None, dataset: None }, now)?
+            .context("resumed opening exercise")?;
+        assert_eq!(resumed.attempt, active.attempt);
         Ok(())
     }
 

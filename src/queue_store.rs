@@ -207,6 +207,51 @@ pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Resu
 
 // Selected positions are nonnegative; this priority precedes all spaced work.
 pub(crate) const GAME_PUZZLE_MISS_PRIORITY: i64 = -1;
+// Positive obligation IDs are Study attempts and negative IDs are Tactics plays.
+// Zero is a Queue-local lease marker for an issued one-shot PGN capture.
+const CAPTURE_LEASE: i64 = 0;
+
+pub(crate) fn is_immediate_priority(after: Option<i64>) -> bool {
+    after.is_some_and(|after| after <= GAME_PUZZLE_MISS_PRIORITY)
+}
+
+/// Priority values before the game-miss band are one-shot PGN captures.
+pub(crate) fn is_capture_priority(after: Option<i64>) -> bool {
+    after.is_some_and(|after| after < GAME_PUZZLE_MISS_PRIORITY)
+}
+
+/// Add only an unissued, unscheduled published capture. The first pending index
+/// entry supplies the front position, without renumbering any existing work.
+pub(crate) fn prepend_capture(tx: &rusqlite::Transaction<'_>, card: &str, now: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
+         SELECT p.card_id,p.kind,p.availability_version,
+                min(?3,coalesce((SELECT available_after FROM queue_pending
+                                 ORDER BY available_after LIMIT 1),?3))-1,?2
+         FROM prepared_queue p
+         WHERE p.card_id=?1 AND p.kind='tactic' AND p.active=1
+           AND p.tactic_source='captured' AND p.due_at IS NULL
+           AND (p.tactic_hold_until IS NULL OR p.tactic_hold_until<=?4)
+           AND (p.reserved=0 OR (
+                EXISTS(SELECT 1 FROM queue_pending q
+                       WHERE q.card_id=p.card_id AND q.obligation IS NULL AND q.immediate=0)
+                AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)))
+         ON CONFLICT(card_id) DO UPDATE SET
+           available_after=excluded.available_after,accepted_at=excluded.accepted_at
+         WHERE queue_pending.obligation IS NULL AND queue_pending.immediate=0",
+        params![card, now, GAME_PUZZLE_MISS_PRIORITY, daily_store::day_at(now)?],
+    )?;
+    Ok(())
+}
+
+/// A hold or independently accepted first grade supersedes an unissued introduction.
+pub(crate) fn cancel_capture_introduction(db: &Connection, card: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM queue_pending WHERE card_id=?1 AND available_after<?2",
+        (card, GAME_PUZZLE_MISS_PRIORITY),
+    )?;
+    Ok(())
+}
 
 /// Use a distinct obligation namespace for Tactics receipts. Ordinary
 /// attempts use positive SQLite row identifiers.
@@ -353,6 +398,7 @@ pub(crate) fn hold_card(
                 [],
             )?;
         } else {
+            cancel_capture_introduction(db, card)?;
             let (personal, unscheduled): (bool, bool) = db
                 .query_row(
                     "SELECT tactic_source IS NOT NULL,due_at IS NULL FROM prepared_queue WHERE card_id=?1",
@@ -449,9 +495,11 @@ fn issue(
         (",immediate", ",q.immediate IS 1", "")
     };
     let pending_guard = if preserve_pending { " AND 0" } else { "" };
+    let capture = is_capture_priority(entry.pending_after);
+    let issued_obligation = if capture { CAPTURE_LEASE.to_string() } else { "q.obligation".to_owned() };
     let query = format!(
         "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,obligation{column})
-         SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,q.obligation{value}
+         SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,{issued_obligation}{value}
          FROM prepared_queue p LEFT JOIN queue_pending q ON q.card_id=p.card_id{pending_guard}
          WHERE p.card_id=?1 AND p.active=1 AND p.availability_version=?3 AND p.schedule_version=?4
            AND p.kind=?8 AND q.available_after IS ?5 AND q.accepted_at IS ?6 AND q.obligation IS ?7{focus_guard}
@@ -473,7 +521,8 @@ fn issue(
             "UPDATE queue_state SET selected=selected+1,last_kind=?1 WHERE singleton=1",
             [kind],
         )?;
-    } else {
+    } else if !capture {
+        // Inserting a capture does not advance ordinary retry spacing.
         db.execute(
             "UPDATE queue_state SET selected=selected+1 WHERE singleton=1",
             [],
@@ -704,7 +753,7 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 daily_store::order::discard_game_entry(db, &entry)?;
                 continue;
             }
-            if entry.pending_after != Some(GAME_PUZZLE_MISS_PRIORITY) {
+            if !is_immediate_priority(entry.pending_after) {
                 daily_store::commit_slot(db, &entry.card, now)?;
             }
             let selected = issue(db, &entry, now, None, false)?;
@@ -793,6 +842,39 @@ pub(crate) fn select_tactic(
         )?,
     };
     anyhow::ensure!(!expired, Preparing);
+    if matches!(source, TacticSource::Captured) {
+        let capture = db.query_row(
+            "WITH head AS MATERIALIZED (
+               SELECT card_id,available_after,accepted_at
+               FROM queue_pending INDEXED BY queue_pending_order WHERE available_after<?1
+               ORDER BY available_after,accepted_at,card_id LIMIT 1
+             )
+             SELECT q.card_id,p.availability_version,p.schedule_version,q.available_after,q.accepted_at
+             FROM head q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+             WHERE p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL AND p.due_at IS NULL",
+            [GAME_PUZZLE_MISS_PRIORITY],
+            |row| Ok(daily_store::order::Entry {
+                card: row.get(0)?,
+                kind: "tactic".to_owned(),
+                availability: row.get(1)?,
+                schedule: row.get(2)?,
+                affects_kind_order: false,
+                balance: None,
+                pending_after: Some(row.get(3)?),
+                pending_accepted_at: Some(row.get(4)?),
+                obligation: None,
+                generation: 0,
+                ordinal: 0,
+                opening_pass: None,
+                opening_prepared: None,
+                opening_singleton: None,
+            }),
+        ).optional()?;
+        if let Some(entry) = capture {
+            db.execute("DELETE FROM queue_issued", [])?;
+            return issue(db, &entry, now, None, false).map(Some);
+        }
+    }
     for (operator, due) in [("<=", Some(now)), ("IS", None)] {
         let entry_from_row = |row: &rusqlite::Row<'_>| {
             Ok(daily_store::order::Entry {
@@ -1032,6 +1114,7 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
 /// Release exactly the addressed lease. An interrupted exercise is pending
 /// Queue work again, so its next presentation is identical to every other source.
 /// An unfinished target waits for one other actual selection when available.
+/// A one-shot Capture offer returns to its regular source backlog on close.
 /// Completion cannot clear a newer retry obligation saved during assessment.
 pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<()> {
     db.execute_batch("SAVEPOINT queue_finish")?;
@@ -1053,18 +1136,19 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
             && (kind != "opening" || opening_current(db, &card)?)
         {
             let spaced = "(SELECT selected+1 FROM queue_state WHERE singleton=1)";
-            let (column, immediate, after) = if kind == "tactic" {
+            let (column, immediate, after, recovery_guard) = if kind == "tactic" {
                 (",immediate", ",q.immediate",
-                    format!("CASE q.immediate WHEN 1 THEN {GAME_PUZZLE_MISS_PRIORITY} ELSE {spaced} END"))
+                    format!("CASE q.immediate WHEN 1 THEN {GAME_PUZZLE_MISS_PRIORITY} ELSE {spaced} END"),
+                    format!(" AND q.obligation IS NOT {CAPTURE_LEASE}"))
             } else {
-                ("", "", spaced.to_owned())
+                ("", "", spaced.to_owned(), String::new())
             };
             let inserted = db.execute(
                 &format!("INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation{column})
                  SELECT q.card_id,q.kind,q.availability,{after},
                     ?2,q.obligation{immediate} FROM queue_issued q
                  CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-                 WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability"),
+                 WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability{recovery_guard}"),
                 params![work, now],
             )?;
             if inserted != 0 && kind == "opening" {

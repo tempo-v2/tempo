@@ -58,6 +58,8 @@ case "${1:-develop}" in
     check_boundary opening_replacement::tests::conflict_sweep_observes_cancellation_while_filtering_unrelated_decisions
     check_boundary opening_edit::tests::route_edit_stops_during_saved_route_validation
     check_boundary tactic_capture::tests::retained_capture_and_game_backlogs_share_study_acceptance
+    check_boundary daily_store::tests::pgn_capture_prepends_the_exact_puzzle_without_advancing_daily_work
+    check_boundary daily_store::order::tests::pgn_capture_keeps_the_active_exercise_and_replans_the_unissued_opening_prefix
     check_boundary daily_store::tests::personal_tactics_are_due_without_using_daily_allocations
     check_boundary daily_store::tests::first_game_tactic_answer_keeps_its_prepared_successor
     check_boundary daily_store::tests::game_offer_scan_continues_after_optional_checkpoint_writer_expires
@@ -323,6 +325,8 @@ case "${1:-develop}" in
     check_boundary study_card_actions::tests::removed_game_puzzles_can_finish_tactics_without_study_effects
     check_boundary study_card_actions::tests::retained_removed_game_puzzle_keeps_ready_daily_due_and_exact_tactics_receipt
     check_boundary study_card_actions::tests::game_puzzle_date_correction_fences_due_on_the_bury_expiry_day
+    check_boundary study_card_actions::tests::buried_pgn_capture_returns_as_ordinary_captured_work
+    check_boundary study_card_actions::tests::pgn_capture_promotes_an_ungraded_backlog_reservation
     check_boundary study_card_actions::tests::buried_game_miss_is_fenced_by_later_legacy_revision
     check_boundary study_card_actions::tests::legacy_revision_prevents_bury_from_restoring_a_game_miss
     check_boundary study_card_actions::tests::current_game_miss_returns_above_due_work_after_bury_expires

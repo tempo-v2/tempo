@@ -213,9 +213,15 @@ command!(
     }
 );
 
+pub(crate) enum CapturePlacement {
+    Backlog,
+    Next,
+}
+
 pub(crate) struct Capture {
     pub(crate) key: tactic_capture::Key,
     pub(crate) puzzle: tactic_import::Prepared,
+    pub(crate) placement: CapturePlacement,
     pub(crate) permit: Option<SemaphorePermit<'static>>,
 }
 
@@ -223,9 +229,15 @@ command!(capture, Capture, Value, |db, capture| {
     let Capture {
         key,
         puzzle,
+        placement,
         permit: _permit,
     } = capture;
-    key.apply(db, &puzzle)
+    key.apply_with(db, &puzzle, |tx, card| {
+        if matches!(placement, CapturePlacement::Next) {
+            crate::queue_store::prepend_capture(tx, card, chrono::Utc::now().timestamp())?;
+        }
+        Ok(())
+    })
 });
 
 #[derive(Clone)]
