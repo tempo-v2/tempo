@@ -353,9 +353,8 @@ pub(super) async fn prepare_one(
                 // A blocked suffix may be prepared with its ready retry, but can
                 // never be issued on its own while the exact obligation remains.
                 if let Some(miss) = &checkpoint
-                    && ply >= miss.route.ply
                     && retry.is_none()
-                    && (ply == miss.route.ply || !opening_retry::ready(miss, recent.as_deref().unwrap_or_default()))
+                    && (ply <= miss.route.ply || !opening_retry::ready(miss, recent.as_deref().unwrap_or_default()))
                 {
                     waiting = true;
                     continue;
@@ -569,7 +568,7 @@ pub(super) async fn connect(
         let mut members = Vec::new();
         for (ply, card) in route.prepared.authored_occurrences() {
             if let Some((missed, _)) = route.checkpoint {
-                if (retry && ply < missed) || (!retry && ply >= missed) {
+                if !retry || ply < missed {
                     continue;
                 }
             }

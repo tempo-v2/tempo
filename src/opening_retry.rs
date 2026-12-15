@@ -19,6 +19,18 @@ pub(crate) struct Miss {
     pub after: i64,
 }
 
+/// Study looks up only the authoritative miss identity at its issued target.
+pub(crate) fn issued_checkpoint(
+    db: &Connection, route: &Address, card: &str, answer_version: &str, epoch: i64,
+) -> Result<Option<i64>> {
+    db.query_row(
+        "SELECT assessment FROM opening_route_miss
+         WHERE (line,version,ply,card,answer_version,reply_epoch)=(?1,?2,?3,?4,?5,?6)",
+        (&route.line, &route.version, route.ply, card, answer_version, epoch),
+        |row| row.get(0),
+    ).optional().map_err(Into::into)
+}
+
 pub(crate) fn for_route(db: &Connection, line: &str, version: &str) -> Result<Option<Miss>> {
     db.query_row(
         "SELECT ply,card,answer_version,reply_epoch,assessment,after_completion
@@ -48,7 +60,7 @@ pub(crate) fn record(
     assessment: i64,
     replaces: Option<i64>,
 ) -> Result<()> {
-    db.execute(
+    let wrote = db.execute(
         "INSERT INTO opening_route_miss(line,version,ply,card,answer_version,reply_epoch,assessment,after_completion)
          SELECT ?1,?2,?3,?4,?5,?6,?7,value FROM study_completion_clock WHERE singleton=1
          ON CONFLICT(line) DO UPDATE SET version=excluded.version,ply=excluded.ply,card=excluded.card,
@@ -60,6 +72,7 @@ pub(crate) fn record(
                    AND c.answer_version=opening_route_miss.answer_version)",
         (&route.line, &route.version, route.ply, card, answer_version, epoch, assessment, replaces),
     )?;
+    anyhow::ensure!(wrote == 1, crate::study::Conflict::Attempt);
     invalidate_order(db)?;
     Ok(())
 }

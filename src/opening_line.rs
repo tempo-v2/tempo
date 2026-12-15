@@ -463,15 +463,19 @@ pub(crate) fn start_pass(
         #[cfg(not(test))]
         None => return Err(ContextUnavailable.into()),
     };
+    let target_index = exercise.steps.iter().position(|step| step.target).ok_or(ContextUnavailable)?;
+    let target = exercise.content[target_index].as_ref().filter(|content| content.card == card)
+        .ok_or(ContextUnavailable)?;
     if let Some(((line, version), first_ply)) = exercise.source.as_ref().zip(exercise.first_ply)
-        && let Some(miss) = crate::opening_retry::for_route(db, line, version)?
-        && let Some(distance) = miss.route.ply.checked_sub(first_ply)
-        && distance % 2 == 0
-        && exercise.steps.get(distance / 2).is_some_and(|step| step.target)
-        && exercise.content[distance / 2].as_ref().is_some_and(|content|
-            content.card == miss.card && content.version == miss.answer_version && content.epoch == miss.epoch)
+        && let Some(assessment) = crate::opening_retry::issued_checkpoint(
+            db,
+            &crate::opening_retry::Address {
+                line: line.clone(), version: version.clone(), ply: first_ply + 2 * target_index,
+            },
+            &target.card, &target.version, target.epoch,
+        )?
     {
-        exercise.checkpoint = Some((distance / 2, miss.assessment));
+        exercise.checkpoint = Some((target_index, assessment));
     }
     let mut encoded = serde_json::to_string(&exercise)?;
     if encoded.len() > MAX_EXERCISE_BYTES && !exercise.repertoire_retries.is_empty() {
@@ -484,13 +488,6 @@ pub(crate) fn start_pass(
         &exercise.steps[0],
         exercise.checkpoint.is_some_and(|(index, _)| index > 0) || covered(db, &exercise, 0, &day)?,
     );
-    let target = exercise
-        .steps
-        .iter()
-        .position(|step| step.target)
-        .and_then(|index| exercise.content[index].as_ref())
-        .filter(|content| content.card == card)
-        .ok_or(ContextUnavailable)?;
     let attempt = insert_attempt(db, target)?;
     db.execute(
         "INSERT INTO opening_session_run(work,target,attempt,day,exercise,state,issued_repertoire_label)

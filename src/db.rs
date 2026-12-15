@@ -223,6 +223,12 @@ impl Database {
         )?)
     }
 
+    pub(crate) fn install_opening_retry(db: &Connection) -> Result<()> {
+        db.execute_batch(include_str!("opening_retry.sql"))?;
+        db.execute_batch(include_str!("opening_retry_projection.sql"))?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn remove_opening_retry_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(
@@ -275,6 +281,9 @@ impl Database {
         );
         let db = Self::create(path, version)?;
         db.execute_batch(&STUDY_ORDER_ROUTE_DEFER.replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+        // The current command code can seed an ordinary predecessor exercise.
+        // Empty retry storage exists only on this fixture connection.
+        db.execute_batch(&include_str!("opening_retry.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
         // Current fixture commands can seed an ordinary predecessor exercise.
         // Empty Game capabilities live only on this fixture connection.
         if version < GAME_OPENING_PRIORITY_SCHEMA {
@@ -709,7 +718,7 @@ impl Database {
             db.execute_batch(include_str!("game_puzzle_study.sql"))?;
         }
         if version >= OPENING_ROUTE_MISS_SCHEMA {
-            db.execute_batch(include_str!("opening_retry.sql"))?;
+            Self::install_opening_retry(&db)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -771,7 +780,7 @@ impl Database {
             tx.progress_handler(0, None::<fn() -> bool>);
             game_study?;
         }
-        tx.execute_batch(include_str!("opening_retry.sql"))?;
+        Self::install_opening_retry(&tx)?;
         crate::opening_line::migrate_current_first_ply(&tx)?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;

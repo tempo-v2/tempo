@@ -571,9 +571,6 @@ fn opening_pass_allowed(
     let Some(miss) = opening_retry::for_route(db, &pass.line, &pass.version)? else {
         return Ok(member.opening_retry.is_none());
     };
-    if member.ply < miss.route.ply {
-        return Ok(member.opening_retry.is_none());
-    }
     Ok(member.ply == miss.route.ply && member.card == miss.card
         && member.opening_retry == Some(miss.assessment)
         && opening_retry::ready(&miss, &opening_retry::recent(db)?))

@@ -106,6 +106,7 @@ struct Quantum {
     end: Cell<Option<Instant>>,
     sql_end: Arc<Mutex<Option<Instant>>>,
     empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
+    opening_retry_scan: RefCell<Option<order::OpeningRetryScan>>,
     correction_cursor: Cell<game_openings::correction_count::Cursor>,
     idle_reader: RefCell<Option<Connection>>,
     game_scan: RefCell<Option<game_openings::ScanContinuation>>,
@@ -2981,7 +2982,7 @@ pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
         [], |row| row.get::<_, bool>(0),
     )?;
     let current_opening_queue = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='opening_route_miss')",
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('opening_route_miss'))",
         [], |row| row.get::<_, bool>(0),
     )?;
     // Restore the predecessor layout after preparing it with today's Queue.
@@ -2989,7 +2990,7 @@ pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
         Database::add_game_study_queue_fixture(db)?;
     }
     if !current_opening_queue {
-        db.execute_batch(include_str!("opening_retry.sql"))?;
+        Database::install_opening_retry(db)?;
     }
     let result = prepare_required_test_day(db, now).and_then(|_| game_openings::prepare_test(db, now));
     if !current_opening_queue {

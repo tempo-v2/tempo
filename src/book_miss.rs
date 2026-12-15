@@ -1122,9 +1122,7 @@ mod tests {
         recover_forward(&path)?;
         let receipts = db.query_row("SELECT receipt FROM opening_miss_receipts", [], |r| r.get::<_, String>(0))?;
         daily_store::prepare_test_day(&mut db, now)?;
-        db.execute_batch(include_str!("opening_retry.sql"))?;
         let retained = next_opening(&mut db, now)?;
-        db::Database::remove_opening_retry_fixture(&db)?;
         assert_eq!(retained["opening"]["guide"], "e2e4");
         drop(db);
         db::Database::migrate_games(&path)?;
@@ -1404,7 +1402,7 @@ mod tests {
             };
             let old_retry = pending(&db)?;
             let request = "f1000000000000000000000000000006".to_owned();
-            let (line, repertoire) = db.query_row("SELECT id,repertoire_id FROM active_opening_routes", [],
+            let (line, repertoire): (String, String) = db.query_row("SELECT id,repertoire_id FROM active_opening_routes", [],
                 |r| Ok((r.get(0)?, r.get(1)?)))?;
             let dataset = db::dataset(&db)?;
             focus::apply(&mut db, focus::Command::Start {

@@ -69,14 +69,18 @@ correct answer releases only that checkpoint. An independent authored route
 may reuse the same card. An obsolete route or reply cannot bind to a newer
 version, issue a retry or prevent unrelated Study.
 
-Queue checks a checkpoint through an addressed read before issuing a target on
-its route. The order worker captures at most 64 checkpoint offers inside its
+Queue suspends the exact authored route while its checkpoint is pending and
+checks that address before issuing the retry. The order worker captures at most 64 checkpoint offers inside its
 existing SQL, byte and operation deadlines. Study does not read the completion
 clock or the prepared retry representation. Completion updates at most four
 recent-card rows and fences the prepared order when a checkpoint reaches its
 third distinct other card. Exact receipt replay adds zero writes. Schema 100
 also records the missing root ply of the single matching retained schema-99
 run in an addressed sidecar, without changing issued exercise or receipt bytes.
+An unanswered retained prompt receives a checkpoint when its miss is first
+accepted under schema 100. A miss already accepted before cutover keeps its
+original assessment and Queue obligation. Its correction and handoff create no
+second grade or replacement retry.
 
 An unfinished Leave yields to one other actual target selection for ordinary
 work. An unfinished checkpoint keeps its independent readiness and returns to
