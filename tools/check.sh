@@ -72,6 +72,7 @@ case "${1:-develop}" in
     check_boundary jobs::activity_progress::tests::failed_retained_archive_without_an_ordinal_releases_its_observer_slot
     check_boundary activity::tests::unfinished_cohorts_stay_in_the_rollup_while_other_jobs_run
     check_boundary activity::tests::completed_cohorts_cannot_block_new_progress_at_capacity
+    check_boundary activity::tests::concurrent_context_observations_never_lose_an_identity_change
     check_boundary daily_store::tests::correction_worker_waits_for_committed_goal_and_authoring_changes
     check_boundary job_store::tests::archive_cooldown_preserves_checkpoints_and_other_ready_jobs
     check_boundary jobs::tests::archive_comparison_waits_behind_foreground_with_its_checkpoint_intact

@@ -14,8 +14,8 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, OnceLock, RwLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicPtr, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -32,28 +32,64 @@ struct PublishedSnapshot {
 }
 type Published = Arc<RwLock<Option<PublishedSnapshot>>>;
 
+#[derive(Default)]
+struct Identity {
+    dataset: AtomicPtr<String>,
+    changed: AtomicBool,
+}
+
+impl Identity {
+    fn observe(&self, dataset: &str) {
+        let mut current = self.dataset.load(Ordering::Acquire);
+        if current.is_null() {
+            let proposed = Box::into_raw(Box::new(dataset.to_owned()));
+            match self.dataset.compare_exchange(
+                current,
+                proposed,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(installed) => {
+                    // The unpublished allocation still belongs solely to this caller.
+                    unsafe { drop(Box::from_raw(proposed)) };
+                    current = installed;
+                }
+            }
+        }
+        // Publication installs one immutable allocation. It is never replaced and
+        // outlives every borrow of Identity.
+        if unsafe { &*current } != dataset {
+            self.changed.store(true, Ordering::Release);
+        }
+    }
+
+    fn dataset(&self) -> Option<&str> {
+        // The pointer is either null or the immutable allocation owned by self.
+        unsafe { self.dataset.load(Ordering::Acquire).as_ref() }.map(String::as_str)
+    }
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        let installed = *self.dataset.get_mut();
+        if !installed.is_null() {
+            // Last owner, so no caller can hold a reference into the allocation.
+            unsafe { drop(Box::from_raw(installed)) };
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct View {
-    dataset: Arc<OnceLock<String>>,
-    binding: Arc<AtomicBool>,
-    identity_changed: Arc<AtomicBool>,
+    identity: Arc<Identity>,
     started: Instant,
     snapshot: Published,
 }
 
 impl View {
     pub(crate) fn observe_dataset(&self, dataset: &str) {
-        if self.dataset.get().is_none()
-            && self
-                .binding
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            let _ = self.dataset.set(dataset.to_owned());
-        }
-        if self.dataset.get().is_some_and(|prior| prior != dataset) {
-            self.identity_changed.store(true, Ordering::Release);
-        }
+        self.identity.observe(dataset);
     }
 }
 
@@ -76,9 +112,9 @@ pub(crate) async fn read(
     let Some(Extension(view)) = view else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    match view.dataset.get() {
+    match view.identity.dataset() {
         None => return StatusCode::PRECONDITION_REQUIRED.into_response(),
-        Some(dataset) if dataset != &address.dataset => {
+        Some(dataset) if dataset != address.dataset => {
             return StatusCode::CONFLICT.into_response();
         }
         Some(_) => {}
@@ -92,7 +128,7 @@ pub(crate) async fn read(
     let Some((second, bytes)) = snapshot else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if view.identity_changed.load(Ordering::Acquire) {
+    if view.identity.changed.load(Ordering::Acquire) {
         return StatusCode::CONFLICT.into_response();
     }
     if elapsed_seconds(view.started).saturating_sub(second) > 10 {
@@ -215,9 +251,7 @@ impl Collector {
             .ok()?;
         Some(Self {
             view: View {
-                dataset: Arc::new(OnceLock::new()),
-                binding: Arc::new(AtomicBool::new(false)),
-                identity_changed: Arc::new(AtomicBool::new(false)),
+                identity: Arc::new(Identity::default()),
                 started,
                 snapshot,
             },
@@ -1063,6 +1097,26 @@ mod tests {
         assert_eq!(state.snapshot(5).progress[0].completed, 2);
         assert_eq!(state.cohorts.len(), COHORTS);
         assert!(!state.snapshot(5).truncated);
+    }
+
+    #[test]
+    fn concurrent_context_observations_never_lose_an_identity_change() {
+        for different in [false, true] {
+            let identity = Identity::default();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|workers| {
+                workers.spawn(|| {
+                    barrier.wait();
+                    identity.observe("first");
+                });
+                workers.spawn(|| {
+                    barrier.wait();
+                    identity.observe(if different { "other" } else { "first" });
+                });
+            });
+            assert!(identity.dataset().is_some());
+            assert_eq!(identity.changed.load(Ordering::Acquire), different);
+        }
     }
 
     #[tokio::test]
