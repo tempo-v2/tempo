@@ -1152,7 +1152,7 @@ impl Input {
         let (entries, complete, failed) =
             self.build_prepared(witnesses, &alternates, grouping, quantum).await;
         quantum.limit_sql(db, deadline, stop);
-        (entries, complete, unavailable || failed)
+        (entries, complete && !self.retry_scan_pending, unavailable || failed)
     }
 
     async fn build_prepared(
