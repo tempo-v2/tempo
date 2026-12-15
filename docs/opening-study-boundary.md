@@ -52,8 +52,10 @@ graded or clear unrelated work, and earlier accepted receipts remain valid.
 An authored-route miss creates one checkpoint at the exact published line,
 route version, learner ply, reply version and epoch, and accepted assessment.
 The first authoritative assessment and the checkpoint commit together. The
-accepted correction displays the authored reply and leaves through the same
-receipt-driven handoff as a finished line.
+accepted correction displays the issued reply and leaves through the same
+receipt-driven handoff as a finished line. Rollover and authoring withdrawal
+can end a blind prompt. They leave already accepted miss feedback available
+until its terminal handoff.
 
 The checkpoint becomes eligible after three distinct other Daily Study cards
 have an accepted assessment. Intermediate moves, skipped cards, direct

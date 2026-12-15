@@ -236,6 +236,37 @@ fn italian_targets_in_both_orders_recall_shared_prefix_once_and_stop_at_target()
 }
 
 #[test]
+fn accepted_miss_handoff_survives_day_rollover_or_authored_reply_withdrawal() -> Result<()> {
+    for withdraw in [false, true] {
+        let mut f = Fixture::new()?;
+        let cards = f.route(&GP)?;
+        let prompt = f.start(&cards[3])?;
+        let miss = f.input(&prompt, json!({"kind":"play","movement":"d2d4"}));
+        let accepted = f.command(miss.clone())?;
+        assert_eq!(accepted.reply["view"]["opening"]["feedback"]["rating"], "Again");
+        if withdraw {
+            f.db.execute("UPDATE cards SET active=0 WHERE id=?1", [&cards[3]])?;
+        } else {
+            f.now += 86_400;
+        }
+        let writes = f.db.total_changes();
+        let retained = serde_json::to_value(current_at(&f.db, f.now)?.context("accepted feedback")?)?;
+        assert_eq!(retained["opening"]["phase"], "correction");
+        assert_eq!(f.command(miss)?.reply, accepted.reply);
+        assert_eq!(f.db.total_changes(), writes);
+        let terminal = f.send(&retained, json!({"kind":"replay"}))?;
+        assert_eq!(terminal["opening"]["phase"], "complete");
+        assert_eq!(terminal["opening"]["index"], 0);
+        assert_eq!(terminal["opening"]["feedback"]["moves"], json!(["e2e4","e7e5"]));
+        assert_eq!(terminal["opening"]["assessment"], retained["opening"]["assessment"]);
+        let leave = f.command(f.input(&terminal, json!({"kind":"leave"})))?;
+        assert!(leave.reply["view"].is_null());
+        assert_eq!(f.assessments()?, 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn passive_current_cannot_resume_yesterdays_deep_prompt_as_todays_recall() -> Result<()> {
     let mut f = Fixture::new()?;
     let cards = f.route(&GP)?;

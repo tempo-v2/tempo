@@ -969,6 +969,11 @@ fn assessment_route(db: &Connection, run: &Run) -> Result<Option<crate::opening_
     }))
 }
 
+fn accepted_miss_feedback(state: &session::State) -> bool {
+    matches!(state.phase, Phase::Correction | Phase::Accepted)
+        && state.feedback.as_ref().is_some_and(|feedback| !feedback.correct)
+}
+
 pub fn current(db: &Connection) -> Result<Option<Review>> {
     current_at(db, chrono::Utc::now().timestamp())
 }
@@ -980,7 +985,8 @@ pub fn current_at(db: &Connection, now: i64) -> Result<Option<Review>> {
     if matches!(
         run.state.phase,
         Phase::Prompt | Phase::Accepted | Phase::Correction
-    ) && (run.day != learning::day_at(now)? || !content_current(db, &run, run.state.index)?)
+    ) && !accepted_miss_feedback(&run.state)
+        && (run.day != learning::day_at(now)? || !content_current(db, &run, run.state.index)?)
     {
         // A passive read cannot accept a command or release Queue work. Keep
         // the revision so Leave can close the saved exercise normally, but
@@ -1166,11 +1172,13 @@ pub fn apply(
     let mut finished = None;
     let mut graded_play = false;
     let mut assessment = None;
+    let missed_feedback = accepted_miss_feedback(&run.state);
     let close_missed = matches!(action, Action::Advance)
-        && run.state.phase == Phase::Accepted
-        && run.state.feedback.as_ref().is_some_and(|feedback| !feedback.correct);
+        && run.state.phase == Phase::Accepted && missed_feedback;
+    let play_missed_feedback = run.state.phase == Phase::Correction && missed_feedback
+        && matches!(action, Action::Replay | Action::Play { .. });
     let next = run.state.index + usize::from(matches!(action, Action::Advance) && !close_missed);
-    let valid = matches!(action, Action::Leave)
+    let valid = matches!(action, Action::Leave) || close_missed || play_missed_feedback
         || run.day == day
             && next < run.exercise.steps.len()
             && content_current(db, &run, next)?

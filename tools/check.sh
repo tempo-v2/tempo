@@ -366,6 +366,7 @@ case "${1:-develop}" in
     check_boundary review::tests::retained_orphan_opening_lease_is_released_for_a_witnessed_retry
     check_boundary opening_miss::tests::retired_and_restored_reply_or_reset_rejects_an_unaccepted_preview
     check_boundary opening_miss::tests::schema_78_miss_receipt_and_pending_tokens_survive_authority_migration
+    check_boundary opening_line::tests::accepted_miss_handoff_survives_day_rollover_or_authored_reply_withdrawal
     check_boundary opening_line::tests::opening_adapter_stages_assessment_without_writing_learning_or_queue
     check_boundary writer::tests::claimed_background_unavailable_is_not_retried
     check_boundary db::interactive::tests::claimed_tactic_save_delivers_its_receipt_after_the_admission_deadline
