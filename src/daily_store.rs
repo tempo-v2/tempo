@@ -7629,25 +7629,21 @@ mod tests {
         assert_eq!(opening_action(&mut db, &resumed, action)?, missed);
         assert_eq!(db.total_changes(), after_again);
         let focused_again = db.query_row(
-            "SELECT opening_focus,obligation FROM queue_pending WHERE card_id=?1",
+            "SELECT line,assessment FROM opening_route_miss WHERE card=?1",
             [&selected.card],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         )?;
-        assert_eq!(focused_again.0, request);
-        assert_eq!(focused_again.1, resumed["attempt"].as_i64().unwrap());
+        assert_eq!(focused_again.0, book);
+        assert_eq!(focused_again.1, missed["opening"]["assessment"].as_i64().unwrap());
         let corrected = opening_action(&mut db, &missed, json!({"kind":"play","movement":"c2c4"}))?;
         assert_eq!(corrected["opening"]["phase"], "complete");
         opening_action(&mut db, &corrected, json!({"kind":"leave"}))?;
-        let repeat = open_study(&mut db)?.expect("focused Again");
-        assert_eq!(
-            crate::study_store::unanswered_card(&db)?,
-            Some(selected.card)
-        );
-        assert!(answer_and_next(&mut db, repeat, "c2c4")?.is_none());
+        prepare_test_day(&mut db, now)?;
+        assert!(open_study(&mut db)?.is_none(), "an exhausted focus cannot shorten the wait");
         assert_eq!(ordinary(&db)?, retained);
         assert_eq!(
-            db.query_row("SELECT count(*) FROM attempts", [], |r| r.get::<_, i64>(0))?,
-            2
+            db.query_row("SELECT count(*) FROM attempts WHERE result IS NOT NULL", [], |r| r.get::<_,i64>(0))?,
+            1
         );
         focus::apply(
             &mut db,
@@ -7658,16 +7654,9 @@ mod tests {
         )?;
         db.execute("UPDATE queue_state SET selected=?1", [retained.1])?;
         prepare_test_day(&mut db, now)?;
-        let ordinary_again = queue_store::select(&db, now)?.expect("ordinary Again after stop");
-        assert_eq!(ordinary_again.card, root_card);
-        assert_eq!(
-            db.query_row(
-                "SELECT obligation FROM queue_issued WHERE work=?1",
-                [ordinary_again.work],
-                |r| r.get::<_, i64>(0)
-            )?,
-            retained.0
-        );
+        assert!(queue_store::select(&db, now)?.is_none(),
+            "the ordinary retry cannot bypass the same interrupted authored route");
+        assert_eq!(ordinary(&db)?, retained);
         Ok(())
     }
 

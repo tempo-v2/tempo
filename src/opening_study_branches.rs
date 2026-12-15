@@ -503,6 +503,13 @@ mod tests {
             daily_store::prepare_test_day(&mut db, now)?;
 
             let predecessor_prompt = preseason.then(|| issue(&mut db, now)).transpose()?;
+            if preseason {
+                db.execute(
+                    "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply')
+                     WHERE id=(SELECT run FROM opening_session_current)",
+                    [],
+                )?;
+            }
             let predecessor_receipt = if result == "replay" {
                 let view = predecessor_prompt
                     .as_ref()

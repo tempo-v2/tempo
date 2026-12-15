@@ -780,6 +780,9 @@ async fn add_opening_retry_offers(
     let focus = focus.map(|scope| (scope.repertoire.as_str(), scope.color.as_str(), scope.line.as_deref()));
     let mut offers = Vec::new();
     let mut seen = HashSet::new();
+    if !crate::opening_retry::has_pending(db)? {
+        return Ok(false);
+    }
     let recent = crate::opening_retry::recent(db)?;
     let limit = (Instant::now() + OPENING_REFILL_BUDGET)
         .min(deadline.checked_sub(ORDER_FINISH_BUDGET).unwrap_or(deadline));
@@ -2088,6 +2091,23 @@ mod tests {
                 completed + 1, "accepted retries do not duplicate completion evidence");
             after = Some(next.attempt);
         }
+        {
+            let day = day(&db, &day_at(now)?)?.context("current day")?;
+            let revision = db.query_row("SELECT revision FROM study_order_state", [], |r| r.get(0))?;
+            let mut pending = VecDeque::new();
+            let mut remaining = super::super::CAPTURE_BYTES;
+            let quantum = super::super::Quantum::default();
+            assert!(daily_plan::complete_inline(add_opening_retry_offers(
+                &db, &day, revision, None, &mut pending, &mut remaining,
+                Instant::now(), None, &quantum,
+            ))?, "a scan expiring before its first page still needs background work");
+            assert!(pending.is_empty());
+            assert!(!daily_plan::complete_inline(add_opening_retry_offers(
+                &db, &day, revision, None, &mut pending, &mut remaining,
+                Instant::now() + Duration::from_secs(2), None, &quantum,
+            ))?);
+            assert_eq!(pending.len(), 1, "the same cursor recovers its ready opening");
+        }
         db.execute(
             "UPDATE cards SET answers=json_array('not-a-legal-chess-move')
              WHERE kind='opening' AND answers=json_array('e1g1')",
@@ -2818,6 +2838,7 @@ mod tests {
             basis, key, revision, selected, captured_size: 0, entries,
             complete: false, opening_unavailable: false,
             witnesses: WitnessRecovery {
+                retry_scan_pending: false,
                 authoring: Some(authoring),
                 missing: (0..DEFER_BATCH).map(|i| (format!("missing-{i}"), 1, 1)).collect(),
             },

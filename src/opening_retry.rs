@@ -186,8 +186,15 @@ pub(crate) fn candidate_page(
     Ok((offers, (count == limit).then_some(cursor)))
 }
 
+pub(crate) fn has_pending(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM opening_route_miss WHERE after_completion>=0)", [],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn completed(db: &Connection, card: &str) -> Result<bool> {
-    if !db.query_row("SELECT EXISTS(SELECT 1 FROM opening_route_miss)", [], |row| row.get::<_, bool>(0))? {
+    if !has_pending(db)? {
         return Ok(false);
     }
     let before = recent(db)?;

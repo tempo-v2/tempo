@@ -825,7 +825,9 @@ fn departure_disclosure_requires_the_current_revealed_revision() -> Result<()> {
         cards[0]
     );
     let accepted = f.play(&revealed, "e2e4")?;
-    let next = f.advance(&accepted)?;
+    assert_eq!(accepted["opening"]["phase"], "complete");
+    f.send(&accepted, json!({"kind":"leave"}))?;
+    let next = f.start(&cards[3])?;
     assert!(disclosed_step(&f.db, query(&accepted))?.is_none());
     assert!(disclosed_step(&f.db, query(&next))?.is_none());
     Ok(())

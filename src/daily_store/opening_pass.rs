@@ -648,6 +648,69 @@ mod tests {
     use std::{cell::Cell, time::Duration};
 
     #[test]
+    fn retry_on_an_authored_prelude_requires_a_current_exact_prefix() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&files.path().join("prelude-retry.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let author = |pgn: &str, start_at, repertoire: Option<&str>| -> Result<String> {
+            catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: "Prelude retry proof".into(),
+                    color: "white".into(),
+                    route: chess::parse_gap_pgn(pgn)?.main,
+                    start_at,
+                },
+                repertoire,
+            )
+        };
+        let root = author("1. Nf3 Nf6 2. g3 g6 3. Bg2 *", 0, None)?;
+        let line = author("1. Nf3 Nf6 2. g3 g6 3. Bg2 Bg7 4. O-O *", 6, Some(&root))?;
+        author("1. g3 g6 2. Nf3 Nf6 3. Bg2 Bg7 4. O-O *", 0, Some(&root))?;
+        let raw: String = db.query_row("SELECT route FROM active_opening_routes WHERE id=?1", [&line], |r| r.get(0))?;
+        let route: chess::Route = serde_json::from_str(&raw)?;
+        let position = chess::position_id(&chess::board_at(&route,4)?);
+        let (card, version, epoch): (String, String, i64) = db.query_row(
+            "SELECT a.id,a.answer_version,r.epoch FROM active_opening_position a
+             JOIN current_opening_catalog_reply r ON r.card=a.id WHERE a.position_id=?1",
+            [&position], |result| Ok((result.get(0)?,result.get(1)?,result.get(2)?)),
+        )?;
+        db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
+        let assessment = db.last_insert_rowid();
+        let exact = opening_retry::Address { line, version: chess::id(&[&raw]), ply: 4 };
+        opening_retry::record(&db, &exact, &card, &version, epoch, assessment,None)?;
+        for other in ["a", "b", "c"] {
+            opening_retry::completed(&db, other)?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let (availability, schedule) = db.query_row(
+            "SELECT availability_version,schedule_version FROM prepared_queue WHERE card_id=?1",
+            [&card], |r| Ok((r.get(0)?,r.get(1)?)),
+        )?;
+        let entry = Entry {
+            card, kind: "opening".into(), availability, schedule, affects_kind_order: true,
+            balance: None, pending_after: None, pending_accepted_at: None, obligation: None,
+            opening_retry: Some(assessment), generation: 0, ordinal: 0,
+            opening_pass: None, opening_prepared: None, opening_singleton: None,
+        };
+        let day = daily_store::day(&db, &daily_store::day_at(now)?)?.context("prepared day")?;
+        let prepare = |db: &Connection| {
+            crate::daily_plan::complete_inline(prepare_one(
+                db, &day, None, &entry, &mut daily_store::CAPTURE_BYTES.clone(),
+                Instant::now() + Duration::from_secs(2), &daily_store::Quantum::default(),
+            ))
+        };
+        assert!(prepare(&db)?.is_some(), "the original exact prefix is authored");
+        crate::opening_catalog::archive_line(&db, &root)?;
+        assert!(opening_retry::offer(&db, assessment, &entry.card)?.is_some(),
+            "the transposition preserves the exact reply incarnation");
+        assert!(prepare(&db)?.is_none(),
+            "a transposition cannot authorize a retired exact prelude");
+        Ok(())
+    }
+
+    #[test]
     fn alternate_routes_stop_after_first_unadmitted_probe() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let db = crate::db::Database::init(&directory.path().join("alternate-budget.sqlite3"))?;
