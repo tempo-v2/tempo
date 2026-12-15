@@ -2227,6 +2227,13 @@ mod tests {
         let mut census = SearchCensus::default();
         assert!(census.advance(&reader, 1).is_err());
 
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        writer.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name }
+                if table_name != "simple_game_tactic_work" => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
         let board = chess::position(FEN)?;
         let tx = writer.transaction()?;
         for ply in 0..3 {
