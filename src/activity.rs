@@ -411,7 +411,7 @@ fn describe(operation: Operation) -> Descriptor {
         ),
         Operation::ScanGameAdmission => (
             "Tactic Detection",
-            "Games queued for scanning",
+            "Game scan assignments queued",
             "src/job_store.rs",
             "record_archive_result",
         ),

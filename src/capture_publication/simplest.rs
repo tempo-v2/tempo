@@ -123,17 +123,15 @@ pub(crate) fn advance_collection_reuse(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in work {
             if reuse_shared_frame(tx, id, archive)? == 0 {
-                let searches: Option<u64> = tx.query_row(
+                let inserted = tx.execute(
                     "INSERT INTO simple_game_tactic_work(game_id,ply,revision,position_id,played,fen,candidates,legal,
                         archive,review_saved,collection_detector_revision)
                      SELECT game_id,ply,?3,position_id,played,fen,candidates,legal,?2,1,revision
                      FROM simple_game_tactic_work WHERE id=?1 AND collection_detector_revision IS NULL
-                     ON CONFLICT(game_id,ply,revision) DO NOTHING
-                     RETURNING CASE WHEN json_valid(legal) THEN json_array_length(legal) ELSE 0 END",
+                     ON CONFLICT(game_id,ply,revision) DO NOTHING",
                     params![id, archive, COLLECTION_SLOT],
-                    |row| row.get(0),
-                ).optional()?;
-                admissions.searches += searches.unwrap_or_default();
+                )?;
+                admissions.findings += inserted as u64;
             }
             tx.execute("DELETE FROM game_puzzle_reuse_pending WHERE work=?1", [id])?;
         }

@@ -45,7 +45,9 @@ findings. Readable work keeps its own search count.
 
 Durable scan and qualification owners report committed admissions as fixed
 counts. Scan jobs, game scan assignments, retained findings and identified
-qualification searches have separate units. They are never added to the
+qualification searches have separate units. Retained collection fallback
+reports a finding when its saved record queues work, before interpreting roots.
+These counts are never added to the
 engine admission count because one item can move through several queues.
 The Games writer returns a claimed transaction's result before a caller can
 retry or retire the turn, so the runner can report successful commits without
