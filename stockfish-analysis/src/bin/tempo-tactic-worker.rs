@@ -73,6 +73,13 @@ enum Turn {
     QueueDeferred,
 }
 
+fn try_engine_admission(admission: &Semaphore) -> std::result::Result<tokio::sync::SemaphorePermit<'_>, tokio::sync::TryAcquireError> {
+    admission.try_acquire().inspect_err(|_| {
+        tempo_activity_wire::timing(tempo_activity_wire::Operation::StockfishAdmission,
+            tempo_activity_wire::Outcome::Busy, Duration::ZERO);
+    })
+}
+
 async fn turn(
     path: &Path,
     engine: &Stockfish,
@@ -133,9 +140,7 @@ async fn turn(
             if Instant::now() + Duration::from_secs(5) > search_deadline {
                 break Failure::Timeout;
             }
-            let Ok(permit) = admission.try_acquire() else {
-                tempo_activity_wire::timing(tempo_activity_wire::Operation::StockfishAdmission,
-                    tempo_activity_wire::Outcome::Busy, Duration::ZERO);
+            let Ok(permit) = try_engine_admission(admission) else {
                 break Failure::Busy;
             };
             let (depth, coverage) = if let Some(probe) = exchange_probe.take() {
@@ -320,7 +325,7 @@ async fn glyph_turn(path: &Path, engine: &Stockfish, admission: &Semaphore) -> R
     else {
         return Ok(false);
     };
-    let Ok(_permit) = admission.try_acquire() else {
+    let Ok(_permit) = try_engine_admission(admission) else {
         return Ok(false);
     };
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -485,7 +490,7 @@ async fn serve_engine(
             use wire::QuickRootPairReply::{Compared, Failure};
             let response = if budget <= ENGINE_CLEANUP_MARGIN {
                 Failure(wire::QuickRootsReply::TimedOut {})
-            } else if let Ok(_permit) = admission.try_acquire() {
+            } else if let Ok(_permit) = try_engine_admission(admission) {
                 let result = engine
                     .quick_root_pair_until(
                         [request.fen, second_fen.clone()],
@@ -521,7 +526,7 @@ async fn serve_engine(
         }
     };
     let deadline = accepted_at + Duration::from_secs(5);
-    let reply = match admission.try_acquire() {
+    let reply = match try_engine_admission(admission) {
         Err(_) => EngineReply::Busy,
         Ok(_permit) => {
             let result = engine
@@ -582,7 +587,7 @@ async fn compare_replies(
     if moves[0] == moves[1] {
         return ReplyComparison::Unavailable;
     }
-    let Ok(_permit) = admission.try_acquire() else {
+    let Ok(_permit) = try_engine_admission(admission) else {
         return ReplyComparison::Busy;
     };
     let result = engine
@@ -648,7 +653,7 @@ async fn quick_roots(
     deadline: Instant,
 ) -> wire::QuickRootsReply {
     use wire::QuickRootsReply;
-    let Ok(_permit) = admission.try_acquire() else {
+    let Ok(_permit) = try_engine_admission(admission) else {
         return QuickRootsReply::Busy {};
     };
     let result = engine
@@ -675,7 +680,7 @@ async fn threat_pair(
     if deadline.saturating_duration_since(Instant::now()) <= ENGINE_CLEANUP_MARGIN {
         return Unavailable;
     }
-    let Ok(_permit) = admission.try_acquire() else { return Busy };
+    let Ok(_permit) = try_engine_admission(admission) else { return Busy };
     let result = engine.best_pair_until(
         fens, wire::THREAT_DEPTH, (deadline - ENGINE_CLEANUP_MARGIN).into_std(), async {
             let _ = reader.read_u8().await;

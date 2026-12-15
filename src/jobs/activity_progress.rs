@@ -213,7 +213,7 @@ impl Scan {
         }
         let ArchiveCheckpoint::Ordinal { v2 } = ArchiveCheckpoint::decode(cursor.as_deref())?
         else {
-            return Ok(false);
+            return Ok(self.publish(version, 0, (0, None, state)));
         };
         // Report the remaining legacy scope if a retained ID cursor was converted.
         let legacy = v2.legacy_after_id.as_deref();
@@ -493,6 +493,31 @@ mod tests {
             "a completed multi-page job must free observer capacity"
         );
         assert_eq!(scan.last_report, Some((65, Some(65), ProgressState::Done)));
+        Ok(())
+    }
+    #[test]
+    fn failed_retained_archive_without_an_ordinal_releases_its_observer_slot() -> anyhow::Result<()>
+    {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE jobs(id INTEGER PRIMARY KEY, detector_version INTEGER, status TEXT, cursor TEXT, parent_id INTEGER);
+             INSERT INTO jobs VALUES (1,1,'failed','retained-checkpoint',NULL);",
+        )?;
+        let mut scan = Scan::new(Address {
+            id: 1,
+            operation: Operation::ForkScan,
+            whole_archive: true,
+            collection: false,
+        });
+        let mut retired = false;
+        for _ in 0..16 {
+            if scan.observe(&db)? {
+                retired = true;
+                break;
+            }
+        }
+        assert!(retired);
+        assert_eq!(scan.last_report, Some((0, None, ProgressState::Failed)));
         Ok(())
     }
 }

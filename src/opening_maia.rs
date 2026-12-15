@@ -35,6 +35,8 @@ pub(crate) async fn read(route: crate::chess::Route) -> Result<View> {
         return Ok(View::Terminal);
     }
     let Ok(slot) = SLOT.try_acquire() else {
+        tempo_activity_wire::timing(tempo_activity_wire::Operation::OpeningModelAdmission,
+            tempo_activity_wire::Outcome::Busy, Duration::ZERO);
         return Ok(View::Busy);
     };
     // Keep the physical slot even if the browser or HTTP task disconnects.

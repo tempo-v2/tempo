@@ -116,6 +116,7 @@ pub enum Operation {
     DailyModel,
     CoverageModel,
     OpeningModel,
+    OpeningModelAdmission,
     OpeningPreparation,
     DailyPreparation,
     OpeningPatterns,

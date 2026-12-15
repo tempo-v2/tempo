@@ -336,7 +336,7 @@ fn describe(operation: Operation) -> Descriptor {
             "Stockfish",
             "Worker admission",
             "stockfish-analysis/src/bin/tempo-tactic-worker.rs",
-            "tempo_tactic_worker::turn",
+            "tempo_tactic_worker::try_engine_admission",
         ),
         Operation::DatabaseRead => (
             "Database",
@@ -379,6 +379,12 @@ fn describe(operation: Operation) -> Descriptor {
             "Opening model",
             "src/opening_maia.rs",
             "opening_maia::evaluate",
+        ),
+        Operation::OpeningModelAdmission => (
+            "Model Analysis",
+            "Opening model admission",
+            "src/opening_maia.rs",
+            "opening_maia::read",
         ),
         Operation::OpeningPreparation => (
             "Other Tempo Services",
@@ -813,7 +819,7 @@ impl State {
                     .into_iter()
                     .filter(|item| {
                         first_active.is_none_or(|first| {
-                            item.value.state == ProgressState::Running || item.seen >= first
+                            item.value.state != ProgressState::Done || item.seen >= first
                         })
                     })
                     .collect();
@@ -856,8 +862,16 @@ impl State {
                 } else {
                     "done"
                 };
+                let incomplete_hold = group.iter().any(|item| {
+                    matches!(
+                        item.value.state,
+                        ProgressState::Paused | ProgressState::Failed
+                    )
+                });
                 let eta_seconds = total
-                    .filter(|_| state == "running" && observed >= 3 && elapsed > 0)
+                    .filter(|_| {
+                        state == "running" && !incomplete_hold && observed >= 3 && elapsed > 0
+                    })
                     .map(|total| {
                         elapsed
                             .saturating_mul(total.saturating_sub(completed))
@@ -966,6 +980,28 @@ mod tests {
         );
         assert_eq!(state.snapshot(100).progress[0].state, "stale");
         assert!(state.snapshot(100).progress[0].eta_seconds.is_none());
+    }
+
+    #[test]
+    fn unfinished_cohorts_stay_in_the_rollup_while_other_jobs_run() {
+        let mut state = State::default();
+        let Event::Progress(mut paused) = progress(1, 1, 4) else {
+            unreachable!()
+        };
+        paused.state = ProgressState::Paused;
+        state.accept(0, Event::Progress(paused), false);
+        state.accept(5, progress(2, 2, 0), false);
+        state.accept(10, progress(2, 3, 3), false);
+        let group = &state.snapshot(10).progress[0];
+        assert_eq!(
+            (
+                group.completed,
+                group.total,
+                group.cohorts,
+                group.eta_seconds
+            ),
+            (7, Some(20), 2, None)
+        );
     }
 
     #[tokio::test]
