@@ -89,6 +89,8 @@ pub struct ExchangeProbe {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
+    CacheGet { key: String },
+    CachePut { key: String, frame: Value },
     NextRetained,
     NextShared,
     Status,
@@ -347,4 +349,8 @@ pub struct GlyphWork {
     pub movement: Option<String>,
     pub cached_engine: Option<String>,
     pub defense_fen: Option<String>,
+}
+
+pub fn stockfish_cache_path(database: &Path) -> PathBuf {
+    socket_path(database).with_file_name("sf-cache")
 }

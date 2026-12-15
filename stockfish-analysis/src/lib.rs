@@ -4,10 +4,10 @@ mod uci;
 use serde::{Deserialize, Serialize};
 use shakmaty::{CastlingMode, Chess, Color, EnPassantMode, Position, fen::Fen, uci::UciMove};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     future::{Future, pending},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -56,7 +56,7 @@ pub enum Coverage {
     BestOf { moves: Vec<String> },
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Analysis {
     Evaluated {
@@ -69,14 +69,14 @@ pub enum Analysis {
     },
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Terminal {
     Checkmate { winner: Side },
     Stalemate,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     White,
@@ -92,7 +92,7 @@ impl From<Color> for Side {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Line {
     pub first_move: String,
     pub variation: Vec<String>,
@@ -100,14 +100,14 @@ pub struct Line {
 }
 
 /// Engine estimates are relative to White. Mate distance is in moves.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Score {
     Centipawns { white: i32 },
     Mate { winner: Side, moves: u32 },
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Error {
     InvalidRequest { reason: &'static str },
@@ -119,10 +119,48 @@ pub enum Error {
     Incomplete,
 }
 
+pub type CacheFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub trait AnalysisCache: Send + Sync {
+    fn get(&self, key: String) -> CacheFuture<'_, Option<Analysis>>;
+    fn put(&self, key: String, frame: Analysis) -> CacheFuture<'_, ()>;
+}
+
+#[derive(PartialEq, Eq)]
+struct ExecutableIdentity {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl From<std::fs::Metadata> for ExecutableIdentity {
+    fn from(value: std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: value.dev(),
+            inode: value.ino(),
+            bytes: value.len(),
+            modified: (value.mtime(), value.mtime_nsec()),
+            changed: (value.ctime(), value.ctime_nsec()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CacheState {
+    flights: BTreeMap<String, Weak<tokio::sync::Mutex<()>>>,
+    recent: std::collections::VecDeque<(String, Analysis)>,
+}
+
 #[derive(Clone)]
 pub struct Stockfish {
     executable: Arc<PathBuf>,
     slot: Arc<Semaphore>,
+    cache: Option<Arc<dyn AnalysisCache>>,
+    executable_identity: Option<Arc<(ExecutableIdentity, [u8; 32])>>,
+    cache_state: Arc<Mutex<CacheState>>,
 }
 
 impl Stockfish {
@@ -131,7 +169,40 @@ impl Stockfish {
         Self {
             executable: Arc::new(executable),
             slot: Arc::new(Semaphore::new(1)),
+            cache: None,
+            executable_identity: None,
+            cache_state: Arc::default(),
         }
+    }
+
+    /// Compose the optional managed cache once, before admitting requests.
+    pub fn with_cache(mut self, cache: Arc<dyn AnalysisCache>) -> Self {
+        use sha2::{Digest, Sha256};
+        use std::io::Read;
+        const MAX_ENGINE_BYTES: u64 = 256 * 1024 * 1024;
+        self.executable_identity = (|| {
+            let file = std::fs::File::open(self.executable.as_ref()).ok()?;
+            let identity = ExecutableIdentity::from(file.metadata().ok()?);
+            let mut file = file.take(MAX_ENGINE_BYTES + 1);
+            let mut hash = Sha256::new();
+            let count = std::io::copy(&mut file, &mut hash).ok()?;
+            let checked = ExecutableIdentity::from(file.get_ref().metadata().ok()?);
+            (count <= MAX_ENGINE_BYTES && checked == identity)
+                .then(|| Arc::new((identity, hash.finalize().into())))
+        })();
+        self.cache = Some(cache);
+        self
+    }
+
+    fn current_digest(&self) -> Option<[u8; 32]> {
+        let (identity, digest) = self.executable_identity.as_deref()?;
+        let current = ExecutableIdentity::from(std::fs::metadata(self.executable.as_ref()).ok()?);
+        (*identity == current).then_some(*digest)
+    }
+
+    /// A separate physical slot sharing the managed process cache.
+    pub fn separate_lane(&self) -> Self {
+        Self { slot: Arc::new(Semaphore::new(1)), ..self.clone() }
     }
 
     pub async fn analyze(&self, request: Request) -> Result<Analysis, Error> {
@@ -253,6 +324,95 @@ impl Stockfish {
         if Instant::now() >= deadline {
             return Err(Error::Timeout);
         }
+        let mut progress = tempo_activity_wire::EngineAdmission::new(N as u64);
+        tokio::pin!(cancel);
+        let digest = self.current_digest();
+        let keys = positions.each_ref().map(|(_, search)| {
+            digest.map(|engine| search.cache_key(engine))
+        });
+        // A paired request must never hold one position while waiting for
+        // another lane. Single-position requests share one flight per key.
+        let _flight = if N == 1 {
+            if let Some(key) = &keys[0] {
+                let slot = {
+                    let mut cache = self.cache_state.lock().unwrap();
+                    cache.flights.retain(|_, slot| slot.strong_count() > 0);
+                    let entry = cache.flights.entry(key.clone()).or_default();
+                    entry.upgrade().unwrap_or_else(|| {
+                        let slot = Arc::new(tokio::sync::Mutex::new(()));
+                        *entry = Arc::downgrade(&slot);
+                        slot
+                    })
+                };
+                tokio::select! {
+                    biased;
+                    () = &mut cancel => return Err(Error::Cancelled),
+                    guard = tokio::time::timeout_at(deadline.into(), slot.lock_owned()) => {
+                        Some(guard.map_err(|_| Error::Timeout)?)
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut result: [Option<Analysis>; N] = std::array::from_fn(|_| None);
+        let mut pending = Vec::with_capacity(N);
+        let mut addresses = Vec::with_capacity(N);
+        for (index, (board, search)) in positions.into_iter().enumerate() {
+            let key = keys[index].clone();
+            if let (Some(cache), Some(key)) = (&self.cache, &key) {
+                let until = deadline.min(Instant::now() + Duration::from_millis(30));
+                let recent = self.cache_state.lock().unwrap().recent.iter()
+                    .find(|(digest, _)| digest == key).map(|(_, frame)| frame.clone());
+                let cached = if recent.is_some() {
+                    recent
+                } else { tokio::select! {
+                    biased;
+                    () = &mut cancel => return Err(Error::Cancelled),
+                    cached = tokio::time::timeout_at(until.into(), cache.get(key.clone())) => cached.ok().flatten(),
+                }};
+                if let Some(frame) = cached.filter(|frame| self.current_digest() == digest && search.accepts_cached(&board, frame)) {
+                    result[index] = Some(frame);
+                    progress.reused();
+                    continue;
+                }
+            }
+            addresses.push((index, key));
+            pending.push((board, search));
+        }
+        if !pending.is_empty() {
+            let completed = self.search_positions(pending, deadline, &mut cancel, progress).await?;
+            for ((index, key), frame) in addresses.into_iter().zip(completed) {
+                if let (Some(cache), Some(key)) = (&self.cache, key) {
+                    if self.current_digest() == digest
+                        && serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() <= 32768)
+                    {
+                        {
+                            let mut state = self.cache_state.lock().unwrap();
+                            if state.recent.len() == 32 {
+                                state.recent.pop_front();
+                            }
+                            state.recent.push_back((key.clone(), frame.clone()));
+                        }
+                        let until = deadline.min(Instant::now() + Duration::from_millis(30));
+                        let _ = tokio::time::timeout_at(until.into(), cache.put(key, frame.clone())).await;
+                    }
+                }
+                result[index] = Some(frame);
+            }
+        }
+        Ok(result.map(|frame| frame.expect("each requested position has a result")))
+    }
+
+    async fn search_positions(
+        &self,
+        positions: Vec<(Chess, Search)>,
+        deadline: Instant,
+        cancel: impl Future<Output = ()>,
+        mut progress: tempo_activity_wire::EngineAdmission,
+    ) -> Result<Vec<Analysis>, Error> {
         use tempo_activity_wire::{timing, Operation, Outcome};
         let slot = self
             .slot
@@ -269,7 +429,8 @@ impl Stockfish {
         thread::Builder::new()
             .name("tempo-stockfish".to_owned())
             .spawn(move || {
-                let activity = tempo_activity_wire::PhysicalWork::start(Operation::Stockfish);
+                let wait = progress.start();
+                let activity = tempo_activity_wire::PhysicalWork::start_after(Operation::Stockfish, wait);
                 let analysis = runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -286,9 +447,11 @@ impl Stockfish {
                 let outcome = match &analysis {
                     Ok(_) => Outcome::Ok,
                     Err(Error::Timeout) => Outcome::Timeout,
+                    Err(Error::Cancelled) => Outcome::Cancelled,
                     Err(_) => Outcome::Failed,
                 };
                 activity.finish(outcome);
+                progress.finish(analysis.is_ok());
                 let _ = reply.send(analysis);
             })
             .map_err(|_| Error::EngineUnavailable)?;
@@ -455,6 +618,39 @@ impl Search {
         ))
     }
 
+    fn cache_key(&self, engine: [u8; 32]) -> String {
+        use sha2::{Digest, Sha256};
+        // Managed Stockfish uses embedded networks and fixed UCI options.
+        let position = Sha256::digest(self.position_command.as_bytes());
+        let mut analysis = Sha256::new();
+        analysis.update(b"tempo-stockfish-v1\0threads=1\0hash=16\0");
+        analysis.update(position);
+        analysis.update(engine);
+        analysis.update((self.lines as u32).to_be_bytes());
+        analysis.update([self.quick_min_depth.unwrap_or(0)]);
+        analysis.update(self.command());
+        format!("{:x}", analysis.finalize())
+    }
+
+    fn accepts_cached(&self, board: &Chess, analysis: &Analysis) -> bool {
+        let Analysis::Evaluated { engine, depth, lines } = analysis else {
+            return false;
+        };
+        let mut seen = HashSet::new();
+        engine.starts_with("Stockfish ") && engine.len() <= 138
+            && (self.quick_min_depth.unwrap_or(self.depth)..=self.depth).contains(depth)
+            && lines.len() == self.lines
+            && lines.iter().all(|line| {
+                (!matches!(line.score, Score::Mate { moves: 0, .. }))
+                    && (self.quick_min_depth.is_none() || line.variation.len() == 1)
+                    && uci::parse_variation(board, line.variation.iter().map(String::as_str))
+                        .is_ok_and(|(root, variation)| {
+                            self.roots.contains(&root) && root.to_string() == line.first_move
+                                && variation == line.variation && seen.insert(root)
+                        })
+            })
+    }
+
     fn command(&self) -> String {
         let mut command = format!("go depth {}", self.depth);
         if self.quick_min_depth.is_some() {
@@ -485,6 +681,31 @@ mod history_tests {
                 depth: 14,
             },
         }
+    }
+
+    #[test]
+    fn analysis_address_is_stable_across_root_order_and_distinguishes_search_inputs() {
+        let search = |fen: &str, roots: &[&str], depth| {
+            Search::validate(Request {
+                fen: fen.into(),
+                options: Options {
+                    depth,
+                    coverage: Coverage::Moves { moves: roots.iter().map(|root| (*root).into()).collect() },
+                },
+            }).unwrap().1
+        };
+        let engine = [1; 32];
+        let baseline = search(START, &["e2e4", "d2d4"], 10).cache_key(engine);
+        assert_eq!(baseline.len(), 64);
+        assert_eq!(baseline, search(START, &["d2d4", "e2e4"], 10).cache_key(engine));
+        assert_ne!(baseline, search(START, &["e2e4", "d2d4"], 11).cache_key(engine));
+        assert_ne!(baseline, search(START, &["e2e4"], 10).cache_key(engine));
+        assert_ne!(baseline, search(START, &["e2e4", "d2d4"], 10).cache_key([2; 32]));
+        assert_ne!(baseline, search(&START.replace("0 1", "1 1"), &["e2e4", "d2d4"], 10).cache_key(engine));
+
+        let (board, with_history) = Search::validate_history(request(), &["e2e4".into()]).unwrap();
+        let position = Fen::from_position(&board, EnPassantMode::Legal).to_string();
+        assert_ne!(with_history.cache_key(engine), search(&position, &["e7e5"], 14).cache_key(engine));
     }
 
     #[test]

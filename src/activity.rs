@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tempo_activity_wire::{
-    Event, MESSAGE_BYTES, Operation, Outcome, Progress, ProgressState, Source, Timing,
+    EngineBacklog, Event, MESSAGE_BYTES, Operation, Outcome, Progress, ProgressState, Source, Timing,
 };
 
 const COHORTS: usize = 128;
@@ -276,6 +276,7 @@ struct Snapshot {
     second: u64,
     truncated: bool,
     progress: Vec<Rollup>,
+    stockfish_backlog: Option<EngineBacklog>,
     services: Vec<Service>,
     history: Vec<Minute>,
     producers: Vec<Producer>,
@@ -289,6 +290,8 @@ struct Producer {
     stale: bool,
     cpu_percent: Option<u64>,
     reaped_cpu_ms: Option<u64>,
+    recent_child_cpu_percent: Option<u64>,
+    engine_queue: tempo_activity_wire::EngineQueue,
     #[serde(skip)]
     cpu_ms: Option<u64>,
     #[serde(skip)]
@@ -399,6 +402,30 @@ fn describe(operation: Operation) -> Descriptor {
             "Worker admission",
             "stockfish-analysis/src/bin/tempo-tactic-worker.rs",
             "tempo_tactic_worker::try_engine_admission",
+        ),
+        Operation::ScanJobAdmission => (
+            "Tactic Detection",
+            "Game scan jobs queued",
+            "src/job_store.rs",
+            "start_archive_scan",
+        ),
+        Operation::ScanGameAdmission => (
+            "Tactic Detection",
+            "Game scan assignments queued",
+            "src/job_store.rs",
+            "record_archive_result",
+        ),
+        Operation::QualificationFindingAdmission => (
+            "Stockfish",
+            "Findings queued for qualification",
+            "src/game_pipeline.rs",
+            "apply_detector_in",
+        ),
+        Operation::QualificationSearchAdmission => (
+            "Stockfish",
+            "Searches queued for qualification",
+            "src/capture_publication/simplest.rs",
+            "record_collection",
         ),
         Operation::DatabaseRead => (
             "Database",
@@ -564,6 +591,7 @@ struct Minute {
     operations: BTreeMap<Operation, Totals>,
     cpu_peak_percent: BTreeMap<Source, u64>,
     child_cpu_peak_percent: BTreeMap<Operation, u64>,
+    enqueued: BTreeMap<Operation, u64>,
 }
 
 struct Cohort {
@@ -593,6 +621,7 @@ struct State {
     history: VecDeque<Minute>,
     producers: BTreeMap<Source, (u64, Producer)>,
     truncated_until: u64,
+    stockfish_backlog: Option<(u64, EngineBacklog)>,
     children: BTreeMap<(Source, Operation, u32), ChildCpu>,
 }
 
@@ -654,6 +683,7 @@ impl State {
         reaped_cpu_ms: Option<u64>,
         active: [u64; 4],
         children: [[u32; 2]; 8],
+        engine_queue: tempo_activity_wire::EngineQueue,
     ) {
         let previous = self.producers.get(&source);
         let cpu_percent = previous.and_then(|(seen, old)| {
@@ -661,6 +691,12 @@ impl State {
                 return None;
             }
             Some(cpu_ms?.checked_sub(old.cpu_ms?)? / (10 * (second - *seen)))
+        });
+        let recent_child_cpu_percent = previous.and_then(|(seen, old)| {
+            if old.pid != pid || *seen >= second {
+                return None;
+            }
+            Some(reaped_cpu_ms?.checked_sub(old.reaped_cpu_ms?)? / (10 * (second - *seen)))
         });
         let mut current = BTreeMap::new();
         for [index, child] in children {
@@ -672,7 +708,7 @@ impl State {
                 (
                     Source::Server,
                     Operation::OpeningModel | Operation::CoverageModel
-                ) | (Source::TacticWorker, Operation::Stockfish)
+                ) | (Source::TacticWorker | Source::GlyphWorker, Operation::Stockfish)
                     | (Source::DailyQueue, Operation::DailyModel)
             ) {
                 continue;
@@ -725,6 +761,8 @@ impl State {
                     cpu_percent,
                     cpu_ms,
                     reaped_cpu_ms,
+                    recent_child_cpu_percent,
+                    engine_queue,
                     active,
                 },
             ),
@@ -739,6 +777,7 @@ impl State {
                 dropped,
                 cpu_ms,
                 reaped_cpu_ms,
+                engine_queue,
                 active,
                 children,
             } if external == (source != Source::Server) => {
@@ -751,9 +790,22 @@ impl State {
                     reaped_cpu_ms,
                     active,
                     children,
+                    engine_queue,
                 );
             }
             Event::Heartbeat { .. } => {}
+            Event::Enqueued { operation, units }
+                if !external || operation == Operation::Stockfish =>
+            {
+                let count = self.minute(second).enqueued.entry(operation).or_default();
+                *count = count.saturating_add(units);
+            }
+            Event::Enqueued { .. } => {}
+            Event::EngineBacklog(backlog) => {
+                if !external {
+                    self.stockfish_backlog = Some((second, backlog));
+                }
+            }
             Event::Timing(timing) => {
                 if external
                     && !matches!(
@@ -873,7 +925,13 @@ impl State {
     fn active(&self, operation: Operation, second: u64) -> Option<u64> {
         let slot = tempo_activity_wire::physical_slot(operation)?;
         let source = match operation {
-            Operation::Stockfish => Source::TacticWorker,
+            Operation::Stockfish => {
+                return [Source::TacticWorker, Source::GlyphWorker].into_iter()
+                    .filter_map(|source| self.producers.get(&source))
+                    .filter(|(seen, _)| second.saturating_sub(*seen) <= 8)
+                    .map(|(_, producer)| producer.active[slot])
+                    .reduce(u64::saturating_add);
+            }
             Operation::DailyModel => Source::DailyQueue,
             _ => Source::Server,
         };
@@ -1017,6 +1075,9 @@ impl State {
             second,
             truncated: second < self.truncated_until,
             progress,
+            stockfish_backlog: self.stockfish_backlog
+                .filter(|(seen, _)| second.saturating_sub(*seen) <= 8)
+                .map(|(_, backlog)| backlog),
             services,
             history: self.history.iter().cloned().collect(),
             producers,
@@ -1172,7 +1233,7 @@ mod tests {
             unreachable!()
         };
         observation.operation = Operation::SkewerScan;
-        tempo_activity_wire::emit(Event::Progress(observation));
+        tempo_activity_wire::emit(Event::EngineBacklog(EngineBacklog { searches: 31, ..EngineBacklog::default() }));
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = server.local_addr()?;
         let app =
@@ -1226,6 +1287,88 @@ mod tests {
             writer.foreground(write).await?;
             assert_eq!(count(&lock_connection)?, 1);
 
+            let (scan_jobs, scan_games) = writer.foreground(|db| {
+                let start = || crate::job_store::NewJob::Command(crate::job_store::StartJob {
+                    provider: "archive".into(),
+                    operation: "scan".into(),
+                });
+                let job = crate::job_store::start(db, start(), &crate::job_store::Admission::Enabled)?;
+                assert_eq!(crate::job_store::start(db, start(), &crate::job_store::Admission::Enabled)?, job);
+                assert_eq!(crate::job_store::next(db, None, true)?.expect("archive scan").id, job);
+                db.execute_batch(
+                    "CREATE TEMP TRIGGER refuse_scan_checkpoint
+                     BEFORE UPDATE OF archive_scan_plan ON main.jobs
+                     BEGIN SELECT RAISE(ABORT,'scan checkpoint rejected'); END;",
+                )?;
+                assert!(crate::game_pipeline::start_scan(db, job, "fixture").is_err());
+                db.execute_batch("DROP TRIGGER refuse_scan_checkpoint")?;
+                crate::game_pipeline::start_scan(db, job, "fixture")?;
+                assert!(crate::game_pipeline::start_scan(db, job, "fixture").is_err());
+                let children: u64 = db.query_row(
+                    "SELECT count(*) FROM jobs WHERE parent_id=?1", [job], |row| row.get(0),
+                )?;
+                assert!(children > 1);
+
+                let feeder = crate::job_store::next(db, None, true)?.expect("archive feeder");
+                assert_eq!(feeder.operation, "compare_all");
+                crate::job_store::complete(db, feeder.id, "archive", "", None)?;
+                let detector = crate::job_store::next(db, None, true)?.expect("archive detector");
+                assert!(detector.operation != "compare_all");
+                let tx = db.transaction()?;
+                crate::job_store::fail_turn(&tx, &crate::job_store::FailedTurn {
+                    job_id: detector.id,
+                    message: "detector interrupted".into(),
+                })?;
+                tx.commit()?;
+                crate::job_store::retry(db, job)?;
+                assert!(crate::job_store::retry(db, job).is_err());
+
+                db.execute(
+                    "INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','running')",
+                    [],
+                )?;
+                let upload = db.last_insert_rowid();
+                let game = |moves| {
+                    let text = format!(
+                        "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. {moves} 1-0"
+                    );
+                    crate::games::archive_game(crate::chess::parse_pgn(&text, false, 1)?.remove(0)?, "Learner")
+                };
+                let first = game("e4 e5")?;
+                let second = game("d4 d5")?;
+                crate::game_pipeline::archive_upload(db, &first, upload, 41)?;
+                let (lane, lanes): (i64, u64) = db.query_row(
+                    "SELECT min(id),count(*) FROM jobs WHERE parent_id=?1",
+                    [upload],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert!(lanes > 1);
+                let tx = db.transaction()?;
+                crate::job_store::complete_scan_game(&tx, lane, &first.game.id, false)?;
+                crate::job_store::complete_in(&tx, lane, "archive", "", None)?;
+                tx.commit()?;
+
+                db.execute("UPDATE jobs SET status='running' WHERE id=?1", [upload])?;
+                crate::game_pipeline::archive_upload(db, &second, upload, 85)?;
+                let reopened: bool = db.query_row(
+                    "SELECT status='queued' AND EXISTS(
+                         SELECT 1 FROM job_games WHERE job_id=jobs.id AND game_id=?2 AND scanned=0
+                     ) FROM jobs WHERE id=?1",
+                    rusqlite::params![lane, second.game.id],
+                    |row| row.get(0),
+                )?;
+                assert!(reopened);
+                db.execute("UPDATE jobs SET status='running' WHERE id=?1", [upload])?;
+                crate::game_pipeline::archive_upload(db, &second, upload, 85)?;
+
+                // Archive expansion and retry, then fresh import lanes and one reopened lane.
+                Ok((children + 2 + lanes + 1, 2 * lanes))
+            }).await?;
+            // The progress marker follows the committed writer emissions on
+            // the same observation stream so a partially drained snapshot
+            // cannot be mistaken for an incorrect admission count.
+            tempo_activity_wire::emit(Event::Progress(observation));
+
             let seen = tokio::time::timeout(Duration::from_secs(12), async {
                 loop {
                     let response = client.get(&valid).send().await?;
@@ -1242,13 +1385,21 @@ mod tests {
                                 && item["last_sqlite_code"] == sqlite.extended_code
                         })
                     });
+                    let enqueued = |operation: &str| body["history"].as_array().into_iter().flatten()
+                        .filter_map(|minute| minute["enqueued"][operation].as_u64())
+                        .sum::<u64>();
+                    let reported_scan_jobs = enqueued("scan_job_admission");
+                    let reported_scan_games = enqueued("scan_game_admission");
                     if writer_busy
+                        && body["stockfish_backlog"]["searches"] == 31
                         && let Some(item) = body["progress"].as_array().and_then(|items| {
                             items.iter().find(|item| {
                                 item["name"] == "Skewer detection" && item["completed"] == 4
                             })
                         })
                     {
+                        assert_eq!(reported_scan_jobs, scan_jobs);
+                        assert_eq!(reported_scan_games, scan_games);
                         return Ok::<_, anyhow::Error>(item.clone());
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;

@@ -21,6 +21,7 @@ use rusqlite::{
 use rusqlite::TransactionBehavior::Immediate;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+use tempo_activity_wire::QueueAdmissions;
 
 #[path = "capture_answer_recheck.rs"]
 mod answer_recheck;
@@ -244,6 +245,128 @@ pub(crate) fn worker_retained_offer(db: &Connection, now: i64) -> Result<Value> 
 pub(crate) enum CollectionAdmission {
     RecentOnly,
     RecentAndArchive,
+}
+
+/// The broad diagnostic walks bounded, independently committed pages. It
+/// keeps no SQLite snapshot open between turns and has no write capability.
+#[derive(Default)]
+pub(crate) struct SearchCensus {
+    basis: Option<(i64, i64)>,
+    through: i64,
+    searches: u64,
+    unknown_findings: u64,
+    last: Option<(u64, u64, i64, bool)>,
+}
+
+impl SearchCensus {
+    pub(crate) fn advance(&mut self, db: &Connection, page: usize, deadline: Instant) -> Result<()> {
+        ensure!(Instant::now() < deadline, Unavailable);
+        let snapshot = db.unchecked_transaction()?;
+        let version = snapshot.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let (target, starting_version) = match self.basis {
+            Some(basis) => basis,
+            None => {
+                let target = snapshot.query_row(
+                    "SELECT coalesce(max(id),0) FROM simple_game_tactic_work",
+                    [],
+                    |row| row.get(0),
+                )?;
+                self.basis = Some((target, version));
+                (target, version)
+            }
+        };
+        let mut query = snapshot.prepare_cached(
+            "SELECT id,outcome IS NULL,
+                    CASE WHEN outcome IS NULL THEN legal END,cursor,
+                    CASE WHEN outcome IS NULL THEN exchange_progress END
+             FROM simple_game_tactic_work WHERE id>?1 AND id<=?2 ORDER BY id LIMIT ?3",
+        )?;
+        let mut rows = query.query((self.through, target, page))?;
+        let mut end = target;
+        let mut count = 0;
+        let mut unknown = 0;
+        while let Some(row) = rows.next()? {
+            ensure!(Instant::now() < deadline, Unavailable);
+            end = row.get(0)?;
+            if row.get::<_, bool>(1)? {
+                let legal: String = row.get(2)?;
+                let exchange: Option<String> = row.get(4)?;
+                let (searches, unreadable) = simplest::observed_searches(
+                    &legal, row.get(3)?, exchange.as_deref(),
+                );
+                count += searches;
+                unknown += u64::from(unreadable);
+            }
+        }
+        drop(rows);
+        let after = if end >= target {
+            Some(snapshot.pragma_query_value(None, "data_version", |row| row.get(0))?)
+        } else {
+            None
+        };
+        ensure!(Instant::now() < deadline, Unavailable);
+        self.through = end;
+        self.searches += count;
+        self.unknown_findings += unknown;
+        if let Some(after) = after {
+            self.last = Some((self.searches, self.unknown_findings, after, starting_version == after));
+            self.basis = None;
+            self.through = 0;
+            self.searches = 0;
+            self.unknown_findings = 0;
+        }
+        Ok(())
+    }
+
+    fn finish_observation(
+        &self,
+        version: i64,
+        mut backlog: tempo_activity_wire::EngineBacklog,
+    ) -> tempo_activity_wire::EngineBacklog {
+        if backlog.more && let Some((count, unknown, basis, unchanged)) = self.last {
+            backlog.searches = count.max(backlog.searches);
+            backlog.unknown_findings = unknown.max(backlog.unknown_findings);
+            backlog.estimated = !unchanged || basis != version;
+            backlog.more = false;
+            backlog.status_partial = true;
+        }
+        backlog
+    }
+}
+
+/// Publish a bounded read of known root and follow-up searches. Retained
+/// findings that need inspection have their own count and can reuse evidence.
+pub(crate) fn observe_search_backlog(
+    db: &Connection,
+    now: i64,
+    collection: CollectionAdmission,
+    census: &SearchCensus,
+    deadline: Instant,
+) -> Result<()> {
+    let snapshot = db.unchecked_transaction()?;
+    let retained: u64 = snapshot.query_row(
+        "SELECT capture_status.unresolved + fork_status.unresolved +
+            (SELECT unresolved FROM capture_answer_recheck_status WHERE singleton=1)
+         FROM capture_status JOIN fork_status USING(singleton) WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let (forks, lines): (u64, u64) = snapshot.query_row(
+        "SELECT
+            (SELECT count(*) FROM (SELECT 1 FROM fork_payoff_recheck
+                WHERE outcome IS NULL AND awaiting_mate=0 LIMIT 513)),
+            (SELECT count(*) FROM (SELECT 1 FROM line_tactic_findings
+                WHERE outcome IS NULL LIMIT 513))",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let version = snapshot.pragma_query_value(None, "data_version", |row| row.get(0))?;
+    let mut backlog = simplest::search_backlog(&snapshot, now, collection, deadline)?;
+    backlog.retained = retained + forks.min(512) + lines.min(512);
+    backlog.retained_more = forks > 512 || lines > 512;
+    let backlog = census.finish_observation(version, backlog);
+    tempo_activity_wire::emit(tempo_activity_wire::Event::EngineBacklog(backlog));
+    Ok(())
 }
 
 pub(crate) fn worker_shared_offer(
@@ -856,7 +979,9 @@ fn submit_with_permit(
     permit: PublicationPermit,
 ) -> Result<String> {
     let safety = prepare_material_audit_safety(db, &work.game, work.ply, deadline)?;
-    bounded_transaction(db, deadline, |tx| publish(tx, work, evidence, prepared.as_ref(), safety.as_ref(), permit))
+    bounded_transaction(db, deadline, |tx| {
+        publish(tx, work, evidence, prepared.as_ref(), safety.as_ref(), permit).map(|(outcome, _)| outcome)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -900,10 +1025,11 @@ pub(crate) fn publish(
     prepared: Option<&PreparedMaterial>,
     audit_safety: Option<&MaterialAuditSafety>,
     permit: PublicationPermit,
-) -> Result<String> {
+) -> Result<(String, QueueAdmissions)> {
+    let mut admissions = QueueAdmissions::default();
     let candidate = addressed(tx, work)?;
     if let Some(result) = candidate.result {
-        return Ok(result);
+        return Ok((result, admissions));
     }
     let learner_mate = prepared_learner_mate(prepared);
     let material_authority = db::Database::version(tx)? >= db::GAME_MATERIAL_VERDICT_SCHEMA;
@@ -913,7 +1039,7 @@ pub(crate) fn publish(
     }
     if !learner_mate && catalog::material_verdict_revision(tx, &work.game, work.ply)? > 0 {
         settle_replaced_material(tx, &candidate, evidence)?;
-        return Ok("kept".to_owned());
+        return Ok(("kept".to_owned(), admissions));
     }
     if material_authority && learner_mate {
         games::missed_tactics::withdraw_material_review(tx, &work.game, work.ply)?;
@@ -928,7 +1054,7 @@ pub(crate) fn publish(
         if material_authority && matches!(result.as_str(), "published" | "revised") {
             crate::game_tactic_reconcile::link_accepted_study(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
         }
-        return Ok(result);
+        return Ok((result, admissions));
     }
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
     let decision = tactic_qualification::qualify(&board, &candidate.roots, evidence)
@@ -968,7 +1094,7 @@ pub(crate) fn publish(
             tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
             "Fork recheck exceeds its transaction row budget"
         );
-        return Ok(outcome.to_owned());
+        return Ok((outcome.to_owned(), admissions));
     }
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
     let capture_answers = match prepared {
@@ -1068,7 +1194,7 @@ pub(crate) fn publish(
             )?;
         }
         if claim == game_mates::MaterialClaim::AwaitingCapture {
-            settle_capture_material_audit(tx, &work.game, work.ply, None, audit_safety, permit)?;
+            admissions.findings += settle_capture_material_audit(tx, &work.game, work.ply, None, audit_safety, permit)?;
         }
     } else if let FindingKind::Line(id) = work.kind {
         line_qualification::settle(tx, id, outcome, &encoded, verified_move, learner_mate)?;
@@ -1099,7 +1225,7 @@ pub(crate) fn publish(
         tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
         "Tactic qualification exceeds its transaction row budget"
     );
-    Ok(outcome.to_owned())
+    Ok((outcome.to_owned(), admissions))
 }
 
 fn settle_replaced_material(tx: &Transaction<'_>, candidate: &Candidate, evidence: &Evidence) -> Result<()> {
@@ -1737,7 +1863,7 @@ pub(crate) fn finish_material_audit(
     ply: usize,
     observed_capture: Option<VersionedCapture<'_>>,
     safety: Option<&MaterialAuditSafety>,
-) -> Result<()> {
+) -> Result<u64> {
     settle_capture_material_audit(tx, game, ply, observed_capture, safety, PublicationPermit::Granted)
 }
 
@@ -1748,19 +1874,19 @@ fn settle_capture_material_audit(
     observed_capture: Option<VersionedCapture<'_>>,
     safety: Option<&MaterialAuditSafety>,
     permit: PublicationPermit,
-) -> Result<()> {
+) -> Result<u64> {
     let Some(card) = game_mates::audit_card(tx, game, ply)? else {
-        return Ok(());
+        return Ok(0);
     };
     if game_mates::has_material_mate(tx, game, ply, &card.fen, &card.played)? {
         settle_fork_mate_prerequisite(tx, game, ply, false)?;
         game_mates::settle_material_audit(tx, &card.card, "withdrawn")?;
-        return Ok(());
+        return Ok(0);
     }
     if catalog::material_verdict_revision(tx, game, ply)? >= crate::scanner::SHARED_MATERIAL_VERSION {
         settle_fork_mate_prerequisite(tx, game, ply, false)?;
         game_mates::settle_material_audit(tx, &card.card, "replaced")?;
-        return Ok(());
+        return Ok(0);
     }
     let board = checked_position(&card.fen, &card.position, &card.played)?;
     let finding =
@@ -1799,7 +1925,8 @@ fn settle_capture_material_audit(
             .as_ref()
             .is_some_and(|finding| finding.result.is_none())
         {
-            return game_mates::await_capture(tx, &card.card);
+            game_mates::await_capture(tx, &card.card)?;
+            return Ok(0);
         }
         let fork_capture = fork
             .as_ref()
@@ -1808,8 +1935,9 @@ fn settle_capture_material_audit(
         if let (None, Some(_), Some(observed)) =
             (&capture_finding, fork_capture, observed_capture.as_ref())
         {
-            games::record_capture(tx, game, observed.version, observed.finding)?;
-            return game_mates::await_capture(tx, &card.card);
+            let inserted = games::record_capture(tx, game, observed.version, observed.finding)?;
+            game_mates::await_capture(tx, &card.card)?;
+            return Ok(inserted as u64);
         }
     }
     let hanging_piece = [&capture, &fork]
@@ -1892,7 +2020,7 @@ fn settle_capture_material_audit(
             crate::game_tactic_reconcile::link_accepted_study(tx, game, ply, &card.fen, &card.played)?;
         }
     }
-    Ok(())
+    Ok(u64::from(keep_fork && fork_pending))
 }
 
 fn checked_position(fen: &str, identity: &str, played: &str) -> Result<Chess> {
@@ -2108,6 +2236,115 @@ mod tests {
         study_store,
         tactic_qualification::Score,
     };
+
+    #[test]
+    fn stockfish_census_walks_retained_pages_without_gating_qualification() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let mut writer = Database::init(&path)?;
+        writer.execute(
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+             VALUES('fixture','White','Black','white',zeroblob(8),'fixture','*')",
+            [],
+        )?;
+        let reader = Database::read(&path)?;
+        reader.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| match context.action {
+            rusqlite::hooks::AuthAction::Read { table_name: "simple_game_tactic_work", .. } => {
+                rusqlite::hooks::Authorization::Deny
+            }
+            _ => rusqlite::hooks::Authorization::Allow,
+        }));
+        let budget = || Instant::now() + Duration::from_secs(5);
+        let mut census = SearchCensus::default();
+        assert!(census.advance(&reader, 1, budget()).is_err());
+
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        writer.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Insert { table_name } | AuthAction::Update { table_name, .. }
+            | AuthAction::Delete { table_name }
+                if table_name != "simple_game_tactic_work" => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let board = chess::position(FEN)?;
+        let tx = writer.transaction()?;
+        for ply in 0..3 {
+            assert_eq!(simplest::record(
+                &tx,
+                1,
+                "fixture",
+                &crate::scanner::SimpleFinding {
+                    exchange: None,
+                    ply,
+                    position: chess::position_id(&board),
+                    fen: FEN.into(),
+                    played: "e1e2".into(),
+                    legal: vec![A.into(), B.into()],
+                    captures: vec![A.into()],
+                    forks: vec![],
+                    lines: vec![],
+                },
+                false,
+            )?, 1);
+        }
+        tx.commit()?;
+
+        let reader = Database::read(&path)?;
+        let version = || reader.pragma_query_value(None, "data_version", |row| row.get(0));
+        for _ in 0..2 {
+            census.advance(&reader, 1, budget())?;
+            assert!(census.last.is_none());
+        }
+        census.advance(&reader, 1, budget())?;
+        let sample = tempo_activity_wire::EngineBacklog { searches: 2, more: true, ..Default::default() };
+        let exact = census.finish_observation(version()?, sample);
+        assert_eq!(exact.searches, 6);
+        assert!(!exact.estimated);
+        writer.execute("UPDATE simple_game_tactic_work SET cursor=1 WHERE ply=0", [])?;
+        assert!(census.finish_observation(version()?, sample).estimated);
+
+        writer.execute("UPDATE simple_game_tactic_work SET legal='[broken' WHERE ply=0", [])?;
+        writer.execute("UPDATE simple_game_tactic_work SET exchange_progress='{broken' WHERE ply=1", [])?;
+        let pending = simplest::search_backlog(&reader, 0, CollectionAdmission::RecentAndArchive, budget())?;
+        assert_eq!((pending.searches, pending.unknown_findings, pending.more), (4, 2, false));
+
+        let mut census = SearchCensus::default();
+        for _ in 0..3 {
+            census.advance(&reader, 1, budget())?;
+        }
+        let restored = census.finish_observation(version()?, sample);
+        assert_eq!((restored.searches, restored.unknown_findings, restored.more), (4, 2, false));
+        assert!(!restored.estimated);
+
+        writer.execute(
+            "UPDATE simple_game_tactic_work SET legal=?1,exchange_progress=?2 WHERE ply=0",
+            (
+                json!([42, A]).to_string(),
+                json!({"checked": [], "pending": {"fen": FEN, "roots": [A], "defense": false}}).to_string(),
+            ),
+        )?;
+        writer.execute(
+            "UPDATE simple_game_tactic_work SET exchange_progress=?1 WHERE ply=1",
+            [json!({"checked": [], "pending": {}}).to_string()],
+        )?;
+        let pending = simplest::search_backlog(&reader, 0, CollectionAdmission::RecentAndArchive, budget())?;
+        assert_eq!((pending.searches, pending.unknown_findings, pending.more), (5, 2, false));
+
+        let expired = simplest::search_backlog(
+            &reader, 0, CollectionAdmission::RecentAndArchive, Instant::now(),
+        )?;
+        assert_eq!(expired.searches, 0);
+        assert!(expired.more && expired.status_partial);
+        let mut census = SearchCensus::default();
+        assert!(census.advance(&reader, 1, Instant::now()).is_err());
+        assert_eq!(census.through, 0);
+        for _ in 0..3 {
+            census.advance(&reader, 1, budget())?;
+        }
+        let complete = census.finish_observation(version()?, sample);
+        assert_eq!((complete.searches, complete.unknown_findings, complete.more), (5, 2, false));
+        assert!(!complete.estimated);
+        Ok(())
+    }
 
     #[test]
     fn replay_hints_are_written_only_by_the_games_owner() {
@@ -2971,7 +3208,7 @@ mod tests {
         let prepared = prepare_submission(&database, &work, &evidence, &[], deadline)?;
         let result = bounded_transaction(&mut database, deadline, |tx| {
             assert_eq!(
-                publish(tx, &work, &evidence, prepared.as_ref(), None, PublicationPermit::Granted)?,
+                publish(tx, &work, &evidence, prepared.as_ref(), None, PublicationPermit::Granted)?.0,
                 "narrowed"
             );
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));

@@ -46,6 +46,9 @@ impl Observer {
                     return;
                 };
                 let mut work: VecDeque<Scan> = VecDeque::new();
+                let mut next_engine_observation = Instant::now();
+                let mut search_census = crate::capture_publication::SearchCensus::default();
+                let mut census_page_size = 64;
                 while !stopping.load(Ordering::Relaxed) {
                     match receiver.recv_timeout(Duration::from_millis(250)) {
                         Ok(address) => {
@@ -70,6 +73,27 @@ impl Observer {
                         if !finished {
                             work.push_back(scan);
                         }
+                    }
+                    let deadline = Instant::now() + Duration::from_millis(10);
+                    db.progress_handler(100, Some(move || Instant::now() >= deadline));
+                    census_page_size = if search_census.advance(&db, census_page_size, deadline).is_ok() {
+                        (census_page_size + 32).min(2048)
+                    } else {
+                        (census_page_size / 2).max(1)
+                    };
+                    db.progress_handler(0, None::<fn() -> bool>);
+                    if began >= next_engine_observation {
+                        let deadline = Instant::now() + Duration::from_millis(25);
+                        db.progress_handler(100, Some(move || Instant::now() >= deadline));
+                        let _ = crate::capture_publication::observe_search_backlog(
+                            &db,
+                            chrono::Utc::now().timestamp(),
+                            crate::game_pipeline::collection_admission(&db),
+                            &search_census,
+                            deadline,
+                        );
+                        db.progress_handler(0, None::<fn() -> bool>);
+                        next_engine_observation = began + Duration::from_secs(2);
                     }
                     thread::sleep(Duration::from_millis(250).saturating_sub(began.elapsed()));
                 }

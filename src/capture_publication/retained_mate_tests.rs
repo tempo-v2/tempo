@@ -115,7 +115,7 @@ fn finish_root_scores(db: &mut Connection, game: &str) -> Result<Work> {
 
 fn apply_shared(db: &mut Connection, work: &Work, prepared: &Prepared) -> Result<String> {
     let tx = db.transaction()?;
-    let verdict = apply(&tx, work, prepared, PublicationPermit::Granted, 0)?;
+    let (verdict, _) = apply(&tx, work, prepared, PublicationPermit::Granted, 0)?;
     tx.commit()?;
     Ok(verdict)
 }

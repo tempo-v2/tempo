@@ -1,3 +1,4 @@
+use tempo_activity_wire::QueueAdmissions;
 mod puzzle_archive;
 pub(crate) use puzzle_archive::*;
 use crate::{game_payload_store, providers::Provider, scanner::{Detector, TACTIC_DETECTORS}};
@@ -551,6 +552,9 @@ pub fn start(db: &mut Connection, input: NewJob, admission: &Admission) -> Resul
         ensure!(game_payload_store::admit_output(&tx, id, "provider")?, game_payload_store::Unavailable);
     }
     tx.commit()?;
+    if provider == "archive" && operation == "scan" {
+        QueueAdmissions { scan_jobs: 1, ..Default::default() }.emit();
+    }
     Ok(id)
 }
 
@@ -669,7 +673,8 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
         .query_map([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(lanes);
-    if !resumed.is_empty() {
+    let scan_jobs = if !resumed.is_empty() {
+        let scan_jobs = resumed.len() as u64;
         for (lane, detector) in resumed {
             readmit_released_detector(&tx, lane, detector.as_deref())?;
         }
@@ -677,19 +682,23 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
             "UPDATE jobs SET status='running',error=NULL WHERE id=?1",
             [id],
         )?;
+        scan_jobs
     } else {
-        let Some(detector) = tx.query_row(
+        let Some((detector, archive, operation)) = tx.query_row(
                 "UPDATE jobs SET status='queued',error=NULL WHERE id=?1 AND status='failed' AND deferred_intake IS NULL
-                 AND archive_scan_child=0 AND operation<>'compare_game' RETURNING tactic_detector",
+                 AND archive_scan_child=0 AND operation<>'compare_game'
+                 RETURNING tactic_detector,provider='archive',operation",
                 [id],
-                |row| row.get::<_, Option<String>>(0),
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?, row.get::<_, String>(2)?)),
             ).optional()? else {
                 bail!("the job is not waiting for retry");
             };
         readmit_released_detector(&tx, id, detector.as_deref())?;
         retry_feedback_feeder(&tx, id)?;
-    }
+        u64::from(archive && (operation == "scan" || scan_detector(&operation).is_some()))
+    };
     tx.commit()?;
+    QueueAdmissions { scan_jobs, ..Default::default() }.emit();
     Ok(())
 }
 
@@ -1155,9 +1164,10 @@ pub(crate) fn finish_reclaimed_output(tx: &Transaction<'_>, job: i64) -> Result<
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn stage(db: &Connection, parent: i64, operation: &str) -> Result<i64> {
     let (detector, _) = scan_detector(operation).context("Unsupported archive scan operation")?;
-    stage_at_revision(db, parent, operation, detector, detector.current_version(), None)
+    Ok(stage_at_revision(db, parent, operation, detector, detector.current_version(), None)?.0)
 }
 
 fn stage_at_revision(
@@ -1167,36 +1177,41 @@ fn stage_at_revision(
     detector: Detector,
     revision: i64,
     cursor: Option<&str>,
-) -> Result<i64> {
+) -> Result<(i64, u64)> {
     let archive = operation == scan_operation(detector, true);
-    db.execute(
+    let inserted = db.execute(
         "INSERT INTO jobs(provider,username,operation,status,parent_id,detector_version,deferred_intake,intake_visible,archive_scan_child,tactic_detector,cursor)
          VALUES ('archive','',?1,'queued',?2,?3,?4,0,?5,?6,?7) ON CONFLICT(parent_id,operation) DO NOTHING",
         params![operation, parent, revision,
                 if detector == Detector::Repertoire { "feeder" } else { "detector" }, archive,
                 detector.tactic().map(|registered| registered.key), cursor],
     )?;
-    Ok(db.query_row(
+    let id = db.query_row(
         "SELECT id FROM jobs WHERE parent_id=?1 AND operation=?2",
         params![parent, operation],
         |r| r.get(0),
-    )?)
+    )?;
+    Ok((id, inserted as u64))
 }
 
-fn enqueue(db: &Connection, parent: i64, operation: &str, game: &str) -> Result<()> {
-    let job = stage(db, parent, operation)?;
+fn enqueue(db: &Connection, parent: i64, detector: Detector, game: &str, admissions: &mut QueueAdmissions) -> Result<()> {
+    let operation = scan_operation(detector, false);
+    let (job, inserted) = stage_at_revision(db, parent, operation, detector, detector.current_version(), None)?;
+    admissions.scan_jobs += inserted;
     if db.execute(
         "INSERT OR IGNORE INTO job_games(job_id,game_id) VALUES (?1,?2)",
         params![job, game],
     )? == 1
     {
+        admissions.scan_games += 1;
         // An unfinished parent can resume after its earlier child batch completed.
-        db.execute(
+        let reopened = db.execute(
             "UPDATE jobs SET status='queued',deferred_intake=?2 WHERE id=?1 AND status='done'",
             params![job, scan_detector(operation).map(|(detector, _)| {
                 if detector == Detector::Repertoire { "feeder" } else { "detector" }
             })],
         )?;
+        admissions.scan_jobs += reopened as u64;
     }
     Ok(())
 }
@@ -1206,7 +1221,8 @@ pub(crate) fn record_archive_result(
     job: i64,
     game_id: &str,
     added: bool,
-) -> Result<()> {
+) -> Result<QueueAdmissions> {
+    let mut admissions = QueueAdmissions::default();
     if tx.execute(
         "INSERT OR IGNORE INTO job_games(job_id,game_id,scanned) VALUES (?1,?2,1)",
         params![job, game_id],
@@ -1218,14 +1234,14 @@ pub(crate) fn record_archive_result(
         )?;
         if added {
             for detector in scan_detectors(tx)? {
-                enqueue(tx, job, scan_operation(detector, false), game_id)?;
+                enqueue(tx, job, detector, game_id, &mut admissions)?;
             }
         }
     }
-    Ok(())
+    Ok(admissions)
 }
 
-pub(crate) fn start_archive_scan(tx: &Transaction<'_>, job: i64, cursor: &str) -> Result<()> {
+pub(crate) fn start_archive_scan(tx: &Transaction<'_>, job: i64, cursor: &str) -> Result<QueueAdmissions> {
     let saved: Option<String> = tx.query_row(
         "SELECT archive_scan_plan FROM jobs WHERE id=?1 AND status='running'
          AND provider='archive' AND operation='scan' AND parent_id IS NULL",
@@ -1237,17 +1253,19 @@ pub(crate) fn start_archive_scan(tx: &Transaction<'_>, job: i64, cursor: &str) -
     ensure!((1..=MAX_ARCHIVE_SCAN_LANES).contains(&lanes.len()), "Invalid archive scan plan");
     let mut operations = std::collections::BTreeSet::new();
     let before = tx.total_changes();
+    let mut admissions = QueueAdmissions::default();
     for (operation, revision) in &lanes {
         let detector = scan_detector(operation)
             .filter(|(detector, _)| operation == scan_operation(*detector, true))
             .map(|(detector, _)| detector)
             .context("Unsupported admitted archive detector")?;
         ensure!(*revision > 0 && operations.insert(operation), "Invalid archive scan lane");
-        stage_at_revision(tx, job, operation, detector, *revision, Some(cursor))?;
+        let (_, inserted) = stage_at_revision(tx, job, operation, detector, *revision, Some(cursor))?;
+        admissions.scan_jobs += inserted;
     }
     tx.execute("UPDATE jobs SET archive_scan_plan=NULL WHERE id=?1", [job])?;
     ensure!(tx.total_changes() - before <= MAX_APPLY_ROWS, "Archive scan expansion exceeds its row budget");
-    Ok(())
+    Ok(admissions)
 }
 
 fn scan_detectors(db: &Connection) -> Result<impl Iterator<Item = Detector>> {

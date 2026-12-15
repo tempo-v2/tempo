@@ -57,7 +57,7 @@ fn enqueue_lanes(
     Ok(jobs)
 }
 
-pub(crate) fn seed_puzzle_collection(tx: &Transaction<'_>) -> Result<bool> {
+fn seed_puzzle_collection_in(tx: &Transaction<'_>, admissions: &mut QueueAdmissions) -> Result<bool> {
     let (through, paused, existing): (i64, bool, Option<i64>) = tx.query_row(
         "SELECT through_ordinal,paused,mate_job FROM game_puzzle_archive WHERE singleton=1",
         [],
@@ -70,6 +70,7 @@ pub(crate) fn seed_puzzle_collection(tx: &Transaction<'_>) -> Result<bool> {
         return Ok(false);
     }
     let [mate, material] = enqueue_lanes(tx, LANES, &checkpoint(0, through))?;
+    admissions.scan_jobs += 2;
     tx.execute(
         "UPDATE game_puzzle_archive SET mate_job=?1,material_job=?2 WHERE singleton=1",
         params![mate, material],
@@ -77,13 +78,19 @@ pub(crate) fn seed_puzzle_collection(tx: &Transaction<'_>) -> Result<bool> {
     Ok(true)
 }
 
-pub(crate) fn advance_puzzle_intake(tx: &Transaction<'_>) -> Result<()> {
+#[cfg(test)]
+pub(crate) fn seed_puzzle_collection(tx: &Transaction<'_>) -> Result<bool> {
+    seed_puzzle_collection_in(tx, &mut QueueAdmissions::default())
+}
+
+pub(crate) fn advance_puzzle_intake(tx: &Transaction<'_>) -> Result<QueueAdmissions> {
+    let mut admissions = QueueAdmissions::default();
     // Accepted collection jobs keep their saved scope. New games already
     // enter the shared material and mate lanes through ordinary intake.
     if crate::db::Database::version(tx)? >= crate::db::GAME_MATERIAL_VERDICT_SCHEMA {
-        return Ok(());
+        return Ok(admissions);
     }
-    seed_puzzle_collection(tx)?;
+    seed_puzzle_collection_in(tx, &mut admissions)?;
     let (cutoff, mate, material): (i64, Option<i64>, Option<i64>) = tx.query_row(
         "SELECT through_ordinal,live_mate_job,live_material_job FROM game_puzzle_archive WHERE singleton=1",
         [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -97,21 +104,23 @@ pub(crate) fn advance_puzzle_intake(tx: &Transaction<'_>) -> Result<()> {
                     [job], |row| row.get(0),
                 ).optional()?;
                 if let Some(prior) = prior.filter(|prior| *prior < through) {
-                    tx.execute(
+                    let reopened = tx.execute(
                         "UPDATE jobs SET status='queued',deferred_intake='detector',cursor=?2,
                             ready_order=(SELECT last_order+1 FROM job_ready_clock WHERE singleton=1)
-                         WHERE id=?1",
+                         WHERE id=?1 AND status='done'",
                         params![job, checkpoint(prior, through)],
                     )?;
+                    admissions.scan_jobs += reopened as u64;
                 }
             }
         } else {
             let [mate, material] = enqueue_lanes(tx, LIVE_LANES, &checkpoint(cutoff, through))?;
+            admissions.scan_jobs += 2;
             tx.execute("UPDATE game_puzzle_archive SET live_mate_job=?1,live_material_job=?2 WHERE singleton=1",
                 params![mate, material])?;
         }
     }
-    Ok(())
+    Ok(admissions)
 }
 
 pub(crate) fn puzzle_archive_paused(db: &Connection) -> Result<bool> {
@@ -241,18 +250,21 @@ pub(crate) fn puzzle_archive_control(
         "UPDATE game_puzzle_archive SET paused=?1,revision=revision+1,last_recent_retry=?2 WHERE singleton=1",
         params![next_paused, input.retry_recent],
     )?;
+    let mut admissions = QueueAdmissions::default();
     if input.retry_recent || !next_paused {
         for job in [mate, material].into_iter().flatten() {
-            let detector: Option<String> = tx.query_row(
+            let retried = tx.query_row(
                 "UPDATE jobs SET status='queued',error=NULL WHERE id=?1 AND status='failed' RETURNING tactic_detector",
-                [job], |row| row.get(0),
-            ).optional()?.flatten();
-            if let Some(detector) = detector {
-                readmit_released_detector(&tx, job, Some(&detector))?;
+                [job], |row| row.get::<_, Option<String>>(0),
+            ).optional()?;
+            if let Some(detector) = retried {
+                readmit_released_detector(&tx, job, detector.as_deref())?;
+                admissions.scan_jobs += 1;
             }
         }
     }
     tx.commit()?;
+    admissions.emit();
     Ok(PuzzleArchiveReceipt {
         revision: revision + 1,
         paused: next_paused,

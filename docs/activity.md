@@ -24,3 +24,71 @@ Activity reports progress and contention for the running Lean dataset. It retain
 | Pure helpers, offline tools, fixtures and tests | Outside the managed runtime service inventory | None |
 
 A dedicated line capture or fork detector is displayed separately from a shared detector that computes those tactics together. Scope is frozen for an exact archive denominator. The observer omits progress for retained sliding archive lanes whose original lower bound is unavailable. Their calculation timing remains visible. Live intake with an open parent reports a growing lower bound until the parent closes. Scope, version, and source identity changes reset the applicable timing baseline.
+
+## Stockfish progress and saved searches
+
+The Stockfish row reports known roots and pending exchange probes from the
+shared game qualification lanes, with delayed and paused counts. The observer
+reads qualification indexes every two seconds in a 25 ms read-only snapshot.
+A separate census advances by at most 2,048 addressed rows in a 10 ms read
+every 250 ms. Both readers use the same root and exchange decoders as
+qualification. Their deadlines include decoding and the persisted limits bound
+each row to 2,048 legal-text characters and 131,072 exchange bytes. The census
+shrinks its next page after an interrupted read and releases each snapshot
+between turns. The UI shows a lower bound from the current
+sample until a census is available. A completed census is labeled approximate
+when commits occurred during or since its scan. The retained line
+and fork-payoff counts each inspect at most 512 findings and indicate overflow. Retained findings can need inspection before Tempo knows which
+ones require Stockfish. Future game scans, retained follow-ups and glyph
+sweeps can discover more work. Foreground and verification requests count
+when admitted to the managed engine worker.
+
+Unreadable retained root lists and exchange fields are counted as unknown
+findings. Readable work keeps its own search count.
+
+Durable scan and qualification owners report committed admissions as fixed
+counts. Scan jobs, game scan assignments, retained findings and identified
+qualification searches have separate units. Retained collection fallback
+reports a finding when its saved record queues work, before interpreting roots.
+These counts are never added to the
+engine admission count because one item can move through several queues.
+A completed scan lane that receives a new game or extends its archive cursor
+reports another scan-job admission. An explicit retry reports only the
+failed scan lanes actually readmitted. Ordinary yields and recovery resume
+accepted work and carry no new admission.
+The Games writer returns a claimed transaction's result before a caller can
+retry or retire the turn, so the runner can report successful commits without
+reading the queue again. Socket submissions report after the savepoint and
+enclosing transaction commit. Rollbacks, repeated checkpoints, and evidence
+reuse that queues no searches add no search admissions. The Activity stream
+is best effort. The read-only observer reestablishes current work independently.
+
+Each managed engine admission emits a count of search positions. The worker
+heartbeat reports waiting, in-flight, completed, reused and unsuccessful
+positions independently from the bounded event channel. A pair can account
+for two positions within one physical slot. Lifetime worker counts reset on
+restart. Grouped timing cards show measured calls and summed elapsed intervals.
+Intervals can overlap, including commits measured inside writer calls. Recent
+timings retain the physical call measurements and show live
+child CPU alongside the change in reaped-child CPU across heartbeat samples.
+
+The managed worker derives SHA-256 keys from validated UCI position input and
+from the engine build and effective search parameters. The engine binary
+contains the managed network weights. The key includes history when supplied,
+search limits, effective root coverage and the UCI configuration revision.
+The same cache serves game qualification, glyphs, interactive analysis and
+verification through the worker. Results must pass the engine adapter's
+expected depth, unique root and legal variation checks before reuse. A changed
+executable identity disables reuse until the worker is restarted.
+
+An owner-only Unix socket accepts addressed lookup and replacement. Each
+optional request has a 50 ms server deadline, a 30 ms client budget bounded by
+the original search deadline, and one in-flight server delivery. A hit reads
+one digest and an optional write stores one frame through the existing durable
+writer. The last 4,096 insertions are retained, with the oldest insertions
+reclaimed as newer ones arrive. Each frame has a 32 KiB limit, capped at
+128 MiB of frame payload. A separate
+32-frame cache in the managed process handles recent results and identical
+single-position requests share their in-flight search. Cache misses, failed
+delivery, eviction and incompatible evidence allow the normal engine path.
+Existing saved game and glyph evidence still serves its existing consumers.

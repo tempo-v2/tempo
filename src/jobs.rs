@@ -172,25 +172,24 @@ pub fn worker(
             }
         }
         if Instant::now() >= next_collection_scan {
-            if let Err(error) = writer.archive_write(
-                Instant::now() + CLAIM_WAIT,
-                job_store::advance_puzzle_intake,
-            ) && !turn_can_resume(&error)
-            {
-                eprintln!("Could not admit puzzle collection scans: {error:#}");
+            match writer.archive_write(Instant::now() + CLAIM_WAIT, job_store::advance_puzzle_intake) {
+                Ok(admissions) => admissions.emit(),
+                Err(error) if turn_can_resume(&error) => {}
+                Err(error) => eprintln!("Could not admit puzzle collection scans: {error:#}"),
             }
             next_collection_scan = Instant::now() + COLLECTION_INTAKE_INTERVAL;
         }
         if Instant::now() >= next_collection_reuse {
-            if let Err(error) = writer.archive_write(Instant::now() + CLAIM_WAIT, |tx| {
+            match writer.archive_write(Instant::now() + CLAIM_WAIT, |tx| {
                 crate::capture_publication::simplest::advance_collection_reuse(
                     tx,
                     Utc::now().timestamp(),
                     crate::game_pipeline::collection_admission(tx),
                 )
-            }) && !turn_can_resume(&error)
-            {
-                eprintln!("Could not reuse scored puzzle evidence: {error:#}");
+            }) {
+                Ok(admissions) => admissions.emit(),
+                Err(error) if turn_can_resume(&error) => {}
+                Err(error) => eprintln!("Could not reuse scored puzzle evidence: {error:#}"),
             }
             next_collection_reuse = Instant::now() + COLLECTION_INTAKE_INTERVAL;
         }
@@ -437,17 +436,16 @@ fn detector_turn(
         } else {
             db.prepare_material_audits(&batch, deadline)?
         };
-        if mate_maintenance_job && !batch.findings.is_empty() {
-            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch, &audits))?;
-            *mate_maintenance = Some(Instant::now() + MATE_APPLY_INTERVAL);
-        } else if paced_writer {
-            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch, &audits))?;
+        let pace_mate = mate_maintenance_job && !batch.findings.is_empty();
+        let admissions = if paced_writer {
+            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch, &audits))?
         } else {
-            writer.background_until(deadline, move |db| {
-
-                game_pipeline::apply_prepared_detector(db, &batch, &audits)
-            })?;
+            writer.background_until(deadline, move |db| game_pipeline::apply_prepared_detector(db, &batch, &audits))?
+        };
+        if pace_mate {
+            *mate_maintenance = Some(Instant::now() + MATE_APPLY_INTERVAL);
         }
+        admissions.emit();
         if released {
             staging.request_reclaim();
         }
@@ -534,13 +532,12 @@ fn detector_turn(
             cursor: next_cursor,
         };
         let audits = game_pipeline::MaterialAudits::new();
-        if paced_writer {
-            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch, &audits))?;
+        let admissions = if paced_writer {
+            writer.archive_write(deadline, move |tx| game_pipeline::apply_detector_in(tx, &batch, &audits))?
         } else {
-            writer.background_until(deadline, move |db| {
-                game_pipeline::apply_prepared_detector(db, &batch, &audits)
-            })?;
-        }
+            writer.background_until(deadline, move |db| game_pipeline::apply_prepared_detector(db, &batch, &audits))?
+        };
+        admissions.emit();
         staging.request_reclaim();
         return Ok(true);
     };
@@ -717,7 +714,8 @@ fn run(
         ("archive", "scan") => {
             let cursor = ArchiveCheckpoint::decode(db.cursor(id)?.as_deref())?.into_ordinal(db)?;
             let saved = serde_json::to_string(&cursor)?;
-            return writer.archive_write(deadline, move |tx| job_store::start_archive_scan(tx, id, &saved));
+            writer.archive_write(deadline, move |tx| job_store::start_archive_scan(tx, id, &saved))?.emit();
+            return Ok(());
         }
         ("archive", "compare_game") => return feedback_turn(db, writer, staging, job, deadline),
         ("archive", operation) if job_store::scan_detector(operation).is_some() => {
