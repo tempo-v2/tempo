@@ -3487,6 +3487,20 @@ mod tests {
                 table_name,
                 column_name,
             } => {
+                if lane == Lane::GameOpening && !writer {
+                    // The published pause is sufficient for Game offer preparation.
+                    // Its exact backing reads are permitted only during view expansion.
+                    let accessor = match table_name {
+                        "opening_route_miss" | "active_opening_route_identity" =>
+                            Some("current_opening_route_pause"),
+                        "opening_catalog_line_epoch" => Some("active_opening_route_identity"),
+                        _ => None,
+                    };
+                    if let Some(accessor) = accessor {
+                        return event.accessor == Some(accessor)
+                            && allowed_worker_read_columns(lane, writer, table_name).contains(&column_name);
+                    }
+                }
                 if matches!(lane, Lane::Due | Lane::Order | Lane::GameOpening) && !writer
                     && table_name == "openings" && event.accessor == Some("active_opening_route_identity")
                 {
@@ -3698,6 +3712,13 @@ mod tests {
             observed.denied
         );
         result
+    }
+
+    pub(super) async fn guarded_game_offer_turn(path: &Path, writer: &Writer, now: i64) -> Result<bool> {
+        let guard = WorkerSqlGuard::default();
+        let offered = guarded_worker_turn(path, writer, now, Lane::GameOpening, &mut None, &guard).await?;
+        assert_worker_guard(&guard);
+        Ok(offered)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -9315,8 +9336,17 @@ mod tests {
 
         let forbidden = WorkerSqlGuard::default();
         install_worker_guard(&db, Lane::GameOpening, forbidden.clone(), false);
-        assert!(db.prepare("SELECT result FROM attempts WHERE id=1").is_err());
-        assert_eq!(forbidden.0.lock().unwrap().denied.len(), 1);
+        for query in [
+            "SELECT result FROM attempts WHERE id=1",
+            "SELECT card FROM opening_route_miss WHERE line=?1",
+            "SELECT answer_version FROM opening_route_miss WHERE line=?1",
+            "SELECT reply_epoch FROM opening_route_miss WHERE line=?1",
+            "SELECT epoch FROM opening_catalog_line_epoch WHERE line=?1",
+            "SELECT epoch FROM active_opening_route_identity WHERE id=?1",
+        ] {
+            assert!(db.prepare(query).is_err(), "Game offer cannot prepare {query}");
+        }
+        assert_eq!(forbidden.0.lock().unwrap().denied.len(), 6);
         let forbidden_write = WorkerSqlGuard::default();
         install_worker_guard(&db, Lane::GameOpening, forbidden_write.clone(), true);
         assert!(db.execute("DELETE FROM learning WHERE card_id=?1", [&card]).is_err());

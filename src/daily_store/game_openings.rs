@@ -978,17 +978,9 @@ mod tests {
         daily_store::prepare_required_test_day(&mut db, now)?;
 
         let writer = crate::writer::Writer::start(Database::open(&path)?, None)?;
-        let (_running, stop) = tokio::sync::watch::channel(false);
-        let offered = turn(
-            &path,
-            &writer,
-            &stop,
-            daily_store::day_at(now)?,
-            &Quantum::default(),
-        )
-        .await;
+        let offered = daily_store::tests::guarded_game_offer_turn(&path, &writer, now).await;
         writer.close();
-        assert!(offered? == Outcome::Offered);
+        assert!(offered?);
         let ready = serde_json::to_value(next(&mut db)?.context("independent later Game goal")?)?;
         assert_eq!(ready["opening"]["guide"], "d2d4");
         assert_eq!(
