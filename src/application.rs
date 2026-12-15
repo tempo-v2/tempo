@@ -770,8 +770,8 @@ impl SaveTactic {
 store_capability!(ApplicationContext, Query<(), Value>, queries::application_context, database);
 
 impl ApplicationContext {
-    pub(super) async fn application_context(&self) -> ViewResult {
-        self.0.execute(()).await.map(json_view).map_err(ApiError)
+    pub(super) async fn application_context(&self) -> Result<Value, ApiError> {
+        self.0.execute(()).await.map_err(ApiError)
     }
 }
 

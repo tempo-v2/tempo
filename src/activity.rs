@@ -34,9 +34,24 @@ type Published = Arc<RwLock<Option<PublishedSnapshot>>>;
 
 #[derive(Clone)]
 pub(crate) struct View {
-    dataset: String,
+    dataset: Arc<RwLock<Option<String>>>,
+    identity_changed: Arc<AtomicBool>,
     started: Instant,
     snapshot: Published,
+}
+
+impl View {
+    pub(crate) fn observe_dataset(&self, dataset: &str) {
+        if let Ok(mut identity) = self.dataset.try_write() {
+            match identity.as_deref() {
+                None => *identity = Some(dataset.to_owned()),
+                Some(prior) if prior != dataset => {
+                    self.identity_changed.store(true, Ordering::Release)
+                }
+                Some(_) => {}
+            }
+        }
+    }
 }
 
 pub(crate) struct Collector {
@@ -58,8 +73,19 @@ pub(crate) async fn read(
     let Some(Extension(view)) = view else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if view.dataset != address.dataset {
+    if view.identity_changed.load(Ordering::Acquire) {
         return StatusCode::CONFLICT.into_response();
+    }
+    match view
+        .dataset
+        .try_read()
+        .ok()
+        .as_deref()
+        .and_then(Option::as_deref)
+    {
+        None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Some(dataset) if dataset != address.dataset => return StatusCode::CONFLICT.into_response(),
+        Some(_) => {}
     }
     let snapshot = match view.snapshot.try_read() {
         Ok(snapshot) => snapshot
@@ -123,7 +149,7 @@ fn elapsed_seconds(start: Instant) -> u64 {
 }
 
 impl Collector {
-    pub(crate) fn start(database: &Path, dataset: String) -> Option<Self> {
+    pub(crate) fn start(database: &Path) -> Option<Self> {
         let (registration, inbox) = tempo_activity_wire::register()?;
         let database = database.to_owned();
         let started = Instant::now();
@@ -190,7 +216,8 @@ impl Collector {
             .ok()?;
         Some(Self {
             view: View {
-                dataset,
+                dataset: Arc::new(RwLock::new(None)),
+                identity_changed: Arc::new(AtomicBool::new(false)),
                 started,
                 snapshot,
             },
@@ -1035,20 +1062,33 @@ mod tests {
 
     #[tokio::test]
     async fn mounted_activity_reads_only_its_optional_snapshot() -> anyhow::Result<()> {
-        use axum::{Router, routing::get};
         let temp = tempfile::tempdir()?;
-        let view =
-            Collector::start(&temp.path().join("missing.sqlite3"), "dataset".into()).unwrap();
+        let database = temp.path().join("test.sqlite3");
+        let connection = crate::Database::init(&database)?;
+        let dataset = crate::db::dataset(&connection)?;
+        let view = Collector::start(&database).unwrap();
+        let writer = crate::writer::Writer::start(connection, None)?;
+        let runtime = Arc::new(crate::application::Runtime::new(database, writer.clone(), None).0);
         tempo_activity_wire::emit(progress(1, 1, 4));
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = server.local_addr()?;
-        let app = Router::new()
-            .route("/api/activity", get(read))
-            .layer(Extension(view.view.clone()));
+        let app =
+            crate::router(temp.path(), address.port(), runtime).layer(Extension(view.view.clone()));
         let worker = tokio::spawn(async move { axum::serve(server, app).await });
         let client = reqwest::Client::new();
         let result = async {
-            let valid = format!("http://{address}/api/activity?dataset=dataset");
+            let valid = format!("http://{address}/api/activity?dataset={dataset}");
+            assert_eq!(
+                client.get(&valid).send().await?.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            let context: serde_json::Value = client
+                .get(format!("http://{address}/api/context"))
+                .send()
+                .await?
+                .json()
+                .await?;
+            assert_eq!(context["dataset"], dataset);
             let response = client
                 .get(format!("http://{address}/api/activity?dataset=other"))
                 .send()
@@ -1075,6 +1115,7 @@ mod tests {
         }
         .await;
         worker.abort();
+        writer.close();
         result
     }
 }

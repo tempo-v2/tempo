@@ -967,10 +967,17 @@ async fn capture_context(State(api): State<application::CaptureContext>) -> View
 
 async fn application_context(
     State(api): State<application::ApplicationContext>,
+    activity: Option<axum::Extension<activity::View>>,
 ) -> impl IntoResponse {
+    let context = api.application_context().await;
+    if let (Ok(context), Some(axum::Extension(activity))) = (&context, activity)
+        && let Some(dataset) = context["dataset"].as_str()
+    {
+        activity.observe_dataset(dataset);
+    }
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
-        api.application_context().await.into_response(),
+        context.map(crate::json_view::json_view).into_response(),
     )
 }
 
@@ -1924,7 +1931,7 @@ async fn serve_on(
     let activity = if cfg!(test) {
         None
     } else {
-        db::dataset(&connection).ok().and_then(|dataset| activity::Collector::start(&db, dataset))
+        activity::Collector::start(&db)
     };
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let (writer, writer_thread) =
