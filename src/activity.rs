@@ -1233,7 +1233,6 @@ mod tests {
             unreachable!()
         };
         observation.operation = Operation::SkewerScan;
-        tempo_activity_wire::emit(Event::Progress(observation));
         tempo_activity_wire::emit(Event::EngineBacklog(EngineBacklog { searches: 31, ..EngineBacklog::default() }));
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = server.local_addr()?;
@@ -1365,6 +1364,10 @@ mod tests {
                 // Archive expansion and retry, then fresh import lanes and one reopened lane.
                 Ok((children + 2 + lanes + 1, 2 * lanes))
             }).await?;
+            // The progress marker follows the committed writer emissions on
+            // the same observation stream so a partially drained snapshot
+            // cannot be mistaken for an incorrect admission count.
+            tempo_activity_wire::emit(Event::Progress(observation));
 
             let seen = tokio::time::timeout(Duration::from_secs(12), async {
                 loop {
@@ -1395,11 +1398,9 @@ mod tests {
                             })
                         })
                     {
-                        if reported_scan_jobs > 0 && reported_scan_games > 0 {
-                            assert_eq!(reported_scan_jobs, scan_jobs);
-                            assert_eq!(reported_scan_games, scan_games);
-                            return Ok::<_, anyhow::Error>(item.clone());
-                        }
+                        assert_eq!(reported_scan_jobs, scan_jobs);
+                        assert_eq!(reported_scan_games, scan_games);
+                        return Ok::<_, anyhow::Error>(item.clone());
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
