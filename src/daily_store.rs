@@ -7700,6 +7700,9 @@ mod tests {
         )?;
         db.execute("UPDATE queue_state SET selected=?1", [retained.1])?;
         prepare_test_day(&mut db, now)?;
+        // The first pass parks the blocked ordinary witness. Recapture the
+        // prepared order against that marker before asserting exhaustion.
+        order::prepare_test(&mut db, now)?;
         assert!(queue_store::select(&db, now)?.is_none(),
             "the ordinary retry cannot bypass the same interrupted authored route");
         assert_eq!(ordinary(&db)?, retained);
