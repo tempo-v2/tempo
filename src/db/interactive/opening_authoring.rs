@@ -511,6 +511,32 @@ mod tests {
                     | Read { table_name: "daily_clock", column_name: "authoring" }
                     | Update { table_name: "daily_clock", column_name: "authoring" }
             ),
+            Some("opening_catalog_line_epoch_insert") => matches!(
+                context.action,
+                Select
+                    | Function {
+                        function_name: "coalesce",
+                    }
+                    | Insert {
+                        table_name: "opening_catalog_line_epoch",
+                    }
+                    | Read {
+                        table_name: "opening_catalog_head",
+                        column_name: "repertoire" | "color" | "generation",
+                    }
+                    | Read {
+                        table_name: "opening_catalog_line",
+                        column_name: "repertoire" | "color" | "generation" | "line",
+                    }
+                    | Read {
+                        table_name: "opening_catalog_line_epoch",
+                        column_name: "repertoire" | "color" | "generation" | "line" | "epoch",
+                    }
+                    | Read {
+                        table_name: "opening_line_revision",
+                        column_name: "repertoire" | "revision",
+                    }
+            ),
             Some(trigger) => {
                 let tables: &[&str] = match trigger {
                     "opening_catalog_card_insert"
