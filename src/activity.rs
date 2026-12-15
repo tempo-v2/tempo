@@ -151,9 +151,10 @@ impl Collector {
                         );
                         let mut snapshot = state.snapshot(second);
                         let mut payload = serde_json::to_vec(&snapshot).unwrap_or_default();
-                        if payload.len() > 256 * 1024 {
+                        while payload.len() > 256 * 1024 && !snapshot.history.is_empty() {
                             snapshot.truncated = true;
-                            snapshot.history.clear();
+                            let remove = snapshot.history.len().min(8);
+                            snapshot.history.drain(..remove);
                             payload = serde_json::to_vec(&snapshot).unwrap_or_default();
                         }
                         if !payload.is_empty()
@@ -530,7 +531,7 @@ struct State {
     cohorts: BTreeMap<CohortKey, Cohort>,
     history: VecDeque<Minute>,
     producers: BTreeMap<Source, (u64, Producer)>,
-    truncated: bool,
+    truncated_until: u64,
     children: BTreeMap<(Source, Operation, u32), ChildCpu>,
 }
 
@@ -744,7 +745,21 @@ impl State {
                     }
                     old.seen = second;
                     old.value = value;
-                } else if self.cohorts.len() < COHORTS {
+                } else {
+                    if self.cohorts.len() == COHORTS {
+                        let retired = self
+                            .cohorts
+                            .iter()
+                            .filter(|(_, cohort)| cohort.value.state == ProgressState::Done)
+                            .min_by_key(|(_, cohort)| cohort.seen)
+                            .map(|(&key, _)| key);
+                        if let Some(retired) = retired {
+                            self.cohorts.remove(&retired);
+                        } else {
+                            self.truncated_until = second.saturating_add(60);
+                            return;
+                        }
+                    }
                     self.cohorts.insert(
                         key,
                         Cohort {
@@ -756,8 +771,6 @@ impl State {
                             paused: 0,
                         },
                     );
-                } else {
-                    self.truncated = true;
                 }
             }
             Event::Progress(_) => {}
@@ -934,7 +947,7 @@ impl State {
             .collect();
         Snapshot {
             second,
-            truncated: self.truncated,
+            truncated: second < self.truncated_until,
             progress,
             services,
             history: self.history.iter().cloned().collect(),
@@ -1002,6 +1015,22 @@ mod tests {
             ),
             (7, Some(20), 2, None)
         );
+    }
+
+    #[test]
+    fn completed_cohorts_cannot_block_new_progress_at_capacity() {
+        let mut state = State::default();
+        for i in 0..COHORTS as i64 {
+            let Event::Progress(mut event) = progress(i, 1, 10) else {
+                unreachable!()
+            };
+            event.state = ProgressState::Done;
+            state.accept(0, Event::Progress(event), false);
+        }
+        state.accept(5, progress(COHORTS as i64, 1, 2), false);
+        assert_eq!(state.snapshot(5).progress[0].completed, 2);
+        assert_eq!(state.cohorts.len(), COHORTS);
+        assert!(!state.snapshot(5).truncated);
     }
 
     #[tokio::test]

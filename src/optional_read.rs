@@ -445,7 +445,10 @@ impl Admission {
         let permits = if reader.is_interactive() { 1 } else { 2 };
         let delivery = DELIVERIES[reader as usize]
             .try_acquire_many(permits)
-            .map_err(|_| Self::refused(&trace, "admission_refused", true))?;
+            .map_err(|_| {
+                observe_read(trace.as_deref(), Duration::ZERO, Duration::ZERO, tempo_activity_wire::Outcome::Busy);
+                Self::refused(&trace, "admission_refused", true)
+            })?;
         Ok(Self {
             reader,
             delivery,
@@ -462,7 +465,10 @@ impl Admission {
             reader
                 .slot()
                 .try_acquire()
-                .map_err(|_| Self::refused(&admission.trace, "admission_refused", true))?,
+                .map_err(|_| {
+                    observe_read(admission.trace.as_deref(), Duration::ZERO, Duration::ZERO, tempo_activity_wire::Outcome::Busy);
+                    Self::refused(&admission.trace, "admission_refused", true)
+                })?,
         );
         Ok(admission)
     }

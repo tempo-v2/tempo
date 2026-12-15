@@ -34,7 +34,7 @@ export function Activity() {
     {!snapshot && !error && <p role="status">Loading activity…</p>}
     {snapshot && <>
       <h2>Progress</h2>
-      {snapshot.truncated && <p role="status">The activity limit was reached. Some progress is missing.</p>}
+      {snapshot.truncated && <p role="status">The activity limit was reached. Some observations are missing.</p>}
       {snapshot.progress.length === 0 && <p>No measured jobs.</p>}
       {snapshot.progress.map(item => {
         const count = item.total == null ? `${number(item.completed)} games counted`
