@@ -278,6 +278,21 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
         .transpose()
 }
 
+// NULL means this part of a pending finding could not be counted.
+pub(super) const OBSERVED_ROOT_SEARCHES: &str =
+    "CASE WHEN json_valid(legal) THEN
+        CASE WHEN json_type(legal)='array' THEN max(json_array_length(legal)-cursor,0) END
+     END";
+pub(super) const OBSERVED_EXCHANGE_SEARCHES: &str =
+    "CASE WHEN exchange_progress IS NULL THEN 0
+          WHEN json_valid(exchange_progress) THEN
+              CASE WHEN json_type(exchange_progress)='object'
+                         AND json_type(exchange_progress,'$.checked')='array' THEN
+                  CASE coalesce(json_type(exchange_progress,'$.pending'),'null')
+                       WHEN 'object' THEN 1 WHEN 'null' THEN 0 END
+              END
+     END";
+
 pub(super) fn search_backlog(
     db: &Connection,
     now: i64,
@@ -293,8 +308,7 @@ pub(super) fn search_backlog(
     ] {
         for archive in [false, true] {
             let mut query = db.prepare_cached(&format!(
-                "SELECT CASE WHEN json_valid(legal) THEN max(json_array_length(legal)-cursor,0) END,
-                        CASE WHEN json_valid(exchange_progress) THEN json_type(exchange_progress,'$.pending')='object' END,
+                "SELECT {OBSERVED_ROOT_SEARCHES}, {OBSERVED_EXCHANGE_SEARCHES},
                         retry_at,collection_detector_revision IS NOT NULL
                  FROM simple_game_tactic_work INDEXED BY {index}
                  WHERE outcome IS NULL AND archive=?1 AND {readiness} ORDER BY retry_at,id LIMIT ?2"
@@ -316,11 +330,10 @@ pub(super) fn search_backlog(
                     backlog.status_partial = true;
                     break;
                 }
-                let Some(roots) = row.get::<_, Option<u64>>(0)? else {
-                    backlog.more = true;
-                    continue;
-                };
-                let count = roots + u64::from(row.get::<_, Option<bool>>(1)?.unwrap_or(false));
+                let roots: Option<u64> = row.get(0)?;
+                let exchange: Option<u64> = row.get(1)?;
+                backlog.unknown_findings += u64::from(roots.is_none() || exchange.is_none());
+                let count = roots.unwrap_or(0) + exchange.unwrap_or(0);
                 backlog.searches += count;
                 if archive && row.get::<_, bool>(3)? && matches!(collection, CollectionAdmission::RecentOnly) {
                     backlog.paused += count;

@@ -19,8 +19,12 @@ function StockfishProgress({ snapshot }) {
   const backlog = snapshot.stockfish_backlog;
   return <article className="activity-summary">
     <h3>Stockfish</h3>
-    <p>{backlog ? `${backlog.estimated ? "About " : ""}${number(backlog.searches)}${backlog.more ? "+" : ""} game-tactic searches remaining`
+    <p>{backlog ? `${backlog.estimated ? "About " : ""}${number(backlog.searches)}${backlog.more ? "+" : ""}${backlog.unknown_findings > 0 ? " identified" : ""} game-tactic searches remaining`
       : "Game-tactic backlog unavailable"}</p>
+    {backlog?.unknown_findings > 0 && <p>
+      {backlog.estimated ? "About " : ""}{number(backlog.unknown_findings)}{backlog.more ? "+" : ""}
+      {" "}game-tactic {backlog.unknown_findings === 1 ? "finding has" : "findings have"} an unknown search count
+    </p>}
     {backlog && (backlog.delayed > 0 || backlog.paused > 0 || backlog.retained > 0) && <p>
       {[
         backlog.delayed > 0 && `${number(backlog.delayed)} delayed until retry`,

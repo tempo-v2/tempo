@@ -253,7 +253,8 @@ pub(crate) struct SearchCensus {
     basis: Option<(i64, i64)>,
     through: i64,
     searches: u64,
-    last: Option<(u64, i64, bool)>,
+    unknown_findings: u64,
+    last: Option<(u64, u64, i64, bool)>,
 }
 
 impl SearchCensus {
@@ -272,25 +273,32 @@ impl SearchCensus {
                 (target, version)
             }
         };
-        let (end, count): (i64, u64) = snapshot.query_row(
-            "SELECT coalesce(max(id),?2), coalesce(sum(CASE WHEN outcome IS NULL THEN
-                CASE WHEN json_valid(legal) THEN max(coalesce(json_array_length(legal),0)-cursor,0) ELSE 0 END
-                + CASE WHEN json_valid(exchange_progress) THEN
-                    coalesce(json_type(exchange_progress,'$.pending')='object',0) ELSE 0 END
-                ELSE 0 END),0)
-             FROM (SELECT id,outcome,legal,cursor,exchange_progress FROM simple_game_tactic_work
-                   WHERE id>?1 AND id<=?2 ORDER BY id LIMIT ?3)",
+        let (end, count, unknown): (i64, u64, u64) = snapshot.query_row(
+            &format!(
+                "SELECT coalesce(max(id),?2),
+                        coalesce(sum(coalesce(roots,0)+coalesce(exchange,0)),0),
+                        coalesce(sum(outcome IS NULL AND (roots IS NULL OR exchange IS NULL)),0)
+                 FROM (SELECT id,outcome,
+                         CASE WHEN outcome IS NULL THEN {roots} END AS roots,
+                         CASE WHEN outcome IS NULL THEN {exchange} END AS exchange
+                       FROM (SELECT id,outcome,legal,cursor,exchange_progress FROM simple_game_tactic_work
+                             WHERE id>?1 AND id<=?2 ORDER BY id LIMIT ?3))",
+                roots = simplest::OBSERVED_ROOT_SEARCHES,
+                exchange = simplest::OBSERVED_EXCHANGE_SEARCHES,
+            ),
             (self.through, target, page),
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
         self.through = end;
         self.searches += count;
+        self.unknown_findings += unknown;
         if end >= target {
             let after = snapshot.pragma_query_value(None, "data_version", |row| row.get(0))?;
-            self.last = Some((self.searches, after, starting_version == after));
+            self.last = Some((self.searches, self.unknown_findings, after, starting_version == after));
             self.basis = None;
             self.through = 0;
             self.searches = 0;
+            self.unknown_findings = 0;
         }
         Ok(())
     }
@@ -300,9 +308,10 @@ impl SearchCensus {
         db: &Connection,
         mut backlog: tempo_activity_wire::EngineBacklog,
     ) -> Result<tempo_activity_wire::EngineBacklog> {
-        if backlog.more && let Some((count, basis, unchanged)) = self.last {
+        if backlog.more && let Some((count, unknown, basis, unchanged)) = self.last {
             let version: i64 = db.pragma_query_value(None, "data_version", |row| row.get(0))?;
             backlog.searches = count.max(backlog.searches);
+            backlog.unknown_findings = unknown.max(backlog.unknown_findings);
             backlog.estimated = !unchanged || basis != version;
             backlog.more = false;
             backlog.status_partial = true;
@@ -2269,6 +2278,19 @@ mod tests {
         assert!(!exact.estimated);
         writer.execute("UPDATE simple_game_tactic_work SET cursor=1 WHERE ply=0", [])?;
         assert!(census.finish_observation(&reader, sample)?.estimated);
+
+        writer.execute("UPDATE simple_game_tactic_work SET legal='[broken' WHERE ply=0", [])?;
+        writer.execute("UPDATE simple_game_tactic_work SET exchange_progress='{broken' WHERE ply=1", [])?;
+        let pending = simplest::search_backlog(&reader, 0, CollectionAdmission::RecentAndArchive)?;
+        assert_eq!((pending.searches, pending.unknown_findings, pending.more), (4, 2, false));
+
+        let mut census = SearchCensus::default();
+        for _ in 0..3 {
+            census.advance(&reader, 1)?;
+        }
+        let restored = census.finish_observation(&reader, sample)?;
+        assert_eq!((restored.searches, restored.unknown_findings, restored.more), (4, 2, false));
+        assert!(!restored.estimated);
         Ok(())
     }
 

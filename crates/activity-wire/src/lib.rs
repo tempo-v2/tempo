@@ -189,6 +189,8 @@ pub struct Progress {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 pub struct EngineBacklog {
     pub searches: u64,
+    #[serde(default)]
+    pub unknown_findings: u64,
     pub estimated: bool,
     pub status_partial: bool,
     pub delayed: u64,
