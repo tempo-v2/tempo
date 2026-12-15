@@ -917,11 +917,13 @@ impl State {
                     .collect();
                 let last = active.iter().map(|item| item.advanced).max().unwrap_or(0);
                 let first = group.iter().map(|item| item.first).min().unwrap_or(second);
-                let last_seen = active.iter().map(|item| item.seen).max().unwrap_or(0);
+                let any_stale = active
+                    .iter()
+                    .any(|item| second.saturating_sub(item.seen) > 90);
                 let paused = if group.len() == 1 { group[0].paused } else { 0 };
                 let elapsed = second.saturating_sub(first).saturating_sub(paused);
                 let state = if !active.is_empty() {
-                    if second.saturating_sub(last_seen) > 90 {
+                    if any_stale {
                         "stale"
                     } else if second.saturating_sub(last) > 90 {
                         "stalled"
@@ -1062,6 +1064,35 @@ mod tests {
     }
 
     #[test]
+    fn silent_running_cohort_suppresses_eta_until_it_reports_again() {
+        let mut state = State::default();
+        state.accept(1, progress(1, 1, 0), false);
+        state.accept(60, progress(2, 2, 0), false);
+        state.accept(90, progress(2, 3, 3), false);
+
+        let group = &state.snapshot(91).progress[0];
+        assert_eq!(group.state, "running");
+        assert!(group.eta_seconds.is_some());
+
+        let group = &state.snapshot(92).progress[0];
+        assert_eq!(group.state, "stale");
+        assert_eq!(
+            (group.completed, group.total, group.cohorts),
+            (3, Some(20), 2)
+        );
+        assert_eq!(group.eta_seconds, None);
+
+        state.accept(93, progress(1, 4, 1), false);
+        let group = &state.snapshot(93).progress[0];
+        assert_eq!(group.state, "running");
+        assert_eq!(
+            (group.completed, group.total, group.cohorts),
+            (4, Some(20), 2)
+        );
+        assert!(group.eta_seconds.is_some());
+    }
+
+    #[test]
     fn unfinished_cohorts_stay_in_the_rollup_while_other_jobs_run() {
         let mut state = State::default();
         let Event::Progress(mut paused) = progress(1, 1, 4) else {
@@ -1125,9 +1156,18 @@ mod tests {
         let database = temp.path().join("test.sqlite3");
         let connection = crate::Database::init(&database)?;
         let dataset = crate::db::dataset(&connection)?;
+        connection.execute(
+            "CREATE TABLE activity_write_probe (id INTEGER PRIMARY KEY)",
+            [],
+        )?;
+        let mut lock_connection = rusqlite::Connection::open(&database)?;
         let view = Collector::start(&database).unwrap();
         let writer = crate::writer::Writer::start(connection, None)?;
-        let runtime = Arc::new(crate::application::Runtime::new(database, writer.clone(), None));
+        let runtime = Arc::new(crate::application::Runtime::new(
+            database,
+            writer.clone(),
+            None,
+        ));
         let Event::Progress(mut observation) = progress(1, 1, 4) else {
             unreachable!()
         };
@@ -1157,6 +1197,35 @@ mod tests {
                 .send()
                 .await?;
             assert_eq!(response.status(), StatusCode::CONFLICT);
+
+            let write = |db: &mut rusqlite::Connection| {
+                crate::writer::bounded_transaction(
+                    db,
+                    Instant::now() + Duration::from_secs(2),
+                    |tx| {
+                        tx.execute("INSERT INTO activity_write_probe VALUES (1)", [])?;
+                        Ok(())
+                    },
+                )
+            };
+            let lock = lock_connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let error = writer.foreground(write).await.unwrap_err();
+            let sqlite = error
+                .downcast_ref::<rusqlite::Error>()
+                .and_then(rusqlite::Error::sqlite_error)
+                .expect("the original SQLite lock error must reach the caller");
+            assert_eq!(sqlite.code, rusqlite::ErrorCode::DatabaseBusy);
+            let count = |db: &rusqlite::Connection| {
+                db.query_row("SELECT COUNT(*) FROM activity_write_probe", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+            };
+            assert_eq!(count(&lock)?, 0);
+            lock.rollback()?;
+            writer.foreground(write).await?;
+            assert_eq!(count(&lock_connection)?, 1);
+
             let seen = tokio::time::timeout(Duration::from_secs(12), async {
                 loop {
                     let response = client.get(&valid).send().await?;
@@ -1166,11 +1235,20 @@ mod tests {
                     }
                     assert_eq!(response.status(), StatusCode::OK);
                     let body: serde_json::Value = response.json().await?;
-                    if let Some(item) = body["progress"].as_array().and_then(|items| {
-                        items.iter().find(|item| {
-                            item["name"] == "Skewer detection" && item["completed"] == 4
+                    let writer_busy = body["services"].as_array().is_some_and(|items| {
+                        items.iter().any(|item| {
+                            item["name"] == "Writer outcomes"
+                                && item["busy"].as_u64().is_some_and(|busy| busy > 0)
+                                && item["last_sqlite_code"] == sqlite.extended_code
                         })
-                    }) {
+                    });
+                    if writer_busy
+                        && let Some(item) = body["progress"].as_array().and_then(|items| {
+                            items.iter().find(|item| {
+                                item["name"] == "Skewer detection" && item["completed"] == 4
+                            })
+                        })
+                    {
                         return Ok::<_, anyhow::Error>(item.clone());
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;

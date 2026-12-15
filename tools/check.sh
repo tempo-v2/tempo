@@ -65,6 +65,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::game_offer_scan_continues_after_optional_checkpoint_writer_expires
     check_boundary optional_read::tests::study_reader_reuses_idle_handles_and_releases_snapshots
     check_boundary activity::tests::rollup_uses_committed_absolute_counts_and_wall_clock_throughput
+    check_boundary activity::tests::silent_running_cohort_suppresses_eta_until_it_reports_again
     check_boundary activity::tests::mounted_activity_reads_only_its_optional_snapshot
     check_boundary jobs::activity_progress::tests::archive_progress_counts_committed_games_across_ordinal_gaps
     check_boundary jobs::activity_progress::tests::interrupted_intake_page_retries_the_same_scope
