@@ -99,6 +99,8 @@ struct Exercise {
     #[serde(default)]
     source: Option<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     first_ply: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     checkpoint: Option<(usize, i64)>,
@@ -341,6 +343,7 @@ fn hydrate(
             repertoire: template.repertoire,
             context_version,
             source,
+            source_epoch: None,
             first_ply,
             checkpoint: None,
             steps,
@@ -463,14 +466,18 @@ pub(crate) fn start_pass(
         #[cfg(not(test))]
         None => return Err(ContextUnavailable.into()),
     };
+    if let Some((line, _)) = &exercise.source {
+        exercise.source_epoch = crate::opening_catalog::line_epoch(db, line)?;
+        ensure!(exercise.source_epoch.is_some(), ContextUnavailable);
+    }
     let target_index = exercise.steps.iter().position(|step| step.target).ok_or(ContextUnavailable)?;
     let target = exercise.content[target_index].as_ref().filter(|content| content.card == card)
         .ok_or(ContextUnavailable)?;
-    if let Some(((line, version), first_ply)) = exercise.source.as_ref().zip(exercise.first_ply)
+    if let Some((((line, version), first_ply), route_epoch)) = exercise.source.as_ref().zip(exercise.first_ply).zip(exercise.source_epoch)
         && let Some(assessment) = crate::opening_retry::issued_checkpoint(
             db,
             &crate::opening_retry::Address {
-                line: line.clone(), version: version.clone(), ply: first_ply + 2 * target_index,
+                line: line.clone(), version: version.clone(), route_epoch, ply: first_ply + 2 * target_index,
             },
             &target.card, &target.version, target.epoch,
         )?
@@ -939,23 +946,25 @@ pub(crate) fn migrate_current_first_ply(db: &Connection) -> Result<()> {
     if exercise.steps.first().is_some_and(|first|
         chess::board_at(&route, first_ply).is_ok_and(|board| chess::fen(&board) == first.fen)
     ) {
-        db.execute("INSERT INTO retained_opening_first_ply VALUES(?1,?2)", (run,first_ply))?;
+        let epoch = crate::opening_catalog::line_epoch(db, &line)?.ok_or(ContextUnavailable)?;
+        db.execute("INSERT INTO retained_opening_first_ply VALUES(?1,?2,?3)", (run,first_ply,epoch))?;
     }
     Ok(())
 }
 
 fn assessment_route(db: &Connection, run: &Run) -> Result<Option<crate::opening_retry::Address>> {
     let Some((line, version)) = &run.exercise.source else { return Ok(None); };
-    let first_ply = match run.exercise.first_ply {
-        Some(ply) => Some(ply),
+    let address = match run.exercise.first_ply.zip(run.exercise.source_epoch) {
+        Some(address) => Some(address),
         None => db.query_row(
-            "SELECT ply FROM retained_opening_first_ply WHERE run=?1",
-            [run.id], |row| row.get(0),
+            "SELECT ply,route_epoch FROM retained_opening_first_ply WHERE run=?1",
+            [run.id], |row| Ok((row.get(0)?,row.get(1)?)),
         ).optional()?,
     };
-    Ok(first_ply.map(|ply| crate::opening_retry::Address {
+    Ok(address.map(|(ply, route_epoch)| crate::opening_retry::Address {
         line: line.clone(),
         version: version.clone(),
+        route_epoch,
         ply: ply + 2 * run.state.index,
     }))
 }
@@ -1014,6 +1023,18 @@ pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
 
 fn content_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
     if let Some((line, version)) = &run.exercise.source {
+        let issued = if let Some(epoch) = run.exercise.source_epoch {
+            Some(epoch)
+        } else {
+            db.query_row(
+                "SELECT route_epoch FROM retained_opening_first_ply WHERE run=?1", [run.id], |row| row.get(0),
+            ).optional()?
+        };
+        if let Some(issued) = issued
+            && crate::opening_catalog::line_epoch(db, line)? != Some(issued)
+        {
+            return Ok(false);
+        }
         return Ok(study_content::current_line(db, line, version)? && step_current(db, run, index)?);
     }
     let target = run

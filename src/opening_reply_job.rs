@@ -28,6 +28,8 @@ use tokio::sync::watch;
 
 const LIFETIME: Duration = Duration::from_secs(120);
 const IDLE_WAIT: Duration = Duration::from_secs(1);
+// A rewritten route stages one payload, membership, incarnation and label.
+// Twenty-four steps plus the job cursor fit the 128-write transaction limit.
 const STAGE_BATCH: usize = 24;
 
 #[derive(Clone)]

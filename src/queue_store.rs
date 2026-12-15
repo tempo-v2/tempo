@@ -1113,8 +1113,14 @@ fn valid_order_head(db: &Connection, day: &str) -> Result<Option<daily_store::or
     Ok(head)
 }
 
+fn expire_opening_retry_deferrals(db: &Connection) -> Result<()> {
+    db.execute("UPDATE study_order_retry_state SET epoch=epoch+1 WHERE singleton=1", [])?;
+    Ok(())
+}
+
 /// Fence the prepared order when an accepted checkpoint changes eligibility.
 pub(crate) fn invalidate_opening_retry_order(db: &Connection) -> Result<()> {
+    expire_opening_retry_deferrals(db)?;
     db.execute(
         "UPDATE study_order_state SET revision=revision+1
          WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
@@ -1135,6 +1141,14 @@ pub(crate) fn finish_opening_retry(db: &Connection, work: i64) -> Result<()> {
     )?;
     if !continuable {
         invalidate_opening_retry_order(db)?;
+    } else {
+        expire_opening_retry_deferrals(db)?;
+        db.execute(
+            "INSERT INTO study_order_witness_progress(singleton,generation)
+             SELECT 1,head FROM study_order_state WHERE singleton=1 AND head IS NOT NULL
+             ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation",
+            [],
+        )?;
     }
     Ok(())
 }
@@ -1645,10 +1659,16 @@ mod tests {
                     || matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
                         && column_name == "epoch",
                 "opening_route_miss" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
-                    && matches!(column_name, "line" | "version" | "ply" | "card" | "answer_version"
+                    && matches!(column_name, "line" | "version" | "route_epoch" | "ply" | "card" | "answer_version"
                         | "reply_epoch" | "assessment" | "after_completion" | ""),
                 "study_recent_completion" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
                     && matches!(column_name, "card" | "completed"),
+                "current_opening_route_pause" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && matches!(column_name, "line" | "version"),
+                "active_opening_route_identity" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && matches!(column_name, "id" | "epoch"),
+                "opening_catalog_line_epoch" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && matches!(column_name, "repertoire" | "color" | "generation" | "line" | "epoch"),
                 // These are private Queue records. Carryover and counts use
                 // only the lease's identity and quota distinction.
                 "opening_game_lease" => match operation {
@@ -1691,6 +1711,9 @@ mod tests {
                 | "new_opening_settings"
                 | "opening_catalog_head"
                 | "opening_catalog_reply"
+                | "opening_catalog_line"
+                | "study_order_retry_state"
+                | "study_order_retry_defer"
                 | "opening_study_focus"
                 | "prepared_queue"
                 | "prepared_queue_state"
@@ -1713,7 +1736,6 @@ mod tests {
                 | "daily_opening_order"
                 | "forecast_order_state"
                 | "learning"
-                | "opening_catalog_line"
                 | "openings" => {
                     matches!(operation, QueueOperation::Prepare)
                 }

@@ -691,7 +691,7 @@ mod tests {
         )?;
         db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
         let assessment = db.last_insert_rowid();
-        let exact = opening_retry::Address { line, version: chess::id(&[&raw]), ply: 4 };
+        let exact = opening_retry::Address { route_epoch: crate::opening_catalog::line_epoch(&db,&line)?.unwrap(), line, version: chess::id(&[&raw]), ply: 4 };
         opening_retry::record(&db, &exact, &card, &version, epoch, assessment, None, 0)?;
         for other in ["a", "b", "c"] {
             opening_retry::completed(&db, other)?;
@@ -716,6 +716,25 @@ mod tests {
             ))
         };
         assert!(prepare(&db)?.is_some(), "the original exact prefix is authored");
+        let previous = crate::opening_catalog::head(&db, &root, "white")?;
+        let staged = crate::opening_catalog::reserve(&db, &root, "white")?;
+        let lines = db.prepare("SELECT id FROM active_opening_routes")?.query_map([], |r| r.get::<_,String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for line in lines {
+            crate::opening_catalog::stage_line(&db, &root, "white", staged, &line)?;
+        }
+        let replies = db.prepare("SELECT id FROM active_cards WHERE kind='opening'")?
+            .query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for reply in replies {
+            crate::opening_catalog::stage_reply(&db, &root, "white", staged, &reply, None)?;
+        }
+        let revision = db.query_row("SELECT revision FROM opening_line_revision WHERE repertoire=?1",
+            [&root], |r| r.get(0))?;
+        let replies = crate::opening_catalog::reply_revision(&db, &root)?;
+        assert!(crate::opening_catalog::publish(&db, &root, "white", previous, staged, revision, replies)?);
+        assert_eq!(crate::opening_catalog::line_epoch(&db,&exact.line)?, Some(exact.route_epoch));
+        assert!(opening_retry::offer(&db, assessment, &entry.card)?.is_some(),
+            "an uninterrupted Catalog head switch preserves its checkpoint");
         crate::opening_catalog::archive_line(&db, &root)?;
         assert!(opening_retry::offer(&db, assessment, &entry.card)?.is_some(),
             "the transposition preserves the exact reply incarnation");
@@ -737,6 +756,22 @@ mod tests {
         assert_ne!(route, exact.line);
         assert!(opening_retry::offer(&db, assessment, &entry.card)?.is_some(),
             "ordinary independent issuance does not settle a different route's obligation");
+        crate::opening_catalog::archive_line(&db, &exact.line)?;
+        assert!(opening_retry::offer(&db, assessment, &entry.card)?.is_none());
+        let restored = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Restored identical route".into(), color: "white".into(),
+                route: chess::parse_gap_pgn("1. Nf3 Nf6 2. g3 g6 3. Bg2 Bg7 4. O-O *")?.main,
+                start_at: 6,
+            },
+            Some(&root),
+        )?;
+        assert_eq!(restored, exact.line, "the actual Catalog restored the same payload");
+        assert_ne!(crate::opening_catalog::line_epoch(&db,&restored)?, Some(exact.route_epoch));
+        assert_eq!(crate::opening_catalog::reply_epoch(&db,&entry.card)?,Some(epoch));
+        assert!(opening_retry::offer(&db, assessment, &entry.card)?.is_none(),
+            "a restored line and continuously live transposed reply must not revive its old miss");
         Ok(())
     }
 

@@ -505,7 +505,7 @@ mod tests {
             let predecessor_prompt = preseason.then(|| issue(&mut db, now)).transpose()?;
             if preseason {
                 db.execute(
-                    "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply')
+                    "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply','$.source_epoch')
                      WHERE id=(SELECT run FROM opening_session_current)",
                     [],
                 )?;

@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension};
 pub(crate) struct Address {
     pub line: String,
     pub version: String,
+    pub route_epoch: i64,
     pub ply: usize,
 }
 
@@ -25,22 +26,28 @@ pub(crate) fn issued_checkpoint(
 ) -> Result<Option<i64>> {
     db.query_row(
         "SELECT assessment FROM opening_route_miss
-         WHERE (line,version,ply,card,answer_version,reply_epoch)=(?1,?2,?3,?4,?5,?6)",
-        (&route.line, &route.version, route.ply, card, answer_version, epoch),
+         WHERE (line,version,route_epoch,ply,card,answer_version,reply_epoch)=(?1,?2,?3,?4,?5,?6,?7)",
+        (&route.line, &route.version, route.route_epoch, route.ply, card, answer_version, epoch),
         |row| row.get(0),
     ).optional().map_err(Into::into)
 }
 
+pub(crate) fn route_is_paused(db: &Connection, line: &str, version: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM current_opening_route_pause WHERE line=?1 AND version=?2)",
+        (line, version), |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn for_route(db: &Connection, line: &str, version: &str) -> Result<Option<Miss>> {
     db.query_row(
-        "SELECT ply,card,answer_version,reply_epoch,assessment,after_completion
+        "SELECT ply,card,answer_version,reply_epoch,assessment,after_completion,route_epoch
          FROM opening_route_miss m WHERE line=?1 AND version=?2
-           AND EXISTS(SELECT 1 FROM current_opening_catalog_reply r CROSS JOIN cards c ON c.id=r.card
-                      WHERE r.card=m.card AND r.epoch=m.reply_epoch AND c.answer_version=m.answer_version)",
+           AND EXISTS(SELECT 1 FROM current_opening_route_pause p WHERE (p.line,p.version)=(m.line,m.version))",
         (line, version),
         |row| {
             Ok(Miss {
-                route: Address { line: line.to_owned(), version: version.to_owned(), ply: row.get(0)? },
+                route: Address { line: line.to_owned(), version: version.to_owned(), route_epoch: row.get(6)?, ply: row.get(0)? },
                 card: row.get(1)?,
                 answer_version: row.get(2)?,
                 epoch: row.get(3)?,
@@ -70,16 +77,16 @@ pub(crate) fn record(
     completion_basis: i64,
 ) -> Result<()> {
     let wrote = db.execute(
-        "INSERT INTO opening_route_miss(line,version,ply,card,answer_version,reply_epoch,assessment,after_completion)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?9)
-         ON CONFLICT(line) DO UPDATE SET version=excluded.version,ply=excluded.ply,card=excluded.card,
+        "INSERT INTO opening_route_miss(line,version,route_epoch,ply,card,answer_version,reply_epoch,assessment,after_completion)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?10)
+         ON CONFLICT(line) DO UPDATE SET version=excluded.version,route_epoch=excluded.route_epoch,ply=excluded.ply,card=excluded.card,
            answer_version=excluded.answer_version,reply_epoch=excluded.reply_epoch,assessment=excluded.assessment,
            after_completion=excluded.after_completion
-         WHERE opening_route_miss.assessment IS ?8 OR opening_route_miss.version<>excluded.version
-            OR NOT EXISTS(SELECT 1 FROM current_opening_catalog_reply r CROSS JOIN cards c ON c.id=r.card
-                 WHERE r.card=opening_route_miss.card AND r.epoch=opening_route_miss.reply_epoch
-                   AND c.answer_version=opening_route_miss.answer_version)",
-        (&route.line, &route.version, route.ply, card, answer_version, epoch, assessment, replaces, completion_basis),
+         WHERE opening_route_miss.assessment IS ?9 OR opening_route_miss.version<>excluded.version
+            OR opening_route_miss.route_epoch<>excluded.route_epoch
+            OR NOT EXISTS(SELECT 1 FROM current_opening_route_pause p
+                          WHERE (p.line,p.version)=(opening_route_miss.line,opening_route_miss.version))",
+        (&route.line, &route.version, route.route_epoch, route.ply, card, answer_version, epoch, assessment, replaces, completion_basis),
     )?;
     anyhow::ensure!(wrote == 1, crate::study::Conflict::Attempt);
     Ok(())
@@ -89,9 +96,9 @@ pub(crate) fn accept_correct(
     db: &Connection, route: &Address, card: &str, answer_version: &str, assessment: i64,
 ) -> Result<bool> {
     let changed = db.execute(
-        "DELETE FROM opening_route_miss WHERE (line,version)=(?1,?2) AND ply=?3
-           AND card=?4 AND answer_version=?5 AND assessment=?6",
-        (&route.line, &route.version, route.ply, card, answer_version, assessment),
+        "DELETE FROM opening_route_miss WHERE (line,version,route_epoch,ply)=(?1,?2,?3,?4)
+           AND card=?5 AND answer_version=?6 AND assessment=?7",
+        (&route.line, &route.version, route.route_epoch, route.ply, card, answer_version, assessment),
     )?;
     Ok(changed != 0)
 }
@@ -116,13 +123,12 @@ pub(crate) fn offer(
     db: &Connection, assessment: i64, card: &str,
 ) -> Result<Option<Miss>> {
     db.query_row(
-        "SELECT m.line,m.version,m.ply,m.answer_version,m.reply_epoch,m.after_completion
+        "SELECT m.line,m.version,m.ply,m.answer_version,m.reply_epoch,m.after_completion,m.route_epoch
          FROM opening_route_miss m WHERE m.assessment=?1 AND m.card=?2
-          AND EXISTS(SELECT 1 FROM current_opening_catalog_reply r CROSS JOIN cards c ON c.id=r.card
-                     WHERE r.card=m.card AND r.epoch=m.reply_epoch AND c.answer_version=m.answer_version)",
+          AND EXISTS(SELECT 1 FROM current_opening_route_pause p WHERE (p.line,p.version)=(m.line,m.version))",
         (assessment, card),
         |row| Ok(Miss {
-            route: Address { line: row.get(0)?, version: row.get(1)?, ply: row.get(2)? },
+            route: Address { line: row.get(0)?, version: row.get(1)?, route_epoch: row.get(6)?, ply: row.get(2)? },
             card: card.to_owned(),
             answer_version: row.get(3)?,
             epoch: row.get(4)?,
@@ -155,7 +161,7 @@ pub(crate) fn candidate_page(
     let excluding_top = recent.get(3).map_or(0, |(_, seq)| *seq);
     let mut query = db.prepare_cached(
         "WITH page AS MATERIALIZED (
-           SELECT line,card,answer_version,reply_epoch,assessment,after_completion
+           SELECT line,version,card,assessment,after_completion
            FROM opening_route_miss INDEXED BY opening_route_miss_completion
            WHERE after_completion<?1 AND (after_completion,assessment)>(?11,?12)
            ORDER BY after_completion,assessment LIMIT ?7
@@ -163,11 +169,10 @@ pub(crate) fn candidate_page(
          SELECT m.card,p.availability_version,p.schedule_version,m.assessment,m.after_completion,
            coalesce(p.active=1
              AND (m.after_completion<?2 OR m.card NOT IN (?3,?4,?5))
+             AND EXISTS(SELECT 1 FROM current_opening_route_pause x WHERE (x.line,x.version)=(m.line,m.version))
              AND EXISTS(SELECT 1 FROM active_opening_routes a WHERE a.id=m.line
                         AND (?8 IS NULL OR (a.repertoire_id=?8 AND a.color=?9))
                         AND (?10 IS NULL OR a.id=?10))
-             AND EXISTS(SELECT 1 FROM current_opening_catalog_reply r CROSS JOIN cards c ON c.id=r.card
-                        WHERE r.card=m.card AND r.epoch=m.reply_epoch AND c.answer_version=m.answer_version)
              AND NOT EXISTS(SELECT 1 FROM study_card_holds h
                  WHERE h.card=m.card AND (h.until_day IS NULL OR h.until_day>?6)),0)
          FROM page m LEFT JOIN prepared_queue p ON p.card_id=m.card

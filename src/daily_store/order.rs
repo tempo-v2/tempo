@@ -265,6 +265,7 @@ struct Input {
     focus_unavailable: bool,
     route_deferred: bool,
     missing_witnesses: Vec<(String, i64, i64)>,
+    paused_witnesses: Vec<(String, i64, i64)>,
     transient_witness_failure: bool,
     retry_scan_pending: bool,
     focus_deadline: Option<Instant>,
@@ -334,7 +335,11 @@ async fn read_lane(
                 AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
                     SELECT 1 FROM study_order_route_defer excluded WHERE
                     (excluded.day,excluded.card,excluded.availability,excluded.schedule,excluded.authoring)
-                    =(?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock)))
+                    =(?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock))),p.kind='opening' AND EXISTS(
+                    SELECT 1 FROM study_order_retry_defer parked WHERE
+                    (parked.day,parked.card,parked.availability,parked.schedule,parked.authoring,parked.epoch)
+                    =(?1,p.card_id,p.availability_version,p.schedule_version,
+                       (SELECT authoring FROM daily_clock),(SELECT epoch FROM study_order_retry_state)))
              FROM page d LEFT JOIN prepared_queue p ON p.card_id=d.card_id ORDER BY d.ordinal",
             day.due_head,
         )
@@ -352,7 +357,11 @@ async fn read_lane(
                 AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
                     SELECT 1 FROM study_order_route_defer excluded WHERE
                     (excluded.day,excluded.card,excluded.availability,excluded.schedule,excluded.authoring)
-                    =(?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock)))
+                    =(?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock))),p.kind='opening' AND EXISTS(
+                    SELECT 1 FROM study_order_retry_defer parked WHERE
+                    (parked.day,parked.card,parked.availability,parked.schedule,parked.authoring,parked.epoch)
+                    =(?1,p.card_id,p.availability_version,p.schedule_version,
+                       (SELECT authoring FROM daily_clock),(SELECT epoch FROM study_order_retry_state)))
              FROM page n LEFT JOIN prepared_queue p ON p.card_id=n.card_id ORDER BY n.ordinal,n.card_id",
              Some(day.head(kind)),
         )
@@ -370,6 +379,9 @@ async fn read_lane(
             if value.get::<_, bool>(5)? {
                 if value.get::<_, Option<bool>>(6)?.unwrap_or_default() {
                     *route_deferred = true;
+                    continue;
+                }
+                if value.get::<_, Option<bool>>(7)?.unwrap_or_default() {
                     continue;
                 }
                 charge_capture(value, remaining)?;
@@ -550,6 +562,7 @@ async fn capture_resumable(
             focus_unavailable,
             route_deferred,
             missing_witnesses: Vec::new(),
+            paused_witnesses: Vec::new(),
             transient_witness_failure: focus_unavailable,
             retry_scan_pending,
             focus_deadline: Some(focus_deadline),
@@ -612,6 +625,7 @@ async fn capture_resumable(
         focus_unavailable: false,
         route_deferred,
         missing_witnesses: Vec::new(),
+        paused_witnesses: Vec::new(),
         transient_witness_failure: false,
         retry_scan_pending,
         focus_deadline: None,
@@ -905,7 +919,11 @@ async fn read_pending(
            AND NOT EXISTS(SELECT 1 FROM study_card_holds h WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?1)),0),p.kind='opening' AND EXISTS(
                     SELECT 1 FROM study_order_route_defer excluded WHERE
                     (excluded.day,excluded.card,excluded.availability,excluded.schedule,excluded.authoring)
-                    =(?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock)))
+                    =(?1,p.card_id,p.availability_version,p.schedule_version,(SELECT authoring FROM daily_clock))),p.kind='opening' AND EXISTS(
+                    SELECT 1 FROM study_order_retry_defer parked WHERE
+                    (parked.day,parked.card,parked.availability,parked.schedule,parked.authoring,parked.epoch)
+                    =(?1,p.card_id,p.availability_version,p.schedule_version,
+                       (SELECT authoring FROM daily_clock),(SELECT epoch FROM study_order_retry_state)))
          FROM page q LEFT JOIN prepared_queue p ON p.card_id=q.card_id
          ORDER BY q.available_after,q.accepted_at,q.card_id",
     );
@@ -934,6 +952,9 @@ async fn read_pending(
             }
             if value.get::<_, Option<bool>>(11)?.unwrap_or_default() {
                 *route_deferred = true;
+                continue;
+            }
+            if value.get::<_, Option<bool>>(12)?.unwrap_or_default() {
                 continue;
             }
             charge_capture(value, remaining)?;
@@ -1088,7 +1109,11 @@ impl Input {
                     }
                 }
                 Some(Err(error)) if error.is::<opening_pass::WaitingForOpeningRetry>() => {
-                    waiting.insert(entry.card.clone());
+                    if waiting.insert(entry.card.clone()) && self.focus.is_none()
+                        && self.paused_witnesses.len() < DEFER_BATCH
+                    {
+                        self.paused_witnesses.push((entry.card.clone(), entry.availability, entry.schedule));
+                    }
                 }
                 unavailable => {
                     if let Some(Err(error)) = unavailable.as_ref()
@@ -1165,7 +1190,8 @@ impl Input {
         let (entries, complete, failed) =
             self.build_prepared(witnesses, &alternates, grouping, quantum).await;
         quantum.limit_sql(db, deadline, stop);
-        (entries, complete && !self.retry_scan_pending, unavailable || failed)
+        (entries, complete && !self.retry_scan_pending && self.paused_witnesses.is_empty(),
+         unavailable || failed)
     }
 
     async fn build_prepared(
@@ -1377,18 +1403,26 @@ impl Input {
 struct WitnessRecovery {
     authoring: Option<i64>,
     missing: Vec<(String, i64, i64)>,
+    paused: Vec<(String, i64, i64)>,
+    pause_epoch: Option<i64>,
     retry_scan_pending: bool,
 }
 
 impl WitnessRecovery {
     fn capture(db: &Connection, input: &mut Input) -> Result<Self> {
         let missing = std::mem::take(&mut input.missing_witnesses);
-        let authoring = if missing.is_empty() {
+        let paused = std::mem::take(&mut input.paused_witnesses);
+        let authoring = if missing.is_empty() && paused.is_empty() {
             None
         } else {
             Some(db.query_row("SELECT authoring FROM daily_clock WHERE singleton=1", [], |r| r.get(0))?)
         };
-        Ok(Self { authoring, missing, retry_scan_pending: input.retry_scan_pending })
+        let pause_epoch = if paused.is_empty() {
+            None
+        } else {
+            Some(db.query_row("SELECT epoch FROM study_order_retry_state WHERE singleton=1", [], |r| r.get(0))?)
+        };
+        Ok(Self { authoring, missing, paused, pause_epoch, retry_scan_pending: input.retry_scan_pending })
     }
 
     /// Record only the still-current authored input, after the order activation
@@ -1402,6 +1436,21 @@ impl WitnessRecovery {
                     "INSERT OR IGNORE INTO study_order_route_defer(day,card,availability,schedule,authoring)
                      SELECT ?1,?2,?3,?4,?5 FROM daily_clock WHERE singleton=1 AND authoring=?5",
                     (key, card, availability, schedule, authoring),
+                )?;
+            }
+        }
+        if let Some((authoring, epoch)) = self.authoring.zip(self.pause_epoch) {
+            for (card, availability, schedule) in &self.paused {
+                inserted += db.execute(
+                    "INSERT INTO study_order_retry_defer(day,card,availability,schedule,authoring,epoch)
+                     SELECT ?1,?2,?3,?4,?5,?6
+                     FROM daily_clock c CROSS JOIN study_order_retry_state s
+                     WHERE c.singleton=1 AND s.singleton=1 AND c.authoring=?5 AND s.epoch=?6
+                     ON CONFLICT(day,card) DO UPDATE SET availability=excluded.availability,schedule=excluded.schedule,
+                       authoring=excluded.authoring,epoch=excluded.epoch
+                     WHERE (availability,schedule,authoring,epoch)
+                          IS NOT (excluded.availability,excluded.schedule,excluded.authoring,excluded.epoch)",
+                    (key, card, availability, schedule, authoring, epoch),
                 )?;
             }
         }
@@ -1582,13 +1631,19 @@ pub(super) fn prune(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn prune_deferred(db: &Connection, key: &str) -> Result<()> {
-    db.execute(
+    let pruned = db.execute(
         "DELETE FROM study_order_route_defer
          WHERE (day,card,availability,schedule,authoring) IN (
              SELECT day,card,availability,schedule,authoring FROM study_order_route_defer
              WHERE day<?1 ORDER BY day,card,availability,schedule,authoring LIMIT ?2
          )",
         (key, WINDOW),
+    )?;
+    db.execute(
+        "DELETE FROM study_order_retry_defer WHERE (day,card) IN (
+             SELECT day,card FROM study_order_retry_defer
+             WHERE day<?1 ORDER BY day,card LIMIT ?2)",
+        (key, WINDOW - pruned),
     )?;
     Ok(())
 }
@@ -2037,7 +2092,7 @@ mod tests {
         // Rehearse a schema-99 cutover with a deep active prompt and accepted
         // earlier commands. The one sidecar write can recover its authored ply.
         db.execute(
-            "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply') WHERE id=?1",
+            "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply','$.source_epoch') WHERE id=?1",
             [view["opening"]["run"].as_i64().context("run id")?],
         )?;
         Database::remove_opening_retry_fixture(&db)?;
@@ -2194,7 +2249,7 @@ mod tests {
         // Queue effect. The accepted command bytes above already have the
         // predecessor Correction shape.
         db.execute(
-            "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply') WHERE id=?1",
+            "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply','$.source_epoch') WHERE id=?1",
             [view["opening"]["run"].as_i64().context("run id")?],
         )?;
         Database::remove_opening_retry_fixture(&db)?;
@@ -2250,14 +2305,15 @@ mod tests {
             )?;
             db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
             db.execute(
-                "INSERT INTO opening_route_miss VALUES(?1,'superseded',0,?2,?3,?4,?5,0)",
+                "INSERT INTO opening_route_miss(line,version,route_epoch,ply,card,answer_version,reply_epoch,assessment,after_completion)
+                 SELECT ?1,'superseded',epoch,0,?2,?3,?4,?5,0 FROM active_opening_route_identity WHERE id=?1",
                 (&obsolete,&card,&version,epoch,db.last_insert_rowid()),
             )?;
         }
         db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
         let accepted = db.last_insert_rowid();
         crate::opening_retry::record(
-            &db, &crate::opening_retry::Address { line, version: crate::chess::id(&[&raw]), ply: 0 },
+            &db, &crate::opening_retry::Address { route_epoch: crate::opening_catalog::line_epoch(&db,&line)?.unwrap(), line, version: crate::chess::id(&[&raw]), ply: 0 },
             &card, &version, epoch, accepted, None, 0,
         )?;
         for other in ["completed-a", "completed-b", "completed-c"] {
@@ -2285,6 +2341,101 @@ mod tests {
             }
         }
         assert!(found, "the first valid retry follows an entire page of rejected exact witnesses");
+        Ok(())
+    }
+
+    #[test]
+    fn paused_openings_do_not_hide_an_independent_due_opening_past_the_window() -> Result<()> {
+        use crate::{catalog, chess, opening_retry, review, study};
+        use pgn_reader::shakmaty::Position;
+
+        let files = tempfile::tempdir()?;
+        let mut db = Database::init(&files.path().join("ordinary-window-behind-pauses.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        let root = chess::position("")?;
+        let position = chess::fen(&root);
+        let mut paused = 0;
+        let mut repertoire = None;
+        'prelude: for first in chess::legal(&root) {
+            let mut after_first = root.clone();
+            after_first.play_unchecked(chess::parse_move(&root,&first)?);
+            for second in chess::legal(&after_first) {
+                let mut at_reply = after_first.clone();
+                at_reply.play_unchecked(chess::parse_move(&after_first,&second)?);
+                let last = chess::legal(&at_reply).into_iter().next().context("learner answer")?;
+                let route = chess::Route { fen: position.clone(), moves: vec![first.clone(), second, last] };
+                let line = catalog::save_opening(
+                    &db, &catalog::OpeningInput {
+                        name: "Paused authored routes".into(), color: "white".into(), route, start_at: 2,
+                    },
+                    repertoire.as_deref(),
+                )?;
+                repertoire.get_or_insert_with(|| line.clone());
+                let (card, version, epoch): (String,String,i64) = db.query_row(
+                    "SELECT c.id,c.answer_version,r.epoch FROM cards c
+                     JOIN current_opening_catalog_reply r ON r.card=c.id WHERE c.position_id=?1",
+                    [chess::position_id(&at_reply)], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+                )?;
+                db.execute("INSERT INTO learning VALUES(?1,5,3,?2,?2)", (&card, now-86_400))?;
+                db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
+                let assessment = db.last_insert_rowid();
+                let raw: String = db.query_row("SELECT route FROM active_opening_routes WHERE id=?1",
+                    [&line], |r| r.get(0))?;
+                let route_epoch = crate::opening_catalog::line_epoch(&db, &line)?.context("route incarnation")?;
+                opening_retry::record(
+                    &db, &opening_retry::Address { line, version: chess::id(&[&raw]), route_epoch, ply: 2 },
+                    &card, &version, epoch, assessment, None, 0,
+                )?;
+                paused += 1;
+                if paused > WINDOW {
+                    break 'prelude;
+                }
+            }
+        }
+        let independent = catalog::save_opening(
+            &db, &catalog::OpeningInput {
+                name: "Independent opening after the window".into(), color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 *")?.main, start_at: 0,
+            }, None,
+        )?;
+        let independent_card: String = db.query_row("SELECT id FROM active_cards WHERE repertoire_id=?1",
+            [&independent], |r| r.get(0))?;
+        db.execute("INSERT INTO learning VALUES(?1,5,3,?2,?2)", (&independent_card, now-60))?;
+        while !queue_store::seed_batch(&mut db)? {}
+        super::super::prepare_test_day(&mut db, now)?;
+
+        let key = day_at(now)?;
+        let quantum = super::super::Quantum::default();
+        let mut offered = false;
+        for round in 0..8 {
+            let (generation, revision) = reserve(&db, &key, true, false)?.context("order writer stage")?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut input = daily_plan::complete_inline(capture_resumable(
+                &db, &key, None, deadline, None, &quantum,
+            ))?.context("same-day order snapshot")?;
+            let (entries, complete, unavailable) = daily_plan::complete_inline(input.build_ready(
+                &db, deadline, None, &quantum,
+            ));
+            if round == 0 {
+                assert!(entries.is_empty() && !complete,
+                    "a full window of paused addresses cannot certify exhaustion");
+            }
+            let recovery = WitnessRecovery::capture(&db, &mut input)?;
+            stage(&mut db, generation, &entries)?;
+            let tx = db.transaction()?;
+            assert!(publish(&tx, generation, revision, input.selected, &key, entries.len(), complete, unavailable)?);
+            recovery.apply(&tx,&key)?;
+            tx.commit()?;
+            if entries.iter().any(|entry| entry.card == independent_card) {
+                offered = true;
+                break;
+            }
+        }
+        assert!(offered, "bounded deferrals reach the independent opening behind the paused window");
+        review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?
+            .context("real Next consumes the later independent opening")?;
+        assert_eq!(db.query_row("SELECT card_id FROM queue_issued", [], |r| r.get::<_,String>(0))?,
+            independent_card);
         Ok(())
     }
 
@@ -2911,6 +3062,8 @@ mod tests {
             complete: false, opening_unavailable: false,
             witnesses: WitnessRecovery {
                 retry_scan_pending: false,
+                paused: Vec::new(),
+                pause_epoch: None,
                 authoring: Some(authoring),
                 missing: (0..DEFER_BATCH).map(|i| (format!("missing-{i}"), 1, 1)).collect(),
             },

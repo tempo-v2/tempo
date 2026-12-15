@@ -3230,9 +3230,15 @@ mod tests {
             (Lane::Day, true, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "tactic_source"],
             (Lane::Day, true, "study_order_state") => &["basis", "captured_revision", "revision", "singleton"],
             (Lane::Due | Lane::Order, false, "opening_route_miss") =>
-                &["line", "version", "ply", "card", "answer_version", "reply_epoch", "assessment", "after_completion"],
+                &["line", "version", "route_epoch", "ply", "card", "answer_version", "reply_epoch", "assessment", "after_completion"],
+            (Lane::Due | Lane::Order, false, "current_opening_route_pause") => &["line", "version"],
+            (Lane::Due | Lane::Order, false, "active_opening_route_identity") => &["id", "epoch"],
+            (Lane::Due | Lane::Order, false, "opening_catalog_line_epoch") =>
+                &["repertoire", "color", "generation", "line", "epoch"],
+            (Lane::Due | Lane::Order, _, "study_order_retry_state") => &["singleton", "epoch"],
+            (Lane::Due | Lane::Order, _, "study_order_retry_defer") =>
+                &["day", "card", "availability", "schedule", "authoring", "epoch"],
             (Lane::Due | Lane::Order, false, "study_recent_completion") => &["card", "completed"],
-            (Lane::Due | Lane::Order, false, "current_opening_catalog_reply") => &["card", "epoch"],
             (Lane::Due, false, "active_cards") => &["answer_version", "answers", "fen", "color", "id", "kind", "position_id", "repertoire_id"],
             (Lane::Due, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
             (Lane::Due, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
@@ -3424,6 +3430,8 @@ mod tests {
             (Lane::Tactics, true, "daily_new_size") => &["ready", "total"],
             (Lane::Tactics, true, "study_order_state") => &["revision"],
             (Lane::Due | Lane::Order, true, "study_order_witness_progress") => &["generation"],
+            (Lane::Due | Lane::Order, true, "study_order_retry_defer") =>
+                &["availability", "schedule", "authoring", "epoch"],
             _ => &[],
         }
     }
@@ -3489,7 +3497,7 @@ mod tests {
                     }
                 }
                 if matches!((lane, writer, table_name, column_name),
-                    (Lane::AddNew | Lane::Due | Lane::Order, false, "opening_catalog_head", "study_label")
+                    (Lane::AddNew, false, "opening_catalog_head", "study_label")
                 ) {
                     // SQLite expands the reply epoch view's unused label.
                     // The priority query itself is authorized only for card and epoch.
@@ -3558,9 +3566,9 @@ mod tests {
                 (Lane::Day, true) => matches!(name, "daily_day" | "daily_new" | "daily_new_size"),
                 (Lane::AddNew, true) => matches!(name, "daily_new" | "daily_new_parent" | "daily_new_size" | "daily_new_stage" | "opening_priority_projection"),
                 (Lane::TacticAddNew, true) => matches!(name, "daily_new" | "daily_new_size" | "daily_new_stage"),
-                (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size" | "study_order_entry" | "study_order_route_defer" | "study_order_witness_progress"),
+                (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size" | "study_order_entry" | "study_order_route_defer" | "study_order_retry_defer" | "study_order_witness_progress"),
                 (Lane::Openings, true) => matches!(name, "daily_new" | "daily_new_size"),
-                (Lane::Order, true) => matches!(name, "study_order_entry" | "study_order_route_defer" | "study_order_witness_progress"),
+                (Lane::Order, true) => matches!(name, "study_order_entry" | "study_order_route_defer" | "study_order_retry_defer" | "study_order_witness_progress"),
                 (Lane::Tactics, true) => matches!(name, "daily_new" | "daily_new_size"),
                 (Lane::GameOpening, true) => matches!(name, "study_order_entry" | "study_order_game_scan"),
                 (Lane::OpeningCorrectionCount, true) => name == "opening_correction_route",
@@ -3850,7 +3858,7 @@ mod tests {
         // The rollover scenario carries an already accepted predecessor
         // repeat, which was a card-level obligation with no route checkpoint.
         db.execute(
-            "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply')
+            "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply','$.source_epoch')
              WHERE id=(SELECT run FROM opening_session_current)",
             [],
         )?;
