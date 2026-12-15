@@ -99,6 +99,7 @@ async fn evaluate(
         .kill_on_drop(true)
         .spawn()
         .context("Maia is unavailable for daily forecast")?;
+    let _observed_child = tempo_activity_wire::observe_child(tempo_activity_wire::Operation::DailyModel, child.id());
     let mut input = child.stdin.take().unwrap();
     let output = child.stdout.take().unwrap();
     let exchange = async {
@@ -251,6 +252,7 @@ async fn exchange<T: DeserializeOwned>(
 }
 
 pub fn worker(directory: &Path) -> Result<()> {
+    let _activity = tempo_activity_wire::forward(directory.with_extension("tq").join("act"), tempo_activity_wire::Source::DailyQueue);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -328,7 +330,12 @@ async fn worker_turn(directory: &Path, stop: &mut watch::Receiver<bool>) -> Resu
     if Instant::now() >= deadline || *stop.borrow() {
         return Ok(());
     }
-    let outcome = match evaluate(serde_json::to_vec(&claim.request)?, deadline, stop).await {
+    use tempo_activity_wire::{Operation, Outcome};
+    let input = serde_json::to_vec(&claim.request)?;
+    let activity = tempo_activity_wire::PhysicalWork::start(Operation::DailyModel);
+    let evaluated = evaluate(input, deadline, stop).await;
+    activity.finish(if evaluated.is_ok() { Outcome::Ok } else { Outcome::Failed });
+    let outcome = match evaluated {
         Ok(result) => result,
         Err(error) => {
             eprintln!("Daily forecast model: {error:#}");

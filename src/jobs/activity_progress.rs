@@ -1,0 +1,416 @@
+//! Optional observation of addressed detector jobs. This reader never claims work.
+use super::ArchiveCheckpoint;
+use crate::{db::Database, games, scanner::Detector};
+use rusqlite::{Connection, OptionalExtension};
+use std::{
+    collections::VecDeque,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{SyncSender, sync_channel},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use tempo_activity_wire::{Event, Operation, Progress, ProgressState};
+
+static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+const MAX_OBSERVED: usize = 16;
+const PAGE: u8 = games::ARCHIVE_RESUME_PAGE;
+
+#[derive(Clone, Copy)]
+pub(super) struct Address {
+    pub id: i64,
+    pub operation: Operation,
+    pub whole_archive: bool,
+    pub collection: bool,
+}
+
+pub(super) struct Observer {
+    inbox: Option<SyncSender<Address>>,
+    thread: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Observer {
+    pub fn start(path: &Path) -> Self {
+        let (inbox, receiver) = sync_channel::<Address>(32);
+        let path = path.to_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let thread = thread::Builder::new()
+            .name("tempo-games-progress".into())
+            .spawn(move || {
+                let Ok(db) = Database::read_with_busy_timeout(&path, Duration::ZERO) else {
+                    return;
+                };
+                let mut work: VecDeque<Scan> = VecDeque::new();
+                while !stopping.load(Ordering::Relaxed) {
+                    match receiver.recv_timeout(Duration::from_millis(250)) {
+                        Ok(address) => {
+                            if !work.iter().any(|scan| scan.address.id == address.id)
+                                && work.len() < MAX_OBSERVED
+                            {
+                                work.push_back(Scan::new(address));
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                    // Admit at most one short read every 250 ms, even while the queue is busy.
+                    let began = Instant::now();
+                    if let Some(mut scan) = work.pop_front() {
+                        let deadline = began + Duration::from_millis(100);
+                        db.progress_handler(100, Some(move || Instant::now() >= deadline));
+                        let finished = scan.observe(&db).unwrap_or(false);
+                        db.progress_handler(0, None::<fn() -> bool>);
+                        if !finished {
+                            work.push_back(scan);
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(250).saturating_sub(began.elapsed()));
+                }
+            })
+            .ok();
+        Self {
+            inbox: thread.as_ref().map(|_| inbox),
+            thread,
+            stop,
+        }
+    }
+
+    pub fn offered(&self, address: Address) {
+        if let Some(inbox) = &self.inbox {
+            if inbox.try_send(address).is_err() {
+                tempo_activity_wire::note_drop();
+            }
+        }
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.inbox.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub(super) fn operation(detector: Detector) -> Operation {
+    match detector {
+        Detector::Mate => Operation::MateScan,
+        Detector::Simple => Operation::MaterialScan,
+        Detector::Fork => Operation::ForkScan,
+        Detector::Capture => Operation::CaptureScan,
+        Detector::Line(crate::chess::line_tactics::Family::Pin) => Operation::PinScan,
+        Detector::Line(crate::chess::line_tactics::Family::Skewer) => Operation::SkewerScan,
+        Detector::Line(crate::chess::line_tactics::Family::Discovery) => Operation::DiscoveryScan,
+        Detector::Repertoire => Operation::OpeningScan,
+    }
+}
+
+#[derive(Default)]
+struct Count {
+    through: i64,
+    games: u64,
+}
+
+impl Count {
+    fn advance(
+        &mut self,
+        db: &Connection,
+        target: i64,
+        legacy_after: Option<&str>,
+    ) -> anyhow::Result<()> {
+        if self.through >= target {
+            return Ok(());
+        }
+        let page = games::archive_page(db, self.through, target, PAGE)?;
+        self.games += page
+            .iter()
+            .filter(|game| legacy_after.is_none_or(|after| game.id.as_str() > after))
+            .count() as u64;
+        self.through = if page.len() < usize::from(PAGE) {
+            target
+        } else {
+            page.last().unwrap().ordinal
+        };
+        Ok(())
+    }
+}
+
+struct Scan {
+    address: Address,
+    sequence: u64,
+    total: Count,
+    completed: Count,
+    last_terminal: Option<u64>,
+    scope: Option<(i64, Option<String>)>,
+    last_report: Option<(u64, Option<u64>, ProgressState)>,
+    ordinary: OrdinaryCount,
+    archive_baseline: bool,
+}
+
+impl Scan {
+    fn new(address: Address) -> Self {
+        Self {
+            address,
+            sequence: 0,
+            total: Count::default(),
+            completed: Count::default(),
+            last_report: None,
+            last_terminal: None,
+            ordinary: OrdinaryCount::default(),
+            scope: None,
+            archive_baseline: false,
+        }
+    }
+
+    fn observe(&mut self, db: &Connection) -> anyhow::Result<bool> {
+        let Some((version, status, cursor, parent_done)) = db
+            .query_row(
+                "SELECT j.detector_version,j.status,j.cursor,
+                coalesce((SELECT p.status='done' FROM jobs p WHERE p.id=j.parent_id),1)
+                FROM jobs j WHERE j.id=?1",
+                [self.address.id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(true);
+        };
+        let state = match status.as_str() {
+            "done" => ProgressState::Done,
+            "failed" => ProgressState::Failed,
+            _ if self.address.collection && crate::job_store::puzzle_archive_paused(db)? => {
+                ProgressState::Paused
+            }
+            _ => ProgressState::Running,
+        };
+        if !self.address.whole_archive {
+            let report = self
+                .ordinary
+                .advance(db, self.address.id, parent_done, state)?;
+            return Ok(report.is_some_and(|report| self.publish(version, 0, report)));
+        }
+        let ArchiveCheckpoint::Ordinal { v2 } = ArchiveCheckpoint::decode(cursor.as_deref())?
+        else {
+            return Ok(false);
+        };
+        // Report the remaining legacy scope if a retained ID cursor was converted.
+        let legacy = v2.legacy_after_id.as_deref();
+        if !self
+            .scope
+            .as_ref()
+            .is_some_and(|(through, after)| *through == v2.through && after.as_deref() == legacy)
+        {
+            self.scope = Some((v2.through, v2.legacy_after_id.clone()));
+            self.total = Count::default();
+            self.completed = Count::default();
+            self.last_report = None;
+            self.archive_baseline = false;
+        }
+        if self.total.through < v2.through {
+            self.total.advance(db, v2.through, legacy)?;
+        } else {
+            self.completed.advance(db, v2.after_ordinal, legacy)?;
+        }
+        let caught_up =
+            self.total.through >= v2.through && self.completed.through >= v2.after_ordinal;
+        self.archive_baseline |= caught_up;
+        let total = self.archive_baseline.then_some(self.total.games);
+        let completed = if state == ProgressState::Done && caught_up {
+            total.unwrap_or(self.completed.games)
+        } else {
+            self.completed.games
+        };
+        let settled = caught_up;
+        let visible_state = if settled {
+            state
+        } else {
+            ProgressState::Running
+        };
+        Ok(self.publish(version, v2.through, (completed, total, visible_state)))
+    }
+
+    fn publish(
+        &mut self,
+        version: i64,
+        scope: i64,
+        report: (u64, Option<u64>, ProgressState),
+    ) -> bool {
+        let (completed, total, visible_state) = report;
+        // Resend absolute observations after a dropped frame.
+        if self.last_report != Some(report) || self.sequence.is_multiple_of(8) {
+            tempo_activity_wire::emit(Event::Progress(Progress {
+                operation: self.address.operation,
+                cohort: self.address.id,
+                version,
+                scope,
+                sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed),
+                completed,
+                total,
+                state: visible_state,
+            }));
+            self.last_report = Some(report);
+        }
+        self.sequence = self.sequence.saturating_add(1);
+        if matches!(
+            visible_state,
+            ProgressState::Running | ProgressState::Paused
+        ) {
+            self.last_terminal = None;
+        } else if let Some(terminal) = self.last_terminal {
+            return self.sequence - terminal >= 10;
+        } else {
+            self.last_terminal = Some(self.sequence);
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct OrdinaryCount {
+    after: String,
+    scanned: u64,
+    total: u64,
+    frozen: bool,
+    seen_completed: u64,
+    exact_total: Option<u64>,
+}
+
+impl OrdinaryCount {
+    fn advance(
+        &mut self,
+        db: &Connection,
+        id: i64,
+        frozen: bool,
+        state: ProgressState,
+    ) -> anyhow::Result<Option<(u64, Option<u64>, ProgressState)>> {
+        if frozen != self.frozen {
+            self.after.clear();
+            self.scanned = 0;
+            self.total = 0;
+            self.frozen = frozen;
+            self.exact_total = None;
+        }
+        let mut query = db.prepare_cached(
+            "SELECT game_id,scanned FROM job_games WHERE job_id=?1 AND game_id>?2 ORDER BY game_id LIMIT ?3",
+        )?;
+        let mut rows = query.query((id, &self.after, PAGE))?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            self.after = row.get(0)?;
+            self.scanned += u64::from(row.get::<_, bool>(1)?);
+            count += 1;
+        }
+        self.total += u64::from(count);
+        self.seen_completed = self.seen_completed.max(self.scanned);
+        if count == PAGE {
+            return Ok(Some((
+                self.seen_completed,
+                self.exact_total,
+                ProgressState::Running,
+            )));
+        }
+        let total = frozen.then_some(self.total);
+        self.exact_total = total;
+        let completed = if frozen && state == ProgressState::Done {
+            self.total
+        } else {
+            self.seen_completed
+        };
+        self.after.clear();
+        self.scanned = 0;
+        self.total = 0;
+        Ok(Some((
+            completed,
+            total,
+            if !frozen && state == ProgressState::Done {
+                ProgressState::Running
+            } else {
+                state
+            },
+        )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_progress_counts_committed_games_across_ordinal_gaps() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("progress.sqlite3");
+        let mut writer = Database::init(&path)?;
+        writer.execute_batch(
+            "INSERT INTO games(ordinal,id,white,black,learner_color,game_ir,occurrence,outcome)
+               VALUES (1,'a','w','b','white',zeroblob(8),'[]','*'),
+                      (3,'b','w','b','white',zeroblob(8),'[]','*'),
+                      (9,'c','w','b','white',zeroblob(8),'[]','*'),
+                      (11,'unrelated','w','b','white',zeroblob(8),'[]','*');
+             INSERT INTO jobs(id,provider,username,operation,status,detector_version,cursor)
+               VALUES (1,'archive','','fork_all','running',1,
+                '{\"v2\":{\"through\":9,\"after_ordinal\":1,\"legacy_after_id\":null}}');",
+        )?;
+        let reader = Database::read_with_busy_timeout(&path, Duration::ZERO)?;
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        reader.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Select
+            | AuthAction::Read {
+                table_name: "jobs", ..
+            }
+            | AuthAction::Read {
+                table_name: "games",
+                column_name: "id" | "ordinal",
+                ..
+            } => Authorization::Allow,
+            _ => Authorization::Deny,
+        }));
+        let mut scan = Scan::new(Address {
+            id: 1,
+            operation: Operation::ForkScan,
+            whole_archive: true,
+            collection: false,
+        });
+        scan.observe(&reader)?;
+        assert_eq!(scan.last_report, Some((0, None, ProgressState::Running)));
+        scan.observe(&reader)?;
+        assert_eq!(scan.last_report, Some((1, Some(3), ProgressState::Running)));
+        {
+            let rejected = writer.transaction()?;
+            crate::job_store::yield_turn(
+                &rejected,
+                1,
+                Some("{\"v2\":{\"through\":9,\"after_ordinal\":3,\"legacy_after_id\":null}}"),
+                0,
+            )?;
+            scan.observe(&reader)?;
+            assert_eq!(scan.last_report, Some((1, Some(3), ProgressState::Running)));
+            rejected.rollback()?;
+        }
+        let advance = writer.transaction()?;
+        crate::job_store::yield_turn(
+            &advance,
+            1,
+            Some("{\"v2\":{\"through\":9,\"after_ordinal\":3,\"legacy_after_id\":null}}"),
+            0,
+        )?;
+        advance.commit()?;
+        scan.observe(&reader)?;
+        scan.observe(&reader)?;
+        assert_eq!(scan.last_report, Some((2, Some(3), ProgressState::Running)));
+        Ok(())
+    }
+}

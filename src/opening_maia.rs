@@ -62,6 +62,9 @@ async fn evaluate(route: crate::chess::Route, moves: &[String], deadline: Instan
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
+    use tempo_activity_wire::{Operation, Outcome};
+    let _observed_child = tempo_activity_wire::observe_child(tempo_activity_wire::Operation::OpeningModel, child.id());
+    let activity = tempo_activity_wire::PhysicalWork::start(Operation::OpeningModel);
     let mut input = child.stdin.take().expect("piped input");
     let mut out = child
         .stdout
@@ -93,12 +96,19 @@ async fn evaluate(route: crate::chess::Route, moves: &[String], deadline: Instan
         );
         Ok(View::Ready { probabilities })
     };
-    match timeout_at(deadline, exchange).await {
-        Ok(Ok(view)) => Ok(view),
+    let view = match timeout_at(deadline, exchange).await {
+        Ok(Ok(view)) => view,
         _ => {
             let _ = child.start_kill();
             child.wait().await?;
-            Ok(View::Unavailable)
+            View::Unavailable
         }
-    }
+    };
+    let outcome = match &view {
+        View::Ready { .. } | View::Terminal => Outcome::Ok,
+        View::Busy => Outcome::Busy,
+        View::Unavailable => Outcome::Failed,
+    };
+    activity.finish(outcome);
+    Ok(view)
 }

@@ -1,3 +1,4 @@
+import { Activity } from "./activity.jsx";
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "@tempo-v2/core-components/styles.css";
@@ -69,7 +70,7 @@ async function settleOpeningStart(journal, saved, intent) {
   return { receipt };
 }
 
-const tabs = { Study: "Daily study", Drill: "Drill", Openings: "Openings", Tactics: "Tactics", Games: "Games", Settings: "Settings" };
+const tabs = { Study: "Daily study", Drill: "Drill", Openings: "Openings", Tactics: "Tactics", Games: "Games", Activity: "Activity", Settings: "Settings" };
 const openingTabs = {
   Browse: "Browse", Library: "Repertoires", "Opening Patterns": "Opening Patterns",
   Gaps: "Coverage gaps", "Review similar positions": "Review similar positions",
@@ -408,6 +409,7 @@ function App({ privateAccess }) {
         playbackDelayMs={openingPlayback.delay} showLichessAnalysis={!privateAccess} onEditCard={editCard} />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening}
         openBoard={openBoard} onOpeningPatterns={openPatterns} onPracticeTactic={practiceGameTactic} settings={() => setPage("Settings")} />}
+      {page === "Activity" && <Activity />}
       {page === "Settings" && <Settings appearance={appearance} sounds={sounds} pieceGlide={pieceGlide} openingPlayback={openingPlayback}
         openExplorer={openingSettings} onBackToOpenings={openingSettings ? openBoard : undefined} />}
     </main></ThreatVisibility>

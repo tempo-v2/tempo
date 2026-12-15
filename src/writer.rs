@@ -50,6 +50,7 @@ pub(crate) fn bounded_transaction<T>(
     ensure!(Instant::now() < deadline, Unavailable);
     let wait: u64 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
     db.busy_timeout(Duration::ZERO)?;
+    let mut commit_time = None;
     let result = (|| {
         ensure!(Instant::now() < deadline, Unavailable);
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -64,7 +65,10 @@ pub(crate) fn bounded_transaction<T>(
         };
         match outcome {
             Ok(outcome) => {
-                tx.commit()?;
+                let started = Instant::now();
+                let committed = tx.commit();
+                commit_time = Some((started.elapsed(), committed.is_ok()));
+                committed?;
                 Ok(outcome)
             }
             Err(error) => {
@@ -75,6 +79,10 @@ pub(crate) fn bounded_transaction<T>(
             }
         }
     })();
+    if let Some((elapsed, ok)) = commit_time {
+        use tempo_activity_wire::{timing, Operation, Outcome};
+        timing(Operation::DatabaseCommit, if ok { Outcome::Ok } else { Outcome::Failed }, elapsed);
+    }
     db.busy_timeout(Duration::from_millis(wait))?;
     result
 }
@@ -99,6 +107,8 @@ fn deliver<T>(
     } else {
         None
     };
+    use tempo_activity_wire::{timing, Operation, Outcome};
+    timing(Operation::DatabaseWriteOutcome, if outcome.is_ok() { Outcome::Ok } else { Outcome::Failed }, Duration::ZERO);
     let _ = send.send(outcome);
     failure
 }
@@ -353,7 +363,16 @@ impl Writer {
                             )
                             .is_ok();
                     drop(shutdown);
+                    let started = Instant::now();
+                    let wait_ms = tempo_activity_wire::millis(started.saturating_duration_since(proposal.enqueued));
                     let failure = (proposal.apply)(&mut db, claimed, &stopping);
+                    use tempo_activity_wire::{emit, millis, Event, Operation, Outcome, Timing};
+                    emit(Event::Timing(Timing {
+                        operation: Operation::DatabaseWrite,
+                        outcome: if !claimed { Outcome::Timeout } else { Outcome::Handled },
+                        wait_ms, run_ms: millis(started.elapsed()), dispatch_ms: 0, open_ms: 0,
+                        encode_ms: 0, steps: 0, sqlite_code: 0,
+                    }));
                     if !observing_preparation && let Some(&matches) = wake.matches.get() {
                         let touched = preparation_write.clone();
                         db.update_hook(Some(move |action, schema: &str, table: &str, _| {

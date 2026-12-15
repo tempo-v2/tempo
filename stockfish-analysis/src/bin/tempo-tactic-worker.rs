@@ -134,6 +134,8 @@ async fn turn(
                 break Failure::Timeout;
             }
             let Ok(permit) = admission.try_acquire() else {
+                tempo_activity_wire::timing(tempo_activity_wire::Operation::StockfishAdmission,
+                    tempo_activity_wire::Outcome::Busy, Duration::ZERO);
                 break Failure::Busy;
             };
             let (depth, coverage) = if let Some(probe) = exchange_probe.take() {
@@ -864,6 +866,9 @@ async fn main() -> Result<()> {
     _lock
         .try_lock_exclusive()
         .context("Another tactic worker owns this database")?;
+    let _activity = (operation == "watch").then(|| tempo_activity_wire::forward(
+        tempo_activity_wire::socket_path(&database), tempo_activity_wire::Source::TacticWorker,
+    ));
     if glyph_batch {
         let engine = Stockfish::new(executable.clone());
         let slot = Semaphore::new(1);

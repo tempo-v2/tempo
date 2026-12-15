@@ -6,6 +6,7 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+tempo-activity-wire = { path = "../crates/activity-wire" }
 anyhow = "1"
 fs2 = "0.4"
 serde = { version = "1", features = ["derive"] }

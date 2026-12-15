@@ -2844,7 +2844,7 @@ pub fn run(
     let old_day_after = RefCell::new(None);
     let quantum = Quantum::default();
     let game_retry = std::cell::Cell::new(Duration::from_secs(1));
-    let mut lanes = [
+    let lane_order = [
         Lane::Day,
         Lane::Due,
         Lane::Tactics,
@@ -2856,11 +2856,12 @@ pub fn run(
         Lane::GameOpening,
         Lane::OpeningCorrectionCount,
         Lane::Cleanup,
-    ]
-    .map(|lane| {
+    ];
+    let mut lanes = lane_order.map(|lane| {
         let delay = if matches!(lane, Lane::Cleanup) { Duration::from_secs(15) } else { Duration::ZERO };
         (lane, Instant::now() + delay, None::<Work<'_>>)
     });
+    let mut opened = lane_order.map(|_| None);
     let mut offset = 0;
     let mut stopping_failure = None;
     let mut correction_backoff = Instant::now();
@@ -2888,6 +2889,7 @@ pub fn run(
                 if !due {
                     continue;
                 }
+                opened[position] = Some(started_at);
                 *active = Some(Box::pin(turn_controlled(
                     path, preparation, now, *lane, &priority, &old_day_after, &quantum, &game_retry,
                 )));
@@ -2898,6 +2900,10 @@ pub fn run(
             match active.as_mut().unwrap().as_mut().poll(&mut PollContext::from_waker(Waker::noop())) {
                 Poll::Pending => continue,
                 Poll::Ready(result) => {
+                    if let Some(started) = opened[position].take() {
+                        use tempo_activity_wire::{timing, Operation, Outcome};
+                        timing(Operation::DailyPreparation, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+                    }
                     *active = None;
                     match result {
                         Ok(work) => {

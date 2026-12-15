@@ -2129,7 +2129,11 @@ pub(super) async fn nightly_priority_gaps(
             nightly_gap_request(&db, day)
         }).await;
         if let Ok(Ok(Some((dataset, day)))) = ready {
-            if let Err(error) = crate::coverage::priority::run_nightly(path.clone(), writer.clone(), dataset, day).await {
+            let started = std::time::Instant::now();
+            let result = crate::coverage::priority::run_nightly(path.clone(), writer.clone(), dataset, day).await;
+            use tempo_activity_wire::{timing, Operation, Outcome};
+            timing(Operation::NightlyGaps, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+            if let Err(error) = result {
                 if !*stop.borrow() {
                     eprintln!("Nightly Priority Gaps unavailable: {error:#}");
                 }

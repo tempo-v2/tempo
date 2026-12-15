@@ -332,6 +332,7 @@ pub(super) struct ReadDiagnostic {
     elapsed_ms: u128,
     queue_ms: u32,
     dispatch_ms: u32,
+    open_ms: u32,
     query_ms: u32,
     encode_ms: u32,
     sql_steps_sample: u32,
@@ -420,6 +421,7 @@ impl ReadTrace {
             elapsed_ms: self.started.elapsed().as_millis(),
             queue_ms: time(1),
             dispatch_ms: time(2).saturating_sub(time(1)),
+            open_ms: time(3).saturating_sub(time(2)),
             query_ms: time(4).saturating_sub(time(3)),
             encode_ms: time(5).saturating_sub(time(4)),
             sql_steps_sample: self.steps.load(Ordering::Relaxed),
@@ -516,7 +518,15 @@ impl Admission {
         let reader = self.reader;
         let executor = reader.executor();
         let reuse = matches!(reader, Reader::CurrentStudy | Reader::ApplicationContext | Reader::Counts | Reader::OpeningCorrectionCount);
-        let (route, worker) = self.claim_worker(executor).await?;
+        let started = Instant::now();
+        let (route, worker) = match self.claim_worker(executor).await {
+            Ok(permits) => permits,
+            Err(error) => {
+                observe_read(self.trace.as_deref(), started.elapsed(), Duration::ZERO, tempo_activity_wire::Outcome::Busy);
+                return Err(error);
+            }
+        };
+        let wait = started.elapsed();
         let trace = self.trace.clone();
         if let Some(trace) = &trace {
             trace.stage(1);
@@ -584,6 +594,11 @@ impl Admission {
             },
         )
         .await;
+        let run = started.elapsed().saturating_sub(wait);
+        let outcome = if result.is_ok() { tempo_activity_wire::Outcome::Ok }
+            else if Instant::now() >= self.deadline { tempo_activity_wire::Outcome::Timeout }
+            else { tempo_activity_wire::Outcome::Failed };
+        observe_read(self.trace.as_deref(), wait, run, outcome);
         result.map_err(|error| {
             let Some(trace) = &self.trace else {
                 return error;
@@ -707,6 +722,22 @@ pub(crate) async fn hold_optional_projections(
         releases.push(release);
     }
     Ok(releases)
+}
+
+fn observe_read(trace: Option<&ReadTrace>, wait: Duration, run: Duration, mut outcome: tempo_activity_wire::Outcome) {
+    use tempo_activity_wire::{emit, millis, Event, Operation, Outcome, Timing};
+    let sql = trace.map(|trace| trace.snapshot("activity", false));
+    let sqlite_code = sql.as_ref().map_or(0, |view| view.sqlite_code);
+    if matches!(sqlite_code & 255, 5 | 6) { outcome = Outcome::Busy; }
+    emit(Event::Timing(Timing {
+        operation: Operation::DatabaseRead, outcome,
+        wait_ms: sql.as_ref().map_or(millis(wait), |view| view.queue_ms),
+        run_ms: sql.as_ref().map_or(millis(run), |view| view.query_ms),
+        dispatch_ms: sql.as_ref().map_or(0, |view| view.dispatch_ms),
+        open_ms: sql.as_ref().map_or(0, |view| view.open_ms),
+        encode_ms: sql.as_ref().map_or(0, |view| view.encode_ms),
+        steps: sql.as_ref().map_or(0, |view| view.sql_steps_sample), sqlite_code,
+    }));
 }
 
 #[cfg(test)]
