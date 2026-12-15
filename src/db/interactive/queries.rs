@@ -207,13 +207,35 @@ fn dataset_view(db: &mut rusqlite::Connection, (): ()) -> anyhow::Result<Value> 
     Ok(json!({"dataset":db::dataset(db)?}))
 }
 
-query!(
-    application_context,
-    (),
-    Value,
-    ApplicationContext,
-    dataset_view
-);
+pub(crate) struct ApplicationContextReply {
+    pub dataset: String,
+    pub json: Vec<u8>,
+}
+
+pub(crate) struct ApplicationContextQuery {
+    database: PathBuf,
+}
+
+pub(crate) fn application_context(database: PathBuf) -> ApplicationContextQuery {
+    ApplicationContextQuery { database }
+}
+
+impl ApplicationContextQuery {
+    pub(crate) async fn read(&self) -> anyhow::Result<ApplicationContextReply> {
+        let reader = Reader::ApplicationContext;
+        optional_read::project_before(
+            reader,
+            self.database.clone(),
+            reader.deadline(),
+            optional_read::VM_BUDGET,
+            |db, _| db::dataset(db),
+            |dataset, deadline, cancelled| {
+                let json = optional_read::encode(json!({ "dataset": &dataset }), deadline, cancelled)?;
+                Ok(ApplicationContextReply { dataset, json })
+            },
+        ).await
+    }
+}
 query!(capture_context, (), Value, CaptureContext, dataset_view);
 query!(
     pack_index,

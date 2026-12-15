@@ -970,14 +970,12 @@ async fn application_context(
     activity: Option<axum::Extension<activity::View>>,
 ) -> impl IntoResponse {
     let context = api.application_context().await;
-    if let (Ok(context), Some(axum::Extension(activity))) = (&context, activity)
-        && let Some(dataset) = context["dataset"].as_str()
-    {
-        activity.observe_dataset(dataset);
+    if let (Ok(context), Some(axum::Extension(activity))) = (&context, activity) {
+        activity.observe_dataset(&context.dataset);
     }
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
-        context.map(crate::json_view::json_view).into_response(),
+        context.map(|context| crate::json_view::json_view(context.json)).into_response(),
     )
 }
 

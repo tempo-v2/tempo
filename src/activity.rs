@@ -1127,7 +1127,7 @@ mod tests {
         let dataset = crate::db::dataset(&connection)?;
         let view = Collector::start(&database).unwrap();
         let writer = crate::writer::Writer::start(connection, None)?;
-        let runtime = Arc::new(crate::application::Runtime::new(database, writer.clone(), None).0);
+        let runtime = Arc::new(crate::application::Runtime::new(database, writer.clone(), None));
         let Event::Progress(mut observation) = progress(1, 1, 4) else {
             unreachable!()
         };
