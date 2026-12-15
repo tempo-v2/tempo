@@ -14,7 +14,7 @@ use std::{
     },
     path::{Path, PathBuf},
     sync::{
-        Arc, RwLock,
+        Arc, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -34,7 +34,8 @@ type Published = Arc<RwLock<Option<PublishedSnapshot>>>;
 
 #[derive(Clone)]
 pub(crate) struct View {
-    dataset: Arc<RwLock<Option<String>>>,
+    dataset: Arc<OnceLock<String>>,
+    binding: Arc<AtomicBool>,
     identity_changed: Arc<AtomicBool>,
     started: Instant,
     snapshot: Published,
@@ -42,14 +43,16 @@ pub(crate) struct View {
 
 impl View {
     pub(crate) fn observe_dataset(&self, dataset: &str) {
-        if let Ok(mut identity) = self.dataset.try_write() {
-            match identity.as_deref() {
-                None => *identity = Some(dataset.to_owned()),
-                Some(prior) if prior != dataset => {
-                    self.identity_changed.store(true, Ordering::Release)
-                }
-                Some(_) => {}
-            }
+        if self.dataset.get().is_none()
+            && self
+                .binding
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let _ = self.dataset.set(dataset.to_owned());
+        }
+        if self.dataset.get().is_some_and(|prior| prior != dataset) {
+            self.identity_changed.store(true, Ordering::Release);
         }
     }
 }
@@ -73,18 +76,11 @@ pub(crate) async fn read(
     let Some(Extension(view)) = view else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if view.identity_changed.load(Ordering::Acquire) {
-        return StatusCode::CONFLICT.into_response();
-    }
-    match view
-        .dataset
-        .try_read()
-        .ok()
-        .as_deref()
-        .and_then(Option::as_deref)
-    {
-        None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        Some(dataset) if dataset != address.dataset => return StatusCode::CONFLICT.into_response(),
+    match view.dataset.get() {
+        None => return StatusCode::PRECONDITION_REQUIRED.into_response(),
+        Some(dataset) if dataset != &address.dataset => {
+            return StatusCode::CONFLICT.into_response();
+        }
         Some(_) => {}
     }
     let snapshot = match view.snapshot.try_read() {
@@ -96,6 +92,9 @@ pub(crate) async fn read(
     let Some((second, bytes)) = snapshot else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
+    if view.identity_changed.load(Ordering::Acquire) {
+        return StatusCode::CONFLICT.into_response();
+    }
     if elapsed_seconds(view.started).saturating_sub(second) > 10 {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
@@ -216,7 +215,8 @@ impl Collector {
             .ok()?;
         Some(Self {
             view: View {
-                dataset: Arc::new(RwLock::new(None)),
+                dataset: Arc::new(OnceLock::new()),
+                binding: Arc::new(AtomicBool::new(false)),
                 identity_changed: Arc::new(AtomicBool::new(false)),
                 started,
                 snapshot,
@@ -777,7 +777,12 @@ impl State {
                         let retired = self
                             .cohorts
                             .iter()
-                            .filter(|(_, cohort)| cohort.value.state == ProgressState::Done)
+                            .filter(|(_, cohort)| {
+                                matches!(
+                                    cohort.value.state,
+                                    ProgressState::Done | ProgressState::Failed
+                                )
+                            })
                             .min_by_key(|(_, cohort)| cohort.seen)
                             .map(|(&key, _)| key);
                         if let Some(retired) = retired {
@@ -1080,7 +1085,7 @@ mod tests {
             let valid = format!("http://{address}/api/activity?dataset={dataset}");
             assert_eq!(
                 client.get(&valid).send().await?.status(),
-                StatusCode::SERVICE_UNAVAILABLE
+                StatusCode::PRECONDITION_REQUIRED
             );
             let context: serde_json::Value = client
                 .get(format!("http://{address}/api/context"))

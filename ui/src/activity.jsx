@@ -21,7 +21,7 @@ export function Activity() {
         }
       } catch (error) {
         if (!signal.aborted) {
-          if (error.status === 409) dataset = undefined;
+          if (error.status === 409 || error.status === 428) dataset = undefined;
           setSnapshot(null);
           setError(true);
         }
