@@ -1,4 +1,5 @@
 use std::time::Instant;
+use tempo_activity_wire::QueueAdmissions;
 // Application orchestration. Games archives, the scanner compares, and Tactics publishes.
 use crate::{
     capture_publication::{self, ForkFinding},
@@ -54,17 +55,19 @@ fn archive_game(
         }
     };
     games::record_import(&tx, &game_id, game, source)?;
-    job_store::record_archive_result(&tx, job, &game_id, added)?;
+    let admissions = job_store::record_archive_result(&tx, job, &game_id, added)?;
     checkpoint(&tx, false)?;
     tx.commit()?;
+    admissions.emit();
     Ok(())
 }
 
 #[cfg(test)]
 pub fn start_scan(db: &mut Connection, job: i64, cursor: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    job_store::start_archive_scan(&tx, job, cursor)?;
+    let admissions = job_store::start_archive_scan(&tx, job, cursor)?;
     tx.commit()?;
+    admissions.emit();
     Ok(())
 }
 
@@ -257,25 +260,25 @@ pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> 
     let snapshot = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
     let audits = prepare_material_audits(&snapshot, batch, Instant::now() + std::time::Duration::from_secs(5))?;
     snapshot.commit()?;
-    apply_prepared_detector(db, batch, &audits)
+    apply_prepared_detector(db, batch, &audits).map(|admissions| admissions.emit())
 }
 
 pub(crate) fn apply_prepared_detector(
     db: &mut Connection,
     batch: &DetectorBatch,
     audits: &MaterialAudits,
-) -> Result<()> {
+) -> Result<QueueAdmissions> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    apply_detector_in(&tx, batch, audits)?;
+    let admissions = apply_detector_in(&tx, batch, audits)?;
     tx.commit()?;
-    Ok(())
+    Ok(admissions)
 }
 
 pub(crate) fn apply_detector_in(
     tx: &rusqlite::Transaction<'_>,
     batch: &DetectorBatch,
     audits: &MaterialAudits,
-) -> Result<()> {
+) -> Result<QueueAdmissions> {
     ensure!(
         batch.findings.len() <= max_findings_per_apply(batch.detector),
         "scan batch exceeds row budget"
@@ -295,6 +298,7 @@ pub(crate) fn apply_detector_in(
         None
     };
     let mut found = 0;
+    let mut admissions = QueueAdmissions::default();
     for observation in &batch.findings {
         ensure!(
             batch.detector.accepts(batch.version, observation),
@@ -319,7 +323,7 @@ pub(crate) fn apply_detector_in(
             }
             Observation::NoShortMate { .. } if collection_only => {}
             Observation::NoShortMate { ply, capture } => {
-                crate::capture_publication::finish_material_audit(
+                admissions.findings += capture_publication::finish_material_audit(
                     tx,
                     &batch.game,
                     *ply,
@@ -359,7 +363,7 @@ pub(crate) fn apply_detector_in(
                 played,
                 roots,
             } => {
-                found += capture_publication::record_fork(
+                let inserted = capture_publication::record_fork(
                     tx,
                     ForkFinding {
                         game: &batch.game,
@@ -371,27 +375,37 @@ pub(crate) fn apply_detector_in(
                         roots,
                     },
                 )?;
+                found += inserted;
+                admissions.findings += inserted as u64;
             }
             Observation::Capture(capture) => {
-                found += games::record_capture(tx, &batch.game, batch.version, capture)?;
+                let inserted = games::record_capture(tx, &batch.game, batch.version, capture)?;
+                found += inserted;
+                admissions.findings += inserted as u64;
             }
             Observation::Simple(finding) => {
                 if let Some(archive) = collection_scope
                     && batch.version != scanner::SHARED_MATERIAL_VERSION
                 {
                     let accepted_mate = game_mates::has_accepted_mate(tx, &batch.game, finding.ply)?;
-                    found += capture_publication::simplest::record_collection(
+                    let intake = capture_publication::simplest::record_collection(
                         tx, batch.version, &batch.game, finding, archive, accepted_mate,
                     )?;
+                    found += intake.changed;
+                    admissions.searches += intake.searches;
                 } else {
-                    found += capture_publication::simplest::record(tx, batch.version, &batch.game, finding, collection_scope.unwrap_or(checkpoint.archive))?;
+                    let inserted = capture_publication::simplest::record(tx, batch.version, &batch.game, finding, collection_scope.unwrap_or(checkpoint.archive))?;
+                    found += inserted;
+                    admissions.searches += inserted as u64 * finding.legal.len() as u64;
                 }
             }
             Observation::Material(finding) => {
                 let detector = batch.detector.tactic().expect("validated material detector");
-                found += capture_publication::record_line(
+                let inserted = capture_publication::record_line(
                     tx, detector.key, batch.version, &batch.game, finding,
                 )?;
+                found += inserted;
+                admissions.findings += inserted as u64;
             }
         }
     }
@@ -400,7 +414,7 @@ pub(crate) fn apply_detector_in(
         tx.total_changes() - before <= MAX_APPLY_ROWS,
         "scan apply exceeds row budget"
     );
-    Ok(())
+    Ok(admissions)
 }
 
 /// One addressed feeder step. It shares the explicit comparison's durable
@@ -1706,7 +1720,9 @@ pub(crate) mod tests {
             finished: true,
             cursor: None,
         };
-        apply_detector(&mut db, &batch)?;
+        let admissions = apply_prepared_detector(&mut db, &batch, &MaterialAudits::new())?;
+        assert_eq!(admissions.findings, 1);
+        assert_eq!(admissions.searches, 0);
         assert!(apply_detector(&mut db, &batch).is_err());
         assert!(job_store::pending_game(&db, scan)?.is_none());
         assert_eq!(

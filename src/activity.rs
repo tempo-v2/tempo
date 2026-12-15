@@ -403,6 +403,30 @@ fn describe(operation: Operation) -> Descriptor {
             "stockfish-analysis/src/bin/tempo-tactic-worker.rs",
             "tempo_tactic_worker::try_engine_admission",
         ),
+        Operation::ScanJobAdmission => (
+            "Tactic Detection",
+            "Game scan jobs queued",
+            "src/job_store.rs",
+            "start_archive_scan",
+        ),
+        Operation::ScanGameAdmission => (
+            "Tactic Detection",
+            "Games queued for scanning",
+            "src/job_store.rs",
+            "record_archive_result",
+        ),
+        Operation::QualificationFindingAdmission => (
+            "Stockfish",
+            "Findings queued for qualification",
+            "src/game_pipeline.rs",
+            "apply_detector_in",
+        ),
+        Operation::QualificationSearchAdmission => (
+            "Stockfish",
+            "Searches queued for qualification",
+            "src/capture_publication/simplest.rs",
+            "record_collection",
+        ),
         Operation::DatabaseRead => (
             "Database",
             "Database reads",
@@ -1264,6 +1288,30 @@ mod tests {
             writer.foreground(write).await?;
             assert_eq!(count(&lock_connection)?, 1);
 
+            let scan_jobs = writer.foreground(|db| {
+                let start = || crate::job_store::NewJob::Command(crate::job_store::StartJob {
+                    provider: "archive".into(),
+                    operation: "scan".into(),
+                });
+                let job = crate::job_store::start(db, start(), &crate::job_store::Admission::Enabled)?;
+                assert_eq!(crate::job_store::start(db, start(), &crate::job_store::Admission::Enabled)?, job);
+                assert_eq!(crate::job_store::next(db, None, true)?.expect("archive scan").id, job);
+                db.execute_batch(
+                    "CREATE TEMP TRIGGER refuse_scan_checkpoint
+                     BEFORE UPDATE OF archive_scan_plan ON main.jobs
+                     BEGIN SELECT RAISE(ABORT,'scan checkpoint rejected'); END;",
+                )?;
+                assert!(crate::game_pipeline::start_scan(db, job, "fixture").is_err());
+                db.execute_batch("DROP TRIGGER refuse_scan_checkpoint")?;
+                crate::game_pipeline::start_scan(db, job, "fixture")?;
+                assert!(crate::game_pipeline::start_scan(db, job, "fixture").is_err());
+                let children: u64 = db.query_row(
+                    "SELECT count(*) FROM jobs WHERE parent_id=?1", [job], |row| row.get(0),
+                )?;
+                assert!(children > 1);
+                Ok(children + 1)
+            }).await?;
+
             let seen = tokio::time::timeout(Duration::from_secs(12), async {
                 loop {
                     let response = client.get(&valid).send().await?;
@@ -1280,6 +1328,9 @@ mod tests {
                                 && item["last_sqlite_code"] == sqlite.extended_code
                         })
                     });
+                    let reported_scan_jobs = body["history"].as_array().into_iter().flatten()
+                        .filter_map(|minute| minute["enqueued"]["scan_job_admission"].as_u64())
+                        .sum::<u64>();
                     if writer_busy
                         && body["stockfish_backlog"]["searches"] == 31
                         && let Some(item) = body["progress"].as_array().and_then(|items| {
@@ -1288,7 +1339,10 @@ mod tests {
                             })
                         })
                     {
-                        return Ok::<_, anyhow::Error>(item.clone());
+                        if reported_scan_jobs > 0 {
+                            assert_eq!(reported_scan_jobs, scan_jobs);
+                            return Ok::<_, anyhow::Error>(item.clone());
+                        }
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }

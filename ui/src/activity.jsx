@@ -17,6 +17,14 @@ function StockfishProgress({ snapshot }) {
   const sources = snapshot.producers.filter(producer => engineSource(producer) && !producer.stale);
   const queue = sources.map(source => source.engine_queue ?? {});
   const backlog = snapshot.stockfish_backlog;
+  const minute = (snapshot.history ?? []).at(-1);
+  const admitted = minute?.minute === Math.floor(snapshot.second / 60) ? minute.enqueued : {};
+  const queued = [
+    [admitted?.scan_job_admission, "scan jobs"],
+    [admitted?.scan_game_admission, "game scan assignments"],
+    [admitted?.qualification_finding_admission, "findings queued for qualification"],
+    [admitted?.qualification_search_admission, "searches queued for qualification"],
+  ].filter(([value]) => value > 0);
   return <article className="activity-summary">
     <h3>Stockfish</h3>
     <p>{backlog ? `${backlog.estimated ? "About " : ""}${number(backlog.searches)}${backlog.more ? "+" : ""}${backlog.unknown_findings > 0 ? " identified" : ""} game-tactic searches remaining`
@@ -32,6 +40,7 @@ function StockfishProgress({ snapshot }) {
         backlog.retained > 0 && `${number(backlog.retained)}${backlog.retained_more ? "+" : ""} retained findings to check for reusable scores`,
       ].filter(Boolean).join(" · ")}
     </p>}
+    {queued.length > 0 && <p>Added this minute · {queued.map(([value, label]) => `${number(value)} ${label}`).join(" · ")}</p>}
     {backlog?.status_partial && <small>Retry and pause counts reflect a sample of the backlog.</small>}
     {sources.length > 0
       ? <p>{number(sum(queue, item => item.waiting))} at the engine awaiting a slot
@@ -63,7 +72,9 @@ function ResourceUse({ snapshot }) {
         {finished.length > 0 && <p>{sum(finished, item => item.recent_child_cpu_percent)}% CPU from recently finished searches</p>}
         {active.length > 0 && <p>{sum(active, item => item.active)} active worker slots</p>}
         {rows.length > 0
-          ? <p>Longest queue wait {Math.max(...rows.map(item => item.max_wait_ms))} ms
+          ? <p>{number(sum(rows, item => item.calls))} measured calls
+            {" · "}{number(sum(rows, item => item.run_ms))} ms summed elapsed run
+            {" · "}Longest queue wait {Math.max(...rows.map(item => item.max_wait_ms))} ms
             {" · "}Longest run {Math.max(...rows.map(item => item.max_run_ms))} ms</p>
           : <p>No recent timing samples</p>}
       </article>;

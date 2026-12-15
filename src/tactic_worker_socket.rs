@@ -325,9 +325,10 @@ fn apply_with_pacing(
     db: &mut rusqlite::Connection,
     deadline: Instant,
     pacing: &Mutex<PublicationPacing>,
-    apply: impl Fn(&rusqlite::Transaction<'_>, PublicationPermit) -> Result<String>,
+    apply: impl Fn(&rusqlite::Transaction<'_>, PublicationPermit)
+        -> Result<(String, tempo_activity_wire::QueueAdmissions)>,
 ) -> Result<String> {
-    bounded_transaction(db, deadline, |tx| {
+    let (outcome, admissions) = bounded_transaction(db, deadline, |tx| {
         let before = tx.total_changes();
         tx.execute_batch("SAVEPOINT tactic_pacing")?;
         let outcome = match apply(tx, PublicationPermit::Probe) {
@@ -354,7 +355,9 @@ fn apply_with_pacing(
             "Tactic submission exceeds its transaction row budget"
         );
         Ok(outcome)
-    })
+    })?;
+    admissions.emit();
+    Ok(outcome)
 }
 
 fn submit_simple(

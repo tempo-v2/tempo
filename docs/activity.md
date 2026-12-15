@@ -40,11 +40,27 @@ ones require Stockfish. Future game scans, retained follow-ups and glyph
 sweeps can discover more work. Foreground and verification requests count
 when admitted to the managed engine worker.
 
+Unreadable retained root lists and exchange fields are counted as unknown
+findings. Readable work keeps its own search count.
+
+Durable scan and qualification owners report committed admissions as fixed
+counts. Scan jobs, game scan assignments, retained findings and identified
+qualification searches have separate units. They are never added to the
+engine admission count because one item can move through several queues.
+The Games writer returns a claimed transaction's result before a caller can
+retry or retire the turn, so the runner can report successful commits without
+reading the queue again. Socket submissions report after the savepoint and
+enclosing transaction commit. Rollbacks, repeated checkpoints, and evidence
+reuse that queues no searches add no search admissions. The Activity stream
+is best effort. The read-only observer reestablishes current work independently.
+
 Each managed engine admission emits a count of search positions. The worker
 heartbeat reports waiting, in-flight, completed, reused and unsuccessful
 positions independently from the bounded event channel. A pair can account
 for two positions within one physical slot. Lifetime worker counts reset on
-restart. Recent timings retain the physical call measurements and show live
+restart. Grouped timing cards show measured calls and summed elapsed intervals.
+Intervals can overlap, including commits measured inside writer calls. Recent
+timings retain the physical call measurements and show live
 child CPU alongside the change in reaped-child CPU across heartbeat samples.
 
 The managed worker derives SHA-256 keys from validated UCI position input and

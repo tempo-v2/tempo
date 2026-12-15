@@ -21,6 +21,7 @@ use rusqlite::{
 use rusqlite::TransactionBehavior::Immediate;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+use tempo_activity_wire::QueueAdmissions;
 
 #[path = "capture_answer_recheck.rs"]
 mod answer_recheck;
@@ -963,7 +964,9 @@ fn submit_with_permit(
     permit: PublicationPermit,
 ) -> Result<String> {
     let safety = prepare_material_audit_safety(db, &work.game, work.ply, deadline)?;
-    bounded_transaction(db, deadline, |tx| publish(tx, work, evidence, prepared.as_ref(), safety.as_ref(), permit))
+    bounded_transaction(db, deadline, |tx| {
+        publish(tx, work, evidence, prepared.as_ref(), safety.as_ref(), permit).map(|(outcome, _)| outcome)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1007,10 +1010,11 @@ pub(crate) fn publish(
     prepared: Option<&PreparedMaterial>,
     audit_safety: Option<&MaterialAuditSafety>,
     permit: PublicationPermit,
-) -> Result<String> {
+) -> Result<(String, QueueAdmissions)> {
+    let mut admissions = QueueAdmissions::default();
     let candidate = addressed(tx, work)?;
     if let Some(result) = candidate.result {
-        return Ok(result);
+        return Ok((result, admissions));
     }
     let learner_mate = prepared_learner_mate(prepared);
     let material_authority = db::Database::version(tx)? >= db::GAME_MATERIAL_VERDICT_SCHEMA;
@@ -1020,7 +1024,7 @@ pub(crate) fn publish(
     }
     if !learner_mate && catalog::material_verdict_revision(tx, &work.game, work.ply)? > 0 {
         settle_replaced_material(tx, &candidate, evidence)?;
-        return Ok("kept".to_owned());
+        return Ok(("kept".to_owned(), admissions));
     }
     if material_authority && learner_mate {
         games::missed_tactics::withdraw_material_review(tx, &work.game, work.ply)?;
@@ -1035,7 +1039,7 @@ pub(crate) fn publish(
         if material_authority && matches!(result.as_str(), "published" | "revised") {
             crate::game_tactic_reconcile::link_accepted_study(tx, &work.game, work.ply, &work.fen, &candidate.played)?;
         }
-        return Ok(result);
+        return Ok((result, admissions));
     }
     let board = checked_position(&work.fen, &candidate.position, &candidate.played)?;
     let decision = tactic_qualification::qualify(&board, &candidate.roots, evidence)
@@ -1075,7 +1079,7 @@ pub(crate) fn publish(
             tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
             "Fork recheck exceeds its transaction row budget"
         );
-        return Ok(outcome.to_owned());
+        return Ok((outcome.to_owned(), admissions));
     }
     let card = chess::id(&["game-puzzle-v1", &work.game, &work.ply.to_string()]);
     let capture_answers = match prepared {
@@ -1175,7 +1179,7 @@ pub(crate) fn publish(
             )?;
         }
         if claim == game_mates::MaterialClaim::AwaitingCapture {
-            settle_capture_material_audit(tx, &work.game, work.ply, None, audit_safety, permit)?;
+            admissions.findings += settle_capture_material_audit(tx, &work.game, work.ply, None, audit_safety, permit)?;
         }
     } else if let FindingKind::Line(id) = work.kind {
         line_qualification::settle(tx, id, outcome, &encoded, verified_move, learner_mate)?;
@@ -1206,7 +1210,7 @@ pub(crate) fn publish(
         tx.total_changes() - before <= catalog::ONLINE_WRITE_LIMIT as u64,
         "Tactic qualification exceeds its transaction row budget"
     );
-    Ok(outcome.to_owned())
+    Ok((outcome.to_owned(), admissions))
 }
 
 fn settle_replaced_material(tx: &Transaction<'_>, candidate: &Candidate, evidence: &Evidence) -> Result<()> {
@@ -1844,7 +1848,7 @@ pub(crate) fn finish_material_audit(
     ply: usize,
     observed_capture: Option<VersionedCapture<'_>>,
     safety: Option<&MaterialAuditSafety>,
-) -> Result<()> {
+) -> Result<u64> {
     settle_capture_material_audit(tx, game, ply, observed_capture, safety, PublicationPermit::Granted)
 }
 
@@ -1855,19 +1859,19 @@ fn settle_capture_material_audit(
     observed_capture: Option<VersionedCapture<'_>>,
     safety: Option<&MaterialAuditSafety>,
     permit: PublicationPermit,
-) -> Result<()> {
+) -> Result<u64> {
     let Some(card) = game_mates::audit_card(tx, game, ply)? else {
-        return Ok(());
+        return Ok(0);
     };
     if game_mates::has_material_mate(tx, game, ply, &card.fen, &card.played)? {
         settle_fork_mate_prerequisite(tx, game, ply, false)?;
         game_mates::settle_material_audit(tx, &card.card, "withdrawn")?;
-        return Ok(());
+        return Ok(0);
     }
     if catalog::material_verdict_revision(tx, game, ply)? >= crate::scanner::SHARED_MATERIAL_VERSION {
         settle_fork_mate_prerequisite(tx, game, ply, false)?;
         game_mates::settle_material_audit(tx, &card.card, "replaced")?;
-        return Ok(());
+        return Ok(0);
     }
     let board = checked_position(&card.fen, &card.position, &card.played)?;
     let finding =
@@ -1906,7 +1910,8 @@ fn settle_capture_material_audit(
             .as_ref()
             .is_some_and(|finding| finding.result.is_none())
         {
-            return game_mates::await_capture(tx, &card.card);
+            game_mates::await_capture(tx, &card.card)?;
+            return Ok(0);
         }
         let fork_capture = fork
             .as_ref()
@@ -1915,8 +1920,9 @@ fn settle_capture_material_audit(
         if let (None, Some(_), Some(observed)) =
             (&capture_finding, fork_capture, observed_capture.as_ref())
         {
-            games::record_capture(tx, game, observed.version, observed.finding)?;
-            return game_mates::await_capture(tx, &card.card);
+            let inserted = games::record_capture(tx, game, observed.version, observed.finding)?;
+            game_mates::await_capture(tx, &card.card)?;
+            return Ok(inserted as u64);
         }
     }
     let hanging_piece = [&capture, &fork]
@@ -1999,7 +2005,7 @@ fn settle_capture_material_audit(
             crate::game_tactic_reconcile::link_accepted_study(tx, game, ply, &card.fen, &card.played)?;
         }
     }
-    Ok(())
+    Ok(u64::from(keep_fork && fork_pending))
 }
 
 fn checked_position(fen: &str, identity: &str, played: &str) -> Result<Chess> {
@@ -3156,7 +3162,7 @@ mod tests {
         let prepared = prepare_submission(&database, &work, &evidence, &[], deadline)?;
         let result = bounded_transaction(&mut database, deadline, |tx| {
             assert_eq!(
-                publish(tx, &work, &evidence, prepared.as_ref(), None, PublicationPermit::Granted)?,
+                publish(tx, &work, &evidence, prepared.as_ref(), None, PublicationPermit::Granted)?.0,
                 "narrowed"
             );
             std::thread::sleep(deadline.saturating_duration_since(Instant::now()));

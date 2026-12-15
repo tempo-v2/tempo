@@ -115,6 +115,10 @@ pub enum Operation {
     OpeningScan,
     Stockfish,
     StockfishAdmission,
+    ScanJobAdmission,
+    ScanGameAdmission,
+    QualificationFindingAdmission,
+    QualificationSearchAdmission,
     DatabaseRead,
     DatabaseWrite,
     DatabaseWriteOutcome,
@@ -320,6 +324,31 @@ fn timing_with_wait(operation: Operation, outcome: Outcome, wait: Duration, run:
 
 pub fn dropped() -> u64 {
     DROPPED.load(Ordering::Relaxed)
+}
+
+/// Counts produced by the durable queue owners. Publish only after the
+/// enclosing transaction succeeds. Each nonzero count has its own unit.
+#[derive(Default)]
+pub struct QueueAdmissions {
+    pub scan_jobs: u64,
+    pub scan_games: u64,
+    pub findings: u64,
+    pub searches: u64,
+}
+
+impl QueueAdmissions {
+    pub fn emit(self) {
+        for (operation, units) in [
+            (Operation::ScanJobAdmission, self.scan_jobs),
+            (Operation::ScanGameAdmission, self.scan_games),
+            (Operation::QualificationFindingAdmission, self.findings),
+            (Operation::QualificationSearchAdmission, self.searches),
+        ] {
+            if units != 0 {
+                emit(Event::Enqueued { operation, units });
+            }
+        }
+    }
 }
 
 pub fn emit(event: Event) {
