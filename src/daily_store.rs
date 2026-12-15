@@ -3148,6 +3148,11 @@ mod tests {
             (Lane::GameOpening, _, "study_order_entry") => &["generation", "ordinal"],
             (Lane::GameOpening, false, "opening_priority") => &["game_after", "game_generation", "game_line", "game_prefix", "id", "reply_epoch", "state", "target"],
             (Lane::GameOpening, false, "opening_game_goals") => &["game_after", "game_generation", "game_prefix", "id", "reply_epoch", "target"],
+            (Lane::GameOpening, false, "current_opening_route_pause") => &["line", "version"],
+            (Lane::GameOpening, false, "active_opening_route_identity") => &["id", "epoch"],
+            (Lane::GameOpening, false, "opening_catalog_line_epoch") => &["repertoire", "color", "generation", "line", "epoch"],
+            (Lane::GameOpening, false, "opening_route_miss") =>
+                &["line", "version", "route_epoch", "card", "answer_version", "reply_epoch"],
             (Lane::GameOpening, _, "study_order_game_scan") => &["day", "after_goal", "singleton", "waiting_work"],
             (Lane::GameOpening, _, "queue_issued") => &["card_id", "work"],
             (Lane::GameOpening, false, "queue_state") => &["selected", "singleton"],

@@ -652,6 +652,11 @@ impl Goal {
         else {
             return Ok(None);
         };
+        // The same exact route gate applies to ordinary and Game offers.
+        // Leave the durable goal pending and let this scan try the next goal.
+        if crate::opening_retry::route_is_paused(db, &authored.line, &authored.version)? {
+            return Ok(None);
+        }
         let target = &authored.target;
         let mut board = authored.board.clone();
         let focus = if scope.is_some() {
@@ -877,4 +882,124 @@ pub(crate) fn finish(db: &Connection, lease: i64, card: &str, completed: bool) -
         [lease],
     )?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{daily_store, db::Database, queue_store, review, study::Next};
+    use anyhow::Context;
+    use serde_json::{Value, json};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paused_earlier_game_route_leaves_later_goal_issuable() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("paused-game-route.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = chrono::Utc::now().timestamp();
+        db.execute(
+            "UPDATE new_opening_settings SET opening_limit=0,ordering='standard'",
+            [],
+        )?;
+        let line =
+            |db: &Connection, name: &str, pgn: &str| -> Result<(String, String, MissRoute)> {
+                let route = chess::parse_gap_pgn(pgn)?.main;
+                let id = catalog::save_opening(
+                    db,
+                    &catalog::OpeningInput {
+                        name: name.to_owned(),
+                        color: "white".to_owned(),
+                        route: route.clone(),
+                        start_at: 0,
+                    },
+                    None,
+                )?;
+                let card = db.query_row(
+                    "SELECT id FROM active_cards WHERE answers=json_array(?1)",
+                    [route.moves.last().context("authored move")?],
+                    |row| row.get(0),
+                )?;
+                let root = chess::position_id(&chess::position(&route.fen)?);
+                Ok((
+                    id.clone(),
+                    card,
+                    MissRoute {
+                        line: id,
+                        root,
+                        moves: route.moves,
+                    },
+                ))
+            };
+        let (interrupted_line, early, early_route) = line(&db, "Interrupted route", "1. e4 *")?;
+        let (_, later, later_route) = line(&db, "Independent route", "1. d4 *")?;
+        db.execute(
+            "INSERT INTO learning VALUES(?1,5,3,?2,?2)",
+            (&early, now - 172_800),
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_required_test_day(&mut db, now)?;
+        let next = |db: &mut Connection| {
+            review::next_at(
+                db,
+                Next {
+                    after: None,
+                    dataset: None,
+                },
+                now,
+            )
+        };
+        let first = serde_json::to_value(next(&mut db)?.context("initial opening review")?)?;
+        let dataset = crate::db::dataset(&db)?;
+        let command = |db: &mut Connection, view: &Value, action: Value| -> Result<Value> {
+            review::opening_command_at(
+                db,
+                serde_json::from_value(json!({
+                    "dataset": dataset, "run": view["opening"]["run"],
+                    "revision": view["opening"]["revision"], "action": action,
+                }))?,
+                now,
+            )
+        };
+        let missed = command(&mut db, &first, json!({"kind":"play","movement":"d2d4"}))?;
+        assert_eq!(missed["view"]["opening"]["feedback"]["rating"], "Again");
+        let correction = command(&mut db, &missed["view"], json!({"kind":"replay"}))?;
+        command(&mut db, &correction["view"], json!({"kind":"leave"}))?;
+        let gate: String =
+            db.query_row("SELECT line FROM opening_route_miss", [], |row| row.get(0))?;
+        assert_eq!(gate, interrupted_line);
+
+        let goal = |card: &str, route: &MissRoute| -> Result<i64> {
+            let epoch = opening_catalog::reply_epoch(&db, card)?.context("current reply epoch")?;
+            Ok(accept(&db, card, epoch, route)?.0)
+        };
+        let first_goal = goal(&early, &early_route)?;
+        let second_goal = goal(&later, &later_route)?;
+        assert!(first_goal < second_goal);
+        daily_store::prepare_required_test_day(&mut db, now)?;
+
+        let writer = crate::writer::Writer::start(Database::open(&path)?, None)?;
+        let (_running, stop) = tokio::sync::watch::channel(false);
+        let offered = turn(
+            &path,
+            &writer,
+            &stop,
+            daily_store::day_at(now)?,
+            &Quantum::default(),
+        )
+        .await;
+        writer.close();
+        assert!(offered? == Outcome::Offered);
+        let ready = serde_json::to_value(next(&mut db)?.context("independent later Game goal")?)?;
+        assert_eq!(ready["opening"]["guide"], "d2d4");
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM opening_game_goals WHERE id IN (?1,?2)",
+                (first_goal, second_goal),
+                |row| row.get::<_, i64>(0)
+            )?,
+            2,
+            "publication and issuance leave both goals durable until accepted"
+        );
+        Ok(())
+    }
 }
