@@ -1122,7 +1122,9 @@ mod tests {
         recover_forward(&path)?;
         let receipts = db.query_row("SELECT receipt FROM opening_miss_receipts", [], |r| r.get::<_, String>(0))?;
         daily_store::prepare_test_day(&mut db, now)?;
+        db.execute_batch(include_str!("opening_retry.sql"))?;
         let retained = next_opening(&mut db, now)?;
+        db::Database::remove_opening_retry_fixture(&db)?;
         assert_eq!(retained["opening"]["guide"], "e2e4");
         drop(db);
         db::Database::migrate_games(&path)?;
@@ -1407,7 +1409,7 @@ mod tests {
             let dataset = db::dataset(&db)?;
             focus::apply(&mut db, focus::Command::Start {
                 dataset, request: request.clone(), day: daily_store::day_at(now)?, expected: 0,
-                scope: focus::Scope { repertoire, line: Some(line), color: "white".into() },
+                scope: focus::Scope { repertoire, line: Some(line.clone()), color: "white".into() },
             }, now)?;
             imported_game(&db, now, "Bb5")?;
             recover_forward(&path)?;
@@ -1418,11 +1420,12 @@ mod tests {
             view = play_parent(&mut db, now, &view, "g1f3", "recall")?;
             let again = study_command(&mut db, now, &view, json!({"kind":"play","movement":"f1b5"}))?;
             assert_eq!(again["opening"]["feedback"]["rating"], "Again");
-            if prior {
-                assert_eq!(pending(&db)?, old_retry);
-            } else {
-                assert_eq!(pending(&db)?.unwrap().2, Some(request));
-            }
+            assert_eq!(pending(&db)?, old_retry, "the route miss preserves an independent repeat");
+            assert_eq!(
+                db.query_row("SELECT line,card FROM opening_route_miss", [],
+                    |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)))?,
+                (line, cards[2].clone()),
+            );
         }
         Ok(())
     }

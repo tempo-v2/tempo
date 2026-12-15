@@ -81,6 +81,7 @@ pub(crate) struct Entry {
     pub pending_after: Option<i64>,
     pub pending_accepted_at: Option<i64>,
     pub obligation: Option<i64>,
+    pub opening_retry: Option<i64>,
     pub generation: i64,
     pub ordinal: i64,
     pub opening_pass: Option<String>,
@@ -121,7 +122,7 @@ fn read_entry(db: &Connection, generation: i64, ordinal: i64) -> Result<Option<E
          FROM study_order_entry WHERE generation=?1 AND ordinal=?2",
         (generation,ordinal), |r| Ok(Entry { card:r.get(0)?, kind:r.get(1)?, availability:r.get(2)?,
             schedule:r.get(3)?, balance:r.get(4)?, pending_after:r.get(5)?, pending_accepted_at:r.get(6)?,
-            obligation:r.get(7)?, generation, ordinal, opening_pass:r.get(8)?, affects_kind_order:r.get(9)?,
+            obligation:r.get(7)?, opening_retry:None, generation, ordinal, opening_pass:r.get(8)?, affects_kind_order:r.get(9)?,
             opening_prepared: None, opening_singleton: None }),
     ).optional()?)
 }
@@ -286,6 +287,7 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         pending_after: None,
         pending_accepted_at: None,
         obligation: None,
+        opening_retry: None,
         generation: 0,
         ordinal: 0,
         opening_pass: None,
@@ -521,13 +523,17 @@ async fn capture_resumable(
     ).await?;
     if !matches!(focus, Some(None)) {
         let focus_unavailable = focus.is_none();
-        let (scope, ready, intro, pending, route_deferred) = match focus.flatten() {
+        let (scope, ready, intro, mut pending, route_deferred) = match focus.flatten() {
             Some(input) => (Some(input.scope), input.ready, input.intro, input.pending, input.route_deferred),
             None => (None, false, VecDeque::new(), VecDeque::new(), false),
         };
         let retained = capture_opening_prefix(
             db, &day, scope.as_ref(), &mut remaining, capture_deadline, stop, quantum,
         );
+        if scope.is_some() {
+            add_opening_retry_offers(db, &day, scope.as_ref(), &mut pending, &mut remaining,
+                capture_deadline, stop, quantum).await?;
+        }
         return Ok(Some(Input {
             revision,
             key: key.to_owned(),
@@ -587,6 +593,8 @@ async fn capture_resumable(
     let retained = capture_opening_prefix(
         db, &day, None, &mut remaining, capture_deadline, stop, quantum,
     );
+    add_opening_retry_offers(db, &day, None, &mut pending, &mut remaining,
+        capture_deadline, stop, quantum).await?;
     Ok(Some(Input {
         revision,
         key: key.to_owned(),
@@ -742,6 +750,82 @@ async fn read_immediate(
         entries.extend(candidates.into_values());
     }
     Ok(entries)
+}
+
+async fn add_opening_retry_offers(
+    db: &Connection,
+    day: &Day,
+    focus: Option<&super::focus::Scope>,
+    pending: &mut VecDeque<Pending>,
+    remaining: &mut usize,
+    deadline: Instant,
+    stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    quantum: &super::Quantum,
+) -> Result<()> {
+    let focus = focus.map(|scope| (scope.repertoire.as_str(), scope.color.as_str(), scope.line.as_deref()));
+    let mut offers = Vec::new();
+    let mut seen = HashSet::new();
+    let recent = crate::opening_retry::recent(db)?;
+    let limit = (Instant::now() + OPENING_REFILL_BUDGET)
+        .min(deadline.checked_sub(ORDER_FINISH_BUDGET).unwrap_or(deadline));
+    let mut cursor = (i64::MIN, i64::MIN);
+    quantum.limit_sql(db, limit, stop);
+    let capture = async {
+        while offers.len() < WINDOW && Instant::now() < limit && !stop.is_some_and(|stop| *stop.borrow()) {
+            quantum.checkpoint().await;
+            let (page, next) = crate::opening_retry::candidate_page(db, &day.key, 16, focus, &recent, cursor)?;
+            for candidate in page {
+                if !seen.insert(candidate.card.clone()) {
+                    continue;
+                }
+                let Some(left) = remaining.checked_sub(candidate.card.len() + std::mem::size_of::<Pending>()) else {
+                    return Ok(());
+                };
+                *remaining = left;
+                offers.push(Pending {
+                    entry: Entry {
+                        card: candidate.card,
+                        kind: "opening".to_owned(),
+                        availability: candidate.availability,
+                        schedule: candidate.schedule,
+                        affects_kind_order: true,
+                        balance: None,
+                        pending_after: None,
+                        pending_accepted_at: None,
+                        obligation: None,
+                        opening_retry: Some(candidate.assessment),
+                        generation: 0,
+                        ordinal: 0,
+                        opening_pass: None,
+                        opening_prepared: None,
+                        opening_singleton: None,
+                    },
+                    after: 0,
+                    review: 0,
+                    intro: 0,
+                });
+                if offers.len() == WINDOW {
+                    return Ok(());
+                }
+            }
+            let Some(next) = next else { break; };
+            cursor = next;
+        }
+        Ok(())
+    }.await;
+    quantum.limit_sql(db, deadline, stop);
+    if let Err(error) = capture && !super::interrupted(&error) {
+        return Err(error);
+    }
+    let offered: HashSet<_> = offers.iter().map(|offer| offer.entry.card.as_str()).collect();
+    pending.retain(|pending| !offered.contains(pending.entry.card.as_str()));
+    // Immediate tactics retain priority; a ready checkpoint precedes the
+    // remaining normal mix so prepared suffixes can only follow its gate.
+    let at = pending.iter().take_while(|p| p.after < 0).count();
+    for (offset, offer) in offers.into_iter().enumerate() {
+        pending.insert(at + offset, offer);
+    }
+    Ok(())
 }
 
 async fn read_pending(
@@ -935,6 +1019,13 @@ impl Input {
         let mut unavailable = self.route_deferred;
         let mut logged = false;
         let mut unwitnessed = std::collections::HashSet::new();
+        let retry_cards: HashSet<_> = self.pending.iter()
+            .filter(|p| p.entry.opening_retry.is_some())
+            .map(|p| p.entry.card.clone())
+            .collect();
+        self.review[0].retain(|entry| !retry_cards.contains(&entry.card));
+        self.intro[0].retain(|entry| !retry_cards.contains(&entry.card));
+        let mut waiting = HashSet::new();
         let candidates = self.pending.iter().map(|pending| &pending.entry)
             .chain(self.review[0].iter())
             .chain(self.intro[0].iter())
@@ -959,6 +1050,9 @@ impl Input {
             };
             match witness {
                 Some(Ok(Some(witness))) => { witnesses.insert(entry.card.clone(), witness); }
+                Some(Err(error)) if error.is::<opening_pass::WaitingForOpeningRetry>() => {
+                    waiting.insert(entry.card.clone());
+                }
                 unavailable => {
                     if let Some(Err(error)) = unavailable.as_ref()
                         && !logged && !error.is::<Preparing>() && !super::interrupted(error)
@@ -997,7 +1091,7 @@ impl Input {
                 return false;
             }
             let keep = witnesses.contains_key(&entry.card);
-            unavailable |= !keep;
+            unavailable |= !keep && !waiting.contains(&entry.card);
             keep
         });
         self.intro[0].retain(|entry| {
@@ -1005,12 +1099,12 @@ impl Input {
                 return false;
             }
             let keep = witnesses.contains_key(&entry.card);
-            unavailable |= !keep;
+            unavailable |= !keep && !waiting.contains(&entry.card);
             keep
         });
         self.pending.retain(|pending| {
             let keep = pending.entry.kind != "opening" || witnesses.contains_key(&pending.entry.card);
-            unavailable |= !keep;
+            unavailable |= !keep && !waiting.contains(&pending.entry.card);
             keep
         });
         self.lanes_ready &= !unavailable;
@@ -1065,18 +1159,24 @@ impl Input {
             };
             if entry.kind == "opening" {
                 let limit = (WINDOW - entries.len()).min(opening_pass::MAX_GROUP_MEMBERS);
-                let limit = self.pending.front().map_or(limit, |pending| {
+                let witness = &witnesses[&entry.card];
+                let limit = self.pending.front().filter(|_| !witness.retry_anchor()).map_or(limit, |pending| {
                     limit.min(pending.after.saturating_sub(selected).max(0) as usize)
                 });
-                if limit > 1 && entry.pending_after.is_none() && Instant::now() < grouping
+                if limit > 1 && (entry.pending_after.is_none() || witness.retry_anchor())
+                    && Instant::now() < grouping
                 {
-                    let anchor = &witnesses[&entry.card].member;
+                    let anchor = &witness.member;
                     let ready: HashSet<_> = self.review[0].iter().chain(&self.intro[0])
                         .filter(|candidate| {
                             let member = &witnesses[&candidate.card].member;
                             member.pending_after.is_none()
                                 && (self.lanes_ready || member.introduction == anchor.introduction)
                         })
+                        .chain(self.pending.iter().filter(|pending|
+                            witness.retry_anchor() && pending.after <= selected
+                                && witnesses.get(&pending.entry.card).is_some_and(|next| next.blocked_suffix())
+                        ).map(|pending| &pending.entry))
                         .map(|candidate| candidate.card.as_str())
                         .chain(std::iter::once(entry.card.as_str())).collect();
                     if let Ok(Some(group)) = opening_pass::connect(
@@ -1105,6 +1205,9 @@ impl Input {
                     self.lanes_ready = false;
                     continue;
                 };
+                if witness.blocked_suffix() {
+                    continue;
+                }
                 quantum.checkpoint().await;
                 match witness.into_single(entry.balance, selected).encode() {
                     Ok((pass, prepared)) => {
@@ -1147,6 +1250,8 @@ impl Input {
             let lane = if member.introduction { &self.intro[0] } else { &self.review[0] };
             let mut row = if member.card == anchor.card {
                 anchor.clone()
+            } else if member.pending_after.is_some() {
+                self.pending.iter().find(|pending| member.matches(&pending.entry))?.entry.clone()
             } else {
                 lane.iter().find(|entry| member.matches(entry))?.clone()
             };
@@ -1156,8 +1261,10 @@ impl Input {
             } else {
                 row.balance = None;
             }
-            reviews -= i64::from(!member.introduction);
-            introductions -= i64::from(member.introduction);
+            if !witnesses[&member.card].retry_anchor() {
+                reviews -= i64::from(!member.introduction);
+                introductions -= i64::from(member.introduction);
+            }
             group.pass.balances[index] = row.balance;
             within_budget().await?;
             let witness = witnesses.get(&member.card)?.clone().into_single(row.balance, selected + index as i64);
@@ -1189,10 +1296,16 @@ impl Input {
         first.opening_prepared = Some(prepared);
         within_budget().await?;
         for member in group.pass.members.iter().filter(|member| member.card != anchor.card) {
-            let lane = if member.introduction { &mut self.intro[0] } else { &mut self.review[0] };
-            let index = lane.iter().position(|entry| member.matches(entry))
-                .expect("group members were looked up before consuming any lane entry");
-            lane.remove(index);
+            if member.pending_after.is_some() {
+                let index = self.pending.iter().position(|pending| member.matches(&pending.entry))
+                    .expect("group members were looked up before consuming any lane entry");
+                self.pending.remove(index);
+            } else {
+                let lane = if member.introduction { &mut self.intro[0] } else { &mut self.review[0] };
+                let index = lane.iter().position(|entry| member.matches(entry))
+                    .expect("group members were looked up before consuming any lane entry");
+                lane.remove(index);
+            }
         }
         (self.balance, self.reviews, self.introductions, self.remaining) =
             (balance, reviews, introductions, remaining);
@@ -1840,6 +1953,127 @@ mod tests {
     }
 
     #[test]
+    fn missed_opening_waits_for_three_distinct_accepted_cards_and_resumes_in_order() -> Result<()> {
+        use crate::{review, study};
+        use serde_json::{Value, json};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("deferred-opening.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp() - 86_400;
+        let command_time = std::cell::Cell::new(now);
+        crate::catalog::save_opening(
+            &db,
+            &crate::catalog::OpeningInput {
+                name: "Interrupted Italian".into(),
+                color: "white".into(),
+                route: crate::chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4 *")?.main,
+                start_at: 0,
+            },
+            None,
+        )?;
+        db.execute(
+            "INSERT INTO learning SELECT id,5,3,?1,?1+CASE json_extract(answers,'$[0]')
+                WHEN 'e2e4' THEN 0 WHEN 'g1f3' THEN 1 ELSE 2 END
+             FROM active_cards WHERE kind='opening'",
+            [now - 172_800],
+        )?;
+        while !queue_store::seed_batch(&mut db)? {}
+        super::super::prepare_test_day(&mut db, now)?;
+        let dataset = crate::db::dataset(&db)?;
+        let first = review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?
+            .context("opening group")?;
+        let mut view = serde_json::to_value(first)?;
+        let command = |db: &mut Connection, view: &Value, action: Value| -> Result<Value> {
+            review::opening_command_at(db, serde_json::from_value(json!({
+                "dataset": dataset, "run": view["opening"]["run"],
+                "revision": view["opening"]["revision"], "action": action,
+            }))?, command_time.get())
+        };
+        view = command(&mut db, &view, json!({"kind":"play","movement":"e2e4"}))?["view"].clone();
+        view = command(&mut db, &view, json!({"kind":"advance"}))?["view"].clone();
+        // Rehearse a schema-99 cutover with a deep active prompt and accepted
+        // earlier commands. The one sidecar write can recover its authored ply.
+        db.execute(
+            "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply') WHERE id=?1",
+            [view["opening"]["run"].as_i64().context("run id")?],
+        )?;
+        Database::remove_opening_retry_fixture(&db)?;
+        db.pragma_update(None, "user_version", 99)?;
+        let receipts: i64 = db.query_row("SELECT count(*) FROM opening_session_receipt", [], |r| r.get(0))?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db = Database::open(&path)?;
+        assert_eq!(db.query_row("SELECT count(*) FROM retained_opening_first_ply", [], |r| r.get::<_, i64>(0))?,1);
+        assert_eq!(db.query_row("SELECT count(*) FROM opening_session_receipt", [], |r| r.get::<_, i64>(0))?,receipts);
+        let miss_command = json!({"kind":"play","movement":"f1c4"});
+        let missed = command(&mut db, &view, miss_command.clone())?;
+        assert_eq!(missed["view"]["opening"]["feedback"]["rating"], "Again");
+        let writes = db.total_changes();
+        assert_eq!(command(&mut db, &view, miss_command)?, missed);
+        assert_eq!(db.total_changes(), writes);
+        let correction = command(&mut db, &missed["view"], json!({"kind":"replay"}))?;
+        assert_eq!(correction["view"]["opening"]["phase"], "complete");
+        command(&mut db, &correction["view"], json!({"kind":"leave"}))?;
+        super::super::prepare_test_day(&mut db, now)?;
+        assert!(review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?.is_none(),
+            "the suffix and the missed card both wait even when ordinary Study is empty");
+
+        let fen = crate::chess::fen(&crate::chess::position("")?);
+        for card in ["other-a", "other-b", "other-c"] {
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'))",
+                (card, &fen),
+            )?;
+            db.execute(
+                "INSERT INTO learning VALUES(?1,5,3,?2,?2)", (card, now-86_400),
+            )?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        drop(db);
+        let mut db = Database::open(&path)?;
+        let now = Utc::now().timestamp();
+        command_time.set(now);
+        let mut after = None;
+        for completed in 0..3 {
+            super::super::prepare_test_day(&mut db, now)?;
+            let next = review::next_at(&mut db, study::Next { after, dataset: Some(dataset.clone()) }, now)?
+                .context("ordinary intervening card")?;
+            assert_eq!(next.kind, "tactic");
+            let answer = || study::AnswerIntentV1 {
+                attempt: next.attempt, dataset: dataset.clone(),
+                action: study::AnswerAction::Play("e2e4".to_owned()),
+            };
+            review::answer(&mut db, answer())?;
+            review::answer(&mut db, answer())?;
+            assert_eq!(db.query_row("SELECT value FROM study_completion_clock", [], |r| r.get::<_, i64>(0))?,
+                completed + 1, "accepted retries do not duplicate completion evidence");
+            after = Some(next.attempt);
+        }
+        super::super::prepare_test_day(&mut db, now)?;
+        let resumed = review::next_at(&mut db, study::Next { after, dataset: Some(dataset.clone()) }, now)?
+            .context("ready interrupted route")?;
+        let mut view = serde_json::to_value(resumed)?;
+        assert_eq!(view["opening"]["role"], "replay");
+        assert_eq!(view["opening"]["prompts"], 3, "{view}");
+        view = command(&mut db, &view, json!({"kind":"replay"}))?["view"].clone();
+        view = command(&mut db, &view, json!({"kind":"advance"}))?["view"].clone();
+        assert_eq!(view["opening"]["role"], "scheduled");
+        assert_eq!(view["opening"]["index"], 1);
+        view = command(&mut db, &view, json!({"kind":"play","movement":"g1f3"}))?["view"].clone();
+        assert_eq!(view["opening"]["feedback"]["rating"], "Good");
+        view = command(&mut db, &view, json!({"kind":"advance"}))?["view"].clone();
+        assert_eq!(view["opening"]["role"], "scheduled");
+        assert_eq!(view["opening"]["index"], 2, "{view}");
+        view = command(&mut db, &view, json!({"kind":"play","movement":"f1c4"}))?["view"].clone();
+        assert_eq!(view["opening"]["phase"], "complete");
+        assert_eq!(view["opening"]["feedback"]["rating"], "Good");
+        assert_eq!(db.query_row("SELECT count(*) FROM opening_route_miss", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn expired_group_encoding_leaves_the_ordinary_inventory() -> Result<()> {
         use std::cell::Cell;
 
@@ -2450,6 +2684,7 @@ mod tests {
             pending_after: None,
             pending_accepted_at: None,
             obligation: None,
+            opening_retry: None,
             generation: 0,
             ordinal: 0,
             opening_pass: Some(opening_pass.clone()),

@@ -1,7 +1,7 @@
 //! Queue preparation for taking eligible work along one authored route.
 use super::{Day, order::Entry};
 use crate::{
-    catalog, chess,
+    catalog, chess, opening_retry,
     daily_store::Preparing,
     opening_catalog::{daily_reads, study_content},
 };
@@ -83,6 +83,7 @@ pub(super) struct RouteContent {
     version: String,
     route: chess::Route,
     start_at: usize,
+    checkpoint: Option<(usize, i64)>,
     repertoire: String,
     color: String,
     prepared: study_content::Prepared,
@@ -103,10 +104,24 @@ pub(super) struct Witness {
 }
 
 impl Witness {
+    pub(super) fn retry_anchor(&self) -> bool {
+        self.content.checkpoint == self.member.opening_retry.map(|id| (self.member.ply, id))
+            && self.content.checkpoint.is_some()
+    }
+
+    pub(super) fn blocked_suffix(&self) -> bool {
+        self.content.checkpoint.is_some_and(|(ply, _)| self.member.ply >= ply)
+            && !self.retry_anchor()
+    }
+
     pub(super) fn into_single(self, balance: Option<i64>, selected: i64) -> Payload {
         let exhausted_focus_repeat = self.focus.is_some()
             && self.member.pending_after.is_some_and(|after| after > selected);
-        let RouteContent { line, version, route, prepared, .. } = self.content;
+        let RouteContent { line, version, mut route, mut prepared, .. } = self.content;
+        if route.moves.len() > self.member.ply + 1 {
+            route.moves.truncate(self.member.ply + 1);
+            prepared.retain_through(self.member.ply).expect("witness contains its target");
+        }
         Payload {
             pass: Pass {
                 line,
@@ -132,6 +147,8 @@ pub(crate) struct Member {
     pub pending_after: Option<i64>,
     pub pending_accepted_at: Option<i64>,
     pub obligation: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_retry: Option<i64>,
     pub introduction: bool,
     pub(super) review_slot: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,6 +221,7 @@ fn eligible(
                     pending_after: r.get(2)?,
                     pending_accepted_at: r.get(3)?,
                     obligation: r.get(4)?,
+                    opening_retry: None,
                     introduction: r.get(5)?,
                     review_slot: r.get(7)?,
                     game: None,
@@ -215,6 +233,17 @@ fn eligible(
     .optional()
     .map_err(Into::into)
 }
+
+#[derive(Debug)]
+pub(super) struct WaitingForOpeningRetry;
+
+impl std::fmt::Display for WaitingForOpeningRetry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the authored route is waiting for a missed move")
+    }
+}
+
+impl std::error::Error for WaitingForOpeningRetry {}
 
 /// Prepare a single witness without optimizing how many other targets share it.
 pub(super) async fn prepare_one(
@@ -250,18 +279,34 @@ pub(super) async fn prepare_one(
     if !crate::opening_catalog::daily_reads::issued_position_available(db, &entry.card, &position, &color)? {
         return Ok(None);
     }
+    let retry = match entry.opening_retry {
+        Some(assessment) => Some(opening_retry::offer(db, assessment, &entry.card)?.ok_or(Preparing)?),
+        None => None,
+    };
+    let exact = retry.as_ref().map(|miss| miss.route.line.as_str())
+        .or_else(|| focus.and_then(|scope| scope.line.as_deref()));
+    let mut recent = None;
+    let mut waiting = false;
     let mut after = String::new();
     loop {
         quantum.checkpoint().await;
         ensure!(Instant::now() < deadline, Preparing);
         let witnesses = daily_reads::study_routes(
-            db, &entry.card, &repertoire, &color, focus.and_then(|scope| scope.line.as_deref()),
+            db, &entry.card, &repertoire, &color, exact,
             &after, daily_reads::STUDY_ROUTE_PAGE, remaining,
         )?;
         for row in witnesses.routes {
             quantum.checkpoint().await;
             ensure!(Instant::now() < deadline, Preparing);
             let Some(raw) = row.route else { continue };
+            let version = chess::id(&[&raw]);
+            if retry.as_ref().is_some_and(|miss| miss.route.version != version) {
+                continue;
+            }
+            let checkpoint = opening_retry::for_route(db, &row.line, &version)?;
+            if checkpoint.is_some() && recent.is_none() {
+                recent = Some(opening_retry::recent(db)?);
+            }
             let Ok(mut route) = serde_json::from_str::<chess::Route>(&raw) else { continue };
             if route.moves.len() > chess::MAX_PLIES {
                 continue;
@@ -276,7 +321,13 @@ pub(super) async fn prepare_one(
                     && chess::position_id(&board) == position
                     && answers.contains(&chess::uci(movement))
                 {
-                    let authored = if ply >= row.start_at {
+                    if let Some(miss) = &retry
+                        && ply != miss.route.ply
+                    {
+                        board.play_unchecked(movement);
+                        continue;
+                    }
+                    let authored = if retry.is_some() || ply >= row.start_at {
                         true
                     } else if focus.is_some_and(|scope| scope.line.is_some()) {
                         let mut proof = catalog::PrefixWitness::new(
@@ -299,11 +350,45 @@ pub(super) async fn prepare_one(
                 board.play_unchecked(movement);
             }
             if let Some(ply) = target {
+                // A blocked suffix may be prepared with its ready retry, but can
+                // never be issued on its own while the exact obligation remains.
+                if let Some(miss) = &checkpoint
+                    && ply >= miss.route.ply
+                    && retry.is_none()
+                    && (ply == miss.route.ply || !opening_retry::ready(miss, recent.as_deref().unwrap_or_default()))
+                {
+                    waiting = true;
+                    continue;
+                }
                 let introductions = day.opening_limit != 0 && !day.opening_paused;
-                let work = eligible(db, day, &entry.card, ply, introductions, focus_request.as_deref())?
-                    .ok_or(Preparing)?;
-                ensure!(work.waiting == 0 && work.member.matches(entry), Preparing);
-                route.moves.truncate(ply + 1);
+                let member = if let Some(miss) = &retry {
+                    ensure!(opening_retry::ready(miss, recent.as_deref().unwrap_or_default()), Preparing);
+                    Member {
+                        ply,
+                        card: entry.card.clone(),
+                        schedule: entry.schedule,
+                        availability: entry.availability,
+                        pending_after: entry.pending_after,
+                        pending_accepted_at: entry.pending_accepted_at,
+                        obligation: entry.obligation,
+                        opening_retry: entry.opening_retry,
+                        introduction: false,
+                        review_slot: false,
+                        game: None,
+                    }
+                } else {
+                    let work = eligible(db, day, &entry.card, ply, introductions, focus_request.as_deref())?
+                        .ok_or(Preparing)?;
+                    ensure!(work.waiting == 0 && work.member.matches(entry), Preparing);
+                    work.member
+                };
+                if retry.is_some() {
+                    if route.moves.len() % 2 == ply % 2 {
+                        route.moves.pop();
+                    }
+                } else {
+                    route.moves.truncate(ply + 1);
+                }
                 let prepared = match study_content::prepare(
                     db, &repertoire, &color, &route, remaining, async || {
                         quantum.checkpoint().await;
@@ -319,12 +404,13 @@ pub(super) async fn prepare_one(
                 let reserved = raw.len() + row.line.len() + entry.card.len() + 512;
                 *remaining = remaining.checked_sub(reserved).ok_or(Preparing)?;
                 return Ok(Some(Witness {
-                    member: work.member,
+                    member,
                     content: RouteContent {
                         line: row.line,
-                        version: chess::id(&[&raw]),
+                        version,
                         route,
                         start_at: row.start_at,
+                        checkpoint: checkpoint.map(|miss| (miss.route.ply,miss.assessment)),
                         repertoire,
                         color,
                         prepared,
@@ -337,6 +423,7 @@ pub(super) async fn prepare_one(
         let Some(next) = witnesses.next else { break };
         after = next;
     }
+    ensure!(!waiting, WaitingForOpeningRetry);
     Ok(None)
 }
 
@@ -403,11 +490,15 @@ pub(super) async fn alternate_routes<'a>(
                 },
             ).await;
             if let Ok(prepared) = prepared {
+                let version = chess::id(&[&raw]);
+                let checkpoint = opening_retry::for_route(db, &row.line, &version)?
+                    .map(|miss| (miss.route.ply, miss.assessment));
                 routes.push(RouteContent {
                     line: row.line,
-                    version: chess::id(&[&raw]),
+                    version,
                     route,
                     start_at: row.start_at,
+                    checkpoint,
                     repertoire: content.repertoire.clone(),
                     color: content.color.clone(),
                     prepared,
@@ -430,11 +521,13 @@ pub(super) async fn connect(
     debug_assert!(limit > 1);
     let anchor_witness = &witnesses[anchor];
     let scope = &anchor_witness.content;
+    let retry = anchor_witness.retry_anchor();
     let mut best: Option<(&RouteContent, Vec<Member>)> = None;
     let mut candidates: Vec<_> = ready.iter().filter_map(|card| witnesses.get(*card))
         .map(|witness| &witness.content)
         .chain(alternates)
-        .filter(|other| other.repertoire == scope.repertoire && other.color == scope.color)
+        .filter(|other| other.repertoire == scope.repertoire && other.color == scope.color
+            && (!retry || (other.line == scope.line && other.version == scope.version)))
         .collect();
     candidates.sort_unstable_by(|a, b| {
         (&a.line, &a.version, a.route.moves.len()).cmp(&(&b.line, &b.version, b.route.moves.len()))
@@ -475,6 +568,11 @@ pub(super) async fn connect(
         let mut seen = HashSet::new();
         let mut members = Vec::new();
         for (ply, card) in route.prepared.authored_occurrences() {
+            if let Some((missed, _)) = route.checkpoint {
+                if (retry && ply < missed) || (!retry && ply >= missed) {
+                    continue;
+                }
+            }
             if !ready.contains(card) || seen.contains(card) {
                 continue;
             }
@@ -492,7 +590,7 @@ pub(super) async fn connect(
         }
         let Some(anchor_index) = members.iter().position(|member| member.card == anchor)
         else { continue };
-        if members.len() < 2 {
+        if members.len() < 2 || (retry && anchor_index != 0) {
             continue;
         }
         // Members already follow authored order. Keep the earliest ones and,
@@ -586,6 +684,7 @@ mod tests {
             version: chess::id(&[&raw]),
             route,
             start_at: 0,
+            checkpoint: None,
             repertoire,
             color: "white".into(),
             prepared,
@@ -605,6 +704,7 @@ mod tests {
                             pending_after: None,
                             pending_accepted_at: None,
                             obligation: None,
+                            opening_retry: None,
                             introduction: false,
                             review_slot: true,
                             game: None,

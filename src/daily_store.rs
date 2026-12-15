@@ -2976,18 +2976,28 @@ fn prepare_test_tactic_lanes(db: &mut Connection, now: i64) -> Result<(Day, Cloc
 
 #[cfg(test)]
 pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
-    if Database::version(db)? == crate::db::SCHEMA || db.query_row(
+    let current_game_queue = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue_issued') WHERE name='immediate')",
         [], |row| row.get::<_, bool>(0),
-    )? {
-        prepare_required_test_day(db, now)?;
-        return game_openings::prepare_test(db, now);
+    )?;
+    let current_opening_queue = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='opening_route_miss')",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    // Restore the predecessor layout after preparing it with today's Queue.
+    if !current_game_queue {
+        Database::add_game_study_queue_fixture(db)?;
     }
-
-    // Restore the actual predecessor layout after preparing with today's Queue.
-    Database::add_game_study_queue_fixture(db)?;
+    if !current_opening_queue {
+        db.execute_batch(include_str!("opening_retry.sql"))?;
+    }
     let result = prepare_required_test_day(db, now).and_then(|_| game_openings::prepare_test(db, now));
-    Database::remove_game_study_queue_fixture(db)?;
+    if !current_opening_queue {
+        Database::remove_opening_retry_fixture(db)?;
+    }
+    if !current_game_queue {
+        Database::remove_game_study_queue_fixture(db)?;
+    }
     result
 }
 

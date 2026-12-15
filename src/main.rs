@@ -45,6 +45,7 @@ mod opening_edit;
 mod opening_engine;
 mod threat_analysis;
 mod opening_line;
+mod opening_retry;
 mod opening_learning_store;
 mod opening_maia;
 mod opening_patterns;

@@ -1,5 +1,6 @@
 use crate::{
     daily_store::{self, Preparing, opening_pass},
+    opening_retry,
     queue::{self, NewOpeningOrder, NewOpeningSettings, UpdateNewOpeningSettings},
 };
 use anyhow::{Result, ensure};
@@ -536,6 +537,48 @@ fn issue(
     })
 }
 
+fn issue_opening_retry(
+    db: &Connection, member: &opening_pass::Member, now: i64,
+) -> Result<Option<Selected>> {
+    let Some(assessment) = member.opening_retry else { return Ok(None); };
+    let day = daily_store::day_at(now)?;
+    let work = db.query_row(
+        "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,opening_retry)
+         SELECT p.card_id,'opening',p.availability_version,p.schedule_version,?2,?5
+         FROM prepared_queue p WHERE p.card_id=?1 AND p.kind='opening' AND p.active=1
+          AND p.availability_version=?3 AND p.schedule_version=?4
+          AND NOT EXISTS(SELECT 1 FROM study_card_holds h
+                         WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?6))
+         RETURNING work",
+        (&member.card, now, member.availability, member.schedule, assessment, &day),
+        |row| row.get(0),
+    ).optional()?;
+    if work.is_some() {
+        daily_store::commit_slot(db, &member.card, now)?;
+        db.execute("UPDATE queue_state SET selected=selected+1,last_kind='opening' WHERE singleton=1", [])?;
+    }
+    Ok(work.map(|work| Selected {
+        work,
+        card: member.card.clone(),
+        kind: "opening".to_owned(),
+        opening_pass: None,
+    }))
+}
+
+fn opening_pass_allowed(
+    db: &Connection, pass: &opening_pass::Pass, member: &opening_pass::Member,
+) -> Result<bool> {
+    let Some(miss) = opening_retry::for_route(db, &pass.line, &pass.version)? else {
+        return Ok(member.opening_retry.is_none());
+    };
+    if member.ply < miss.route.ply {
+        return Ok(member.opening_retry.is_none());
+    }
+    Ok(member.ply == miss.route.ply && member.card == miss.card
+        && member.opening_retry == Some(miss.assessment)
+        && opening_retry::ready(&miss, &opening_retry::recent(db)?))
+}
+
 /// Queue recorded an addressed repair. Commit it while returning Preparing.
 #[derive(Debug)]
 pub(crate) struct RecoveredQueueSelection;
@@ -708,25 +751,30 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 let (data, prepared) = trimmed.as_ref()
                     .map_or((data, prepared.as_str()), |(plan, content)| (plan.as_str(), content.as_str()));
                 let pass = &payload.pass;
-                let single = pass.members.len() == 1 && pass.focus.is_none()
-                    && pass.members[0].game.is_none();
-                let selected = if single {
+                let first = &pass.members[0];
+                let single = pass.members.len() == 1 && pass.focus.is_none() && first.game.is_none();
+                let selected = if !opening_pass_allowed(db, pass, first)? {
+                    None
+                } else if first.opening_retry.is_some() {
+                    let selected = issue_opening_retry(db, first, now)?;
+                    if single && selected.is_some() {
+                        daily_store::order::advance(db, &key, &entry)?;
+                    }
+                    selected
+                } else if single {
                     daily_store::commit_slot(db, &entry.card, now)?;
                     let selected = issue(db, &entry, now, None, false)?;
                     daily_store::order::advance(db, &key, &entry)?;
                     Some(selected)
                 } else {
-                    match pass.members.first() {
-                        Some(first) => issue_pass_member(
-                            db,
-                            &key,
-                            first,
-                            now,
-                            pass.exhausted_focus_repeat && pass.members.len() == 1,
-                            pass.focus.as_deref(),
-                        )?,
-                        None => None,
-                    }
+                    issue_pass_member(
+                        db,
+                        &key,
+                        first,
+                        now,
+                        pass.exhausted_focus_repeat && pass.members.len() == 1,
+                        pass.focus.as_deref(),
+                    )?
                 };
                 let Some(mut selected) = selected else {
                     if game {
@@ -863,6 +911,7 @@ pub(crate) fn select_tactic(
                 pending_after: Some(row.get(3)?),
                 pending_accepted_at: Some(row.get(4)?),
                 obligation: None,
+                opening_retry: None,
                 generation: 0,
                 ordinal: 0,
                 opening_pass: None,
@@ -887,6 +936,7 @@ pub(crate) fn select_tactic(
                 pending_after: None,
                 pending_accepted_at: None,
                 obligation: None,
+                opening_retry: None,
                 generation: 0,
                 ordinal: 0,
                 opening_pass: None,
@@ -1004,6 +1054,7 @@ fn issue_pass_member(
         pending_after: member.pending_after,
         pending_accepted_at: member.pending_accepted_at,
         obligation: member.obligation,
+        opening_retry: member.opening_retry,
         generation: 0,
         ordinal: 0,
         opening_pass: None,
@@ -1044,6 +1095,9 @@ fn game_offer_current(
     else {
         return Ok(false);
     };
+    if !opening_pass_allowed(db, &pass, member)? {
+        return Ok(false);
+    }
     pass_member_current(db, day, member, false, pass.focus.as_deref())
 }
 
@@ -1060,6 +1114,22 @@ fn valid_order_head(db: &Connection, day: &str) -> Result<Option<daily_store::or
         return daily_store::order::head(db, day);
     }
     Ok(head)
+}
+
+/// A resolved route gate makes its suffix eligible again. A prepared pass
+/// already presents that suffix without waiting for another build.
+pub(crate) fn finish_opening_retry(db: &Connection, work: i64) -> Result<()> {
+    let continuable = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_opening_pass p
+           JOIN queue_issued q ON q.work=p.work
+           WHERE p.singleton=1 AND q.work=?1 AND q.opening_retry IS NOT NULL
+             AND p.cursor < json_array_length(p.plan,'$.members'))",
+        [work], |row| row.get::<_, bool>(0),
+    )?;
+    if !continuable {
+        opening_retry::invalidate_order(db)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Result<Option<i64>> {
@@ -1084,6 +1154,9 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     else {
         return Ok(None);
     };
+    if !opening_pass_allowed(db, &plan, member)? {
+        return Ok(None);
+    }
     // Only the first member has a lease. Every continuation must consume
     // the current published head, including passes saved by older releases.
     let head = match valid_order_head(db, &day) {
@@ -1125,10 +1198,20 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
         ).optional()?;
         let lease = if let Some((kind, card)) = issued {
             let mut game = false;
+            let mut retry = false;
             if kind == "opening" {
                 game = daily_store::game_openings::finish(db, work, &card, completed)?;
+                if !completed && !game {
+                    retry = db.query_row(
+                        "SELECT opening_retry IS NOT NULL FROM queue_issued WHERE work=?1",
+                        [work], |r| r.get(0),
+                    )?;
+                }
             }
-            (!game && !completed).then_some((kind, card))
+            if retry && !completed {
+                opening_retry::invalidate_order(db)?;
+            }
+            (!game && !retry && !completed).then_some((kind, card))
         } else {
             None
         };
@@ -1549,8 +1632,16 @@ mod tests {
                         "id" | "kind" | "retired" | "quarantined" | "color" | "repertoire_id"
                     ) || matches!(operation, QueueOperation::Prepare)
                         && matches!(column_name, "answers" | "answer_version" | "position_id" | "fen")
+                    || matches!(operation, QueueOperation::Address) && column_name == "answer_version"
                 }
-                "current_opening_catalog_reply" => column_name == "card",
+                "current_opening_catalog_reply" => column_name == "card"
+                    || matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                        && column_name == "epoch",
+                "opening_route_miss" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && matches!(column_name, "line" | "version" | "ply" | "card" | "answer_version"
+                        | "reply_epoch" | "assessment" | "after_completion" | ""),
+                "study_recent_completion" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && matches!(column_name, "card" | "completed"),
                 // These are private Queue records. Carryover and counts use
                 // only the lease's identity and quota distinction.
                 "opening_game_lease" => match operation {

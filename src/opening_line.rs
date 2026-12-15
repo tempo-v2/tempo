@@ -52,6 +52,9 @@ pub struct Assessment {
     answers: Vec<String>,
     action: AnswerAction,
     pub rating: Rating,
+    pub(crate) route: Option<crate::opening_retry::Address>,
+    pub(crate) checkpoint: Option<i64>,
+    pub(crate) epoch: i64,
 }
 
 pub struct Applied {
@@ -95,6 +98,10 @@ struct Exercise {
     context_version: String,
     #[serde(default)]
     source: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_ply: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<(usize, i64)>,
     steps: Vec<session::Step>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     repertoire_retries: std::collections::BTreeMap<usize, Vec<String>>,
@@ -274,6 +281,7 @@ fn hydrate(
             && template.steps.len() <= chess::MAX_PLIES / 2 + 1,
         ContextUnavailable
     );
+    let first_ply = template.steps.first().map(|step| step.ply);
     let mut label = None;
     for (ply, card) in &targets {
         ensure!(template.contains(*ply, card), ContextUnavailable);
@@ -333,6 +341,8 @@ fn hydrate(
             repertoire: template.repertoire,
             context_version,
             source,
+            first_ply,
+            checkpoint: None,
             steps,
             repertoire_retries,
             content,
@@ -453,6 +463,16 @@ pub(crate) fn start_pass(
         #[cfg(not(test))]
         None => return Err(ContextUnavailable.into()),
     };
+    if let Some(((line, version), first_ply)) = exercise.source.as_ref().zip(exercise.first_ply)
+        && let Some(miss) = crate::opening_retry::for_route(db, line, version)?
+        && let Some(distance) = miss.route.ply.checked_sub(first_ply)
+        && distance % 2 == 0
+        && exercise.steps.get(distance / 2).is_some_and(|step| step.target)
+        && exercise.content[distance / 2].as_ref().is_some_and(|content|
+            content.card == miss.card && content.version == miss.answer_version && content.epoch == miss.epoch)
+    {
+        exercise.checkpoint = Some((distance / 2, miss.assessment));
+    }
     let mut encoded = serde_json::to_string(&exercise)?;
     if encoded.len() > MAX_EXERCISE_BYTES && !exercise.repertoire_retries.is_empty() {
         exercise.repertoire_retries.clear();
@@ -460,7 +480,10 @@ pub(crate) fn start_pass(
     }
     ensure!(encoded.len() <= MAX_EXERCISE_BYTES, ContextUnavailable);
     let day = learning::day_at(now)?;
-    let state = session::State::new(&exercise.steps[0], covered(db, &exercise, 0, &day)?);
+    let state = session::State::new(
+        &exercise.steps[0],
+        exercise.checkpoint.is_some_and(|(index, _)| index > 0) || covered(db, &exercise, 0, &day)?,
+    );
     let target = exercise
         .steps
         .iter()
@@ -898,6 +921,48 @@ pub(crate) fn close_card_controls(db: &Connection, run: i64) -> Result<()> {
     Ok(())
 }
 
+/// Recover the authored address for the single retained schema-99 run.
+pub(crate) fn migrate_current_first_ply(db: &Connection) -> Result<()> {
+    let Some((run, encoded)) = db.query_row(
+        "SELECT r.id,r.exercise FROM opening_session_current c
+         CROSS JOIN opening_session_run r ON r.id=c.run WHERE c.singleton=1",
+        [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    ).optional()? else { return Ok(()); };
+    let exercise: Exercise = serde_json::from_str(&encoded)?;
+    let Some((line, version)) = exercise.source else { return Ok(()); };
+    let raw = db.query_row(
+        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
+         FROM active_opening_routes WHERE id=?1",
+        (&line, crate::catalog::MAX_PUBLISHED_ROUTE_BYTES),
+        |row| row.get::<_, Option<String>>(0),
+    ).optional()?.flatten();
+    let Some(raw) = raw.filter(|raw| chess::id(&[raw]) == version) else { return Ok(()); };
+    let route: chess::Route = serde_json::from_str(&raw)?;
+    let first_ply = usize::from(chess::color_name(chess::position(&route.fen)?.turn()) != exercise.color);
+    if exercise.steps.first().is_some_and(|first|
+        chess::board_at(&route, first_ply).is_ok_and(|board| chess::fen(&board) == first.fen)
+    ) {
+        db.execute("INSERT INTO retained_opening_first_ply VALUES(?1,?2)", (run,first_ply))?;
+    }
+    Ok(())
+}
+
+fn assessment_route(db: &Connection, run: &Run) -> Result<Option<crate::opening_retry::Address>> {
+    let Some((line, version)) = &run.exercise.source else { return Ok(None); };
+    let first_ply = match run.exercise.first_ply {
+        Some(ply) => Some(ply),
+        None => db.query_row(
+            "SELECT ply FROM retained_opening_first_ply WHERE run=?1",
+            [run.id], |row| row.get(0),
+        ).optional()?,
+    };
+    Ok(first_ply.map(|ply| crate::opening_retry::Address {
+        line: line.clone(),
+        version: version.clone(),
+        ply: ply + 2 * run.state.index,
+    }))
+}
+
 pub fn current(db: &Connection) -> Result<Option<Review>> {
     current_at(db, chrono::Utc::now().timestamp())
 }
@@ -1045,6 +1110,7 @@ pub(crate) fn next_target(db: &Connection, input: &Command, now: i64) -> Result<
     if run.id != input.run
         || run.state.revision != input.revision
         || run.state.phase != Phase::Accepted
+        || run.state.feedback.as_ref().is_some_and(|feedback| !feedback.correct)
         || !run.settled
         || run.exercise.source.is_none()
         || run.day != learning::day_at(now)?
@@ -1082,7 +1148,10 @@ pub fn apply(
     let mut finished = None;
     let mut graded_play = false;
     let mut assessment = None;
-    let next = run.state.index + usize::from(matches!(action, Action::Advance));
+    let close_missed = matches!(action, Action::Advance)
+        && run.state.phase == Phase::Accepted
+        && run.state.feedback.as_ref().is_some_and(|feedback| !feedback.correct);
+    let next = run.state.index + usize::from(matches!(action, Action::Advance) && !close_missed);
     let valid = matches!(action, Action::Leave)
         || run.day == day
             && next < run.exercise.steps.len()
@@ -1114,8 +1183,8 @@ pub fn apply(
                     .map_err(|_| Conflict::IllegalMove)?,
             );
         }
-        let next_covered = if matches!(action, Action::Advance) {
-            covered(db, &run.exercise, next, &day)?
+        let next_covered = if matches!(action, Action::Advance) && !close_missed {
+            run.exercise.checkpoint.is_some_and(|(index, _)| next < index) || covered(db, &run.exercise, next, &day)?
         } else {
             false
         };
@@ -1134,7 +1203,7 @@ pub fn apply(
                     session::Invalid::Correction => Conflict::IllegalMove,
                 })?
         };
-        if matches!(action, Action::Advance | Action::Leave) {
+        if matches!(action, Action::Leave) || matches!(action, Action::Advance) && !close_missed {
             run.assessment = None;
         }
         if let Some(correct) = effects.assessment {
@@ -1160,6 +1229,9 @@ pub fn apply(
                 answers: content.answers.clone(),
                 action: answer_action,
                 rating: rating(correct),
+                epoch: content.epoch,
+                checkpoint: run.exercise.checkpoint.filter(|(missed, _)| *missed == index).map(|(_, assessment)| assessment),
+                route: assessment_route(db, &run)?,
             });
             run.assessment = Some(attempt);
             graded_play = matches!(action, Action::Play { .. });

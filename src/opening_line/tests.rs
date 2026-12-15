@@ -346,7 +346,7 @@ fn a_context_miss_is_again_once_and_correction_is_ungraded() -> Result<()> {
     assert!(replayed.finished.is_none());
     assert_eq!(writes, f.db.total_changes());
     let corrected = f.play(&correction, "e2e4")?;
-    assert_eq!(corrected["opening"]["phase"], "accepted");
+    assert_eq!(corrected["opening"]["phase"], "complete");
     assert_eq!(
         corrected["opening"]["feedback"]["moves"],
         json!(["e2e4", "e7e5"])
