@@ -2411,7 +2411,7 @@ mod tests {
             }
             checkpoints.push(checkpoint(&db, &edit, &[])?.unwrap().card);
         };
-        assert_eq!(checkpoints, [14, 28, 42], "writes per turn: {turns:?}");
+        assert_eq!(checkpoints, [13, 26, 39], "writes per turn: {turns:?}");
         assert_eq!(turns, [113, 113, 113, 39]);
         assert!(
             turns

@@ -1759,9 +1759,13 @@ pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
         crate::daily_plan::complete_inline(input.build_ready(
             db, Instant::now() + super::READ_BUDGET, None, &super::Quantum::default(),
         ));
+    let parked = (!input.paused_witnesses.is_empty() || input.retry_scan_pending)
+        .then(|| WitnessRecovery::capture(db, &mut input))
+        .transpose()?;
     stage(db, generation, &entries)?;
-    publish(
-        db,
+    let tx = db.transaction()?;
+    let applied = publish(
+        &tx,
         generation,
         input.revision,
         input.selected,
@@ -1770,6 +1774,10 @@ pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
         complete,
         opening_unavailable,
     )?;
+    if applied && let Some(parked) = parked {
+        parked.apply(&tx, &key)?;
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -2121,6 +2129,7 @@ mod tests {
             "UPDATE daily_day SET high_water=(SELECT sequence FROM daily_clock WHERE singleton=1)
              WHERE day=?1", [day_at(now)?],
         )?;
+        super::super::prepare_test_day(&mut db, now)?;
         super::super::prepare_test_day(&mut db, now)?;
         assert!(review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?.is_none(),
             "the whole exact route waits even if earlier and later targets are due");
