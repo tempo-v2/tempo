@@ -766,6 +766,7 @@ impl Database {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
         if previous == OPENING_ROUTE_MISS_SCHEMA {
+            ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
             tx.execute_batch(include_str!("stockfish_cache.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
@@ -1703,6 +1704,27 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stockfish_cache_upgrade_rejects_unsupported_schema_100_without_writes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("predecessor.sqlite3");
+        let db = Database::create(&path, OPENING_ROUTE_MISS_SCHEMA)?;
+        db.execute_batch("DROP INDEX game_puzzle_study_rebind")?;
+        drop(db);
+
+        let error = Database::migrate_games(&path).unwrap_err();
+        assert!(error.to_string().contains("earlier candidate layout is unsupported"));
+        let db = Database::open_for_migration(&path, Duration::from_secs(2))?;
+        assert_eq!(Database::version(&db)?, OPENING_ROUTE_MISS_SCHEMA);
+        let has_cache: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='stockfish_cache')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(!has_cache);
+        Ok(())
+    }
 
     #[test]
     fn stockfish_cache_upgrade_preserves_malformed_retained_qualification() -> Result<()> {

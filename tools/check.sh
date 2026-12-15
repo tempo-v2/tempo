@@ -65,6 +65,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::game_offer_scan_continues_after_optional_checkpoint_writer_expires
     check_boundary optional_read::tests::study_reader_reuses_idle_handles_and_releases_snapshots
     check_boundary db::tests::stockfish_cache_upgrade_preserves_malformed_retained_qualification
+    check_boundary db::tests::stockfish_cache_upgrade_rejects_unsupported_schema_100_without_writes
     check_boundary capture_publication::tests::stockfish_census_walks_retained_pages_without_gating_qualification
     check_boundary history_tests::analysis_address_is_stable_across_root_order_and_distinguishes_search_inputs -p tempo-stockfish-analysis --lib
     check_boundary activity::tests::rollup_uses_committed_absolute_counts_and_wall_clock_throughput
