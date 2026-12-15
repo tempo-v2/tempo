@@ -54,6 +54,13 @@ function italianCommands(title, miss, nudge, label) {
     revision: ++revision, index: 3, phase: "correction", role: null, guide: "c2c3",
     assessment: 21, feedback: { ...reviewFeedback, moves: [] },
   }), [21, "Again"]]);
+  if (miss) {
+    steps.push([{ kind: "replay" }, card(afterReview.fen(), [], {
+      revision: ++revision, index: 3, phase: "complete", role: null,
+      assessment: 21, feedback: reviewFeedback,
+    })], [{ kind: "leave" }, null]);
+    return { initial, steps };
+  }
   steps.push([{ kind: "play", movement: "c2c3" }, card(afterReview.fen(), [], {
     revision: ++revision, index: 3, phase: "accepted", role: null,
     assessment: 21, feedback: reviewFeedback,
@@ -331,23 +338,11 @@ test("mounted Study delivers the same opening commands and effects for every tit
           }
           if (miss) {
             await clickAction("Reveal answer");
-            await until(() => button("Retry") || button("Play shown move"), "uncertain answer can recover");
+            await until(() => button("Retry"), "uncertain answer can recover");
             assert.equal(trace.next.length, 0);
-            if (!button("Play shown move")) {
-              assert.ok(menuTrigger().hasAttribute("aria-describedby"));
-              assert.match(document.querySelector("main").textContent, /outcome is unknown/);
-              await clickAction("Retry");
-            }
-            await until(() => button("Play shown move"), "Again produces guided correction");
-            assert.match(document.querySelector("main").textContent, /Marked for review/);
-            assertQuietScreen();
-            assertNoActiveCount();
-            if (desktop) await clickAction("Play shown move");
-            else await act(async () => {
-              const space = new window.Event("keydown", { cancelable: true });
-              Object.defineProperty(space, "code", { value: "Space" });
-              window.dispatchEvent(space);
-            });
+            assert.ok(menuTrigger().hasAttribute("aria-describedby"));
+            assert.match(document.querySelector("main").textContent, /outcome is unknown/);
+            await clickAction("Retry");
           } else {
             if (nudge) {
               await move("d2d4");
@@ -378,22 +373,24 @@ test("mounted Study delivers the same opening commands and effects for every tit
             assert.doesNotMatch(document.querySelector("main").textContent, /Try the move for/);
             await clickAction("Retry");
           }
-          await until(() => current?.opening.role === "recall" && button("Reveal answer"), "d4 remains a blind recall");
-          assert.doesNotMatch(document.querySelector("main").textContent, /Play b4/);
-          assertNoActiveCount();
-          await move("d2d4");
-          await until(() => current?.opening.role === "teach" && !button("Reveal answer"), "b4 is taught in the same run");
-          assert.equal(button("Reveal answer"), undefined);
-          assertQuietScreen();
-          assert.equal(notesReads, 0, "saved notes stay unloaded until requested in the menu");
-          await openMenu();
-          await until(() => document.querySelector("dialog[open]")?.textContent.includes("Saved opening note"),
-            "the actions menu shows the saved note");
-          assert.match(document.querySelector("dialog[open]").textContent, /Play b4/);
-          assert.equal(notesReads, 1);
-          await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
-          assertNoActiveCount();
-          await move("b2b4");
+          if (!miss) {
+            await until(() => current?.opening.role === "recall" && button("Reveal answer"), "d4 remains a blind recall");
+            assert.doesNotMatch(document.querySelector("main").textContent, /Play b4/);
+            assertNoActiveCount();
+            await move("d2d4");
+            await until(() => current?.opening.role === "teach" && !button("Reveal answer"), "b4 is taught in the same run");
+            assert.equal(button("Reveal answer"), undefined);
+            assertQuietScreen();
+            assert.equal(notesReads, 0, "saved notes stay unloaded until requested in the menu");
+            await openMenu();
+            await until(() => document.querySelector("dialog[open]")?.textContent.includes("Saved opening note"),
+              "the actions menu shows the saved note");
+            assert.match(document.querySelector("dialog[open]").textContent, /Play b4/);
+            assert.equal(notesReads, 1);
+            await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
+            assertNoActiveCount();
+            await move("b2b4");
+          }
           if (leaveReply) {
             await until(() => trace.commands.at(-1)?.action.kind === "leave", "final glide sends Leave");
             await openMenu();
@@ -411,7 +408,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assert.equal(completionTimers, 0, "opening Leave has no separate completion-display timer");
           assert.doesNotMatch(document.querySelector("main").textContent, /Opening review complete|Practiced b4/);
           assert.equal(globalThis.openingJournal.pending, null);
-          assert.deepEqual(trace.effects, [[21, miss ? "Again" : "Good"], [22, "Good"]]);
+          assert.deepEqual(trace.effects, miss ? [[21, "Again"]] : [[21, "Good"], [22, "Good"]]);
           assert.deepEqual(trace.resolved, trace.commands);
           assert.deepEqual(trace.saved.map(entry => entry.intent), trace.commands);
           const deliveries = trace.commands.flatMap((intent, index) =>
@@ -753,8 +750,9 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
     });
     const card = decodeOpeningLine(view, dataset);
     const sounds = { cancel() {}, play() {}, activation() {} };
-    const render = blocked => act(async () => root.render(createElement(OpeningLineBoard, {
-      card, blocked, send: () => {}, playbackDelayMs: 0, sounds, actionsOpen: true,
+    const handoff = [];
+    const render = (blocked, actionsOpen = true) => act(async () => root.render(createElement(OpeningLineBoard, {
+      card, blocked, send: action => handoff.push(action), playbackDelayMs: 0, sounds, actionsOpen,
     })));
     try {
       await render(false);
@@ -765,8 +763,8 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
       deferFeedback = true;
       await render(false);
       assert.equal(signals.length, 2, "the current result starts one of each optional read");
-      assert.equal([...document.querySelectorAll("button")].find(button => button.textContent === "Play shown move")?.disabled,
-        false, "optional reads do not gate a correction");
+      await render(false, false);
+      assert.deepEqual(handoff, [{ kind: "replay" }], "pending optional reads do not gate the automatic correction");
       await render(true);
       assert.ok(signals.every(signal => signal.aborted), "an invalidated Study card cancels both reads");
       await act(async () => deferred.resolve());

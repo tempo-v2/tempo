@@ -74,7 +74,7 @@ export function decodeOpeningLine(body, dataset) {
       !Number.isInteger(line.index) || line.index < 0 || !Number.isInteger(line.prompts) ||
       line.prompts <= line.index || line.prompts > 512 ||
       (guided ? !isMove(line.guide) : line.guide !== undefined) ||
-      (line.phase === "complete" && line.index + 1 !== line.prompts) ||
+      (line.phase === "complete" && line.index + 1 !== line.prompts && line.feedback?.correct !== false) ||
       (line.phase === "accepted" && line.index + 1 >= line.prompts) ||
       (prompt ? !roles.includes(line.role) : line.role !== null) ||
       !(line.assessment === null || Number.isSafeInteger(line.assessment) && line.assessment > 0) ||
@@ -160,8 +160,11 @@ function openingReceipt(body, { version, intent, issued }) {
   if (!["play", "reveal", "replay"].includes(action.kind) || line.index !== issued.index ||
       !feedback || !sameBoard(feedback.before, issued.fen)) throw invalid();
   if (issued.phase === "correction") {
-    if (action.kind !== "play" || action.movement !== issued.guide ||
-        feedback.moves[0] !== issued.guide || !["accepted", "complete"].includes(line.phase)) throw invalid();
+    if (feedback.moves[0] !== issued.guide) throw invalid();
+    if (action.kind === "replay") {
+      if (feedback.correct || line.phase !== "complete") throw invalid();
+    } else if (action.kind !== "play" || action.movement !== issued.guide ||
+        !["accepted", "complete"].includes(line.phase)) throw invalid();
   } else {
     if (issued.phase !== "prompt") throw invalid();
     if (action.kind === "replay") {
@@ -330,7 +333,8 @@ export function OpeningLineBoard({
   const complete = line.phase === "complete";
   const replay = ["replay", "show"].includes(line.role);
   const blind = line.phase === "prompt" && !replay && line.role !== "teach";
-  const interactive = line.phase === "prompt" && !replay || correction;
+  const missed = correction && feedback?.correct === false;
+  const interactive = line.phase === "prompt" && !replay || correction && !missed;
   const { arrival } = line;
   const motion = useBoardPlayback({
     identity: `opening/${card.dataset}/${line.run}`, revision: line.revision,
@@ -351,7 +355,7 @@ export function OpeningLineBoard({
   useLayoutEffect(() => {
     if (held) sounds.cancel();
   }, [held, sounds]);
-  const automaticAction = complete ? "leave" : replay ? "replay" : line.phase === "accepted" ? "advance" : null;
+  const automaticAction = complete ? "leave" : replay || missed ? "replay" : line.phase === "accepted" ? "advance" : null;
   useEffect(() => {
     if (!automaticAction || blocked || held || moving || actionsOpen || document.hidden ||
         auto.current === line.revision) return;
@@ -409,7 +413,7 @@ export function OpeningLineBoard({
     {actionsOpen && line.role === "teach" && !moving && <ActionMenuSlot group="exercise">
       <p>Play {play(new Chess(card.fen), shown).san}</p>
     </ActionMenuSlot>}
-    {correction && <ActionMenuButton group="exercise" className="primary" disabled={locked}
+    {correction && !missed && <ActionMenuButton group="exercise" className="primary" disabled={locked}
       ref={nextButton} aria-keyshortcuts="Space" onClick={() => acceptMove(shown)}>Play shown move</ActionMenuButton>}
     {!complete && <ActionMenuButton group="exercise" {...leaveProps}
       ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}>

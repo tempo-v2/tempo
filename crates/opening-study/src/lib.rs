@@ -181,6 +181,14 @@ impl State {
                 self.phase = Phase::Accepted;
                 self.role = None;
             }
+            Action::Replay if self.phase == Phase::Correction => {
+                let feedback = self.feedback.as_mut().ok_or(Invalid::Action)?;
+                if feedback.correct {
+                    return Err(Invalid::Action);
+                }
+                feedback.moves = step.route_moves();
+                self.phase = Phase::Complete;
+            }
             Action::Play { movement, .. } if self.phase == Phase::Correction => {
                 if movement != &step.movement {
                     return Err(Invalid::Correction);
@@ -283,6 +291,12 @@ mod tests {
         assert_eq!(missed.assessment, Some(false));
         assert!(missed.target_answered);
         assert_eq!(state.phase, Phase::Correction);
+        let mut handoff = state.clone();
+        let shown = handoff.apply(&steps, &Action::Replay, false).unwrap();
+        assert_eq!(handoff.phase, Phase::Complete);
+        assert_eq!(handoff.feedback.unwrap().moves, ["c2c3", "g8f6"]);
+        assert_eq!(shown.assessment, None);
+        assert!(shown.covered.is_empty());
         let corrected = state
             .apply(
                 &steps,
