@@ -393,12 +393,12 @@ fn submit_simple(
     committed_submit(outcome)
 }
 
-fn cache_slot(key: &str) -> Result<u16> {
+fn validate_cache_key(key: &str) -> Result<()> {
     ensure!(
         key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "Invalid Stockfish analysis digest"
     );
-    Ok(u16::from_str_radix(&key[..3], 16)?)
+    Ok(())
 }
 
 fn dispatch(
@@ -413,11 +413,11 @@ fn dispatch(
     match request {
         Request::CacheGet { key } => {
             use rusqlite::OptionalExtension;
-            let slot = cache_slot(&key)?;
+            validate_cache_key(&key)?;
             let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
             let frame: Option<String> = db.query_row(
-                "SELECT frame FROM stockfish_cache WHERE slot=?1 AND digest=?2",
-                (slot, key),
+                "SELECT frame FROM stockfish_cache WHERE digest=?1",
+                [key],
                 |row| row.get(0),
             ).optional()?;
             Ok(match frame {
@@ -426,16 +426,18 @@ fn dispatch(
             })
         }
         Request::CachePut { key, frame } => {
-            let slot = cache_slot(&key)?;
+            validate_cache_key(&key)?;
             let frame = serde_json::to_string(&frame)?;
             ensure!(frame.len() <= 32768, "Stockfish frame exceeds cache budget");
             tokio::runtime::Handle::current().block_on(writer.optional_until(deadline, move |db| {
                 bounded_transaction(db, deadline, |tx| {
-                    tx.execute(
-                        "INSERT INTO stockfish_cache(slot,digest,frame) VALUES(?1,?2,?3)
-                         ON CONFLICT(slot) DO UPDATE SET digest=excluded.digest,frame=excluded.frame",
-                        (slot, key, frame),
+                    let sequence = tx.query_row(
+                        "INSERT OR REPLACE INTO stockfish_cache(digest,frame) VALUES(?1,?2)
+                         RETURNING sequence",
+                        (key, frame),
+                        |row| row.get::<_, i64>(0),
                     )?;
+                    tx.execute("DELETE FROM stockfish_cache WHERE sequence<=?1", [sequence - 4096])?;
                     Ok(())
                 })
             }))?;

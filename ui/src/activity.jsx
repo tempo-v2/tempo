@@ -25,7 +25,7 @@ function StockfishProgress({ snapshot }) {
       {[
         backlog.delayed > 0 && `${number(backlog.delayed)} delayed until retry`,
         backlog.paused > 0 && `${number(backlog.paused)} paused`,
-        backlog.retained > 0 && `${number(backlog.retained)} retained findings to check for reusable scores`,
+        backlog.retained > 0 && `${number(backlog.retained)}${backlog.retained_more ? "+" : ""} retained findings to check for reusable scores`,
       ].filter(Boolean).join(" · ")}
     </p>}
     {sources.length > 0

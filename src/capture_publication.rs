@@ -254,17 +254,26 @@ pub(crate) fn observe_search_backlog(
     collection: CollectionAdmission,
 ) -> Result<()> {
     let snapshot = db.unchecked_transaction()?;
-    let retained = snapshot.query_row(
+    let retained: u64 = snapshot.query_row(
         "SELECT capture_status.unresolved + fork_status.unresolved +
             (SELECT unresolved FROM capture_answer_recheck_status WHERE singleton=1)
          FROM capture_status JOIN fork_status USING(singleton) WHERE singleton=1",
         [],
         |row| row.get(0),
     )?;
-    let backlog = simplest::search_backlog(&snapshot, now, collection)?;
-    tempo_activity_wire::emit(tempo_activity_wire::Event::EngineBacklog(
-        tempo_activity_wire::EngineBacklog { retained, ..backlog },
-    ));
+    let (forks, lines): (u64, u64) = snapshot.query_row(
+        "SELECT
+            (SELECT count(*) FROM (SELECT 1 FROM fork_payoff_recheck
+                WHERE outcome IS NULL AND awaiting_mate=0 LIMIT 513)),
+            (SELECT count(*) FROM (SELECT 1 FROM line_tactic_findings
+                WHERE outcome IS NULL LIMIT 513))",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut backlog = simplest::search_backlog(&snapshot, now, collection)?;
+    backlog.retained = retained + forks.min(512) + lines.min(512);
+    backlog.retained_more = forks > 512 || lines > 512;
+    tempo_activity_wire::emit(tempo_activity_wire::Event::EngineBacklog(backlog));
     Ok(())
 }
 

@@ -192,6 +192,7 @@ pub struct EngineBacklog {
     pub delayed: u64,
     pub paused: u64,
     pub retained: u64,
+    pub retained_more: bool,
     pub more: bool,
 }
 

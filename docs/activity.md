@@ -29,9 +29,9 @@ A dedicated line capture or fork detector is displayed separately from a shared 
 
 The Stockfish row reports known roots and pending exchange probes from the
 shared game qualification lanes, with delayed and paused counts. The observer
-reads up to 512 work records per archive and phase lane every two seconds, in a
-read-only snapshot with a 25 ms deadline. A capped or interrupted count is a
-lower bound. Retained findings can need inspection before Tempo knows which
+reads qualification indexes every two seconds in a read-only snapshot with a
+25 ms deadline. An interrupted count is a lower bound. The retained line
+and fork-payoff counts each inspect at most 512 findings and indicate overflow. Retained findings can need inspection before Tempo knows which
 ones require Stockfish. Future game scans, retained follow-ups and glyph
 sweeps can discover more work. Foreground and verification requests count
 when admitted to the managed engine worker.
@@ -55,9 +55,10 @@ executable identity disables reuse until the worker is restarted.
 An owner-only Unix socket accepts addressed lookup and replacement. Each
 optional request has a 50 ms server deadline, a 30 ms client budget bounded by
 the original search deadline, and one in-flight server delivery. A hit reads
-one slot and an optional write replaces one slot through the existing durable
-writer. There are 4,096 slots of at most 32 KiB, capped at 128 MiB of frame
-payload. Digest collisions evict the previous slot occupant. A separate
+one digest and an optional write stores one frame through the existing durable
+writer. The last 4,096 insertions are retained, with the oldest insertions
+reclaimed as newer ones arrive. Each frame has a 32 KiB limit, capped at
+128 MiB of frame payload. A separate
 32-frame cache in the managed process handles recent results and identical
 single-position requests share their in-flight search. Cache misses, failed
 delivery, eviction and incompatible evidence allow the normal engine path.
