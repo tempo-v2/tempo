@@ -73,7 +73,6 @@ pub(crate) fn record(
         (&route.line, &route.version, route.ply, card, answer_version, epoch, assessment, replaces),
     )?;
     anyhow::ensure!(wrote == 1, crate::study::Conflict::Attempt);
-    invalidate_order(db)?;
     Ok(())
 }
 
@@ -187,9 +186,9 @@ pub(crate) fn candidate_page(
     Ok((offers, (count == limit).then_some(cursor)))
 }
 
-pub(crate) fn completed(db: &Connection, card: &str) -> Result<()> {
+pub(crate) fn completed(db: &Connection, card: &str) -> Result<bool> {
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM opening_route_miss)", [], |row| row.get::<_, bool>(0))? {
-        return Ok(());
+        return Ok(false);
     }
     let before = recent(db)?;
     let clock: i64 = db.query_row(
@@ -229,15 +228,5 @@ pub(crate) fn completed(db: &Connection, card: &str) -> Result<()> {
     for except in exceptions {
         dirty |= crossed(Some(except), threshold(&before,except), threshold(&after,except))?;
     }
-    if dirty { invalidate_order(db)?; }
-    Ok(())
-}
-
-pub(crate) fn invalidate_order(db: &Connection) -> Result<()> {
-    db.execute(
-        "UPDATE study_order_state SET revision=revision+1
-         WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
-        [],
-    )?;
-    Ok(())
+    Ok(dirty)
 }

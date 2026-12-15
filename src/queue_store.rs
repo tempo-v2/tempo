@@ -1113,6 +1113,16 @@ fn valid_order_head(db: &Connection, day: &str) -> Result<Option<daily_store::or
     Ok(head)
 }
 
+/// Fence the prepared order when an accepted checkpoint changes eligibility.
+pub(crate) fn invalidate_opening_retry_order(db: &Connection) -> Result<()> {
+    db.execute(
+        "UPDATE study_order_state SET revision=revision+1
+         WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
+        [],
+    )?;
+    Ok(())
+}
+
 /// A resolved route gate makes its suffix eligible again. A prepared pass
 /// already presents that suffix without waiting for another build.
 pub(crate) fn finish_opening_retry(db: &Connection, work: i64) -> Result<()> {
@@ -1124,7 +1134,7 @@ pub(crate) fn finish_opening_retry(db: &Connection, work: i64) -> Result<()> {
         [work], |row| row.get::<_, bool>(0),
     )?;
     if !continuable {
-        opening_retry::invalidate_order(db)?;
+        invalidate_opening_retry_order(db)?;
     }
     Ok(())
 }
@@ -1206,7 +1216,7 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
                 }
             }
             if retry && !completed {
-                opening_retry::invalidate_order(db)?;
+                invalidate_opening_retry_order(db)?;
             }
             (!game && !retry && !completed).then_some((kind, card))
         } else {

@@ -3229,6 +3229,10 @@ mod tests {
             (Lane::Day, true, "opening_catalog_reply") => &["card", "color", "context", "generation", "quarantined", "repertoire", "title"],
             (Lane::Day, true, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "tactic_source"],
             (Lane::Day, true, "study_order_state") => &["basis", "captured_revision", "revision", "singleton"],
+            (Lane::Due | Lane::Order, false, "opening_route_miss") =>
+                &["line", "version", "ply", "card", "answer_version", "reply_epoch", "assessment", "after_completion"],
+            (Lane::Due | Lane::Order, false, "study_recent_completion") => &["card", "completed"],
+            (Lane::Due | Lane::Order, false, "current_opening_catalog_reply") => &["card", "epoch"],
             (Lane::Due, false, "active_cards") => &["answer_version", "answers", "fen", "color", "id", "kind", "position_id", "repertoire_id"],
             (Lane::Due, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
             (Lane::Due, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
@@ -3484,7 +3488,9 @@ mod tests {
                         _ => {}
                     }
                 }
-                if (lane, writer, table_name, column_name) == (Lane::AddNew, false, "opening_catalog_head", "study_label") {
+                if matches!((lane, writer, table_name, column_name),
+                    (Lane::AddNew | Lane::Due | Lane::Order, false, "opening_catalog_head", "study_label")
+                ) {
                     // SQLite expands the reply epoch view's unused label.
                     // The priority query itself is authorized only for card and epoch.
                     return event.accessor == Some("current_opening_catalog_reply");

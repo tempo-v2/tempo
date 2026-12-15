@@ -117,11 +117,7 @@ impl Witness {
     pub(super) fn into_single(self, balance: Option<i64>, selected: i64) -> Payload {
         let exhausted_focus_repeat = self.focus.is_some()
             && self.member.pending_after.is_some_and(|after| after > selected);
-        let RouteContent { line, version, mut route, mut prepared, .. } = self.content;
-        if route.moves.len() > self.member.ply + 1 {
-            route.moves.truncate(self.member.ply + 1);
-            prepared.retain_through(self.member.ply).expect("witness contains its target");
-        }
+        let RouteContent { line, version, route, prepared, .. } = self.content;
         Payload {
             pass: Pass {
                 line,
@@ -327,9 +323,9 @@ pub(super) async fn prepare_one(
                         board.play_unchecked(movement);
                         continue;
                     }
-                    let authored = if retry.is_some() || ply >= row.start_at {
+                    let authored = if ply >= row.start_at {
                         true
-                    } else if focus.is_some_and(|scope| scope.line.is_some()) {
+                    } else if retry.is_some() || focus.is_some_and(|scope| scope.line.is_some()) {
                         let mut proof = catalog::PrefixWitness::new(
                             &repertoire, &color, &route.fen, &route.moves[..=ply],
                         )?.ok_or(Preparing)?;
@@ -381,13 +377,7 @@ pub(super) async fn prepare_one(
                     ensure!(work.waiting == 0 && work.member.matches(entry), Preparing);
                     work.member
                 };
-                if retry.is_some() {
-                    if route.moves.len() % 2 == ply % 2 {
-                        route.moves.pop();
-                    }
-                } else {
-                    route.moves.truncate(ply + 1);
-                }
+                route.moves.truncate(ply + 1);
                 let prepared = match study_content::prepare(
                     db, &repertoire, &color, &route, remaining, async || {
                         quantum.checkpoint().await;

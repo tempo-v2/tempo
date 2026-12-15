@@ -840,7 +840,7 @@ async fn add_opening_retry_offers(
     if let Err(error) = capture && !super::interrupted(&error) {
         return Err(error);
     }
-    let scanning = offers.is_empty() && !at_end && cursor != start;
+    let scanning = offers.is_empty() && !at_end && recent.len() >= 3;
     quantum.opening_retry_scan.replace(scanning.then(|| OpeningRetryScan {
         revision, day: day.key.clone(), scope, after: cursor,
     }));
@@ -1995,14 +1995,14 @@ mod tests {
             &crate::catalog::OpeningInput {
                 name: "Interrupted Italian".into(),
                 color: "white".into(),
-                route: crate::chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4 *")?.main,
+                route: crate::chess::parse_gap_pgn("1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. O-O *")?.main,
                 start_at: 0,
             },
             None,
         )?;
         db.execute(
             "INSERT INTO learning SELECT id,5,3,?1,?1+CASE json_extract(answers,'$[0]')
-                WHEN 'e2e4' THEN 0 WHEN 'g1f3' THEN 1 ELSE 2 END
+                WHEN 'e2e4' THEN 0 WHEN 'g1f3' THEN 1 WHEN 'f1c4' THEN 2 ELSE 2592000 END
              FROM active_cards WHERE kind='opening'",
             [now - 172_800],
         )?;
@@ -2088,6 +2088,11 @@ mod tests {
                 completed + 1, "accepted retries do not duplicate completion evidence");
             after = Some(next.attempt);
         }
+        db.execute(
+            "UPDATE cards SET answers=json_array('not-a-legal-chess-move')
+             WHERE kind='opening' AND answers=json_array('e1g1')",
+            [],
+        )?;
         super::super::prepare_test_day(&mut db, now)?;
         {
             use rusqlite::hooks::{AuthAction, AuthContext, Authorization};

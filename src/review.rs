@@ -20,6 +20,13 @@ pub fn counts(db: &mut Connection) -> Result<Option<serde_json::Value>> {
     queue_store::counts(&snapshot, Utc::now().timestamp())
 }
 
+fn completed_card(db: &Connection, card: &str) -> Result<()> {
+    if opening_retry::completed(db, card)? {
+        queue_store::invalidate_opening_retry_order(db)?;
+    }
+    Ok(())
+}
+
 pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let issued = match study_store::begin_answer(&tx, &input)? {
@@ -34,7 +41,7 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
     let now = Utc::now().timestamp();
     let (repeat, _) = record_rating(&tx, &issued.card, input.attempt, None, rating, now, None)?;
     finish_attempt(&tx, input.attempt, now)?;
-    opening_retry::completed(&tx, &issued.card)?;
+    completed_card(&tx, &issued.card)?;
     let accepted = study_store::accept_answer(&tx, &input, issued, rating, repeat)?;
     tx.commit()?;
     Ok(accepted)
@@ -136,7 +143,7 @@ pub(crate) fn move_full_line_at(
                     record_rating(&tx, &card, attempt, None, rating, now, first_due)?;
             }
             if study {
-                opening_retry::completed(&tx, &card)?;
+                completed_card(&tx, &card)?;
                 finish_attempt(&tx, attempt, now)?;
             }
         }
@@ -315,7 +322,7 @@ fn opening_assessment(
         Conflict::Attempt
     );
     if assessment.work.is_some() {
-        opening_retry::completed(db, &assessment.card)?;
+        completed_card(db, &assessment.card)?;
     }
     let repeat = if let (Rating::Again, Some(route)) = (assessment.rating, &assessment.route) {
         save_rating(db, &assessment.card, assessment.rating, now, None)?;
@@ -323,6 +330,7 @@ fn opening_assessment(
             db, route, &assessment.card, &assessment.version, assessment.epoch,
             assessment.attempt, assessment.checkpoint,
         )?;
+        queue_store::invalidate_opening_retry_order(db)?;
         RepeatDisposition::Deferred
     } else {
         let (repeat, _) = apply_rating(
