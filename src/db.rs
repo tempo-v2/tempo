@@ -1718,6 +1718,7 @@ mod tests {
         }
         while !queue_store::seed_batch(&mut db)? {}
         Database::add_game_study_queue_fixture(&db)?;
+        Database::install_opening_retry(&db)?;
         daily_store::prepare_required_test_day(&mut db, now)?;
         let first = review::next_at(
             &mut db,
@@ -1760,6 +1761,7 @@ mod tests {
         let retained_basis = order_basis(&db)?;
         let retained_target = prepared_target(&db)?;
         assert_eq!(retained_basis.2, Some(retained_basis.1));
+        Database::remove_opening_retry_fixture(&db)?;
         Database::remove_game_study_queue_fixture(&db)?;
 
         let archive = |db: &Connection, pgn| -> Result<String> {
