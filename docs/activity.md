@@ -24,3 +24,41 @@ Activity reports progress and contention for the running Lean dataset. It retain
 | Pure helpers, offline tools, fixtures and tests | Outside the managed runtime service inventory | None |
 
 A dedicated line capture or fork detector is displayed separately from a shared detector that computes those tactics together. Scope is frozen for an exact archive denominator. The observer omits progress for retained sliding archive lanes whose original lower bound is unavailable. Their calculation timing remains visible. Live intake with an open parent reports a growing lower bound until the parent closes. Scope, version, and source identity changes reset the applicable timing baseline.
+
+## Stockfish progress and saved searches
+
+The Stockfish row reports known roots and pending exchange probes from the
+shared game qualification lanes, with delayed and paused counts. The observer
+reads up to 512 work records per archive and phase lane every two seconds, in a
+read-only snapshot with a 25 ms deadline. A capped or interrupted count is a
+lower bound. Retained findings can need inspection before Tempo knows which
+ones require Stockfish. Future game scans, retained follow-ups and glyph
+sweeps can discover more work. Foreground and verification requests count
+when admitted to the managed engine worker.
+
+Each managed engine admission emits a count of search positions. The worker
+heartbeat reports waiting, in-flight, completed, reused and unsuccessful
+positions independently from the bounded event channel. A pair can account
+for two positions within one physical slot. Lifetime worker counts reset on
+restart. Recent timings retain the physical call measurements and show live
+child CPU alongside the change in reaped-child CPU across heartbeat samples.
+
+The managed worker derives SHA-256 keys from validated UCI position input and
+from the engine build and effective search parameters. The engine binary
+contains the managed network weights. The key includes history when supplied,
+search limits, effective root coverage and the UCI configuration revision.
+The same cache serves game qualification, glyphs, interactive analysis and
+verification through the worker. Results must pass the engine adapter's
+expected depth, unique root and legal variation checks before reuse. A changed
+executable identity disables reuse until the worker is restarted.
+
+An owner-only Unix socket accepts addressed lookup and replacement. Each
+optional request has a 50 ms server deadline, a 30 ms client budget bounded by
+the original search deadline, and one in-flight server delivery. A hit reads
+one slot and an optional write replaces one slot through the existing durable
+writer. There are 4,096 slots of at most 32 KiB, capped at 128 MiB of frame
+payload. Digest collisions evict the previous slot occupant. A separate
+32-frame cache in the managed process handles recent results and identical
+single-position requests share their in-flight search. Cache misses, failed
+delivery, eviction and incompatible evidence allow the normal engine path.
+Existing saved game and glyph evidence still serves its existing consumers.

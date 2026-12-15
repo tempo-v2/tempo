@@ -46,6 +46,7 @@ impl Observer {
                     return;
                 };
                 let mut work: VecDeque<Scan> = VecDeque::new();
+                let mut next_engine_observation = Instant::now();
                 while !stopping.load(Ordering::Relaxed) {
                     match receiver.recv_timeout(Duration::from_millis(250)) {
                         Ok(address) => {
@@ -70,6 +71,17 @@ impl Observer {
                         if !finished {
                             work.push_back(scan);
                         }
+                    }
+                    if began >= next_engine_observation {
+                        let deadline = Instant::now() + Duration::from_millis(25);
+                        db.progress_handler(100, Some(move || Instant::now() >= deadline));
+                        let _ = crate::capture_publication::observe_search_backlog(
+                            &db,
+                            chrono::Utc::now().timestamp(),
+                            crate::game_pipeline::collection_admission(&db),
+                        );
+                        db.progress_handler(0, None::<fn() -> bool>);
+                        next_engine_observation = began + Duration::from_secs(2);
                     }
                     thread::sleep(Duration::from_millis(250).saturating_sub(began.elapsed()));
                 }

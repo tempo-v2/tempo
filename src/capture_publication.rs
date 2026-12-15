@@ -246,6 +246,28 @@ pub(crate) enum CollectionAdmission {
     RecentAndArchive,
 }
 
+/// Publish a bounded read of known root and follow-up searches. Retained
+/// findings that need inspection have their own count and can reuse evidence.
+pub(crate) fn observe_search_backlog(
+    db: &Connection,
+    now: i64,
+    collection: CollectionAdmission,
+) -> Result<()> {
+    let snapshot = db.unchecked_transaction()?;
+    let retained = snapshot.query_row(
+        "SELECT capture_status.unresolved + fork_status.unresolved +
+            (SELECT unresolved FROM capture_answer_recheck_status WHERE singleton=1)
+         FROM capture_status JOIN fork_status USING(singleton) WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let backlog = simplest::search_backlog(&snapshot, now, collection)?;
+    tempo_activity_wire::emit(tempo_activity_wire::Event::EngineBacklog(
+        tempo_activity_wire::EngineBacklog { retained, ..backlog },
+    ));
+    Ok(())
+}
+
 pub(crate) fn worker_shared_offer(
     db: &Connection,
     now: i64,

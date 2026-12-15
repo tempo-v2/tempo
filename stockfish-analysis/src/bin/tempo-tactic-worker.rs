@@ -785,6 +785,35 @@ async fn accept_engine(
     }
 }
 
+struct ManagedCache(PathBuf);
+
+impl tempo_stockfish_analysis::AnalysisCache for ManagedCache {
+    fn get(&self, key: String) -> tempo_stockfish_analysis::CacheFuture<'_, Option<Analysis>> {
+        Box::pin(async move {
+            let frame = wire::encode_frame(&Message::CacheGet { key }).ok()?;
+            let value = request_frame(&self.0, &frame).await.ok()?;
+            serde_json::from_value(value).ok()
+        })
+    }
+
+    fn put(&self, key: String, frame: Analysis) -> tempo_stockfish_analysis::CacheFuture<'_, ()> {
+        Box::pin(async move {
+            if let Ok(frame) = serde_json::to_value(frame)
+                && let Ok(bytes) = wire::encode_frame(&Message::CachePut { key, frame })
+            {
+                let _ = request_frame(&self.0, &bytes).await;
+            }
+        })
+    }
+}
+
+fn managed_engine(executable: PathBuf, database: &Path) -> Stockfish {
+    Stockfish::new(executable).with_cache(std::sync::Arc::new(ManagedCache(
+        wire::stockfish_cache_path(database),
+    )))
+}
+
+#[cfg(test)]
 fn engine_slot(executable: PathBuf) -> (Stockfish, std::sync::Arc<Semaphore>) {
     // A fresh Stockfish owns its inner permit as well as this worker admission.
     (Stockfish::new(executable), std::sync::Arc::new(Semaphore::new(1)))
@@ -793,11 +822,11 @@ fn engine_slot(executable: PathBuf) -> (Stockfish, std::sync::Arc<Semaphore>) {
 fn start_engine_listener(
     database: &Path,
     path: &Path,
-    executable: PathBuf,
+    engine: Stockfish,
     service: EngineService,
 ) -> Result<()> {
     let listener = bind_engine(database, path)?;
-    let (engine, admission) = engine_slot(executable);
+    let admission = std::sync::Arc::new(Semaphore::new(1));
     // One running request and one bounded handshake can coexist.
     let connections = std::sync::Arc::new(Semaphore::new(2));
     tokio::spawn(accept_engine(listener, engine, admission, connections, service));
@@ -806,12 +835,12 @@ fn start_engine_listener(
 
 fn start_watch_engines(
     database: &Path,
-    executable: PathBuf,
+    engine: &Stockfish,
 ) {
     if let Err(error) = start_engine_listener(
         database,
         &wire::engine_path(database),
-        executable.clone(),
+        engine.separate_lane(),
         EngineService::Analysis,
     ) {
         eprintln!("Opening analysis unavailable: {error:#}");
@@ -819,7 +848,7 @@ fn start_watch_engines(
     if let Err(error) = start_engine_listener(
         database,
         &wire::verification_path(database),
-        executable,
+        engine.separate_lane(),
         EngineService::Verification,
     ) {
         eprintln!("Authored tactic verification unavailable: {error:#}");
@@ -871,11 +900,12 @@ async fn main() -> Result<()> {
     _lock
         .try_lock_exclusive()
         .context("Another tactic worker owns this database")?;
-    let _activity = (operation == "watch").then(|| tempo_activity_wire::forward(
-        tempo_activity_wire::socket_path(&database), tempo_activity_wire::Source::TacticWorker,
-    ));
+    let _activity = tempo_activity_wire::forward(
+        tempo_activity_wire::socket_path(&database),
+        if glyph_batch { tempo_activity_wire::Source::GlyphWorker } else { tempo_activity_wire::Source::TacticWorker },
+    );
     if glyph_batch {
-        let engine = Stockfish::new(executable.clone());
+        let engine = managed_engine(executable.clone(), &database);
         let slot = Semaphore::new(1);
         loop {
             match glyph_turn(&wire::glyph_path(&database), &engine, &slot).await {
@@ -890,9 +920,10 @@ async fn main() -> Result<()> {
             }
         }
     }
-    let (engine, admission) = engine_slot(executable.clone());
+    let engine = managed_engine(executable.clone(), &database);
+    let admission = Semaphore::new(1);
     if operation == "watch" {
-        start_watch_engines(&database, executable);
+        start_watch_engines(&database, &engine);
     }
     let drain = operation == "drain";
     run_publication(&path, &engine, &admission, drain).await?;

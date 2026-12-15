@@ -579,7 +579,9 @@ impl Writer {
         };
         queue.push_back(proposal);
         ready.notify_one();
+        drop(state);
         drop(running);
+        emit(Event::Enqueued { operation: Operation::DatabaseWrite, units: 1 });
         Ok(Admission {
             deadline,
             claim,
@@ -668,6 +670,7 @@ impl Writer {
             });
             ready.notify_one();
         }
+        emit(Event::Enqueued { operation: Operation::DatabaseWrite, units: 1 });
         Ok(Admission { deadline, claim, reply })
     }
 

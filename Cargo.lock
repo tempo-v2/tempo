@@ -1915,6 +1915,7 @@ dependencies = [
  "fs2",
  "serde",
  "serde_json",
+ "sha2",
  "shakmaty",
  "tempo-activity-wire",
  "tokio",

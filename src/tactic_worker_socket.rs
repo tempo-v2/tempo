@@ -44,6 +44,7 @@ pub struct Handoff {
     work: JoinHandle<Result<()>>,
     status: Option<JoinHandle<Result<()>>>,
     glyph: Option<JoinHandle<Result<()>>>,
+    cache: Option<JoinHandle<Result<()>>>,
 }
 
 impl Handoff {
@@ -54,8 +55,12 @@ impl Handoff {
                 None => Ok(()),
             }
         }
-        let (work, status, glyph) =
-            tokio::join!(self.work, finish(self.status), finish(self.glyph));
+        let (work, status, glyph, cache) = tokio::join!(
+            self.work, finish(self.status), finish(self.glyph), finish(self.cache)
+        );
+        if let Err(error) = cache {
+            eprintln!("Stockfish cache stopped: {error:#}");
+        }
         work??;
         if let Err(error) = glyph {
             eprintln!("Move glyph batch stopped with an error: {error:#}");
@@ -94,6 +99,9 @@ pub fn start(database: &Path, writer: Writer, stop: watch::Receiver<bool>) -> Re
             None
         }
     };
+    let cache = bind(&wire::stockfish_cache_path(database)).ok().map(|socket| {
+        listen(socket, database.to_owned(), writer.clone(), Lane::Cache, stop.clone())
+    });
     let glyph = match bind(&wire::glyph_path(database)) {
         Ok(socket) => Some(listen(
             socket,
@@ -112,6 +120,7 @@ pub fn start(database: &Path, writer: Writer, stop: watch::Receiver<bool>) -> Re
         work,
         status,
         glyph,
+        cache,
     })
 }
 
@@ -130,6 +139,7 @@ enum Lane {
     Publication,
     Status,
     Glyph,
+    Cache,
 }
 
 impl Lane {
@@ -139,6 +149,7 @@ impl Lane {
                 request,
                 Request::NextRetained | Request::NextShared | Request::Submit { .. } | Request::Retry { .. }
             ),
+            Self::Cache => matches!(request, Request::CacheGet { .. } | Request::CachePut { .. }),
             Self::Status => matches!(request, Request::Status),
             Self::Glyph => matches!(
                 request,
@@ -187,7 +198,9 @@ async fn handle(
     pacing: Arc<Mutex<PublicationPacing>>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<()> {
-    let budget = if matches!(lane, Lane::Status) {
+    let budget = if matches!(lane, Lane::Cache) {
+        Duration::from_millis(50)
+    } else if matches!(lane, Lane::Status) {
         Duration::from_millis(250)
     } else {
         IO_DEADLINE
@@ -380,6 +393,14 @@ fn submit_simple(
     committed_submit(outcome)
 }
 
+fn cache_slot(key: &str) -> Result<u16> {
+    ensure!(
+        key.len() == 64 && key.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "Invalid Stockfish analysis digest"
+    );
+    Ok(u16::from_str_radix(&key[..3], 16)?)
+}
+
 fn dispatch(
     request: Request,
     database: &Path,
@@ -390,6 +411,36 @@ fn dispatch(
     ensure!(Instant::now() < deadline, crate::writer::Unavailable);
     let now = chrono::Utc::now().timestamp();
     match request {
+        Request::CacheGet { key } => {
+            use rusqlite::OptionalExtension;
+            let slot = cache_slot(&key)?;
+            let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
+            let frame: Option<String> = db.query_row(
+                "SELECT frame FROM stockfish_cache WHERE slot=?1 AND digest=?2",
+                (slot, key),
+                |row| row.get(0),
+            ).optional()?;
+            Ok(match frame {
+                Some(frame) => serde_json::from_str(&frame)?,
+                None => Value::Null,
+            })
+        }
+        Request::CachePut { key, frame } => {
+            let slot = cache_slot(&key)?;
+            let frame = serde_json::to_string(&frame)?;
+            ensure!(frame.len() <= 32768, "Stockfish frame exceeds cache budget");
+            tokio::runtime::Handle::current().block_on(writer.optional_until(deadline, move |db| {
+                bounded_transaction(db, deadline, |tx| {
+                    tx.execute(
+                        "INSERT INTO stockfish_cache(slot,digest,frame) VALUES(?1,?2,?3)
+                         ON CONFLICT(slot) DO UPDATE SET digest=excluded.digest,frame=excluded.frame",
+                        (slot, key, frame),
+                    )?;
+                    Ok(())
+                })
+            }))?;
+            Ok(Value::Null)
+        }
         Request::NextRetained | Request::NextShared => {
             let db = Database::read_with_busy_timeout(database, Duration::ZERO)?;
             db.progress_handler(100, Some(move || Instant::now() >= deadline));

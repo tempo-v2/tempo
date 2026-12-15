@@ -63,17 +63,23 @@ pub fn physical_slot(operation: Operation) -> Option<usize> {
 pub struct PhysicalWork {
     operation: Operation,
     started: Instant,
+    wait: Duration,
     outcome: Outcome,
 }
 
 impl PhysicalWork {
     pub fn start(operation: Operation) -> Self {
+        Self::start_after(operation, Duration::ZERO)
+    }
+
+    pub fn start_after(operation: Operation, wait: Duration) -> Self {
         if let Some(index) = physical_slot(operation) {
             ACTIVE[index].fetch_add(1, Ordering::Relaxed);
         }
         Self {
             operation,
             started: Instant::now(),
+            wait,
             outcome: Outcome::Failed,
         }
     }
@@ -88,7 +94,7 @@ impl Drop for PhysicalWork {
         if let Some(index) = physical_slot(self.operation) {
             ACTIVE[index].fetch_sub(1, Ordering::Relaxed);
         }
-        timing(self.operation, self.outcome, self.started.elapsed());
+        timing_with_wait(self.operation, self.outcome, self.wait, self.started.elapsed());
     }
 }
 
@@ -180,9 +186,88 @@ pub struct Progress {
     pub state: ProgressState,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct EngineBacklog {
+    pub searches: u64,
+    pub delayed: u64,
+    pub paused: u64,
+    pub retained: u64,
+    pub more: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct EngineQueue {
+    pub waiting: u64,
+    pub running: u64,
+    pub completed: u64,
+    pub reused: u64,
+    pub unsuccessful: u64,
+}
+
+static ENGINE_QUEUE: std::sync::Mutex<EngineQueue> = std::sync::Mutex::new(EngineQueue {
+    waiting: 0, running: 0, completed: 0, reused: 0, unsuccessful: 0,
+});
+
+pub struct EngineAdmission {
+    admitted: Instant,
+    pending: u64,
+    running: bool,
+}
+
+impl EngineAdmission {
+    pub fn new(pending: u64) -> Self {
+        ENGINE_QUEUE.lock().unwrap().waiting += pending;
+        emit(Event::Enqueued { operation: Operation::Stockfish, units: pending });
+        Self { admitted: Instant::now(), pending, running: false }
+    }
+
+    pub fn reused(&mut self) {
+        let mut counts = ENGINE_QUEUE.lock().unwrap();
+        self.pending -= 1;
+        counts.waiting -= 1;
+        counts.reused += 1;
+    }
+
+    pub fn start(&mut self) -> Duration {
+        let mut counts = ENGINE_QUEUE.lock().unwrap();
+        counts.waiting -= self.pending;
+        counts.running += self.pending;
+        self.running = true;
+        self.admitted.elapsed()
+    }
+
+    pub fn finish(mut self, success: bool) {
+        let mut counts = ENGINE_QUEUE.lock().unwrap();
+        counts.running -= self.pending;
+        if success {
+            counts.completed += self.pending;
+        } else {
+            counts.unsuccessful += self.pending;
+        }
+        self.pending = 0;
+    }
+}
+
+impl Drop for EngineAdmission {
+    fn drop(&mut self) {
+        if self.pending == 0 {
+            return;
+        }
+        let mut counts = ENGINE_QUEUE.lock().unwrap();
+        if self.running {
+            counts.running -= self.pending;
+        } else {
+            counts.waiting -= self.pending;
+        }
+        counts.unsuccessful += self.pending;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum Event {
     Timing(Timing),
+    Enqueued { operation: Operation, units: u64 },
+    EngineBacklog(EngineBacklog),
     Progress(Progress),
     Heartbeat {
         pid: u32,
@@ -190,6 +275,8 @@ pub enum Event {
         source: Source,
         cpu_ms: Option<u64>,
         reaped_cpu_ms: Option<u64>,
+        #[serde(default)]
+        engine_queue: EngineQueue,
         active: [u64; 4],
         children: [[u32; 2]; CHILD_SLOTS],
     },
@@ -200,6 +287,7 @@ pub enum Event {
 pub enum Source {
     Server,
     TacticWorker,
+    GlyphWorker,
     DailyQueue,
 }
 
@@ -208,10 +296,14 @@ pub fn millis(duration: Duration) -> u32 {
 }
 
 pub fn timing(operation: Operation, outcome: Outcome, run: Duration) {
+    timing_with_wait(operation, outcome, Duration::ZERO, run);
+}
+
+fn timing_with_wait(operation: Operation, outcome: Outcome, wait: Duration, run: Duration) {
     emit(Event::Timing(Timing {
         operation,
         outcome,
-        wait_ms: 0,
+        wait_ms: millis(wait),
         run_ms: millis(run),
         dispatch_ms: 0,
         open_ms: 0,
@@ -268,6 +360,7 @@ pub fn heartbeat(source: Source) -> Event {
         source,
         cpu_ms: cpu_time(libc::RUSAGE_SELF),
         reaped_cpu_ms: cpu_time(libc::RUSAGE_CHILDREN),
+        engine_queue: *ENGINE_QUEUE.lock().unwrap(),
         active: std::array::from_fn(|index| ACTIVE[index].load(Ordering::Relaxed)),
         children: std::array::from_fn(|index| {
             let encoded = CHILDREN[index].load(Ordering::Relaxed);

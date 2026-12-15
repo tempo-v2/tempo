@@ -31,14 +31,22 @@ test("Activity mounts one visible dataset-scoped read and displays grouped progr
     assert.deepEqual(requests.map(request => request.url), ["/api/context", "/api/activity?dataset=test"]);
     await act(async () => reply(Response.json({
       progress: [{ name: "Knight-fork detection", completed: 420, total: 1000, state: "running", eta_seconds: 360, version: 1, cohorts: 6 }],
-      services: [], producers: [], second: 60,
+      stockfish_backlog: { searches: 36 },
+      services: [{ name: "Engine search", category: "Stockfish", calls: 3, active: 1, busy: 0,
+        max_wait_ms: 4, max_run_ms: 123, child_cpu_percent: 91 }],
+      producers: [{ source: "tactic_worker", stale: false, dropped: 0, recent_child_cpu_percent: 84,
+        engine_queue: { waiting: 2, running: 1, completed: 3, reused: 7, unsuccessful: 0 } }],
+      second: 60,
       history: [{ minute: 1, operations: {}, child_cpu_peak_percent: { stockfish: 175 } }],
     })));
     const bar = document.querySelector("progress");
     assert.equal(bar.getAttribute("value"), "420");
     assert.equal(bar.getAttribute("max"), "1000");
     assert.match(document.querySelector("main").textContent, /420 of 1,000 games · about 6m 0s left/);
-    assert.match(document.querySelector("table").textContent, /stockfish0——175%/);
+    assert.match(document.querySelector("table").textContent, /stockfish0———175%/);
+    assert.match(document.querySelector("main").textContent, /36 known game-tactic searches remaining/);
+    assert.match(document.querySelector("main").textContent, /2 at the engine awaiting a slot · 1 in flight · 3 completed · 7 reused/);
+    assert.match(document.querySelector("[aria-labelledby=activity-resources]").textContent, /91% CPU sampled.*84% CPU from recently finished searches/);
     assert.ok(requests.every(request => request.method === undefined));
   } finally {
     await act(async () => root.unmount());

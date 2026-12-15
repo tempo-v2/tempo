@@ -278,6 +278,59 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
         .transpose()
 }
 
+pub(super) fn search_backlog(
+    db: &Connection,
+    now: i64,
+    collection: CollectionAdmission,
+) -> Result<tempo_activity_wire::EngineBacklog> {
+    use tempo_activity_wire::EngineBacklog;
+    const PAGE: usize = 512;
+    let mut backlog = EngineBacklog::default();
+    for (index, readiness) in [
+        ("simple_tactic_review_ready", "review_saved=0 AND cursor=0"),
+        ("simple_tactic_review_continuation", "review_saved=0 AND cursor>0"),
+        ("simple_tactic_study_ready", "review_saved=1"),
+    ] {
+        for archive in [false, true] {
+            let mut query = db.prepare_cached(&format!(
+                "SELECT CASE WHEN json_valid(legal) THEN max(json_array_length(legal)-cursor,0) END,
+                        CASE WHEN json_valid(exchange_progress) THEN json_type(exchange_progress,'$.pending')='object' END,
+                        retry_at,collection_detector_revision IS NOT NULL
+                 FROM simple_game_tactic_work INDEXED BY {index}
+                 WHERE outcome IS NULL AND archive=?1 AND {readiness} ORDER BY retry_at,id LIMIT ?2"
+            ))?;
+            let mut rows = query.query((archive, PAGE + 1))?;
+            for offset in 0..=PAGE {
+                let row = match rows.next() {
+                    Ok(Some(row)) => row,
+                    Ok(None) => break,
+                    Err(error) if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) => {
+                        backlog.more = true;
+                        return Ok(backlog);
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let Some(roots) = row.get::<_, Option<u64>>(0)? else {
+                    backlog.more = true;
+                    continue;
+                };
+                if offset == PAGE {
+                    backlog.more = true;
+                    break;
+                }
+                let count = roots + u64::from(row.get::<_, Option<bool>>(1)?.unwrap_or(false));
+                backlog.searches += count;
+                if archive && row.get::<_, bool>(3)? && matches!(collection, CollectionAdmission::RecentOnly) {
+                    backlog.paused += count;
+                } else if row.get::<_, i64>(2)? > now {
+                    backlog.delayed += count;
+                }
+            }
+        }
+    }
+    Ok(backlog)
+}
+
 pub(super) fn offer(
     db: &Connection,
     now: i64,

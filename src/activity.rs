@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tempo_activity_wire::{
-    Event, MESSAGE_BYTES, Operation, Outcome, Progress, ProgressState, Source, Timing,
+    EngineBacklog, Event, MESSAGE_BYTES, Operation, Outcome, Progress, ProgressState, Source, Timing,
 };
 
 const COHORTS: usize = 128;
@@ -276,6 +276,7 @@ struct Snapshot {
     second: u64,
     truncated: bool,
     progress: Vec<Rollup>,
+    stockfish_backlog: Option<EngineBacklog>,
     services: Vec<Service>,
     history: Vec<Minute>,
     producers: Vec<Producer>,
@@ -289,6 +290,8 @@ struct Producer {
     stale: bool,
     cpu_percent: Option<u64>,
     reaped_cpu_ms: Option<u64>,
+    recent_child_cpu_percent: Option<u64>,
+    engine_queue: tempo_activity_wire::EngineQueue,
     #[serde(skip)]
     cpu_ms: Option<u64>,
     #[serde(skip)]
@@ -564,6 +567,7 @@ struct Minute {
     operations: BTreeMap<Operation, Totals>,
     cpu_peak_percent: BTreeMap<Source, u64>,
     child_cpu_peak_percent: BTreeMap<Operation, u64>,
+    enqueued: BTreeMap<Operation, u64>,
 }
 
 struct Cohort {
@@ -593,6 +597,7 @@ struct State {
     history: VecDeque<Minute>,
     producers: BTreeMap<Source, (u64, Producer)>,
     truncated_until: u64,
+    stockfish_backlog: Option<(u64, EngineBacklog)>,
     children: BTreeMap<(Source, Operation, u32), ChildCpu>,
 }
 
@@ -654,6 +659,7 @@ impl State {
         reaped_cpu_ms: Option<u64>,
         active: [u64; 4],
         children: [[u32; 2]; 8],
+        engine_queue: tempo_activity_wire::EngineQueue,
     ) {
         let previous = self.producers.get(&source);
         let cpu_percent = previous.and_then(|(seen, old)| {
@@ -661,6 +667,12 @@ impl State {
                 return None;
             }
             Some(cpu_ms?.checked_sub(old.cpu_ms?)? / (10 * (second - *seen)))
+        });
+        let recent_child_cpu_percent = previous.and_then(|(seen, old)| {
+            if old.pid != pid || *seen >= second {
+                return None;
+            }
+            Some(reaped_cpu_ms?.checked_sub(old.reaped_cpu_ms?)? / (10 * (second - *seen)))
         });
         let mut current = BTreeMap::new();
         for [index, child] in children {
@@ -672,7 +684,7 @@ impl State {
                 (
                     Source::Server,
                     Operation::OpeningModel | Operation::CoverageModel
-                ) | (Source::TacticWorker, Operation::Stockfish)
+                ) | (Source::TacticWorker | Source::GlyphWorker, Operation::Stockfish)
                     | (Source::DailyQueue, Operation::DailyModel)
             ) {
                 continue;
@@ -725,6 +737,8 @@ impl State {
                     cpu_percent,
                     cpu_ms,
                     reaped_cpu_ms,
+                    recent_child_cpu_percent,
+                    engine_queue,
                     active,
                 },
             ),
@@ -739,6 +753,7 @@ impl State {
                 dropped,
                 cpu_ms,
                 reaped_cpu_ms,
+                engine_queue,
                 active,
                 children,
             } if external == (source != Source::Server) => {
@@ -751,9 +766,22 @@ impl State {
                     reaped_cpu_ms,
                     active,
                     children,
+                    engine_queue,
                 );
             }
             Event::Heartbeat { .. } => {}
+            Event::Enqueued { operation, units }
+                if !external || operation == Operation::Stockfish =>
+            {
+                let count = self.minute(second).enqueued.entry(operation).or_default();
+                *count = count.saturating_add(units);
+            }
+            Event::Enqueued { .. } => {}
+            Event::EngineBacklog(backlog) => {
+                if !external {
+                    self.stockfish_backlog = Some((second, backlog));
+                }
+            }
             Event::Timing(timing) => {
                 if external
                     && !matches!(
@@ -873,7 +901,13 @@ impl State {
     fn active(&self, operation: Operation, second: u64) -> Option<u64> {
         let slot = tempo_activity_wire::physical_slot(operation)?;
         let source = match operation {
-            Operation::Stockfish => Source::TacticWorker,
+            Operation::Stockfish => {
+                return [Source::TacticWorker, Source::GlyphWorker].into_iter()
+                    .filter_map(|source| self.producers.get(&source))
+                    .filter(|(seen, _)| second.saturating_sub(*seen) <= 8)
+                    .map(|(_, producer)| producer.active[slot])
+                    .reduce(u64::saturating_add);
+            }
             Operation::DailyModel => Source::DailyQueue,
             _ => Source::Server,
         };
@@ -1017,6 +1051,9 @@ impl State {
             second,
             truncated: second < self.truncated_until,
             progress,
+            stockfish_backlog: self.stockfish_backlog
+                .filter(|(seen, _)| second.saturating_sub(*seen) <= 8)
+                .map(|(_, backlog)| backlog),
             services,
             history: self.history.iter().cloned().collect(),
             producers,
@@ -1173,6 +1210,7 @@ mod tests {
         };
         observation.operation = Operation::SkewerScan;
         tempo_activity_wire::emit(Event::Progress(observation));
+        tempo_activity_wire::emit(Event::EngineBacklog(EngineBacklog { searches: 31, ..EngineBacklog::default() }));
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = server.local_addr()?;
         let app =
@@ -1243,6 +1281,7 @@ mod tests {
                         })
                     });
                     if writer_busy
+                        && body["stockfish_backlog"]["searches"] == 31
                         && let Some(item) = body["progress"].as_array().and_then(|items| {
                             items.iter().find(|item| {
                                 item["name"] == "Skewer detection" && item["completed"] == 4

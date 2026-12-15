@@ -742,3 +742,26 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
   .puzzle-row { grid-template-columns: 1fr auto; gap: .25rem; padding: .75rem; }
   .puzzle-row strong:last-child { grid-column: 1 / -1; }
 }
+
+.activity-summary {
+  padding: .75rem 1rem;
+  border: 1px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-radius: .65rem;
+  margin-block: .75rem;
+}
+
+.activity-summary h3,
+.activity-summary p {
+  margin: 0 0 .45rem;
+}
+
+.activity-resource-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: .75rem;
+  margin-block: .75rem 1rem;
+}
+
+.activity-resource-grid .activity-summary {
+  margin: 0;
+}

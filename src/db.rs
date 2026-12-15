@@ -34,7 +34,7 @@ const GAME_PUZZLE_FILTER_SCHEMA: i32 = 97;
 pub(crate) const GAME_MATERIAL_VERDICT_SCHEMA: i32 = 98;
 const GAME_PUZZLE_STUDY_SCHEMA: i32 = 99;
 const OPENING_ROUTE_MISS_SCHEMA: i32 = 100;
-pub(crate) const SCHEMA: i32 = OPENING_ROUTE_MISS_SCHEMA;
+pub(crate) const SCHEMA: i32 = 101;
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
     card TEXT PRIMARY KEY REFERENCES tactics(id)
 ) STRICT, WITHOUT ROWID;";
@@ -730,6 +730,9 @@ impl Database {
         if version >= OPENING_ROUTE_MISS_SCHEMA {
             Self::install_opening_retry(&db)?;
         }
+        if version >= SCHEMA {
+            db.execute_batch(include_str!("stockfish_cache.sql"))?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -759,6 +762,12 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
+        if previous == OPENING_ROUTE_MISS_SCHEMA {
+            tx.execute_batch(include_str!("stockfish_cache.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return crate::game_tactic_reconcile::finish(&mut db);
+        }
         match previous {
             MISSED_MATE_REVIEW_SCHEMA => {
                 tx.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
@@ -791,6 +800,7 @@ impl Database {
             game_study?;
         }
         Self::install_opening_retry(&tx)?;
+        tx.execute_batch(include_str!("stockfish_cache.sql"))?;
         crate::opening_line::migrate_current_first_ply(&tx)?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -1690,6 +1700,30 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stockfish_cache_upgrade_preserves_malformed_retained_qualification() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("predecessor.sqlite3");
+        let db = Database::create(&path, OPENING_ROUTE_MISS_SCHEMA)?;
+        db.execute(
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+             VALUES('retained','White','Black','white',zeroblob(8),'retained','*')",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,exchange_progress)
+             VALUES('retained',0,1,0,'retained','e2e4','retained','{}','[broken','{broken')",
+            [],
+        )?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let db = Database::open(&path)?;
+        assert_eq!(Database::version(&db)?, SCHEMA);
+        assert_eq!(db.query_row("SELECT legal FROM simple_game_tactic_work", [], |row| row.get::<_, String>(0))?, "[broken");
+        assert_eq!(db.query_row("SELECT count(*) FROM stockfish_cache", [], |row| row.get::<_, u64>(0))?, 0);
+        Ok(())
+    }
 
     #[test]
     fn schema_86_adds_priority_gaps_without_refencing_study_or_reconverting_games() -> Result<()> {
