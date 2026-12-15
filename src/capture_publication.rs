@@ -246,7 +246,7 @@ pub(crate) enum CollectionAdmission {
     RecentAndArchive,
 }
 
-pub(crate) fn advance_stockfish_backlog(db: &Connection) -> Result<bool> {
+pub(crate) fn advance_stockfish_backlog(db: &Connection, page_size: usize) -> Result<bool> {
     let (through, target): (i64, i64) = db.query_row(
         "SELECT through,target FROM stockfish_work_progress WHERE singleton=1",
         [],
@@ -262,8 +262,8 @@ pub(crate) fn advance_stockfish_backlog(db: &Connection) -> Result<bool> {
                     coalesce(json_type(exchange_progress,'$.pending')='object',0) ELSE 0 END
                 ELSE 0 END),0)
          FROM (SELECT id,outcome,legal,cursor,exchange_progress FROM simple_game_tactic_work
-               WHERE id>?1 AND id<=?2 ORDER BY id LIMIT 512)",
-        (through, target),
+               WHERE id>?1 AND id<=?2 ORDER BY id LIMIT ?3)",
+        (through, target, page_size),
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     db.execute(

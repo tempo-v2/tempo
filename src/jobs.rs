@@ -135,17 +135,25 @@ pub fn worker(
     let mut next_collection_reuse = next_collection_scan;
     let mut next_collection_study = next_collection_scan;
     let mut next_stockfish_census = progress.as_ref().map(|_| Instant::now());
+    let mut stockfish_page_size = 64;
     while !*shutdown.borrow() {
         if next_stockfish_census.is_some_and(|due| Instant::now() >= due) {
             let deadline = Instant::now() + Duration::from_millis(15);
             let page = writer.forecast(deadline, Some(&shutdown), move |db| {
                 crate::writer::bounded_transaction(db, deadline, |tx| {
-                    crate::capture_publication::advance_stockfish_backlog(tx)
+                    crate::capture_publication::advance_stockfish_backlog(tx, stockfish_page_size)
                 })
             });
             next_stockfish_census = match page {
                 Ok(true) => None,
-                _ => Some(Instant::now() + Duration::from_millis(250)),
+                outcome => {
+                    stockfish_page_size = if outcome.is_ok() {
+                        (stockfish_page_size + 8).min(512)
+                    } else {
+                        (stockfish_page_size / 2).max(1)
+                    };
+                    Some(Instant::now() + Duration::from_millis(250))
+                }
             };
         }
         if let Some(job) = deferred {

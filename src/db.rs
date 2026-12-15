@@ -1743,7 +1743,7 @@ mod tests {
         assert_eq!(counts(&db)?, (false, 0, 0));
         insert(&db, 1)?;
         let tx = db.transaction()?;
-        assert!(crate::capture_publication::advance_stockfish_backlog(&tx)?);
+        assert!(crate::capture_publication::advance_stockfish_backlog(&tx, 1)?);
         tx.commit()?;
         assert_eq!(counts(&db)?, (true, 4, 2));
         db.execute("UPDATE simple_game_tactic_work SET cursor=1 WHERE ply=0", [])?;

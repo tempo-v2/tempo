@@ -285,6 +285,7 @@ pub(super) fn search_backlog(
 ) -> Result<tempo_activity_wire::EngineBacklog> {
     use tempo_activity_wire::EngineBacklog;
     let mut backlog = EngineBacklog::default();
+    const STATUS_SAMPLE: usize = 256;
     for (index, readiness) in [
         ("simple_tactic_review_ready", "review_saved=0 AND cursor=0"),
         ("simple_tactic_review_continuation", "review_saved=0 AND cursor>0"),
@@ -296,10 +297,10 @@ pub(super) fn search_backlog(
                         CASE WHEN json_valid(exchange_progress) THEN json_type(exchange_progress,'$.pending')='object' END,
                         retry_at,collection_detector_revision IS NOT NULL
                  FROM simple_game_tactic_work INDEXED BY {index}
-                 WHERE outcome IS NULL AND archive=?1 AND {readiness} ORDER BY retry_at,id"
+                 WHERE outcome IS NULL AND archive=?1 AND {readiness} ORDER BY retry_at,id LIMIT ?2"
             ))?;
-            let mut rows = query.query([archive])?;
-            loop {
+            let mut rows = query.query((archive, STATUS_SAMPLE + 1))?;
+            for offset in 0..=STATUS_SAMPLE {
                 let row = match rows.next() {
                     Ok(Some(row)) => row,
                     Ok(None) => break,
@@ -310,6 +311,11 @@ pub(super) fn search_backlog(
                     }
                     Err(error) => return Err(error.into()),
                 };
+                if offset == STATUS_SAMPLE {
+                    backlog.more = true;
+                    backlog.status_partial = true;
+                    break;
+                }
                 let Some(roots) = row.get::<_, Option<u64>>(0)? else {
                     backlog.more = true;
                     continue;
