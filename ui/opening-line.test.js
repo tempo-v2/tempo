@@ -740,6 +740,23 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
     }
     assert.deepEqual(commands, [{ kind: "advance" }, { kind: "advance" }]);
 
+    const oldMiss = structuredClone(retained);
+    oldMiss.opening.assessment = 21;
+    Object.assign(oldMiss.opening.feedback, { correct: false, shown: "e2e4", rating: "Again" });
+    const resumed = createRoot(document.querySelector("main"));
+    try {
+      await act(async () => resumed.render(createElement(OpeningLineBoard, {
+        card: decodeOpeningLine(oldMiss, dataset),
+        send: command => commands.push(command),
+        playbackDelayMs: 0,
+        sounds: { cancel() {}, play() {}, activation() {} },
+      })));
+      assert.deepEqual(commands.at(-1), { kind: "leave" },
+        "an accepted predecessor correction hands off without advancing its line");
+    } finally {
+      await act(async () => resumed.unmount());
+    }
+
     const root = createRoot(document.querySelector("main"));
     const view = structuredClone(retained);
     view.fen = before;
