@@ -489,16 +489,19 @@ fn detector_turn(
         .map(serde_json::to_string)
         .transpose()?;
     if detector == Detector::Repertoire {
-        if paced_writer {
+        let started = Instant::now();
+        let result = if paced_writer {
             writer.archive_write(deadline, move |tx| {
                 game_pipeline::feed_feedback_in(tx, id, &game, next_cursor.as_deref())
-            })?;
+            })
         } else {
             writer.background_until(deadline, move |db| {
                 game_pipeline::feed_feedback(db, id, &game, next_cursor.as_deref())
-            })?;
-        }
-        return Ok(true);
+            })
+        };
+        use tempo_activity_wire::{timing, Operation, Outcome};
+        timing(Operation::OpeningScan, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+        return result.map(|_| true);
     }
     let produce = || {
         let started = Instant::now();

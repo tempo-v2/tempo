@@ -336,7 +336,7 @@ fn describe(operation: Operation) -> Descriptor {
             "Stockfish",
             "Worker admission",
             "stockfish-analysis/src/bin/tempo-tactic-worker.rs",
-            "worker engine admission",
+            "tempo_tactic_worker::turn",
         ),
         Operation::DatabaseRead => (
             "Database",

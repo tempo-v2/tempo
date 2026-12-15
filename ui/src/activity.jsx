@@ -70,11 +70,16 @@ export function Activity() {
           <tbody>{[...(snapshot.history ?? [])].reverse().flatMap(minute => {
             const age = Math.floor(snapshot.second / 60) - minute.minute;
             return [
-              ...Object.entries(minute.operations).map(([key, item]) => <tr key={`${minute.minute}/${key}`}>
-                <td>{age}</td><td>{key.replaceAll("_", " ")}</td>
-                <td>{item.calls}</td><td>{item.max_wait_ms} ms</td><td>{item.max_run_ms} ms</td>
-                <td>{minute.child_cpu_peak_percent?.[key] != null ? `${minute.child_cpu_peak_percent[key]}%` : "—"}</td>
-              </tr>),
+              ...[...new Set([...Object.keys(minute.operations), ...Object.keys(minute.child_cpu_peak_percent ?? {})])]
+                .map(key => {
+                  const item = minute.operations[key];
+                  const cpu = minute.child_cpu_peak_percent?.[key];
+                  return <tr key={`${minute.minute}/${key}`}>
+                    <td>{age}</td><td>{key.replaceAll("_", " ")}</td><td>{item?.calls ?? 0}</td>
+                    <td>{item ? `${item.max_wait_ms} ms` : "—"}</td><td>{item ? `${item.max_run_ms} ms` : "—"}</td>
+                    <td>{cpu != null ? `${cpu}%` : "—"}</td>
+                  </tr>;
+                }),
               ...Object.entries(minute.cpu_peak_percent ?? {}).map(([source, cpu]) => <tr key={`${minute.minute}/${source}`}>
                 <td>{age}</td><td>{source.replaceAll("_", " ")} process</td>
                 <td>—</td><td>—</td><td>—</td><td>{cpu}%</td>

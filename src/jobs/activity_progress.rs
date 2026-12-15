@@ -200,6 +200,12 @@ impl Scan {
             _ => ProgressState::Running,
         };
         if !self.address.whole_archive {
+            if let Some(report) = self.last_report
+                && self.last_terminal.is_some()
+                && report.2 == state
+            {
+                return Ok(self.publish(version, 0, report));
+            }
             let report = self
                 .ordinary
                 .advance(db, self.address.id, parent_done, state)?;
@@ -457,6 +463,36 @@ mod tests {
             count.advance(&db, 1, true, ProgressState::Running)?,
             Some((65, Some(130), ProgressState::Running))
         );
+        Ok(())
+    }
+    #[test]
+    fn completed_multi_page_intake_releases_its_observer_slot() -> anyhow::Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE jobs(id INTEGER PRIMARY KEY, detector_version INTEGER, status TEXT, cursor TEXT, parent_id INTEGER);
+             INSERT INTO jobs VALUES (1,1,'done',NULL,NULL);
+             CREATE TABLE job_games(job_id INTEGER, game_id TEXT, scanned INTEGER, PRIMARY KEY(job_id, game_id));
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<65)
+             INSERT INTO job_games SELECT 1, printf('%03d',x), 1 FROM n;",
+        )?;
+        let mut scan = Scan::new(Address {
+            id: 1,
+            operation: Operation::ForkScan,
+            whole_archive: false,
+            collection: false,
+        });
+        let mut finished = false;
+        for _ in 0..30 {
+            if scan.observe(&db)? {
+                finished = true;
+                break;
+            }
+        }
+        assert!(
+            finished,
+            "a completed multi-page job must free observer capacity"
+        );
+        assert_eq!(scan.last_report, Some((65, Some(65), ProgressState::Done)));
         Ok(())
     }
 }

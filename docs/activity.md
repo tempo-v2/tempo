@@ -18,7 +18,7 @@ Activity reports progress and contention for the running Lean dataset. It retain
 | Stockfish | Worker admission, engine slot, supervised UCI child | Attempts, physical occupancy, elapsed work |
 | SQLite reads and writes | Reader phases, writer delivery and transaction commit | Deliveries, elapsed phases, available step samples |
 | Maia | Daily forecast, Coverage and opening evaluation | Physical occupancy and elapsed work |
-| Study preparation, opening branches and patterns, nightly gaps, Games runner | Existing background worker turns | Elapsed turns |
+| Study preparation, opening branches and patterns, nightly gaps, Games runner, book recovery and cues, opening reply edits, staged payload reclamation | Existing background worker turns | Elapsed turns |
 | Remaining browser services | Lean browser router, with named Study, Games, Tactics, Openings, Drill and Settings measurements | Requests |
 | Remaining shared storage calls | Existing instrumented SQLite delivery boundaries | Deliveries |
 | Pure helpers, offline tools, fixtures and tests | Outside the managed runtime service inventory | None |

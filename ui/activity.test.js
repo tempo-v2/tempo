@@ -31,12 +31,14 @@ test("Activity mounts one visible dataset-scoped read and displays grouped progr
     assert.deepEqual(requests.map(request => request.url), ["/api/context", "/api/activity?dataset=test"]);
     await act(async () => reply(Response.json({
       progress: [{ name: "Knight-fork detection", completed: 420, total: 1000, state: "running", eta_seconds: 360, version: 1, cohorts: 6 }],
-      services: [], producers: [],
+      services: [], producers: [], second: 60,
+      history: [{ minute: 1, operations: {}, child_cpu_peak_percent: { stockfish: 175 } }],
     })));
     const bar = document.querySelector("progress");
     assert.equal(bar.getAttribute("value"), "420");
     assert.equal(bar.getAttribute("max"), "1000");
     assert.match(document.querySelector("main").textContent, /420 of 1,000 games · about 6m 0s left/);
+    assert.match(document.querySelector("table").textContent, /stockfish0——175%/);
     assert.ok(requests.every(request => request.method === undefined));
   } finally {
     await act(async () => root.unmount());
