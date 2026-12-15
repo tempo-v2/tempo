@@ -134,7 +134,20 @@ pub fn worker(
     let mut next_collection_scan = Instant::now();
     let mut next_collection_reuse = next_collection_scan;
     let mut next_collection_study = next_collection_scan;
+    let mut next_stockfish_census = progress.as_ref().map(|_| Instant::now());
     while !*shutdown.borrow() {
+        if next_stockfish_census.is_some_and(|due| Instant::now() >= due) {
+            let deadline = Instant::now() + Duration::from_millis(15);
+            let page = writer.forecast(deadline, Some(&shutdown), move |db| {
+                crate::writer::bounded_transaction(db, deadline, |tx| {
+                    crate::capture_publication::advance_stockfish_backlog(tx)
+                })
+            });
+            next_stockfish_census = match page {
+                Ok(true) => None,
+                _ => Some(Instant::now() + Duration::from_millis(250)),
+            };
+        }
         if let Some(job) = deferred {
             match yield_turn(&writer, Instant::now() + CLAIM_WAIT, job, None, 0) {
                 Ok(()) => deferred = None,

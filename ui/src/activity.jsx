@@ -28,6 +28,7 @@ function StockfishProgress({ snapshot }) {
         backlog.retained > 0 && `${number(backlog.retained)}${backlog.retained_more ? "+" : ""} retained findings to check for reusable scores`,
       ].filter(Boolean).join(" · ")}
     </p>}
+    {backlog?.status_partial && <small>Retry and pause counts show the portion checked this update.</small>}
     {sources.length > 0
       ? <p>{number(sum(queue, item => item.waiting))} at the engine awaiting a slot
         {" · "}{number(sum(queue, item => item.running))} in flight

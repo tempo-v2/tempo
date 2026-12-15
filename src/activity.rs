@@ -397,6 +397,12 @@ fn describe(operation: Operation) -> Descriptor {
             "stockfish-analysis/src/lib.rs",
             "Stockfish::run_positions",
         ),
+        Operation::StockfishQualification => (
+            "Stockfish",
+            "Game qualification searches scheduled",
+            "src/stockfish_work_progress.sql",
+            "stockfish_work_enqueue",
+        ),
         Operation::StockfishAdmission => (
             "Stockfish",
             "Worker admission",
@@ -779,6 +785,14 @@ impl State {
             Event::Enqueued { .. } => {}
             Event::EngineBacklog(backlog) => {
                 if !external {
+                    if let Some((_, previous)) = self.stockfish_backlog {
+                        let added = backlog.enqueued.saturating_sub(previous.enqueued);
+                        if added > 0 {
+                            let count = self.minute(second).enqueued
+                                .entry(Operation::StockfishQualification).or_default();
+                            *count = count.saturating_add(added);
+                        }
+                    }
                     self.stockfish_backlog = Some((second, backlog));
                 }
             }
