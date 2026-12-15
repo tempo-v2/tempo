@@ -188,11 +188,34 @@ test("mounted Study delivers the same opening commands and effects for every tit
 
   const armTimer = globalThis.setTimeout;
   let holdFocusRetry = false;
+  let releaseFocusRetry;
   let completionTimers = 0;
+  let attemptDeadline;
   const attemptTimers = t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
     if (delay === 800) completionTimers += 1;
-    return armTimer(callback, holdFocusRetry && delay === 100 ? 300 : delay === 3000 || delay === 5000 ? 25 : delay, ...args);
+    if (delay === 3000 || delay === 5000) {
+      attemptDeadline = { delay, expire: () => callback(...args) };
+    }
+    if (holdFocusRetry && delay === 100) {
+      const timer = armTimer(callback, 60_000, ...args);
+      releaseFocusRetry = () => {
+        clearTimeout(timer);
+        callback(...args);
+      };
+      return timer;
+    }
+    return armTimer(callback, delay, ...args);
   });
+  function loseDelivery(delay) {
+    // attemptApi arms its deadline synchronously before fetch. Capture the
+    // exact deadline so another request cannot replace it before body decoding.
+    assert.equal(attemptDeadline?.delay, delay);
+    const { expire } = attemptDeadline;
+    return () => {
+      queueMicrotask(expire);
+      return new Promise(() => {});
+    };
+  }
   try {
     const titles = [() => "Italian opening", revision => revision === 6 ? "Before rename" : "After rename", () => undefined];
     for (const { miss, nudge, earlyLeave } of [{}, { miss: true }, { nudge: true }, { earlyLeave: true }]) {
@@ -255,7 +278,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               const next = JSON.parse(options.body);
               assert.deepEqual(next, { dataset, after: null });
               trace.next.push(next);
-              if (trace.next.length === 1) return new Promise(() => {});
+              if (trace.next.length === 1) return loseDelivery(3000)();
               if (nextReply) await nextReply.promise;
               return Response.json(null);
             }
@@ -279,7 +302,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               const receipt = { ...intent, view };
               if ((miss && action.kind === "reveal") || (nudge && view?.opening.repertoire_nudge)) {
                 lostReviewReceipt = receipt;
-                return { ok: true, json: () => new Promise(() => {}) };
+                return { ok: true, json: loseDelivery(5000) };
               }
               if (nudge && action.kind === "advance" && !malformedAdvanceReceipt) {
                 malformedAdvanceReceipt = receipt;
@@ -610,13 +633,14 @@ test("mounted Study delivers the same opening commands and effects for every tit
       for (const change of ["end", "peer"]) {
         replacement = false;
         holdFocusRetry = true;
+        releaseFocusRetry = undefined;
         deliveries = 0;
         preparingDeliveries = 1;
         observedNextScopes = [];
         const originalFocus = { dataset, request: "original-focus", day,
           scope: { repertoire: "italian", color: "white", line: "selected" }, remaining_slots: 1, paused: false };
         focus = originalFocus;
-        const now = performance.now();
+        let now = performance.now();
         const clock = t.mock.method(performance, "now", () => now);
         try {
           await act(async () => render(change));
@@ -624,15 +648,24 @@ test("mounted Study delivers the same opening commands and effects for every tit
           await act(async () => click("Next card"));
           await until(() => main.textContent.includes("Preparing the next card"), "the focused Next retry is pending");
           assert.deepEqual(observedNextScopes, [originalFocus.request]);
+          assert.equal(typeof releaseFocusRetry, "function", "the original automatic retry was scheduled");
+          const expireOriginalRetry = releaseFocusRetry;
           if (change === "end") {
             await act(async () => click("End focused study"));
             await until(() => focusStops === 1 && !button("End focused study"), "the Focus stop has settled");
           } else {
             focus = { ...originalFocus, request: "peer-focus", scope: { ...originalFocus.scope, line: null } };
-            await act(async () => window.dispatchEvent(new window.Event("focus")));
+            for (const hidden of [true, false]) {
+              await act(async () => {
+                document.hidden = hidden;
+                document.dispatchEvent(new window.Event("visibilitychange"));
+              });
+            }
             await until(() => main.textContent.includes("Learning new moves from a repertoire"), "Study observes the peer's Focus");
           }
-          await act(() => new Promise(resolve => armTimer(resolve, 350)));
+          // Exercise a timer whose callback was already queued when Focus changed.
+          now += 350;
+          await act(async () => expireOriginalRetry());
           assert.equal(deliveries, 1, "changed Focus retires the automatic retry in the same mount");
           assert.match(main.textContent, /Again/);
           await act(async () => click("Retry next card"));
