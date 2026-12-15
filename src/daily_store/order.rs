@@ -2412,6 +2412,8 @@ mod tests {
         db.execute("INSERT INTO learning VALUES(?1,5,3,?2,?2)", (&independent_card, now-60))?;
         while !queue_store::seed_batch(&mut db)? {}
         super::super::prepare_test_day(&mut db, now)?;
+        // Keep the prepared Daily lanes but start a cold Order witness scan.
+        db.execute("DELETE FROM study_order_retry_defer", [])?;
 
         let key = day_at(now)?;
         let quantum = super::super::Quantum::default();
