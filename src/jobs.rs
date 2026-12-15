@@ -2055,6 +2055,7 @@ mod tests {
         recovery.apply(&tx, resumed.id)?;
         tx.commit()?;
         // Recreate the earlier schema-94 candidate that had staged the job.
+        Database::remove_opening_retry_fixture(&db)?;
         Database::remove_game_puzzle_fixture(&db)?;
         db.execute_batch(
             "ALTER TABLE simple_game_tactic_work DROP COLUMN exchange_variations;
