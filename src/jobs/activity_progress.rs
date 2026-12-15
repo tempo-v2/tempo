@@ -243,11 +243,12 @@ impl Scan {
             self.completed.games
         };
         let settled = caught_up;
-        let visible_state = if settled {
-            state
-        } else {
-            ProgressState::Running
-        };
+        let visible_state =
+            if matches!(state, ProgressState::Done | ProgressState::Failed) && !settled {
+                ProgressState::Running
+            } else {
+                state
+            };
         Ok(self.publish(version, v2.through, (completed, total, visible_state)))
     }
 
@@ -335,7 +336,11 @@ impl OrdinaryCount {
             return Ok(Some((
                 self.seen_completed,
                 self.exact_total,
-                ProgressState::Running,
+                if state == ProgressState::Paused {
+                    state
+                } else {
+                    ProgressState::Running
+                },
             )));
         }
         let total = frozen.then_some(self.total);
@@ -436,6 +441,13 @@ mod tests {
              WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<130)
              INSERT INTO job_games SELECT 1, printf('%03d',x), x%2 FROM n;",
         )?;
+        let mut paused_count = OrdinaryCount::default();
+        for _ in 0..4 {
+            assert!(matches!(
+                paused_count.advance(&db, 1, true, ProgressState::Paused)?,
+                Some((_, _, ProgressState::Paused))
+            ));
+        }
         let mut count = OrdinaryCount::default();
         count.advance(&db, 1, true, ProgressState::Running)?;
         assert_eq!(
