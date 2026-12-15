@@ -259,7 +259,8 @@ pub(crate) struct SearchCensus {
 }
 
 impl SearchCensus {
-    pub(crate) fn advance(&mut self, db: &Connection, page: usize) -> Result<()> {
+    pub(crate) fn advance(&mut self, db: &Connection, page: usize, deadline: Instant) -> Result<()> {
+        ensure!(Instant::now() < deadline, Unavailable);
         let snapshot = db.unchecked_transaction()?;
         let version = snapshot.pragma_query_value(None, "data_version", |row| row.get(0))?;
         let (target, starting_version) = match self.basis {
@@ -274,27 +275,40 @@ impl SearchCensus {
                 (target, version)
             }
         };
-        let (end, count, unknown): (i64, u64, u64) = snapshot.query_row(
-            &format!(
-                "SELECT coalesce(max(id),?2),
-                        coalesce(sum(coalesce(roots,0)+coalesce(exchange,0)),0),
-                        coalesce(sum(outcome IS NULL AND (roots IS NULL OR exchange IS NULL)),0)
-                 FROM (SELECT id,outcome,
-                         CASE WHEN outcome IS NULL THEN {roots} END AS roots,
-                         CASE WHEN outcome IS NULL THEN {exchange} END AS exchange
-                       FROM (SELECT id,outcome,legal,cursor,exchange_progress FROM simple_game_tactic_work
-                             WHERE id>?1 AND id<=?2 ORDER BY id LIMIT ?3))",
-                roots = simplest::OBSERVED_ROOT_SEARCHES,
-                exchange = simplest::OBSERVED_EXCHANGE_SEARCHES,
-            ),
-            (self.through, target, page),
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        let mut query = snapshot.prepare_cached(
+            "SELECT id,outcome IS NULL,
+                    CASE WHEN outcome IS NULL THEN legal END,cursor,
+                    CASE WHEN outcome IS NULL THEN exchange_progress END
+             FROM simple_game_tactic_work WHERE id>?1 AND id<=?2 ORDER BY id LIMIT ?3",
         )?;
+        let mut rows = query.query((self.through, target, page))?;
+        let mut end = target;
+        let mut count = 0;
+        let mut unknown = 0;
+        while let Some(row) = rows.next()? {
+            ensure!(Instant::now() < deadline, Unavailable);
+            end = row.get(0)?;
+            if row.get::<_, bool>(1)? {
+                let legal: String = row.get(2)?;
+                let exchange: Option<String> = row.get(4)?;
+                let (searches, unreadable) = simplest::observed_searches(
+                    &legal, row.get(3)?, exchange.as_deref(),
+                );
+                count += searches;
+                unknown += u64::from(unreadable);
+            }
+        }
+        drop(rows);
+        let after = if end >= target {
+            Some(snapshot.pragma_query_value(None, "data_version", |row| row.get(0))?)
+        } else {
+            None
+        };
+        ensure!(Instant::now() < deadline, Unavailable);
         self.through = end;
         self.searches += count;
         self.unknown_findings += unknown;
-        if end >= target {
-            let after = snapshot.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        if let Some(after) = after {
             self.last = Some((self.searches, self.unknown_findings, after, starting_version == after));
             self.basis = None;
             self.through = 0;
@@ -306,18 +320,17 @@ impl SearchCensus {
 
     fn finish_observation(
         &self,
-        db: &Connection,
+        version: i64,
         mut backlog: tempo_activity_wire::EngineBacklog,
-    ) -> Result<tempo_activity_wire::EngineBacklog> {
+    ) -> tempo_activity_wire::EngineBacklog {
         if backlog.more && let Some((count, unknown, basis, unchanged)) = self.last {
-            let version: i64 = db.pragma_query_value(None, "data_version", |row| row.get(0))?;
             backlog.searches = count.max(backlog.searches);
             backlog.unknown_findings = unknown.max(backlog.unknown_findings);
             backlog.estimated = !unchanged || basis != version;
             backlog.more = false;
             backlog.status_partial = true;
         }
-        Ok(backlog)
+        backlog
     }
 }
 
@@ -328,6 +341,7 @@ pub(crate) fn observe_search_backlog(
     now: i64,
     collection: CollectionAdmission,
     census: &SearchCensus,
+    deadline: Instant,
 ) -> Result<()> {
     let snapshot = db.unchecked_transaction()?;
     let retained: u64 = snapshot.query_row(
@@ -346,10 +360,11 @@ pub(crate) fn observe_search_backlog(
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let mut backlog = simplest::search_backlog(&snapshot, now, collection)?;
+    let version = snapshot.pragma_query_value(None, "data_version", |row| row.get(0))?;
+    let mut backlog = simplest::search_backlog(&snapshot, now, collection, deadline)?;
     backlog.retained = retained + forks.min(512) + lines.min(512);
     backlog.retained_more = forks > 512 || lines > 512;
-    let backlog = census.finish_observation(&snapshot, backlog)?;
+    let backlog = census.finish_observation(version, backlog);
     tempo_activity_wire::emit(tempo_activity_wire::Event::EngineBacklog(backlog));
     Ok(())
 }
@@ -2239,8 +2254,9 @@ mod tests {
             }
             _ => rusqlite::hooks::Authorization::Allow,
         }));
+        let budget = || Instant::now() + Duration::from_secs(5);
         let mut census = SearchCensus::default();
-        assert!(census.advance(&reader, 1).is_err());
+        assert!(census.advance(&reader, 1, budget()).is_err());
 
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         writer.authorizer(Some(|context: AuthContext<'_>| match context.action {
@@ -2273,30 +2289,60 @@ mod tests {
         tx.commit()?;
 
         let reader = Database::read(&path)?;
+        let version = || reader.pragma_query_value(None, "data_version", |row| row.get(0));
         for _ in 0..2 {
-            census.advance(&reader, 1)?;
+            census.advance(&reader, 1, budget())?;
             assert!(census.last.is_none());
         }
-        census.advance(&reader, 1)?;
+        census.advance(&reader, 1, budget())?;
         let sample = tempo_activity_wire::EngineBacklog { searches: 2, more: true, ..Default::default() };
-        let exact = census.finish_observation(&reader, sample)?;
+        let exact = census.finish_observation(version()?, sample);
         assert_eq!(exact.searches, 6);
         assert!(!exact.estimated);
         writer.execute("UPDATE simple_game_tactic_work SET cursor=1 WHERE ply=0", [])?;
-        assert!(census.finish_observation(&reader, sample)?.estimated);
+        assert!(census.finish_observation(version()?, sample).estimated);
 
         writer.execute("UPDATE simple_game_tactic_work SET legal='[broken' WHERE ply=0", [])?;
         writer.execute("UPDATE simple_game_tactic_work SET exchange_progress='{broken' WHERE ply=1", [])?;
-        let pending = simplest::search_backlog(&reader, 0, CollectionAdmission::RecentAndArchive)?;
+        let pending = simplest::search_backlog(&reader, 0, CollectionAdmission::RecentAndArchive, budget())?;
         assert_eq!((pending.searches, pending.unknown_findings, pending.more), (4, 2, false));
 
         let mut census = SearchCensus::default();
         for _ in 0..3 {
-            census.advance(&reader, 1)?;
+            census.advance(&reader, 1, budget())?;
         }
-        let restored = census.finish_observation(&reader, sample)?;
+        let restored = census.finish_observation(version()?, sample);
         assert_eq!((restored.searches, restored.unknown_findings, restored.more), (4, 2, false));
         assert!(!restored.estimated);
+
+        writer.execute(
+            "UPDATE simple_game_tactic_work SET legal=?1,exchange_progress=?2 WHERE ply=0",
+            (
+                json!([42, A]).to_string(),
+                json!({"checked": [], "pending": {"fen": FEN, "roots": [A], "defense": false}}).to_string(),
+            ),
+        )?;
+        writer.execute(
+            "UPDATE simple_game_tactic_work SET exchange_progress=?1 WHERE ply=1",
+            [json!({"checked": [], "pending": {}}).to_string()],
+        )?;
+        let pending = simplest::search_backlog(&reader, 0, CollectionAdmission::RecentAndArchive, budget())?;
+        assert_eq!((pending.searches, pending.unknown_findings, pending.more), (5, 2, false));
+
+        let expired = simplest::search_backlog(
+            &reader, 0, CollectionAdmission::RecentAndArchive, Instant::now(),
+        )?;
+        assert_eq!(expired.searches, 0);
+        assert!(expired.more && expired.status_partial);
+        let mut census = SearchCensus::default();
+        assert!(census.advance(&reader, 1, Instant::now()).is_err());
+        assert_eq!(census.through, 0);
+        for _ in 0..3 {
+            census.advance(&reader, 1, budget())?;
+        }
+        let complete = census.finish_observation(version()?, sample);
+        assert_eq!((complete.searches, complete.unknown_findings, complete.more), (5, 2, false));
+        assert!(!complete.estimated);
         Ok(())
     }
 

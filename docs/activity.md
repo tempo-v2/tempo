@@ -31,8 +31,11 @@ The Stockfish row reports known roots and pending exchange probes from the
 shared game qualification lanes, with delayed and paused counts. The observer
 reads qualification indexes every two seconds in a 25 ms read-only snapshot.
 A separate census advances by at most 2,048 addressed rows in a 10 ms read
-every 250 ms. It shrinks its next page after an interrupted read and releases
-each read snapshot between turns. The UI shows a lower bound from the current
+every 250 ms. Both readers use the same root and exchange decoders as
+qualification. Their deadlines include decoding and the persisted limits bound
+each row to 2,048 legal-text characters and 131,072 exchange bytes. The census
+shrinks its next page after an interrupted read and releases each snapshot
+between turns. The UI shows a lower bound from the current
 sample until a census is available. A completed census is labeled approximate
 when commits occurred during or since its scan. The retained line
 and fork-payoff counts each inspect at most 512 findings and indicate overflow. Retained findings can need inspection before Tempo knows which

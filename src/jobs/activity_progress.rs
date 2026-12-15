@@ -76,7 +76,7 @@ impl Observer {
                     }
                     let deadline = Instant::now() + Duration::from_millis(10);
                     db.progress_handler(100, Some(move || Instant::now() >= deadline));
-                    census_page_size = if search_census.advance(&db, census_page_size).is_ok() {
+                    census_page_size = if search_census.advance(&db, census_page_size, deadline).is_ok() {
                         (census_page_size + 32).min(2048)
                     } else {
                         (census_page_size / 2).max(1)
@@ -90,6 +90,7 @@ impl Observer {
                             chrono::Utc::now().timestamp(),
                             crate::game_pipeline::collection_admission(&db),
                             &search_census,
+                            deadline,
                         );
                         db.progress_handler(0, None::<fn() -> bool>);
                         next_engine_observation = began + Duration::from_secs(2);

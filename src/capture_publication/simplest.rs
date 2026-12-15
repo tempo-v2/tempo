@@ -271,7 +271,7 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
                     played,
                     position,
                     candidates,
-                    legal: serde_json::from_str(&legal)?,
+                    legal: decode_legal_roots(&legal)?,
                     scores,
                     engine,
                     cursor,
@@ -286,37 +286,46 @@ fn occurrence(db: &Connection, id: i64) -> Result<Option<Occurrence>> {
         .transpose()
 }
 
-// NULL means this part of a pending finding could not be counted.
-pub(super) const OBSERVED_ROOT_SEARCHES: &str =
-    "CASE WHEN json_valid(legal) THEN
-        CASE WHEN json_type(legal)='array' THEN max(json_array_length(legal)-cursor,0) END
-     END";
-pub(super) const OBSERVED_EXCHANGE_SEARCHES: &str =
-    "CASE WHEN exchange_progress IS NULL THEN 0
-          WHEN json_valid(exchange_progress) THEN
-              CASE WHEN json_type(exchange_progress)='object'
-                         AND json_type(exchange_progress,'$.checked')='array' THEN
-                  CASE coalesce(json_type(exchange_progress,'$.pending'),'null')
-                       WHEN 'object' THEN 1 WHEN 'null' THEN 0 END
-              END
-     END";
+fn decode_legal_roots(saved: &str) -> serde_json::Result<Vec<String>> {
+    serde_json::from_str(saved)
+}
+
+/// Roots and exchange work can each be known while the other is unreadable.
+pub(super) fn observed_searches(
+    legal: &str,
+    cursor: usize,
+    exchange_progress: Option<&str>,
+) -> (u64, bool) {
+    let roots = decode_legal_roots(legal)
+        .map(|roots| roots.len().saturating_sub(cursor) as u64);
+    let exchange = decode_exchange_progress(exchange_progress)
+        .map(|progress| u64::from(progress.pending.is_some()));
+    let unknown = roots.is_err() || exchange.is_err();
+    (roots.unwrap_or(0) + exchange.unwrap_or(0), unknown)
+}
 
 pub(super) fn search_backlog(
     db: &Connection,
     now: i64,
     collection: CollectionAdmission,
+    deadline: Instant,
 ) -> Result<tempo_activity_wire::EngineBacklog> {
     use tempo_activity_wire::EngineBacklog;
     let mut backlog = EngineBacklog::default();
     const STATUS_SAMPLE: usize = 256;
-    for (index, readiness) in [
+    'lanes: for (index, readiness) in [
         ("simple_tactic_review_ready", "review_saved=0 AND cursor=0"),
         ("simple_tactic_review_continuation", "review_saved=0 AND cursor>0"),
         ("simple_tactic_study_ready", "review_saved=1"),
     ] {
         for archive in [false, true] {
+            if Instant::now() >= deadline {
+                backlog.more = true;
+                backlog.status_partial = true;
+                break 'lanes;
+            }
             let mut query = db.prepare_cached(&format!(
-                "SELECT {OBSERVED_ROOT_SEARCHES}, {OBSERVED_EXCHANGE_SEARCHES},
+                "SELECT legal,cursor,exchange_progress,
                         retry_at,collection_detector_revision IS NOT NULL
                  FROM simple_game_tactic_work INDEXED BY {index}
                  WHERE outcome IS NULL AND archive=?1 AND {readiness} ORDER BY retry_at,id LIMIT ?2"
@@ -338,14 +347,19 @@ pub(super) fn search_backlog(
                     backlog.status_partial = true;
                     break;
                 }
-                let roots: Option<u64> = row.get(0)?;
-                let exchange: Option<u64> = row.get(1)?;
-                backlog.unknown_findings += u64::from(roots.is_none() || exchange.is_none());
-                let count = roots.unwrap_or(0) + exchange.unwrap_or(0);
+                let legal: String = row.get(0)?;
+                let exchange: Option<String> = row.get(2)?;
+                let (count, unknown) = observed_searches(&legal, row.get(1)?, exchange.as_deref());
+                if Instant::now() >= deadline {
+                    backlog.more = true;
+                    backlog.status_partial = true;
+                    break 'lanes;
+                }
+                backlog.unknown_findings += u64::from(unknown);
                 backlog.searches += count;
-                if archive && row.get::<_, bool>(3)? && matches!(collection, CollectionAdmission::RecentOnly) {
+                if archive && row.get::<_, bool>(4)? && matches!(collection, CollectionAdmission::RecentOnly) {
                     backlog.paused += count;
-                } else if row.get::<_, i64>(2)? > now {
+                } else if row.get::<_, i64>(3)? > now {
                     backlog.delayed += count;
                 }
             }
@@ -762,12 +776,16 @@ pub(crate) struct SharedLesson {
     evidence: Evidence,
 }
 
+fn decode_exchange_progress(saved: Option<&str>) -> serde_json::Result<exchange::Progress> {
+    Ok(saved.map(serde_json::from_str).transpose()?.unwrap_or_default())
+}
+
 fn load_exchange_progress(db: &Connection, id: i64) -> Result<exchange::Progress> {
     let saved: Option<String> = db.query_row(
         "SELECT exchange_progress FROM simple_game_tactic_work WHERE id=?1",
         [id], |row| row.get(0),
     )?;
-    Ok(saved.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default())
+    Ok(decode_exchange_progress(saved.as_deref())?)
 }
 
 fn accept_exchange_probe(
