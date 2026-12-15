@@ -174,16 +174,16 @@ impl Scan {
     fn observe(&mut self, db: &Connection) -> anyhow::Result<bool> {
         let Some((version, status, cursor, parent_done)) = db
             .query_row(
-                "SELECT j.detector_version,j.status,j.cursor,
-                coalesce((SELECT p.status='done' FROM jobs p WHERE p.id=j.parent_id),1)
-                FROM jobs j WHERE j.id=?1",
+                "SELECT j.detector_version,j.status,j.cursor,p.status
+                 FROM jobs j LEFT JOIN jobs p ON p.id=j.parent_id WHERE j.id=?1",
                 [self.address.id],
                 |row| {
                     Ok((
                         row.get::<_, i64>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, Option<String>>(2)?,
-                        row.get::<_, bool>(3)?,
+                        row.get::<_, Option<String>>(3)?
+                            .is_none_or(|status| status == "done"),
                     ))
                 },
             )

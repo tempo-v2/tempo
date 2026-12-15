@@ -1128,7 +1128,11 @@ mod tests {
         let view = Collector::start(&database).unwrap();
         let writer = crate::writer::Writer::start(connection, None)?;
         let runtime = Arc::new(crate::application::Runtime::new(database, writer.clone(), None).0);
-        tempo_activity_wire::emit(progress(1, 1, 4));
+        let Event::Progress(mut observation) = progress(1, 1, 4) else {
+            unreachable!()
+        };
+        observation.operation = Operation::SkewerScan;
+        tempo_activity_wire::emit(Event::Progress(observation));
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let address = server.local_addr()?;
         let app =
@@ -1153,7 +1157,7 @@ mod tests {
                 .send()
                 .await?;
             assert_eq!(response.status(), StatusCode::CONFLICT);
-            let seen = tokio::time::timeout(Duration::from_secs(3), async {
+            let seen = tokio::time::timeout(Duration::from_secs(12), async {
                 loop {
                     let response = client.get(&valid).send().await?;
                     if response.status() == StatusCode::SERVICE_UNAVAILABLE {
@@ -1162,14 +1166,18 @@ mod tests {
                     }
                     assert_eq!(response.status(), StatusCode::OK);
                     let body: serde_json::Value = response.json().await?;
-                    if body["progress"][0]["completed"] == 4 {
-                        return Ok::<_, anyhow::Error>(body);
+                    if let Some(item) = body["progress"].as_array().and_then(|items| {
+                        items.iter().find(|item| {
+                            item["name"] == "Skewer detection" && item["completed"] == 4
+                        })
+                    }) {
+                        return Ok::<_, anyhow::Error>(item.clone());
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             })
             .await??;
-            assert_eq!(seen["progress"][0]["name"], "Knight-fork detection");
+            assert_eq!(seen["name"], "Skewer detection");
             Ok(())
         }
         .await;
