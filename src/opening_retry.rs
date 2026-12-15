@@ -253,3 +253,80 @@ pub(crate) fn completed(db: &Connection, card: &str) -> Result<bool> {
     }
     Ok(dirty)
 }
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{catalog, chess, db::Database, review, study, study_store};
+    use anyhow::Context;
+
+    #[test]
+    fn a_new_miss_restarts_spacing_and_repeated_cards_count_once() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = Database::init(&files.path().join("remiss-completion-clock.sqlite3"))?;
+        let line = catalog::save_opening(
+            &db, &catalog::OpeningInput {
+                name: "Opening retry clock".into(), color: "white".into(),
+                route: chess::parse_gap_pgn("1. e4 *")?.main, start_at: 0,
+            }, None,
+        )?;
+        let (card, version, epoch, raw): (String, String, i64, String) = db.query_row(
+            "SELECT c.id,c.answer_version,r.epoch,a.route FROM cards c
+             JOIN current_opening_catalog_reply r ON r.card=c.id
+             JOIN active_opening_routes a ON a.id=?1 WHERE c.repertoire_id=?1",
+            [&line], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        )?;
+        let address = Address {
+            route_epoch: crate::opening_catalog::line_epoch(&db, &line)?.context("current route")?,
+            line, version: chess::id(&[&raw]), ply: 0,
+        };
+        let make_miss = |db: &Connection, replaces| -> Result<i64> {
+            db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
+            let assessment = db.last_insert_rowid();
+            record(db, &address, &card, &version, epoch, assessment, replaces, completion_basis(db)?)?;
+            Ok(assessment)
+        };
+        let first = make_miss(&db, None)?;
+        let ready_now = |db: &Connection| -> Result<bool> {
+            let miss = for_route(db, &address.line, &address.version)?.context("one outstanding route miss")?;
+            Ok(ready(&miss, &recent(db)?))
+        };
+        let dataset = crate::db::dataset(&db)?;
+        let fen = chess::fen(&chess::position("")?);
+        for other in ["a", "b", "c"] {
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'))",
+                (other,&fen),
+            )?;
+        }
+        let finish_other = |db: &mut Connection, other: &str| -> Result<i64> {
+            study_store::issue(db, Some((other,"tactic")))?;
+            let attempt = study_store::state(db)?.context("issued separate tactic assessment")?;
+            review::answer(db, study::AnswerIntentV1 {
+                attempt, dataset: dataset.clone(), action: study::AnswerAction::Play("e2e4".into()),
+            })?;
+            Ok(attempt)
+        };
+        assert!(!ready_now(&db)?);
+        finish_other(&mut db, "a")?;
+        finish_other(&mut db, "b")?;
+        finish_other(&mut db, "c")?;
+        assert!(ready_now(&db)?);
+        let second = make_miss(&db, Some(first))?;
+        assert_ne!(second,first);
+        assert!(!accept_correct(&db, &address, &card, &version, first)?);
+        assert!(!ready_now(&db)?, "the new assessment must wait on new completions");
+        let a1 = finish_other(&mut db, "a")?;
+        let a2 = finish_other(&mut db, "a")?;
+        assert_ne!(a1,a2);
+        finish_other(&mut db, "b")?;
+        assert!(!ready_now(&db)?, "three accepted assessments of two cards do not release the re-miss");
+        finish_other(&mut db, "c")?;
+        assert!(ready_now(&db)?);
+        assert!(accept_correct(&db, &address, &card, &version, second)?);
+        assert!(for_route(&db, &address.line, &address.version)?.is_none());
+        Ok(())
+    }
+}

@@ -1670,7 +1670,17 @@ mod tests {
                     && matches!(column_name, "id" | "repertoire_id" | "color"),
                 "active_opening_route_identity" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
                     && matches!(column_name, "id" | "epoch"),
-                "opening_catalog_line_epoch" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                "opening_catalog_line" => matches!(operation, QueueOperation::Prepare)
+                    || matches!(operation, QueueOperation::Address)
+                        && event.accessor == Some("active_opening_route_identity")
+                        && matches!(column_name, "repertoire" | "color" | "generation" | "line"),
+                "study_order_retry_state" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && matches!(column_name, "singleton" | "epoch"),
+                "study_order_retry_defer" => matches!(operation, QueueOperation::Prepare)
+                    && matches!(column_name, "day" | "card" | "availability" | "schedule" | "authoring" | "epoch"),
+                "opening_catalog_line_epoch" => (matches!(operation, QueueOperation::Prepare)
+                    || matches!(operation, QueueOperation::Address)
+                        && event.accessor == Some("active_opening_route_identity"))
                     && matches!(column_name, "repertoire" | "color" | "generation" | "line" | "epoch"),
                 // These are private Queue records. Carryover and counts use
                 // only the lease's identity and quota distinction.
@@ -1714,9 +1724,6 @@ mod tests {
                 | "new_opening_settings"
                 | "opening_catalog_head"
                 | "opening_catalog_reply"
-                | "opening_catalog_line"
-                | "study_order_retry_state"
-                | "study_order_retry_defer"
                 | "opening_study_focus"
                 | "prepared_queue"
                 | "prepared_queue_state"
@@ -1748,6 +1755,7 @@ mod tests {
                 QueueOperation::Prepare => matches!(
                     table_name,
                     "daily_day" | "daily_new" | "daily_new_size" | "study_order_entry"
+                    | "study_order_retry_defer" | "study_order_witness_progress"
                 ),
                 QueueOperation::Address => matches!(
                     table_name,
@@ -1755,6 +1763,11 @@ mod tests {
                 ),
                 QueueOperation::Summary => false,
             },
+            Update { table_name: "study_order_retry_state", column_name: "epoch" } =>
+                matches!(operation, QueueOperation::Address),
+            Update { table_name: "study_order_retry_defer", column_name } =>
+                matches!(operation, QueueOperation::Prepare)
+                    && matches!(column_name, "availability" | "schedule" | "authoring" | "epoch"),
             Update { table_name, .. } => match operation {
                 QueueOperation::Prepare => matches!(
                     table_name,
@@ -2271,6 +2284,33 @@ mod tests {
             assert_eq!(counts(db, now)?.unwrap()["new"], 2);
             Ok(())
         })?;
+
+        // These probes use the same capability dispatcher as the real
+        // Select and Summary above, with fresh SQLite statement preparation.
+        for (operation, mut denied) in [
+            (QueueOperation::Summary, vec![
+                "SELECT generation FROM opening_catalog_line",
+                "SELECT epoch FROM study_order_retry_state",
+            ]),
+            (QueueOperation::Address, vec![
+                "SELECT line FROM opening_catalog_line",
+                "SELECT drill_root FROM opening_catalog_line",
+            ]),
+        ] {
+            denied.extend([
+                "SELECT drill_path FROM opening_catalog_line",
+                "SELECT epoch FROM study_order_retry_defer",
+                "SELECT epoch FROM opening_catalog_line_epoch",
+            ]);
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(move |event: AuthContext<'_>| {
+                if opening_queue_access(operation, event) { Authorization::Allow } else { Authorization::Deny }
+            }));
+            for sql in denied {
+                assert!(db.prepare(sql).is_err(), "{operation:?} unexpectedly allowed {sql}");
+            }
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        }
 
         // A pending introduction stays pinned during a real replan. Its
         // existence comes from Queue's lease.
