@@ -49,10 +49,12 @@ impl Observer {
                 while !stopping.load(Ordering::Relaxed) {
                     match receiver.recv_timeout(Duration::from_millis(250)) {
                         Ok(address) => {
-                            if !work.iter().any(|scan| scan.address.id == address.id)
-                                && work.len() < MAX_OBSERVED
-                            {
-                                work.push_back(Scan::new(address));
+                            if !work.iter().any(|scan| scan.address.id == address.id) {
+                                if work.len() < MAX_OBSERVED {
+                                    work.push_back(Scan::new(address));
+                                } else {
+                                    tempo_activity_wire::note_drop();
+                                }
                             }
                         }
                         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
@@ -309,11 +311,18 @@ impl OrdinaryCount {
         )?;
         let mut rows = query.query((id, &self.after, PAGE))?;
         let mut count = 0;
+        let mut scanned = 0;
+        let mut last = None;
         while let Some(row) = rows.next()? {
-            self.after = row.get(0)?;
-            self.scanned += u64::from(row.get::<_, bool>(1)?);
+            last = Some(row.get::<_, String>(0)?);
+            scanned += u64::from(row.get::<_, bool>(1)?);
             count += 1;
         }
+        // A preparation/step failure discards the entire page, including its cursor.
+        if let Some(last) = last {
+            self.after = last;
+        }
+        self.scanned += scanned;
         self.total += u64::from(count);
         self.seen_completed = self.seen_completed.max(self.scanned);
         if count == PAGE {
@@ -411,6 +420,43 @@ mod tests {
         scan.observe(&reader)?;
         scan.observe(&reader)?;
         assert_eq!(scan.last_report, Some((2, Some(3), ProgressState::Running)));
+        Ok(())
+    }
+    #[test]
+    fn interrupted_intake_page_retries_the_same_scope() -> anyhow::Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE job_games(job_id INTEGER, game_id TEXT, scanned INTEGER, PRIMARY KEY(job_id, game_id));
+             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<130)
+             INSERT INTO job_games SELECT 1, printf('%03d',x), x%2 FROM n;",
+        )?;
+        let mut count = OrdinaryCount::default();
+        count.advance(&db, 1, true, ProgressState::Running)?;
+        assert_eq!(
+            (count.after.as_str(), count.total, count.scanned),
+            ("064", 64, 32)
+        );
+
+        let mut steps = 0;
+        db.progress_handler(
+            1,
+            Some(move || {
+                steps += 1;
+                steps > 40
+            }),
+        );
+        let interrupted = count.advance(&db, 1, true, ProgressState::Running);
+        db.progress_handler(0, None::<fn() -> bool>);
+        assert!(interrupted.is_err());
+        assert_eq!(
+            (count.after.as_str(), count.total, count.scanned),
+            ("064", 64, 32)
+        );
+        count.advance(&db, 1, true, ProgressState::Running)?;
+        assert_eq!(
+            count.advance(&db, 1, true, ProgressState::Running)?,
+            Some((65, Some(130), ProgressState::Running))
+        );
         Ok(())
     }
 }

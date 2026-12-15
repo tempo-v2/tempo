@@ -404,6 +404,30 @@ fn describe(operation: Operation) -> Descriptor {
             "src/application.rs",
             "application::nightly_priority_gaps",
         ),
+        Operation::BookRecovery => (
+            "Other Tempo Services",
+            "Game opening recovery",
+            "src/book_miss.rs",
+            "book_miss::recover",
+        ),
+        Operation::BookCueRefresh => (
+            "Other Tempo Services",
+            "Game opening cue refresh",
+            "src/book_miss.rs",
+            "book_miss::refresh_departures",
+        ),
+        Operation::OpeningReplyEdit => (
+            "Other Tempo Services",
+            "Opening reply edits",
+            "src/opening_reply_job.rs",
+            "opening_reply_job::work",
+        ),
+        Operation::PayloadReclaim => (
+            "Other Tempo Services",
+            "Games staging maintenance",
+            "src/uploads.rs",
+            "Staging::start_joinable",
+        ),
         Operation::GamesTurn => (
             "Other Tempo Services",
             "Games worker",

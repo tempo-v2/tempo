@@ -70,7 +70,13 @@ pub(crate) fn start(
             let _online = online;
             let _runtime = runtime.enter();
             while !*shutdown.borrow() {
-                match work(&database, &writer, &shutdown) {
+                let started = Instant::now();
+                let result = work(&database, &writer, &shutdown);
+                if !matches!(result, Ok(false)) {
+                    use tempo_activity_wire::{timing, Operation, Outcome};
+                    timing(Operation::OpeningReplyEdit, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+                }
+                match result {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(error) => eprintln!("Opening edit worker: {error:#}"),
