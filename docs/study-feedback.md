@@ -28,8 +28,9 @@ cues and the Study actions menu for commands.
 ## Visible behavior
 
 - A completed single answer or tactic demonstrates the missed or revealed move
-  with a green board cue and chess notation. A continuing opening shows its
-  correction on the same board and offers **Play shown move** in Study actions.
+  with a green board cue and chess notation. Opening Study plays the authored
+  correction after a miss and advances to the next card. An accepted alternative
+  that leaves the route still offers **Play shown move** to restore the line.
 - A published missed-capture lesson can accept more than one move for the
   same material win. Feedback lists all issued answers and demonstrates one.
   Any optional engine preference is displayed separately from the assessment.
@@ -224,8 +225,9 @@ handling does not retain an old exercise interpreter.
 
 Opening Leave retains its acknowledged handoff until Next resolves. Receipt
 replay must cause no additional server effect. Showing or restoring feedback
-sends no additional grading command; the user's guided correction is an explicit
-progression command against the existing run revision.
+sends no additional grading command. The automatic correction and the user's
+guided restoration both use addressed progression commands against the existing
+run revision.
 
 Tactics checks a restored play's exact dataset, play and step in the journal
 before enabling input. If a replay's fresh play read advances to a different

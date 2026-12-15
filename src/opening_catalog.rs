@@ -37,6 +37,13 @@ pub(crate) fn reserve(db: &Connection, repertoire: &str, color: &str) -> Result<
     )?)
 }
 
+pub(crate) fn line_epoch(db: &Connection, line: &str) -> Result<Option<i64>> {
+    Ok(db.query_row(
+        "SELECT epoch FROM active_opening_route_identity WHERE id=?1",
+        [line], |row| row.get(0),
+    ).optional()?)
+}
+
 pub(crate) fn reply_epoch(db: &Connection, card: &str) -> Result<Option<i64>> {
     Ok(db
         .query_row(
@@ -309,14 +316,21 @@ pub(crate) fn prune(
         (repertoire, color, generation),
     )?;
     let available = 126 - removed_replies;
+    if available < 2 {
+        return Ok(false);
+    }
     let removed_lines = db.execute(
         "DELETE FROM opening_catalog_line WHERE (repertoire,color,generation,line) IN (
              SELECT repertoire,color,generation,line FROM opening_catalog_line
              WHERE (repertoire,color,generation)=(?1,?2,?3) ORDER BY line LIMIT ?4
          )",
-        (repertoire, color, generation, available),
+        (repertoire, color, generation, available / 2),
     )?;
-    let available = available - removed_lines;
+    // Every removed line can also reclaim one Catalog membership identity.
+    if removed_lines == available / 2 {
+        return Ok(false);
+    }
+    let available = available - 2 * removed_lines;
     if available == 0 {
         return Ok(false);
     }

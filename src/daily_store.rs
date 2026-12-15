@@ -106,6 +106,7 @@ struct Quantum {
     end: Cell<Option<Instant>>,
     sql_end: Arc<Mutex<Option<Instant>>>,
     empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
+    opening_retry_scan: RefCell<Option<order::OpeningRetryScan>>,
     correction_cursor: Cell<game_openings::correction_count::Cursor>,
     idle_reader: RefCell<Option<Connection>>,
     game_scan: RefCell<Option<game_openings::ScanContinuation>>,
@@ -2976,18 +2977,28 @@ fn prepare_test_tactic_lanes(db: &mut Connection, now: i64) -> Result<(Day, Cloc
 
 #[cfg(test)]
 pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
-    if Database::version(db)? == crate::db::SCHEMA || db.query_row(
+    let current_game_queue = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue_issued') WHERE name='immediate')",
         [], |row| row.get::<_, bool>(0),
-    )? {
-        prepare_required_test_day(db, now)?;
-        return game_openings::prepare_test(db, now);
+    )?;
+    let current_opening_queue = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('opening_route_miss'))",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    // Restore the predecessor layout after preparing it with today's Queue.
+    if !current_game_queue {
+        Database::add_game_study_queue_fixture(db)?;
     }
-
-    // Restore the actual predecessor layout after preparing with today's Queue.
-    Database::add_game_study_queue_fixture(db)?;
+    if !current_opening_queue {
+        Database::install_opening_retry(db)?;
+    }
     let result = prepare_required_test_day(db, now).and_then(|_| game_openings::prepare_test(db, now));
-    Database::remove_game_study_queue_fixture(db)?;
+    if !current_opening_queue {
+        Database::remove_opening_retry_fixture(db)?;
+    }
+    if !current_game_queue {
+        Database::remove_game_study_queue_fixture(db)?;
+    }
     result
 }
 
@@ -3137,6 +3148,11 @@ mod tests {
             (Lane::GameOpening, _, "study_order_entry") => &["generation", "ordinal"],
             (Lane::GameOpening, false, "opening_priority") => &["game_after", "game_generation", "game_line", "game_prefix", "id", "reply_epoch", "state", "target"],
             (Lane::GameOpening, false, "opening_game_goals") => &["game_after", "game_generation", "game_prefix", "id", "reply_epoch", "target"],
+            (Lane::GameOpening, false, "current_opening_route_pause") => &["line", "version"],
+            (Lane::GameOpening, false, "active_opening_route_identity") => &["id", "epoch"],
+            (Lane::GameOpening, false, "opening_catalog_line_epoch") => &["repertoire", "color", "generation", "line", "epoch"],
+            (Lane::GameOpening, false, "opening_route_miss") =>
+                &["line", "version", "route_epoch", "card", "answer_version", "reply_epoch"],
             (Lane::GameOpening, _, "study_order_game_scan") => &["day", "after_goal", "singleton", "waiting_work"],
             (Lane::GameOpening, _, "queue_issued") => &["card_id", "work"],
             (Lane::GameOpening, false, "queue_state") => &["selected", "singleton"],
@@ -3218,6 +3234,16 @@ mod tests {
             (Lane::Day, true, "opening_catalog_reply") => &["card", "color", "context", "generation", "quarantined", "repertoire", "title"],
             (Lane::Day, true, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "tactic_source"],
             (Lane::Day, true, "study_order_state") => &["basis", "captured_revision", "revision", "singleton"],
+            (Lane::Due | Lane::Order, false, "opening_route_miss") =>
+                &["line", "version", "route_epoch", "ply", "card", "answer_version", "reply_epoch", "assessment", "after_completion"],
+            (Lane::Due | Lane::Order, false, "current_opening_route_pause") => &["line", "version"],
+            (Lane::Due | Lane::Order, false, "active_opening_route_identity") => &["id", "epoch"],
+            (Lane::Due | Lane::Order, false, "opening_catalog_line_epoch") =>
+                &["repertoire", "color", "generation", "line", "epoch"],
+            (Lane::Due | Lane::Order, _, "study_order_retry_state") => &["singleton", "epoch"],
+            (Lane::Due | Lane::Order, _, "study_order_retry_defer") =>
+                &["day", "card", "availability", "schedule", "authoring", "epoch"],
+            (Lane::Due | Lane::Order, false, "study_recent_completion") => &["card", "completed"],
             (Lane::Due, false, "active_cards") => &["answer_version", "answers", "fen", "color", "id", "kind", "position_id", "repertoire_id"],
             (Lane::Due, false, "active_opening_position") => &["answers", "color", "id", "position_id", "repertoire_id"],
             (Lane::Due, false, "active_opening_routes") => &["color", "id", "repertoire_id", "route", "start_at"],
@@ -3409,6 +3435,8 @@ mod tests {
             (Lane::Tactics, true, "daily_new_size") => &["ready", "total"],
             (Lane::Tactics, true, "study_order_state") => &["revision"],
             (Lane::Due | Lane::Order, true, "study_order_witness_progress") => &["generation"],
+            (Lane::Due | Lane::Order, true, "study_order_retry_defer") =>
+                &["availability", "schedule", "authoring", "epoch"],
             _ => &[],
         }
     }
@@ -3459,6 +3487,25 @@ mod tests {
                 table_name,
                 column_name,
             } => {
+                if lane == Lane::GameOpening && !writer {
+                    // The published pause is sufficient for Game offer preparation.
+                    // Its exact backing reads are permitted only during view expansion.
+                    let accessor = match table_name {
+                        "opening_route_miss" | "active_opening_route_identity" =>
+                            Some("current_opening_route_pause"),
+                        "opening_catalog_line_epoch" => Some("active_opening_route_identity"),
+                        _ => None,
+                    };
+                    if let Some(accessor) = accessor {
+                        return event.accessor == Some(accessor)
+                            && allowed_worker_read_columns(lane, writer, table_name).contains(&column_name);
+                    }
+                }
+                if matches!(lane, Lane::Due | Lane::Order | Lane::GameOpening) && !writer
+                    && table_name == "openings" && event.accessor == Some("active_opening_route_identity")
+                {
+                    return matches!(column_name, "id" | "repertoire_id" | "color");
+                }
                 if lane == Lane::OpeningCorrectionCount && !writer {
                     // SQLite prepares every column in Catalog's visibility
                     // views. Only allow that expansion through the exact
@@ -3473,7 +3520,9 @@ mod tests {
                         _ => {}
                     }
                 }
-                if (lane, writer, table_name, column_name) == (Lane::AddNew, false, "opening_catalog_head", "study_label") {
+                if matches!((lane, writer, table_name, column_name),
+                    (Lane::AddNew, false, "opening_catalog_head", "study_label")
+                ) {
                     // SQLite expands the reply epoch view's unused label.
                     // The priority query itself is authorized only for card and epoch.
                     return event.accessor == Some("current_opening_catalog_reply");
@@ -3541,9 +3590,9 @@ mod tests {
                 (Lane::Day, true) => matches!(name, "daily_day" | "daily_new" | "daily_new_size"),
                 (Lane::AddNew, true) => matches!(name, "daily_new" | "daily_new_parent" | "daily_new_size" | "daily_new_stage" | "opening_priority_projection"),
                 (Lane::TacticAddNew, true) => matches!(name, "daily_new" | "daily_new_size" | "daily_new_stage"),
-                (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size" | "study_order_entry" | "study_order_route_defer" | "study_order_witness_progress"),
+                (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size" | "study_order_entry" | "study_order_route_defer" | "study_order_retry_defer" | "study_order_witness_progress"),
                 (Lane::Openings, true) => matches!(name, "daily_new" | "daily_new_size"),
-                (Lane::Order, true) => matches!(name, "study_order_entry" | "study_order_route_defer" | "study_order_witness_progress"),
+                (Lane::Order, true) => matches!(name, "study_order_entry" | "study_order_route_defer" | "study_order_retry_defer" | "study_order_witness_progress"),
                 (Lane::Tactics, true) => matches!(name, "daily_new" | "daily_new_size"),
                 (Lane::GameOpening, true) => matches!(name, "study_order_entry" | "study_order_game_scan"),
                 (Lane::OpeningCorrectionCount, true) => name == "opening_correction_route",
@@ -3663,6 +3712,13 @@ mod tests {
             observed.denied
         );
         result
+    }
+
+    pub(super) async fn guarded_game_offer_turn(path: &Path, writer: &Writer, now: i64) -> Result<bool> {
+        let guard = WorkerSqlGuard::default();
+        let offered = guarded_worker_turn(path, writer, now, Lane::GameOpening, &mut None, &guard).await?;
+        assert_worker_guard(&guard);
+        Ok(offered)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3833,11 +3889,12 @@ mod tests {
         let again = review::opening_command_at(&mut db, command(&issued, json!({"kind":"reveal"}))?, previous)?;
         assert_eq!(again["view"]["opening"]["feedback"]["rating"], "Again");
         review::opening_command_at(&mut db, command(&again["view"], json!({"kind":"leave"}))?, previous)?;
+        // Reconstruct the predecessor's accepted card-level Queue effect.
         let retry: (String, i64) = db.query_row(
-            "SELECT card_id,obligation FROM queue_pending WHERE obligation IS NOT NULL",
-            [],
+            "DELETE FROM opening_route_miss RETURNING card,assessment", [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        queue_store::admit_repeat(&db, &retry.0, retry.1, previous)?;
         // Seed only the predecessor state. Today's real scheduler must carry
         // both this still-issued ungraded lease and the separate accepted Again.
         let other_book = catalog::save_opening(
@@ -7612,25 +7669,21 @@ mod tests {
         assert_eq!(opening_action(&mut db, &resumed, action)?, missed);
         assert_eq!(db.total_changes(), after_again);
         let focused_again = db.query_row(
-            "SELECT opening_focus,obligation FROM queue_pending WHERE card_id=?1",
+            "SELECT line,assessment FROM opening_route_miss WHERE card=?1",
             [&selected.card],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         )?;
-        assert_eq!(focused_again.0, request);
-        assert_eq!(focused_again.1, resumed["attempt"].as_i64().unwrap());
+        assert_eq!(focused_again.0, book);
+        assert_eq!(focused_again.1, missed["opening"]["assessment"].as_i64().unwrap());
         let corrected = opening_action(&mut db, &missed, json!({"kind":"play","movement":"c2c4"}))?;
         assert_eq!(corrected["opening"]["phase"], "complete");
         opening_action(&mut db, &corrected, json!({"kind":"leave"}))?;
-        let repeat = open_study(&mut db)?.expect("focused Again");
-        assert_eq!(
-            crate::study_store::unanswered_card(&db)?,
-            Some(selected.card)
-        );
-        assert!(answer_and_next(&mut db, repeat, "c2c4")?.is_none());
+        prepare_test_day(&mut db, now)?;
+        assert!(open_study(&mut db)?.is_none(), "an exhausted focus cannot shorten the wait");
         assert_eq!(ordinary(&db)?, retained);
         assert_eq!(
-            db.query_row("SELECT count(*) FROM attempts", [], |r| r.get::<_, i64>(0))?,
-            2
+            db.query_row("SELECT count(*) FROM attempts WHERE result IS NOT NULL", [], |r| r.get::<_,i64>(0))?,
+            1
         );
         focus::apply(
             &mut db,
@@ -7641,16 +7694,9 @@ mod tests {
         )?;
         db.execute("UPDATE queue_state SET selected=?1", [retained.1])?;
         prepare_test_day(&mut db, now)?;
-        let ordinary_again = queue_store::select(&db, now)?.expect("ordinary Again after stop");
-        assert_eq!(ordinary_again.card, root_card);
-        assert_eq!(
-            db.query_row(
-                "SELECT obligation FROM queue_issued WHERE work=?1",
-                [ordinary_again.work],
-                |r| r.get::<_, i64>(0)
-            )?,
-            retained.0
-        );
+        assert!(queue_store::select(&db, now)?.is_none(),
+            "the ordinary retry cannot bypass the same interrupted authored route");
+        assert_eq!(ordinary(&db)?, retained);
         Ok(())
     }
 
@@ -9290,8 +9336,17 @@ mod tests {
 
         let forbidden = WorkerSqlGuard::default();
         install_worker_guard(&db, Lane::GameOpening, forbidden.clone(), false);
-        assert!(db.prepare("SELECT result FROM attempts WHERE id=1").is_err());
-        assert_eq!(forbidden.0.lock().unwrap().denied.len(), 1);
+        for query in [
+            "SELECT result FROM attempts WHERE id=1",
+            "SELECT card FROM opening_route_miss WHERE line=?1",
+            "SELECT answer_version FROM opening_route_miss WHERE line=?1",
+            "SELECT reply_epoch FROM opening_route_miss WHERE line=?1",
+            "SELECT epoch FROM opening_catalog_line_epoch WHERE line=?1",
+            "SELECT epoch FROM active_opening_route_identity WHERE id=?1",
+        ] {
+            assert!(db.prepare(query).is_err(), "Game offer cannot prepare {query}");
+        }
+        assert_eq!(forbidden.0.lock().unwrap().denied.len(), 6);
         let forbidden_write = WorkerSqlGuard::default();
         install_worker_guard(&db, Lane::GameOpening, forbidden_write.clone(), true);
         assert!(db.execute("DELETE FROM learning WHERE card_id=?1", [&card]).is_err());

@@ -74,7 +74,9 @@ export function decodeOpeningLine(body, dataset) {
       !Number.isInteger(line.index) || line.index < 0 || !Number.isInteger(line.prompts) ||
       line.prompts <= line.index || line.prompts > 512 ||
       (guided ? !isMove(line.guide) : line.guide !== undefined) ||
-      (line.phase === "complete" && line.index + 1 !== line.prompts) ||
+      (line.phase === "complete" && line.index + 1 !== line.prompts &&
+        (line.feedback?.correct !== false || line.feedback.rating !== "Again" ||
+          line.feedback.moves?.[0] !== line.feedback.shown)) ||
       (line.phase === "accepted" && line.index + 1 >= line.prompts) ||
       (prompt ? !roles.includes(line.role) : line.role !== null) ||
       !(line.assessment === null || Number.isSafeInteger(line.assessment) && line.assessment > 0) ||
@@ -153,6 +155,9 @@ function openingReceipt(body, { version, intent, issued }) {
     return view;
   }
   if (action.kind === "advance") {
+    if (issued.phase === "accepted" && issued.correct !== true &&
+        line.phase === "complete" && feedback?.correct === false &&
+        line.index === issued.index && sameBoard(view.fen, issued.fen)) return view;
     if (issued.phase !== "accepted" || line.phase !== "prompt" ||
         line.index !== issued.index + 1 || !sameBoard(view.fen, issued.fen)) throw invalid();
     return view;
@@ -160,8 +165,11 @@ function openingReceipt(body, { version, intent, issued }) {
   if (!["play", "reveal", "replay"].includes(action.kind) || line.index !== issued.index ||
       !feedback || !sameBoard(feedback.before, issued.fen)) throw invalid();
   if (issued.phase === "correction") {
-    if (action.kind !== "play" || action.movement !== issued.guide ||
-        feedback.moves[0] !== issued.guide || !["accepted", "complete"].includes(line.phase)) throw invalid();
+    if (feedback.moves[0] !== issued.guide) throw invalid();
+    if (action.kind === "replay") {
+      if (feedback.correct || line.phase !== "complete") throw invalid();
+    } else if (action.kind !== "play" || action.movement !== issued.guide ||
+        !["accepted", "complete"].includes(line.phase)) throw invalid();
   } else {
     if (issued.phase !== "prompt") throw invalid();
     if (action.kind === "replay") {
@@ -235,7 +243,8 @@ export async function deliverOpeningAction(entry, recovering = false, onStaleDat
 export function openingActionDelivery(intent, card, onStaleDataset) {
   const { index, phase, prompts, role, guide } = card.opening;
   let entry = { version: 2, intent, issued: {
-    index, phase, prompts, role, guide, fen: card.fen, repertoireNudge: card.opening.repertoire_nudge,
+    index, phase, prompts, role, guide, fen: card.fen, correct: card.opening.feedback?.correct,
+    repertoireNudge: card.opening.repertoire_nudge,
   } };
   let saved = false;
   return async () => {
@@ -330,7 +339,8 @@ export function OpeningLineBoard({
   const complete = line.phase === "complete";
   const replay = ["replay", "show"].includes(line.role);
   const blind = line.phase === "prompt" && !replay && line.role !== "teach";
-  const interactive = line.phase === "prompt" && !replay || correction;
+  const missed = correction && feedback?.correct === false;
+  const interactive = line.phase === "prompt" && !replay || correction && !missed;
   const { arrival } = line;
   const motion = useBoardPlayback({
     identity: `opening/${card.dataset}/${line.run}`, revision: line.revision,
@@ -351,7 +361,9 @@ export function OpeningLineBoard({
   useLayoutEffect(() => {
     if (held) sounds.cancel();
   }, [held, sounds]);
-  const automaticAction = complete ? "leave" : replay ? "replay" : line.phase === "accepted" ? "advance" : null;
+  const accepted = line.phase === "accepted";
+  const automaticAction = complete || accepted && feedback?.correct === false ? "leave"
+    : replay || missed ? "replay" : accepted ? "advance" : null;
   useEffect(() => {
     if (!automaticAction || blocked || held || moving || actionsOpen || document.hidden ||
         auto.current === line.revision) return;
@@ -409,7 +421,7 @@ export function OpeningLineBoard({
     {actionsOpen && line.role === "teach" && !moving && <ActionMenuSlot group="exercise">
       <p>Play {play(new Chess(card.fen), shown).san}</p>
     </ActionMenuSlot>}
-    {correction && <ActionMenuButton group="exercise" className="primary" disabled={locked}
+    {correction && !missed && <ActionMenuButton group="exercise" className="primary" disabled={locked}
       ref={nextButton} aria-keyshortcuts="Space" onClick={() => acceptMove(shown)}>Play shown move</ActionMenuButton>}
     {!complete && <ActionMenuButton group="exercise" {...leaveProps}
       ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}>

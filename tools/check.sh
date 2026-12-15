@@ -110,6 +110,7 @@ case "${1:-develop}" in
     check_boundary game_puzzles::tests::mounted_practice_is_blind_replayable_and_independent_of_archive_and_study
     check_boundary jobs::tests::retained_archive_cursor_and_completion_yield_to_the_foreground_writer
     check_boundary daily_store::tests::game_offer_worker_publishes_under_its_own_sql_capability
+    check_boundary daily_store::game_openings::tests::paused_earlier_game_route_leaves_later_goal_issuable
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation
     check_boundary daily_store::tests::regular_daily_work_precedes_large_captured_and_game_backlogs
     check_boundary daily_store::tests::unavailable_opening_work_leaves_personal_backlogs_available
@@ -128,6 +129,13 @@ case "${1:-develop}" in
     check_boundary review::prepared_opening_tests::tampered_prepared_board_recovers_before_opening_issuance
     check_boundary daily_store::opening_pass::tests::ready_group_keeps_late_anchor_on_shortest_prefix
     check_boundary daily_store::opening_pass::tests::alternate_routes_stop_after_first_unadmitted_probe
+    check_boundary daily_store::opening_pass::tests::retry_on_an_authored_prelude_requires_a_current_exact_prefix
+    check_boundary daily_store::order::tests::missed_opening_waits_for_three_distinct_accepted_cards_and_resumes_in_order
+    check_boundary daily_store::order::tests::predecessor_accepted_miss_handoff_preserves_its_saved_repeat
+    check_boundary daily_store::order::tests::withdrawn_predecessor_prompt_cannot_resume_on_a_restored_route
+    check_boundary daily_store::order::tests::retry_scan_does_not_restart_at_rejected_exact_witnesses
+    check_boundary opening_retry::tests::a_new_miss_restarts_spacing_and_repeated_cards_count_once
+    check_boundary daily_store::order::tests::paused_openings_do_not_hide_an_independent_due_opening_past_the_window
     check_boundary daily_store::order::tests::expired_group_encoding_leaves_the_ordinary_inventory
     check_boundary daily_store::order::tests::expired_refill_copy_discards_the_optional_prefix
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_single_opening
@@ -360,6 +368,7 @@ case "${1:-develop}" in
     check_boundary review::tests::retained_orphan_opening_lease_is_released_for_a_witnessed_retry
     check_boundary opening_miss::tests::retired_and_restored_reply_or_reset_rejects_an_unaccepted_preview
     check_boundary opening_miss::tests::schema_78_miss_receipt_and_pending_tokens_survive_authority_migration
+    check_boundary opening_line::tests::accepted_miss_handoff_survives_day_rollover_or_authored_reply_withdrawal
     check_boundary opening_line::tests::opening_adapter_stages_assessment_without_writing_learning_or_queue
     check_boundary writer::tests::claimed_background_unavailable_is_not_retried
     check_boundary db::interactive::tests::claimed_tactic_save_delivers_its_receipt_after_the_admission_deadline

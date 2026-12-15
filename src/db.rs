@@ -33,7 +33,8 @@ pub(crate) const GAME_PUZZLE_COLLECTION_SCHEMA: i32 = 96;
 const GAME_PUZZLE_FILTER_SCHEMA: i32 = 97;
 pub(crate) const GAME_MATERIAL_VERDICT_SCHEMA: i32 = 98;
 const GAME_PUZZLE_STUDY_SCHEMA: i32 = 99;
-pub(crate) const SCHEMA: i32 = GAME_PUZZLE_STUDY_SCHEMA;
+const OPENING_ROUTE_MISS_SCHEMA: i32 = 100;
+pub(crate) const SCHEMA: i32 = OPENING_ROUTE_MISS_SCHEMA;
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
     card TEXT PRIMARY KEY REFERENCES tactics(id)
 ) STRICT, WITHOUT ROWID;";
@@ -222,6 +223,31 @@ impl Database {
         )?)
     }
 
+    pub(crate) fn install_opening_retry(db: &Connection) -> Result<()> {
+        db.execute_batch(include_str!("opening_retry.sql"))?;
+        db.execute_batch(include_str!("opening_route_identity.sql"))?;
+        db.execute_batch(include_str!("opening_retry_projection.sql"))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_opening_retry_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "DROP VIEW current_opening_route_pause;
+             DROP VIEW active_opening_route_identity;
+             DROP TRIGGER opening_catalog_line_epoch_insert;
+             DROP TABLE opening_catalog_line_epoch;
+             DROP TABLE retained_opening_first_ply;
+             ALTER TABLE queue_issued DROP COLUMN opening_retry;
+             DROP TABLE study_order_retry_defer;
+             DROP TABLE study_order_retry_state;
+             DROP TABLE study_recent_completion;
+             DROP TABLE study_completion_clock;
+             DROP TABLE opening_route_miss;",
+        )?;
+        Ok(())
+    }
+
     /// Restore the collection-free predecessor layout in a disposable migration fixture.
     #[cfg(test)]
     pub(crate) fn remove_game_puzzle_fixture(db: &Connection) -> Result<()> {
@@ -261,6 +287,13 @@ impl Database {
         );
         let db = Self::create(path, version)?;
         db.execute_batch(&STUDY_ORDER_ROUTE_DEFER.replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+        // The current command code can seed an ordinary predecessor exercise.
+        // Empty retry storage exists only on this fixture connection.
+        db.execute_batch(&include_str!("opening_retry.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+        db.execute_batch(
+            "CREATE TEMP VIEW active_opening_route_identity AS SELECT id,0 AS epoch FROM active_opening_routes;
+             CREATE TEMP VIEW current_opening_route_pause AS SELECT line,version FROM opening_route_miss WHERE 0;",
+        )?;
         // Current fixture commands can seed an ordinary predecessor exercise.
         // Empty Game capabilities live only on this fixture connection.
         if version < GAME_OPENING_PRIORITY_SCHEMA {
@@ -694,6 +727,9 @@ impl Database {
         if version >= GAME_PUZZLE_STUDY_SCHEMA {
             db.execute_batch(include_str!("game_puzzle_study.sql"))?;
         }
+        if version >= OPENING_ROUTE_MISS_SCHEMA {
+            Self::install_opening_retry(&db)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
@@ -729,7 +765,7 @@ impl Database {
                 crate::capture_publication::retire_unsafe_material(&tx)?;
             }
             GAME_MATERIAL_MATE_SCHEMA | GAME_PUZZLE_COLLECTION_SCHEMA | GAME_PUZZLE_FILTER_SCHEMA
-            | GAME_MATERIAL_VERDICT_SCHEMA => {}
+            | GAME_MATERIAL_VERDICT_SCHEMA | GAME_PUZZLE_STUDY_SCHEMA => {}
             _ => anyhow::bail!("Game migration is incomplete"),
         }
         if previous < GAME_PUZZLE_COLLECTION_SCHEMA {
@@ -747,11 +783,15 @@ impl Database {
             material_verdicts?;
             tx.execute("INSERT INTO game_tactic_reconciliation(singleton) VALUES(1)", [])?;
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        tx.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
-        let game_study = tx.execute_batch(include_str!("game_puzzle_study.sql"));
-        tx.progress_handler(0, None::<fn() -> bool>);
-        game_study?;
+        if previous < GAME_PUZZLE_STUDY_SCHEMA {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            tx.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
+            let game_study = tx.execute_batch(include_str!("game_puzzle_study.sql"));
+            tx.progress_handler(0, None::<fn() -> bool>);
+            game_study?;
+        }
+        Self::install_opening_retry(&tx)?;
+        crate::opening_line::migrate_current_first_ply(&tx)?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;

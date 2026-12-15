@@ -26,10 +26,10 @@ Ready retries and published Game opening work keep priority.
 
 Correct incidental recall changes only Study coverage. An eligible repertoire
 mix-up gets a reminder and leaves the same blind prompt open. Other blind
-misses and Reveal create Again for that contextual decision. A shown unknown prefix is
-explicitly ungraded and creates neither Learning nor recall coverage. Guided
-correction does not create a second grade. The selected target receives its
-normal assessment. Accepted alternatives retain their grade; if an incidental
+misses and Reveal create Again for that contextual decision and end the line
+after the correction plays. Daily Study then opens the next card automatically.
+A shown unknown prefix is explicitly ungraded and creates neither Learning nor
+recall coverage. The selected target receives its normal assessment. Accepted alternatives retain their grade; if an incidental
 alternative leaves the saved route, the route move is shown before continuing.
 
 ## Ownership
@@ -49,12 +49,44 @@ reservation provenance. Later target issuance uses an explicit Queue-owned
 capability and current authoritative facts; an unavailable target must not be
 graded or clear unrelated work, and earlier accepted receipts remain valid.
 
-Again stores only the failed target's pending obligation and a saved spacing draw.
-It never preselects filler or consumes unrelated introductions. Spacing counts
-subsequent actual target selections, not contextual moves. Queue may shorten the
-spacing only after the independently prepared daily selector is exhausted.
-An unfinished Leave yields to one other actual target selection when work is
-available, and preserves any independently saved Again obligation.
+An authored-route miss creates one checkpoint at the exact published line,
+route version, learner ply, reply version and epoch, and accepted assessment.
+The first authoritative assessment and the checkpoint commit together. The
+accepted correction displays the issued reply and leaves through the same
+receipt-driven handoff as a finished line. Rollover and authoring withdrawal
+can end a blind prompt. They leave already accepted miss feedback available
+until its terminal handoff.
+
+The checkpoint becomes eligible after three distinct other Daily Study cards
+have an accepted assessment. Intermediate moves, skipped cards, direct
+Tactics practice, and command replay contribute no completion. The last four
+distinct assessed cards suffice because the missed card is excluded. The
+spacing persists across day changes and cannot shorten on exhaustion.
+
+Queue prepares the exact missed move as the head of its authored continuation.
+The Study adapter uses the addressed checkpoint to replay its prefix and ask the
+missed move first. Ordinary eligibility still governs every later target. A
+fresh miss replaces only the checkpoint that the current attempt addressed. A
+correct answer releases only that checkpoint. An independent authored route
+may reuse the same card. An obsolete route or reply cannot bind to a newer
+version, issue a retry or prevent unrelated Study.
+
+Queue suspends the exact authored route while its checkpoint is pending and
+checks that address before issuing the retry. The order worker captures at most 64 checkpoint offers inside its
+existing SQL, byte and operation deadlines. Study does not read the completion
+clock or the prepared retry representation. Completion updates at most four
+recent-card rows and fences the prepared order when a checkpoint reaches its
+third distinct other card. Exact receipt replay adds zero writes. Schema 100
+also records the missing root ply of the single matching retained schema-99
+run in an addressed sidecar, without changing issued exercise or receipt bytes.
+An unanswered retained prompt receives a checkpoint when its miss is first
+accepted under schema 100. A miss already accepted before cutover keeps its
+original assessment and Queue obligation. Its correction and handoff create no
+second grade or replacement retry.
+
+An unfinished Leave yields to one other actual target selection for ordinary
+work. An unfinished checkpoint keeps its independent readiness and returns to
+the planner.
 
 An issued answer can be accepted while daily preparation is stale. A later Next
 can return Preparing. The accepted grade and exact receipt do not depend on that

@@ -2,7 +2,7 @@
 use crate::{
     chess, daily_store, db, full_line, full_line_store,
     learning::{self, Rating},
-    opening_line, queue_store,
+    opening_line, opening_retry, queue_store,
     study::{
         AcceptedView, AnswerAction, AnswerIntentV1, AnswerState, Conflict, Next, NextState,
         RepeatDisposition, Review,
@@ -20,6 +20,13 @@ pub fn counts(db: &mut Connection) -> Result<Option<serde_json::Value>> {
     queue_store::counts(&snapshot, Utc::now().timestamp())
 }
 
+fn completed_card(db: &Connection, card: &str) -> Result<()> {
+    if opening_retry::completed(db, card)? {
+        queue_store::invalidate_opening_retry_order(db)?;
+    }
+    Ok(())
+}
+
 pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView> {
     let tx = db.transaction_with_behavior(Immediate)?;
     let issued = match study_store::begin_answer(&tx, &input)? {
@@ -34,6 +41,7 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
     let now = Utc::now().timestamp();
     let (repeat, _) = record_rating(&tx, &issued.card, input.attempt, None, rating, now, None)?;
     finish_attempt(&tx, input.attempt, now)?;
+    completed_card(&tx, &issued.card)?;
     let accepted = study_store::accept_answer(&tx, &input, issued, rating, repeat)?;
     tx.commit()?;
     Ok(accepted)
@@ -135,6 +143,7 @@ pub(crate) fn move_full_line_at(
                     record_rating(&tx, &card, attempt, None, rating, now, first_due)?;
             }
             if study {
+                completed_card(&tx, &card)?;
                 finish_attempt(&tx, attempt, now)?;
             }
         }
@@ -312,16 +321,23 @@ fn opening_assessment(
         )?,
         Conflict::Attempt
     );
-    let (repeat, _) = apply_rating(
-        db,
-        &assessment.card,
-        assessment.attempt,
-        assessment.work,
-        assessment.rating,
-        now,
-        None,
-        None,
-    )?;
+    if assessment.work.is_some() {
+        completed_card(db, &assessment.card)?;
+    }
+    let repeat = if let (Rating::Again, Some(route)) = (assessment.rating, &assessment.route) {
+        save_rating(db, &assessment.card, assessment.rating, now, None)?;
+        opening_retry::record(
+            db, route, &assessment.card, &assessment.version, assessment.epoch,
+            assessment.attempt, assessment.checkpoint, opening_retry::completion_basis(db)?,
+        )?;
+        queue_store::invalidate_opening_retry_order(db)?;
+        RepeatDisposition::Deferred
+    } else {
+        let (repeat, _) = apply_rating(
+            db, &assessment.card, assessment.attempt, assessment.work, assessment.rating, now, None, None,
+        )?;
+        repeat_view(repeat)
+    };
     match assessment.rating {
         Rating::Again => {
             let (due, day) = learning::next_study_day(now)?;
@@ -332,13 +348,19 @@ fn opening_assessment(
             )?;
         }
         Rating::Good => {
+            if let Some((route, checkpoint)) = assessment.route.as_ref().zip(assessment.checkpoint)
+                && let Some(work) = assessment.work
+                && opening_retry::accept_correct(db, route, &assessment.card, &assessment.version, checkpoint)?
+            {
+                queue_store::finish_opening_retry(db, work)?;
+            }
             db.execute(
                 "DELETE FROM opening_next_study_day WHERE card=?1 AND version=?2 AND due_day<=?3",
                 (&assessment.card, &assessment.version, &assessment.day),
             )?;
         }
     }
-    Ok(repeat_view(repeat))
+    Ok(repeat)
 }
 
 pub fn opening_command(

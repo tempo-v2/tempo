@@ -158,6 +158,17 @@ impl State {
                 self.role = None;
                 self.feedback = None;
             }
+            // A retained client may already have played a guided correction
+            // and still have an Advance pending for that accepted miss.
+            Action::Advance
+                if self.phase == Phase::Accepted
+                    && self
+                        .feedback
+                        .as_ref()
+                        .is_some_and(|feedback| !feedback.correct) =>
+            {
+                self.phase = Phase::Complete;
+            }
             Action::Advance if self.phase == Phase::Accepted => {
                 let next = steps.get(self.index + 1).ok_or(Invalid::Action)?;
                 self.index += 1;
@@ -181,20 +192,30 @@ impl State {
                 self.phase = Phase::Accepted;
                 self.role = None;
             }
+            Action::Replay if self.phase == Phase::Correction => {
+                let feedback = self.feedback.as_mut().ok_or(Invalid::Action)?;
+                if feedback.correct {
+                    return Err(Invalid::Action);
+                }
+                feedback.moves = step.route_moves();
+                self.phase = Phase::Complete;
+            }
             Action::Play { movement, .. } if self.phase == Phase::Correction => {
                 if movement != &step.movement {
                     return Err(Invalid::Correction);
                 }
                 let feedback = self.feedback.as_mut().ok_or(Invalid::Action)?;
                 feedback.moves = step.route_moves();
-                self.phase = if terminal {
+                self.phase = if terminal || !feedback.correct {
                     Phase::Complete
                 } else {
                     Phase::Accepted
                 };
-                // The displayed correction was actually performed. This does
-                // not accept a second assessment.
-                effects.covered.push(movement.clone());
+                // Restoring the line after an accepted alternative retains
+                // its existing coverage behavior. Showing a miss adds none.
+                if feedback.correct {
+                    effects.covered.push(movement.clone());
+                }
             }
             Action::Play { .. } | Action::Reveal
                 if self.phase == Phase::Prompt
@@ -283,6 +304,12 @@ mod tests {
         assert_eq!(missed.assessment, Some(false));
         assert!(missed.target_answered);
         assert_eq!(state.phase, Phase::Correction);
+        let mut handoff = state.clone();
+        let shown = handoff.apply(&steps, &Action::Replay, false).unwrap();
+        assert_eq!(handoff.phase, Phase::Complete);
+        assert_eq!(handoff.feedback.unwrap().moves, ["c2c3", "g8f6"]);
+        assert_eq!(shown.assessment, None);
+        assert!(shown.covered.is_empty());
         let corrected = state
             .apply(
                 &steps,
@@ -294,7 +321,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(corrected.assessment, None);
-        assert_eq!(state.phase, Phase::Accepted);
+        assert!(corrected.covered.is_empty());
+        assert_eq!(state.phase, Phase::Complete);
+
+        // The same outgoing position may be retained from the old behavior.
+        state.phase = Phase::Accepted;
+        let advanced = state.apply(&steps, &Action::Advance, false).unwrap();
+        assert_eq!(state.phase, Phase::Complete);
+        assert_eq!(state.index, 0);
+        assert_eq!(advanced.assessment, None);
+
+        let mut state = State::new(&steps[0], true);
+        let answered = state
+            .apply(
+                &steps,
+                &Action::Play {
+                    movement: "c2c3".into(),
+                    repertoire_retry: false,
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(answered.assessment, Some(true));
         state.apply(&steps, &Action::Advance, false).unwrap();
         assert_eq!(state.role, Some(Role::Teach));
         let taught = state
