@@ -232,8 +232,11 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn remove_opening_retry_fixture(db: &Connection) -> Result<()> {
+        // These fixtures rewind before schema 100, so later cache state must
+        // also be absent when they rehearse the original migration path.
         db.execute_batch(
-            "DROP VIEW current_opening_route_pause;
+            "DROP TABLE IF EXISTS stockfish_cache;
+             DROP VIEW current_opening_route_pause;
              DROP VIEW active_opening_route_identity;
              DROP TRIGGER opening_catalog_line_epoch_insert;
              DROP TABLE opening_catalog_line_epoch;
