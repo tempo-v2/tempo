@@ -253,11 +253,15 @@ impl Stockfish {
         if Instant::now() >= deadline {
             return Err(Error::Timeout);
         }
+        use tempo_activity_wire::{timing, Operation, Outcome};
         let slot = self
             .slot
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Error::Busy)?;
+            .map_err(|_| {
+                timing(Operation::StockfishAdmission, Outcome::Busy, Duration::ZERO);
+                Error::Busy
+            })?;
         let executable = self.executable.clone();
         let (mut reply, mut result) = oneshot::channel();
         let (stop, mut cancelled) = oneshot::channel();
@@ -265,6 +269,7 @@ impl Stockfish {
         thread::Builder::new()
             .name("tempo-stockfish".to_owned())
             .spawn(move || {
+                let activity = tempo_activity_wire::PhysicalWork::start(Operation::Stockfish);
                 let analysis = runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
@@ -278,6 +283,12 @@ impl Stockfish {
                         }))
                     });
                 drop(slot);
+                let outcome = match &analysis {
+                    Ok(_) => Outcome::Ok,
+                    Err(Error::Timeout) => Outcome::Timeout,
+                    Err(_) => Outcome::Failed,
+                };
+                activity.finish(outcome);
                 let _ = reply.send(analysis);
             })
             .map_err(|_| Error::EngineUnavailable)?;

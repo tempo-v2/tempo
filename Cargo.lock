@@ -1893,8 +1893,18 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tempo-activity-wire",
  "tokio",
  "tower-http",
+]
+
+[[package]]
+name = "tempo-activity-wire"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1906,6 +1916,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shakmaty",
+ "tempo-activity-wire",
  "tokio",
 ]
 

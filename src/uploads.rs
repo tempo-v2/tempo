@@ -171,6 +171,7 @@ impl Staging {
                 let _runtime = runtime.enter();
                 while !*shutdown.borrow() {
                     let active = leases.clone();
+                    let started = Instant::now();
                     let result = writer.recovery_until(
                         Instant::now() + Duration::from_millis(250),
                         &shutdown,
@@ -189,6 +190,10 @@ impl Staging {
                             )
                         },
                     );
+                    if !matches!(result, Ok(false)) {
+                        use tempo_activity_wire::{timing, Operation, Outcome};
+                        timing(Operation::PayloadReclaim, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+                    }
                     let (wait, idle) = match result {
                         Ok(true) => {
                             signals.progress.notify_one();

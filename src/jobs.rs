@@ -1,3 +1,4 @@
+mod activity_progress;
 use crate::{
     game_feedback, game_pipeline,
     games::{ARCHIVE_RESUME_PAGE, ArchiveGame},
@@ -94,6 +95,7 @@ pub fn worker(
     ready: tokio::sync::watch::Sender<bool>,
 ) -> Result<()> {
     let db = JobReads::open(path)?;
+    let progress = (!cfg!(test)).then(|| activity_progress::Observer::start(path));
     let sleep = |delay| {
         let mut stop = shutdown.clone();
         tokio::runtime::Handle::current().block_on(async {
@@ -223,6 +225,7 @@ pub fn worker(
         ) {
             Ok(Some(job)) => {
                 let deadline = Instant::now() + GAME_TURN;
+                let started = Instant::now();
                 let result = db.within_turn(deadline, || {
                     run(
                         &db,
@@ -234,6 +237,19 @@ pub fn worker(
                         &mut mate_maintenance,
                     )
                 });
+                use tempo_activity_wire::{timing, Operation, Outcome};
+                timing(Operation::GamesTurn, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+                if let Some(progress) = &progress
+                    && let Some((detector, whole_archive)) = job_store::scan_detector(&job.operation)
+                    && !matches!(job.operation.as_str(), "collection_mate_live" | "collection_material_live" | "mate_backfill")
+                {
+                    progress.offered(activity_progress::Address {
+                        id: job.id,
+                        operation: activity_progress::operation(detector),
+                        whole_archive,
+                        collection: job_store::collection_op(&job.operation),
+                    });
+                }
                 let archive_maintenance = job.archive_maintenance;
                 if archive_maintenance {
                     next_archive_turn = Instant::now() + ARCHIVE_TURN_INTERVAL;
@@ -473,23 +489,30 @@ fn detector_turn(
         .map(serde_json::to_string)
         .transpose()?;
     if detector == Detector::Repertoire {
-        if paced_writer {
+        let started = Instant::now();
+        let result = if paced_writer {
             writer.archive_write(deadline, move |tx| {
                 game_pipeline::feed_feedback_in(tx, id, &game, next_cursor.as_deref())
-            })?;
+            })
         } else {
             writer.background_until(deadline, move |db| {
                 game_pipeline::feed_feedback(db, id, &game, next_cursor.as_deref())
-            })?;
-        }
-        return Ok(true);
+            })
+        };
+        use tempo_activity_wire::{timing, Operation, Outcome};
+        timing(Operation::OpeningScan, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+        return result.map(|_| true);
     }
     let produce = || {
-        if job_store::collection_op(&job.operation) {
+        let started = Instant::now();
+        let result = if job_store::collection_op(&job.operation) {
             db.collection_tactic_plan(&game, detector, version, deadline)
         } else {
             db.tactic_plan(&game, detector, version, deadline)
-        }
+        };
+        use tempo_activity_wire::{timing, Outcome};
+        timing(activity_progress::operation(detector), if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+        result
     };
     let file = if paced_writer {
         staging.paced_output_until(writer, id, Kind::Detector, &game, deadline, produce)?
@@ -2032,6 +2055,7 @@ mod tests {
         recovery.apply(&tx, resumed.id)?;
         tx.commit()?;
         // Recreate the earlier schema-94 candidate that had staged the job.
+        Database::remove_opening_retry_fixture(&db)?;
         Database::remove_game_puzzle_fixture(&db)?;
         db.execute_batch(
             "ALTER TABLE simple_game_tactic_work DROP COLUMN exchange_variations;

@@ -578,6 +578,7 @@ pub(crate) fn start(
                         1000,
                         Some(move || *budget.borrow() || Instant::now() >= deadline),
                     );
+                    let started = Instant::now();
                     let result = turn(
                         &db,
                         &writer,
@@ -588,6 +589,8 @@ pub(crate) fn start(
                         deadline,
                     );
                     db.progress_handler(0, None::<fn() -> bool>);
+                    use tempo_activity_wire::{timing, Operation, Outcome};
+                    timing(Operation::OpeningPatterns, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
                     match result {
                         Ok(more) => pending |= more,
                         Err(error) if !*shutdown.borrow() => {

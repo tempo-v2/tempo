@@ -1,3 +1,4 @@
+mod activity;
 mod application;
 mod book_miss;
 mod capture_publication;
@@ -966,10 +967,15 @@ async fn capture_context(State(api): State<application::CaptureContext>) -> View
 
 async fn application_context(
     State(api): State<application::ApplicationContext>,
+    activity: Option<axum::Extension<activity::View>>,
 ) -> impl IntoResponse {
+    let context = api.application_context().await;
+    if let (Ok(context), Some(axum::Extension(activity))) = (&context, activity) {
+        activity.observe_dataset(&context.dataset);
+    }
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
-        api.application_context().await.into_response(),
+        context.map(|context| crate::json_view::json_view(context.json)).into_response(),
     )
 }
 
@@ -1920,6 +1926,11 @@ async fn serve_on(
             None
         }
     };
+    let activity = if cfg!(test) {
+        None
+    } else {
+        activity::Collector::start(&db)
+    };
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let (writer, writer_thread) =
         writer::Writer::start_joinable(connection, Some(database_lock), shutdown.subscribe())?;
@@ -2020,6 +2031,10 @@ async fn serve_on(
     let desktop_routes = router(&path, port, runtime.clone()).layer(
         middleware::from_fn_with_state(shutdown.subscribe(), bound_shutdown_body),
     );
+    let desktop_routes = match &activity {
+        Some(activity) => desktop_routes.layer(axum::Extension(activity.view.clone())),
+        None => desktop_routes,
+    };
     let desktop = axum::serve(listener, desktop_routes)
         .with_graceful_shutdown(wait_for_shutdown(desktop_stop));
     println!("Tempo at http://127.0.0.1:{port}");
@@ -2040,18 +2055,19 @@ async fn serve_on(
             result
         },
         async {
-            if let Some((listener, access)) = private
-                && let Err(error) = axum::serve(
-                    listener,
-                    private_router(&path, access, runtime.clone()).layer(middleware::from_fn_with_state(
-                        private_stop.clone(),
-                        bound_shutdown_body,
-                    )),
-                )
-                .with_graceful_shutdown(wait_for_shutdown(private_stop))
-                .await
-            {
-                eprintln!("Lean private web listener stopped: {error}");
+            if let Some((listener, access)) = private {
+                let routes = private_router(&path, access, runtime.clone()).layer(middleware::from_fn_with_state(
+                    private_stop.clone(), bound_shutdown_body,
+                ));
+                let routes = match &activity {
+                    Some(activity) => routes.layer(axum::Extension(activity.view.clone())),
+                    None => routes,
+                };
+                if let Err(error) = axum::serve(listener, routes)
+                    .with_graceful_shutdown(wait_for_shutdown(private_stop)).await
+                {
+                    eprintln!("Lean private web listener stopped: {error}");
+                }
             }
         },
         async {
@@ -2245,6 +2261,7 @@ fn router(path: &Path, port: u16, app: App) -> Router {
         )
         .route_service("/", ServeFile::new(path.join("index.html")))
         .nest_service("/assets", ServeDir::new(path.join("assets")))
+        .layer(middleware::from_fn(observe_browser_request))
         .layer(middleware::from_fn_with_state(port, loopback))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(app)
@@ -2254,9 +2271,30 @@ fn private_router(path: &Path, access: private_web::Access, app: App) -> Router 
     browser_routes(&app)
         .route_service("/", ServeFile::new(path.join("private.html")))
         .nest_service("/assets", ServeDir::new(path.join("assets")))
+        .layer(middleware::from_fn(observe_browser_request))
         .layer(middleware::from_fn_with_state(access, private_web::admit))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(app)
+}
+
+async fn observe_browser_request(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use tempo_activity_wire::{timing, Operation, Outcome};
+    let operation = match request.uri().path().strip_prefix("/api/").and_then(|path| path.split('/').next()) {
+        None | Some("activity") => None,
+        Some("study" | "next" | "answer") => Some(Operation::StudyApi),
+        Some("games") => Some(Operation::GamesApi),
+        Some("tactics") => Some(Operation::TacticsApi),
+        Some("openings") => Some(Operation::OpeningsApi),
+        Some("drill") => Some(Operation::DrillApi),
+        Some("settings") => Some(Operation::SettingsApi),
+        Some(_) => Some(Operation::Http),
+    };
+    let started = Instant::now();
+    let response = next.run(request).await;
+    if let Some(operation) = operation {
+        timing(operation, if response.status().is_success() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+    }
+    response
 }
 
 fn browser_routes(app: &App) -> Router<App> {
@@ -2283,6 +2321,7 @@ fn browser_routes(app: &App) -> Router<App> {
         )
         .route("/api/tactics", get(tactics))
         .route("/api/context", get(application_context))
+        .route("/api/activity", get(activity::read))
         .route("/api/tactics/capture-context", get(capture_context))
         .route(
             "/api/tactics/capture-receipts/{request}",

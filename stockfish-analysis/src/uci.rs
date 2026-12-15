@@ -27,6 +27,7 @@ pub(super) async fn analyze<const N: usize>(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| Error::EngineUnavailable)?;
+    let _observed_child = tempo_activity_wire::observe_child(tempo_activity_wire::Operation::Stockfish, child.id());
     let result = tokio::select! {
         biased;
         () = cancel => Err(Error::Cancelled),

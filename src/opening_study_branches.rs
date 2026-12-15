@@ -331,8 +331,11 @@ pub(crate) fn start(
                     1000,
                     Some(move || *cancel.borrow() || Instant::now() >= deadline),
                 );
-                if let Err(error) = refresh(&mut db, &writer, &shutdown, deadline)
-                    && !*shutdown.borrow()
+                let started = Instant::now();
+                let result = refresh(&mut db, &writer, &shutdown, deadline);
+                use tempo_activity_wire::{timing, Operation, Outcome};
+                timing(Operation::OpeningPreparation, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+                if let Err(error) = result && !*shutdown.borrow()
                 {
                     eprintln!("Opening branch preparation: {error:#}");
                 }

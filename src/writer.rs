@@ -9,6 +9,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tempo_activity_wire::{Event, Operation, Outcome, Timing, emit, millis};
 use tokio::sync::{oneshot, watch};
 
 const WAITING: usize = 8;
@@ -64,7 +65,15 @@ pub(crate) fn bounded_transaction<T>(
         };
         match outcome {
             Ok(outcome) => {
-                tx.commit()?;
+                let started = Instant::now();
+                let committed = tx.commit();
+                observe_sqlite_outcome(
+                    Operation::DatabaseCommit,
+                    started.elapsed(),
+                    committed.is_ok(),
+                    committed.as_ref().err().and_then(rusqlite::Error::sqlite_error),
+                );
+                committed?;
                 Ok(outcome)
             }
             Err(error) => {
@@ -77,6 +86,30 @@ pub(crate) fn bounded_transaction<T>(
     })();
     db.busy_timeout(Duration::from_millis(wait))?;
     result
+}
+
+fn observe_sqlite_outcome(
+    operation: Operation,
+    elapsed: Duration,
+    succeeded: bool,
+    sqlite_error: Option<&rusqlite::ffi::Error>,
+) {
+    let outcome = match sqlite_error.map(|error| error.code) {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => Outcome::Busy,
+        _ if succeeded => Outcome::Ok,
+        _ => Outcome::Failed,
+    };
+    emit(Event::Timing(Timing {
+        operation,
+        outcome,
+        wait_ms: 0,
+        run_ms: millis(elapsed),
+        dispatch_ms: 0,
+        open_ms: 0,
+        encode_ms: 0,
+        steps: 0,
+        sqlite_code: sqlite_error.map_or(0, |error| error.extended_code),
+    }));
 }
 
 type Apply =
@@ -99,6 +132,17 @@ fn deliver<T>(
     } else {
         None
     };
+    let sqlite_error = outcome.as_ref().err().and_then(|error| {
+        error.chain().find_map(|cause| {
+            cause.downcast_ref::<rusqlite::Error>().and_then(rusqlite::Error::sqlite_error)
+        })
+    });
+    observe_sqlite_outcome(
+        Operation::DatabaseWriteOutcome,
+        Duration::ZERO,
+        outcome.is_ok(),
+        sqlite_error,
+    );
     let _ = send.send(outcome);
     failure
 }
@@ -353,7 +397,15 @@ impl Writer {
                             )
                             .is_ok();
                     drop(shutdown);
+                    let started = Instant::now();
+                    let wait_ms = tempo_activity_wire::millis(started.saturating_duration_since(proposal.enqueued));
                     let failure = (proposal.apply)(&mut db, claimed, &stopping);
+                    emit(Event::Timing(Timing {
+                        operation: Operation::DatabaseWrite,
+                        outcome: if !claimed { Outcome::Timeout } else { Outcome::Handled },
+                        wait_ms, run_ms: millis(started.elapsed()), dispatch_ms: 0, open_ms: 0,
+                        encode_ms: 0, steps: 0, sqlite_code: 0,
+                    }));
                     if !observing_preparation && let Some(&matches) = wake.matches.get() {
                         let touched = preparation_write.clone();
                         db.update_hook(Some(move |action, schema: &str, table: &str, _| {

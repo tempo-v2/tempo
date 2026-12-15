@@ -539,6 +539,7 @@ fn worker(
             deadline: Instant::now() + TURN_LIMIT,
             shutdown: &shutdown,
         };
+        let started = Instant::now();
         let result = (|| {
             if read.is_none() {
                 let connection = db::Database::read_with_busy_timeout(&path, Duration::ZERO)?;
@@ -550,6 +551,11 @@ fn worker(
             }
             turn.read(read.as_ref().expect("opened book reader"), &mut book, work)
         })();
+        use tempo_activity_wire::{timing, Operation, Outcome};
+        let operation = if name == "tempo-book-cues" { Operation::BookCueRefresh } else { Operation::BookRecovery };
+        if !matches!(result, Ok(false)) {
+            timing(operation, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+        }
         let delay = match result {
             Ok(true) => continue,
             Ok(false) => IDLE_WAIT,
