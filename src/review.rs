@@ -3825,6 +3825,20 @@ mod tests {
             None,
         )?;
         let now = Utc::now().timestamp();
+        let fen = chess::fen(&chess::position("")?);
+        let mut intervening = std::collections::BTreeMap::from([
+            ("other-a", "d2d4"),
+            ("other-b", "c2c4"),
+            ("other-c", "g1f3"),
+        ]);
+        // Seed ordinary due work before the day's schedule basis is frozen.
+        for (card, movement) in &intervening {
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES(?1,'tactic',?1,'white',?2,?1,json_array(?3))",
+                (card, &fen, movement),
+            )?;
+        }
         db.execute(
             "INSERT INTO learning SELECT id,5,3,?1,?2 FROM cards",
             (now - 86400, now - 1),
@@ -3845,8 +3859,34 @@ mod tests {
             now,
         )?;
         command(&mut db, &complete, json!({"kind":"leave"}), now)?;
+        let mut next = Next {
+            after: None,
+            dataset: None,
+        };
+        for _ in 0..intervening.len() {
+            daily_store::order::prepare_test(&mut db, now)?;
+            let tactic = next_at(&mut db, next, now)?.expect("intervening due card");
+            assert_eq!(tactic.kind, "tactic", "the missed route must still be withheld");
+            let card = study_store::test_attempt_card(&db, tactic.attempt)?;
+            let movement = intervening.remove(card.as_str()).expect("a distinct other card");
+            let accepted = answer(
+                &mut db,
+                AnswerIntentV1 {
+                    attempt: tactic.attempt,
+                    dataset: tactic.dataset.clone(),
+                    action: AnswerAction::Play(movement.into()),
+                },
+            )?;
+            assert_eq!(serde_json::to_value(accepted)?["rating"], "Good");
+            next = Next {
+                after: Some(tactic.attempt),
+                dataset: Some(tactic.dataset),
+            };
+        }
         daily_store::order::prepare_test(&mut db, now)?;
-        let retry = open(&mut db, now)?;
+        let retry = serde_json::to_value(
+            next_at(&mut db, next, now)?.expect("opening retry after three completions"),
+        )?;
         let success = command(
             &mut db,
             &retry,
