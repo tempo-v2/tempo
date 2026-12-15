@@ -764,6 +764,7 @@ pub(super) struct OpeningRetryScan {
     day: String,
     scope: Option<(String, String, Option<String>)>,
     after: (i64, i64),
+    revisit: bool,
 }
 
 async fn add_opening_retry_offers(
@@ -786,10 +787,10 @@ async fn add_opening_retry_offers(
     let limit = (Instant::now() + OPENING_REFILL_BUDGET)
         .min(deadline.checked_sub(ORDER_FINISH_BUDGET).unwrap_or(deadline));
     let scope = focus.map(|(r,c,l)| (r.to_owned(), c.to_owned(), l.map(str::to_owned)));
-    let start = quantum.opening_retry_scan.borrow().as_ref()
+    let beginning = (i64::MIN, i64::MIN);
+    let (mut cursor, revisit) = quantum.opening_retry_scan.borrow().as_ref()
         .filter(|scan| scan.revision == revision && scan.day == day.key && scan.scope == scope)
-        .map_or((i64::MIN, i64::MIN), |scan| scan.after);
-    let mut cursor = start;
+        .map_or((beginning, false), |scan| (scan.after, scan.revisit));
     let mut at_end = false;
     quantum.limit_sql(db, limit, stop);
     let capture = async {
@@ -801,6 +802,7 @@ async fn add_opening_retry_offers(
                     return Ok(());
                 };
                 *remaining = left;
+                cursor = (candidate.after, candidate.assessment);
                 offers.push(Pending {
                     entry: Entry {
                         card: candidate.card,
@@ -839,9 +841,11 @@ async fn add_opening_retry_offers(
     if let Err(error) = capture && !super::interrupted(&error) {
         return Err(error);
     }
-    let scanning = offers.is_empty() && !at_end && recent.len() >= 3;
+    let scanning = (!at_end || revisit) && recent.len() >= 3;
     quantum.opening_retry_scan.replace(scanning.then(|| OpeningRetryScan {
-        revision, day: day.key.clone(), scope, after: cursor,
+        revision, day: day.key.clone(), scope,
+        after: if at_end { beginning } else { cursor },
+        revisit: !at_end && revisit,
     }));
     // Immediate tactics retain priority; a ready checkpoint precedes the
     // remaining normal mix so prepared suffixes can only follow its gate.
@@ -1078,6 +1082,9 @@ impl Input {
                 unavailable if retry => {
                     if !matches!(unavailable, Some(Ok(None))) {
                         self.retry_scan_pending = true;
+                        if let Some(scan) = quantum.opening_retry_scan.borrow_mut().as_mut() {
+                            scan.revisit = true;
+                        }
                     }
                 }
                 Some(Err(error)) if error.is::<opening_pass::WaitingForOpeningRetry>() => {
@@ -1115,6 +1122,12 @@ impl Input {
                 witnesses.clear();
                 self.transient_witness_failure = true;
             }
+        }
+        if witnesses.values().any(opening_pass::Witness::retry_anchor) {
+            // Keep this proven offer published until it is consumed. Only a
+            // window without a witness may advance past its SQL candidates.
+            quantum.opening_retry_scan.replace(None);
+            self.retry_scan_pending = false;
         }
         for lane in [&mut self.review[0], &mut self.intro[0]] {
             lane.retain(|entry| {
@@ -2211,6 +2224,67 @@ mod tests {
         assert_eq!(repeat(&db)?, old_repeat);
         assert_eq!(db.query_row("SELECT count(*) FROM attempts WHERE result IS NOT NULL", [], |r| r.get::<_,i64>(0))?, 1);
         assert_eq!(db.query_row("SELECT count(*) FROM opening_route_miss", [], |r| r.get::<_,i64>(0))?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_scan_does_not_restart_at_rejected_exact_witnesses() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = Database::init(&files.path().join("checkpoint-pages.sqlite3"))?;
+        let now = Utc::now().timestamp();
+        prepare_two_due_opening_moves(&mut db, now)?;
+        let (line, raw): (String, String) = db.query_row(
+            "SELECT id,route FROM active_opening_routes", [], |row| Ok((row.get(0)?,row.get(1)?)),
+        )?;
+        let (card, version, epoch): (String, String, i64) = db.query_row(
+            "SELECT c.id,c.answer_version,r.epoch FROM cards c
+             JOIN current_opening_catalog_reply r ON r.card=c.id WHERE c.answers=json_array('e2e4')",
+            [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        )?;
+        for index in 0..WINDOW {
+            let obsolete = format!("obsolete-retry-{index}");
+            db.execute(
+                "INSERT INTO openings(id,repertoire_id,name,color,route,canonical_route,start_at,archived)
+                 SELECT ?1,repertoire_id,name,color,route,canonical_route,start_at,0 FROM openings WHERE id=?2",
+                (&obsolete,&line),
+            )?;
+            db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
+            db.execute(
+                "INSERT INTO opening_route_miss VALUES(?1,'superseded',0,?2,?3,?4,?5,0)",
+                (&obsolete,&card,&version,epoch,db.last_insert_rowid()),
+            )?;
+        }
+        db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
+        let accepted = db.last_insert_rowid();
+        crate::opening_retry::record(
+            &db, &crate::opening_retry::Address { line, version: crate::chess::id(&[&raw]), ply: 0 },
+            &card, &version, epoch, accepted, None, 0,
+        )?;
+        for other in ["completed-a", "completed-b", "completed-c"] {
+            crate::opening_retry::completed(&db, other)?;
+        }
+        let key = day_at(now)?;
+        let quantum = super::super::Quantum::default();
+        let mut found = false;
+        for page in 0..8 {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut input = daily_plan::complete_inline(capture_resumable(
+                &db, &key, None, deadline, None, &quantum,
+            ))?.context("prepared snapshot")?;
+            let (order, complete, _) = daily_plan::complete_inline(input.build_ready(
+                &db, deadline, None, &quantum,
+            ));
+            found = order.iter().any(|entry| entry.opening_retry == Some(accepted));
+            if page == 0 {
+                assert!(!found, "one turn cannot inspect an unbounded number of retries");
+                assert!(!complete && input.retry_scan_pending,
+                    "a rejected candidate window cannot certify an empty queue");
+            }
+            if found {
+                break;
+            }
+        }
+        assert!(found, "the first valid retry follows an entire page of rejected exact witnesses");
         Ok(())
     }
 

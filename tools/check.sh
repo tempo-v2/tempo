@@ -131,6 +131,7 @@ case "${1:-develop}" in
     check_boundary daily_store::opening_pass::tests::retry_on_an_authored_prelude_requires_a_current_exact_prefix
     check_boundary daily_store::order::tests::missed_opening_waits_for_three_distinct_accepted_cards_and_resumes_in_order
     check_boundary daily_store::order::tests::predecessor_accepted_miss_handoff_preserves_its_saved_repeat
+    check_boundary daily_store::order::tests::retry_scan_does_not_restart_at_rejected_exact_witnesses
     check_boundary daily_store::order::tests::expired_group_encoding_leaves_the_ordinary_inventory
     check_boundary daily_store::order::tests::expired_refill_copy_discards_the_optional_prefix
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_single_opening

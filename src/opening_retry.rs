@@ -137,6 +137,7 @@ pub(crate) struct Candidate {
     pub availability: i64,
     pub schedule: i64,
     pub assessment: i64,
+    pub after: i64,
 }
 
 pub(crate) fn candidate_page(
@@ -189,6 +190,7 @@ pub(crate) fn candidate_page(
                 availability: row.get(1)?,
                 schedule: row.get(2)?,
                 assessment: cursor.1,
+                after: cursor.0,
             });
         }
     }
