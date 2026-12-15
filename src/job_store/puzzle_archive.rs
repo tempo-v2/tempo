@@ -104,13 +104,13 @@ pub(crate) fn advance_puzzle_intake(tx: &Transaction<'_>) -> Result<QueueAdmissi
                     [job], |row| row.get(0),
                 ).optional()?;
                 if let Some(prior) = prior.filter(|prior| *prior < through) {
-                    tx.execute(
+                    let reopened = tx.execute(
                         "UPDATE jobs SET status='queued',deferred_intake='detector',cursor=?2,
                             ready_order=(SELECT last_order+1 FROM job_ready_clock WHERE singleton=1)
-                         WHERE id=?1",
+                         WHERE id=?1 AND status='done'",
                         params![job, checkpoint(prior, through)],
                     )?;
-                    admissions.scan_jobs += 1;
+                    admissions.scan_jobs += reopened as u64;
                 }
             }
         } else {
@@ -250,18 +250,21 @@ pub(crate) fn puzzle_archive_control(
         "UPDATE game_puzzle_archive SET paused=?1,revision=revision+1,last_recent_retry=?2 WHERE singleton=1",
         params![next_paused, input.retry_recent],
     )?;
+    let mut admissions = QueueAdmissions::default();
     if input.retry_recent || !next_paused {
         for job in [mate, material].into_iter().flatten() {
-            let detector: Option<String> = tx.query_row(
+            let retried = tx.query_row(
                 "UPDATE jobs SET status='queued',error=NULL WHERE id=?1 AND status='failed' RETURNING tactic_detector",
-                [job], |row| row.get(0),
-            ).optional()?.flatten();
-            if let Some(detector) = detector {
-                readmit_released_detector(&tx, job, Some(&detector))?;
+                [job], |row| row.get::<_, Option<String>>(0),
+            ).optional()?;
+            if let Some(detector) = retried {
+                readmit_released_detector(&tx, job, detector.as_deref())?;
+                admissions.scan_jobs += 1;
             }
         }
     }
     tx.commit()?;
+    admissions.emit();
     Ok(PuzzleArchiveReceipt {
         revision: revision + 1,
         paused: next_paused,

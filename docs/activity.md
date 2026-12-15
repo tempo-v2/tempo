@@ -52,6 +52,10 @@ qualification searches have separate units. Retained collection fallback
 reports a finding when its saved record queues work, before interpreting roots.
 These counts are never added to the
 engine admission count because one item can move through several queues.
+A completed scan lane that receives a new game or extends its archive cursor
+reports another scan-job admission. An explicit retry reports only the
+failed scan lanes actually readmitted. Ordinary yields and recovery resume
+accepted work and carry no new admission.
 The Games writer returns a claimed transaction's result before a caller can
 retry or retire the turn, so the runner can report successful commits without
 reading the queue again. Socket submissions report after the savepoint and

@@ -1288,7 +1288,7 @@ mod tests {
             writer.foreground(write).await?;
             assert_eq!(count(&lock_connection)?, 1);
 
-            let scan_jobs = writer.foreground(|db| {
+            let (scan_jobs, scan_games) = writer.foreground(|db| {
                 let start = || crate::job_store::NewJob::Command(crate::job_store::StartJob {
                     provider: "archive".into(),
                     operation: "scan".into(),
@@ -1309,7 +1309,61 @@ mod tests {
                     "SELECT count(*) FROM jobs WHERE parent_id=?1", [job], |row| row.get(0),
                 )?;
                 assert!(children > 1);
-                Ok(children + 1)
+
+                let feeder = crate::job_store::next(db, None, true)?.expect("archive feeder");
+                assert_eq!(feeder.operation, "compare_all");
+                crate::job_store::complete(db, feeder.id, "archive", "", None)?;
+                let detector = crate::job_store::next(db, None, true)?.expect("archive detector");
+                assert!(detector.operation != "compare_all");
+                let tx = db.transaction()?;
+                crate::job_store::fail_turn(&tx, &crate::job_store::FailedTurn {
+                    job_id: detector.id,
+                    message: "detector interrupted".into(),
+                })?;
+                tx.commit()?;
+                crate::job_store::retry(db, job)?;
+                assert!(crate::job_store::retry(db, job).is_err());
+
+                db.execute(
+                    "INSERT INTO jobs(provider,username,operation,status) VALUES ('pgn','Learner','upload','running')",
+                    [],
+                )?;
+                let upload = db.last_insert_rowid();
+                let game = |moves| {
+                    let text = format!(
+                        "[White \"Learner\"]\n[Black \"Other\"]\n[Result \"1-0\"]\n\n1. {moves} 1-0"
+                    );
+                    crate::games::archive_game(crate::chess::parse_pgn(&text, false, 1)?.remove(0)?, "Learner")
+                };
+                let first = game("e4 e5")?;
+                let second = game("d4 d5")?;
+                crate::game_pipeline::archive_upload(db, &first, upload, 41)?;
+                let (lane, lanes): (i64, u64) = db.query_row(
+                    "SELECT min(id),count(*) FROM jobs WHERE parent_id=?1",
+                    [upload],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert!(lanes > 1);
+                let tx = db.transaction()?;
+                crate::job_store::complete_scan_game(&tx, lane, &first.game.id, false)?;
+                crate::job_store::complete_in(&tx, lane, "archive", "", None)?;
+                tx.commit()?;
+
+                db.execute("UPDATE jobs SET status='running' WHERE id=?1", [upload])?;
+                crate::game_pipeline::archive_upload(db, &second, upload, 85)?;
+                let reopened: bool = db.query_row(
+                    "SELECT status='queued' AND EXISTS(
+                         SELECT 1 FROM job_games WHERE job_id=jobs.id AND game_id=?2 AND scanned=0
+                     ) FROM jobs WHERE id=?1",
+                    rusqlite::params![lane, second.game.id],
+                    |row| row.get(0),
+                )?;
+                assert!(reopened);
+                db.execute("UPDATE jobs SET status='running' WHERE id=?1", [upload])?;
+                crate::game_pipeline::archive_upload(db, &second, upload, 85)?;
+
+                // Archive expansion and retry, then fresh import lanes and one reopened lane.
+                Ok((children + 2 + lanes + 1, 2 * lanes))
             }).await?;
 
             let seen = tokio::time::timeout(Duration::from_secs(12), async {
@@ -1328,9 +1382,11 @@ mod tests {
                                 && item["last_sqlite_code"] == sqlite.extended_code
                         })
                     });
-                    let reported_scan_jobs = body["history"].as_array().into_iter().flatten()
-                        .filter_map(|minute| minute["enqueued"]["scan_job_admission"].as_u64())
+                    let enqueued = |operation: &str| body["history"].as_array().into_iter().flatten()
+                        .filter_map(|minute| minute["enqueued"][operation].as_u64())
                         .sum::<u64>();
+                    let reported_scan_jobs = enqueued("scan_job_admission");
+                    let reported_scan_games = enqueued("scan_game_admission");
                     if writer_busy
                         && body["stockfish_backlog"]["searches"] == 31
                         && let Some(item) = body["progress"].as_array().and_then(|items| {
@@ -1339,8 +1395,9 @@ mod tests {
                             })
                         })
                     {
-                        if reported_scan_jobs > 0 {
+                        if reported_scan_jobs > 0 && reported_scan_games > 0 {
                             assert_eq!(reported_scan_jobs, scan_jobs);
+                            assert_eq!(reported_scan_games, scan_games);
                             return Ok::<_, anyhow::Error>(item.clone());
                         }
                     }

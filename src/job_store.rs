@@ -673,7 +673,8 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
         .query_map([id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(lanes);
-    if !resumed.is_empty() {
+    let scan_jobs = if !resumed.is_empty() {
+        let scan_jobs = resumed.len() as u64;
         for (lane, detector) in resumed {
             readmit_released_detector(&tx, lane, detector.as_deref())?;
         }
@@ -681,19 +682,23 @@ pub fn retry(db: &mut Connection, id: i64) -> Result<()> {
             "UPDATE jobs SET status='running',error=NULL WHERE id=?1",
             [id],
         )?;
+        scan_jobs
     } else {
-        let Some(detector) = tx.query_row(
+        let Some((detector, archive, operation)) = tx.query_row(
                 "UPDATE jobs SET status='queued',error=NULL WHERE id=?1 AND status='failed' AND deferred_intake IS NULL
-                 AND archive_scan_child=0 AND operation<>'compare_game' RETURNING tactic_detector",
+                 AND archive_scan_child=0 AND operation<>'compare_game'
+                 RETURNING tactic_detector,provider='archive',operation",
                 [id],
-                |row| row.get::<_, Option<String>>(0),
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?, row.get::<_, String>(2)?)),
             ).optional()? else {
                 bail!("the job is not waiting for retry");
             };
         readmit_released_detector(&tx, id, detector.as_deref())?;
         retry_feedback_feeder(&tx, id)?;
-    }
+        u64::from(archive && (operation == "scan" || scan_detector(&operation).is_some()))
+    };
     tx.commit()?;
+    QueueAdmissions { scan_jobs, ..Default::default() }.emit();
     Ok(())
 }
 
@@ -1200,12 +1205,13 @@ fn enqueue(db: &Connection, parent: i64, detector: Detector, game: &str, admissi
     {
         admissions.scan_games += 1;
         // An unfinished parent can resume after its earlier child batch completed.
-        db.execute(
+        let reopened = db.execute(
             "UPDATE jobs SET status='queued',deferred_intake=?2 WHERE id=?1 AND status='done'",
             params![job, scan_detector(operation).map(|(detector, _)| {
                 if detector == Detector::Repertoire { "feeder" } else { "detector" }
             })],
         )?;
+        admissions.scan_jobs += reopened as u64;
     }
     Ok(())
 }
