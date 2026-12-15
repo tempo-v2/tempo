@@ -328,7 +328,7 @@ fn opening_assessment(
         save_rating(db, &assessment.card, assessment.rating, now, None)?;
         opening_retry::record(
             db, route, &assessment.card, &assessment.version, assessment.epoch,
-            assessment.attempt, assessment.checkpoint,
+            assessment.attempt, assessment.checkpoint, opening_retry::completion_basis(db)?,
         )?;
         queue_store::invalidate_opening_retry_order(db)?;
         RepeatDisposition::Deferred

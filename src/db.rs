@@ -232,8 +232,7 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn remove_opening_retry_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(
-            "DROP TRIGGER withdraw_opening_route_miss;
-             DROP TABLE retained_opening_first_ply;
+            "DROP TABLE retained_opening_first_ply;
              ALTER TABLE queue_issued DROP COLUMN opening_retry;
              DROP TABLE study_recent_completion;
              DROP TABLE study_completion_clock;

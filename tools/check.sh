@@ -128,6 +128,9 @@ case "${1:-develop}" in
     check_boundary review::prepared_opening_tests::tampered_prepared_board_recovers_before_opening_issuance
     check_boundary daily_store::opening_pass::tests::ready_group_keeps_late_anchor_on_shortest_prefix
     check_boundary daily_store::opening_pass::tests::alternate_routes_stop_after_first_unadmitted_probe
+    check_boundary daily_store::opening_pass::tests::retry_on_an_authored_prelude_requires_a_current_exact_prefix
+    check_boundary daily_store::order::tests::missed_opening_waits_for_three_distinct_accepted_cards_and_resumes_in_order
+    check_boundary daily_store::order::tests::predecessor_accepted_miss_handoff_preserves_its_saved_repeat
     check_boundary daily_store::order::tests::expired_group_encoding_leaves_the_ordinary_inventory
     check_boundary daily_store::order::tests::expired_refill_copy_discards_the_optional_prefix
     check_boundary review::tests::next_recovers_from_stale_game_and_failed_single_opening

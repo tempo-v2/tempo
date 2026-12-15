@@ -3847,6 +3847,13 @@ mod tests {
             "revision":view["opening"]["revision"],
             "action":action
         }));
+        // The rollover scenario carries an already accepted predecessor
+        // repeat, which was a card-level obligation with no route checkpoint.
+        db.execute(
+            "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply')
+             WHERE id=(SELECT run FROM opening_session_current)",
+            [],
+        )?;
         let again = review::opening_command_at(&mut db, command(&issued, json!({"kind":"reveal"}))?, previous)?;
         assert_eq!(again["view"]["opening"]["feedback"]["rating"], "Again");
         review::opening_command_at(&mut db, command(&again["view"], json!({"kind":"leave"}))?, previous)?;

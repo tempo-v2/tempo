@@ -51,6 +51,14 @@ pub(crate) fn for_route(db: &Connection, line: &str, version: &str) -> Result<Op
     ).optional().map_err(Into::into)
 }
 
+pub(crate) fn completion_basis(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT value FROM study_completion_clock WHERE singleton=1",
+        [],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn record(
     db: &Connection,
     route: &Address,
@@ -59,10 +67,11 @@ pub(crate) fn record(
     epoch: i64,
     assessment: i64,
     replaces: Option<i64>,
+    completion_basis: i64,
 ) -> Result<()> {
     let wrote = db.execute(
         "INSERT INTO opening_route_miss(line,version,ply,card,answer_version,reply_epoch,assessment,after_completion)
-         SELECT ?1,?2,?3,?4,?5,?6,?7,value FROM study_completion_clock WHERE singleton=1
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?9)
          ON CONFLICT(line) DO UPDATE SET version=excluded.version,ply=excluded.ply,card=excluded.card,
            answer_version=excluded.answer_version,reply_epoch=excluded.reply_epoch,assessment=excluded.assessment,
            after_completion=excluded.after_completion
@@ -70,7 +79,7 @@ pub(crate) fn record(
             OR NOT EXISTS(SELECT 1 FROM current_opening_catalog_reply r CROSS JOIN cards c ON c.id=r.card
                  WHERE r.card=opening_route_miss.card AND r.epoch=opening_route_miss.reply_epoch
                    AND c.answer_version=opening_route_miss.answer_version)",
-        (&route.line, &route.version, route.ply, card, answer_version, epoch, assessment, replaces),
+        (&route.line, &route.version, route.ply, card, answer_version, epoch, assessment, replaces, completion_basis),
     )?;
     anyhow::ensure!(wrote == 1, crate::study::Conflict::Attempt);
     Ok(())

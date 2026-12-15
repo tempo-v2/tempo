@@ -779,7 +779,6 @@ async fn add_opening_retry_offers(
 ) -> Result<bool> {
     let focus = focus.map(|scope| (scope.repertoire.as_str(), scope.color.as_str(), scope.line.as_deref()));
     let mut offers = Vec::new();
-    let mut seen = HashSet::new();
     if !crate::opening_retry::has_pending(db)? {
         return Ok(false);
     }
@@ -798,9 +797,6 @@ async fn add_opening_retry_offers(
             quantum.checkpoint().await;
             let (page, next) = crate::opening_retry::candidate_page(db, &day.key, 16, focus, &recent, cursor)?;
             for candidate in page {
-                if !seen.insert(candidate.card.clone()) {
-                    continue;
-                }
                 let Some(left) = remaining.checked_sub(candidate.card.len() + std::mem::size_of::<Pending>()) else {
                     return Ok(());
                 };
@@ -847,8 +843,6 @@ async fn add_opening_retry_offers(
     quantum.opening_retry_scan.replace(scanning.then(|| OpeningRetryScan {
         revision, day: day.key.clone(), scope, after: cursor,
     }));
-    let offered: HashSet<_> = offers.iter().map(|offer| offer.entry.card.as_str()).collect();
-    pending.retain(|pending| !offered.contains(pending.entry.card.as_str()));
     // Immediate tactics retain priority; a ready checkpoint precedes the
     // remaining normal mix so prepared suffixes can only follow its gate.
     let at = pending.iter().take_while(|p| p.after < 0).count();
@@ -1049,12 +1043,11 @@ impl Input {
         let mut unavailable = self.route_deferred;
         let mut logged = false;
         let mut unwitnessed = std::collections::HashSet::new();
-        let retry_cards: HashSet<_> = self.pending.iter()
-            .filter(|p| p.entry.opening_retry.is_some())
-            .map(|p| p.entry.card.clone())
-            .collect();
-        self.review[0].retain(|entry| !retry_cards.contains(&entry.card));
-        self.intro[0].retain(|entry| !retry_cards.contains(&entry.card));
+        // Retry witnesses are optional until proved. An unavailable route
+        // cannot remove another authored occurrence of the same card.
+        let retry_start = Instant::now();
+        let retry_deadline = (retry_start + OPENING_REFILL_BUDGET)
+            .min(group_deadline.checked_sub(OPENING_REFILL_BUDGET).unwrap_or(retry_start));
         let mut waiting = HashSet::new();
         let candidates = self.pending.iter().map(|pending| &pending.entry)
             .chain(self.review[0].iter())
@@ -1064,15 +1057,17 @@ impl Input {
             if witnesses.contains_key(&entry.card) || unwitnessed.contains(&entry.card) {
                 continue;
             }
-            let witness = if stopped() {
+            let retry = entry.opening_retry.is_some();
+            let witness_deadline = if retry { retry_deadline } else { group_deadline };
+            let witness = if stopped() || Instant::now() >= witness_deadline {
                 None
             } else {
                 let mut work = std::pin::pin!(super::opening_pass::prepare_one(
                     db, &self.day, self.focus.as_ref(), entry, &mut self.remaining,
-                    group_deadline, quantum,
+                    witness_deadline, quantum,
                 ));
                 poll_fn(|context| {
-                    if stopped() {
+                    if stopped() || Instant::now() >= witness_deadline {
                         return Poll::Ready(None);
                     }
                     work.as_mut().poll(context).map(Some)
@@ -1080,6 +1075,11 @@ impl Input {
             };
             match witness {
                 Some(Ok(Some(witness))) => { witnesses.insert(entry.card.clone(), witness); }
+                unavailable if retry => {
+                    if !matches!(unavailable, Some(Ok(None))) {
+                        self.retry_scan_pending = true;
+                    }
+                }
                 Some(Err(error)) if error.is::<opening_pass::WaitingForOpeningRetry>() => {
                     waiting.insert(entry.card.clone());
                 }
@@ -1116,26 +1116,24 @@ impl Input {
                 self.transient_witness_failure = true;
             }
         }
-        self.review[0].retain(|entry| {
-            if retained.contains(entry.card.as_str()) {
-                return false;
-            }
-            let keep = witnesses.contains_key(&entry.card);
-            unavailable |= !keep && !waiting.contains(&entry.card);
-            keep
-        });
-        self.intro[0].retain(|entry| {
-            if retained.contains(entry.card.as_str()) {
-                return false;
-            }
-            let keep = witnesses.contains_key(&entry.card);
-            unavailable |= !keep && !waiting.contains(&entry.card);
-            keep
-        });
+        for lane in [&mut self.review[0], &mut self.intro[0]] {
+            lane.retain(|entry| {
+                if retained.contains(entry.card.as_str()) {
+                    return false;
+                }
+                let witness = witnesses.get(&entry.card);
+                unavailable |= witness.is_none() && !waiting.contains(&entry.card);
+                witness.is_some_and(|witness| !witness.retry_anchor())
+            });
+        }
         self.pending.retain(|pending| {
-            let keep = pending.entry.kind != "opening" || witnesses.contains_key(&pending.entry.card);
-            unavailable |= !keep && !waiting.contains(&pending.entry.card);
-            keep
+            let entry = &pending.entry;
+            if entry.kind != "opening" {
+                return true;
+            }
+            let witness = witnesses.get(&entry.card);
+            unavailable |= entry.opening_retry.is_none() && witness.is_none() && !waiting.contains(&entry.card);
+            witness.is_some_and(|witness| witness.member.opening_retry == entry.opening_retry)
         });
         self.lanes_ready &= !unavailable;
         let grouping = (Instant::now() + OPENING_GROUP_BUDGET).min(group_deadline);

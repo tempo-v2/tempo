@@ -283,6 +283,7 @@ pub(super) async fn prepare_one(
         .or_else(|| focus.and_then(|scope| scope.line.as_deref()));
     let mut recent = None;
     let mut waiting = false;
+    let mut grouped_only = None;
     let mut after = String::new();
     loop {
         quantum.checkpoint().await;
@@ -392,7 +393,7 @@ pub(super) async fn prepare_one(
                 };
                 let reserved = raw.len() + row.line.len() + entry.card.len() + 512;
                 *remaining = remaining.checked_sub(reserved).ok_or(Preparing)?;
-                return Ok(Some(Witness {
+                let witness = Witness {
                     member,
                     content: RouteContent {
                         line: row.line,
@@ -405,12 +406,22 @@ pub(super) async fn prepare_one(
                         prepared,
                     },
                     focus: focus_request,
-                }));
+                };
+                if witness.blocked_suffix() {
+                    if grouped_only.is_none() {
+                        grouped_only = Some(witness);
+                    }
+                    continue;
+                }
+                return Ok(Some(witness));
             }
         }
         ensure!(!witnesses.budget_exhausted, Preparing);
         let Some(next) = witnesses.next else { break };
         after = next;
+    }
+    if grouped_only.is_some() {
+        return Ok(grouped_only);
     }
     ensure!(!waiting, WaitingForOpeningRetry);
     Ok(None)
@@ -666,7 +677,7 @@ mod tests {
         };
         let root = author("1. Nf3 Nf6 2. g3 g6 3. Bg2 *", 0, None)?;
         let line = author("1. Nf3 Nf6 2. g3 g6 3. Bg2 Bg7 4. O-O *", 6, Some(&root))?;
-        author("1. g3 g6 2. Nf3 Nf6 3. Bg2 Bg7 4. O-O *", 0, Some(&root))?;
+        author("1. g3 g6 2. Nf3 Nf6 3. Bg2 Bg7 4. O-O *", 4, Some(&root))?;
         let raw: String = db.query_row("SELECT route FROM active_opening_routes WHERE id=?1", [&line], |r| r.get(0))?;
         let route: chess::Route = serde_json::from_str(&raw)?;
         let position = chess::position_id(&chess::board_at(&route,4)?);
@@ -675,10 +686,13 @@ mod tests {
              JOIN current_opening_catalog_reply r ON r.card=a.id WHERE a.position_id=?1",
             [&position], |result| Ok((result.get(0)?,result.get(1)?,result.get(2)?)),
         )?;
+        db.execute(
+            "INSERT INTO learning VALUES(?1,5,3,?2,?2)", (&card, now - 86_400),
+        )?;
         db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
         let assessment = db.last_insert_rowid();
         let exact = opening_retry::Address { line, version: chess::id(&[&raw]), ply: 4 };
-        opening_retry::record(&db, &exact, &card, &version, epoch, assessment,None)?;
+        opening_retry::record(&db, &exact, &card, &version, epoch, assessment, None, 0)?;
         for other in ["a", "b", "c"] {
             opening_retry::completed(&db, other)?;
         }
@@ -707,6 +721,22 @@ mod tests {
             "the transposition preserves the exact reply incarnation");
         assert!(prepare(&db)?.is_none(),
             "a transposition cannot authorize a retired exact prelude");
+        db.execute(
+            "UPDATE daily_day SET high_water=(SELECT sequence FROM daily_clock WHERE singleton=1)
+             WHERE day=?1", [&day.key],
+        )?;
+        daily_store::prepare_test_day(&mut db, now)?;
+        review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?
+            .context("ordinary issuance through the independent authored route")?;
+        let (actual, route): (String, String) = db.query_row(
+            "SELECT q.card_id,json_extract(p.plan,'$.line') FROM queue_issued q
+             JOIN queue_opening_pass p ON p.work=q.work",
+            [], |row| Ok((row.get(0)?,row.get(1)?)),
+        )?;
+        assert_eq!(actual, entry.card);
+        assert_ne!(route, exact.line);
+        assert!(opening_retry::offer(&db, assessment, &entry.card)?.is_some(),
+            "ordinary independent issuance does not settle a different route's obligation");
         Ok(())
     }
 
