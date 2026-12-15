@@ -110,6 +110,7 @@ case "${1:-develop}" in
     check_boundary game_puzzles::tests::mounted_practice_is_blind_replayable_and_independent_of_archive_and_study
     check_boundary jobs::tests::retained_archive_cursor_and_completion_yield_to_the_foreground_writer
     check_boundary daily_store::tests::game_offer_worker_publishes_under_its_own_sql_capability
+    check_boundary daily_store::game_openings::tests::paused_earlier_game_route_leaves_later_goal_issuable
     check_boundary daily_store::tests::immediate_tactics_preserve_regular_kind_alternation
     check_boundary daily_store::tests::regular_daily_work_precedes_large_captured_and_game_backlogs
     check_boundary daily_store::tests::unavailable_opening_work_leaves_personal_backlogs_available
