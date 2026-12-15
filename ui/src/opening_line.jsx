@@ -74,7 +74,9 @@ export function decodeOpeningLine(body, dataset) {
       !Number.isInteger(line.index) || line.index < 0 || !Number.isInteger(line.prompts) ||
       line.prompts <= line.index || line.prompts > 512 ||
       (guided ? !isMove(line.guide) : line.guide !== undefined) ||
-      (line.phase === "complete" && line.index + 1 !== line.prompts && line.feedback?.correct !== false) ||
+      (line.phase === "complete" && line.index + 1 !== line.prompts &&
+        (line.feedback?.correct !== false || line.feedback.rating !== "Again" ||
+          line.feedback.moves?.[0] !== line.feedback.shown)) ||
       (line.phase === "accepted" && line.index + 1 >= line.prompts) ||
       (prompt ? !roles.includes(line.role) : line.role !== null) ||
       !(line.assessment === null || Number.isSafeInteger(line.assessment) && line.assessment > 0) ||
