@@ -246,31 +246,69 @@ pub(crate) enum CollectionAdmission {
     RecentAndArchive,
 }
 
-pub(crate) fn advance_stockfish_backlog(db: &Connection, page_size: usize) -> Result<bool> {
-    let (through, target): (i64, i64) = db.query_row(
-        "SELECT through,target FROM stockfish_work_progress WHERE singleton=1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    if through >= target {
-        return Ok(true);
-    }
-    let (end, remaining): (i64, u64) = db.query_row(
-        "SELECT coalesce(max(id),?2), coalesce(sum(CASE WHEN outcome IS NULL THEN
+/// The broad diagnostic walks bounded, independently committed pages. It
+/// keeps no SQLite snapshot open between turns and has no write capability.
+#[derive(Default)]
+pub(crate) struct SearchCensus {
+    basis: Option<(i64, i64)>,
+    through: i64,
+    searches: u64,
+    last: Option<(u64, i64, bool)>,
+}
+
+impl SearchCensus {
+    pub(crate) fn advance(&mut self, db: &Connection, page: usize) -> Result<()> {
+        let snapshot = db.unchecked_transaction()?;
+        let version = snapshot.pragma_query_value(None, "data_version", |row| row.get(0))?;
+        let (target, starting_version) = match self.basis {
+            Some(basis) => basis,
+            None => {
+                let target = snapshot.query_row(
+                    "SELECT coalesce(max(id),0) FROM simple_game_tactic_work",
+                    [],
+                    |row| row.get(0),
+                )?;
+                self.basis = Some((target, version));
+                (target, version)
+            }
+        };
+        let (end, count): (i64, u64) = snapshot.query_row(
+            "SELECT coalesce(max(id),?2), coalesce(sum(CASE WHEN outcome IS NULL THEN
                 CASE WHEN json_valid(legal) THEN max(coalesce(json_array_length(legal),0)-cursor,0) ELSE 0 END
                 + CASE WHEN json_valid(exchange_progress) THEN
                     coalesce(json_type(exchange_progress,'$.pending')='object',0) ELSE 0 END
                 ELSE 0 END),0)
-         FROM (SELECT id,outcome,legal,cursor,exchange_progress FROM simple_game_tactic_work
-               WHERE id>?1 AND id<=?2 ORDER BY id LIMIT ?3)",
-        (through, target, page_size),
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    db.execute(
-        "UPDATE stockfish_work_progress SET through=?1,remaining=remaining+?2 WHERE singleton=1",
-        (end, remaining),
-    )?;
-    Ok(end >= target)
+             FROM (SELECT id,outcome,legal,cursor,exchange_progress FROM simple_game_tactic_work
+                   WHERE id>?1 AND id<=?2 ORDER BY id LIMIT ?3)",
+            (self.through, target, page),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        self.through = end;
+        self.searches += count;
+        if end >= target {
+            let after = snapshot.pragma_query_value(None, "data_version", |row| row.get(0))?;
+            self.last = Some((self.searches, after, starting_version == after));
+            self.basis = None;
+            self.through = 0;
+            self.searches = 0;
+        }
+        Ok(())
+    }
+
+    fn finish_observation(
+        &self,
+        db: &Connection,
+        mut backlog: tempo_activity_wire::EngineBacklog,
+    ) -> Result<tempo_activity_wire::EngineBacklog> {
+        if backlog.more && let Some((count, basis, unchanged)) = self.last {
+            let version: i64 = db.pragma_query_value(None, "data_version", |row| row.get(0))?;
+            backlog.searches = count.max(backlog.searches);
+            backlog.estimated = !unchanged || basis != version;
+            backlog.more = false;
+            backlog.status_partial = true;
+        }
+        Ok(backlog)
+    }
 }
 
 /// Publish a bounded read of known root and follow-up searches. Retained
@@ -279,6 +317,7 @@ pub(crate) fn observe_search_backlog(
     db: &Connection,
     now: i64,
     collection: CollectionAdmission,
+    census: &SearchCensus,
 ) -> Result<()> {
     let snapshot = db.unchecked_transaction()?;
     let retained: u64 = snapshot.query_row(
@@ -297,19 +336,10 @@ pub(crate) fn observe_search_backlog(
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let (complete, projected, enqueued): (bool, u64, u64) = snapshot.query_row(
-        "SELECT through>=target,remaining,enqueued FROM stockfish_work_progress WHERE singleton=1",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
     let mut backlog = simplest::search_backlog(&snapshot, now, collection)?;
-    backlog.searches = projected.max(backlog.searches);
-    backlog.more = !complete && backlog.more;
-    backlog.enqueued = enqueued;
-    backlog.status_partial = backlog.status_partial || backlog.searches > backlog.observed;
-
     backlog.retained = retained + forks.min(512) + lines.min(512);
     backlog.retained_more = forks > 512 || lines > 512;
+    let backlog = census.finish_observation(&snapshot, backlog)?;
     tempo_activity_wire::emit(tempo_activity_wire::Event::EngineBacklog(backlog));
     Ok(())
 }
@@ -2176,6 +2206,64 @@ mod tests {
         study_store,
         tactic_qualification::Score,
     };
+
+    #[test]
+    fn stockfish_census_walks_retained_pages_without_gating_qualification() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("db");
+        let mut writer = Database::init(&path)?;
+        writer.execute(
+            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+             VALUES('fixture','White','Black','white',zeroblob(8),'fixture','*')",
+            [],
+        )?;
+        let reader = Database::read(&path)?;
+        reader.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| match context.action {
+            rusqlite::hooks::AuthAction::Read { table_name: "simple_game_tactic_work", .. } => {
+                rusqlite::hooks::Authorization::Deny
+            }
+            _ => rusqlite::hooks::Authorization::Allow,
+        }));
+        let mut census = SearchCensus::default();
+        assert!(census.advance(&reader, 1).is_err());
+
+        let board = chess::position(FEN)?;
+        let tx = writer.transaction()?;
+        for ply in 0..3 {
+            assert_eq!(simplest::record(
+                &tx,
+                1,
+                "fixture",
+                &crate::scanner::SimpleFinding {
+                    exchange: None,
+                    ply,
+                    position: chess::position_id(&board),
+                    fen: FEN.into(),
+                    played: "e1e2".into(),
+                    legal: vec![A.into(), B.into()],
+                    captures: vec![A.into()],
+                    forks: vec![],
+                    lines: vec![],
+                },
+                false,
+            )?, 1);
+        }
+        tx.commit()?;
+
+        let reader = Database::read(&path)?;
+        for _ in 0..2 {
+            census.advance(&reader, 1)?;
+            assert!(census.last.is_none());
+        }
+        census.advance(&reader, 1)?;
+        let sample = tempo_activity_wire::EngineBacklog { searches: 2, more: true, ..Default::default() };
+        let exact = census.finish_observation(&reader, sample)?;
+        assert_eq!(exact.searches, 6);
+        assert!(!exact.estimated);
+        writer.execute("UPDATE simple_game_tactic_work SET cursor=1 WHERE ply=0", [])?;
+        assert!(census.finish_observation(&reader, sample)?.estimated);
+        Ok(())
+    }
 
     #[test]
     fn replay_hints_are_written_only_by_the_games_owner() {

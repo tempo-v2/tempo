@@ -28,16 +28,14 @@ A dedicated line capture or fork detector is displayed separately from a shared 
 ## Stockfish progress and saved searches
 
 The Stockfish row reports known roots and pending exchange probes from the
-shared game qualification lanes, with delayed and paused counts. Qualification
-projects known search demand and durable admission counts in its existing
-transactions. A retained database establishes its baseline in optional writer
-turns of at most 512 rows every 250 ms, with a 15 ms total admission and apply
-budget. The next turn uses a smaller page if a deadline or admission fails. New work and updates to the counted range contribute atomically.
-Uncounted retained work appears as a growing lower bound until reconciliation
-finishes. The observer reads the aggregate and samples retry and pause status
-every two seconds within a 25 ms read-only snapshot, inspecting at most 256
-work records in each phase and origin lane. The retained line and
-fork-payoff counts each inspect at most 512 findings and indicate overflow. Retained findings can need inspection before Tempo knows which
+shared game qualification lanes, with delayed and paused counts. The observer
+reads qualification indexes every two seconds in a 25 ms read-only snapshot.
+A separate census advances by at most 2,048 addressed rows in a 10 ms read
+every 250 ms. It shrinks its next page after an interrupted read and releases
+each read snapshot between turns. The UI shows a lower bound from the current
+sample until a census is available. A completed census is labeled approximate
+when commits occurred during or since its scan. The retained line
+and fork-payoff counts each inspect at most 512 findings and indicate overflow. Retained findings can need inspection before Tempo knows which
 ones require Stockfish. Future game scans, retained follow-ups and glyph
 sweeps can discover more work. Foreground and verification requests count
 when admitted to the managed engine worker.

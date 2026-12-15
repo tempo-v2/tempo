@@ -19,7 +19,7 @@ function StockfishProgress({ snapshot }) {
   const backlog = snapshot.stockfish_backlog;
   return <article className="activity-summary">
     <h3>Stockfish</h3>
-    <p>{backlog ? `${number(backlog.searches)}${backlog.more ? "+" : ""} known game-tactic searches remaining`
+    <p>{backlog ? `${backlog.estimated ? "About " : ""}${number(backlog.searches)}${backlog.more ? "+" : ""} game-tactic searches remaining`
       : "Game-tactic backlog unavailable"}</p>
     {backlog && (backlog.delayed > 0 || backlog.paused > 0 || backlog.retained > 0) && <p>
       {[
@@ -28,7 +28,7 @@ function StockfishProgress({ snapshot }) {
         backlog.retained > 0 && `${number(backlog.retained)}${backlog.retained_more ? "+" : ""} retained findings to check for reusable scores`,
       ].filter(Boolean).join(" · ")}
     </p>}
-    {backlog?.status_partial && <small>Retry and pause counts show the portion checked this update.</small>}
+    {backlog?.status_partial && <small>Retry and pause counts reflect a sample of the backlog.</small>}
     {sources.length > 0
       ? <p>{number(sum(queue, item => item.waiting))} at the engine awaiting a slot
         {" · "}{number(sum(queue, item => item.running))} in flight

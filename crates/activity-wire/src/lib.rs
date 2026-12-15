@@ -115,7 +115,6 @@ pub enum Operation {
     OpeningScan,
     Stockfish,
     StockfishAdmission,
-    StockfishQualification,
     DatabaseRead,
     DatabaseWrite,
     DatabaseWriteOutcome,
@@ -190,8 +189,7 @@ pub struct Progress {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 pub struct EngineBacklog {
     pub searches: u64,
-    pub observed: u64,
-    pub enqueued: u64,
+    pub estimated: bool,
     pub status_partial: bool,
     pub delayed: u64,
     pub paused: u64,

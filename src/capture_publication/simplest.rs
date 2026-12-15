@@ -322,7 +322,6 @@ pub(super) fn search_backlog(
                 };
                 let count = roots + u64::from(row.get::<_, Option<bool>>(1)?.unwrap_or(false));
                 backlog.searches += count;
-                backlog.observed += count;
                 if archive && row.get::<_, bool>(3)? && matches!(collection, CollectionAdmission::RecentOnly) {
                     backlog.paused += count;
                 } else if row.get::<_, i64>(2)? > now {

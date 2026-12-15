@@ -34,10 +34,7 @@ pub(super) struct Observer {
 }
 
 impl Observer {
-    pub fn start(
-        path: &Path,
-        advance_stockfish_census: impl Fn(usize) -> anyhow::Result<bool> + Send + 'static,
-    ) -> Self {
+    pub fn start(path: &Path) -> Self {
         let (inbox, receiver) = sync_channel::<Address>(32);
         let path = path.to_owned();
         let stop = Arc::new(AtomicBool::new(false));
@@ -50,7 +47,7 @@ impl Observer {
                 };
                 let mut work: VecDeque<Scan> = VecDeque::new();
                 let mut next_engine_observation = Instant::now();
-                let mut census_complete = false;
+                let mut search_census = crate::capture_publication::SearchCensus::default();
                 let mut census_page_size = 64;
                 while !stopping.load(Ordering::Relaxed) {
                     match receiver.recv_timeout(Duration::from_millis(250)) {
@@ -77,13 +74,14 @@ impl Observer {
                             work.push_back(scan);
                         }
                     }
-                    if !census_complete {
-                        match advance_stockfish_census(census_page_size) {
-                            Ok(true) => census_complete = true,
-                            Ok(false) => census_page_size = (census_page_size + 8).min(512),
-                            Err(_) => census_page_size = (census_page_size / 2).max(1),
-                        }
-                    }
+                    let deadline = Instant::now() + Duration::from_millis(10);
+                    db.progress_handler(100, Some(move || Instant::now() >= deadline));
+                    census_page_size = if search_census.advance(&db, census_page_size).is_ok() {
+                        (census_page_size + 32).min(2048)
+                    } else {
+                        (census_page_size / 2).max(1)
+                    };
+                    db.progress_handler(0, None::<fn() -> bool>);
                     if began >= next_engine_observation {
                         let deadline = Instant::now() + Duration::from_millis(25);
                         db.progress_handler(100, Some(move || Instant::now() >= deadline));
@@ -91,6 +89,7 @@ impl Observer {
                             &db,
                             chrono::Utc::now().timestamp(),
                             crate::game_pipeline::collection_admission(&db),
+                            &search_census,
                         );
                         db.progress_handler(0, None::<fn() -> bool>);
                         next_engine_observation = began + Duration::from_secs(2);

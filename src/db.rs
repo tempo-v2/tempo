@@ -235,11 +235,7 @@ impl Database {
         // These fixtures rewind before schema 100, so later cache state must
         // also be absent when they rehearse the original migration path.
         db.execute_batch(
-            "DROP TRIGGER IF EXISTS stockfish_work_enqueue;
-             DROP TRIGGER IF EXISTS stockfish_work_remove;
-             DROP TRIGGER IF EXISTS stockfish_work_update;
-             DROP TABLE IF EXISTS stockfish_work_progress;
-             DROP TABLE IF EXISTS stockfish_cache;
+            "DROP TABLE IF EXISTS stockfish_cache;
              DROP VIEW current_opening_route_pause;
              DROP VIEW active_opening_route_identity;
              DROP TRIGGER opening_catalog_line_epoch_insert;
@@ -739,7 +735,6 @@ impl Database {
         }
         if version >= SCHEMA {
             db.execute_batch(include_str!("stockfish_cache.sql"))?;
-            db.execute_batch(include_str!("stockfish_work_progress.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -772,7 +767,6 @@ impl Database {
         let previous = Self::version(&tx)?;
         if previous == OPENING_ROUTE_MISS_SCHEMA {
             tx.execute_batch(include_str!("stockfish_cache.sql"))?;
-            tx.execute_batch(include_str!("stockfish_work_progress.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -810,7 +804,6 @@ impl Database {
         }
         Self::install_opening_retry(&tx)?;
         tx.execute_batch(include_str!("stockfish_cache.sql"))?;
-        tx.execute_batch(include_str!("stockfish_work_progress.sql"))?;
         crate::opening_line::migrate_current_first_ply(&tx)?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -1710,50 +1703,6 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stockfish_backlog_reconciles_retained_work_and_committed_admissions() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("predecessor.sqlite3");
-        let db = Database::create(&path, OPENING_ROUTE_MISS_SCHEMA)?;
-        db.execute(
-            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-             VALUES('retained','White','Black','white',zeroblob(8),'retained','*')",
-            [],
-        )?;
-        let insert = |db: &Connection, ply| db.execute(
-            r#"INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal)
-             VALUES('retained',?1,1,0,'retained','e2e4','retained','{}','["e2e4","d2d4"]')"#,
-            [ply],
-        );
-        insert(&db, 0)?;
-        drop(db);
-        Database::migrate_games(&path)?;
-        let mut db = Database::open(&path)?;
-        let counts = |db: &Connection| db.query_row(
-            "SELECT through>=target,remaining,enqueued FROM stockfish_work_progress WHERE singleton=1",
-            [],
-            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
-        );
-        assert_eq!(counts(&db)?, (false, 0, 0));
-        let tx = db.transaction()?;
-        insert(&tx, 1)?;
-        assert_eq!(counts(&tx)?, (false, 2, 2));
-        tx.rollback()?;
-        assert_eq!(counts(&db)?, (false, 0, 0));
-        insert(&db, 1)?;
-        let tx = db.transaction()?;
-        assert!(crate::capture_publication::advance_stockfish_backlog(&tx, 1)?);
-        tx.commit()?;
-        assert_eq!(counts(&db)?, (true, 4, 2));
-        db.execute("UPDATE simple_game_tactic_work SET cursor=1 WHERE ply=0", [])?;
-        assert_eq!(counts(&db)?, (true, 3, 2));
-        db.execute("UPDATE simple_game_tactic_work SET cursor=1 WHERE ply=0", [])?;
-        assert_eq!(counts(&db)?, (true, 3, 2));
-        db.execute("DELETE FROM simple_game_tactic_work WHERE ply=1", [])?;
-        assert_eq!(counts(&db)?, (true, 1, 2));
-        Ok(())
-    }
 
     #[test]
     fn stockfish_cache_upgrade_preserves_malformed_retained_qualification() -> Result<()> {

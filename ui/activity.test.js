@@ -44,7 +44,7 @@ test("Activity mounts one visible dataset-scoped read and displays grouped progr
     assert.equal(bar.getAttribute("max"), "1000");
     assert.match(document.querySelector("main").textContent, /420 of 1,000 games · about 6m 0s left/);
     assert.match(document.querySelector("table").textContent, /stockfish0———175%/);
-    assert.match(document.querySelector("main").textContent, /36 known game-tactic searches remaining/);
+    assert.match(document.querySelector("main").textContent, /36 game-tactic searches remaining/);
     assert.match(document.querySelector("main").textContent, /2 at the engine awaiting a slot · 1 in flight · 3 completed · 7 reused/);
     assert.match(document.querySelector("[aria-labelledby=activity-resources]").textContent, /91% CPU sampled.*84% CPU from recently finished searches/);
     assert.ok(requests.every(request => request.method === undefined));

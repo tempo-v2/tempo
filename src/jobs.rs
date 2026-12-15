@@ -95,20 +95,7 @@ pub fn worker(
     ready: tokio::sync::watch::Sender<bool>,
 ) -> Result<()> {
     let db = JobReads::open(path)?;
-    let progress = (!cfg!(test)).then(|| {
-        let writer = writer.clone();
-        let shutdown = shutdown.clone();
-        let runtime = tokio::runtime::Handle::current();
-        activity_progress::Observer::start(path, move |page_size| {
-            let _entered = runtime.enter();
-            let deadline = Instant::now() + Duration::from_millis(15);
-            writer.forecast(deadline, Some(&shutdown), move |db| {
-                crate::writer::bounded_transaction(db, deadline, |tx| {
-                    crate::capture_publication::advance_stockfish_backlog(tx, page_size)
-                })
-            })
-        })
-    });
+    let progress = (!cfg!(test)).then(|| activity_progress::Observer::start(path));
     let sleep = |delay| {
         let mut stop = shutdown.clone();
         tokio::runtime::Handle::current().block_on(async {
