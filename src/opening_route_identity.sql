@@ -28,8 +28,10 @@ BEGIN
 END;
 
 CREATE VIEW active_opening_route_identity AS
-SELECT m.line AS id,coalesce(e.epoch,0) AS epoch
-FROM opening_catalog_line m
-JOIN opening_catalog_head h ON (h.repertoire,h.color,h.generation)=(m.repertoire,m.color,m.generation)
+SELECT o.id,coalesce(e.epoch,0) AS epoch
+FROM openings o
+CROSS JOIN opening_catalog_head h ON (h.repertoire,h.color)=(o.repertoire_id,o.color)
+CROSS JOIN opening_catalog_line m
+  ON (m.repertoire,m.color,m.generation,m.line)=(h.repertoire,h.color,h.generation,o.id)
 LEFT JOIN opening_catalog_line_epoch e
   ON (e.repertoire,e.color,e.generation,e.line)=(m.repertoire,m.color,m.generation,m.line);

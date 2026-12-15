@@ -3487,6 +3487,11 @@ mod tests {
                 table_name,
                 column_name,
             } => {
+                if matches!(lane, Lane::Due | Lane::Order | Lane::GameOpening) && !writer
+                    && table_name == "openings" && event.accessor == Some("active_opening_route_identity")
+                {
+                    return matches!(column_name, "id" | "repertoire_id" | "color");
+                }
                 if lane == Lane::OpeningCorrectionCount && !writer {
                     // SQLite prepares every column in Catalog's visibility
                     // views. Only allow that expansion through the exact

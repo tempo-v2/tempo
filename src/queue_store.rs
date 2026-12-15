@@ -1665,6 +1665,9 @@ mod tests {
                     && matches!(column_name, "card" | "completed"),
                 "current_opening_route_pause" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
                     && matches!(column_name, "line" | "version"),
+                "openings" if event.accessor == Some("active_opening_route_identity") =>
+                    matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && matches!(column_name, "id" | "repertoire_id" | "color"),
                 "active_opening_route_identity" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
                     && matches!(column_name, "id" | "epoch"),
                 "opening_catalog_line_epoch" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
