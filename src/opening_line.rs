@@ -1036,9 +1036,8 @@ fn content_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
                 "SELECT route_epoch FROM retained_opening_first_ply WHERE run=?1", [run.id], |row| row.get(0),
             ).optional()?
         };
-        if let Some(issued) = issued
-            && crate::opening_catalog::line_epoch(db, line)? != Some(issued)
-        {
+        let Some(issued) = issued else { return Ok(false); };
+        if crate::opening_catalog::line_epoch(db, line)? != Some(issued) {
             return Ok(false);
         }
         return Ok(study_content::current_line(db, line, version)? && step_current(db, run, index)?);

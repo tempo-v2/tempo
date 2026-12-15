@@ -132,6 +132,7 @@ case "${1:-develop}" in
     check_boundary daily_store::opening_pass::tests::retry_on_an_authored_prelude_requires_a_current_exact_prefix
     check_boundary daily_store::order::tests::missed_opening_waits_for_three_distinct_accepted_cards_and_resumes_in_order
     check_boundary daily_store::order::tests::predecessor_accepted_miss_handoff_preserves_its_saved_repeat
+    check_boundary daily_store::order::tests::withdrawn_predecessor_prompt_cannot_resume_on_a_restored_route
     check_boundary daily_store::order::tests::retry_scan_does_not_restart_at_rejected_exact_witnesses
     check_boundary daily_store::order::tests::paused_openings_do_not_hide_an_independent_due_opening_past_the_window
     check_boundary daily_store::order::tests::expired_group_encoding_leaves_the_ordinary_inventory

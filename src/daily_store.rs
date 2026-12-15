@@ -3865,21 +3865,15 @@ mod tests {
             "revision":view["opening"]["revision"],
             "action":action
         }));
-        // The rollover scenario carries an already accepted predecessor
-        // repeat, which was a card-level obligation with no route checkpoint.
-        db.execute(
-            "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply','$.source_epoch')
-             WHERE id=(SELECT run FROM opening_session_current)",
-            [],
-        )?;
         let again = review::opening_command_at(&mut db, command(&issued, json!({"kind":"reveal"}))?, previous)?;
         assert_eq!(again["view"]["opening"]["feedback"]["rating"], "Again");
         review::opening_command_at(&mut db, command(&again["view"], json!({"kind":"leave"}))?, previous)?;
+        // Reconstruct the predecessor's accepted card-level Queue effect.
         let retry: (String, i64) = db.query_row(
-            "SELECT card_id,obligation FROM queue_pending WHERE obligation IS NOT NULL",
-            [],
+            "DELETE FROM opening_route_miss RETURNING card,assessment", [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        queue_store::admit_repeat(&db, &retry.0, retry.1, previous)?;
         // Seed only the predecessor state. Today's real scheduler must carry
         // both this still-issued ungraded lease and the separate accepted Again.
         let other_book = catalog::save_opening(

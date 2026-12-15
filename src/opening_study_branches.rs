@@ -505,7 +505,7 @@ mod tests {
             let predecessor_prompt = preseason.then(|| issue(&mut db, now)).transpose()?;
             if preseason {
                 db.execute(
-                    "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply','$.source_epoch')
+                    "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply')
                      WHERE id=(SELECT run FROM opening_session_current)",
                     [],
                 )?;
@@ -522,6 +522,11 @@ mod tests {
                 None
             };
             if preseason {
+                db.execute(
+                    "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.source_epoch')
+                     WHERE id=(SELECT run FROM opening_session_current)",
+                    [],
+                )?;
                 db::Database::remove_opening_focus_fixture(&db)?;
             }
             drop(db);

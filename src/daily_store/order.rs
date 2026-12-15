@@ -2292,6 +2292,51 @@ mod tests {
     }
 
     #[test]
+    fn withdrawn_predecessor_prompt_cannot_resume_on_a_restored_route() -> Result<()> {
+        use serde_json::json;
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("withdrawn-active-predecessor.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        prepare_two_due_opening_moves(&mut db, now)?;
+        let view = serde_json::to_value(crate::review::next_at(&mut db,
+            crate::study::Next { after: None, dataset: None }, now)?.context("issued predecessor")?)?;
+        let line: String = db.query_row("SELECT id FROM active_opening_routes", [], |r| r.get(0))?;
+        crate::opening_catalog::archive_line(&db,&line)?;
+        db.execute(
+            "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply','$.source_epoch')
+             WHERE id=(SELECT run FROM opening_session_current)",
+            [],
+        )?;
+        Database::remove_opening_retry_fixture(&db)?;
+        db.pragma_update(None, "user_version", 99)?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db = Database::open(&path)?;
+        assert_eq!(db.query_row("SELECT count(*) FROM retained_opening_first_ply", [], |r| r.get::<_,i64>(0))?,0);
+        let restored = crate::catalog::save_opening(
+            &db, &crate::catalog::OpeningInput {
+                name: "Two due moves".into(), color: "white".into(),
+                route: crate::chess::parse_gap_pgn("1. e4 e5 2. Nf3 *")?.main, start_at: 0,
+            }, Some(&line),
+        )?;
+        assert_eq!(restored, line);
+        let shown = crate::opening_line::current_at(&db, now)?.context("retained stale phase")?;
+        assert_eq!(serde_json::to_value(shown)?["opening"]["phase"], "changed");
+        let reply = crate::review::opening_command_at(
+            &mut db,
+            serde_json::from_value(json!({
+                "dataset":view["dataset"], "run":view["opening"]["run"],
+                "revision":view["opening"]["revision"], "action":{"kind":"play","movement":"d2d4"},
+            }))?, now,
+        )?;
+        assert_eq!(reply["view"]["opening"]["phase"], "changed");
+        assert_eq!(db.query_row("SELECT count(*) FROM attempts WHERE result IS NOT NULL", [], |r| r.get::<_,i64>(0))?,0);
+        Ok(())
+    }
+
+    #[test]
     fn retry_scan_does_not_restart_at_rejected_exact_witnesses() -> Result<()> {
         let files = tempfile::tempdir()?;
         let mut db = Database::init(&files.path().join("checkpoint-pages.sqlite3"))?;
