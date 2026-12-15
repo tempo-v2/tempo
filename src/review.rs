@@ -930,10 +930,10 @@ mod tests {
                         "card_id" | "kind" | "active" | "availability_version" | "schedule_version"
                     ),
                     "queue_state" => matches!(column_name, "singleton" | "selected" | "last_kind"),
-                    // SQLite checks these keys when preparing the issued attempt
-                    // and the optional full-line play inserts.
+                    // SQLite checks these foreign keys when preparing the issued
+                    // attempt and the optional full-line play inserts.
                     "study_answer_archive" => column_name == "attempt",
-                    "opening_miss_receipts" => column_name == "assessment",
+                    "opening_miss_receipts" | "opening_route_miss" => column_name == "assessment",
                     "lichess_starts" | "lichess_moves" => column_name == "play",
                     "metadata"
                     | "study"
@@ -982,6 +982,7 @@ mod tests {
         for query in [
             "SELECT count(*) FROM main.daily_due_size",
             "SELECT max(ordinal) FROM main.daily_due",
+            "SELECT max(after_completion) FROM main.opening_route_miss",
         ] {
             db.execute_batch(&format!(
                 "CREATE TEMP VIEW study_order_entry AS
