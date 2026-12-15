@@ -401,11 +401,11 @@ pub(super) async fn prepare_one(
                         route,
                         start_at: row.start_at,
                         checkpoint: checkpoint.map(|miss| (miss.route.ply,miss.assessment)),
-                        repertoire,
-                        color,
+                        repertoire: repertoire.clone(),
+                        color: color.clone(),
                         prepared,
                     },
-                    focus: focus_request,
+                    focus: focus_request.clone(),
                 };
                 if witness.blocked_suffix() {
                     if grouped_only.is_none() {
