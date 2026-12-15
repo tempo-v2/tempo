@@ -95,7 +95,20 @@ pub fn worker(
     ready: tokio::sync::watch::Sender<bool>,
 ) -> Result<()> {
     let db = JobReads::open(path)?;
-    let progress = (!cfg!(test)).then(|| activity_progress::Observer::start(path));
+    let progress = (!cfg!(test)).then(|| {
+        let writer = writer.clone();
+        let shutdown = shutdown.clone();
+        let runtime = tokio::runtime::Handle::current();
+        activity_progress::Observer::start(path, move |page_size| {
+            let _entered = runtime.enter();
+            let deadline = Instant::now() + Duration::from_millis(15);
+            writer.forecast(deadline, Some(&shutdown), move |db| {
+                crate::writer::bounded_transaction(db, deadline, |tx| {
+                    crate::capture_publication::advance_stockfish_backlog(tx, page_size)
+                })
+            })
+        })
+    });
     let sleep = |delay| {
         let mut stop = shutdown.clone();
         tokio::runtime::Handle::current().block_on(async {
@@ -134,28 +147,7 @@ pub fn worker(
     let mut next_collection_scan = Instant::now();
     let mut next_collection_reuse = next_collection_scan;
     let mut next_collection_study = next_collection_scan;
-    let mut next_stockfish_census = progress.as_ref().map(|_| Instant::now());
-    let mut stockfish_page_size = 64;
     while !*shutdown.borrow() {
-        if next_stockfish_census.is_some_and(|due| Instant::now() >= due) {
-            let deadline = Instant::now() + Duration::from_millis(15);
-            let page = writer.forecast(deadline, Some(&shutdown), move |db| {
-                crate::writer::bounded_transaction(db, deadline, |tx| {
-                    crate::capture_publication::advance_stockfish_backlog(tx, stockfish_page_size)
-                })
-            });
-            next_stockfish_census = match page {
-                Ok(true) => None,
-                outcome => {
-                    stockfish_page_size = if outcome.is_ok() {
-                        (stockfish_page_size + 8).min(512)
-                    } else {
-                        (stockfish_page_size / 2).max(1)
-                    };
-                    Some(Instant::now() + Duration::from_millis(250))
-                }
-            };
-        }
         if let Some(job) = deferred {
             match yield_turn(&writer, Instant::now() + CLAIM_WAIT, job, None, 0) {
                 Ok(()) => deferred = None,

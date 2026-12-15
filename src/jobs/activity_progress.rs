@@ -34,7 +34,10 @@ pub(super) struct Observer {
 }
 
 impl Observer {
-    pub fn start(path: &Path) -> Self {
+    pub fn start(
+        path: &Path,
+        advance_stockfish_census: impl Fn(usize) -> anyhow::Result<bool> + Send + 'static,
+    ) -> Self {
         let (inbox, receiver) = sync_channel::<Address>(32);
         let path = path.to_owned();
         let stop = Arc::new(AtomicBool::new(false));
@@ -47,6 +50,8 @@ impl Observer {
                 };
                 let mut work: VecDeque<Scan> = VecDeque::new();
                 let mut next_engine_observation = Instant::now();
+                let mut census_complete = false;
+                let mut census_page_size = 64;
                 while !stopping.load(Ordering::Relaxed) {
                     match receiver.recv_timeout(Duration::from_millis(250)) {
                         Ok(address) => {
@@ -70,6 +75,13 @@ impl Observer {
                         db.progress_handler(0, None::<fn() -> bool>);
                         if !finished {
                             work.push_back(scan);
+                        }
+                    }
+                    if !census_complete {
+                        match advance_stockfish_census(census_page_size) {
+                            Ok(true) => census_complete = true,
+                            Ok(false) => census_page_size = (census_page_size + 8).min(512),
+                            Err(_) => census_page_size = (census_page_size / 2).max(1),
                         }
                     }
                     if began >= next_engine_observation {
