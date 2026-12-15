@@ -1287,9 +1287,11 @@ pub(crate) mod tests {
             .into_iter::<Observation>()
             .collect::<std::result::Result<_, _>>()?;
         batch.version = version;
-        apply_detector(&mut db, &batch)?;
+        let admissions = apply_prepared_detector(&mut db, &batch, &MaterialAudits::new())?;
+        assert_eq!(admissions.findings, 1);
+        assert_eq!(admissions.searches, 0);
         let after = db.total_changes();
-        assert!(apply_detector(&mut db, &batch).is_err());
+        assert!(apply_prepared_detector(&mut db, &batch, &MaterialAudits::new()).is_err());
         assert_eq!(db.total_changes(), after);
         assert_eq!(db.query_row("SELECT detector_version FROM fork_findings", [], |row| row.get::<_, i64>(0))?, version);
         Ok(())
@@ -1720,9 +1722,7 @@ pub(crate) mod tests {
             finished: true,
             cursor: None,
         };
-        let admissions = apply_prepared_detector(&mut db, &batch, &MaterialAudits::new())?;
-        assert_eq!(admissions.findings, 1);
-        assert_eq!(admissions.searches, 0);
+        apply_detector(&mut db, &batch)?;
         assert!(apply_detector(&mut db, &batch).is_err());
         assert!(job_store::pending_game(&db, scan)?.is_none());
         assert_eq!(

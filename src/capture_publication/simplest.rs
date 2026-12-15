@@ -1736,7 +1736,8 @@ mod tests {
         assert_eq!(offered(CollectionAdmission::RecentOnly)?, "ordinary");
         assert_eq!(offered(CollectionAdmission::RecentAndArchive)?, "collection");
         let tx = db.transaction()?;
-        advance_collection_reuse(&tx, 1, CollectionAdmission::RecentOnly)?;
+        let fallback = advance_collection_reuse(&tx, 1, CollectionAdmission::RecentOnly)?;
+        assert_eq!((fallback.findings, fallback.searches), (1, 0));
         let count_pending = || -> Result<i64> {
             Ok(tx.query_row("SELECT count(*) FROM game_puzzle_reuse_pending", [], |row| row.get(0))?)
         };
@@ -1746,8 +1747,11 @@ mod tests {
             [], |row| row.get(0),
         )?;
         assert!(fresh_created, "Unavailable score reuse must leave its own scoring admission");
-        advance_collection_reuse(&tx, 1, CollectionAdmission::RecentAndArchive)?;
+        let fallback = advance_collection_reuse(&tx, 1, CollectionAdmission::RecentAndArchive)?;
+        assert_eq!((fallback.findings, fallback.searches), (1, 0));
         assert_eq!(count_pending()?, 0);
+        let replay = advance_collection_reuse(&tx, 1, CollectionAdmission::RecentAndArchive)?;
+        assert_eq!((replay.findings, replay.searches), (0, 0));
         tx.commit()?;
         assert_eq!(reads.load(Ordering::Relaxed), 0, "Qualification read Runner archive control");
         Ok(())
