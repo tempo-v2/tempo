@@ -218,12 +218,12 @@ test("mounted Study delivers the same opening commands and effects for every tit
   }
   try {
     const titles = [() => "Italian opening", revision => revision === 6 ? "Before rename" : "After rename", () => undefined];
-    for (const { miss, nudge, earlyLeave, interrupted, retained } of [
+    for (const { miss, nudge, earlyLeave, interrupted, retained, edited } of [
       {}, { miss: true }, { nudge: true }, { earlyLeave: true },
-      { interrupted: true }, { interrupted: true, retained: true },
+      { interrupted: true }, { interrupted: true, retained: true }, { edited: true },
     ]) {
       let baseline;
-      for (const title of earlyLeave ? titles.slice(0, 1) : titles) {
+      for (const title of earlyLeave || edited ? titles.slice(0, 1) : titles) {
         desktop = title(6) !== undefined;
         const module = { exports: {} };
         new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
@@ -235,14 +235,14 @@ test("mounted Study delivers the same opening commands and effects for every tit
           ...accepted.opening, phase: "changed", revision: accepted.opening.revision + 1,
           feedback: null, assessment: null,
         } };
-        const initial = retained ? changed : prompt;
+        const initial = retained || edited ? changed : prompt;
         const leave = [{ kind: "leave" }, null];
-        const steps = earlyLeave || retained ? [leave] : interrupted
+        const steps = earlyLeave || retained || edited ? [leave] : interrupted
           ? [lineSteps[0], [{ kind: "advance" }, changed], leave] : lineSteps;
         let current = initial;
         const trace = { commands: [], posted: [], next: [], saved: [], resolved: [], effects: [] };
         let notesReads = 0;
-        const probeMenu = !miss && !nudge && !earlyLeave && !interrupted && title(6) === "Italian opening";
+        const probeMenu = !edited && !miss && !nudge && !earlyLeave && !interrupted && title(6) === "Italian opening";
         const playReply = probeMenu ? Promise.withResolvers() : null;
         const leaveReply = probeMenu || earlyLeave ? Promise.withResolvers() : null;
         const nextReply = probeMenu ? Promise.withResolvers() : null;
@@ -251,6 +251,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
         let lostOpeningReceipt;
         let retryOpeningReply;
         let firstCurrent = true;
+        let editedReads = 0;
         globalThis.openingJournal = {
           pending: null,
           leave: null,
@@ -278,6 +279,11 @@ test("mounted Study delivers the same opening commands and effects for every tit
           switch (url.pathname) {
             case "/api/context": return Response.json({ dataset });
             case "/api/study":
+              if (edited && trace.next.length) {
+                editedReads += 1;
+                if (editedReads <= 4) return Response.json({ code: "view_unavailable" }, { status: 503 });
+                return Response.json({ ...prompt, attempt: run + 1, opening: { ...prompt.opening, run: run + 1 } });
+              }
               if (retained && firstCurrent) {
                 Object.defineProperty(document, "hidden", { value: true, configurable: true });
                 firstCurrent = false;
@@ -297,6 +303,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
               const next = JSON.parse(options.body);
               assert.deepEqual(next, { dataset, after: null });
               trace.next.push(next);
+              if (edited) return Response.json({ code: "stale_dataset" }, { status: 409 });
               if (trace.next.length === 1) return loseDelivery(3000)();
               if (nextReply) await nextReply.promise;
               return Response.json(interrupted ? {
@@ -358,9 +365,26 @@ test("mounted Study delivers the same opening commands and effects for every tit
         try {
           const sounds = { play() {}, cancel() {} };
           const render = (overlayOpen = false) => root.render(createElement(Notifications, null,
-            createElement(Study, { sounds, overlayOpen, playbackDelayMs: 0, onEditCard: () => assert.fail("unexpected editor") }),
+            createElement(Study, { sounds, overlayOpen, openingEdited: edited ? { dataset } : undefined, playbackDelayMs: 0, onEditCard: () => assert.fail("unexpected editor") }),
             createElement(ToastOutlet, { surface: "page" })));
           await act(async () => render());
+          if (edited) {
+            await until(() => button("Retry next card"), "the edited opening handed off its accepted Leave");
+            assert.deepEqual(trace.resolved, trace.posted);
+            assert.deepEqual(trace.posted.map(intent => intent.action.kind), ["leave"]);
+            await act(async () => button("Retry next card").click());
+            await until(() => button("Retry"), "Current exhausted its read budget", 450);
+            assert.equal(editedReads, 4);
+            assert.equal(document.querySelector(".board-display"), null);
+            assert.ok(document.querySelector(".study-board-wait").contains(button("Retry")));
+            await act(async () => button("Retry").click());
+            await until(() => button("Reveal answer"), "manual recovery adopted the authoritative successor");
+            assert.equal(editedReads, 5);
+            assert.equal(trace.next.length, 1);
+            assert.equal(trace.posted.length, 1);
+            assert.deepEqual(trace.effects, []);
+            continue;
+          }
           await until(() => retained ? !!document.querySelector(".board-display") : button("Reveal answer") &&
             document.querySelector(".study-queue-summary").textContent.includes("1 review"),
           "opening board and aggregate counts arrive");

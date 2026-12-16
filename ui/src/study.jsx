@@ -1369,7 +1369,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       <button disabled={pending || studyCovered} onClick={() => run(retry.current)}>Retry</button>
     </div>
     : reconnectingRead ? <p role="status">Reconnecting to Study…</p> : null;
-  const returningToStudy = pending && returningFromEdit(card);
+  const returningToStudy = returningFromEdit(card);
   const heading = <>
     <div className="study-title-row">
       {tacticBacklog ? <h2>{tacticBacklog.label}</h2> : <h1>Study</h1>}
@@ -1432,7 +1432,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       <button disabled={pending} onClick={() => run(retry.current)}>{error.studyNext ? "Retry next card" : "Retry"}</button>
     </div>);
   if (returningToStudy) return withNote(<ExerciseLayout label="Study" top={heading}
-    board={<div className="study-board-wait">{readStatus ?? <p role="status">Returning to Study…</p>}</div>}>
+    board={<div className="study-board-wait">
+      {readStatus || continuationError || <p role="status">Returning to Study…</p>}
+    </div>}>
     {focusControls}
   </ExerciseLayout>);
   if (opening) return withNote(<>
