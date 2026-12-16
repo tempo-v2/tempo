@@ -91,7 +91,7 @@ its slot until storage stops. The cache child exits if storage remains
 blocked for another 250 ms. The server reaps it and retries after 30 seconds.
 Cache readiness and recovery are independent of service readiness.
 
-Lookups make at most two indexed reads. A write validates the frame's
+Lookups make at most two indexed reads. Cold lookups open existing files read-only and leave absent partitions uncreated. A write validates the frame's
 32 KiB limit, checks available space, and inserts one frame. Capacity
 reclaims up to 32 oldest admissions in the destination partition per
 transaction. Reads do not reorder entries. The compact partition stores

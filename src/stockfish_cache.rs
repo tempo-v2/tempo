@@ -179,15 +179,31 @@ pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result
 }
 
 struct Partition {
-    db: Connection,
+    path: PathBuf,
+    db: Option<Connection>,
+    writable: bool,
     page_limit: u64,
     allocated_pages: u64,
 }
 
 impl Partition {
-    fn open(path: &Path, page_limit: u64) -> Result<Self> {
-        let db = Connection::open_with_flags(
+    fn new(path: PathBuf, page_limit: u64) -> Self {
+        Self {
             path,
+            db: None,
+            writable: false,
+            page_limit,
+            allocated_pages: 0,
+        }
+    }
+
+    fn open_writer(&mut self) -> Result<()> {
+        if self.writable {
+            return Ok(());
+        }
+        self.db = None;
+        let db = Connection::open_with_flags(
+            &self.path,
             OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         db.busy_timeout(Duration::ZERO)?;
@@ -198,9 +214,9 @@ impl Partition {
             "Unexpected Stockfish cache page size"
         );
         let cap: u64 =
-            db.pragma_update_and_check(None, "max_page_count", page_limit, |row| row.get(0))?;
+            db.pragma_update_and_check(None, "max_page_count", self.page_limit, |row| row.get(0))?;
         ensure!(
-            cap == page_limit,
+            cap == self.page_limit,
             "Stockfish cache exceeds its partition budget"
         );
         db.execute_batch(
@@ -213,17 +229,31 @@ impl Partition {
             ) STRICT;
         ",
         )?;
-        let allocated_pages = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
-        Ok(Self {
-            db,
-            page_limit,
-            allocated_pages,
-        })
+        self.db = Some(db);
+        self.writable = true;
+        Ok(())
     }
 
-    fn get(&self, key: &[u8; 32]) -> Result<Option<Value>> {
+    fn get(&mut self, key: &[u8; 32]) -> Result<Option<Value>> {
+        if self.db.is_none() {
+            let metadata = match fs::symlink_metadata(&self.path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            ensure!(metadata.is_file(), "Unsafe Stockfish cache partition");
+            let db = Connection::open_with_flags(
+                &self.path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+            )?;
+            db.busy_timeout(Duration::ZERO)?;
+            self.allocated_pages = metadata.len().div_ceil(PAGE_BYTES);
+            self.db = Some(db);
+        }
         let row = self
             .db
+            .as_ref()
+            .context("Stockfish cache partition unavailable")?
             .query_row(
                 "SELECT frame,stored_at FROM frames WHERE digest=?1",
                 [key.as_slice()],
@@ -240,7 +270,11 @@ impl Partition {
     }
 
     fn page_count(&self, pragma: &str) -> Result<u64> {
-        Ok(self.db.pragma_query_value(None, pragma, |row| row.get(0))?)
+        Ok(self
+            .db
+            .as_ref()
+            .context("Stockfish cache partition unavailable")?
+            .pragma_query_value(None, pragma, |row| row.get(0))?)
     }
 
     fn put(
@@ -250,10 +284,16 @@ impl Partition {
         stored_at: Option<i64>,
         deadline: Instant,
     ) -> Result<u64> {
+        ensure!(Instant::now() < deadline, "Stockfish cache deadline passed");
+        self.open_writer()?;
         self.allocated_pages = self.page_count("page_count")?;
         let spare = self.page_limit.saturating_sub(self.allocated_pages)
             + self.page_count("freelist_count")?;
-        let tx = self.db.transaction()?;
+        let tx = self
+            .db
+            .as_mut()
+            .context("Stockfish cache partition unavailable")?
+            .transaction()?;
         let evicted = if spare < RECLAIM_PAGES {
             tx.execute("DELETE FROM frames WHERE sequence IN (SELECT sequence FROM frames ORDER BY sequence LIMIT ?1)", [RECLAIM_ROWS])? as u64
         } else {
@@ -284,8 +324,8 @@ impl Cache {
         Ok(Self {
             directory: directory.clone(),
             partitions: [
-                Partition::open(&directory.join("stockfish-compact.sqlite3"), capacity[0])?,
-                Partition::open(&directory.join("stockfish-multiline.sqlite3"), capacity[1])?,
+                Partition::new(directory.join("stockfish-compact.sqlite3"), capacity[0]),
+                Partition::new(directory.join("stockfish-multiline.sqlite3"), capacity[1]),
             ],
             min_free,
             evictions: 0,
@@ -310,8 +350,8 @@ impl Cache {
         match request {
             Request::CacheGet { key, .. } => {
                 let key = digest(&key)?;
-                for partition in &self.partitions {
-                    if let Some(value) = partition.get(&key)? {
+                for partition in &mut self.partitions {
+                    if let Ok(Some(value)) = partition.get(&key) {
                         return Ok(value);
                     }
                 }
@@ -509,6 +549,45 @@ mod tests {
     }
 
     #[test]
+    fn cold_lookup_and_paused_writes_leave_absent_partition_uncreated() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let limits = [96, 96];
+        let mut initial = Cache::open(directory.path(), limits, 0)?;
+        let address = "ab".repeat(32);
+        let frame = frame(1, 200);
+        assert!(initial.put(&digest(&address)?, &frame, Some(17), deadline)?);
+        drop(initial);
+
+        let mut cache = Cache::open(directory.path(), limits, u64::MAX)?;
+        let untouched = cache.partitions[1].path.clone();
+        assert_eq!(
+            cache.dispatch(
+                Request::CacheGet {
+                    key: address,
+                    expires: 0
+                },
+                deadline
+            )?,
+            json!({"frame": frame, "stored_at":17})
+        );
+        assert_eq!(
+            cache.dispatch(
+                Request::CacheGet {
+                    key: "ff".repeat(32),
+                    expires: 0
+                },
+                deadline
+            )?,
+            Value::Null
+        );
+        assert!(!cache.put(&key(1), &self::frame(2, 2000), None, deadline)?);
+        assert!(!untouched.exists());
+        assert!(cache.status().writes_paused);
+        Ok(())
+    }
+
+    #[test]
     fn cache_hit_and_status_require_only_addressed_reads() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use std::sync::{
@@ -522,23 +601,23 @@ mod tests {
         let frame = frame(2, 900);
         let key = "00".repeat(32);
         assert!(cache.put(&digest(&key)?, &frame, Some(17), deadline)?);
+        assert!(cache.put(&[1; 32], &self::frame(1, 200), None, deadline)?);
         let rejected = Arc::new(AtomicUsize::new(0));
         for partition in &cache.partitions {
-            partition.db.flush_prepared_statement_cache();
+            let db = partition.db.as_ref().context("Test partition missing")?;
+            db.flush_prepared_statement_cache();
             let rejected = rejected.clone();
-            partition
-                .db
-                .authorizer(Some(move |context: AuthContext<'_>| match context.action {
-                    AuthAction::Select
-                    | AuthAction::Read {
-                        table_name: "frames",
-                        column_name: "digest" | "frame" | "stored_at",
-                    } => Authorization::Allow,
-                    _ => {
-                        rejected.fetch_add(1, Ordering::Relaxed);
-                        Authorization::Deny
-                    }
-                }));
+            db.authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                AuthAction::Select
+                | AuthAction::Read {
+                    table_name: "frames",
+                    column_name: "digest" | "frame" | "stored_at",
+                } => Authorization::Allow,
+                _ => {
+                    rejected.fetch_add(1, Ordering::Relaxed);
+                    Authorization::Deny
+                }
+            }));
         }
 
         let result = cache.dispatch(Request::CacheGet { key, expires: 0 }, deadline)?;

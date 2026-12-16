@@ -64,6 +64,7 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::first_game_tactic_answer_keeps_its_prepared_successor
     check_boundary daily_store::tests::game_offer_scan_continues_after_optional_checkpoint_writer_expires
     check_boundary optional_read::tests::study_reader_reuses_idle_handles_and_releases_snapshots
+    check_boundary stockfish_cache::tests::cold_lookup_and_paused_writes_leave_absent_partition_uncreated
     check_boundary stockfish_cache::tests::seed_ignores_malformed_predecessor_frames
     check_boundary stockfish_cache::tests::cache_hit_and_status_require_only_addressed_reads
     check_boundary stockfish_cache::tests::queued_request_keeps_its_client_deadline
