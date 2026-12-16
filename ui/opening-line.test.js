@@ -494,6 +494,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
             assert.equal(toast(), shownToast, "opening and closing the menu does not replay the toast");
             if (miss === "reveal") await clickAction("Play shown move");
             else await move("c2c3");
+            await until(() => !button("Play shown move"), "the displayed correction settles");
+            assert.equal(toast(), null, "the correction toast clears when its board changes");
           } else {
             if (nudge) {
               await move("d2d4");

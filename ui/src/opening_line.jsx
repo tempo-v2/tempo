@@ -335,7 +335,7 @@ export function OpeningLineBoard({
   const auto = useRef(null);
   const submittedCard = useRef(null);
   const notifiedCorrection = useRef(null);
-  const { notify } = useNotifications();
+  const { notify, dismiss } = useNotifications();
   const feedback = line.feedback;
   const correction = line.phase === "correction";
   const changed = line.phase === "changed";
@@ -396,11 +396,18 @@ export function OpeningLineBoard({
   const shown = line.guide ?? feedback?.shown;
   const shownNotation = correction ? play(new Chess(card.fen), shown).san : null;
   const correctionRating = correction ? feedback.rating : null;
+  useEffect(() => () => {
+    const notice = notifiedCorrection.current;
+    if (notice?.revision !== line.revision) return;
+    dismiss(notice.id);
+    notifiedCorrection.current = null;
+  }, [dismiss, line.revision, correction]);
+
   useEffect(() => {
-    if (!shownNotation || !feedbackAvailable || actionsOpen || notifiedCorrection.current === line.revision) return;
-    notifiedCorrection.current = line.revision;
+    if (!shownNotation || !feedbackAvailable || actionsOpen || notifiedCorrection.current?.revision === line.revision) return;
     const review = correctionRating === "Again" ? " Marked for review." : "";
-    notify(`Your repertoire move is ${shownNotation}.${review}`);
+    const id = notify(`Your repertoire move is ${shownNotation}.${review}`);
+    notifiedCorrection.current = { revision: line.revision, id };
   }, [actionsOpen, correctionRating, feedbackAvailable, line.revision, notify, shownNotation]);
 
   const directed = line.role === "teach" || correction;
