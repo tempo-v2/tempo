@@ -56,14 +56,18 @@ pub(crate) fn supervise(
                 .stdout(std::process::Stdio::null())
                 .kill_on_drop(true)
                 .spawn()?;
-            let group = child.id().context("Missing Stockfish cache process group")?;
+            let group = child
+                .id()
+                .context("Missing Stockfish cache process group")?;
             let result = tokio::select! {
                 biased;
                 _ = stop.wait_for(|stopped| *stopped) => None,
                 result = wait_without_reaping(group) => Some(result),
             };
             let status = stop_cache_group(&mut child, group).await?;
-            let Some(result) = result else { return Ok(()); };
+            let Some(result) = result else {
+                return Ok(());
+            };
             result?;
             eprintln!("Stockfish cache process exited: {status}");
             tokio::select! {
@@ -80,7 +84,12 @@ async fn wait_without_reaping(pid: u32) -> Result<()> {
         // the supervisor never signals a recycled process group.
         let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
         let result = unsafe {
-            libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT)
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
         };
         if result != 0 {
             let error = std::io::Error::last_os_error();
@@ -96,11 +105,16 @@ async fn wait_without_reaping(pid: u32) -> Result<()> {
 
 async fn stop_cache_group(child: &mut Child, group: u32) -> Result<std::process::ExitStatus> {
     // The supervisor created this group for the cache daemon and its probes.
-    unsafe { libc::killpg(group as i32, libc::SIGKILL); }
+    unsafe {
+        libc::killpg(group as i32, libc::SIGKILL);
+    }
     let status = tokio::time::timeout(Duration::from_secs(1), child.wait()).await??;
     let deadline = Instant::now() + Duration::from_secs(1);
     while unsafe { libc::killpg(group as i32, 0) } == 0 {
-        ensure!(Instant::now() < deadline, "Stockfish cache process group did not stop");
+        ensure!(
+            Instant::now() < deadline,
+            "Stockfish cache process group did not stop"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     Ok(status)
@@ -694,13 +708,14 @@ mod tests {
     #[tokio::test]
     async fn exited_cache_does_not_leave_its_probe_running() -> Result<()> {
         let mut child = Command::new("/bin/sh")
-            .args(["-c", "sleep 20 & printf '%s\n' "$!"; exit 75"])
+            .args(["-c", "sleep 20 & echo $!; exit 75"])
             .stdout(std::process::Stdio::piped())
             .process_group(0)
             .kill_on_drop(true)
             .spawn()?;
         let pid = child.id().context("Missing cache test group")?;
-        let mut output = tokio::io::BufReader::new(child.stdout.take().context("Missing group test pipe")?);
+        let mut output =
+            tokio::io::BufReader::new(child.stdout.take().context("Missing group test pipe")?);
         let mut line = String::new();
         use tokio::io::AsyncBufReadExt;
         tokio::time::timeout(Duration::from_secs(1), output.read_line(&mut line)).await??;
@@ -709,7 +724,10 @@ mod tests {
         let status = stop_cache_group(&mut child, pid).await?;
         assert_eq!(status.code(), Some(75));
         assert_eq!(unsafe { libc::kill(probe, 0) }, -1);
-        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
         Ok(())
     }
 
