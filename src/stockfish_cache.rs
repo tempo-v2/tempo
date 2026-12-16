@@ -741,11 +741,16 @@ exit 75
         let observed = tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if let Ok(pid) = fs::read_to_string(&probe)
-                    && let Ok(pid) = pid.trim().parse::<i32>()
-                    && unsafe { libc::kill(pid, 0) } == -1
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                    && let Ok(pid) = pid.trim().parse::<u32>()
                 {
-                    break;
+                    let output = Command::new("/bin/ps")
+                        .args(["-o", "stat=", "-p", &pid.to_string()])
+                        .output()
+                        .await?;
+                    let state = String::from_utf8_lossy(&output.stdout);
+                    if state.trim().is_empty() || state.trim().starts_with('Z') {
+                        return anyhow::Ok(());
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
@@ -753,7 +758,7 @@ exit 75
         .await;
         stop.send(true).ok();
         supervisor.await??;
-        observed.context("The abnormal exit left its usage probe alive")?;
+        observed.context("The abnormal exit left its usage probe alive")??;
         Ok(())
     }
 
