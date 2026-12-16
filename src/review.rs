@@ -3848,6 +3848,9 @@ mod tests {
         let first = open(&mut db, now)?;
         let correction = command(&mut db, &first, json!({"kind":"reveal"}), now)?;
         assert_eq!(correction["opening"]["feedback"]["rating"], "Again");
+        // This fixture has three due tactics so the retry can be solved on the
+        // same day. The prepared-order test exercises both spacing endpoints.
+        db.execute("UPDATE opening_route_miss SET required_completions=3", [])?;
         let obligation: (String, i64) = db.query_row(
             "SELECT due_day,due_at FROM opening_next_study_day",
             [],
