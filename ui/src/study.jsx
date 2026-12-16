@@ -1369,6 +1369,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       <button disabled={pending || studyCovered} onClick={() => run(retry.current)}>Retry</button>
     </div>
     : reconnectingRead ? <p role="status">Reconnecting to Study…</p> : null;
+  const returningToStudy = pending && returningFromEdit(card);
   const heading = <>
     <div className="study-title-row">
       {tacticBacklog ? <h2>{tacticBacklog.label}</h2> : <h1>Study</h1>}
@@ -1396,7 +1397,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           onClick={() => onMarkedCards(recoveryDataset)}>Marked cards</ActionMenuButton>}
       </div>}
     </div>
-    {card && readStatus}
+    {card && !returningToStudy && readStatus}
     {(focus || tacticBacklog) && nextPreparing &&
       <div className="study-count-status">{summaryStatus}</div>}
     {tacticBacklog && resuming && card && <p>Continuing your active Study card before the backlog.</p>}
@@ -1430,9 +1431,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     : <div className="error" role="alert">{error.message}{" "}
       <button disabled={pending} onClick={() => run(retry.current)}>{error.studyNext ? "Retry next card" : "Retry"}</button>
     </div>);
-  if (pending && returningFromEdit(card)) return withNote(<ExerciseLayout label="Study" top={heading}>
+  if (returningToStudy) return withNote(<ExerciseLayout label="Study" top={heading}
+    board={<div className="study-board-wait">{readStatus ?? <p role="status">Returning to Study…</p>}</div>}>
     {focusControls}
-    <p role="status">Returning to Study…</p>
   </ExerciseLayout>);
   if (opening) return withNote(<>
     <OpeningLineBoard key={`${card.dataset}/${opening.run}`} card={card} heading={heading} sounds={sounds}

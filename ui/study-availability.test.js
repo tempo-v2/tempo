@@ -95,6 +95,7 @@ test("mounted Study pauses required reads and bounds retries for Current and Con
           contextReads += 1;
           if (contextReads === 2) contextRetry.resolve();
           if (contextReads === 4) contextExhausted.resolve();
+          if (contextReads < 5) return unavailable();
           if (contextReads === 5) return Response.json({ code: "context_error", error: "Context failed." }, { status: 503 });
           if (contextReads === 6) throw new TypeError("Load failed");
           contextRecovered.resolve();
@@ -131,7 +132,7 @@ test("mounted Study pauses required reads and bounds retries for Current and Con
       await firstFailure.promise;
     });
     await act(async () => renderStudy(true));
-    await wait(350);
+    await act(async () => { await wait(350); });
     assert.equal(currentReads, 2, "the retry delay must stop while Study is covered");
     await act(async () => renderStudy());
     await act(async () => {
@@ -171,7 +172,7 @@ test("mounted Study pauses required reads and bounds retries for Current and Con
       window.dispatchEvent(new window.Event("online"));
     });
     assert.match(main.querySelector('[role="alert"]').textContent, /Context failed/);
-    await wait(350);
+    await act(async () => { await wait(350); });
     assert.equal(contextReads, 5, "a different 503 code must not retry automatically");
     assert.equal(nextCommands, 0);
 
