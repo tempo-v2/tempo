@@ -962,7 +962,9 @@ mod tests {
         };
         let missed = command(&mut db, &first, json!({"kind":"play","movement":"d2d4"}))?;
         assert_eq!(missed["view"]["opening"]["feedback"]["rating"], "Again");
-        let correction = command(&mut db, &missed["view"], json!({"kind":"replay"}))?;
+        let correction = command(&mut db, &missed["view"], json!({
+            "kind": "play", "movement": missed["view"]["opening"]["guide"],
+        }))?;
         command(&mut db, &correction["view"], json!({"kind":"leave"}))?;
         let gate: String =
             db.query_row("SELECT line FROM opening_route_miss", [], |row| row.get(0))?;
