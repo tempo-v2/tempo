@@ -1,6 +1,11 @@
 //! The accepted opening miss, plus bounded completion evidence for Queue.
 use anyhow::Result;
+use rand::Rng;
 use rusqlite::{Connection, OptionalExtension};
+
+const MIN_COMPLETIONS: usize = 3;
+const MAX_COMPLETIONS: usize = 15;
+const RECENT_LIMIT: usize = MAX_COMPLETIONS + 1;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Address {
@@ -18,6 +23,7 @@ pub(crate) struct Miss {
     pub epoch: i64,
     pub assessment: i64,
     pub after: i64,
+    required: usize,
 }
 
 /// Study looks up only the authoritative miss identity at its issued target.
@@ -41,7 +47,7 @@ pub(crate) fn route_is_paused(db: &Connection, line: &str, version: &str) -> Res
 
 pub(crate) fn for_route(db: &Connection, line: &str, version: &str) -> Result<Option<Miss>> {
     db.query_row(
-        "SELECT ply,card,answer_version,reply_epoch,assessment,after_completion,route_epoch
+        "SELECT ply,card,answer_version,reply_epoch,assessment,after_completion,route_epoch,required_completions
          FROM opening_route_miss m WHERE line=?1 AND version=?2
            AND EXISTS(SELECT 1 FROM current_opening_route_pause p WHERE (p.line,p.version)=(m.line,m.version))",
         (line, version),
@@ -53,6 +59,7 @@ pub(crate) fn for_route(db: &Connection, line: &str, version: &str) -> Result<Op
                 epoch: row.get(3)?,
                 assessment: row.get(4)?,
                 after: row.get(5)?,
+                required: row.get(7)?,
             })
         },
     ).optional().map_err(Into::into)
@@ -76,17 +83,18 @@ pub(crate) fn record(
     replaces: Option<i64>,
     completion_basis: i64,
 ) -> Result<()> {
+    let required = rand::rng().random_range(MIN_COMPLETIONS..=MAX_COMPLETIONS);
     let wrote = db.execute(
-        "INSERT INTO opening_route_miss(line,version,route_epoch,ply,card,answer_version,reply_epoch,assessment,after_completion)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?10)
+        "INSERT INTO opening_route_miss(line,version,route_epoch,ply,card,answer_version,reply_epoch,assessment,after_completion,required_completions)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?10,?11)
          ON CONFLICT(line) DO UPDATE SET version=excluded.version,route_epoch=excluded.route_epoch,ply=excluded.ply,card=excluded.card,
            answer_version=excluded.answer_version,reply_epoch=excluded.reply_epoch,assessment=excluded.assessment,
-           after_completion=excluded.after_completion
+           after_completion=excluded.after_completion, required_completions=excluded.required_completions
          WHERE opening_route_miss.assessment IS ?9 OR opening_route_miss.version<>excluded.version
             OR opening_route_miss.route_epoch<>excluded.route_epoch
             OR NOT EXISTS(SELECT 1 FROM current_opening_route_pause p
                           WHERE (p.line,p.version)=(opening_route_miss.line,opening_route_miss.version))",
-        (&route.line, &route.version, route.route_epoch, route.ply, card, answer_version, epoch, assessment, replaces, completion_basis),
+        (&route.line, &route.version, route.route_epoch, route.ply, card, answer_version, epoch, assessment, replaces, completion_basis, required),
     )?;
     anyhow::ensure!(wrote == 1, crate::study::Conflict::Attempt);
     Ok(())
@@ -105,25 +113,25 @@ pub(crate) fn accept_correct(
 
 pub(crate) fn recent(db: &Connection) -> Result<Vec<(String, i64)>> {
     let mut query = db.prepare_cached(
-        "SELECT card,completed FROM study_recent_completion ORDER BY completed DESC LIMIT 4",
+        "SELECT card,completed FROM study_recent_completion ORDER BY completed DESC LIMIT ?1",
     )?;
-    let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let rows = query.query_map([RECENT_LIMIT], |row| Ok((row.get(0)?, row.get(1)?)))?;
     rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
 }
 
-fn threshold(recent: &[(String, i64)], except: &str) -> i64 {
-    recent.iter().filter(|(card, _)| card != except).nth(2).map_or(0, |(_, seq)| *seq)
+fn threshold(recent: &[(String, i64)], except: &str, required: usize) -> i64 {
+    recent.iter().filter(|(card, _)| card != except).nth(required - 1).map_or(0, |(_, seq)| *seq)
 }
 
 pub(crate) fn ready(miss: &Miss, recent: &[(String, i64)]) -> bool {
-    threshold(recent, &miss.card) > miss.after
+    threshold(recent, &miss.card, miss.required) > miss.after
 }
 
 pub(crate) fn offer(
     db: &Connection, assessment: i64, card: &str,
 ) -> Result<Option<Miss>> {
     db.query_row(
-        "SELECT m.line,m.version,m.ply,m.answer_version,m.reply_epoch,m.after_completion,m.route_epoch
+        "SELECT m.line,m.version,m.ply,m.answer_version,m.reply_epoch,m.after_completion,m.route_epoch,m.required_completions
          FROM opening_route_miss m WHERE m.assessment=?1 AND m.card=?2
           AND EXISTS(SELECT 1 FROM current_opening_route_pause p WHERE (p.line,p.version)=(m.line,m.version))",
         (assessment, card),
@@ -134,6 +142,7 @@ pub(crate) fn offer(
             epoch: row.get(4)?,
             assessment,
             after: row.get(5)?,
+            required: row.get(7)?,
         }),
     ).optional().map_err(Into::into)
 }
@@ -154,52 +163,52 @@ pub(crate) fn candidate_page(
     recent: &[(String, i64)],
     after: (i64, i64),
 ) -> Result<(Vec<Candidate>, Option<(i64, i64)>)> {
-    let common = threshold(recent, "");
-    if common == 0 {
-        return Ok((Vec::new(), None));
-    }
-    let excluding_top = recent.get(3).map_or(0, |(_, seq)| *seq);
-    let mut query = db.prepare_cached(
-        "WITH page AS MATERIALIZED (
-           SELECT line,version,card,assessment,after_completion
-           FROM opening_route_miss INDEXED BY opening_route_miss_completion
-           WHERE after_completion<?1 AND (after_completion,assessment)>(?11,?12)
-           ORDER BY after_completion,assessment LIMIT ?7
-         )
-         SELECT m.card,p.availability_version,p.schedule_version,m.assessment,m.after_completion,
-           coalesce(p.active=1
-             AND (m.after_completion<?2 OR m.card NOT IN (?3,?4,?5))
-             AND EXISTS(SELECT 1 FROM current_opening_route_pause x WHERE (x.line,x.version)=(m.line,m.version))
-             AND EXISTS(SELECT 1 FROM active_opening_routes a WHERE a.id=m.line
-                        AND (?8 IS NULL OR (a.repertoire_id=?8 AND a.color=?9))
-                        AND (?10 IS NULL OR a.id=?10))
-             AND NOT EXISTS(SELECT 1 FROM study_card_holds h
-                 WHERE h.card=m.card AND (h.until_day IS NULL OR h.until_day>?6)),0)
-         FROM page m LEFT JOIN prepared_queue p ON p.card_id=m.card
-         ORDER BY m.after_completion,m.assessment",
+    // A global page can only contain keys from the first page of each
+    // indexed spacing range. Hydrate at most one merged page.
+    let mut ranges = db.prepare_cached(
+        "SELECT after_completion,assessment
+         FROM opening_route_miss INDEXED BY opening_route_miss_spacing
+         WHERE required_completions=?1 AND after_completion<?2
+           AND (after_completion,assessment)>(?3,?4)
+         ORDER BY after_completion,assessment LIMIT ?5",
     )?;
-    let (repertoire, color, line) = focus.map_or((None,None,None), |(r,c,l)| (Some(r),Some(c),l));
-    let mut rows = query.query((
-        common, excluding_top, &recent[0].0, &recent[1].0, &recent[2].0, day, limit,
-        repertoire, color, line, after.0, after.1,
-    ))?;
-    let mut offers = Vec::new();
-    let mut count = 0;
-    let mut cursor = after;
-    while let Some(row) = rows.next()? {
-        count += 1;
-        cursor = (row.get(4)?, row.get(3)?);
-        if row.get(5)? {
-            offers.push(Candidate {
-                card: row.get(0)?,
-                availability: row.get(1)?,
-                schedule: row.get(2)?,
-                assessment: cursor.1,
-                after: cursor.0,
-            });
+    let mut keys = Vec::new();
+    for required in MIN_COMPLETIONS..=MAX_COMPLETIONS.min(recent.len()) {
+        let cutoff = recent[required - 1].1;
+        let rows = ranges.query_map((required, cutoff, after.0, after.1, limit), |row| {
+            Ok(((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?), required))
+        })?;
+        for row in rows {
+            keys.push(row?);
         }
     }
-    Ok((offers, (count == limit).then_some(cursor)))
+    keys.sort_unstable_by_key(|(key, _)| *key);
+    keys.truncate(limit);
+    let next = keys.last().filter(|_| keys.len() == limit).map(|(key, _)| *key);
+    let mut query = db.prepare_cached(
+        "SELECT m.card,p.availability_version,p.schedule_version
+         FROM opening_route_miss m JOIN prepared_queue p ON p.card_id=m.card
+         WHERE m.assessment=?1 AND p.active=1
+           AND EXISTS(SELECT 1 FROM current_opening_route_pause x WHERE (x.line,x.version)=(m.line,m.version))
+           AND EXISTS(SELECT 1 FROM active_opening_routes a WHERE a.id=m.line
+                      AND (?3 IS NULL OR (a.repertoire_id=?3 AND a.color=?4))
+                      AND (?5 IS NULL OR a.id=?5))
+           AND NOT EXISTS(SELECT 1 FROM study_card_holds h
+               WHERE h.card=m.card AND (h.until_day IS NULL OR h.until_day>?2))",
+    )?;
+    let (repertoire, color, line) = focus.map_or((None,None,None), |(r,c,l)| (Some(r),Some(c),l));
+    let mut offers = Vec::new();
+    for ((after, assessment), required) in keys {
+        let row = query.query_row((assessment, day, repertoire, color, line), |row| {
+            Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+        }).optional()?;
+        if let Some((card, availability, schedule)) = row
+            && threshold(recent, &card, required) > after
+        {
+            offers.push(Candidate { card, availability, schedule, assessment, after });
+        }
+    }
+    Ok((offers, next))
 }
 
 pub(crate) fn has_pending(db: &Connection) -> Result<bool> {
@@ -224,34 +233,40 @@ pub(crate) fn completed(db: &Connection, card: &str) -> Result<bool> {
          ON CONFLICT(card) DO UPDATE SET completed=excluded.completed",
         (card,clock),
     )?;
-    if let Some((oldest, _)) = before.get(3).filter(|_| !before.iter().any(|(prior, _)| prior == card)) {
+    if let Some((oldest, _)) = before.get(RECENT_LIMIT - 1).filter(|_| !before.iter().any(|(prior, _)| prior == card)) {
         db.execute("DELETE FROM study_recent_completion WHERE card=?1", [oldest])?;
     }
     let after = recent(db)?;
-    let exceptions: std::collections::BTreeSet<_> = before.iter().take(3).chain(after.iter().take(3))
-        .map(|(card, _)| card.as_str()).collect();
-    let crossed = |except: Option<&str>, from: i64, to: i64| -> Result<bool> {
-        if to <= from { return Ok(false); }
-        let mut query = db.prepare_cached(if except.is_some() {
-            "SELECT EXISTS(SELECT 1 FROM opening_route_miss WHERE card=?3
-               AND after_completion>=?1 AND after_completion<?2)"
-        } else {
-            "SELECT EXISTS(SELECT 1 FROM opening_route_miss WHERE after_completion>=?1 AND after_completion<?2)"
-        })?;
-        Ok(if let Some(except) = except {
-            query.query_row((from,to,except), |row| row.get(0))?
-        } else {
-            query.query_row((from,to), |row| row.get(0))?
-        })
-    };
-    // The indexed common threshold may request one extra rebuild. Must not
-    // scan every matching obligation to prove that misses exclude their own
-    // card. Offer preparation and issuance apply the exact distinct threshold.
-    let mut dirty = crossed(None, threshold(&before,""), threshold(&after,""))?;
-    for except in exceptions {
-        dirty |= crossed(Some(except), threshold(&before,except), threshold(&after,except))?;
+    let mut common = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM opening_route_miss INDEXED BY opening_route_miss_spacing
+           WHERE required_completions=?1 AND after_completion>=?2 AND after_completion<?3)",
+    )?;
+    let mut by_card = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM opening_route_miss INDEXED BY opening_route_miss_card_spacing
+           WHERE required_completions=?1 AND card=?2 AND after_completion>=?3 AND after_completion<?4)",
+    )?;
+    for required in MIN_COMPLETIONS..=MAX_COMPLETIONS.min(after.len()) {
+        let prior = threshold(&before, "", required);
+        let current = threshold(&after, "", required);
+        // As in preparation, a common cutoff may include a card that has
+        // to exclude itself. Issuance always checks the exact cutoff.
+        if current > prior && common.query_row((required, prior, current), |row| row.get(0))? {
+            return Ok(true);
+        }
+        let exceptions: std::collections::BTreeSet<_> =
+            before.iter().take(required).chain(after.iter().take(required))
+                .map(|(card, _)| card.as_str()).collect();
+        for except in exceptions {
+            let prior = threshold(&before, except, required);
+            let current = threshold(&after, except, required);
+            if current > prior
+                && by_card.query_row((required, except, prior, current), |row| row.get(0))?
+            {
+                return Ok(true);
+            }
+        }
     }
-    Ok(dirty)
+    Ok(false)
 }
 
 
@@ -281,20 +296,25 @@ mod tests {
             route_epoch: crate::opening_catalog::line_epoch(&db, &line)?.context("current route")?,
             line, version: chess::id(&[&raw]), ply: 0,
         };
-        let make_miss = |db: &Connection, replaces| -> Result<i64> {
+        let make_miss = |db: &Connection, replaces, required| -> Result<i64> {
             db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
             let assessment = db.last_insert_rowid();
             record(db, &address, &card, &version, epoch, assessment, replaces, completion_basis(db)?)?;
+            db.execute(
+                "UPDATE opening_route_miss SET required_completions=?1 WHERE assessment=?2",
+                (required, assessment),
+            )?;
             Ok(assessment)
         };
-        let first = make_miss(&db, None)?;
+        let first = make_miss(&db, None, MIN_COMPLETIONS)?;
         let ready_now = |db: &Connection| -> Result<bool> {
             let miss = for_route(db, &address.line, &address.version)?.context("one outstanding route miss")?;
             Ok(ready(&miss, &recent(db)?))
         };
         let dataset = crate::db::dataset(&db)?;
         let fen = chess::fen(&chess::position("")?);
-        for other in ["a", "b", "c"] {
+        let others: Vec<_> = (0..MAX_COMPLETIONS).map(|i| format!("other-{i:02}")).collect();
+        for other in &others {
             db.execute(
                 "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
                  VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'))",
@@ -310,21 +330,27 @@ mod tests {
             Ok(attempt)
         };
         assert!(!ready_now(&db)?);
-        finish_other(&mut db, "a")?;
-        finish_other(&mut db, "b")?;
-        finish_other(&mut db, "c")?;
+        finish_other(&mut db, &others[0])?;
+        finish_other(&mut db, &others[1])?;
+        finish_other(&mut db, &others[2])?;
         assert!(ready_now(&db)?);
-        let second = make_miss(&db, Some(first))?;
+        let second = make_miss(&db, Some(first), MAX_COMPLETIONS)?;
         assert_ne!(second,first);
         assert!(!accept_correct(&db, &address, &card, &version, first)?);
         assert!(!ready_now(&db)?, "the new assessment must wait on new completions");
-        let a1 = finish_other(&mut db, "a")?;
-        let a2 = finish_other(&mut db, "a")?;
+        let a1 = finish_other(&mut db, &others[0])?;
+        let a2 = finish_other(&mut db, &others[0])?;
         assert_ne!(a1,a2);
-        finish_other(&mut db, "b")?;
+        finish_other(&mut db, &others[1])?;
         assert!(!ready_now(&db)?, "three accepted assessments of two cards do not release the re-miss");
-        finish_other(&mut db, "c")?;
+        for other in &others[2..MAX_COMPLETIONS - 1] {
+            finish_other(&mut db, other)?;
+        }
+        completed(&db, &card)?;
+        assert!(!ready_now(&db)?, "the retried card cannot be its own fifteenth completion");
+        finish_other(&mut db, &others[MAX_COMPLETIONS - 1])?;
         assert!(ready_now(&db)?);
+        assert_eq!(recent(&db)?.len(), RECENT_LIMIT);
         assert!(accept_correct(&db, &address, &card, &version, second)?);
         assert!(for_route(&db, &address.line, &address.version)?.is_none());
         Ok(())

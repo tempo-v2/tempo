@@ -2996,7 +2996,7 @@ pub fn prepare_test_day(db: &mut Connection, now: i64) -> Result<()> {
         Database::add_game_study_queue_fixture(db)?;
     }
     if !current_opening_queue {
-        Database::install_opening_retry(db)?;
+        Database::install_opening_retry(db, true)?;
     }
     let result = prepare_required_test_day(db, now).and_then(|_| game_openings::prepare_test(db, now));
     if !current_opening_queue {
@@ -3241,7 +3241,7 @@ mod tests {
             (Lane::Day, true, "prepared_queue") => &["active", "availability_version", "card_id", "due_at", "kind", "reserved", "tactic_source"],
             (Lane::Day, true, "study_order_state") => &["basis", "captured_revision", "revision", "singleton"],
             (Lane::Due | Lane::Order, false, "opening_route_miss") =>
-                &["line", "version", "route_epoch", "ply", "card", "answer_version", "reply_epoch", "assessment", "after_completion"],
+                &["line", "version", "route_epoch", "ply", "card", "answer_version", "reply_epoch", "assessment", "after_completion", "required_completions"],
             (Lane::Due | Lane::Order, false, "current_opening_route_pause") => &["line", "version"],
             (Lane::Due | Lane::Order, false, "active_opening_route_identity") => &["id", "epoch"],
             (Lane::Due | Lane::Order, false, "opening_catalog_line_epoch") =>
@@ -3894,7 +3894,10 @@ mod tests {
         }));
         let again = review::opening_command_at(&mut db, command(&issued, json!({"kind":"reveal"}))?, previous)?;
         assert_eq!(again["view"]["opening"]["feedback"]["rating"], "Again");
-        review::opening_command_at(&mut db, command(&again["view"], json!({"kind":"leave"}))?, previous)?;
+        let corrected = review::opening_command_at(&mut db, command(&again["view"], json!({
+            "kind":"play", "movement":again["view"]["opening"]["guide"],
+        }))?, previous)?;
+        review::opening_command_at(&mut db, command(&corrected["view"], json!({"kind":"leave"}))?, previous)?;
         // Reconstruct the predecessor's accepted card-level Queue effect.
         let retry: (String, i64) = db.query_row(
             "DELETE FROM opening_route_miss RETURNING card,assessment", [],

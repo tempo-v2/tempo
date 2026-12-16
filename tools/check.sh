@@ -154,7 +154,7 @@ case "${1:-develop}" in
     check_boundary daily_store::opening_pass::tests::ready_group_keeps_late_anchor_on_shortest_prefix
     check_boundary daily_store::opening_pass::tests::alternate_routes_stop_after_first_unadmitted_probe
     check_boundary daily_store::opening_pass::tests::retry_on_an_authored_prelude_requires_a_current_exact_prefix
-    check_boundary daily_store::order::tests::missed_opening_waits_for_three_distinct_accepted_cards_and_resumes_in_order
+    check_boundary daily_store::order::tests::missed_opening_waits_for_its_saved_distinct_accepted_cards_and_resumes_in_order
     check_boundary daily_store::order::tests::predecessor_accepted_miss_handoff_preserves_its_saved_repeat
     check_boundary daily_store::order::tests::withdrawn_predecessor_prompt_cannot_resume_on_a_restored_route
     check_boundary daily_store::order::tests::retry_scan_does_not_restart_at_rejected_exact_witnesses
@@ -394,6 +394,7 @@ case "${1:-develop}" in
     check_boundary opening_miss::tests::retired_and_restored_reply_or_reset_rejects_an_unaccepted_preview
     check_boundary opening_miss::tests::schema_78_miss_receipt_and_pending_tokens_survive_authority_migration
     check_boundary opening_line::tests::accepted_miss_handoff_survives_day_rollover_or_authored_reply_withdrawal
+    check_boundary db::tests::opening_retry_spacing_preserves_schema_102_obligation
     check_boundary opening_line::tests::opening_adapter_stages_assessment_without_writing_learning_or_queue
     check_boundary writer::tests::claimed_background_unavailable_is_not_retried
     check_boundary db::interactive::tests::claimed_tactic_save_delivers_its_receipt_after_the_admission_deadline

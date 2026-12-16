@@ -340,7 +340,7 @@ export function OpeningLineBoard({
   const replay = ["replay", "show"].includes(line.role);
   const blind = line.phase === "prompt" && !replay && line.role !== "teach";
   const missed = correction && feedback?.correct === false;
-  const interactive = line.phase === "prompt" && !replay || correction && !missed;
+  const interactive = line.phase === "prompt" && !replay || correction;
   const { arrival } = line;
   const motion = useBoardPlayback({
     identity: `opening/${card.dataset}/${line.run}`, revision: line.revision,
@@ -363,7 +363,7 @@ export function OpeningLineBoard({
   }, [held, sounds]);
   const accepted = line.phase === "accepted";
   const automaticAction = complete || changed || accepted && feedback?.correct === false ? "leave"
-    : replay || missed ? "replay" : accepted ? "advance" : null;
+    : replay ? "replay" : accepted ? "advance" : null;
   useEffect(() => {
     if (!automaticAction || blocked || held || moving || actionsOpen) return;
     const decision = `${line.revision}/${automaticAction}`;
@@ -391,6 +391,7 @@ export function OpeningLineBoard({
     send({ kind: "play", movement, repertoire_retry: true });
   };
   const shown = line.guide ?? feedback?.shown;
+  const shownNotation = correction ? play(new Chess(card.fen), shown).san : null;
   const directed = line.role === "teach" || correction;
   const guideShapes = shown && !moving && !motion.previewed && directed
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
@@ -415,10 +416,12 @@ export function OpeningLineBoard({
   };
   const context = <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>;
   return <>
-    <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board} />
+    <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board}>
+      {missed && !moving && <p role="status">Correct the move: {shownNotation}</p>}
+    </ExerciseLayout>
     {!moving && (line.repertoire_nudge || correction) && <ActionMenuSlot group="exercise">
       <p>{line.repertoire_nudge ? `Try the move for ${label || "this repertoire"}.`
-        : <>Your repertoire move is {play(new Chess(card.fen), shown).san}.
+        : <>Your repertoire move is {shownNotation}.
           {feedback.rating === "Again" && " Marked for review."}</>}</p>
     </ActionMenuSlot>}
     {blind && <ActionMenuButton group="exercise" icon="reveal" disabled={locked}
@@ -426,9 +429,9 @@ export function OpeningLineBoard({
     {actionsOpen && line.role === "teach" && !moving && <ActionMenuSlot group="exercise">
       <p>Play {play(new Chess(card.fen), shown).san}</p>
     </ActionMenuSlot>}
-    {correction && !missed && <ActionMenuButton group="exercise" className="primary" disabled={locked}
+    {correction && <ActionMenuButton group="exercise" className="primary" disabled={locked}
       ref={nextButton} aria-keyshortcuts="Space" onClick={() => acceptMove(shown)}>Play shown move</ActionMenuButton>}
-    {!complete && !changed && <ActionMenuButton group="exercise" {...leaveProps}>Leave line</ActionMenuButton>}
+    {!complete && !changed && !missed && <ActionMenuButton group="exercise" {...leaveProps}>Leave line</ActionMenuButton>}
     {!changed && cardActions?.(moving || held || blocked)}
     {actionsOpen && visibleResult && (annotations?.played.length > 0 || !badges && annotations?.move.length > 0) &&
       <ActionMenuSlot group="card">

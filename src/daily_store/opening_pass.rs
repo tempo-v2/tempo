@@ -693,8 +693,12 @@ mod tests {
         let assessment = db.last_insert_rowid();
         let exact = opening_retry::Address { route_epoch: crate::opening_catalog::line_epoch(&db,&line)?.unwrap(), line, version: chess::id(&[&raw]), ply: 4 };
         opening_retry::record(&db, &exact, &card, &version, epoch, assessment, None, 0)?;
-        for other in ["a", "b", "c"] {
-            opening_retry::completed(&db, other)?;
+        let required: i64 = db.query_row(
+            "SELECT required_completions FROM opening_route_miss WHERE assessment=?1",
+            [assessment], |r| r.get(0),
+        )?;
+        for index in 0..required {
+            opening_retry::completed(&db, &format!("other-{index}"))?;
         }
         while !queue_store::seed_batch(&mut db)? {}
         daily_store::prepare_test_day(&mut db, now)?;
