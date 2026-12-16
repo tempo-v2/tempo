@@ -135,8 +135,8 @@ impl CachedAnalysis {
 }
 
 pub trait AnalysisCache: Send + Sync {
-    fn get(&self, key: String) -> CacheFuture<'_, Option<CachedAnalysis>>;
-    fn put(&self, key: String, frame: Analysis) -> CacheFuture<'_, ()>;
+    fn get(&self, key: String, until: Instant) -> CacheFuture<'_, Option<CachedAnalysis>>;
+    fn put(&self, key: String, frame: Analysis, until: Instant) -> CacheFuture<'_, ()>;
 }
 
 #[derive(PartialEq, Eq)]
@@ -385,7 +385,7 @@ impl Stockfish {
                     None => tokio::select! {
                         biased;
                         () = &mut cancel => return Err(Error::Cancelled),
-                        cached = tokio::time::timeout_at(until.into(), cache.get(key.clone())) => {
+                        cached = tokio::time::timeout_at(until.into(), cache.get(key.clone(), until)) => {
                             cached.ok().flatten().map(|entry| {
                                 let age = entry.age();
                                 (entry.frame, CacheHit::Disk { age })
@@ -419,7 +419,7 @@ impl Stockfish {
                             state.recent.push_back((key.clone(), frame.clone()));
                         }
                         let until = deadline.min(Instant::now() + Duration::from_millis(30));
-                        let _ = tokio::time::timeout_at(until.into(), cache.put(key, frame.clone())).await;
+                        let _ = tokio::time::timeout_at(until.into(), cache.put(key, frame.clone(), until)).await;
                     }
                 }
                 result[index] = Some(frame);

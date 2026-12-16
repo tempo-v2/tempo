@@ -791,18 +791,22 @@ impl tempo_stockfish_analysis::AnalysisCache for ManagedCache {
     fn get(
         &self,
         key: String,
+        until: std::time::Instant,
     ) -> tempo_stockfish_analysis::CacheFuture<'_, Option<tempo_stockfish_analysis::CachedAnalysis>> {
         Box::pin(async move {
-            let frame = wire::encode_frame(&Message::CacheGet { key }).ok()?;
+            let expires = wire::cache_expires(until.saturating_duration_since(std::time::Instant::now())).ok()?;
+            let frame = wire::encode_frame(&Message::CacheGet { key, expires }).ok()?;
             let value = request_frame(&self.0, &frame).await.ok()?;
             serde_json::from_value(value).ok()
         })
     }
 
-    fn put(&self, key: String, frame: Analysis) -> tempo_stockfish_analysis::CacheFuture<'_, ()> {
+    fn put(&self, key: String, frame: Analysis, until: std::time::Instant) -> tempo_stockfish_analysis::CacheFuture<'_, ()> {
         Box::pin(async move {
-            if let Ok(frame) = serde_json::to_value(frame)
-                && let Ok(bytes) = wire::encode_frame(&Message::CachePut { key, frame })
+            if let (Ok(frame), Ok(expires)) = (
+                serde_json::to_value(frame),
+                wire::cache_expires(until.saturating_duration_since(std::time::Instant::now())),
+            ) && let Ok(bytes) = wire::encode_frame(&Message::CachePut { key, frame, expires })
             {
                 let _ = request_frame(&self.0, &bytes).await;
             }
@@ -1032,7 +1036,7 @@ done
             for _ in 0..5 {
                 let (mut stream, _) = cache.accept().await?;
                 let reply = match wire::read::<Message>(&mut stream).await? {
-                    Message::CacheGet { key } => {
+                    Message::CacheGet { key, .. } => {
                         reads += 1;
                         if let Some((expected_key, frame)) = &stored {
                             assert_eq!(&key, expected_key);
@@ -1045,7 +1049,7 @@ done
                             Value::Null
                         }
                     }
-                    Message::CachePut { key, frame } => {
+                    Message::CachePut { key, frame, .. } => {
                         writes += 1;
                         stored = Some((key, frame));
                         Value::Null

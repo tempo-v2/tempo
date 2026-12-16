@@ -86,7 +86,7 @@ directory. The engine worker sends only a digest or a digest and a complete
 frame over the existing owner-only socket. The cache has no dataset or
 dataset writer handle. Each request has a 64 KiB wire limit, a 50 ms server
 deadline, a client budget of up to 30 ms within the original search deadline,
-and one physical storage slot. A disconnected or expired delivery retains
+and one physical storage slot. The worker forwards its monotonic deadline so waiting at the socket cannot extend the budget. A disconnected or expired delivery retains
 its slot until storage stops. The cache child exits if storage remains
 blocked for another 250 ms. The server reaps it and retries after 30 seconds.
 Cache readiness and recovery are independent of service readiness.

@@ -11,7 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tempo_activity_wire::StockfishCache;
-use tokio::{net::UnixListener, time::timeout_at};
+use tokio::{
+    net::{UnixListener, UnixStream},
+    time::timeout_at,
+};
 #[cfg(not(test))]
 use tokio::{sync::watch, task::JoinHandle};
 
@@ -43,6 +46,7 @@ pub(crate) fn supervise(
                 .arg(directory)
                 .arg(owner.to_string())
                 .arg(std::process::id().to_string())
+                .env("TOKIO_WORKER_THREADS", "1")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .kill_on_drop(true)
@@ -80,6 +84,24 @@ fn current_parent() -> u32 {
     unsafe { libc::getppid() as u32 }
 }
 
+async fn receive(stream: &mut UnixStream, owner: u32) -> Result<Option<(Request, Instant)>> {
+    let server_deadline = Instant::now() + DELIVERY;
+    if stream.peer_cred()?.uid() != owner {
+        return Ok(None);
+    }
+    let request = timeout_at(server_deadline.into(), wire::read(stream)).await??;
+    let expires = match &request {
+        Request::CacheGet { expires, .. } | Request::CachePut { expires, .. } => *expires,
+        _ => return Ok(None),
+    };
+    let now = Instant::now();
+    let remaining = Duration::from_nanos(expires.saturating_sub(wire::cache_clock()?));
+    if remaining.is_zero() || remaining > wire::CACHE_CLIENT_TIMEOUT {
+        return Ok(None);
+    }
+    Ok(Some((request, server_deadline.min(now + remaining))))
+}
+
 pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result<()> {
     ensure!(
         parent > 1 && current_parent() == parent,
@@ -114,23 +136,18 @@ pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result
             }
             result = listener.accept() => result?,
         };
-        let deadline = Instant::now() + DELIVERY;
-        if stream.peer_cred().map(|peer| peer.uid()).ok() != Some(owner) {
-            continue;
-        }
-        let Ok(Ok(request)) = timeout_at(deadline.into(), wire::read(&mut stream)).await else {
+        let Ok(Some((request, deadline))) = receive(&mut stream, owner).await else {
             continue;
         };
         let directory = directory.clone();
         let mut work = tokio::task::spawn_blocking(move || {
             let result = (|| {
+                ensure!(Instant::now() < deadline, "Stockfish cache deadline passed");
                 if cache.is_none() {
                     cache = Some(Cache::open(&directory, MAIN_PAGES, MIN_FREE)?);
                 }
                 let cache = cache.as_mut().context("Stockfish cache unavailable")?;
-                let response = cache.dispatch(request, deadline);
-                cache.report();
-                response
+                cache.dispatch(request, deadline)
             })();
             (cache, result)
         });
@@ -140,6 +157,9 @@ pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result
                 cache = returned;
                 if let Ok(response) = response {
                     let _ = timeout_at(deadline.into(), wire::send(&mut stream, &response)).await;
+                }
+                if let Some(cache) = &cache {
+                    tempo_activity_wire::publish_stockfish_cache(cache.status());
                 }
             }
             Err(_) => {
@@ -161,6 +181,7 @@ pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result
 struct Partition {
     db: Connection,
     page_limit: u64,
+    allocated_pages: u64,
 }
 
 impl Partition {
@@ -192,7 +213,12 @@ impl Partition {
             ) STRICT;
         ",
         )?;
-        Ok(Self { db, page_limit })
+        let allocated_pages = db.pragma_query_value(None, "page_count", |row| row.get(0))?;
+        Ok(Self {
+            db,
+            page_limit,
+            allocated_pages,
+        })
     }
 
     fn get(&self, key: &[u8; 32]) -> Result<Option<Value>> {
@@ -224,9 +250,8 @@ impl Partition {
         stored_at: Option<i64>,
         deadline: Instant,
     ) -> Result<u64> {
-        let spare = self
-            .page_limit
-            .saturating_sub(self.page_count("page_count")?)
+        self.allocated_pages = self.page_count("page_count")?;
+        let spare = self.page_limit.saturating_sub(self.allocated_pages)
             + self.page_count("freelist_count")?;
         let tx = self.db.transaction()?;
         let evicted = if spare < RECLAIM_PAGES {
@@ -249,8 +274,8 @@ struct Cache {
     directory: PathBuf,
     partitions: [Partition; 2],
     min_free: u64,
-    status: StockfishCache,
-    sampled: Option<Instant>,
+    evictions: u64,
+    writes_paused: bool,
 }
 
 impl Cache {
@@ -263,39 +288,27 @@ impl Cache {
                 Partition::open(&directory.join("stockfish-multiline.sqlite3"), capacity[1])?,
             ],
             min_free,
-            status: StockfishCache {
-                bytes: 0,
-                evictions: 0,
-                writes_paused: false,
-            },
-            sampled: None,
+            evictions: 0,
+            writes_paused: false,
         })
     }
 
-    fn report(&mut self) {
-        if self
-            .sampled
-            .is_none_or(|sampled| sampled.elapsed() >= Duration::from_secs(1))
-        {
-            self.sampled = Some(Instant::now());
-            if let Ok(bytes) = self.partitions.iter().try_fold(0u64, |total, partition| {
-                partition
-                    .page_count("page_count")
-                    .map(|pages| total + pages * PAGE_BYTES)
-            }) {
-                self.status.bytes = bytes;
-            }
-            if let Ok(available) = fs2::available_space(&self.directory) {
-                self.status.writes_paused = available < self.min_free;
-            }
+    fn status(&self) -> StockfishCache {
+        StockfishCache {
+            bytes: self
+                .partitions
+                .iter()
+                .map(|partition| partition.allocated_pages * PAGE_BYTES)
+                .sum(),
+            evictions: self.evictions,
+            writes_paused: self.writes_paused,
         }
-        tempo_activity_wire::publish_stockfish_cache(self.status);
     }
 
     fn dispatch(&mut self, request: Request, deadline: Instant) -> Result<Value> {
         ensure!(Instant::now() < deadline, "Stockfish cache deadline passed");
         match request {
-            Request::CacheGet { key } => {
+            Request::CacheGet { key, .. } => {
                 let key = digest(&key)?;
                 for partition in &self.partitions {
                     if let Some(value) = partition.get(&key)? {
@@ -304,7 +317,7 @@ impl Cache {
                 }
                 Ok(Value::Null)
             }
-            Request::CachePut { key, frame } => {
+            Request::CachePut { key, frame, .. } => {
                 self.put(
                     &digest(&key)?,
                     &frame,
@@ -336,14 +349,14 @@ impl Cache {
             frame["status"] == "evaluated" && !lines.is_empty(),
             "Invalid Stockfish frame"
         );
-        self.status.writes_paused = fs2::available_space(&self.directory)? < self.min_free;
-        if self.status.writes_paused {
+        self.writes_paused = fs2::available_space(&self.directory)? < self.min_free;
+        if self.writes_paused {
             return Ok(false);
         }
         let compact = lines.len() == 1 && encoded.len() <= 1024;
         let evicted =
             self.partitions[usize::from(!compact)].put(key, &encoded, stored_at, deadline)?;
-        self.status.evictions = self.status.evictions.saturating_add(evicted);
+        self.evictions = self.evictions.saturating_add(evicted);
         Ok(true)
     }
 }
@@ -427,6 +440,84 @@ mod tests {
         json!({"status": "evaluated", "lines": vec!["x".repeat(payload); lines]})
     }
 
+    #[tokio::test]
+    async fn queued_request_keeps_its_client_deadline() -> Result<()> {
+        let directory = tempfile::tempdir_in("/tmp")?;
+        let address = directory.path().join("cache");
+        let listener = UnixListener::bind(&address)?;
+        let owner = fs::metadata(directory.path())?.uid();
+        let get = |expires| Request::CacheGet {
+            key: "ab".repeat(32),
+            expires,
+        };
+        let mut client = UnixStream::connect(&address).await?;
+        wire::send(
+            &mut client,
+            &get(wire::cache_expires(wire::CACHE_CLIENT_TIMEOUT)?),
+        )
+        .await?;
+        tokio::time::sleep(wire::CACHE_CLIENT_TIMEOUT + Duration::from_millis(5)).await;
+        let (mut first, _) = listener.accept().await?;
+        assert!(receive(&mut first, owner).await?.is_none());
+
+        let mut client = UnixStream::connect(&address).await?;
+        wire::send(
+            &mut client,
+            &get(wire::cache_expires(wire::CACHE_CLIENT_TIMEOUT)?),
+        )
+        .await?;
+        let (mut second, _) = listener.accept().await?;
+        let Some((_, deadline)) = receive(&mut second, owner).await? else {
+            anyhow::bail!("Fresh cache request was not admitted");
+        };
+        assert!(deadline <= Instant::now() + wire::CACHE_CLIENT_TIMEOUT);
+        Ok(())
+    }
+
+    #[test]
+    fn cache_hit_and_status_require_only_addressed_reads() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let directory = tempfile::tempdir()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut cache = Cache::open(directory.path(), [96, 96], 0)?;
+        let frame = frame(2, 900);
+        let key = "00".repeat(32);
+        assert!(cache.put(&digest(&key)?, &frame, Some(17), deadline)?);
+        let rejected = Arc::new(AtomicUsize::new(0));
+        for partition in &cache.partitions {
+            partition.db.flush_prepared_statement_cache();
+            let rejected = rejected.clone();
+            partition
+                .db
+                .authorizer(Some(move |context: AuthContext<'_>| match context.action {
+                    AuthAction::Select
+                    | AuthAction::Read {
+                        table_name: "frames",
+                        column_name: "digest" | "frame" | "stored_at",
+                    } => Authorization::Allow,
+                    _ => {
+                        rejected.fetch_add(1, Ordering::Relaxed);
+                        Authorization::Deny
+                    }
+                }));
+        }
+
+        let result = cache.dispatch(Request::CacheGet { key, expires: 0 }, deadline)?;
+        assert_eq!(result, json!({"frame": frame, "stored_at": 17}));
+        assert!(cache.status().bytes > 0);
+        assert_eq!(rejected.load(Ordering::Relaxed), 0);
+
+        // The former response path sampled page counts before returning a hit.
+        assert!(cache.partitions[0].page_count("page_count").is_err());
+        assert_eq!(rejected.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
     #[test]
     fn keeps_old_exact_keys_and_resumes_after_low_space() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -445,11 +536,11 @@ mod tests {
             Some(json!({"frame": result, "stored_at":17}))
         );
         assert!(!cache.put(&key(4200), &result, Some(17), deadline)?);
-        assert!(cache.status.writes_paused);
+        assert!(cache.status().writes_paused);
         assert!(cache.partitions[0].get(&key(4200))?.is_none());
         cache.min_free = 0;
         assert!(cache.put(&key(4200), &result, Some(17), deadline)?);
-        assert!(!cache.status.writes_paused);
+        assert!(!cache.status().writes_paused);
         assert!(cache.partitions[0].get(&key(4200))?.is_some());
         Ok(())
     }
@@ -466,7 +557,7 @@ mod tests {
         for index in 0..350 {
             cache.put(&key(index), &multi, None, deadline)?;
         }
-        assert!(cache.status.evictions > 0);
+        assert!(cache.status().evictions > 0);
         assert!(cache.partitions[1].get(&key(0))?.is_none());
         assert!(cache.partitions[1].get(&key(349))?.is_some());
         assert!(cache.partitions[0].get(&key(1000))?.is_some());

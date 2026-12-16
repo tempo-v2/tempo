@@ -227,7 +227,9 @@ pub struct StockfishCache {
 static STOCKFISH_CACHE: std::sync::Mutex<Option<StockfishCache>> = std::sync::Mutex::new(None);
 
 pub fn publish_stockfish_cache(status: StockfishCache) {
-    *STOCKFISH_CACHE.lock().unwrap() = Some(status);
+    if let Ok(mut latest) = STOCKFISH_CACHE.try_lock() {
+        *latest = Some(status);
+    }
 }
 
 pub enum CacheHit {
