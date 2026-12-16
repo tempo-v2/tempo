@@ -2724,6 +2724,9 @@ async fn main() -> Result<()> {
             let directory = PathBuf::from(directory);
             tokio::task::spawn_blocking(move || daily_forecast::worker(&directory)).await?
         }
+        [command, directory] if command == "stockfish-cache-usage" => {
+            stockfish_cache::describe_usage(Path::new(directory))
+        }
         [command, directory, owner, parent] if command == "serve-stockfish-cache" => {
             stockfish_cache::serve(PathBuf::from(directory), owner.parse()?, parent.parse()?).await
         }

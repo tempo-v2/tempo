@@ -5,7 +5,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     fs::{self, DirBuilder, OpenOptions},
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -13,7 +13,9 @@ use std::{
 };
 use tempo_activity_wire::StockfishCache;
 use tokio::{
+    io::AsyncReadExt,
     net::{UnixListener, UnixStream},
+    process::{Child, Command},
     time::timeout_at,
 };
 #[cfg(not(test))]
@@ -120,24 +122,61 @@ fn disk_usage(directory: &Path) -> Result<u64> {
     Ok(bytes)
 }
 
-// The observer has one isolated filesystem slot for the lifetime of the cache
-// child. It owns no database handles and never runs on the request path.
-fn observe_usage(directory: PathBuf, report: Arc<Mutex<StockfishCache>>) {
-    let _ = std::thread::Builder::new()
-        .name("stockfish-cache-usage".into())
-        .spawn(move || {
-            loop {
-                let started = Instant::now();
-                if let Ok(bytes) = disk_usage(&directory)
-                    && started.elapsed() < DELIVERY
-                    && let Ok(mut status) = report.try_lock()
-                {
-                    status.bytes = bytes;
-                    tempo_activity_wire::publish_stockfish_cache(*status);
-                }
-                std::thread::park_timeout(Duration::from_secs(5));
-            }
-        });
+pub(crate) fn describe_usage(directory: &Path) -> Result<()> {
+    std::io::stdout().write_all(&disk_usage(directory)?.to_be_bytes())?;
+    Ok(())
+}
+
+async fn sample_child(mut child: Child, budget: Duration) -> Result<u64> {
+    let mut output = child
+        .stdout
+        .take()
+        .context("Missing Stockfish cache usage pipe")?;
+    let mut bytes = [0; 8];
+    match tokio::time::timeout(budget, async {
+        output.read_exact(&mut bytes).await?;
+        child.wait().await
+    })
+    .await
+    {
+        Ok(Ok(status)) if status.success() => Ok(u64::from_be_bytes(bytes)),
+        Ok(Ok(status)) => anyhow::bail!("Stockfish cache usage exited: {status}"),
+        result => {
+            child.start_kill().ok();
+            drop(output);
+            // Keep the observation slot until the helper physically exits.
+            child.wait().await?;
+            result??;
+            unreachable!("Successful usage helpers return above");
+        }
+    }
+}
+
+// The observer has one disposable process slot, no SQLite handles or role
+// in cache delivery. A stalled filesystem probe is terminated in isolation.
+async fn observe_usage(directory: PathBuf, report: Arc<Mutex<StockfishCache>>) {
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    loop {
+        let child = Command::new(&executable)
+            .arg("stockfish-cache-usage")
+            .arg(&directory)
+            .env("TOKIO_WORKER_THREADS", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        if let Ok(child) = child
+            && let Ok(bytes) = sample_child(child, Duration::from_millis(100)).await
+            && let Ok(mut status) = report.try_lock()
+        {
+            status.bytes = bytes;
+            tempo_activity_wire::publish_stockfish_cache(*status);
+        }
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
 }
 
 pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result<()> {
@@ -166,7 +205,7 @@ pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result
         evictions: 0,
         writes_paused: false,
     }));
-    observe_usage(directory.clone(), report.clone());
+    let usage = tokio::spawn(observe_usage(directory.clone(), report.clone()));
 
     let mut cache = None;
     let mut parent_check = tokio::time::interval(Duration::from_secs(1));
@@ -175,6 +214,7 @@ pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result
             biased;
             _ = parent_check.tick() => {
                 if current_parent() != parent {
+                    usage.abort();
                     return Ok(());
                 }
                 continue;
@@ -617,6 +657,38 @@ mod tests {
         assert!(!cache.put(&key(1), &self::frame(2, 2000), None, deadline)?);
         assert!(!untouched.exists());
         assert!(cache.writes_paused);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_usage_helper_is_killed_and_reaped() -> Result<()> {
+        let child = Command::new("/bin/sleep")
+            .arg("10")
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let pid = child.id().context("Missing usage helper PID")?;
+        let started = Instant::now();
+        let sample = sample_child(child, Duration::from_millis(40));
+        let cache = async {
+            let directory = tempfile::tempdir()?;
+            let mut cache = Cache::open(directory.path(), [96, 96], 0)?;
+            let frame = frame(1, 200);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            cache.put(&key(1), &frame, None, deadline)?;
+            assert!(cache.partitions[0].get(&key(1))?.is_some());
+            anyhow::Ok(())
+        };
+        let (sample, cache) = tokio::join!(sample, cache);
+        cache?;
+        assert!(sample.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Signal zero checks liveness without sending a signal.
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
         Ok(())
     }
 
