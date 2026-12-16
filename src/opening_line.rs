@@ -1174,10 +1174,9 @@ pub fn apply(
     let missed_feedback = accepted_miss_feedback(&run.state);
     let close_missed = matches!(action, Action::Advance)
         && run.state.phase == Phase::Accepted && missed_feedback;
-    let play_missed_feedback = run.state.phase == Phase::Correction && missed_feedback
-        && matches!(action, Action::Replay | Action::Play { .. });
+    let correct_accepted_miss = run.state.phase == Phase::Correction && missed_feedback;
     let next = run.state.index + usize::from(matches!(action, Action::Advance) && !close_missed);
-    let valid = matches!(action, Action::Leave) || close_missed || play_missed_feedback
+    let valid = matches!(action, Action::Leave) || close_missed || correct_accepted_miss
         || run.day == day
             && next < run.exercise.steps.len()
             && content_current(db, &run, next)?

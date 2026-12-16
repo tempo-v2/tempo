@@ -28,9 +28,13 @@ cues and the Study actions menu for commands.
 ## Visible behavior
 
 - A completed single answer or tactic demonstrates the missed or revealed move
-  with a green board cue and chess notation. Opening Study plays the authored
-  correction after a miss and advances to the next card. An accepted alternative
-  that leaves the route still offers **Play shown move** to restore the line.
+  with a green board cue and chess notation. After a miss or Reveal, Opening
+  Study shows the authored move on the same board and waits for the learner to
+  play it. **Play shown move** is also available in Study actions. The miss
+  records Again once. The guided correction ends the line without another
+  grade, and the missed move returns for blind recall after a saved random
+  wait of 3–15 distinct other completed Study cards. An accepted alternative
+  can still offer a guided return to its authored line.
 - A published missed-capture lesson can accept more than one move for the
   same material win. Feedback lists all issued answers and demonstrates one.
   Any optional engine preference is displayed separately from the assessment.
@@ -50,7 +54,7 @@ cues and the Study actions menu for commands.
   continue, the browser sends Leave and proceeds through its receipt to Next.
   Visibility, overlay, pending-command and failure holds
   apply to new and resumed results. Opening playback and completion have no
-  inline prompts or completion toast.
+  completion toast.
 - Completed ordinary Study cards use **Next card** and show **Good** when
   accepted. Ungraded opening context and automatic replay carry no assessment.
   An accepted alternate prefix reply may require a guided return to the

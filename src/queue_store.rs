@@ -1660,7 +1660,7 @@ mod tests {
                         && column_name == "epoch",
                 "opening_route_miss" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
                     && matches!(column_name, "line" | "version" | "route_epoch" | "ply" | "card" | "answer_version"
-                        | "reply_epoch" | "assessment" | "after_completion" | ""),
+                        | "reply_epoch" | "assessment" | "after_completion" | "required_completions" | ""),
                 "study_recent_completion" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
                     && matches!(column_name, "card" | "completed"),
                 "current_opening_route_pause" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)

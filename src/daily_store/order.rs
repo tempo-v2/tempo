@@ -2058,7 +2058,14 @@ mod tests {
     }
 
     #[test]
-    fn missed_opening_waits_for_three_distinct_accepted_cards_and_resumes_in_order() -> Result<()> {
+    fn missed_opening_waits_for_its_saved_distinct_accepted_cards_and_resumes_in_order() -> Result<()> {
+        for required in [3, 15] {
+            check_opening_retry_spacing(required)?;
+        }
+        Ok(())
+    }
+
+    fn check_opening_retry_spacing(required: i64) -> Result<()> {
         use crate::{review, study};
         use serde_json::{Value, json};
 
@@ -2114,10 +2121,17 @@ mod tests {
         let miss_command = json!({"kind":"play","movement":"f1c4"});
         let missed = command(&mut db, &view, miss_command.clone())?;
         assert_eq!(missed["view"]["opening"]["feedback"]["rating"], "Again");
+        let drawn: i64 = db.query_row(
+            "SELECT required_completions FROM opening_route_miss", [], |r| r.get(0),
+        )?;
+        assert!((3..=15).contains(&drawn));
         let writes = db.total_changes();
         assert_eq!(command(&mut db, &view, miss_command)?, missed);
         assert_eq!(db.total_changes(), writes);
-        let correction = command(&mut db, &missed["view"], json!({"kind":"replay"}))?;
+        // Pin a boundary value after proving that normal acceptance drew and
+        // saved a value and that receipt delivery performed no new writes.
+        db.execute("UPDATE opening_route_miss SET required_completions=?1", [required])?;
+        let correction = command(&mut db, &missed["view"], json!({"kind":"play","movement":"g1f3"}))?;
         assert_eq!(correction["view"]["opening"]["phase"], "complete");
         command(&mut db, &correction["view"], json!({"kind":"leave"}))?;
         db.execute(
@@ -2135,11 +2149,12 @@ mod tests {
             "the whole exact route waits even if earlier and later targets are due");
 
         let fen = crate::chess::fen(&crate::chess::position("")?);
-        for card in ["other-a", "other-b", "other-c"] {
+        for index in 0..required {
+            let card = format!("other-{index:02}");
             db.execute(
                 "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
                  VALUES(?1,'tactic',?1,'white',?2,?1,json_array('e2e4'))",
-                (card, &fen),
+                (&card, &fen),
             )?;
             db.execute(
                 "INSERT INTO learning VALUES(?1,5,3,?2,?2)", (card, now-86_400),
@@ -2150,8 +2165,11 @@ mod tests {
         let mut db = Database::open(&path)?;
         let now = Utc::now().timestamp();
         command_time.set(now);
+        assert_eq!(db.query_row(
+            "SELECT required_completions FROM opening_route_miss", [], |r| r.get::<_, i64>(0),
+        )?, required);
         let mut after = None;
-        for completed in 0..3 {
+        for completed in 0..required {
             super::super::prepare_test_day(&mut db, now)?;
             let next = review::next_at(&mut db, study::Next { after, dataset: Some(dataset.clone()) }, now)?
                 .context("ordinary intervening card")?;
@@ -2196,7 +2214,7 @@ mod tests {
             let pass = selected.opening_pass.context("prepared exact continuation")?;
             tx.flush_prepared_statement_cache();
             tx.authorizer(Some(|event: AuthContext<'_>| match event.action {
-                AuthAction::Read { table_name: "opening_route_miss", column_name: "after_completion" }
+                AuthAction::Read { table_name: "opening_route_miss", column_name: "after_completion" | "required_completions" }
                 | AuthAction::Read { table_name: "study_completion_clock" | "study_recent_completion"
                     | "queue_issued" | "queue_opening_pass" | "study_order_entry", .. } => Authorization::Deny,
                 _ => Authorization::Allow,
@@ -2276,7 +2294,7 @@ mod tests {
         let writes = db.total_changes();
         assert_eq!(review::opening_command_at(&mut db, serde_json::from_value(miss)?, now)?, accepted);
         assert_eq!(db.total_changes(), writes);
-        let correction = input(&accepted["view"], json!({"kind":"replay"}));
+        let correction = input(&accepted["view"], json!({"kind":"play","movement":"e2e4"}));
         let handoff = review::opening_command_at(&mut db, serde_json::from_value(correction.clone())?, now)?;
         assert_eq!(handoff["view"]["opening"]["phase"], "complete");
         assert_eq!(handoff["view"]["opening"]["index"], 0);
@@ -2370,8 +2388,11 @@ mod tests {
             &db, &crate::opening_retry::Address { route_epoch: crate::opening_catalog::line_epoch(&db,&line)?.unwrap(), line, version: crate::chess::id(&[&raw]), ply: 0 },
             &card, &version, epoch, accepted, None, 0,
         )?;
-        for other in ["completed-a", "completed-b", "completed-c"] {
-            crate::opening_retry::completed(&db, other)?;
+        let required: i64 = db.query_row(
+            "SELECT required_completions FROM opening_route_miss WHERE assessment=?1", [accepted], |r| r.get(0),
+        )?;
+        for index in 0..required {
+            crate::opening_retry::completed(&db, &format!("completed-{index}"))?;
         }
         let key = day_at(now)?;
         let quantum = super::super::Quantum::default();

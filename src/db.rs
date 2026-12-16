@@ -35,7 +35,9 @@ pub(crate) const GAME_MATERIAL_VERDICT_SCHEMA: i32 = 98;
 const GAME_PUZZLE_STUDY_SCHEMA: i32 = 99;
 const OPENING_ROUTE_MISS_SCHEMA: i32 = 100;
 const STOCKFISH_CACHE_SCHEMA: i32 = 101;
-pub(crate) const SCHEMA: i32 = 102;
+const STOCKFISH_SIDECAR_SCHEMA: i32 = 102;
+pub(crate) const SCHEMA: i32 = 103;
+const OPENING_RETRY_SPACING: &str = include_str!("opening_retry_spacing.sql");
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
     card TEXT PRIMARY KEY REFERENCES tactics(id)
 ) STRICT, WITHOUT ROWID;";
@@ -233,10 +235,13 @@ impl Database {
         )?)
     }
 
-    pub(crate) fn install_opening_retry(db: &Connection) -> Result<()> {
+    pub(crate) fn install_opening_retry(db: &Connection, randomized_spacing: bool) -> Result<()> {
         db.execute_batch(include_str!("opening_retry.sql"))?;
         db.execute_batch(include_str!("opening_route_identity.sql"))?;
         db.execute_batch(include_str!("opening_retry_projection.sql"))?;
+        if randomized_spacing {
+            db.execute_batch(OPENING_RETRY_SPACING)?;
+        }
         Ok(())
     }
 
@@ -303,6 +308,7 @@ impl Database {
         // The current command code can seed an ordinary predecessor exercise.
         // Empty retry storage exists only on this fixture connection.
         db.execute_batch(&include_str!("opening_retry.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+        db.execute_batch(OPENING_RETRY_SPACING)?;
         db.execute_batch(
             "CREATE TEMP VIEW active_opening_route_identity AS SELECT id,0 AS epoch FROM active_opening_routes;
              CREATE TEMP VIEW current_opening_route_pause AS SELECT line,version FROM opening_route_miss WHERE 0;",
@@ -741,7 +747,7 @@ impl Database {
             db.execute_batch(include_str!("game_puzzle_study.sql"))?;
         }
         if version >= OPENING_ROUTE_MISS_SCHEMA {
-            Self::install_opening_retry(&db)?;
+            Self::install_opening_retry(&db, version >= SCHEMA)?;
         }
         if version == STOCKFISH_CACHE_SCHEMA {
             db.execute_batch(include_str!("stockfish_cache.sql"))?;
@@ -776,13 +782,14 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
-        if matches!(previous, OPENING_ROUTE_MISS_SCHEMA | STOCKFISH_CACHE_SCHEMA) {
+        if matches!(previous, OPENING_ROUTE_MISS_SCHEMA | STOCKFISH_CACHE_SCHEMA | STOCKFISH_SIDECAR_SCHEMA) {
             ensure!(Self::current_game_layout(&tx)?
                     && Self::has_legacy_stockfish_cache(&tx)? == (previous == STOCKFISH_CACHE_SCHEMA),
                     "earlier candidate layout is unsupported");
             if previous == STOCKFISH_CACHE_SCHEMA {
                 tx.execute_batch("DROP TABLE stockfish_cache;")?;
             }
+            tx.execute_batch(OPENING_RETRY_SPACING)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -818,7 +825,7 @@ impl Database {
             tx.progress_handler(0, None::<fn() -> bool>);
             game_study?;
         }
-        Self::install_opening_retry(&tx)?;
+        Self::install_opening_retry(&tx, true)?;
         crate::opening_line::migrate_current_first_ply(&tx)?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -1772,6 +1779,44 @@ mod tests {
     }
 
     #[test]
+    fn opening_retry_spacing_preserves_schema_102_obligation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("retry-spacing.sqlite3");
+        let db = Database::create(&path, STOCKFISH_SIDECAR_SCHEMA)?;
+        let route = crate::catalog::save_opening(&db, &crate::catalog::OpeningInput {
+            name: "Retained spacing".into(),
+            color: "white".into(),
+            route: crate::chess::parse_gap_pgn("1. e4 *")?.main,
+            start_at: 0,
+        }, None)?;
+        let (card, version): (String, String) = db.query_row(
+            "SELECT id,answer_version FROM cards WHERE kind='opening'", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
+        let assessment = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO opening_route_miss VALUES(?1,'retained',0,0,?2,?3,0,?4,8)",
+            (&route, &card, &version, assessment),
+        )?;
+        db.execute("UPDATE study_completion_clock SET value=10", [])?;
+        db.execute("INSERT INTO study_recent_completion VALUES('one',9),('two',10)", [])?;
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let db = Database::open(&path)?;
+        let saved = db.query_row(
+            "SELECT assessment,after_completion,required_completions FROM opening_route_miss", [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+        )?;
+        assert_eq!(saved, (assessment, 8, 3));
+        assert_eq!(crate::opening_retry::recent(&db)?.len(), 2);
+        assert_eq!(crate::opening_retry::completion_basis(&db)?, 10);
+        Ok(())
+    }
+
+    #[test]
     fn schema_86_adds_priority_gaps_without_refencing_study_or_reconverting_games() -> Result<()> {
         use crate::{
             chess, daily_store, games, queue_store, review,
@@ -1798,7 +1843,7 @@ mod tests {
         }
         while !queue_store::seed_batch(&mut db)? {}
         Database::add_game_study_queue_fixture(&db)?;
-        Database::install_opening_retry(&db)?;
+        Database::install_opening_retry(&db, true)?;
         daily_store::prepare_required_test_day(&mut db, now)?;
         let first = review::next_at(
             &mut db,

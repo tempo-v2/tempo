@@ -254,7 +254,12 @@ fn accepted_miss_handoff_survives_day_rollover_or_authored_reply_withdrawal() ->
         assert_eq!(retained["opening"]["phase"], "correction");
         assert_eq!(f.command(miss)?.reply, accepted.reply);
         assert_eq!(f.db.total_changes(), writes);
-        let terminal = f.send(&retained, json!({"kind":"replay"}))?;
+        for kind in ["replay", "leave", "advance"] {
+            let error = f.send(&retained, json!({"kind":kind})).unwrap_err();
+            assert!(matches!(error.downcast_ref::<Conflict>(), Some(Conflict::Attempt)));
+        }
+        assert_eq!(f.db.total_changes(), writes);
+        let terminal = f.play(&retained, "e2e4")?;
         assert_eq!(terminal["opening"]["phase"], "complete");
         assert_eq!(terminal["opening"]["index"], 0);
         assert_eq!(terminal["opening"]["feedback"]["moves"], json!(["e2e4","e7e5"]));

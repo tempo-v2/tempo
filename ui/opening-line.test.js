@@ -50,12 +50,12 @@ function italianCommands(title, miss, nudge, label) {
   if (nudge) steps.push([{ kind: "play", movement: "d2d4" }, card(beforeReview, reviewLegal, {
     revision: ++revision, index: 3, phase: "prompt", role: "scheduled", repertoire_nudge: true,
   })]);
-  if (miss) steps.push([{ kind: "reveal" }, card(beforeReview, reviewLegal, {
+  if (miss) steps.push([miss === "reveal" ? { kind: "reveal" } : { kind: "play", movement: "h2h3" }, card(beforeReview, reviewLegal, {
     revision: ++revision, index: 3, phase: "correction", role: null, guide: "c2c3",
     assessment: 21, feedback: { ...reviewFeedback, moves: [] },
   }), [21, "Again"]]);
   if (miss) {
-    steps.push([{ kind: "replay" }, card(afterReview.fen(), [], {
+    steps.push([{ kind: "play", movement: "c2c3" }, card(afterReview.fen(), [], {
       revision: ++revision, index: 3, phase: "complete", role: null,
       assessment: 21, feedback: reviewFeedback,
     })], [{ kind: "leave" }, null]);
@@ -219,7 +219,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
   try {
     const titles = [() => "Italian opening", revision => revision === 6 ? "Before rename" : "After rename", () => undefined];
     for (const { miss, nudge, earlyLeave, interrupted, retained, edited } of [
-      {}, { miss: true }, { nudge: true }, { earlyLeave: true },
+      {}, { miss: "reveal" }, { miss: "wrong" }, { nudge: true }, { earlyLeave: true },
       { interrupted: true }, { interrupted: true, retained: true }, { edited: true },
     ]) {
       let baseline;
@@ -339,7 +339,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
                 lostOpeningReceipt = receipt;
                 return { ok: true, json: loseDelivery(5000) };
               }
-              if ((miss && action.kind === "reveal") || (nudge && view?.opening.repertoire_nudge)) {
+              if ((miss && intent.revision === prompt.opening.revision) || (nudge && view?.opening.repertoire_nudge)) {
                 lostReviewReceipt = receipt;
                 return { ok: true, json: loseDelivery(5000) };
               }
@@ -471,12 +471,20 @@ test("mounted Study delivers the same opening commands and effects for every tit
             continue;
           }
           if (miss) {
-            await clickAction("Reveal answer");
+            if (miss === "reveal") await clickAction("Reveal answer");
+            else await move("h2h3");
             await until(() => button("Retry"), "uncertain answer can recover");
             assert.equal(trace.next.length, 0);
             assert.ok(menuTrigger().hasAttribute("aria-describedby"));
             assert.match(document.querySelector("main").textContent, /outcome is unknown/);
             await clickAction("Retry");
+            await until(() => document.querySelector("main").textContent.includes("Correct the move: c3") || trace.posted.length > 2, "the correction is available");
+            assert.equal(trace.posted.length, 2, "the browser must wait for the learner's correction");
+            assert.equal(trace.next.length, 0);
+            assert.equal(button("Leave line"), undefined);
+            assert.match(document.querySelector("main").textContent, /Correct the move: c3/);
+            if (miss === "reveal") await clickAction("Play shown move");
+            else await move("c2c3");
           } else {
             if (nudge) {
               await move("d2d4");
@@ -927,7 +935,8 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
       await render(false);
       assert.equal(signals.length, 2, "the current result starts one of each optional read");
       await render(false, false);
-      assert.deepEqual(handoff, [{ kind: "replay" }], "pending optional reads do not gate the automatic correction");
+      assert.deepEqual(handoff, [], "feedback never plays the correction for the learner");
+      assert.match(document.querySelector("main").textContent, /Correct the move: e4/);
       await render(true);
       assert.ok(signals.every(signal => signal.aborted), "an invalidated Study card cancels both reads");
       await act(async () => deferred.resolve());
