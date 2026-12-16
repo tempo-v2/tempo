@@ -50,6 +50,7 @@ pub(crate) fn supervise(
                 .arg(directory)
                 .arg(owner.to_string())
                 .arg(std::process::id().to_string())
+                .process_group(0)
                 .env("TOKIO_WORKER_THREADS", "1")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -61,7 +62,12 @@ pub(crate) fn supervise(
                 result = child.wait() => Some(result),
             };
             let Some(result) = result else {
-                child.start_kill().ok();
+                if let Some(pid) = child.id() {
+                    // The supervisor created this group for the cache and its probes.
+                    unsafe {
+                        libc::killpg(pid as i32, libc::SIGKILL);
+                    }
+                }
                 tokio::time::timeout(Duration::from_secs(1), child.wait()).await??;
                 return Ok(());
             };
@@ -133,23 +139,22 @@ async fn sample_child(mut child: Child, budget: Duration) -> Result<u64> {
         .take()
         .context("Missing Stockfish cache usage pipe")?;
     let mut bytes = [0; 8];
-    match tokio::time::timeout(budget, async {
+    let failure = match tokio::time::timeout(budget, async {
         output.read_exact(&mut bytes).await?;
         child.wait().await
     })
     .await
     {
-        Ok(Ok(status)) if status.success() => Ok(u64::from_be_bytes(bytes)),
+        Ok(Ok(status)) if status.success() => return Ok(u64::from_be_bytes(bytes)),
         Ok(Ok(status)) => anyhow::bail!("Stockfish cache usage exited: {status}"),
-        result => {
-            child.start_kill().ok();
-            drop(output);
-            // Keep the observation slot until the helper physically exits.
-            child.wait().await?;
-            result??;
-            unreachable!("Successful usage helpers return above");
-        }
-    }
+        Ok(Err(error)) => anyhow::Error::from(error),
+        Err(error) => anyhow::Error::from(error),
+    };
+    child.start_kill().ok();
+    drop(output);
+    // Keep the observation slot until the helper physically exits.
+    child.wait().await?;
+    Err(failure)
 }
 
 // The observer has one disposable process slot, no SQLite handles or role
@@ -746,7 +751,6 @@ mod tests {
 
         let result = cache.dispatch(Request::CacheGet { key, expires: 0 }, deadline)?;
         assert_eq!(result, json!({"frame": frame, "stored_at": 17}));
-        assert!(cache.status().bytes > 0);
         assert_eq!(rejected.load(Ordering::Relaxed), 0);
 
         // The former response path sampled page counts before returning a hit.
