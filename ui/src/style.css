@@ -214,6 +214,14 @@ button.selected { background: var(--selected); }
 a { color: var(--accent); }
 .split { display: grid; align-items: start; grid-template-columns: minmax(0, 1.4fr) minmax(16rem, 1fr); gap: 2rem; }
 .study { display: grid; align-items: start; grid-template-columns: minmax(0, 570px) minmax(16rem, 1fr); gap: 2rem; }
+.study-board-wait {
+  display: grid;
+  aspect-ratio: 1;
+  place-items: center;
+  padding: 1rem;
+  background: var(--subtle);
+  text-align: center;
+}
 .study-panel { min-width: 0; overflow-wrap: anywhere; }
 .study-title-row, .study-queue-summary { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; }
 .study-title-row { justify-content: space-between; }

@@ -300,7 +300,9 @@ function waitForStudyRead(signal, availability, delay) {
 const requiredReadRetryDelays = [300, 900, 1800];
 const requiredReadTimeoutMs = 2000;
 
-async function readRequiredView(path, signal, availability, consume) {
+class StudyReadUnavailable extends Error {}
+
+async function readRequiredView(path, signal, availability, consume, reconnecting) {
   let retries = 0;
   let retryDelay;
   for (;;) {
@@ -323,8 +325,13 @@ async function readRequiredView(path, signal, availability, consume) {
         try {
           payload = await readView(path, visibleSignal, requiredReadTimeoutMs);
         } catch (error) {
-          if (visibleSignal.aborted || error.status !== 503 || error.code !== "view_unavailable"
-              || retries === requiredReadRetryDelays.length) throw error;
+          const unavailable = error.status === 503 && error.code === "view_unavailable";
+          const transportFailed = error.name === "TimeoutError" || error instanceof TypeError;
+          if (visibleSignal.aborted || (!unavailable && !transportFailed)) throw error;
+          if (retries === requiredReadRetryDelays.length) {
+            throw new StudyReadUnavailable("Study can’t reconnect right now.", { cause: error });
+          }
+          reconnecting();
           retryDelay = requiredReadRetryDelays[retries];
           continue;
         }
@@ -532,6 +539,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const retry = useRef(null);
   const nextButton = useRef(null);
   const requiredRead = useRef(null);
+  const [reconnectingRead, setReconnectingRead] = useState(false);
   const [coverChanges] = useState(() => new EventTarget());
   async function loadRequiredView(path, consume) {
     requiredRead.current?.abort();
@@ -541,9 +549,12 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       return await readRequiredView(path, request.signal, {
         visible: () => !document.hidden && !covered.current,
         watch: notify => watchStudyAvailability(coverChanges, notify),
-      }, consume);
+      }, consume, () => setReconnectingRead(true));
     } finally {
-      if (requiredRead.current === request) requiredRead.current = null;
+      if (requiredRead.current === request) {
+        requiredRead.current = null;
+        setReconnectingRead(false);
+      }
     }
   }
   async function loadCurrent() {
@@ -1109,6 +1120,21 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     };
   }, []);
   useEffect(() => { void run(resumeStudy); }, []);
+  const requiredReadUnavailable = error instanceof StudyReadUnavailable;
+  const reconnectStudy = useEffectEvent(() => {
+    if (!(error instanceof StudyReadUnavailable) || document.hidden || covered.current || waiting.current) return;
+    void run(retry.current);
+  });
+  useEffect(() => {
+    if (!requiredReadUnavailable) return;
+    const reconnect = () => reconnectStudy();
+    const stopWatching = watchStudyAvailability(coverChanges, reconnect);
+    window.addEventListener("online", reconnect);
+    return () => {
+      stopWatching();
+      window.removeEventListener("online", reconnect);
+    };
+  }, [requiredReadUnavailable, coverChanges]);
   const refreshStaleDataset = useEffectEvent(() => { void run(resumeStudy); });
   useEffect(() => {
     if (staleDataset?.autoRefresh && !pending && (!error || nextUnavailable)) refreshStaleDataset();
@@ -1308,7 +1334,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   const noteButton = activeNote && <ActionMenuButton group="session" icon="note" disabled={overlayOpen || pending}
     onClick={() => setNoteAddress(activeNote)}>{showingTacticResult ? "Add note" : "Last tactic note"}</ActionMenuButton>;
   const actionIdentity = JSON.stringify([recoveryDataset, opening ? attemptKey : studyDecision(card), focus?.request, focus?.day]);
-  const openingAttention = opening && ((Boolean(error) && retryDelay === undefined || failedMark || recoveryError || focusStatusFailed || focusError)
+  const openingAttention = opening && ((Boolean(error) && !requiredReadUnavailable && retryDelay === undefined || failedMark || recoveryError || focusStatusFailed || focusError)
     ? "Study action needs attention"
     : opening.phase === "changed" ? "Next card available"
     : opening.phase === "correction" ? "Correction available"
@@ -1338,6 +1364,11 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     : generalSummary && (countsUpdating || corrections.state === "updating") ? "Updating counts…"
       : generalSummary && countsReadState === "unavailable" ? (displayCounts ? "Showing last reported counts" : "Counts unavailable")
         : null;
+  const readStatus = requiredReadUnavailable
+    ? <div role="alert">{error.message}{" "}
+      <button disabled={pending || studyCovered} onClick={() => run(retry.current)}>Retry</button>
+    </div>
+    : reconnectingRead ? <p role="status">Reconnecting to Study…</p> : null;
   const heading = <>
     <div className="study-title-row">
       {tacticBacklog ? <h2>{tacticBacklog.label}</h2> : <h1>Study</h1>}
@@ -1365,6 +1396,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
           onClick={() => onMarkedCards(recoveryDataset)}>Marked cards</ActionMenuButton>}
       </div>}
     </div>
+    {card && readStatus}
     {(focus || tacticBacklog) && nextPreparing &&
       <div className="study-count-status">{summaryStatus}</div>}
     {tacticBacklog && resuming && card && <p>Continuing your active Study card before the backlog.</p>}
@@ -1389,7 +1421,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       </div>
     </section>}
   </>;
-  const continuationError = error && (nextUnavailable
+  const continuationError = error && !requiredReadUnavailable && (nextUnavailable
     ? retryDelay === undefined
       ? <div role="alert">Study can’t load another card right now.{" "}
         <button disabled={pending} onClick={() => run(retry.current)}>Retry next card</button>
@@ -1453,10 +1485,14 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     retainMoveOnLock={Boolean(awaitingResult)}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={card.result || awaitingResult ? undefined : answer} />;
-  return withNote(<ExerciseLayout label="Study" board={board} top={heading} detailIdentity={card?.attempt}>
+  const boardArea = board ?? (!loaded && (!error || requiredReadUnavailable) &&
+    <div className="study-board-wait">
+      {readStatus ?? <p role="status">Loading Study…</p>}
+    </div>);
+  return withNote(<ExerciseLayout label="Study" board={boardArea} top={heading} detailIdentity={card?.attempt}>
     {focusControls}
     {continuationError}
-    {!loaded && !error && <p role="status">{pending ? "Checking for study cards…" : "Loading Study…"}</p>}
+    {loaded && !card && readStatus}
     {loaded && !card && !error && <div className="study-action">
       <p role="status">{pending ? "Checking for study cards…" : focus && scopeUnseen === false
         ? "You’ve learned the available moves in this selection." : emptyResult?.dataset === recoveryDataset
