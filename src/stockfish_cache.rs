@@ -342,23 +342,22 @@ impl Cache {
             encoded.len() <= MAX_FRAME,
             "Stockfish frame exceeds cache budget"
         );
-        let lines = frame["lines"]
-            .as_array()
-            .context("Missing Stockfish lines")?;
-        ensure!(
-            frame["status"] == "evaluated" && !lines.is_empty(),
-            "Invalid Stockfish frame"
-        );
+        let lines = evaluated_line_count(frame).context("Invalid Stockfish frame")?;
         self.writes_paused = fs2::available_space(&self.directory)? < self.min_free;
         if self.writes_paused {
             return Ok(false);
         }
-        let compact = lines.len() == 1 && encoded.len() <= 1024;
+        let compact = lines == 1 && encoded.len() <= 1024;
         let evicted =
             self.partitions[usize::from(!compact)].put(key, &encoded, stored_at, deadline)?;
         self.evictions = self.evictions.saturating_add(evicted);
         Ok(true)
     }
+}
+
+fn evaluated_line_count(frame: &Value) -> Option<usize> {
+    let count = frame["lines"].as_array()?.len();
+    (frame["status"] == "evaluated" && count > 0).then_some(count)
 }
 
 fn digest(key: &str) -> Result<[u8; 32]> {
@@ -401,7 +400,16 @@ pub(crate) fn seed(database: &Path, backup: &Path) -> Result<()> {
         "Stockfish seed requires a stopped schema 101 backup"
     );
     let mut cache = Cache::open(directory, MAIN_PAGES, MIN_FREE)?;
-    let deadline = Instant::now() + Duration::from_secs(8);
+    copy_seed_frames(&backup, &mut cache, Instant::now() + Duration::from_secs(8))?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(seed_marker)?;
+    Ok(())
+}
+
+fn copy_seed_frames(backup: &Connection, cache: &mut Cache, deadline: Instant) -> Result<()> {
     let mut statement = backup
         .prepare("SELECT digest,frame FROM stockfish_cache ORDER BY sequence DESC LIMIT 4096")?;
     let mut rows = statement.query([])?;
@@ -411,6 +419,7 @@ pub(crate) fn seed(database: &Path, backup: &Path) -> Result<()> {
         let frame: String = row.get(1)?;
         if frame.len() <= MAX_FRAME
             && let (Ok(key), Ok(frame)) = (digest(&key), serde_json::from_str::<Value>(&frame))
+            && evaluated_line_count(&frame).is_some()
         {
             ensure!(
                 cache.put(&key, &frame, None, deadline)?,
@@ -418,11 +427,6 @@ pub(crate) fn seed(database: &Path, backup: &Path) -> Result<()> {
             );
         }
     }
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(seed_marker)?;
     Ok(())
 }
 
@@ -471,6 +475,36 @@ mod tests {
             anyhow::bail!("Fresh cache request was not admitted");
         };
         assert!(deadline <= Instant::now() + wire::CACHE_CLIENT_TIMEOUT);
+        Ok(())
+    }
+
+    #[test]
+    fn seed_ignores_malformed_predecessor_frames() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut cache = Cache::open(directory.path(), [96, 96], 0)?;
+        let source = Connection::open_in_memory()?;
+        source.execute_batch(include_str!("stockfish_cache.sql"))?;
+        let good = "ab".repeat(32);
+        let malformed = "cd".repeat(32);
+        let evaluated = frame(1, 200);
+        source.execute(
+            "INSERT INTO stockfish_cache(digest,frame) VALUES (?1,?2),(?3,'{}')",
+            params![good, serde_json::to_string(&evaluated)?, malformed],
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        copy_seed_frames(&source, &mut cache, deadline)?;
+        assert_eq!(
+            cache.partitions[0].get(&digest(&good)?)?,
+            Some(json!({
+                "frame": evaluated, "stored_at": null,
+            }))
+        );
+        assert!(cache.partitions[0].get(&digest(&malformed)?)?.is_none());
+        assert_eq!(
+            source.query_row("SELECT count(*) FROM stockfish_cache", [], |row| row
+                .get::<_, u64>(0))?,
+            2
+        );
         Ok(())
     }
 
