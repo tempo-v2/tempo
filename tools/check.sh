@@ -66,7 +66,8 @@ case "${1:-develop}" in
     check_boundary optional_read::tests::study_reader_reuses_idle_handles_and_releases_snapshots
     check_boundary stockfish_cache::tests::cold_lookup_and_paused_writes_leave_absent_partition_uncreated
     check_boundary stockfish_cache::tests::seed_ignores_malformed_predecessor_frames
-    check_boundary stockfish_cache::tests::cache_hit_and_status_require_only_addressed_reads
+    check_boundary stockfish_cache::tests::usage_after_restart_includes_unread_partition
+    check_boundary stockfish_cache::tests::cache_hit_requires_only_addressed_reads
     check_boundary stockfish_cache::tests::queued_request_keeps_its_client_deadline
     check_boundary stockfish_cache::tests::keeps_old_exact_keys_and_resumes_after_low_space
     check_boundary stockfish_cache::tests::partition_eviction_and_disk_caps_are_independent

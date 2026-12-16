@@ -103,7 +103,7 @@ rollback journal allowance. Files grow on demand. When free space is below
 and concurrent work. A miss, timeout, or incompatible frame proceeds
 through the engine adapter.
 
-Activity samples allocated cache pages, evictions, and disk write pause.
+Activity reports evictions and disk write pause. A separate best-effort observation samples both cache files and their journals every five seconds without opening SQLite or delaying requests.
 It distinguishes memory hits from disk hits and buckets disk reuse by
 entry age. Counters are process lifetime observations. Disk reuse of a
 schema-101 seed frame has unknown age because the old table retained only

@@ -8,6 +8,7 @@ use std::{
     io::ErrorKind,
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tempo_activity_wire::StockfishCache;
@@ -20,6 +21,7 @@ use tokio::{sync::watch, task::JoinHandle};
 
 const MIB: u64 = 1 << 20;
 const MIN_FREE: u64 = 8 << 30;
+const PARTITIONS: [&str; 2] = ["stockfish-compact.sqlite3", "stockfish-multiline.sqlite3"];
 const PAGE_BYTES: u64 = 4096;
 const MAIN_PAGES: [u64; 2] = [(3072 - 4) * MIB / PAGE_BYTES, (1024 - 4) * MIB / PAGE_BYTES];
 const MAX_FRAME: usize = 32 * 1024;
@@ -102,6 +104,42 @@ async fn receive(stream: &mut UnixStream, owner: u32) -> Result<Option<(Request,
     Ok(Some((request, server_deadline.min(now + remaining))))
 }
 
+fn disk_usage(directory: &Path) -> Result<u64> {
+    let mut bytes = 0;
+    for file in PARTITIONS {
+        for name in [file.to_owned(), format!("{file}-journal")] {
+            let path = directory.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() => bytes += metadata.len(),
+                Ok(_) => anyhow::bail!("Unexpected Stockfish cache storage path"),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+// The observer has one isolated filesystem slot for the lifetime of the cache
+// child. It owns no database handles and never runs on the request path.
+fn observe_usage(directory: PathBuf, report: Arc<Mutex<StockfishCache>>) {
+    let _ = std::thread::Builder::new()
+        .name("stockfish-cache-usage".into())
+        .spawn(move || {
+            loop {
+                let started = Instant::now();
+                if let Ok(bytes) = disk_usage(&directory)
+                    && started.elapsed() < DELIVERY
+                    && let Ok(mut status) = report.try_lock()
+                {
+                    status.bytes = bytes;
+                    tempo_activity_wire::publish_stockfish_cache(*status);
+                }
+                std::thread::park_timeout(Duration::from_secs(5));
+            }
+        });
+}
+
 pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result<()> {
     ensure!(
         parent > 1 && current_parent() == parent,
@@ -122,6 +160,13 @@ pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result
         directory.join("act"),
         tempo_activity_wire::Source::StockfishCache,
     );
+
+    let report = Arc::new(Mutex::new(StockfishCache {
+        bytes: 0,
+        evictions: 0,
+        writes_paused: false,
+    }));
+    observe_usage(directory.clone(), report.clone());
 
     let mut cache = None;
     let mut parent_check = tokio::time::interval(Duration::from_secs(1));
@@ -158,8 +203,10 @@ pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result
                 if let Ok(response) = response {
                     let _ = timeout_at(deadline.into(), wire::send(&mut stream, &response)).await;
                 }
-                if let Some(cache) = &cache {
-                    tempo_activity_wire::publish_stockfish_cache(cache.status());
+                if let (Some(cache), Ok(mut status)) = (&cache, report.try_lock()) {
+                    status.evictions = cache.evictions;
+                    status.writes_paused = cache.writes_paused;
+                    tempo_activity_wire::publish_stockfish_cache(*status);
                 }
             }
             Err(_) => {
@@ -183,7 +230,6 @@ struct Partition {
     db: Option<Connection>,
     writable: bool,
     page_limit: u64,
-    allocated_pages: u64,
 }
 
 impl Partition {
@@ -193,7 +239,6 @@ impl Partition {
             db: None,
             writable: false,
             page_limit,
-            allocated_pages: 0,
         }
     }
 
@@ -247,7 +292,6 @@ impl Partition {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
             )?;
             db.busy_timeout(Duration::ZERO)?;
-            self.allocated_pages = metadata.len().div_ceil(PAGE_BYTES);
             self.db = Some(db);
         }
         let row = self
@@ -286,8 +330,9 @@ impl Partition {
     ) -> Result<u64> {
         ensure!(Instant::now() < deadline, "Stockfish cache deadline passed");
         self.open_writer()?;
-        self.allocated_pages = self.page_count("page_count")?;
-        let spare = self.page_limit.saturating_sub(self.allocated_pages)
+        let spare = self
+            .page_limit
+            .saturating_sub(self.page_count("page_count")?)
             + self.page_count("freelist_count")?;
         let tx = self
             .db
@@ -324,25 +369,13 @@ impl Cache {
         Ok(Self {
             directory: directory.clone(),
             partitions: [
-                Partition::new(directory.join("stockfish-compact.sqlite3"), capacity[0]),
-                Partition::new(directory.join("stockfish-multiline.sqlite3"), capacity[1]),
+                Partition::new(directory.join(PARTITIONS[0]), capacity[0]),
+                Partition::new(directory.join(PARTITIONS[1]), capacity[1]),
             ],
             min_free,
             evictions: 0,
             writes_paused: false,
         })
-    }
-
-    fn status(&self) -> StockfishCache {
-        StockfishCache {
-            bytes: self
-                .partitions
-                .iter()
-                .map(|partition| partition.allocated_pages * PAGE_BYTES)
-                .sum(),
-            evictions: self.evictions,
-            writes_paused: self.writes_paused,
-        }
     }
 
     fn dispatch(&mut self, request: Request, deadline: Instant) -> Result<Value> {
@@ -583,12 +616,31 @@ mod tests {
         );
         assert!(!cache.put(&key(1), &self::frame(2, 2000), None, deadline)?);
         assert!(!untouched.exists());
-        assert!(cache.status().writes_paused);
+        assert!(cache.writes_paused);
         Ok(())
     }
 
     #[test]
-    fn cache_hit_and_status_require_only_addressed_reads() -> Result<()> {
+    fn usage_after_restart_includes_unread_partition() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let limits = [96, 96];
+        let mut cache = Cache::open(directory.path(), limits, 0)?;
+        cache.put(&key(1), &frame(1, 200), None, deadline)?;
+        cache.put(&key(2), &frame(2, 4000), None, deadline)?;
+        drop(cache);
+        let mut cache = Cache::open(directory.path(), limits, 0)?;
+        assert!(cache.partitions[0].get(&key(1))?.is_some());
+        assert!(cache.partitions[1].db.is_none());
+        let compact = fs::metadata(directory.path().join(PARTITIONS[0]))?.len();
+        let multiline = fs::metadata(directory.path().join(PARTITIONS[1]))?.len();
+        assert!(compact > 0 && multiline > 0);
+        assert_eq!(disk_usage(directory.path())?, compact + multiline);
+        Ok(())
+    }
+
+    #[test]
+    fn cache_hit_requires_only_addressed_reads() -> Result<()> {
         use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
         use std::sync::{
             Arc,
@@ -649,11 +701,11 @@ mod tests {
             Some(json!({"frame": result, "stored_at":17}))
         );
         assert!(!cache.put(&key(4200), &result, Some(17), deadline)?);
-        assert!(cache.status().writes_paused);
+        assert!(cache.writes_paused);
         assert!(cache.partitions[0].get(&key(4200))?.is_none());
         cache.min_free = 0;
         assert!(cache.put(&key(4200), &result, Some(17), deadline)?);
-        assert!(!cache.status().writes_paused);
+        assert!(!cache.writes_paused);
         assert!(cache.partitions[0].get(&key(4200))?.is_some());
         Ok(())
     }
@@ -670,7 +722,7 @@ mod tests {
         for index in 0..350 {
             cache.put(&key(index), &multi, None, deadline)?;
         }
-        assert!(cache.status().evictions > 0);
+        assert!(cache.evictions > 0);
         assert!(cache.partitions[1].get(&key(0))?.is_none());
         assert!(cache.partitions[1].get(&key(349))?.is_some());
         assert!(cache.partitions[0].get(&key(1000))?.is_some());
