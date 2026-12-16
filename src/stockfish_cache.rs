@@ -88,24 +88,26 @@ async fn run_supervisor(
 
 async fn wait_without_reaping(pid: u32) -> Result<()> {
     loop {
-        // WNOWAIT holds the exited leader's PID until group termination, so
-        // the supervisor never signals a recycled process group.
-        let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
-        let result = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                pid,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
-            if error.kind() != ErrorKind::Interrupted {
-                return Err(error.into());
+        {
+            // WNOWAIT holds the exited leader's PID until group termination, so
+            // the supervisor never signals a recycled process group.
+            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    pid,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if result != 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != ErrorKind::Interrupted {
+                    return Err(error.into());
+                }
+            } else if unsafe { info.si_pid() } != 0 {
+                return Ok(());
             }
-        } else if unsafe { info.si_pid() } != 0 {
-            return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
