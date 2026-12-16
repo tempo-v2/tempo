@@ -924,7 +924,6 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
       await act(async () => resumed.unmount());
     }
 
-    const root = createRoot(document.querySelector("main"));
     const view = structuredClone(retained);
     view.fen = before;
     view.legal = new Chess(before).moves({ verbose: true }).map(move => move.lan);
@@ -934,6 +933,23 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
     });
     const card = decodeOpeningLine(view, dataset);
     const sounds = { cancel() {}, play() {}, activation() {} };
+    const alternate = structuredClone(view);
+    // A correct alternate on a non-target prefix has no assessment.
+    alternate.opening.assessment = null;
+    Object.assign(alternate.opening.feedback, { correct: true, rating: null });
+    const alternateRoot = createRoot(document.querySelector("main"));
+    try {
+      await act(async () => alternateRoot.render(board({
+        card: decodeOpeningLine(alternate, dataset), playbackDelayMs: 0, sounds,
+        send: () => assert.fail("a guided return waits for the learner"),
+      })));
+      assert.equal(document.querySelector(".ui-toast-message")?.textContent,
+        "Your repertoire move is e4.", "an accepted alternate does not mark the move for review");
+    } finally {
+      await act(async () => alternateRoot.unmount());
+    }
+
+    const root = createRoot(document.querySelector("main"));
     const handoff = [];
     const render = (blocked, actionsOpen = true) => act(async () => root.render(board({
       card, blocked, send: action => handoff.push(action), playbackDelayMs: 0, sounds, actionsOpen,
