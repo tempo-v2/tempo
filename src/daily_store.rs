@@ -3894,7 +3894,10 @@ mod tests {
         }));
         let again = review::opening_command_at(&mut db, command(&issued, json!({"kind":"reveal"}))?, previous)?;
         assert_eq!(again["view"]["opening"]["feedback"]["rating"], "Again");
-        review::opening_command_at(&mut db, command(&again["view"], json!({"kind":"leave"}))?, previous)?;
+        let corrected = review::opening_command_at(&mut db, command(&again["view"], json!({
+            "kind":"play", "movement":again["view"]["opening"]["guide"],
+        }))?, previous)?;
+        review::opening_command_at(&mut db, command(&corrected["view"], json!({"kind":"leave"}))?, previous)?;
         // Reconstruct the predecessor's accepted card-level Queue effect.
         let retry: (String, i64) = db.query_row(
             "DELETE FROM opening_route_miss RETURNING card,assessment", [],

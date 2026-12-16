@@ -612,7 +612,10 @@ fn patterns_schema_migrates_without_rewriting_saved_repertoires() -> Result<()> 
     db::Database::with_opening_receipt_fixture(&mut db, |db| {
         let missed = study_action(db, &issued, json!({"kind":"play","movement":"d2d4"}), now)?;
         assert_eq!(missed["opening"]["feedback"]["rating"], "Again");
-        study_action(db, &missed, json!({"kind":"leave"}), now)?;
+        let corrected = study_action(db, &missed, json!({
+            "kind":"play", "movement":missed["opening"]["guide"],
+        }), now)?;
+        study_action(db, &corrected, json!({"kind":"leave"}), now)?;
         Ok(())
     })?;
     let receipts = |db: &Connection| -> Result<Vec<(i64, String, String)>> {
@@ -622,7 +625,7 @@ fn patterns_schema_migrates_without_rewriting_saved_repertoires() -> Result<()> 
             .collect::<rusqlite::Result<_>>()?)
     };
     let original = receipts(&db)?;
-    assert_eq!(original.len(), 2);
+    assert_eq!(original.len(), 3);
     db.execute_batch("ALTER TABLE attempts DROP COLUMN summary_bucket;")?;
     db::Database::remove_opening_focus_fixture(&db)?;
     drop(db);
@@ -631,7 +634,7 @@ fn patterns_schema_migrates_without_rewriting_saved_repertoires() -> Result<()> 
     assert_eq!(db::dataset(&db)?, scope.dataset);
     assert!(catalog::repertoire(&db, &scope.repertoire, &scope.color)?.is_some());
     assert_eq!(receipts(&db)?, original);
-    let legacy = original[1].0;
+    let legacy = original[2].0;
     assert_eq!(basis(&db, &scope, Source::Study)?.through, legacy);
     assert_eq!(prepare_study_page(&db, &scope, 0)?, legacy);
     let report = read(&mut db, query(&scope, None, None))?;
