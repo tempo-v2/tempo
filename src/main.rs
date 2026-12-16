@@ -90,6 +90,7 @@ mod tactic_import;
 mod tactic_qualification;
 mod tactic_worker_protocol;
 mod tactic_worker_socket;
+mod stockfish_cache;
 mod uploads;
 mod variant_authoring;
 mod writer;
@@ -2722,6 +2723,14 @@ async fn main() -> Result<()> {
         [command, directory] if command == "daily-queue-worker" => {
             let directory = PathBuf::from(directory);
             tokio::task::spawn_blocking(move || daily_forecast::worker(&directory)).await?
+        }
+        [command, directory, owner, parent] if command == "serve-stockfish-cache" => {
+            stockfish_cache::serve(PathBuf::from(directory), owner.parse()?, parent.parse()?).await
+        }
+        [command, db, backup] if command == "seed-stockfish-cache" => {
+            let path = Path::new(db);
+            let _lock = lock_database(path)?;
+            stockfish_cache::seed(path, Path::new(backup))
         }
         [command, db] if command == "migrate-games" => {
             let path = Path::new(db);

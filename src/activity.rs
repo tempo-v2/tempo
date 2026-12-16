@@ -292,6 +292,8 @@ struct Producer {
     reaped_cpu_ms: Option<u64>,
     recent_child_cpu_percent: Option<u64>,
     engine_queue: tempo_activity_wire::EngineQueue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stockfish_cache: Option<tempo_activity_wire::StockfishCache>,
     #[serde(skip)]
     cpu_ms: Option<u64>,
     #[serde(skip)]
@@ -684,6 +686,7 @@ impl State {
         active: [u64; 4],
         children: [[u32; 2]; 8],
         engine_queue: tempo_activity_wire::EngineQueue,
+        stockfish_cache: Option<tempo_activity_wire::StockfishCache>,
     ) {
         let previous = self.producers.get(&source);
         let cpu_percent = previous.and_then(|(seen, old)| {
@@ -763,6 +766,9 @@ impl State {
                     reaped_cpu_ms,
                     recent_child_cpu_percent,
                     engine_queue,
+                    stockfish_cache: (source == Source::StockfishCache)
+                        .then_some(stockfish_cache)
+                        .flatten(),
                     active,
                 },
             ),
@@ -778,6 +784,7 @@ impl State {
                 cpu_ms,
                 reaped_cpu_ms,
                 engine_queue,
+                stockfish_cache,
                 active,
                 children,
             } if external == (source != Source::Server) => {
@@ -791,6 +798,7 @@ impl State {
                     active,
                     children,
                     engine_queue,
+                    stockfish_cache,
                 );
             }
             Event::Heartbeat { .. } => {}

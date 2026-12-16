@@ -11,12 +11,18 @@ const sum = (values, get) => values.reduce((total, value) => total + (get(value)
 const sourceNames = {
   server: "Tempo server", tactic_worker: "Tactic worker",
   glyph_worker: "Move glyph worker", daily_queue: "Daily queue worker",
+  stockfish_cache: "Stockfish cache",
 };
 
 function StockfishProgress({ snapshot }) {
   const sources = snapshot.producers.filter(producer => engineSource(producer) && !producer.stale);
   const queue = sources.map(source => source.engine_queue ?? {});
   const backlog = snapshot.stockfish_backlog;
+  const cache = snapshot.producers.find(producer => producer.source === "stockfish_cache" && !producer.stale)?.stockfish_cache;
+  const diskHits = ["under 1 hour", "1 hour to 1 day", "1 to 7 days", "7 days or older", "age unknown"]
+    .map((label, index) => [label, sum(queue, item => item.disk_hits_by_age?.[index])]);
+  const diskTotal = sum(diskHits, ([, count]) => count);
+  const memoryTotal = sum(queue, item => item.memory_hits);
   const minute = (snapshot.history ?? []).at(-1);
   const admitted = minute?.minute === Math.floor(snapshot.second / 60) ? minute.enqueued : {};
   const queued = [
@@ -50,6 +56,13 @@ function StockfishProgress({ snapshot }) {
         {sum(queue, item => item.unsuccessful) > 0
           && ` · ${number(sum(queue, item => item.unsuccessful))} unsuccessful`}</p>
       : <p>Worker counts unavailable</p>}
+    {cache && <p>{number(Math.round(cache.bytes / 1048576))} MiB on disk
+      {" · "}{number(cache.evictions)} evicted since cache startup
+      {cache.writes_paused && " · Cache writes paused"}</p>}
+    {(diskTotal > 0 || memoryTotal > 0) && <p>
+      {number(memoryTotal)} memory hits · {number(diskTotal)} disk hits
+      {diskHits.filter(([, count]) => count > 0).map(([label, count]) => ` · ${number(count)} ${label}`).join("")}
+    </p>}
     <small>The backlog counts identified game-tactic searches, including current offers. Other requests count when they reach Stockfish. Future scans can add work.</small>
   </article>;
 }

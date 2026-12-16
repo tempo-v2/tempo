@@ -788,7 +788,10 @@ async fn accept_engine(
 struct ManagedCache(PathBuf);
 
 impl tempo_stockfish_analysis::AnalysisCache for ManagedCache {
-    fn get(&self, key: String) -> tempo_stockfish_analysis::CacheFuture<'_, Option<Analysis>> {
+    fn get(
+        &self,
+        key: String,
+    ) -> tempo_stockfish_analysis::CacheFuture<'_, Option<tempo_stockfish_analysis::CachedAnalysis>> {
         Box::pin(async move {
             let frame = wire::encode_frame(&Message::CacheGet { key }).ok()?;
             let value = request_frame(&self.0, &frame).await.ok()?;
@@ -936,6 +939,129 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn qualification_reuses_the_same_search_across_games() -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        struct Scratch(PathBuf);
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let scratch = std::env::temp_dir().join(format!("tempo-qualify-cache-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+        let scratch = Scratch(scratch);
+        let database = scratch.0.join("tempo.db");
+        let work_path = wire::socket_path(&database);
+        fs::DirBuilder::new().mode(0o700).create(work_path.parent().unwrap())?;
+        let publication = UnixListener::bind(&work_path)?;
+        let cache = UnixListener::bind(wire::stockfish_cache_path(&database))?;
+        let executable = scratch.0.join("stockfish");
+        fs::write(&executable, r#"#!/bin/sh
+printf 'id name Stockfish qualification fixture\nuciok\n'
+while IFS= read -r line; do
+    case "$line" in
+        isready) printf 'readyok\n' ;;
+        go*)
+            printf 'search\n' >> "${0%/*}/searches"
+            set -- $line
+            printf 'info depth %s multipv 1 score cp 20 pv e2e4\nbestmove e2e4\n' "$3"
+            ;;
+    esac
+done
+"#)?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+
+        let search_log = scratch.0.join("searches");
+        let qualify = async {
+            let admission = Semaphore::new(1);
+            for searches in [1, 1, 2] {
+                // Separate engine instances force the second game to use the socket.
+                let engine = managed_engine(executable.clone(), &database);
+                let mut pending = None;
+                assert_eq!(
+                    turn(&work_path, &engine, &admission, &mut pending, Message::NextShared).await?,
+                    Turn::Finished,
+                );
+                assert!(pending.is_none());
+                assert_eq!(fs::read_to_string(&search_log)?.lines().count(), searches);
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let deliver = async {
+            let mut first_evidence = None;
+            for (id, game) in [(1, "first-game"), (2, "second-game"), (3, "cache-miss-control")] {
+                let (mut stream, _) = publication.accept().await?;
+                assert!(matches!(wire::read::<Message>(&mut stream).await?, Message::NextShared));
+                let work = Work {
+                    kind: wire::FindingKind::Simple { id, cursor: 0, generation: 1 },
+                    game: game.into(),
+                    ply: 0,
+                    token: game.into(),
+                    fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".into(),
+                    depth: 10,
+                };
+                wire::send(&mut stream, &serde_json::json!({
+                    "status": "ok", "work": work, "root": "e2e4",
+                })).await?;
+
+                let (mut stream, _) = publication.accept().await?;
+                let command = wire::read::<Message>(&mut stream).await?;
+                let Message::Submit { work, evidence, followups } = command else {
+                    anyhow::bail!("Expected qualification submit for {game}, got {command:?}");
+                };
+                assert_eq!(work.game, game);
+                assert_eq!(evidence["lines"][0]["first_move"], "e2e4");
+                assert_eq!(&evidence, first_evidence.get_or_insert_with(|| evidence.clone()));
+                assert!(followups.is_empty());
+                wire::send(&mut stream, &wire::SubmitReply::Ok {
+                    outcome: wire::Verdict::Kept,
+                }).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let serve_cache = async {
+            let mut stored = None;
+            let mut reads = 0;
+            let mut writes = 0;
+            // The third game sees the same address with the entry deliberately unavailable.
+            for _ in 0..5 {
+                let (mut stream, _) = cache.accept().await?;
+                let reply = match wire::read::<Message>(&mut stream).await? {
+                    Message::CacheGet { key } => {
+                        reads += 1;
+                        if let Some((expected_key, frame)) = &stored {
+                            assert_eq!(&key, expected_key);
+                            if reads == 2 {
+                                serde_json::json!({"frame": frame, "stored_at": null})
+                            } else {
+                                Value::Null
+                            }
+                        } else {
+                            Value::Null
+                        }
+                    }
+                    Message::CachePut { key, frame } => {
+                        writes += 1;
+                        stored = Some((key, frame));
+                        Value::Null
+                    }
+                    other => anyhow::bail!("Unexpected cache fixture request {other:?}"),
+                };
+                wire::send(&mut stream, &reply).await?;
+            }
+            assert_eq!((reads, writes), (3, 2));
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(8), async {
+            tokio::try_join!(qualify, deliver, serve_cache)
+        }).await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn ready_qualification_lanes_alternate_and_replay_independently() -> Result<()> {

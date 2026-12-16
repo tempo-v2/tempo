@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const MESSAGE_BYTES: usize = 512;
+pub const MESSAGE_BYTES: usize = 1024;
 pub const CAPACITY: usize = 1024;
 static SENDER: Mutex<Option<SyncSender<Event>>> = Mutex::new(None);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -211,10 +211,43 @@ pub struct EngineQueue {
     pub completed: u64,
     pub reused: u64,
     pub unsuccessful: u64,
+    #[serde(default)]
+    pub memory_hits: u64,
+    #[serde(default)]
+    pub disk_hits_by_age: [u64; 5],
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct StockfishCache {
+    pub bytes: u64,
+    pub evictions: u64,
+    pub writes_paused: bool,
+}
+
+static STOCKFISH_CACHE: std::sync::Mutex<Option<StockfishCache>> = std::sync::Mutex::new(None);
+
+pub fn publish_stockfish_cache(status: StockfishCache) {
+    *STOCKFISH_CACHE.lock().unwrap() = Some(status);
+}
+
+pub enum CacheHit {
+    Memory,
+    Disk { age: Option<Duration> },
+}
+
+fn disk_age_bucket(age: Option<Duration>) -> usize {
+    match age.map(|age| age.as_secs()) {
+        Some(0..3600) => 0,
+        Some(3600..86400) => 1,
+        Some(86400..604800) => 2,
+        Some(604800..) => 3,
+        None => 4,
+    }
 }
 
 static ENGINE_QUEUE: std::sync::Mutex<EngineQueue> = std::sync::Mutex::new(EngineQueue {
     waiting: 0, running: 0, completed: 0, reused: 0, unsuccessful: 0,
+    memory_hits: 0, disk_hits_by_age: [0; 5],
 });
 
 pub struct EngineAdmission {
@@ -230,11 +263,15 @@ impl EngineAdmission {
         Self { admitted: Instant::now(), pending, running: false }
     }
 
-    pub fn reused(&mut self) {
+    pub fn reused(&mut self, hit: CacheHit) {
         let mut counts = ENGINE_QUEUE.lock().unwrap();
         self.pending -= 1;
         counts.waiting -= 1;
         counts.reused += 1;
+        match hit {
+            CacheHit::Memory => counts.memory_hits += 1,
+            CacheHit::Disk { age } => counts.disk_hits_by_age[disk_age_bucket(age)] += 1,
+        }
     }
 
     pub fn start(&mut self) -> Duration {
@@ -286,6 +323,8 @@ pub enum Event {
         reaped_cpu_ms: Option<u64>,
         #[serde(default)]
         engine_queue: EngineQueue,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stockfish_cache: Option<StockfishCache>,
         active: [u64; 4],
         children: [[u32; 2]; CHILD_SLOTS],
     },
@@ -298,6 +337,7 @@ pub enum Source {
     TacticWorker,
     GlyphWorker,
     DailyQueue,
+    StockfishCache,
 }
 
 pub fn millis(duration: Duration) -> u32 {
@@ -395,6 +435,9 @@ pub fn heartbeat(source: Source) -> Event {
         cpu_ms: cpu_time(libc::RUSAGE_SELF),
         reaped_cpu_ms: cpu_time(libc::RUSAGE_CHILDREN),
         engine_queue: *ENGINE_QUEUE.lock().unwrap(),
+        stockfish_cache: (source == Source::StockfishCache)
+            .then(|| *STOCKFISH_CACHE.lock().unwrap())
+            .flatten(),
         active: std::array::from_fn(|index| ACTIVE[index].load(Ordering::Relaxed)),
         children: std::array::from_fn(|index| {
             let encoded = CHILDREN[index].load(Ordering::Relaxed);
@@ -458,4 +501,47 @@ pub fn forward(path: PathBuf, source: Source) -> Option<Registration> {
         })
         .ok()?;
     Some(registration)
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_age_boundaries_and_unknown_are_distinct() {
+        let ages = [Some(3599), Some(3600), Some(86400), Some(604800), None];
+        assert_eq!(
+            ages.map(|age| disk_age_bucket(age.map(Duration::from_secs))),
+            [0, 1, 2, 3, 4],
+        );
+    }
+
+    #[test]
+    fn largest_stockfish_cache_heartbeat_fits_the_wire_budget() {
+        let event = Event::Heartbeat {
+            pid: u32::MAX,
+            dropped: u64::MAX,
+            source: Source::StockfishCache,
+            cpu_ms: Some(u64::MAX),
+            reaped_cpu_ms: Some(u64::MAX),
+            engine_queue: EngineQueue {
+                waiting: u64::MAX,
+                running: u64::MAX,
+                completed: u64::MAX,
+                reused: u64::MAX,
+                unsuccessful: u64::MAX,
+                memory_hits: u64::MAX,
+                disk_hits_by_age: [u64::MAX; 5],
+            },
+            stockfish_cache: Some(StockfishCache {
+                bytes: u64::MAX,
+                evictions: u64::MAX,
+                writes_paused: true,
+            }),
+            active: [u64::MAX; 4],
+            children: [[u32::MAX; 2]; CHILD_SLOTS],
+        };
+        let frame = serde_json::to_vec(&event).unwrap();
+        assert!(frame.len() <= MESSAGE_BYTES, "{}", frame.len());
+    }
 }
