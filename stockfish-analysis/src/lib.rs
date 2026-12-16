@@ -121,9 +121,22 @@ pub enum Error {
 
 pub type CacheFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+#[derive(Deserialize)]
+pub struct CachedAnalysis {
+    pub frame: Analysis,
+    pub stored_at: Option<u64>,
+}
+
+impl CachedAnalysis {
+    fn age(&self) -> Option<Duration> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+        now.checked_sub(Duration::from_secs(self.stored_at?))
+    }
+}
+
 pub trait AnalysisCache: Send + Sync {
-    fn get(&self, key: String) -> CacheFuture<'_, Option<Analysis>>;
-    fn put(&self, key: String, frame: Analysis) -> CacheFuture<'_, ()>;
+    fn get(&self, key: String, until: Instant) -> CacheFuture<'_, Option<CachedAnalysis>>;
+    fn put(&self, key: String, frame: Analysis, until: Instant) -> CacheFuture<'_, ()>;
 }
 
 #[derive(PartialEq, Eq)]
@@ -366,16 +379,25 @@ impl Stockfish {
                 let until = deadline.min(Instant::now() + Duration::from_millis(30));
                 let recent = self.cache_state.lock().unwrap().recent.iter()
                     .find(|(digest, _)| digest == key).map(|(_, frame)| frame.clone());
-                let cached = if recent.is_some() {
-                    recent
-                } else { tokio::select! {
-                    biased;
-                    () = &mut cancel => return Err(Error::Cancelled),
-                    cached = tokio::time::timeout_at(until.into(), cache.get(key.clone())) => cached.ok().flatten(),
-                }};
-                if let Some(frame) = cached.filter(|frame| self.current_digest() == digest && search.accepts_cached(&board, frame)) {
+                use tempo_activity_wire::CacheHit;
+                let cached = match recent {
+                    Some(frame) => Some((frame, CacheHit::Memory)),
+                    None => tokio::select! {
+                        biased;
+                        () = &mut cancel => return Err(Error::Cancelled),
+                        cached = tokio::time::timeout_at(until.into(), cache.get(key.clone(), until)) => {
+                            cached.ok().flatten().map(|entry| {
+                                let age = entry.age();
+                                (entry.frame, CacheHit::Disk { age })
+                            })
+                        },
+                    },
+                };
+                if let Some((frame, hit)) = cached.filter(|(frame, _)| {
+                    self.current_digest() == digest && search.accepts_cached(&board, frame)
+                }) {
                     result[index] = Some(frame);
-                    progress.reused();
+                    progress.reused(hit);
                     continue;
                 }
             }
@@ -397,7 +419,7 @@ impl Stockfish {
                             state.recent.push_back((key.clone(), frame.clone()));
                         }
                         let until = deadline.min(Instant::now() + Duration::from_millis(30));
-                        let _ = tokio::time::timeout_at(until.into(), cache.put(key, frame.clone())).await;
+                        let _ = tokio::time::timeout_at(until.into(), cache.put(key, frame.clone(), until)).await;
                     }
                 }
                 result[index] = Some(frame);

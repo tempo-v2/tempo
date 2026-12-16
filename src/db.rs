@@ -34,7 +34,8 @@ const GAME_PUZZLE_FILTER_SCHEMA: i32 = 97;
 pub(crate) const GAME_MATERIAL_VERDICT_SCHEMA: i32 = 98;
 const GAME_PUZZLE_STUDY_SCHEMA: i32 = 99;
 const OPENING_ROUTE_MISS_SCHEMA: i32 = 100;
-pub(crate) const SCHEMA: i32 = 101;
+const STOCKFISH_CACHE_SCHEMA: i32 = 101;
+pub(crate) const SCHEMA: i32 = 102;
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
     card TEXT PRIMARY KEY REFERENCES tactics(id)
 ) STRICT, WITHOUT ROWID;";
@@ -197,7 +198,8 @@ impl Database {
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
             ensure!(
-                Self::current_game_layout(&db)? && !crate::game_tactic_reconcile::pending(&db)?,
+                Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?
+                    && !crate::game_tactic_reconcile::pending(&db)?,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this earlier candidate database"
             );
             return Ok(db);
@@ -220,6 +222,14 @@ impl Database {
                              'game_puzzle_study_occurrence_day','game_puzzle_study_alias'))",
             [],
             |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    fn has_legacy_stockfish_cache(db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='stockfish_cache')",
+            [],
+            |row| row.get(0),
         )?)
     }
 
@@ -733,7 +743,7 @@ impl Database {
         if version >= OPENING_ROUTE_MISS_SCHEMA {
             Self::install_opening_retry(&db)?;
         }
-        if version >= SCHEMA {
+        if version == STOCKFISH_CACHE_SCHEMA {
             db.execute_batch(include_str!("stockfish_cache.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
@@ -757,7 +767,8 @@ impl Database {
         let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
         if version == SCHEMA {
-            ensure!(Self::current_game_layout(&db)?, "earlier candidate layout is unsupported");
+            ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
+                    "earlier candidate layout is unsupported");
             return crate::game_tactic_reconcile::finish(&mut db);
         }
         if version < GAME_MATERIAL_MATE_SCHEMA {
@@ -765,9 +776,13 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
-        if previous == OPENING_ROUTE_MISS_SCHEMA {
-            ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
-            tx.execute_batch(include_str!("stockfish_cache.sql"))?;
+        if matches!(previous, OPENING_ROUTE_MISS_SCHEMA | STOCKFISH_CACHE_SCHEMA) {
+            ensure!(Self::current_game_layout(&tx)?
+                    && Self::has_legacy_stockfish_cache(&tx)? == (previous == STOCKFISH_CACHE_SCHEMA),
+                    "earlier candidate layout is unsupported");
+            if previous == STOCKFISH_CACHE_SCHEMA {
+                tx.execute_batch("DROP TABLE stockfish_cache;")?;
+            }
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -804,7 +819,6 @@ impl Database {
             game_study?;
         }
         Self::install_opening_retry(&tx)?;
-        tx.execute_batch(include_str!("stockfish_cache.sql"))?;
         crate::opening_line::migrate_current_first_ply(&tx)?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -1717,36 +1731,43 @@ mod tests {
         assert!(error.to_string().contains("earlier candidate layout is unsupported"));
         let db = Database::open_for_migration(&path, Duration::from_secs(2))?;
         assert_eq!(Database::version(&db)?, OPENING_ROUTE_MISS_SCHEMA);
-        let has_cache: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='stockfish_cache')",
-            [],
-            |row| row.get(0),
-        )?;
-        assert!(!has_cache);
+        assert!(!Database::has_legacy_stockfish_cache(&db)?);
         Ok(())
     }
 
     #[test]
     fn stockfish_cache_upgrade_preserves_malformed_retained_qualification() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join("predecessor.sqlite3");
-        let db = Database::create(&path, OPENING_ROUTE_MISS_SCHEMA)?;
-        db.execute(
-            "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
-             VALUES('retained','White','Black','white',zeroblob(8),'retained','*')",
-            [],
-        )?;
-        db.execute(
-            "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,exchange_progress)
-             VALUES('retained',0,1,0,'retained','e2e4','retained','{}','[broken','{broken')",
-            [],
-        )?;
-        drop(db);
-        Database::migrate_games(&path)?;
-        let db = Database::open(&path)?;
-        assert_eq!(Database::version(&db)?, SCHEMA);
-        assert_eq!(db.query_row("SELECT legal FROM simple_game_tactic_work", [], |row| row.get::<_, String>(0))?, "[broken");
-        assert_eq!(db.query_row("SELECT count(*) FROM stockfish_cache", [], |row| row.get::<_, u64>(0))?, 0);
+        for version in [OPENING_ROUTE_MISS_SCHEMA, STOCKFISH_CACHE_SCHEMA] {
+            let path = directory.path().join(format!("predecessor-{version}.sqlite3"));
+            let db = Database::create(&path, version)?;
+            db.execute(
+                "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+                 VALUES('retained','White','Black','white',zeroblob(8),'retained','*')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,exchange_progress)
+                 VALUES('retained',0,1,0,'retained','e2e4','retained','{}','[broken','{broken')",
+                [],
+            )?;
+            if version == STOCKFISH_CACHE_SCHEMA {
+                db.execute(
+                    "INSERT INTO stockfish_cache(digest,frame) VALUES(?1,'{}')",
+                    ["a".repeat(64)],
+                )?;
+            }
+            drop(db);
+
+            Database::migrate_games(&path)?;
+            Database::migrate_games(&path)?;
+            let db = Database::init(&path)?;
+            assert_eq!(Database::version(&db)?, SCHEMA);
+            assert_eq!(db.query_row("SELECT legal FROM simple_game_tactic_work", [], |row| row.get::<_, String>(0))?, "[broken");
+            assert!(!Database::has_legacy_stockfish_cache(&db)?);
+        }
+        let fresh = Database::init(&directory.path().join("fresh.sqlite3"))?;
+        assert!(!Database::has_legacy_stockfish_cache(&fresh)?);
         Ok(())
     }
 

@@ -64,10 +64,20 @@ case "${1:-develop}" in
     check_boundary daily_store::tests::first_game_tactic_answer_keeps_its_prepared_successor
     check_boundary daily_store::tests::game_offer_scan_continues_after_optional_checkpoint_writer_expires
     check_boundary optional_read::tests::study_reader_reuses_idle_handles_and_releases_snapshots
+    check_boundary stockfish_cache::tests::cold_lookup_and_paused_writes_leave_absent_partition_uncreated
+    check_boundary stockfish_cache::tests::seed_ignores_malformed_predecessor_frames
+    check_boundary stockfish_cache::tests::exited_cache_does_not_leave_its_probe_running
+    check_boundary stockfish_cache::tests::stalled_usage_helper_is_killed_and_reaped
+    check_boundary stockfish_cache::tests::usage_after_restart_includes_unread_partition
+    check_boundary stockfish_cache::tests::cache_hit_requires_only_addressed_reads
+    check_boundary stockfish_cache::tests::queued_request_keeps_its_client_deadline
+    check_boundary stockfish_cache::tests::keeps_old_exact_keys_and_resumes_after_low_space
+    check_boundary stockfish_cache::tests::partition_eviction_and_disk_caps_are_independent
     check_boundary db::tests::stockfish_cache_upgrade_preserves_malformed_retained_qualification
     check_boundary db::tests::stockfish_cache_upgrade_rejects_unsupported_schema_100_without_writes
     check_boundary capture_publication::tests::stockfish_census_walks_retained_pages_without_gating_qualification
     check_boundary history_tests::analysis_address_is_stable_across_root_order_and_distinguishes_search_inputs -p tempo-stockfish-analysis --lib
+    time cargo test --locked -p tempo-activity-wire
     check_boundary activity::tests::rollup_uses_committed_absolute_counts_and_wall_clock_throughput
     check_boundary activity::tests::silent_running_cohort_suppresses_eta_until_it_reports_again
     check_boundary activity::tests::mounted_activity_reads_only_its_optional_snapshot
@@ -206,6 +216,7 @@ case "${1:-develop}" in
     check_boundary capture_publication::simplest::tests::ready_archive_continuation_gets_a_turn_after_eight_fresh_commits
     check_boundary capture_publication::simplest::tests::deferred_study_and_game_review_get_turns_across_both_origins
     check_boundary capture_publication::tests::tactic_socket_reviews_shared_games_while_predecessor_remains_deferred
+    check_boundary tests::qualification_reuses_the_same_search_across_games -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary tests::ready_qualification_lanes_alternate_and_replay_independently -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary tests::qualification_drain_rechecks_an_expired_empty_offer -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary tests::watch_slots_keep_analysis_and_verification_independent -p tempo-stockfish-analysis --bin tempo-tactic-worker

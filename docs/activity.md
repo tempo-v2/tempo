@@ -5,7 +5,7 @@ Activity reports progress and contention for the running Lean dataset. It retain
 ## Ownership and budgets
 
 - Game detection emits elapsed calculation time. The Games observer receives a job address from the existing runner and reads the committed job state through one read-only connection. It uses at most one indexed page of 64 game addresses per turn, with a 100 ms limit and at least 250 ms between reads. The only inputs are the detector version, job state, existing cursor, archive membership or addressed job-game checkpoints, and collection pause where relevant. It has zero writes and no path to claim work. The first exact retained count establishes a baseline for ETA.
-- The emitters accept fixed values and use nonblocking delivery. Each producer process has 1,024 messages of capacity. Cross-process messages are at most 512 bytes, delivered to a datagram socket inside the existing owner-only worker directory. Failed delivery is counted. The collector cannot access the database or affect a worker's admission or result.
+- The emitters accept fixed values and use nonblocking delivery. Each producer process has 1,024 messages of capacity. Cross-process messages are at most 1,024 bytes, delivered to a datagram socket inside the existing owner-only worker directory. Failed delivery is counted. The collector cannot access the database or affect a worker's admission or result.
 - Activity keeps up to 128 cohorts and 60 minute summaries. It serializes a capped 256 KiB snapshot at most once a second. The browser reads the immutable bytes, using the dataset from the existing app context read. The context response supplies the same identity to Activity, so collection needs no startup database read. The browser polls at most once every two seconds while visible. The endpoint is available under existing desktop and private browser access controls. Snapshot expiry, dataset mismatch, or contention return an HTTP error.
 - Engine and model owners bracket physical work through completion. Heartbeats carry occupied slots and bounded observed child identities. On macOS the collector samples verified child CPU using the parent and process start identity. CPU uses 100% per core. Reaped-child CPU is cumulative for the producer process.
 - Activity presents diagnostic observations. Resource occupation, waits, and CPU can coincide on the timeline. Scheduling, product readiness, and receipt recovery continue to use their existing owners.
@@ -81,14 +81,39 @@ verification through the worker. Results must pass the engine adapter's
 expected depth, unique root and legal variation checks before reuse. A changed
 executable identity disables reuse until the worker is restarted.
 
-An owner-only Unix socket accepts addressed lookup and replacement. Each
-optional request has a 50 ms server deadline, a 30 ms client budget bounded by
-the original search deadline, and one in-flight server delivery. A hit reads
-one digest and an optional write stores one frame through the existing durable
-writer. The last 4,096 insertions are retained, with the oldest insertions
-reclaimed as newer ones arrive. Each frame has a 32 KiB limit, capped at
-128 MiB of frame payload. A separate
-32-frame cache in the managed process handles recent results and identical
-single-position requests share their in-flight search. Cache misses, failed
-delivery, eviction and incompatible evidence allow the normal engine path.
-Existing saved game and glyph evidence still serves its existing consumers.
+The cache subprocess owns two SQLite files in the private tactic worker
+directory. The engine worker sends only a digest or a digest and a complete
+frame over the existing owner-only socket. The cache has no dataset or
+dataset writer handle. Each request has a 64 KiB wire limit, a 50 ms server
+deadline, a client budget of up to 30 ms within the original search deadline,
+and one physical storage slot. The worker forwards its monotonic deadline so waiting at the socket cannot extend the budget. A disconnected or expired delivery retains
+its slot until storage stops. The cache child exits if storage remains
+blocked for another 250 ms. The server reaps it and retries after 30 seconds.
+Cache readiness and recovery are independent of service readiness.
+
+Lookups make at most two indexed reads. Cold lookups open existing files read-only and leave absent partitions uncreated. A write validates the frame's
+32 KiB limit, checks available space, and inserts one frame. Capacity
+reclaims up to 32 oldest admissions in the destination partition per
+transaction. Reads do not reorder entries. The compact partition stores
+one-line frames of at most 1 KiB and has a 3 GiB disk budget. The second
+partition has a 1 GiB disk budget. Each budget includes the index and a 4 MiB
+rollback journal allowance. Files grow on demand. When free space is below
+8 GiB, reads continue and new frames are not written. The managed worker's
+32-frame memory cache and single-request coalescing still handle recent
+and concurrent work. A miss, timeout, or incompatible frame proceeds
+through the engine adapter.
+
+Activity reports evictions and disk write pause. A separate helper samples both cache files and their journals every 15 seconds without opening SQLite or delaying requests. The observer terminates and reaps the helper when its 100 ms budget expires.
+It distinguishes memory hits from disk hits and buckets disk reuse by
+entry age. Counters are process lifetime observations. Disk reuse of a
+schema-101 seed frame has unknown age because the old table retained only
+insertion order.
+
+Schema 102 removes the old disposable cache table from the dataset.
+Managed cutover may seed the sidecar once from at most 4,096 entries in
+the verified stopped predecessor backup. The seed runs before activation
+with a ten-second installer timeout. Service availability does not depend
+on cache or seed success. Fresh datasets and portable copies can populate
+the cache independently. Recovery backups contain the authoritative dataset
+and exclude sidecar files. Existing saved game and glyph evidence still
+serves its existing consumers.
