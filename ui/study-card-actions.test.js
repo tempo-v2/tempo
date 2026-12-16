@@ -402,6 +402,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
   };
   let rejectNextAnswer = false;
   let interruptNext = false;
+  let rejectStaleBury = false;
   let current = () => buries.length ? null : card;
   t.mock.method(globalThis, "fetch", async (path, options) => {
     const url = new URL(path, "http://tempo.test");
@@ -421,6 +422,7 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
         const command = JSON.parse(options.body);
         if (command.action.kind === "bury") {
           buries.push(command);
+          if (rejectStaleBury) return Response.json({ code: "stale_attempt" }, { status: 409 });
           return Response.json(buries.length === 1 ? { kind: "buried" } : { kind: "buried", until: "2026-12-04" });
         }
         commands.push(command);
@@ -665,6 +667,32 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       await act(async () => click("Retry next card"));
       assert.deepEqual(nextRequests.slice(beforeNext), Array(2).fill({ dataset, after: card.attempt }));
       assert.equal(commands.length, before + 2, "retrying Next cannot replay an accepted Answer");
+    });
+
+    await t.test("online recovery after a rejected Bury retries only Current", async () => {
+      current = () => card;
+      await remount();
+      const before = buries.length;
+      let reads = 0;
+      const exhausted = Promise.withResolvers();
+      const successor = { ...card, attempt: card.attempt + 1, color: "black" };
+      current = () => {
+        reads += 1;
+        if (reads === 4) exhausted.resolve();
+        if (reads <= 4) throw new TypeError("Connection lost");
+        return successor;
+      };
+      rejectStaleBury = true;
+      await act(async () => click("Bury"));
+      await act(async () => { await exhausted.promise; });
+      assert.match(document.querySelector("main").textContent, /Study can’t reconnect/);
+      assert.equal(buries.length, before + 1);
+      await act(async () => window.dispatchEvent(new window.Event("online")));
+      assert.equal(buries.length, before + 1, "online must not resend a definitively rejected Bury");
+      assert.equal(reads, 5);
+      assert.equal(document.querySelector(".tempo-board").dataset.orientation, "black");
+      assert.equal(button("Reveal answer").disabled, false);
+      rejectStaleBury = false;
     });
 
     const captureFen = "r1b1k1nr/p1p2p1p/1p1pp1p1/8/8/2NQ3q/PPPK1P2/4RB2 w kq - 0 28";

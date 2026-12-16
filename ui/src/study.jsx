@@ -720,6 +720,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     });
   }
   async function refreshOpening(resolvedDecision) {
+    // Once a command hands off to Current, a read failure retries this refresh.
+    retry.current = () => refreshOpening(resolvedDecision);
     const view = await loadCurrent();
     await adoptView(view, resolvedDecision);
     if (view === null && mounted.current) await refreshDataset();
@@ -780,7 +782,6 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       return;
     }
     if (!stillPending) {
-      retry.current = refreshOpening;
       await refreshOpening();
       return;
     }
@@ -875,8 +876,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
         setQueuedNext({ leave: openingIntent });
         return;
       }
-      retry.current = () => refreshOpening(studyDecision(active));
-      await retry.current();
+      await refreshOpening(studyDecision(active));
     };
     await retry.current();
   }
@@ -886,6 +886,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }
 
   async function resumeStudy() {
+    retry.current = resumeStudy;
     const active = await loadCurrent();
     if (!mounted.current) return;
     const dataset = active?.dataset ?? await refreshDataset();
@@ -1180,8 +1181,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       if (!mounted.current) return;
       if (!result) {
         setSubmitted(null);
-        retry.current = () => refreshOpening(studyDecision(card));
-        await retry.current();
+        await refreshOpening(studyDecision(card));
         return;
       }
       showCard({ ...card, result });
@@ -1202,8 +1202,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       invalidateCorrections.current?.();
       setQueuedNext({ leave: intent });
     } else if (view === undefined || view === settledOpeningLeave) {
-      retry.current = () => refreshOpening(studyDecision(active));
-      await retry.current();
+      await refreshOpening(studyDecision(active));
     } else {
       // The receipt is exact and addresses the same run. Keep its displayed name
       // from the mounted view even when the optional label read is unavailable.
