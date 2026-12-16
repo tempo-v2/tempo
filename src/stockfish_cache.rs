@@ -12,14 +12,15 @@ use std::{
     time::{Duration, Instant},
 };
 use tempo_activity_wire::StockfishCache;
+use tokio::sync::watch;
+#[cfg(not(test))]
+use tokio::task::JoinHandle;
 use tokio::{
     io::AsyncReadExt,
     net::{UnixListener, UnixStream},
     process::{Child, Command},
     time::timeout_at,
 };
-#[cfg(not(test))]
-use tokio::{sync::watch, task::JoinHandle};
 
 const MIB: u64 = 1 << 20;
 const MIN_FREE: u64 = 8 << 30;
@@ -36,46 +37,53 @@ const STORAGE_GRACE: Duration = Duration::from_millis(250);
 pub(crate) fn supervise(
     database: PathBuf,
     owner: u32,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
 ) -> JoinHandle<Result<()>> {
     tokio::spawn(async move {
         let executable = std::env::current_exe()?;
-        let directory = wire::stockfish_cache_path(&database);
-        let directory = directory
-            .parent()
-            .context("Missing cache socket directory")?;
-        loop {
-            let mut child = tokio::process::Command::new(&executable)
-                .arg("serve-stockfish-cache")
-                .arg(directory)
-                .arg(owner.to_string())
-                .arg(std::process::id().to_string())
-                .process_group(0)
-                .env("TOKIO_WORKER_THREADS", "1")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn()?;
-            let group = child
-                .id()
-                .context("Missing Stockfish cache process group")?;
-            let result = tokio::select! {
-                biased;
-                _ = stop.wait_for(|stopped| *stopped) => None,
-                result = wait_without_reaping(group) => Some(result),
-            };
-            let status = stop_cache_group(&mut child, group).await?;
-            let Some(result) = result else {
-                return Ok(());
-            };
-            result?;
-            eprintln!("Stockfish cache process exited: {status}");
-            tokio::select! {
-                _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
-                () = tokio::time::sleep(Duration::from_secs(30)) => {}
-            }
-        }
+        let socket = wire::stockfish_cache_path(&database);
+        let directory = socket.parent().context("Missing cache socket directory")?;
+        run_supervisor(&executable, directory, owner, stop).await
     })
+}
+
+async fn run_supervisor(
+    executable: &Path,
+    directory: &Path,
+    owner: u32,
+    mut stop: watch::Receiver<bool>,
+) -> Result<()> {
+    loop {
+        let mut child = tokio::process::Command::new(&executable)
+            .arg("serve-stockfish-cache")
+            .arg(directory)
+            .arg(owner.to_string())
+            .arg(std::process::id().to_string())
+            .process_group(0)
+            .env("TOKIO_WORKER_THREADS", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let group = child
+            .id()
+            .context("Missing Stockfish cache process group")?;
+        let result = tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => None,
+            result = wait_without_reaping(group) => Some(result),
+        };
+        let status = stop_cache_group(&mut child, group).await?;
+        let Some(result) = result else {
+            return Ok(());
+        };
+        result?;
+        eprintln!("Stockfish cache process exited: {status}");
+        tokio::select! {
+            _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
+            () = tokio::time::sleep(Duration::from_secs(30)) => {}
+        }
+    }
 }
 
 async fn wait_without_reaping(pid: u32) -> Result<()> {
@@ -707,27 +715,45 @@ mod tests {
 
     #[tokio::test]
     async fn exited_cache_does_not_leave_its_probe_running() -> Result<()> {
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "sleep 20 & echo $!; exit 75"])
-            .stdout(std::process::Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()?;
-        let pid = child.id().context("Missing cache test group")?;
-        let mut output =
-            tokio::io::BufReader::new(child.stdout.take().context("Missing group test pipe")?);
-        let mut line = String::new();
-        use tokio::io::AsyncBufReadExt;
-        tokio::time::timeout(Duration::from_secs(1), output.read_line(&mut line)).await??;
-        let probe: i32 = line.trim().parse()?;
-        tokio::time::timeout(Duration::from_secs(2), wait_without_reaping(pid)).await??;
-        let status = stop_cache_group(&mut child, pid).await?;
-        assert_eq!(status.code(), Some(75));
-        assert_eq!(unsafe { libc::kill(probe, 0) }, -1);
-        assert_eq!(
-            std::io::Error::last_os_error().raw_os_error(),
-            Some(libc::ESRCH)
-        );
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("failing-cache");
+        let mut executable = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&path)?;
+        executable.write_all(
+            br#"#!/bin/sh
+sleep 3 &
+echo "$!" > "$2/probe.pid"
+exit 75
+"#,
+        )?;
+        drop(executable);
+        let owner = fs::metadata(directory.path())?.uid();
+        let probe = directory.path().join("probe.pid");
+        let (stop, stopping) = watch::channel(false);
+        let test_directory = directory.path().to_owned();
+        let supervisor =
+            tokio::spawn(
+                async move { run_supervisor(&path, &test_directory, owner, stopping).await },
+            );
+        let observed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(pid) = fs::read_to_string(&probe)
+                    && let Ok(pid) = pid.trim().parse::<i32>()
+                    && unsafe { libc::kill(pid, 0) } == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        stop.send(true).ok();
+        supervisor.await??;
+        observed.context("The abnormal exit left its usage probe alive")?;
         Ok(())
     }
 
