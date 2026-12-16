@@ -313,6 +313,11 @@ impl Writer {
     }
 
     #[cfg(test)]
+    pub(crate) fn queued_optional(&self) -> bool {
+        self.0.mailbox.0.lock().unwrap().optional.is_some()
+    }
+
+    #[cfg(test)]
     pub fn start(db: Connection, ownership: Option<File>) -> Result<Self> {
         let (_stop, shutdown) = watch::channel(false);
         Ok(Self::start_joinable(db, ownership, shutdown)?.0)

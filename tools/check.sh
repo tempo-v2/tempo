@@ -545,6 +545,7 @@ case "${1:-develop}" in
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
     check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes
+    check_boundary uploads::tests::payload_reclaimer_yields_ordinary_writer_admission
     check_boundary writer::tests::limits_waiting_work_and_reserves_a_background_turn
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;

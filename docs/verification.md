@@ -107,7 +107,7 @@ can start capture between 60-second deferred-proof and cleanup sweeps.
 
 Games Runner starts at most one archive or comparison turn per 100 ms cooldown. Other
 eligible Games work can claim during that interval. The background scan
-intake, detector publication, comparison feeder and comparison report apply yield to foreground
+intake, detector publication, comparison feeder, comparison report apply, and payload reclamation yield to foreground
 commands and required Queue publication through the optional writer slot.
 Admission into that slot is limited to 15 ms and the transaction receives a
 10 ms pre-commit budget. Detector apply takes at most four observations per turn. Comparison
