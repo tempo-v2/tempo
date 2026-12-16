@@ -1805,11 +1805,11 @@ fn start_study_preparation(
                 while !*plan_shutdown.borrow() {
                     let retry = Duration::from_secs(2);
                     let stop = plan_shutdown.clone();
-                    match plan_writer.recovery_until(
+                    match plan_runtime.block_on(plan_writer.required_async(
                         Instant::now() + retry,
                         &plan_shutdown,
                         move |db| queue_store::seed_batch_until(db, &stop),
-                    ) {
+                    )) {
                         Ok(true) => break,
                         Ok(false) => {}
                         Err(error) if *plan_shutdown.borrow() => {

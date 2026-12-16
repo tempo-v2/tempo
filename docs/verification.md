@@ -85,6 +85,17 @@ receipts survive and that a repeat command adds no effects. Sample the
 prepared order generation across unchanged idle periods and verify that a
 real eligibility change still triggers publication.
 
+The writer gives admitted Study Next, Answer, opening-line and puzzle-move
+commands the next available turn, in arrival order within Study. An active
+transaction finishes before a new turn starts. Study retains two waiting
+admissions and the two-second claim deadline. Four consecutive Study dispatches
+leave one turn for required preparation, including startup seeding and
+publication of the prepared order. The existing rotation between general foreground and
+background work resumes when Study has no pending commands. Verify this
+through the Study Next command on SQLite by holding the active writer,
+queuing unrelated work first, and checking that both unrelated turns see the
+lease already committed.
+
 The read executors retain at most one read-only connection per existing
 physical worker for application context, Current Study, Study counts and the
 opening correction count. Each query gets its own transaction and work limits.
