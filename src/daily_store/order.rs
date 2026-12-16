@@ -2541,6 +2541,9 @@ mod tests {
 
     #[test]
     fn pgn_capture_keeps_the_active_exercise_and_replans_the_unissued_opening_prefix() -> Result<()> {
+        use crate::{review, study};
+        use serde_json::{Value, json};
+
         let directory = tempfile::tempdir()?;
         let mut db = Database::init(&directory.path().join("capture-pass-refill.sqlite3"))?;
         let now = Utc::now().timestamp();
@@ -2569,6 +2572,46 @@ mod tests {
         let resumed = crate::review::next_at(&mut db, crate::study::Next { after: None, dataset: None }, now)?
             .context("resumed opening exercise")?;
         assert_eq!(resumed.attempt, active.attempt);
+
+        let dataset = crate::db::dataset(&db)?;
+        let command = |db: &mut Connection, view: &Value, action: Value| {
+            review::opening_command_at(db, serde_json::from_value(json!({
+                "dataset": dataset,
+                "run": view["opening"]["run"],
+                "revision": view["opening"]["revision"],
+                "action": action,
+            }))?, now)
+        };
+        let issued = serde_json::to_value(resumed)?;
+        let action = json!({"kind":"play","movement":"e2e4"});
+        let played = command(&mut db, &issued, action.clone())?;
+        assert_eq!(played["view"]["opening"]["feedback"]["rating"], "Good");
+        let changed = command(&mut db, &played["view"], json!({"kind":"advance"}))?;
+        assert_eq!(changed["view"]["opening"]["phase"], "changed");
+        let leave = json!({"kind":"leave"});
+        let closed = command(&mut db, &changed["view"], leave.clone())?;
+        assert!(closed["view"].is_null());
+        let writes = db.total_changes();
+        assert_eq!(command(&mut db, &issued, action)?, played);
+        assert_eq!(command(&mut db, &changed["view"], leave)?, closed);
+        assert_eq!(db.total_changes(), writes, "replaying Play and Leave has no new effects");
+
+        let select = |db: &mut Connection| {
+            review::next_at(db, study::Next { after: None, dataset: Some(dataset.clone()) }, now)
+        };
+        assert!(matches!(select(&mut db), Err(error) if error.is::<Preparing>()));
+        super::super::prepare_test_day(&mut db, now)?;
+        let next = select(&mut db)?
+            .context("the captured puzzle is offered after the opening leaves")?;
+        let (captured, opening_attempts): (bool, i64) = db.query_row(
+            "SELECT (SELECT p.tactic_source='captured' FROM attempts a
+                     JOIN prepared_queue p ON p.card_id=a.card_id WHERE a.id=?1),
+                    (SELECT count(*) FROM attempts a JOIN cards c ON c.id=a.card_id
+                     WHERE c.kind='opening')",
+            [next.attempt], |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert!(captured);
+        assert_eq!(opening_attempts, 1, "the unissued continuation did not start an attempt");
         Ok(())
     }
 
