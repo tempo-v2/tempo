@@ -362,13 +362,19 @@ export function OpeningLineBoard({
     if (held) sounds.cancel();
   }, [held, sounds]);
   const accepted = line.phase === "accepted";
-  const automaticAction = complete || accepted && feedback?.correct === false ? "leave"
+  const automaticAction = complete || changed || accepted && feedback?.correct === false ? "leave"
     : replay || missed ? "replay" : accepted ? "advance" : null;
   useEffect(() => {
-    if (!automaticAction || blocked || held || moving || actionsOpen || document.hidden ||
-        auto.current === line.revision) return;
-    auto.current = line.revision;
-    send({ kind: automaticAction });
+    if (!automaticAction || blocked || held || moving || actionsOpen) return;
+    const decision = `${line.revision}/${automaticAction}`;
+    function resume() {
+      if (document.hidden || auto.current === decision) return;
+      auto.current = decision;
+      send({ kind: automaticAction });
+    }
+    document.addEventListener("visibilitychange", resume);
+    resume();
+    return () => document.removeEventListener("visibilitychange", resume);
   }, [automaticAction, line.revision, held, blocked, moving, send, actionsOpen]);
 
   const settledFeedback = line.settled_feedback === true && (line.phase === "accepted" || correction || complete);
@@ -410,9 +416,8 @@ export function OpeningLineBoard({
   const context = <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>;
   return <>
     <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board} />
-    {!moving && (line.repertoire_nudge || correction || changed) && <ActionMenuSlot group="exercise">
+    {!moving && (line.repertoire_nudge || correction) && <ActionMenuSlot group="exercise">
       <p>{line.repertoire_nudge ? `Try the move for ${label || "this repertoire"}.`
-        : changed ? "Opening work changed. Continue to the next card."
         : <>Your repertoire move is {play(new Chess(card.fen), shown).san}.
           {feedback.rating === "Again" && " Marked for review."}</>}</p>
     </ActionMenuSlot>}
@@ -423,10 +428,7 @@ export function OpeningLineBoard({
     </ActionMenuSlot>}
     {correction && !missed && <ActionMenuButton group="exercise" className="primary" disabled={locked}
       ref={nextButton} aria-keyshortcuts="Space" onClick={() => acceptMove(shown)}>Play shown move</ActionMenuButton>}
-    {!complete && <ActionMenuButton group="exercise" {...leaveProps}
-      ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}>
-      {changed ? "Next card" : "Leave line"}
-    </ActionMenuButton>}
+    {!complete && !changed && <ActionMenuButton group="exercise" {...leaveProps}>Leave line</ActionMenuButton>}
     {!changed && cardActions?.(moving || held || blocked)}
     {actionsOpen && visibleResult && (annotations?.played.length > 0 || !badges && annotations?.move.length > 0) &&
       <ActionMenuSlot group="card">

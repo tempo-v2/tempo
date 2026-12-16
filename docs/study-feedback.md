@@ -45,9 +45,10 @@ cues and the Study actions menu for commands.
   exercise or dataset dismisses the menu. The trigger sits at the lower right
   on desktop and the lower left on narrow screens. Space activates the
   available correction or Next action.
-- Opening progression continues after the last staged move settles. Once the
-  selected target is complete, Study sends Leave and proceeds through its
-  receipt to Next. Visibility, overlay, pending-command and failure holds
+- Opening progression continues after the last staged move settles. When the
+  opening completes or Study reports that the issued line can no longer
+  continue, the browser sends Leave and proceeds through its receipt to Next.
+  Visibility, overlay, pending-command and failure holds
   apply to new and resumed results. Opening playback and completion have no
   inline prompts or completion toast.
 - Completed ordinary Study cards use **Next card** and show **Good** when
