@@ -11,6 +11,7 @@ import { ChessBoard, play, useBoardPlayback } from "./board.jsx";
 import { ExerciseLayout } from "./exercise_layout.jsx";
 import { ActionMenuButton, ActionMenuSlot } from "./floating_actions.jsx";
 import { moveShapes } from "./exercise_feedback.jsx";
+import { useNotifications } from "./notifications.jsx";
 import { openingPause } from "./opening_playback.js";
 import { moveCue } from "./sounds.js";
 
@@ -333,6 +334,8 @@ export function OpeningLineBoard({
   const line = card.opening;
   const auto = useRef(null);
   const submittedCard = useRef(null);
+  const notifiedCorrection = useRef(null);
+  const { notify } = useNotifications();
   const feedback = line.feedback;
   const correction = line.phase === "correction";
   const changed = line.phase === "changed";
@@ -392,6 +395,14 @@ export function OpeningLineBoard({
   };
   const shown = line.guide ?? feedback?.shown;
   const shownNotation = correction ? play(new Chess(card.fen), shown).san : null;
+  const correctionRating = correction ? feedback.rating : null;
+  useEffect(() => {
+    if (!shownNotation || !feedbackAvailable || actionsOpen || notifiedCorrection.current === line.revision) return;
+    notifiedCorrection.current = line.revision;
+    const review = correctionRating === "Again" ? " Marked for review." : "";
+    notify(`Your repertoire move is ${shownNotation}.${review}`);
+  }, [actionsOpen, correctionRating, feedbackAvailable, line.revision, notify, shownNotation]);
+
   const directed = line.role === "teach" || correction;
   const guideShapes = shown && !moving && !motion.previewed && directed
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
@@ -419,10 +430,8 @@ export function OpeningLineBoard({
     <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board}>
       {missed && !moving && <p role="status">Correct the move: {shownNotation}</p>}
     </ExerciseLayout>
-    {!moving && (line.repertoire_nudge || correction) && <ActionMenuSlot group="exercise">
-      <p>{line.repertoire_nudge ? `Try the move for ${label || "this repertoire"}.`
-        : <>Your repertoire move is {shownNotation}.
-          {feedback.rating === "Again" && " Marked for review."}</>}</p>
+    {!moving && line.repertoire_nudge && <ActionMenuSlot group="exercise">
+      <p>Try the move for {label || "this repertoire"}.</p>
     </ActionMenuSlot>}
     {blind && <ActionMenuButton group="exercise" icon="reveal" disabled={locked}
       onClick={() => send({ kind: "reveal" })}>Reveal answer</ActionMenuButton>}
