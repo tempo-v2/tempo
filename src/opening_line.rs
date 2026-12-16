@@ -1167,14 +1167,18 @@ pub fn apply(
         .ok_or(Conflict::Attempt)?;
     let mut action: Action =
         serde_json::from_value(input.action.clone()).map_err(|_| Conflict::Attempt)?;
+    let missed_feedback = accepted_miss_feedback(&run.state);
+    let correct_accepted_miss = run.state.phase == Phase::Correction && missed_feedback;
+    ensure!(
+        !correct_accepted_miss || matches!(action, Action::Play { .. }),
+        Conflict::Attempt
+    );
     let day = learning::day_at(now)?;
     let mut finished = None;
     let mut graded_play = false;
     let mut assessment = None;
-    let missed_feedback = accepted_miss_feedback(&run.state);
     let close_missed = matches!(action, Action::Advance)
         && run.state.phase == Phase::Accepted && missed_feedback;
-    let correct_accepted_miss = run.state.phase == Phase::Correction && missed_feedback;
     let next = run.state.index + usize::from(matches!(action, Action::Advance) && !close_missed);
     let valid = matches!(action, Action::Leave) || close_missed || correct_accepted_miss
         || run.day == day

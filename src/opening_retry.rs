@@ -237,23 +237,33 @@ pub(crate) fn completed(db: &Connection, card: &str) -> Result<bool> {
         db.execute("DELETE FROM study_recent_completion WHERE card=?1", [oldest])?;
     }
     let after = recent(db)?;
-    let mut crossed = db.prepare_cached(
+    let mut common = db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM opening_route_miss INDEXED BY opening_route_miss_spacing
            WHERE required_completions=?1 AND after_completion>=?2 AND after_completion<?3)",
     )?;
-    for required in MIN_COMPLETIONS..=MAX_COMPLETIONS {
-        let cutoffs = |recent: &[(String, i64)]| (
-            recent.get(required).map_or(0, |(_, seq)| *seq),
-            recent.get(required - 1).map_or(0, |(_, seq)| *seq),
-        );
-        let prior = cutoffs(&before);
-        let current = cutoffs(&after);
-        // The exact cutoff is one of these two values. Preparation and
-        // issuance verify exclusion if this conservative check wakes them.
-        let lower = if current.0 > prior.0 { prior.0 } else { prior.1 };
-        let upper = if current.1 > prior.1 { current.1 } else { current.0 };
-        if upper > lower && crossed.query_row((required, lower, upper), |row| row.get(0))? {
+    let mut by_card = db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM opening_route_miss INDEXED BY opening_route_miss_card_spacing
+           WHERE required_completions=?1 AND card=?2 AND after_completion>=?3 AND after_completion<?4)",
+    )?;
+    for required in MIN_COMPLETIONS..=MAX_COMPLETIONS.min(after.len()) {
+        let prior = threshold(&before, "", required);
+        let current = threshold(&after, "", required);
+        // As in preparation, a common cutoff may include a card that has
+        // to exclude itself. Issuance always checks the exact cutoff.
+        if current > prior && common.query_row((required, prior, current), |row| row.get(0))? {
             return Ok(true);
+        }
+        let exceptions: std::collections::BTreeSet<_> =
+            before.iter().take(required).chain(after.iter().take(required))
+                .map(|(card, _)| card.as_str()).collect();
+        for except in exceptions {
+            let prior = threshold(&before, except, required);
+            let current = threshold(&after, except, required);
+            if current > prior
+                && by_card.query_row((required, except, prior, current), |row| row.get(0))?
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
