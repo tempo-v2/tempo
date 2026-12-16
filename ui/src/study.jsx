@@ -1488,16 +1488,17 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     retainMoveOnLock={Boolean(awaitingResult)}
     onRejectedMove={() => sounds.play("illegal")}
     onMove={card.result || awaitingResult ? undefined : answer} />;
-  const boardArea = board ?? (!loaded && (!error || requiredReadUnavailable) &&
-    <div className="study-board-wait">
-      {readStatus ?? <p role="status">Loading Study…</p>}
-    </div>);
+  const waitingForCard = !card && (!loaded || queuedNext || pending || error?.studyNext);
+  const boardPlaceholder = waitingForCard && (!error || requiredReadUnavailable || error.studyNext);
+  const boardArea = boardPlaceholder ? <div className="study-board-wait">
+    {readStatus || continuationError || <p role="status">{loaded ? "Checking for study cards…" : "Loading Study…"}</p>}
+  </div> : board;
   return withNote(<ExerciseLayout label="Study" board={boardArea} top={heading} detailIdentity={card?.attempt}>
     {focusControls}
-    {continuationError}
-    {loaded && !card && readStatus}
-    {loaded && !card && !error && <div className="study-action">
-      <p role="status">{pending ? "Checking for study cards…" : focus && scopeUnseen === false
+    {!boardPlaceholder && continuationError}
+    {!boardPlaceholder && loaded && !card && readStatus}
+    {!waitingForCard && loaded && !card && !error && <div className="study-action">
+      <p role="status">{focus && scopeUnseen === false
         ? "You’ve learned the available moves in this selection." : emptyResult?.dataset === recoveryDataset
           ? tacticBacklog ? "No due or new puzzles are ready in this backlog."
             : focus ? scopeUnseen === false ? "You’ve learned the available moves in this selection." : "No new moves from this selection are ready now."

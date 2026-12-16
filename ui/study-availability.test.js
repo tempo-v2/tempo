@@ -53,7 +53,8 @@ test("mounted Study pauses required reads and bounds retries for Current and Con
     const recovered = Promise.withResolvers();
     const contextRetry = Promise.withResolvers();
     const contextExhausted = Promise.withResolvers();
-    const contextRecovered = Promise.withResolvers();
+    const firstNext = Promise.withResolvers();
+    const nextReply = Promise.withResolvers();
     const unmountRequest = Promise.withResolvers();
     const untilAbort = signal => new Promise((_, reject) => {
       signal.addEventListener("abort", () => reject(signal.reason), { once: true });
@@ -98,13 +99,13 @@ test("mounted Study pauses required reads and bounds retries for Current and Con
           if (contextReads < 5) return unavailable();
           if (contextReads === 5) return Response.json({ code: "context_error", error: "Context failed." }, { status: 503 });
           if (contextReads === 6) throw new TypeError("Load failed");
-          contextRecovered.resolve();
           return Response.json({ dataset: prompt.dataset });
         case "/api/study/next":
           assert.equal(options.method, "POST");
           assert.deepEqual(JSON.parse(options.body), { after: null, dataset: prompt.dataset });
           nextCommands += 1;
-          return Response.json(prompt);
+          firstNext.resolve();
+          return nextReply.promise;
         case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
         case "/api/study/counts": return unavailable();
         case "/api/study/card-notes": return Response.json(null);
@@ -177,9 +178,11 @@ test("mounted Study pauses required reads and bounds retries for Current and Con
     assert.equal(nextCommands, 0);
 
     await act(async () => retry());
-    await act(async () => { await contextRecovered.promise; });
+    await act(async () => { await firstNext.promise; });
     assert.equal(contextReads, 7);
     assert.equal(nextCommands, 1);
+    assert.match(main.querySelector(".study-board-wait").textContent, /Checking for study cards/);
+    await act(async () => { nextReply.resolve(Response.json(prompt)); });
     assert.match(main.textContent, /Reveal answer/);
 
     await act(async () => root.render(null));
