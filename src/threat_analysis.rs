@@ -1,9 +1,9 @@
-//! Disposable Stockfish evidence for the two possible turns of one position.
+//! Disposable Stockfish evidence for consecutive hypothetical opposing turns.
 use crate::{ApiError, ViewResult, chess, opening_engine, tactic_worker_protocol as wire};
 use axum::{Json, response::IntoResponse};
 use pgn_reader::{
     SanPlus,
-    shakmaty::{Chess, Move},
+    shakmaty::{Chess, Move, Position},
 };
 use tokio::time::Instant;
 
@@ -17,14 +17,35 @@ pub struct Request {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Reply {
     Evaluated {
-        uci: String,
-        san: String,
-        before: wire::Score,
-        after: wire::Score,
+        steps: Vec<ThreatStep>,
+        stop: Stop,
         depth: u8,
     },
     InCheck,
     Terminal,
+    Busy,
+    Unavailable,
+}
+
+// One visible request, one overall deadline, at most five pair searches.
+const MAX_STEPS: usize = 5;
+const DECISIVE_CP: i32 = 300;
+
+#[derive(serde::Serialize)]
+pub struct ThreatStep {
+    uci: String,
+    san: String,
+    before: wire::Score,
+    after: wire::Score,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stop {
+    Decisive,
+    InCheck,
+    Terminal,
+    Limit,
     Busy,
     Unavailable,
 }
@@ -36,35 +57,92 @@ pub async fn analyze(
 ) -> ViewResult {
     let board = chess::strict_position(&request.fen)
         .map_err(|_| ApiError(anyhow::anyhow!("InvalidRequest")))?;
-    let other = match chess::position_after_pass(&board) {
-        Ok(other) => other,
-        Err(reason) => {
-            let reply = match reason {
-                chess::PassUnavailable::InCheck => Reply::InCheck,
-                chess::PassUnavailable::Terminal => Reply::Terminal,
-                chess::PassUnavailable::Invalid => Reply::Unavailable,
-            };
-            return Ok(Json(reply).into_response());
+    let reply = sequence(board, |fens| {
+        opening_engine::threat_pair(engine.as_ref(), fens, deadline)
+    })
+    .await;
+    Ok(Json(reply).into_response())
+}
+
+async fn sequence<F, Fut>(mut board: Chess, mut compare: F) -> Reply
+where
+    F: FnMut([String; 2]) -> Fut,
+    Fut: std::future::Future<Output = wire::ThreatPairReply>,
+{
+    let opponent = if board.turn().is_white() {
+        wire::Side::Black
+    } else {
+        wire::Side::White
+    };
+    let mut steps = Vec::with_capacity(MAX_STEPS);
+    let stop = loop {
+        let other = match chess::position_after_pass(&board) {
+            Ok(other) => other,
+            Err(reason) => {
+                break match reason {
+                    chess::PassUnavailable::InCheck => Stop::InCheck,
+                    chess::PassUnavailable::Terminal => Stop::Terminal,
+                    chess::PassUnavailable::Invalid => Stop::Unavailable,
+                };
+            }
+        };
+        let [before, after] = match compare([chess::fen(&board), chess::fen(&other)]).await {
+            wire::ThreatPairReply::Evaluated { roots } => roots,
+            wire::ThreatPairReply::Busy => break Stop::Busy,
+            wire::ThreatPairReply::Unavailable => break Stop::Unavailable,
+        };
+        let (Some(_), Some(movement)) = (scored_move(&board, &before), scored_move(&other, &after))
+        else {
+            break Stop::Unavailable;
+        };
+        let san = SanPlus::from_move(other.clone(), movement).to_string();
+        board = match other.play(movement) {
+            Ok(next) => next,
+            Err(_) => break Stop::Unavailable,
+        };
+        steps.push(ThreatStep {
+            uci: after.first_move,
+            san,
+            before: before.score,
+            after: after.score,
+        });
+        if decisive(after.score, opponent) {
+            break Stop::Decisive;
+        }
+        if board.is_game_over() {
+            break Stop::Terminal;
+        }
+        if board.is_check() {
+            break Stop::InCheck;
+        }
+        if steps.len() == MAX_STEPS {
+            break Stop::Limit;
         }
     };
-    let fens = [chess::fen(&board), chess::fen(&other)];
-    let reply = match opening_engine::threat_pair(engine.as_ref(), fens, deadline).await {
-        wire::ThreatPairReply::Evaluated {
-            roots: [before, after],
-        } => match (scored_move(&board, &before), scored_move(&other, &after)) {
-            (Some(_), Some(movement)) => Reply::Evaluated {
-                uci: after.first_move,
-                san: SanPlus::from_move(other, movement).to_string(),
-                before: before.score,
-                after: after.score,
-                depth: wire::THREAT_DEPTH,
-            },
+    if steps.is_empty() {
+        match stop {
+            Stop::InCheck => Reply::InCheck,
+            Stop::Terminal => Reply::Terminal,
+            Stop::Busy => Reply::Busy,
             _ => Reply::Unavailable,
+        }
+    } else {
+        Reply::Evaluated {
+            steps,
+            stop,
+            depth: wire::THREAT_DEPTH,
+        }
+    }
+}
+
+fn decisive(score: wire::Score, opponent: wire::Side) -> bool {
+    match score {
+        wire::Score::Centipawns { white } => match opponent {
+            wire::Side::White => white >= DECISIVE_CP,
+            wire::Side::Black => white <= -DECISIVE_CP,
         },
-        wire::ThreatPairReply::Busy => Reply::Busy,
-        wire::ThreatPairReply::Unavailable => Reply::Unavailable,
-    };
-    Ok(Json(reply).into_response())
+        wire::Score::Mate { winner, .. } => winner == opponent,
+    }
 }
 
 fn scored_move(board: &Chess, root: &wire::Root) -> Option<Move> {
@@ -86,6 +164,100 @@ mod tests {
         io::{AsyncBufReadExt, AsyncReadExt, BufReader},
         net::UnixListener,
     };
+
+    fn pair(baseline: &str, best: &str, cp: i32) -> wire::ThreatPairReply {
+        wire::ThreatPairReply::Evaluated {
+            roots: [
+                wire::Root {
+                    first_move: baseline.into(),
+                    score: wire::Score::Centipawns { white: 0 },
+                },
+                wire::Root {
+                    first_move: best.into(),
+                    score: wire::Score::Centipawns { white: cp },
+                },
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn consecutive_threats_use_played_positions_and_stop_at_decisive_advantage() {
+        let initial = Chess::default();
+        let mut expected = initial.clone();
+        let mut moves = ["g8f6", "e7e5", "f8c5"].into_iter().zip([-100, -299, -300]);
+        let mut calls = 0;
+        let reply = sequence(initial, |fens| {
+            calls += 1;
+            let (movement, cp) = moves.next().expect("must stop at the threshold");
+            let passed = chess::position_after_pass(&expected)
+                .ok()
+                .expect("legal pass");
+            assert_eq!(fens, [chess::fen(&expected), chess::fen(&passed)]);
+            expected = passed
+                .clone()
+                .play(chess::parse_move(&passed, movement).unwrap())
+                .unwrap();
+            std::future::ready(pair("e2e4", movement, cp))
+        })
+        .await;
+        assert_eq!(calls, 3);
+        let Reply::Evaluated {
+            steps,
+            stop: Stop::Decisive,
+            ..
+        } = reply
+        else {
+            panic!("expected decisive sequence")
+        };
+        assert_eq!(
+            steps
+                .iter()
+                .map(|step| step.san.as_str())
+                .collect::<Vec<_>>(),
+            ["Nf6", "e5", "Bc5"]
+        );
+        assert!(decisive(
+            wire::Score::Centipawns { white: 300 },
+            wire::Side::White
+        ));
+        assert!(!decisive(
+            wire::Score::Centipawns { white: -500 },
+            wire::Side::White
+        ));
+    }
+
+    #[tokio::test]
+    async fn threat_sequence_stops_at_check_cap_or_optional_failure() {
+        let board = chess::strict_position("r6k/8/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let reply = sequence(board, |_| std::future::ready(pair("e1d1", "a8e8", -100))).await;
+        assert!(
+            matches!(reply, Reply::Evaluated { stop: Stop::InCheck, steps, .. } if steps.len() == 1)
+        );
+
+        let mut moves = ["a7a6", "b7b6", "c7c6", "d7d6", "e7e6"].into_iter();
+        let reply = sequence(Chess::default(), |_| {
+            std::future::ready(pair("e2e4", moves.next().expect("hard cap"), -100))
+        })
+        .await;
+        assert!(
+            matches!(reply, Reply::Evaluated { stop: Stop::Limit, steps, .. } if steps.len() == 5)
+        );
+
+        let mut calls = 0;
+        let reply = sequence(Chess::default(), |_| {
+            calls += 1;
+            std::future::ready(if calls == 1 {
+                pair("e2e4", "g8f6", -100)
+            } else {
+                wire::ThreatPairReply::Busy
+            })
+        })
+        .await;
+        assert_eq!(calls, 2);
+        assert!(
+            matches!(reply, Reply::Evaluated { stop: Stop::Busy, steps, .. } if steps.len() == 1)
+        );
+    }
 
     async fn post<S>(mut app: S, input: Value) -> Result<(StatusCode, Value)>
     where
@@ -172,7 +344,9 @@ mod tests {
                         moves: 1,
                     }
                 } else {
-                    wire::Score::Centipawns { white: 35 }
+                    wire::Score::Centipawns {
+                        white: if san == "O-O" { -350 } else { 350 },
+                    }
                 };
                 wire::send(
                     &mut stream,
@@ -190,6 +364,39 @@ mod tests {
                     },
                 )
                 .await?;
+            }
+
+            let mut expected = Chess::default();
+            let mut previous_budget = None;
+            for (best, cp) in [("g8f6", -100), ("e7e5", -299), ("f8c5", -300)] {
+                let (mut stream, _) = listener.accept().await?;
+                let mut input = String::new();
+                BufReader::new(&mut stream).read_line(&mut input).await?;
+                let request: wire::EngineRequest = serde_json::from_str(&input)?;
+                let wire::EngineMode::ThreatPair {
+                    second_fen,
+                    remaining_ms,
+                } = request.mode
+                else {
+                    anyhow::bail!("unexpected engine operation");
+                };
+                let passed = chess::position_after_pass(&expected)
+                    .ok()
+                    .expect("legal pass");
+                assert_eq!(request.fen, chess::fen(&expected));
+                assert_eq!(second_fen, chess::fen(&passed));
+                assert!((1..=wire::THREAT_MAX_MILLIS).contains(&remaining_ms));
+                if let Some(previous) = previous_budget {
+                    assert!(
+                        remaining_ms < previous,
+                        "every pair shares the original deadline"
+                    );
+                }
+                previous_budget = Some(remaining_ms);
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let movement = chess::parse_move(&passed, best)?;
+                expected = passed.play(movement)?;
+                wire::send(&mut stream, &pair("e2e4", best, cp)).await?;
             }
 
             let (mut malformed, _) = listener.accept().await?;
@@ -242,20 +449,40 @@ mod tests {
             let (code, output) = post(app.clone(), json!({ "fen": fen })).await?;
             assert_eq!(code, StatusCode::OK);
             assert_eq!(output["status"], "evaluated");
-            assert_eq!(output["uci"], uci);
-            assert_eq!(output["san"], san);
+            assert_eq!(output["steps"][0]["uci"], uci);
+            assert_eq!(output["steps"][0]["san"], san);
             assert_eq!(output["depth"], wire::THREAT_DEPTH);
+            assert_eq!(output["steps"].as_array().unwrap().len(), 1);
+            assert_eq!(output["stop"], "decisive");
             assert_eq!(
-                output["before"],
+                output["steps"][0]["before"],
                 json!({ "kind": "centipawns", "white": -194 })
             );
             if san.ends_with('#') {
                 assert_eq!(
-                    output["after"],
+                    output["steps"][0]["after"],
                     json!({ "kind": "mate", "winner": "black", "moves": 1 })
                 );
             }
         }
+        let (code, output) =
+            post(app.clone(), json!({"fen": chess::fen(&Chess::default())})).await?;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(output["status"], "evaluated");
+        assert_eq!(output["stop"], "decisive");
+        assert_eq!(
+            output["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|step| step["san"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["Nf6", "e5", "Bc5"],
+        );
+        assert_eq!(
+            output["steps"][2]["after"],
+            json!({"kind":"centipawns", "white":-300})
+        );
         let input = json!({ "fen": cases[0].0 });
         assert_eq!(
             post(app.clone(), input.clone()).await?.1,

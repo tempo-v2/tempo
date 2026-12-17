@@ -6,7 +6,7 @@ import { Chess } from "chess.js";
 import { PieceGlideContext } from "./piece_glide.js";
 import { moveCue } from "./sounds.js";
 import { useBoardShortcuts } from "./board_shortcuts.js";
-import { useThreatOverlay } from "./threat_overlay.jsx";
+import { ThreatNumbers, useThreatOverlay } from "./threat_overlay.jsx";
 
 const promotions = {
   q: { role: "queen", label: "Queen" },
@@ -161,7 +161,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
 }
 
 export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes,
-  drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs, badges,
+  drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs, badges, threatNumbers,
   boardKey, flipIdentity = identity, onFlip, onToggleThreat, timeline, shortcutScope, shortcutsBlocked = false }) {
   const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
@@ -240,7 +240,10 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
     data-board-playable={onMove && !locked && !choices ? "" : undefined}>
     <Board key={boardKey} ref={ref} className="board-display" animationDurationMs={animationDurationMs ?? pieceGlideMs}
       ariaDescribedBy={internalScope} positionIdentity={key} positionRevision={0} fen={fen}
-      surfaceOverlay={badges?.glyphs.length ? <BoardGlyphs {...badges} orientation={displayOrientation} /> : undefined}
+      surfaceOverlay={badges?.glyphs.length || threatNumbers?.length ? <>
+        {badges?.glyphs.length > 0 && <BoardGlyphs {...badges} orientation={displayOrientation} />}
+        {threatNumbers?.length > 0 && <ThreatNumbers numbers={threatNumbers} orientation={displayOrientation} />}
+      </> : undefined}
       orientation={displayOrientation} turn={turn} check={game.isCheck() ? turn : false} lastMove={lastMove} shapes={shapes}
       drawnShapes={drawnShapes} lockedDrawingBrush={onDrawingChange ? "blue" : undefined}
       drawingEnabled={drawnShapes ? Boolean(onDrawingChange) : undefined}
@@ -266,16 +269,16 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   </div>;
 }
 
-export function AnalysisBoard({ children, className, shortcutScope, threatScope, threatActive = true, stockfishPending, ...board }) {
+export function AnalysisBoard({ children, className, shortcutScope, threatScope, threatActive = true, ...board }) {
   const internalScope = useId();
   const scope = shortcutScope ?? internalScope;
   const threat = useThreatOverlay({
     fen: board.game.fen(), turn: board.game.turn(), scope: threatScope ?? board.identity,
-    active: threatActive, stockfishPending, shortcutScope: scope,
+    active: threatActive, shortcutScope: scope,
   });
-  const shapes = threat.shape ? [...(board.shapes ?? []), threat.shape] : board.shapes;
+  const shapes = threat.shapes.length ? [...(board.shapes ?? []), ...threat.shapes] : board.shapes;
   const content = <>
-    <ChessBoard {...board} shapes={shapes} shortcutScope={scope} onToggleThreat={threat.toggle} />
+    <ChessBoard {...board} shapes={shapes} threatNumbers={threat.numbers} shortcutScope={scope} onToggleThreat={threat.toggle} />
     {threat.control}
     {children}
   </>;
@@ -295,7 +298,7 @@ export function MoveSteps({ ply, end, seek, shortcutScope }) {
   </div>;
 }
 
-export function Replay({ route, color, ply, onPly, sounds, controlsTarget, renderPositionControls, children, threatScope, stockfishPending }) {
+export function Replay({ route, color, ply, onPly, sounds, controlsTarget, renderPositionControls, children, threatScope }) {
   const shortcutScope = useId();
   const forward = useRef(null);
   useLayoutEffect(() => sounds.cancel, [sounds]);
@@ -333,7 +336,7 @@ export function Replay({ route, color, ply, onPly, sounds, controlsTarget, rende
     {children}
     {renderPositionControls?.(game)}
   </>;
-  return <AnalysisBoard game={game} orientation={color} identity="replay" threatScope={threatScope} stockfishPending={stockfishPending}
+  return <AnalysisBoard game={game} orientation={color} identity="replay" threatScope={threatScope}
     flipIdentity={route} shortcutScope={shortcutScope} timeline={{ seek, ply, end: timeline.length }}>
     {controlsTarget ? createPortal(controls, controlsTarget) : controls}
   </AnalysisBoard>;

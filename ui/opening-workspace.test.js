@@ -154,7 +154,8 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     assert.equal(history.querySelector('[aria-current="step"]').textContent, "7… Nxe4");
     await settle();
     assert.equal(heldStockfish.length, 1, "ordinary Stockfish started for the earlier position");
-    assert.deepEqual(threatCalls(), [{ fen: firstFen }]);
+    assert.deepEqual(threatCalls(), [{ fen: firstFen }, { fen: firstMoves[14].before }],
+      "the earlier position's explicit threat is independent of ordinary Stockfish");
     await act(async () => key(history, "ArrowRight"));
     assert.equal(history.querySelector('[aria-current="step"]').textContent, "8. O-O");
     await act(async () => heldStockfish.shift()());
@@ -163,11 +164,13 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     assert.deepEqual(calls.filter(call => call.path === "/api/openings/engine-moves").slice(-2).map(call => call.input), [
       { fen: firstMoves[14].before, move_analysis: true }, { fen: firstFen, move_analysis: true },
     ]);
-    assert.deepEqual(threatCalls(), [{ fen: firstFen }], "returning to the same FEN waits for its fresh Stockfish delivery");
+    assert.deepEqual(threatCalls(), [{ fen: firstFen }, { fen: firstMoves[14].before }, { fen: firstFen }],
+      "revisiting the same FEN requests its threat even while fresh Stockfish delivery is pending");
     holdStockfish = false;
     await act(async () => heldStockfish.shift()());
     await settle();
-    assert.deepEqual(threatCalls(), [{ fen: firstFen }, { fen: firstFen }]);
+    assert.deepEqual(threatCalls(), [{ fen: firstFen }, { fen: firstMoves[14].before }, { fen: firstFen }],
+      "ordinary engine completion does not restart threat");
     await act(async () => key(history, "x"));
     await settle();
 
