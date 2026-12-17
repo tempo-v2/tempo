@@ -432,9 +432,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
             assert.equal(trace.next.length, 0, "accepted Leave holds Next while the menu is open");
             assert.deepEqual(trace.posted.at(-1), trace.posted.at(-2));
             await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
-            await until(() => button("Retry next card"), "interrupted Next offers Next-only recovery");
+            await until(() => document.querySelector("main").textContent.includes("Reconnecting to Study"), "interrupted Next reconnects automatically");
             const beforeNextRetry = trace.posted.length;
-            await clickAction("Retry next card");
             await until(() => button("Reveal answer") && !globalThis.openingJournal.leave,
               "the successor arrives without a separate opening Next card action");
             assert.equal(trace.next.length, 2);
@@ -466,7 +465,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
             assert.equal(trace.next.length, 0);
             assert.deepEqual(trace.effects, []);
             await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
-            await until(() => button("Retry next card"), "manual Leave leads to Next-only recovery");
+            await until(() => trace.next.length === 2, "manual Leave leads to automatic Next-only recovery");
             assert.equal(trace.posted.length, 1);
             continue;
           }
@@ -554,9 +553,9 @@ test("mounted Study delivers the same opening commands and effects for every tit
             assert.equal(trace.next.length, 0, "a settled Leave cannot select while the menu is open");
             await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
           }
-          await until(() => trace.next.length === 1 && button("Retry next card"),
+          await until(() => trace.next.length === 1 && document.querySelector("main").textContent.includes("Reconnecting to Study"),
             "accepted Teach and Leave lead to the interrupted Next");
-          assert.match(document.querySelector("main").textContent, /selection timed out/i);
+          assert.equal(button("Retry next card"), undefined);
           assert.equal(trace.commands.length, steps.length);
           assert.equal(completionTimers, 0, "opening Leave has no separate completion-display timer");
           assert.doesNotMatch(document.querySelector("main").textContent, /Opening review complete|Practiced b4/);
@@ -569,7 +568,6 @@ test("mounted Study delivers the same opening commands and effects for every tit
               ? [intent, intent] : [intent]);
           assert.deepEqual(trace.posted, deliveries);
           const beforeNextRetry = trace.posted.length;
-          await clickAction("Retry next card");
           if (nextReply) {
             await until(() => trace.next.length === 2, "the retried Next is in flight");
             await openMenu();
@@ -697,7 +695,6 @@ test("mounted Study delivers the same opening commands and effects for every tit
     try {
       const sounds = { play() {}, cancel() {} };
       const main = document.querySelector("main");
-      const unavailable = () => main.textContent.includes("Study can’t load another card right now.");
       const render = (key, overlayOpen = false) => root.render(createElement(Notifications, null,
         createElement(Study, { key, sounds, overlayOpen })));
       const noPreparationRetry = () => {
@@ -722,12 +719,11 @@ test("mounted Study delivers the same opening commands and effects for every tit
       preparingDeliveries = 4;
       deferFirstNext = null;
       await act(async () => render("unavailable"));
-      await until(unavailable, "three failed retries keep the accepted result and offer manual recovery", 350);
-      assert.equal(deliveries, 4, "the terminal result does not restart selection");
+      await until(() => deliveries === 4, "three failed retries keep the accepted result", 350);
+      assert.equal(button("Retry next card"), undefined);
       assert.match(main.textContent, /Good/);
       assert.doesNotMatch(main.textContent, /No study cards/);
-      await act(async () => click("Retry next card"));
-      await until(() => button("Reveal answer"), "manual recovery sends only the same Next");
+      await until(() => button("Reveal answer"), "automatic recovery sends only the same Next", 350);
       assert.equal(deliveries, 5);
 
       deliveries = 0;
@@ -735,18 +731,13 @@ test("mounted Study delivers the same opening commands and effects for every tit
       await act(async () => render("expiry"));
       await until(() => deliveries === 1, "first automatic Next is in flight");
       await act(async () => render("expiry", true));
-      let now = performance.now();
-      const clock = t.mock.method(performance, "now", () => now);
-      try {
-        await act(async () => deferFirstNext.resolve());
-        now += 3_500;
-        await act(async () => render("expiry"));
-        await until(unavailable, "the covered retry expires without another request");
-        assert.equal(deliveries, 1, "uncovering cannot start a new automatic retry window");
-        assert.ok(button("Retry next card"));
-      } finally {
-        clock.mock.restore();
-      }
+      await act(async () => deferFirstNext.resolve());
+      await act(() => new Promise(resolve => setTimeout(resolve, 350)));
+      assert.equal(deliveries, 1, "covered Study sends no retry");
+      preparingDeliveries = 1;
+      await act(async () => render("expiry"));
+      await until(() => button("Reveal answer"), "uncovering resumes the same recovery");
+      assert.equal(deliveries, 2);
 
       deliveries = 0;
       deferFirstNext = null;

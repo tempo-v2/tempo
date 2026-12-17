@@ -664,7 +664,8 @@ test("mounted Study continues after failed Mark and recovers Bury after an incom
       await act(async () => click("Reveal answer"));
       interruptNext = true;
       await act(async () => click("Next card"));
-      await act(async () => click("Retry next card"));
+      assert.equal(button("Retry next card"), undefined);
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 200)); });
       assert.deepEqual(nextRequests.slice(beforeNext), Array(2).fill({ dataset, after: card.attempt }));
       assert.equal(commands.length, before + 2, "retrying Next cannot replay an accepted Answer");
     });

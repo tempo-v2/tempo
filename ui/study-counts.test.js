@@ -336,17 +336,17 @@ test("Study shows provisional counts without granting them queue or command auth
       const addition = commands[0];
       assert.equal(addition.path, "/api/study/add-new");
       assert.equal(addition.body.quantity, 5);
-      assert.ok(inline("Retry addition"));
+      assert.match(main.querySelector(".study-detail").textContent, /Reconnecting to confirm your addition/);
       await click(trigger);
       assert.equal(button("Add more").disabled, true);
       await act(async () => setDesktop(true));
       assert.equal(main.querySelector(".floating-action-dialog"), null);
       assert.ok(inline("Reveal answer"));
-      assert.ok(inline("Retry addition"));
+      assert.match(main.querySelector(".study-detail").textContent, /Reconnecting to confirm your addition/);
       await act(async () => setDesktop(false));
       mountNativeDialog();
-      assert.ok(inline("Retry addition"));
-      await click(button("Retry addition"));
+      assert.match(main.querySelector(".study-detail").textContent, /Reconnecting to confirm your addition/);
+      await act(async () => waitForTimer(350));
       assert.deepEqual(commands, [addition, addition]);
       assert.equal(journal.size, 0, "only the matching receipt clears the saved addition");
 
