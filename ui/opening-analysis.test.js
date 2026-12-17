@@ -36,21 +36,24 @@ test("mounted Masters results remain available before profile confirmation and w
   const root = createRoot(document.querySelector("main"));
   const paths = [];
   let rated;
+  let releaseMasters;
+  const masters = new Promise(resolve => { releaseMasters = resolve; });
+  const stall = signal => new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
   t.mock.method(globalThis, "fetch", (path, request) => {
     paths.push(String(path).split("?")[0]);
     if (path === "/api/openings/explorer") {
       rated = request.signal;
-      return new Promise((_resolve, reject) => {
-        rated.addEventListener("abort", () => reject(rated.reason), { once: true });
-      });
+      return stall(rated);
     }
     if (path === "/api/openings/engine-moves") {
       assert.deepEqual(JSON.parse(request.body), { fen: new Chess().fen(), move_analysis: true });
-      return Promise.resolve(Response.json({ status: "busy" }));
+      return stall(request.signal);
     }
     if (path === "/api/openings/maia") return Promise.resolve(Response.json({ kind: "unavailable" }));
     if (path === "/api/openings/similar-moves") return Promise.resolve(Response.json({ status: "ranked", moves: [] }));
-    return Promise.resolve(Response.json({ moves: [{ uci: "e2e4", white: 9, draws: 5, black: 2 }] }));
+    return masters;
   });
 
   try {
@@ -62,6 +65,12 @@ test("mounted Masters results remain available before profile confirmation and w
     await act(async () => root.render(createElement(Analysis, props)));
     await settleSources();
     assert.deepEqual(paths, ["/api/openings/engine-moves", "/api/openings/maia", "https://explorer.lichess.org/masters"], "unverified profile cannot request either scoped source");
+    const panel = document.querySelector(".opening-analysis");
+    assert.match(panel.textContent, /Checking Stockfish/);
+    assert.equal(panel.querySelector(".analysis-move-row"), null);
+    assert.equal(panel.querySelector("h2").nextElementSibling.textContent.trim(), "Stockfish | Maia | Distance");
+    assert.equal(panel.querySelectorAll(".analysis-legend").length, 1);
+    await act(async () => releaseMasters(Response.json({ moves: [{ uci: "e2e4", white: 9, draws: 5, black: 2 }] })));
     await act(async () => root.render(createElement(Analysis, { ...props, dataset: "A" })));
     await settleSources();
     assert.deepEqual(paths.slice(-2), ["/api/openings/similar-moves", "/api/openings/explorer"]);

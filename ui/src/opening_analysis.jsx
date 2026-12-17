@@ -146,13 +146,13 @@ export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSet
   useEffect(() => { if (highlightedMove && !rows.includes(highlightedMove)) onHighlight?.(null); }, [highlightedMove, rows, onHighlight]);
   return <section aria-label="Move analysis" className="opening-analysis">
     <h2>Move analysis</h2>
+    <p className="analysis-legend" title="White’s evaluation (loss versus the best move for the side to move)">
+      Stockfish | Maia | Distance
+    </p>
     {!book && <p>Choose a repertoire to see similar moves.</p>}
     {!dataset && <p role="status">Lichess rated is available after Tempo verifies the profile.</p>}
     <ul className="analysis-status">{Object.entries(sources).map(([source, state]) =>
       source !== "masters" && <SourceStatus key={source} source={source} state={state} onSettings={onSettings} />)}</ul>
-    {rows.length > 0 && <p className="analysis-legend" title="White’s evaluation (loss versus the best move for the side to move)">
-      Stockfish | Maia | Distance
-    </p>}
     {legal.has(recommendation) && <p><strong>Suggested move · {legal.get(recommendation).san}</strong>{" "}
       Closest saved match among Stockfish’s top five moves within 0.30 of its best score or preserving its best mate.</p>}
     {rows.length > 0 && <div className="analysis-moves" role="list" aria-label="Move candidates">

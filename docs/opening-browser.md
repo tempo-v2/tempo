@@ -97,14 +97,14 @@ off. Green shows the engine's ranking for the side to move. Blue favors
 smaller repertoire distances. Purple favors higher Maia move probabilities.
 Gold and red show Lichess rated and Masters game scores, respectively, using
 wins plus half the draws divided by sample size for the side to move. The
-table shows the underlying game counts. Width indicates rank, and equally
+move rows show the underlying game counts. Width indicates rank, and equally
 scored moves receive equal widths. Promotions sharing a path use the
 best-ranked arrow on that path.
 
 Arrow rendering belongs to the browser view. It takes the ready result for
 the current analysis position and the board's legal moves, does no I/O, and
-does not write or persist arrow selection. Source toggles, request keys and
-cancellation are shared with the table. Changing the arrow measure or flipping
+does not write or persist arrow selection. The arrows and move rows use the
+same position-scoped source results. Changing the arrow measure or flipping
 the board makes no requests. A pending or unavailable result draws no arrows
 for that measure. Returning to Browse removes the arrows and stops analysis reads.
 
@@ -166,9 +166,10 @@ with no results for the move take up no row space. Moving or leaving the board
 cancels or fences the old result. Optional analysis never settles an edit.
 
 Move analysis posts one current FEN with `move_analysis: true` to
-`POST /api/openings/engine-moves`. The endpoint allows a 2 KiB body and a
-one-second receive deadline. It accepts a complete, legal, distinct set of
-White-relative root scores at depth 20. It uses the existing owner-checked
+`POST /api/openings/engine-moves`. The endpoint immediately admits at most one
+body reader, caps that body at 2 KiB, and ends reception after one second.
+It releases the receive slot when extraction ends. The panel accepts a complete,
+legal, distinct set of White-relative root scores at depth 20. It uses the existing owner-checked
 companion socket with a 1 KiB request, a 64 KiB reply cap, and immediate
 admission to one optional analysis slot. The 90-second application deadline
 includes receiving the body and socket exchange. The companion has a bounded
@@ -177,6 +178,9 @@ cancellation on socket closure. The physical slot stays occupied until the
 engine exits. A busy, late or incomplete result leaves the other sources and
 manual editing available. Any cache reuse is scoped to the exact Stockfish
 search. The existing draft scored-move request still uses depth 8.
+A newly visible threat overlay waits for the pending position evaluation to
+settle before requesting its own result. The position request has a 91-second
+client deadline and cancels on a change of position, page hide or unmount.
 
 The shared browser journal retains one exact add command per dataset, including
 its resolved anchor, before delivery from Browse or Games. Commands carry the

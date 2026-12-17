@@ -5500,7 +5500,14 @@ mod preview_tests {
         use tactic_worker_protocol as wire;
         use tokio::io::{AsyncBufReadExt, BufReader};
 
-        async fn submit<S>(mut router: S, path: &str, input: Value) -> Result<(StatusCode, Value)>
+        async fn route<S>(mut router: S, request: Request) -> Result<Response>
+        where
+            S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            Ok(router.call(request).await?)
+        }
+
+        async fn submit<S>(router: S, path: &str, input: Value) -> Result<(StatusCode, Value)>
         where
             S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
         {
@@ -5508,7 +5515,7 @@ mod preview_tests {
                 .header("host", "127.0.0.1:0")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(serde_json::to_vec(&input)?))?;
-            let response = router.call(request).await?;
+            let response = route(router, request).await?;
             let status = response.status();
             let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024).await?;
             Ok((status, serde_json::from_slice(&bytes)?))
@@ -5527,11 +5534,58 @@ mod preview_tests {
                 .with_test_engine(owner),
         );
         let router = router(Path::new("."), 0, app);
+        const PATH: &str = "/api/openings/engine-moves";
+        let fen = chess::fen(&chess::position("")?);
+        let deep_request = json!({"fen": fen, "move_analysis": true});
         let post = |path: &'static str, input| submit(router.clone(), path, input);
-        let browse = tokio::spawn(post(
-            "/api/openings/engine-moves",
-            json!({"fen": chess::fen(&chess::position("")?), "move_analysis": true}),
-        ));
+        let request = |body| Request::post(PATH)
+            .header("host", "127.0.0.1:0")
+            .header("content-type", "application/json")
+            .body(body);
+
+        struct HeldBody(Option<tokio::sync::oneshot::Sender<()>>);
+
+        impl http_body::Body for HeldBody {
+            type Data = axum::body::Bytes;
+            type Error = std::convert::Infallible;
+
+            fn poll_frame(
+                mut self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+                if let Some(started) = self.0.take() {
+                    let _ = started.send(());
+                }
+                std::task::Poll::Pending
+            }
+        }
+
+        let (started, reading) = tokio::sync::oneshot::channel();
+        let stalled = request(axum::body::Body::new(HeldBody(Some(started))))?;
+        let stalled = tokio::spawn(route(router.clone(), stalled));
+        tokio::time::timeout(Duration::from_secs(2), reading).await??;
+        let (status, busy) = tokio::select! {
+            response = post(PATH, deep_request.clone()) => response?,
+            accepted = browser.accept() => panic!("Saturated receive dispatched to the companion: {accepted:?}"),
+        };
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(busy["status"], "busy");
+        assert!(!stalled.is_finished());
+        assert!(tokio::time::timeout(Duration::from_millis(40), browser.accept()).await.is_err());
+        let response = tokio::time::timeout(Duration::from_secs(2), stalled).await???;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024).await?;
+        assert_eq!(serde_json::from_slice::<Value>(&bytes)?["status"], "unavailable");
+
+        let retired = json!({"fen": fen, "roots": ["e2e4", "d2d4"]});
+        let retired = request(axum::body::Body::from(serde_json::to_vec(&retired)?))?;
+        let response = tokio::select! {
+            response = route(router.clone(), retired) => response?,
+            accepted = browser.accept() => panic!("Retired engine line request dispatched to the companion: {accepted:?}"),
+        };
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let browse = tokio::spawn(post(PATH, deep_request));
         let (mut held, _) = tokio::time::timeout(Duration::from_secs(2), browser.accept()).await??;
         let mut frame = String::new();
         tokio::time::timeout(Duration::from_secs(2), BufReader::new(&mut held).read_line(&mut frame))
