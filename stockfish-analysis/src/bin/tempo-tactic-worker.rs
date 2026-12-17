@@ -1048,7 +1048,7 @@ done
                 fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".into(),
                 options: Options { depth: 10, coverage: Coverage::Top { count: 1 } },
             })
-            .await?;
+            .await.map_err(|error| anyhow::anyhow!("fresh search failed: {error:?}"))?;
         assert!(matches!(analysis, Analysis::Evaluated { depth: 10, ref lines, .. }
             if lines.len() == 1 && lines[0].first_move == "e2e4"));
         let cache_timings: Vec<_> = events.try_iter().filter_map(|event| match event {
