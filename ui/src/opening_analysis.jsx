@@ -12,9 +12,60 @@ const sourceLabels = {
 
 function stockfish(reply) {
   return reply.status === "evaluated" && Array.isArray(reply.lines)
-    ? { kind: "ready", moves: reply.lines.filter(line => line?.score &&
+    ? { kind: "ready", depth: reply.depth, moves: reply.lines.filter(line => line?.score &&
       (line.score.kind === "mate" || Number.isFinite(line.score.white))) }
     : { kind: reply.status };
+}
+
+// One bounded delivery; each complete depth replaces the previous score set.
+async function streamStockfish(fen, signal, publish) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(91000)]);
+  let latest = null;
+  let reader;
+  try {
+    const response = await fetch("/api/openings/engine-moves", {
+      method: "POST", signal: deadline, headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
+      body: JSON.stringify({ fen, move_analysis: true }),
+    });
+    deadline.throwIfAborted();
+    if (!response.ok) throw new Error("Stockfish unavailable");
+    if (response.headers.get("content-type")?.split(";")[0].trim() !== "application/x-ndjson") {
+      return { kind: "unavailable" };
+    }
+    reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    let buffer = "", bytes = 0, frameBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      deadline.throwIfAborted();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > 7 * (65536 + 1)) throw new Error("Oversized analysis");
+      for (let start = 0; start < value.length;) {
+        const newline = value.indexOf(10, start);
+        const end = newline === -1 ? value.length : newline;
+        frameBytes += end - start;
+        if (frameBytes > 65536) throw new Error("Oversized analysis frame");
+        buffer += decoder.decode(value.subarray(start, end), { stream: newline === -1 });
+        if (newline === -1) break;
+        const frame = stockfish(JSON.parse(buffer));
+        buffer = "";
+        frameBytes = 0;
+        start = end + 1;
+        if (frame.kind !== "ready") return latest ? { ...latest, pending: false, incomplete: true } : frame;
+        if (!Number.isInteger(frame.depth) || frame.depth < 8 || frame.depth > 20 ||
+            frame.depth % 2 || frame.depth <= (latest?.depth ?? 0)) throw new Error("Invalid analysis depth");
+        latest = { ...frame, pending: frame.depth < 20 };
+        publish(latest);
+        if (!latest.pending) return latest;
+      }
+    }
+  } catch (error) {
+    if (signal.aborted) throw error;
+  } finally {
+    if (reader) await reader.cancel().catch(() => {});
+  }
+  return latest ? { ...latest, pending: false, incomplete: true } : { kind: "unavailable" };
 }
 
 function similar(reply) {
@@ -59,7 +110,9 @@ function SourceStatus({ source, state, onSettings }) {
   switch (value.kind) {
     case "empty": return null;
     case "loading": return <li role="status">Checking {label}…</li>;
-    case "ready": return null;
+    case "ready": return source === "stockfish" && Number.isInteger(value.depth)
+      ? <li role="status">Stockfish depth {value.depth}/20{value.pending ? " · Analyzing…" : value.incomplete ? " · Analysis interrupted" : ""}{value.incomplete && <>{" "}<button type="button" onClick={retry}>Retry Stockfish</button></>}</li>
+      : null;
     case "terminal": return null;
     case "dataset_changed": return <li role="status">The Tempo profile changed for {label}. Reopen Tempo to use this source.</li>;
     case "withheld": return <li>Saved replies are hidden during your active Study exercise.</li>;
@@ -90,8 +143,7 @@ export function useOpeningAnalysis({ game, route, book, dataset, staleSources, o
     if (result.kind === "dataset_changed" && !signal.aborted) onScopedDatasetChanged(source, dataset);
     return result;
   }
-  const stock = useAnalysisSource(fen, playable, async signal =>
-    stockfish(await analysisRead("openings/engine-moves", { fen, move_analysis: true }, 91000, signal)));
+  const stock = useAnalysisSource(fen, playable, (signal, publish) => streamStockfish(fen, signal, publish));
   const matches = useAnalysisSource(JSON.stringify([dataset, fen, bookKey, allRepertoires]), scopedReads && !similarChanged && Boolean(book), signal =>
     checkDataset("similar", analysisRead("openings/similar-moves", {
       dataset, fen, repertoire_id: book.id, color: book.color, other_positions: true,
@@ -124,25 +176,35 @@ function nearbyRecommendation(stock, matches, next, side) {
   return matches.moves?.find(move => acceptable.has(move.first_move))?.first_move ?? null;
 }
 
-export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSettings, game, selectedMove, gapMode = false, onHighlight, highlightedMove }) {
+export function OpeningAnalysis({ data, book, side, practiceColor, next, dataset, onMove, onSettings, game, selectedMove, gapMode = false, onHighlight, highlightedMove }) {
   const [showAll, setShowAll] = useState(false);
   const fen = game?.fen();
   useEffect(() => () => onHighlight?.(null), [fen, onHighlight]);
   const { legal, sources } = data;
   const { stockfish: stock, similar: matches, maia: human, lichess: community, masters } = sources;
-  const color = book?.color ?? side;
+  const color = practiceColor ?? book?.color;
   const evaluations = new Map(stock.value.moves?.map(move => [move.first_move, move]));
   const distances = new Map(matches.value.moves?.map(move => [move.first_move, move.distance]));
   const rated = new Map(community.value.moves?.map(move => [move.uci, move]));
   const ratedTotal = positionGameTotal(community.value);
   const master = new Map(masters.value.moves?.map(move => [move.uci, move]));
-  const recommendation = gapMode ? null : nearbyRecommendation(stock.value, matches.value, next, side);
+  const recommendation = gapMode || stock.value.pending || stock.value.incomplete
+    ? null : nearbyRecommendation(stock.value, matches.value, next, side);
   const probabilities = human.value.probabilities ?? {};
   const likely = Object.entries(probabilities).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([uci]) => uci);
   const suggested = [...new Set([...(selectedMove ? [selectedMove] : []), ...next, ...[...evaluations.keys()].slice(0, 5),
     ...likely, ...[...distances.keys()].slice(0, 5), ...[...rated.keys()].slice(0, 5),
     ...[...master.keys()].slice(0, 5)])].filter(uci => legal.has(uci));
-  const rows = showAll ? [...new Set([...suggested, ...legal.keys()])] : suggested;
+  const ranks = new Map([...evaluations.keys()].map((uci, index) => [uci, index]));
+  const rows = (showAll ? [...new Set([...suggested, ...legal.keys()])] : suggested).sort((a, b) => {
+    // The server ranks complete root sets from the side-to-move perspective,
+    // including mate distance. Unknown values follow known ones.
+    const engineRank = uci => ranks.get(uci) ?? Infinity;
+    const probability = uci => Number.isFinite(probabilities[uci]) ? probabilities[uci] : -Infinity;
+    const byEngine = engineRank(a) - engineRank(b);
+    const byMaia = probability(b) - probability(a);
+    return !color || color === side ? (byEngine || byMaia) : (byMaia || byEngine);
+  });
   useEffect(() => { if (highlightedMove && !rows.includes(highlightedMove)) onHighlight?.(null); }, [highlightedMove, rows, onHighlight]);
   return <section aria-label="Move analysis" className="opening-analysis">
     <h2>Move analysis</h2>
@@ -184,7 +246,7 @@ export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSet
       })}
     </div>}
     <div className="analysis-actions">
-      {game && <a href={explorerLink(fen, color)} target="_blank" rel="noreferrer">Open game examples in Lichess Explorer</a>}
+      {game && <a href={explorerLink(fen, book?.color ?? side)} target="_blank" rel="noreferrer">Open game examples in Lichess Explorer</a>}
       {legal.size > suggested.length && <button type="button" onClick={() => setShowAll(value => !value)}>
         {showAll ? "Show suggested moves" : "Show all legal moves"}
       </button>}

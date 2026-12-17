@@ -639,7 +639,7 @@ function PriorityAnalysis({ route, color, dataset, book, owner, saveDisabled, ma
       <OutsideMove key={JSON.stringify([markPly, forMark, owner])}
         dataset={dataset} label={markLabel} disabled={markDisabled} refresh={markRefresh} onMark={onMark}
         start={{ route: { fen: route.fen, moves: route.moves.slice(0, markPly) }, color, movement: forMark, target: owner || null }} />
-      <WorkspaceTools game={game} analysis={analysis}
+      <WorkspaceTools game={game} analysis={analysis} practiceColor={color}
         dataset={dataset} book={book ? { id: book, color } : null} onMove={select}
         onSettings={onSettings} comparison={false} selectedMove={selected} gapMode />
     </div>

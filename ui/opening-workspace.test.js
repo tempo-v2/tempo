@@ -84,10 +84,11 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
         }
       case "/api/openings/engine-moves":
         if (holdStockfish) await new Promise(resolve => heldStockfish.push(resolve));
-        return Response.json({ status: "evaluated", depth: 20, lines: [
+        return new Response(JSON.stringify({ status: "evaluated", depth: 20, lines: [
           { first_move: "b4c3", score: { kind: "centipawns", white: 20 } },
           { first_move: "d7d5", score: { kind: "centipawns", white: 64 } },
-        ] });
+        ] }) + "\n",
+          { headers: { "Content-Type": "application/x-ndjson" } });
       case "/api/openings/maia":
         return Response.json({ kind: "unavailable" });
       case "/api/openings/repertoires":

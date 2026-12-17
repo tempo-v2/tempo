@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::UnixStream,
     sync::Semaphore,
     time::{Instant, timeout_at},
@@ -101,9 +101,11 @@ pub async fn browse(
     if request.move_analysis && request.scored {
         return Err(ApiError(anyhow::anyhow!("InvalidRequest")));
     }
-    let (mode, expected_depth, seconds) = if request.move_analysis {
-        (wire::EngineMode::MoveAnalysisRoots, Some(wire::MOVE_ANALYSIS_DEPTH), wire::MOVE_ANALYSIS_SECONDS)
-    } else if request.scored {
+    if request.move_analysis {
+        return Ok(progressive_browse(opening_engine, request.fen, board,
+            received_at + Duration::from_secs(wire::MOVE_ANALYSIS_SECONDS)).await);
+    }
+    let (mode, expected_depth, seconds) = if request.scored {
         (wire::EngineMode::LineReviewRoots, Some(wire::LINE_REVIEW_DEPTH), 5)
     } else {
         (wire::EngineMode::TopFive, None, 5)
@@ -136,6 +138,109 @@ pub async fn browse(
         reply => reply,
     };
     Ok(Json(reply).into_response())
+}
+
+pub(crate) const PROGRESSIVE_MEDIA_TYPE: &str = "application/x-ndjson";
+
+fn progressive_response(body: axum::body::Body) -> axum::response::Response {
+    ([(axum::http::header::CONTENT_TYPE, PROGRESSIVE_MEDIA_TYPE)], body).into_response()
+}
+
+fn progressive_frame(reply: &wire::EngineReply) -> axum::body::Bytes {
+    let mut encoded = wire::encode_frame(reply)
+        .unwrap_or_else(|_| b"{\"status\":\"unavailable\"}".to_vec());
+    encoded.push(b'\n');
+    encoded.into()
+}
+
+pub(crate) fn progressive_single(reply: wire::EngineReply) -> axum::response::Response {
+    progressive_response(axum::body::Body::from(progressive_frame(&reply)))
+}
+
+// The bounded producer owns the socket and admission permit. Dropping the
+// response body closes its receiver and cancels the companion search.
+async fn progressive_browse(endpoint: Option<Endpoint>, fen: String, board: Chess, deadline: Instant)
+    -> axum::response::Response
+{
+    use wire::EngineReply;
+    let Some(endpoint) = endpoint else { return progressive_single(EngineReply::Unavailable); };
+    let Ok(permit) = endpoint.admission.clone().try_acquire_owned() else {
+        return progressive_single(EngineReply::Busy);
+    };
+    let connected = timeout_at(deadline, async {
+        let mut stream = endpoint.connect().await?;
+        let mut message = serde_json::to_vec(&wire::EngineRequest { fen, mode: wire::EngineMode::MoveAnalysisRoots })?;
+        message.push(b'\n');
+        if message.len() > wire::ENGINE_REQUEST_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Oversized request"));
+        }
+        let sent = stream.write_all(&message).await.is_ok();
+        Ok::<_, io::Error>((stream, sent))
+    }).await;
+    let Ok(Ok((stream, sent))) = connected else { return progressive_single(EngineReply::Unavailable); };
+    let receiver = progressive_frames(stream, sent, permit, board, deadline);
+    let frames = futures_util::stream::unfold(receiver, |mut receiver| async move {
+        receiver.recv().await.map(|bytes| (Ok::<_, std::convert::Infallible>(bytes), receiver))
+    });
+    progressive_response(axum::body::Body::from_stream(frames))
+}
+
+fn progressive_frames(
+    stream: impl AsyncRead + Unpin + Send + 'static,
+    sent: bool,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    board: Chess,
+    deadline: Instant,
+) -> tokio::sync::mpsc::Receiver<axum::body::Bytes> {
+    use wire::EngineReply;
+    // At most seven frames fit in this channel. A slow browser cannot hold
+    // admission after the deadline, even if Hyper stops polling the body.
+    let (sender, receiver) = tokio::sync::mpsc::channel(7);
+    tokio::spawn(async move {
+        let _permit = permit;
+        let mut reader = BufReader::new(stream);
+        let mut last = 0;
+        loop {
+            let mut bytes = Vec::new();
+            let read = tokio::select! {
+                _ = sender.closed() => break,
+                result = timeout_at(deadline, async {
+                    (&mut reader).take((wire::LIMIT + 2) as u64).read_until(b'\n', &mut bytes).await
+                }) => result,
+            };
+            let reply = if bytes == wire::ENGINE_BUSY_FRAME
+                && (matches!(read, Ok(Ok(_))) || matches!(read, Ok(Err(ref error)) if error.kind() == io::ErrorKind::ConnectionReset))
+            {
+                EngineReply::Busy
+            } else {
+                let payload = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+                if sent && matches!(read, Ok(Ok(_))) && payload.len() <= wire::LIMIT {
+                    serde_json::from_slice::<EngineReply>(payload).unwrap_or(EngineReply::Unavailable)
+                } else {
+                    EngineReply::Unavailable
+                }
+            };
+            let (reply, done) = match reply {
+                EngineReply::Evaluated { engine, depth, lines }
+                    if (8..=wire::MOVE_ANALYSIS_DEPTH).contains(&depth) && depth % 2 == 0 && depth > last =>
+                {
+                    match rank_roots(&board, lines) {
+                        Ok(lines) => {
+                            last = depth;
+                            (EngineReply::Evaluated { engine, depth, lines }, depth == wire::MOVE_ANALYSIS_DEPTH)
+                        }
+                        Err(_) => (EngineReply::Unavailable, true),
+                    }
+                }
+                EngineReply::Busy | EngineReply::Terminal | EngineReply::Unavailable => (reply, true),
+                _ => (EngineReply::Unavailable, true),
+            };
+            // No waiting on browser backpressure. The channel has capacity
+            // for the entire bounded delivery, including a final error.
+            if sender.try_send(progressive_frame(&reply)).is_err() || done { break; }
+        }
+    });
+    receiver
 }
 
 pub async fn evaluate(
@@ -329,6 +434,59 @@ async fn exchange<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn progressive_companion_reply_payload_limit() -> Result<()> {
+        for (payload_len, delimiter, accepted) in [
+            (wire::LIMIT, false, true),
+            (wire::LIMIT, true, true),
+            (wire::LIMIT + 1, false, false),
+            (wire::LIMIT + 1, true, false),
+        ] {
+            let mut frame = serde_json::to_vec(&wire::EngineReply::Terminal)?;
+            frame.resize(payload_len, b' ');
+            if delimiter {
+                frame.push(b'\n');
+            }
+            let (stream, mut companion) = tokio::io::duplex(frame.len());
+            companion.write_all(&frame).await?;
+            companion.shutdown().await?;
+            let permit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+            let mut receiver = progressive_frames(
+                stream,
+                true,
+                permit,
+                Chess::default(),
+                Instant::now() + Duration::from_secs(1),
+            );
+            let delivered = receiver.recv().await.expect("one final reply");
+            let reply: wire::EngineReply = serde_json::from_slice(&delivered)?;
+            assert!(
+                matches!(
+                    (reply, accepted),
+                    (wire::EngineReply::Terminal, true) | (wire::EngineReply::Unavailable, false)
+                ),
+                "unexpected reply for payload length {payload_len} and delimiter {delimiter}"
+            );
+            assert!(receiver.recv().await.is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unpolled_progressive_body_releases_admission_at_deadline() -> Result<()> {
+        let admission = Arc::new(Semaphore::new(1));
+        let permit = admission.clone().try_acquire_owned()?;
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let receiver = progressive_frames(stream, true, permit, Chess::default(),
+            Instant::now() + Duration::from_millis(30));
+        // Never consume the HTTP-side queue; the companion has not produced any result.
+        assert_eq!(admission.available_permits(), 0);
+        let _permit = tokio::time::timeout(Duration::from_secs(1), admission.clone().acquire_owned()).await??;
+        assert_eq!(peer.read_u8().await.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(receiver.len(), 1);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn contradictory_status_rejects_a_valid_root_pair() -> Result<()> {

@@ -8,7 +8,7 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-const LIMIT: usize = 64 * 1024;
+pub const LIMIT: usize = 64 * 1024;
 pub const CACHE_CLIENT_TIMEOUT: Duration = Duration::from_millis(30);
 
 /// Cache peers share the host monotonic clock. Forward the remaining budget

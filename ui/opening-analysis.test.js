@@ -193,11 +193,13 @@ test("mounted opening analysis retires only the scoped source that rejects the b
       case "/api/openings/browse": return Response.json({ kind: "page", disclosure_basis: "constant", books: [] });
       case "/api/openings/engine-moves":
         assert.deepEqual(body, { fen: body.fen, move_analysis: true });
+        assert.equal(request.headers.Accept, "application/x-ndjson");
         engine.push(body.fen);
-        return Response.json({ status: "evaluated", engine: "Stockfish", depth: 20, lines:
+        return new Response(JSON.stringify({ status: "evaluated", engine: "Stockfish", depth: 20, lines:
           (body.fen.includes(" b ") ? [["e7e5", -40], ["c7c5", 20], ["e7e6", 20]] :
             [["e2e4", 40], ["d2d4", 20], ["g1f3", 20]]).map(([first_move, white]) =>
-              ({ first_move, score: { kind: "centipawns", white } })) });
+              ({ first_move, score: { kind: "centipawns", white } })) }) + "\n",
+          { headers: { "Content-Type": "application/x-ndjson" } });
       case "/api/openings/maia":
         maia.push(body);
         return Response.json({ kind: "ready", probabilities: { d2d4: 0.1, e2e4: 0.35, g1f3: 0.55 } });
@@ -496,6 +498,81 @@ test("game and opening draft ask Stockfish only for the explicitly chosen positi
     assert.equal(calls[3].signal.aborted, true);
     assert.equal(calls.length, 4);
     assert.doesNotMatch(text(), /Best move|Checking Stockfish/);
+  } finally {
+    await act(async () => root.unmount());
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
+test("mounted move analysis publishes incremental depth, sorts by practice turn, and bounds streamed frames", async t => {
+  const { OpeningAnalysis, useOpeningAnalysis } = await analysisModule();
+  function Analysis(props) {
+    return createElement(OpeningAnalysis, { ...props, data: useOpeningAnalysis(props),
+      side: props.game.turn() === "w" ? "white" : "black" });
+  }
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  let controller, engineCalls = 0;
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/openings/engine-moves") {
+      engineCalls++;
+      return new Response(new ReadableStream({ start(c) { controller = c; } }),
+        { headers: { "content-type": "application/x-ndjson" } });
+    }
+    if (path === "/api/openings/maia") return Response.json({ kind: "ready", probabilities: { d2d4: .8, e2e4: .2 } });
+    return Response.json({ kind: "unavailable" });
+  });
+  const game = new Chess();
+  const props = { game, route: { fen: game.fen(), moves: [] }, book: { id: "book", color: "white" }, next: [], onMove() {} };
+  const send = (depth, moves) => controller.enqueue(new TextEncoder().encode(JSON.stringify({
+    status: "evaluated", depth, lines: moves.map(([first_move, white]) => ({ first_move, score: { kind: "centipawns", white } })),
+  }) + "\n"));
+  const rows = () => [...document.querySelectorAll(".analysis-move-row")].map(row => row.dataset.san);
+  try {
+    await act(async () => root.render(createElement(Analysis, props)));
+    await settleSources();
+    assert.deepEqual(rows(), ["d4", "e4"]);
+    await act(async () => send(8, [["e2e4", 50], ["d2d4", 10]]));
+    assert.deepEqual(rows(), ["e4", "d4"]);
+    assert.match(document.body.textContent, /depth 8\/20.*Analyzing/);
+    await act(async () => send(10, [["d2d4", 60], ["e2e4", 20]]));
+    assert.deepEqual(rows(), ["d4", "e4"]);
+    await act(async () => root.render(createElement(Analysis, { ...props, book: null, practiceColor: "black" })));
+    await act(async () => send(12, [["e2e4", 70], ["d2d4", 30]]));
+    assert.deepEqual(rows(), ["d4", "e4"]);
+    assert.match(document.body.textContent, /depth 12\/20/);
+    const whiteExplorer = document.querySelector(".analysis-actions a").getAttribute("href");
+    assert.equal(new URL(whiteExplorer).searchParams.get("color"), "white");
+    await act(async () => controller.close());
+    assert.match(document.body.textContent, /depth 12\/20.*interrupted/);
+    assert.deepEqual(rows(), ["d4", "e4"]);
+    assert.equal(engineCalls, 1);
+    const oversized = new TextEncoder().encode(JSON.stringify({
+      status: "evaluated", depth: 20, lines: [
+        { first_move: "e2e4", score: { kind: "centipawns", white: 200 } },
+      ], padding: "é".repeat(33000),
+    }) + "\n");
+    for (const fragmented of [false, true]) {
+      await act(async () => [...document.querySelectorAll("button")].find(button =>
+        button.textContent === "Retry Stockfish").click());
+      await settleSources();
+      if (fragmented) await act(async () => controller.enqueue(oversized.subarray(0, 33001)));
+      await act(async () => controller.enqueue(fragmented ? oversized.subarray(33001) : oversized));
+      assert.match(document.body.textContent, /Stockfish is unavailable/);
+      assert.doesNotMatch(document.body.textContent, /depth 20|\+2\.00/);
+    }
+    assert.equal(engineCalls, 3);
+
+    const reply = new Chess();
+    reply.move("e4");
+    await act(async () => root.render(createElement(Analysis, {
+      ...props, game: reply, route: { fen: game.fen(), moves: ["e2e4"] }, book: null,
+    })));
+    const explorer = document.querySelector(".analysis-actions a").getAttribute("href");
+    assert.equal(new URL(explorer).searchParams.get("color"), "black");
   } finally {
     await act(async () => root.unmount());
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;

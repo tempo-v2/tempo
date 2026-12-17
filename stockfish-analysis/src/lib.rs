@@ -240,6 +240,7 @@ impl Stockfish {
         fen: String,
         depth: u8,
         deadline: Instant,
+        frames: tokio::sync::mpsc::Sender<Analysis>,
         cancel: impl Future<Output = ()>,
     ) -> Result<Analysis, Error> {
         let (board, search) = Search::validate_history_with_limit(
@@ -247,7 +248,9 @@ impl Stockfish {
             &[],
             20,
         )?;
-        self.run(board, search, deadline, cancel).await
+        if search.lines == 0 { return self.run(board, search, deadline, cancel).await; }
+        let [result] = self.run_positions([(board, search)], deadline, cancel, Some(frames)).await?;
+        Ok(result)
     }
 
     /// Analyze the final position of a bounded, legally replayed game prefix.
@@ -293,7 +296,7 @@ impl Stockfish {
                 reason: "expected two playable solver positions",
             });
         }
-        self.run_positions(positions, deadline, cancel).await
+        self.run_positions(positions, deadline, cancel, None).await
     }
 
     /// Compare the best move from each position at the same completed depth.
@@ -314,7 +317,7 @@ impl Stockfish {
         if positions.iter().any(|(_, search)| search.lines != 1) {
             return Err(Error::InvalidRequest { reason: "expected two playable positions" });
         }
-        self.run_positions(positions, deadline, cancel).await
+        self.run_positions(positions, deadline, cancel, None).await
     }
 
     async fn run(
@@ -339,7 +342,7 @@ impl Stockfish {
             });
         }
         let [result] = self
-            .run_positions([(board, search)], deadline, cancel)
+            .run_positions([(board, search)], deadline, cancel, None)
             .await?;
         Ok(result)
     }
@@ -349,6 +352,7 @@ impl Stockfish {
         positions: [(Chess, Search); N],
         deadline: Instant,
         cancel: impl Future<Output = ()>,
+        frames: Option<tokio::sync::mpsc::Sender<Analysis>>,
     ) -> Result<[Analysis; N], Error> {
         if Instant::now() >= deadline {
             return Err(Error::Timeout);
@@ -421,7 +425,7 @@ impl Stockfish {
             pending.push((board, search));
         }
         if !pending.is_empty() {
-            let completed = self.search_positions(pending, deadline, &mut cancel, progress).await?;
+            let completed = self.search_positions(pending, deadline, &mut cancel, progress, frames).await?;
             for ((index, key), frame) in addresses.into_iter().zip(completed) {
                 if let (Some(cache), Some(key)) = (&self.cache, key) {
                     if self.current_digest() == digest
@@ -450,6 +454,7 @@ impl Stockfish {
         deadline: Instant,
         cancel: impl Future<Output = ()>,
         mut progress: tempo_activity_wire::EngineAdmission,
+        frames: Option<tokio::sync::mpsc::Sender<Analysis>>,
     ) -> Result<Vec<Analysis>, Error> {
         use tempo_activity_wire::{timing, Operation, Outcome};
         let slot = self
@@ -474,7 +479,7 @@ impl Stockfish {
                     .build()
                     .map_err(|_| Error::EngineUnavailable)
                     .and_then(|worker| {
-                        worker.block_on(uci::analyze(&executable, positions, deadline, async {
+                        worker.block_on(uci::analyze(&executable, positions, deadline, frames, async {
                             tokio::select! {
                                 _ = &mut cancelled => {}
                                 _ = reply.closed() => {}

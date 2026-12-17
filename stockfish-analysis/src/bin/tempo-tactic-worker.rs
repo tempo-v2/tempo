@@ -458,7 +458,11 @@ async fn serve_engine(
     ensure!(service.accepts(&request.mode), "Unsupported engine operation");
     let coverage = match &request.mode {
         EngineMode::TopFive => Coverage::Top { count: 5 },
-        EngineMode::ScoredRoots | EngineMode::LineReviewRoots | EngineMode::MoveAnalysisRoots => Coverage::All {},
+        EngineMode::ScoredRoots | EngineMode::LineReviewRoots => Coverage::All {},
+        EngineMode::MoveAnalysisRoots => {
+            drop(reader);
+            return progressive_roots(stream, engine, admission, request.fen, accepted_at).await;
+        }
         EngineMode::CompareReplies { moves } => {
             let deadline = accepted_at + Duration::from_secs(5);
             let result =
@@ -525,35 +529,25 @@ async fn serve_engine(
             return Ok(());
         }
     };
-    let deep = matches!(request.mode, EngineMode::MoveAnalysisRoots);
-    let deadline = accepted_at + Duration::from_secs(if deep { wire::MOVE_ANALYSIS_SECONDS } else { 5 });
+    let deadline = accepted_at + Duration::from_secs(5);
     let reply = match try_engine_admission(admission) {
         Err(_) => EngineReply::Busy,
         Ok(_permit) => {
             let cancel = async { let _ = timeout_at(deadline, reader.read_u8()).await; };
-            let result = if deep {
-                engine.score_roots_until(
-                    request.fen,
-                    wire::MOVE_ANALYSIS_DEPTH,
-                    (deadline - ENGINE_CLEANUP_MARGIN).into_std(),
-                    cancel,
-                ).await
-            } else {
-                engine.analyze_until(
-                    Request {
-                        fen: request.fen,
-                        options: Options {
-                            coverage,
-                            depth: if matches!(request.mode, EngineMode::LineReviewRoots) {
-                                wire::LINE_REVIEW_DEPTH
-                            } else {
-                                Options::default().depth
-                            },
+            let result = engine.analyze_until(
+                Request {
+                    fen: request.fen,
+                    options: Options {
+                        coverage,
+                        depth: if matches!(request.mode, EngineMode::LineReviewRoots) {
+                            wire::LINE_REVIEW_DEPTH
+                        } else {
+                            Options::default().depth
                         },
                     },
-                    cancel,
-                ).await
-            };
+                },
+                cancel,
+            ).await;
             match result {
                 Ok(Analysis::Evaluated {
                     engine,
@@ -580,6 +574,59 @@ async fn serve_engine(
     };
     timeout_at(deadline, wire::send(&mut stream, &reply)).await??;
     Ok(())
+}
+
+// One search, at most six intermediate frames and one terminal reply.
+async fn progressive_roots(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    engine: &Stockfish,
+    admission: &Semaphore,
+    fen: String,
+    accepted_at: Instant,
+) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    use wire::EngineReply;
+    let deadline = accepted_at + Duration::from_secs(wire::MOVE_ANALYSIS_SECONDS);
+    let Ok(_permit) = try_engine_admission(admission) else {
+        timeout_at(deadline, wire::send(&mut stream, &EngineReply::Busy)).await??;
+        return Ok(());
+    };
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (sender, mut frames) = tokio::sync::mpsc::channel(6);
+    let search = engine.score_roots_until(fen, wire::MOVE_ANALYSIS_DEPTH,
+        (deadline - ENGINE_CLEANUP_MARGIN).into_std(), sender,
+        async { let _ = reader.read_u8().await; });
+    tokio::pin!(search);
+    let final_frame = loop {
+        tokio::select! {
+            biased;
+            Some(frame) = frames.recv() => {
+                let reply = progressive_reply(Ok(frame));
+                let mut bytes = wire::encode_frame(&reply)?;
+                bytes.push(b'\n');
+                timeout_at(deadline, writer.write_all(&bytes)).await??;
+            }
+            result = &mut search => break progressive_reply(result),
+        }
+    };
+    // The worker can finish between polling the channel and its result.
+    while let Ok(frame) = frames.try_recv() {
+        let mut bytes = wire::encode_frame(&progressive_reply(Ok(frame)))?;
+        bytes.push(b'\n');
+        timeout_at(deadline, writer.write_all(&bytes)).await??;
+    }
+    timeout_at(deadline, wire::send(&mut writer, &final_frame)).await??;
+    Ok(())
+}
+
+fn progressive_reply(result: std::result::Result<Analysis, Error>) -> wire::EngineReply {
+    match result {
+        Ok(Analysis::Evaluated { engine, depth, lines }) =>
+            wire::EngineReply::Evaluated { engine, depth, lines: wire_roots(lines) },
+        Ok(Analysis::Terminal { .. }) => wire::EngineReply::Terminal,
+        Err(Error::Busy) => wire::EngineReply::Busy,
+        Err(_) => wire::EngineReply::Unavailable,
+    }
 }
 
 async fn compare_replies(
@@ -1649,6 +1696,7 @@ done
             service: EngineService,
             request: EngineRequest,
         ) -> Result<Value> {
+            let deep = matches!(request.mode, EngineMode::MoveAnalysisRoots);
             let (mut client, server) = tokio::io::duplex(wire::ENGINE_REQUEST_BYTES);
             let (served, reply) = tokio::join!(
                 serve_engine(server, engine, admission, service, Instant::now()),
@@ -1656,7 +1704,22 @@ done
                     let mut frame = serde_json::to_vec(&request)?;
                     frame.push(b'\n');
                     client.write_all(&frame).await?;
-                    wire::read::<Value>(&mut client).await
+                    if deep {
+                        let mut reader = BufReader::new(&mut client);
+                        let mut frames = Vec::<Value>::new();
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).await? == 0 { break; }
+                            frames.push(serde_json::from_str(&line)?);
+                        }
+                        if frames.last().is_some_and(|reply| reply["status"] == "evaluated") {
+                            assert_eq!(frames.iter().map(|frame| frame["depth"].as_u64().unwrap()).collect::<Vec<_>>(),
+                                vec![8, 10, 12, 14, 16, 18, 20]);
+                        }
+                        Ok::<_, std::io::Error>(frames.pop().unwrap())
+                    } else {
+                        wire::read::<Value>(&mut client).await
+                    }
                 },
             );
             served?;
@@ -1681,9 +1744,13 @@ while IFS= read -r line; do
                 exec /bin/sleep 30
             fi
             set -- $line
-            printf 'info depth %s multipv 1 score cp 20 pv d8g5\n' "$3"
-            printf 'info depth %s multipv 2 score cp 15 pv g7f6\n' "$3"
-            printf 'info depth %s multipv 3 score cp 9 pv g7h8\n' "$3"
+            depths="$3"
+            if [ "$3" = 20 ]; then depths="8 10 12 14 16 18 20"; fi
+            for depth in $depths; do
+                printf 'info depth %s multipv 1 score cp 20 pv d8g5\n' "$depth"
+                printf 'info depth %s multipv 2 score cp 15 pv g7f6\n' "$depth"
+                printf 'info depth %s multipv 3 score cp 9 pv g7h8\n' "$depth"
+            done
             printf 'bestmove d8g5\n'
             ;;
     esac

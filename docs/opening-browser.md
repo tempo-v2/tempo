@@ -166,12 +166,23 @@ at the position when the source supplies validated position totals. Sources
 with no results for the move take up no row space. Moving or leaving the board
 cancels or fences the old result. Optional analysis never settles an edit.
 
-Move analysis posts one current FEN with `move_analysis: true` to
+Move analysis posts one current FEN with `move_analysis: true` and accepts `application/x-ndjson` from
 `POST /api/openings/engine-moves`. The endpoint immediately admits at most one
 body reader, caps that body at 2 KiB, and ends reception after one second.
-It releases the receive slot when extraction ends. The panel accepts a complete,
-legal, distinct set of White-relative root scores at depth 20. It uses the
-existing owner-checked companion socket with a 1 KiB request, a 64 KiB reply cap, and immediate
+It releases the receive slot when extraction ends. The response streams newline-delimited JSON frames: complete, legal, distinct
+sets of White-relative root scores at depths 8, 10, 12, 14, 16, 18 and 20
+when completed by the same search. A cached depth-20 result may arrive as the
+only frame. Unavailable results use a terminal status frame. The browser
+checks the 64 KiB limit in bytes before parsing any frame.
+The panel replaces the previous score set atomically, shows the current depth,
+and retains the last completed set if the search ends early. Candidate rows rank
+by Stockfish's side-to-move ordering on the known practice side's turn (Maia supplies
+preliminary ordering until scores arrive) and Maia probability on the opponent's turn
+(Stockfish breaks ties or supplies preliminary ordering). A selected repertoire
+or a known line or gap color identifies the practice side. Without a known
+practice side, Stockfish takes precedence. Unknown scores sort
+after known scores for the primary metric. It uses the
+existing owner-checked companion socket with a 1 KiB request, a 64 KiB cap per frame (at most seven frames), and immediate
 admission to one optional analysis slot. The 90-second application deadline
 includes receiving the body and socket exchange. The companion has a bounded
 search with one Stockfish thread, 16 MiB hash, a 4 MiB engine output cap and
@@ -179,9 +190,10 @@ cancellation on socket closure. The physical slot stays occupied until the
 engine exits. A busy, late or incomplete result leaves the other sources and
 manual editing available. Any cache reuse is scoped to the exact Stockfish
 search. The existing draft scored-move request still uses depth 8.
-A newly visible threat overlay waits for the pending position evaluation to
-settle before requesting its own result. The position request has a 91-second
-client deadline and cancels on a change of position, page hide or unmount.
+An enabled threat overlay requests its own result independently of the position
+evaluation. Either request can receive Busy when the shared analysis slot is
+occupied. The position request has a 91-second client deadline and cancels on a
+change of position, page hide or unmount.
 
 The shared browser journal retains one exact add command per dataset, including
 its resolved anchor, before delivery from Browse or Games. Commands carry the

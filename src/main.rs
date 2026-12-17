@@ -5585,7 +5585,8 @@ mod preview_tests {
         };
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-        let browse = tokio::spawn(post(PATH, deep_request));
+        let browse = tokio::spawn(route(router.clone(), request(axum::body::Body::from(
+            serde_json::to_vec(&deep_request)?))?));
         let (mut held, _) = tokio::time::timeout(Duration::from_secs(2), browser.accept()).await??;
         let mut frame = String::new();
         tokio::time::timeout(Duration::from_secs(2), BufReader::new(&mut held).read_line(&mut frame))
@@ -5593,6 +5594,24 @@ mod preview_tests {
             .context("The optional engine request never arrived")??;
         let request: wire::EngineRequest = serde_json::from_str(&frame)?;
         assert!(matches!(request.mode, wire::EngineMode::MoveAnalysisRoots));
+        let response = browse.await??;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        use http_body_util::BodyExt;
+        use tokio::io::AsyncWriteExt;
+        let roots = || chess::legal(&chess::strict_position(&request.fen).unwrap()).into_iter()
+            .map(|first_move| wire::Root { first_move, score: wire::Score::Centipawns { white: 0 } })
+            .collect();
+        let mut partial = wire::encode_frame(&wire::EngineReply::Evaluated {
+            engine: "fixture".into(), depth: 8, lines: roots(),
+        })?;
+        partial.push(b'\n');
+        held.write_all(&partial).await?;
+        let first = tokio::time::timeout(Duration::from_secs(2), body.frame()).await?.unwrap()?;
+        let first: Value = serde_json::from_slice(&first.into_data().unwrap())?;
+        assert_eq!(first["depth"], 8);
+        assert_eq!(first["lines"].as_array().unwrap().len(), 20);
+
         let command = json!({
             "dataset":dataset,
             "request":"00000000-0000-4000-8000-000000000001",
@@ -5612,7 +5631,6 @@ mod preview_tests {
         assert_eq!(replay, accepted);
         assert_eq!(calls.load(SeqCst), 1);
         assert_eq!(version()?, before);
-        assert!(!browse.is_finished());
         wire::send(&mut held, &wire::EngineReply::Evaluated {
             engine: "fixture".into(),
             depth: 20,
@@ -5620,8 +5638,8 @@ mod preview_tests {
                 .map(|first_move| wire::Root { first_move, score: wire::Score::Centipawns { white: 0 } })
                 .collect(),
         }).await?;
-        let (status, moves) = browse.await??;
-        assert_eq!(status, StatusCode::OK);
+        let final_frame = tokio::time::timeout(Duration::from_secs(2), body.frame()).await?.unwrap()?;
+        let moves: Value = serde_json::from_slice(&final_frame.into_data().unwrap())?;
         assert_eq!(moves["status"], "evaluated");
         assert_eq!(moves["depth"], 20);
         assert_eq!(moves["lines"].as_array().unwrap().len(), 20);

@@ -1879,6 +1879,7 @@ dependencies = [
  "chrono-tz",
  "fs2",
  "fsrs",
+ "futures-util",
  "http-body",
  "http-body-util",
  "libc",

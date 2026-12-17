@@ -15,6 +15,7 @@ pub(super) async fn analyze(
     executable: &Path,
     positions: Vec<(Chess, Search)>,
     deadline: Instant,
+    frames: Option<tokio::sync::mpsc::Sender<Analysis>>,
     cancel: impl Future<Output = ()>,
 ) -> Result<Vec<Analysis>, Error> {
     if Instant::now() >= deadline {
@@ -31,7 +32,7 @@ pub(super) async fn analyze(
     let result = tokio::select! {
         biased;
         () = cancel => Err(Error::Cancelled),
-        result = timeout_at(deadline.into(), exchange(&mut child, positions)) => {
+        result = timeout_at(deadline.into(), exchange(&mut child, positions, frames)) => {
             result.unwrap_or(Err(Error::Timeout))
         }
     };
@@ -44,6 +45,7 @@ pub(super) async fn analyze(
 async fn exchange(
     child: &mut Child,
     positions: Vec<(Chess, Search)>,
+    frames: Option<tokio::sync::mpsc::Sender<Analysis>>,
 ) -> Result<Vec<Analysis>, Error> {
     let mut input = child.stdin.take().ok_or(Error::Protocol)?;
     let mut output = Output {
@@ -81,7 +83,7 @@ async fn exchange(
                 .await
                 .map_err(|_| Error::Protocol)?;
         }
-        results.push(search_position(&mut input, &mut output, &engine, board, search).await?);
+        results.push(search_position(&mut input, &mut output, &engine, board, search, frames.as_ref()).await?);
     }
     Ok(results)
 }
@@ -92,6 +94,7 @@ async fn search_position(
     engine: &str,
     board: Chess,
     search: Search,
+    frames: Option<&tokio::sync::mpsc::Sender<Analysis>>,
 ) -> Result<Analysis, Error> {
     let configure = format!("setoption name MultiPV value {}\nisready\n", search.lines);
     input
@@ -108,6 +111,7 @@ async fn search_position(
     let mut frame = Vec::with_capacity(search.lines);
     let mut frame_depth = 0;
     let mut complete = None;
+    let mut published = 0;
     loop {
         let line = output.next().await?;
         if let Some(rest) = line.strip_prefix("bestmove ") {
@@ -129,6 +133,7 @@ async fn search_position(
                     lines,
                 });
             }
+            if frame_depth != search.depth { return Err(Error::Incomplete); }
             let lines = complete_frame(frame, search.lines)?;
             if lines.first().is_none_or(|line| line.first_move != best) {
                 return Err(Error::Protocol);
@@ -139,19 +144,29 @@ async fn search_position(
                 lines,
             });
         }
-        if let Some((depth, rank, line)) = parse_line(line, &board, &search)? {
+        if let Some((depth, rank, line)) = parse_line(line, &board, &search, frames.is_some())? {
             if rank == 1 {
                 frame.clear();
                 frame_depth = depth;
             }
             if rank != frame.len() + 1 || depth != frame_depth {
-                if search.quick_min_depth.is_none() {
+                if search.quick_min_depth.is_none() && frames.is_none() {
                     return Err(Error::Protocol);
                 }
                 frame.clear();
                 continue;
             }
             frame.push(line);
+            // Publish only complete, distinct, exact root sets at milestone depths.
+            // Final depth is emitted after bestmove validation and process cleanup.
+            if let Some(sender) = frames
+                && depth < search.depth && depth > published
+                && frame.len() == search.lines
+                && let Ok(lines) = complete_frame(frame.clone(), search.lines)
+            {
+                published = depth;
+                let _ = sender.try_send(Analysis::Evaluated { engine: engine.to_owned(), depth, lines });
+            }
             if search.quick_min_depth.is_some()
                 && frame.len() == search.lines
                 && complete.as_ref().is_none_or(|(saved, _)| depth >= *saved)
@@ -206,6 +221,7 @@ fn parse_line(
     line: &str,
     board: &Chess,
     search: &Search,
+    progressive: bool,
 ) -> Result<Option<(u8, usize, Option<Line>)>, Error> {
     let Some(info) = line.strip_prefix("info depth ") else {
         return Ok(None);
@@ -215,7 +231,8 @@ fn parse_line(
         .next()
         .and_then(|field| field.parse::<u8>().ok())
         .ok_or(Error::Protocol)?;
-    let minimum = search.quick_min_depth.unwrap_or(search.depth);
+    let minimum = search.quick_min_depth.unwrap_or(if progressive { 8 } else { search.depth });
+    if progressive && depth != search.depth && depth % 2 != 0 { return Ok(None); }
     if !(minimum..=search.depth).contains(&depth) || fields.peek() == Some(&"currmove") {
         return Ok(None);
     }

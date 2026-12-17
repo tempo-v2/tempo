@@ -520,7 +520,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
         onClick={() => setToolsOpen(value => !value)}>{toolsOpen ? "Hide analysis" : "Show analysis"}</button>
       </div>}
       {toolsOpen && <WorkspaceTools visible={authorized} game={board} analysis={analysis}
-        next={savedNext} dataset={line.dataset} book={book} onMove={explore}
+        next={savedNext} dataset={line.dataset} book={book} practiceColor={line.color} onMove={explore}
         comparison={allowComparison} onEdited={updated => {
           if (updated.repertoire?.id === line.repertoire_id) {
             setStale(true);
@@ -641,7 +641,7 @@ export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdite
           threatActive={!editing}
           onMove={ply < 1024 ? explore : undefined} onRejectedMove={() => sounds.play("illegal")} analysis={analysis} />
       </div>
-      <WorkspaceTools game={game} analysis={analysis} book={book} dataset={line.dataset}
+      <WorkspaceTools game={game} analysis={analysis} book={book} practiceColor={line.color} dataset={line.dataset}
         next={next} onMove={explore}
         onEditing={setEditing} onEdited={updated => {
           if (authored && updated.repertoire?.id === line.repertoire_id) setStale(true);

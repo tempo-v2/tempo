@@ -64,7 +64,7 @@ export function WorkspaceBoard({ identity, game, orientation, history, ply, seek
   </AnalysisBoard>;
 }
 
-export function WorkspaceTools({ game, analysis, next = [], dataset, book,
+export function WorkspaceTools({ game, analysis, next = [], dataset, book, practiceColor,
   onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true, selectedMove, gapMode }) {
   const [compare, setCompare] = useState(false);
   const [editorScope, setEditorScope] = useState(null);
@@ -81,7 +81,7 @@ export function WorkspaceTools({ game, analysis, next = [], dataset, book,
   }, [editorScope, editing, onEditing]);
   if (!visible && !editing) return null;
   return <div>
-    {visible && !editing && <OpeningAnalysis data={analysis.data} book={book} side={analysis.side} game={game} dataset={dataset}
+    {visible && !editing && <OpeningAnalysis data={analysis.data} book={book} practiceColor={practiceColor} side={analysis.side} game={game} dataset={dataset}
       next={next} onMove={onMove} onSettings={onSettings}
       selectedMove={selectedMove} gapMode={gapMode} onHighlight={analysis.onHighlight} highlightedMove={analysis.highlightedMove} />}
     {comparison && dataset && <>

@@ -83,7 +83,8 @@ async function mountPriorityGaps(t, {
           route: row.route,
           color: row.color, disclosure_basis: fixture.disclosure_basis });
       }
-      case "/api/openings/engine-moves": return reply(analysis.engine?.(body) ?? { status: "unavailable" });
+      case "/api/openings/engine-moves": return new Response(JSON.stringify(analysis.engine?.(body) ?? { status: "unavailable" }) + "\n",
+        { headers: { "Content-Type": "application/x-ndjson" } });
       case "/api/openings/similar-moves": return reply(analysis.similar?.(body) ?? { status: "ranked", moves: [] });
       case "/api/openings/maia": return reply({ kind: "ready", probabilities: {} });
       case "/api/openings/explorer": return reply(analysis.rated?.(body) ?? { kind: "needs_token" });
@@ -150,7 +151,7 @@ test("the board uses the similarity owner's distance limit and requests complete
   const screen = await mountPriorityGaps(t, {
     list: fixture => Response.json(fixture),
     analysis: {
-      engine: ({ fen }) => ({ status: "evaluated", lines: new Chess(fen).moves({ verbose: true })
+      engine: ({ fen }) => ({ status: "evaluated", depth: 20, lines: new Chess(fen).moves({ verbose: true })
         .map(({ lan }) => ({ first_move: lan, score: { kind: "centipawns", white: lan === "d2d4" ? 40 : 20 } }))
         .sort((a, b) => b.score.white - a.score.white) }),
       similar: body => {
@@ -173,6 +174,69 @@ test("the board uses the similarity owner's distance limit and requests complete
   assert.equal(ratedRequest.all_repertoires, undefined);
   assert.match(screen.document.body.textContent, /Most played move in Masters games/);
 });
+
+for (const outcome of ["completed", "interrupted", "manual"]) {
+  test(`streamed gap analysis preserves confirmation selection (${outcome})`, async t => {
+    let stream;
+    let roots;
+    let draft;
+    const screen = await mountPriorityGaps(t, {
+      list: fixture => Response.json(fixture),
+      scopedRequest: (url, body) => {
+        if (url.pathname !== "/api/openings/engine-moves") return;
+        roots = new Chess(body.fen).moves({ verbose: true }).map(move => move.lan);
+        return new Response(new ReadableStream({ start: controller => { stream = controller; } }), {
+          headers: { "Content-Type": "application/x-ndjson" },
+        });
+      },
+      analysis: {
+        similar: () => ({ status: "ranked", nearby_distance: 7,
+          moves: [{ first_move: "d2d4", distance: 1 }, { first_move: "b1c3", distance: 2 }] }),
+      },
+      preview: body => {
+        draft = body;
+        return Response.json(previewResult);
+      },
+      save: () => Response.json(saveReceipt),
+    });
+    const frame = (depth, best) => act(async () => {
+      const line = move => ({ first_move: move, score: { kind: "centipawns", white: move === best ? 100 : 0 } });
+      stream.enqueue(new TextEncoder().encode(JSON.stringify({
+        status: "evaluated", depth, lines: [best, ...roots.filter(move => move !== best)].map(line),
+      }) + "\n"));
+    });
+    const firstCandidate = () => screen.document.querySelector(".analysis-move-row")?.dataset.san;
+    await screen.click(/^e4 c5$/);
+    await screen.chooseOwner("a");
+    await screen.until(() => stream, "Stockfish stream");
+    await frame(8, "d2d4");
+    assert.match(screen.document.body.textContent, /Stockfish depth 8\/20 · Analyzing/);
+    assert.equal(firstCandidate(), "d4");
+    assert.equal(screen.button(/^Confirm and next$/)?.disabled, true);
+    await frame(10, "b1c3");
+    assert.equal(firstCandidate(), "Nc3");
+    assert.equal(screen.button(/^Confirm and next$/)?.disabled, true);
+
+    let expected;
+    if (outcome === "completed") {
+      await frame(20, "b1c3");
+      expected = "Nc3";
+    } else if (outcome === "interrupted") {
+      await act(async () => stream.close());
+      assert.match(screen.document.body.textContent, /Stockfish depth 10\/20 · Analysis interrupted/);
+      assert.equal(firstCandidate(), "Nc3");
+      expected = "Nf3";
+    } else {
+      await act(async () => screen.document.querySelector('[data-san="d4"]').click());
+      expected = "d4";
+    }
+    const confirm = new RegExp(`^Confirm ${expected} and next$`);
+    assert.equal((await screen.waitFor(confirm)).disabled, false);
+    await screen.click(confirm);
+    await screen.until(() => draft, "save preview");
+    assert.match(draft.pgn, new RegExp(`\\b${expected} \\*$`));
+  });
+}
 
 test("choosing a different save destination preserves the authorized board", async t => {
   const screen = await mountPriorityGaps(t, { list: fixture => Response.json(fixture) });
