@@ -1461,9 +1461,9 @@ pub(super) async fn extended_draft(
         let count = PrefixCount::default().resume(db, &basis, &checkpoint).await?
             .context(OpeningProjectionExpired)?;
         let through = goals::compatible_frontier(db, &basis)?;
-        (count.unwrap_or_default(), through, goals::published_revision(db, &basis)?)
+        (count, through, goals::published_revision(db, &basis)?)
     } else {
-        (0, None, None)
+        (None, None, None)
     };
     let input = capture_opening_rows(db, day, clock, &checkpoint).await?
         .compile_resumable(&checkpoint, &stopped).await?;
@@ -1504,7 +1504,9 @@ pub(super) async fn extended_draft(
         .draft_resumable(clock.openings, &order, source, &pass.prefix, checkpoint).await
         .context(OpeningProjectionExpired)?;
     let unvisited_frontier = through.is_some_and(|through| through > pass.cursor) && !pass.exhausted;
-    if pass.prefix.len() < published || unvisited_frontier {
+    let shorter_proof = published.is_some_and(|count| pass.prefix.len() < count);
+    let older_commitments = published.is_none() && through.is_some();
+    if shorter_proof || older_commitments || unvisited_frontier {
         // An unfilled request cannot replace a compatible priority proof
         // with ordinary candidates past a shorter captured frontier.
         draft.selected.clear();
@@ -1587,7 +1589,7 @@ mod tests {
         let encoded = serde_json::to_string(&retained)?;
         let revision = writer.submit(false, move |db| {
             let basis = Basis::current(db)?.context("Missing basis")?;
-            goals::publish_prefix(db, &basis, &encoded, 0, 3)?;
+            goals::publish_prefix(db, &basis, &encoded, 0, 2)?;
             goals::published_revision(db, &basis)
         })?.wait().await?;
         for (index, request) in ["e0000000000000000000000000000000", "e1000000000000000000000000000000"]
