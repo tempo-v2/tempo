@@ -71,3 +71,26 @@ test("Masters castling aliases apply only to legal castling moves", async t => {
   assert.deepEqual(openH1Legal.get(move), { san: "Rh1", castle: false });
   assert.deepEqual(await mastersResults(openH1.fen(), openH1Legal), { moves: [{ uci: move, ...counts }], total: null });
 });
+
+test("Masters publishes a position total only if every outcome covers the returned moves", async t => {
+  const board = new Chess();
+  const legal = legalMoves(board);
+  const moves = [
+    { uci: "e2e4", white: 20, draws: 3, black: 7 },
+    { uci: "d2d4", white: 10, draws: 2, black: 3 },
+  ];
+  let aggregate;
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ...aggregate, moves }));
+  for (const [counts, total] of [
+    [{ white: 40, draws: 20, black: 40 }, 100],
+    [{ white: 30, draws: 5, black: 10 }, 45],
+    [{ white: 29, draws: 50, black: 21 }, null],
+    [{ white: 45, draws: 4, black: 51 }, null],
+    [{ white: 50, draws: 41, black: 9 }, null],
+    [{ white: 40, draws: 20 }, null],
+    [{}, null],
+  ]) {
+    aggregate = counts;
+    assert.deepEqual(await mastersResults(board.fen(), legal), { moves, total }, JSON.stringify(counts));
+  }
+});

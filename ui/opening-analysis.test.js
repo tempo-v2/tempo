@@ -72,6 +72,63 @@ test("mounted Masters results remain available before profile confirmation and w
   assert.equal(rated.aborted, true);
 });
 
+test("mounted game shares reject contradictory position outcomes without hiding individual results", async t => {
+  const { OpeningAnalysis, useOpeningAnalysis } = await analysisModule();
+  function Analysis(props) {
+    const data = useOpeningAnalysis(props);
+    return createElement(OpeningAnalysis, { ...props, data, side: "white" });
+  }
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  const valid = { white: 40, draws: 20, black: 40 };
+  // Each move fits individually, and the grand total is large enough. But
+  // both moves combined exceed the reported White total.
+  const contradictory = { white: 29, draws: 50, black: 21 };
+  const moves = [
+    { uci: "e2e4", white: 20, draws: 3, black: 7 },
+    { uci: "d2d4", white: 10, draws: 2, black: 3 },
+  ];
+  let ratedAggregate, mastersAggregate;
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async path => {
+    paths.push(String(path).split("?")[0]);
+    if (path === "/api/openings/explorer") return Response.json({ kind: "ready", ...ratedAggregate, moves });
+    if (String(path).startsWith("https://explorer.lichess.org/masters?")) return Response.json({ ...mastersAggregate, moves });
+    throw new Error("Unexpected request " + path);
+  });
+  try {
+    const scenarios = [
+      [[], contradictory, valid, ["Lichess rated · 30 games", "Masters · 30 games (30.0%)"]],
+      [["a3", "a6"], valid, contradictory, ["Lichess rated · 30 games (30.0%)", "Masters · 30 games"]],
+      [["h3", "h6"], {}, {}, ["Lichess rated · 30 games", "Masters · 30 games"]],
+    ];
+    for (const [history, rated, masters, expected] of scenarios) {
+      ratedAggregate = rated;
+      mastersAggregate = masters;
+      const game = new Chess();
+      for (const san of history) game.move(san);
+      await act(async () => root.render(createElement(Analysis, {
+        enabled: { stockfish: false, similar: false, maia: false, lichess: true, masters: true },
+        game, route: { fen: game.fen(), moves: [] }, dataset: "A", next: [],
+        onMove: () => {}, setEnabled: () => {}, onSettings: () => {},
+      })));
+      await settleSources();
+      const row = document.querySelector('button[data-san="e4"]');
+      assert.ok(row);
+      assert.deepEqual([...row.querySelectorAll(".analysis-result-label")].map(label => label.textContent), expected);
+      assert.deepEqual([...row.querySelectorAll(".analysis-result-bar")].map(bar => bar.title),
+        Array(2).fill("White / Draw / Black: 66.7% / 10.0% / 23.3%"));
+    }
+    assert.deepEqual(paths, Array(3).fill(["/api/openings/explorer", "https://explorer.lichess.org/masters"]).flat());
+  } finally {
+    await act(async () => root.unmount());
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
 test("mounted opening analysis retires only the scoped source that rejects the board dataset", async t => {
   const { OpeningBrowser } = await analysisModule("opening_browser");
   const { document, window } = parseHTML("<html><body><main></main></body></html>");

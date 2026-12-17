@@ -8,6 +8,28 @@ export function explorerLink(fen, color) {
   return `https://lichess.org/analysis/standard/${position}?color=${color}#explorer`;
 }
 
+export function gameTotal(counts) {
+  if (!counts || ![counts.white, counts.draws, counts.black].every(n => Number.isSafeInteger(n) && n >= 0)) return null;
+  const total = counts.white + counts.draws + counts.black;
+  return Number.isSafeInteger(total) ? total : null;
+}
+
+// A partial move list need not exhaust the position totals, but each outcome
+// must fit its corresponding position count. Subtract to avoid unsafe sums.
+export function positionGameTotal(source) {
+  const total = gameTotal(source);
+  if (total === null || !Array.isArray(source.moves)) return null;
+  const remaining = { white: source.white, draws: source.draws, black: source.black };
+  for (const move of source.moves) {
+    if (gameTotal(move) === null) return null;
+    for (const outcome of ["white", "draws", "black"]) {
+      if (move[outcome] > remaining[outcome]) return null;
+      remaining[outcome] -= move[outcome];
+    }
+  }
+  return total;
+}
+
 export async function mastersResults(fen, legal, signal) {
   const url = new URL("https://explorer.lichess.org/masters");
   url.search = new URLSearchParams({ fen, moves: legal.size, topGames: 0 });
@@ -42,13 +64,11 @@ export async function mastersResults(fen, legal, signal) {
       if (legal.get(castle)?.castle) uci = castle;
     }
     if (!legal.has(uci) || results.has(uci) ||
-        ![white, draws, black, white + draws + black].every(n => Number.isSafeInteger(n) && n >= 0)) {
+        gameTotal({ white, draws, black }) === null) {
       throw new Error("Invalid Masters results.");
     }
     results.set(uci, { white, draws, black });
   }
-  const total = [white, draws, black, white + draws + black].every(n => Number.isSafeInteger(n) && n >= 0)
-    && white + draws + black >= [...results.values()].reduce((sum, row) => sum + row.white + row.draws + row.black, 0)
-    ? white + draws + black : null;
-  return { moves: [...results].map(([uci, counts]) => ({ uci, ...counts })), total };
+  const normalized = [...results].map(([uci, counts]) => ({ uci, ...counts }));
+  return { moves: normalized, total: positionGameTotal({ moves: normalized, white, draws, black }) };
 }

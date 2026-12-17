@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { analysisRead, useAnalysisSource } from "./analysis_source.js";
-import { explorerLink, mastersResults } from "./opening_explorer.js";
+import { explorerLink, gameTotal, mastersResults, positionGameTotal } from "./opening_explorer.js";
 
 const sourceLabels = {
   stockfish: "Stockfish",
@@ -30,18 +30,6 @@ export function score(value) {
   return new Intl.NumberFormat(undefined, {
     signDisplay: "exceptZero", minimumFractionDigits: 2, maximumFractionDigits: 2,
   }).format(value.white / 100);
-}
-
-function gameTotal(counts) {
-  if (!counts || ![counts.white, counts.draws, counts.black].every(n => Number.isSafeInteger(n) && n >= 0)) return null;
-  const total = counts.white + counts.draws + counts.black;
-  return Number.isSafeInteger(total) ? total : null;
-}
-
-function sourceTotal(source) {
-  const total = gameTotal(source);
-  const sum = (source.moves ?? []).reduce((count, move) => count + (gameTotal(move) ?? Infinity), 0);
-  return total !== null && total >= sum ? total : null;
 }
 
 function GameResults({ label, counts, total }) {
@@ -168,6 +156,7 @@ export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSet
   const evaluations = new Map(stock.value.moves?.map(move => [move.first_move, move]));
   const distances = new Map(matches.value.moves?.map(move => [move.first_move, move.distance]));
   const rated = new Map(community.value.moves?.map(move => [move.uci, move]));
+  const ratedTotal = positionGameTotal(community.value);
   const master = new Map(masters.value.moves?.map(move => [move.uci, move]));
   const recommendation = gapMode ? null : nearbyRecommendation(stock.value, matches.value, next, side);
   const probabilities = human.value.probabilities ?? {};
@@ -209,7 +198,7 @@ export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSet
               {enabled.maia && <span><small>Maia 1500</small>{probabilities[uci] === undefined ? "—" : (100 * probabilities[uci]).toFixed(1) + "%"}</span>}
               {enabled.similar && distances.has(uci) && <span><small>Repertoire distance</small>{distances.get(uci)}</span>}
             </span>
-            {enabled.lichess && <GameResults label="Lichess rated" counts={rated.get(uci)} total={sourceTotal(community.value)} />}
+            {enabled.lichess && <GameResults label="Lichess rated" counts={rated.get(uci)} total={ratedTotal} />}
             {enabled.masters && <GameResults label="Masters" counts={master.get(uci)} total={masters.value.total} />}
           </button>
           {enabled.stockfish && game && evaluations.has(uci) && evaluations.size > 1 && <div className="analysis-engine-line">
