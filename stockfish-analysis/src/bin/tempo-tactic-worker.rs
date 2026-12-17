@@ -587,24 +587,37 @@ async fn progressive_roots(
     use tokio::io::AsyncWriteExt;
     use wire::EngineReply;
     let deadline = accepted_at + Duration::from_secs(wire::MOVE_ANALYSIS_SECONDS);
-    let Ok(_permit) = try_engine_admission(admission) else {
+    let Ok(permit) = try_engine_admission(admission) else {
         timeout_at(deadline, wire::send(&mut stream, &EngineReply::Busy)).await??;
         return Ok(());
     };
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (sender, mut frames) = tokio::sync::mpsc::channel(6);
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
     let search = engine.score_roots_until(fen, wire::MOVE_ANALYSIS_DEPTH,
-        (deadline - ENGINE_CLEANUP_MARGIN).into_std(), sender,
-        async { let _ = reader.read_u8().await; });
+        (deadline - ENGINE_CLEANUP_MARGIN).into_std(), sender, async {
+            tokio::select! {
+                _ = reader.read_u8() => {}
+                _ = cancelled => {}
+            }
+        });
     tokio::pin!(search);
     let final_frame = loop {
         tokio::select! {
             biased;
             Some(frame) = frames.recv() => {
                 let reply = progressive_reply(Ok(frame));
-                let mut bytes = wire::encode_frame(&reply)?;
-                bytes.push(b'\n');
-                timeout_at(deadline, writer.write_all(&bytes)).await??;
+                let delivery = async {
+                    let mut bytes = wire::encode_frame(&reply)?;
+                    bytes.push(b'\n');
+                    timeout_at(deadline, writer.write_all(&bytes)).await??;
+                    Ok::<(), anyhow::Error>(())
+                }.await;
+                if let Err(error) = delivery {
+                    let _ = cancel.send(());
+                    let _ = search.await;
+                    return Err(error);
+                }
             }
             result = &mut search => break progressive_reply(result),
         }
@@ -615,6 +628,9 @@ async fn progressive_roots(
         bytes.push(b'\n');
         timeout_at(deadline, writer.write_all(&bytes)).await??;
     }
+    // Release physical admission before EOF acknowledges cancellation to
+    // the application. The search future has already reaped its child.
+    drop(permit);
     timeout_at(deadline, wire::send(&mut writer, &final_frame)).await??;
     Ok(())
 }
@@ -1825,9 +1841,17 @@ done
         assert!(!running_background.is_finished());
         assert!(!running_analysis.is_finished());
 
-        drop(held_client);
-        // Disconnect may make the final reply unwritable; cleanup must still finish.
-        let _ = timeout(Duration::from_secs(2), running_analysis).await??;
+        // A half-close cancels the held engine but keeps its cleanup acknowledgement readable.
+        held_client.shutdown().await?;
+        let mut acknowledgement = Vec::new();
+        timeout(Duration::from_secs(2), held_client.read_to_end(&mut acknowledgement)).await??;
+        let cancelled: Value = serde_json::from_slice(&acknowledgement)?;
+        assert_eq!(cancelled["status"], "unavailable");
+        assert_eq!(analysis_admission.available_permits(), 1);
+        let explicit = exchange(&analysis, &analysis_admission, EngineService::Analysis,
+            EngineRequest { fen: solver.into(), mode: EngineMode::LineReviewRoots }).await?;
+        assert_eq!(explicit["depth"], 8);
+        timeout(Duration::from_secs(2), running_analysis).await???;
         let _ = stop.send(());
         assert_eq!(timeout(Duration::from_secs(2), running_background).await??, Err(Error::Cancelled));
         assert_eq!(background_admission.available_permits(), 1);

@@ -57,10 +57,16 @@ pub async fn analyze(
 ) -> ViewResult {
     let board = chess::strict_position(&request.fen)
         .map_err(|_| ApiError(anyhow::anyhow!("InvalidRequest")))?;
-    let reply = sequence(board, |fens| {
-        opening_engine::threat_pair(engine.as_ref(), fens, deadline)
-    })
-    .await;
+    let reply = match chess::position_after_pass(&board) {
+        Err(chess::PassUnavailable::InCheck) => Reply::InCheck,
+        Err(chess::PassUnavailable::Terminal) => Reply::Terminal,
+        Err(chess::PassUnavailable::Invalid) => Reply::Unavailable,
+        Ok(_) => match opening_engine::reserve_explicit(engine.as_ref(), deadline).await {
+            Ok(turn) => sequence(board, |fens| opening_engine::threat_pair(&turn, fens, deadline)).await,
+            Err(wire::QuickRootsReply::Busy {}) => Reply::Busy,
+            Err(_) => Reply::Unavailable,
+        },
+    };
     Ok(Json(reply).into_response())
 }
 
@@ -278,6 +284,93 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         ))
+    }
+
+    #[tokio::test]
+    async fn explicit_threat_preempts_progressive_analysis_and_then_resumes() -> Result<()> {
+        use http_body_util::BodyExt;
+        use tokio::io::AsyncWriteExt;
+        use tower::Service;
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let temp = tempfile::Builder::new().prefix("th").tempdir_in("/tmp")?;
+            let profile = temp.path().join("writer.sqlite3");
+            let db = Database::init(&profile)?;
+            let socket = wire::engine_path(&profile);
+            std::fs::create_dir(socket.parent().unwrap())?;
+            let listener = UnixListener::bind(socket)?;
+            let owner = std::fs::metadata(temp.path())?.uid();
+            let runtime = Arc::new(Runtime::new(profile, writer::Writer::start(db, None)?, None)
+                .with_test_engine(owner));
+            let app = router(Path::new("."), 0, runtime);
+            let board = Chess::default();
+            let fen = chess::fen(&board);
+            let moves = |body: Value| -> Result<_> {
+                Ok(extract::Request::post("/api/openings/engine-moves")
+                    .header("host", "127.0.0.1:0")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(serde_json::to_vec(&body)?))?)
+            };
+            let frame = |depth| -> Result<Vec<u8>> {
+                let mut bytes = wire::encode_frame(&wire::EngineReply::Evaluated {
+                    engine: "fixture".into(), depth,
+                    lines: chess::legal(&board).into_iter().map(|first_move| wire::Root {
+                        first_move, score: wire::Score::Centipawns { white: 0 },
+                    }).collect(),
+                })?;
+                bytes.push(b'\n');
+                Ok(bytes)
+            };
+
+            let response = app.clone().call(moves(json!({"fen":fen,"move_analysis":true}))?).await?;
+            let mut body = response.into_body();
+            let (mut active, _) = listener.accept().await?;
+            let mut message = String::new();
+            BufReader::new(&mut active).read_line(&mut message).await?;
+            let request: wire::EngineRequest = serde_json::from_str(&message)?;
+            assert!(matches!(request.mode, wire::EngineMode::MoveAnalysisRoots));
+            active.write_all(&frame(8)?).await?;
+            let bytes = body.frame().await.unwrap()?.into_data().unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&bytes)?["depth"], 8);
+
+            let threat = tokio::spawn(post(app.clone(), json!({"fen":fen})));
+            assert_eq!(active.read(&mut [0]).await?, 0, "explicit threat must cancel the automatic search");
+            assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err(),
+                "explicit dispatch must wait for companion cleanup");
+            let scored = app.clone().call(moves(json!({"fen":fen,"scored":true}))?).await?;
+            let bytes = axum::body::to_bytes(scored.into_body(), 1024).await?;
+            assert_eq!(serde_json::from_slice::<Value>(&bytes)?["status"], "busy");
+            drop(active);
+
+            for (best, cp) in [("g8f6", -100), ("e7e5", -300)] {
+                let (mut explicit, _) = listener.accept().await?;
+                message.clear();
+                BufReader::new(&mut explicit).read_line(&mut message).await?;
+                let request: wire::EngineRequest = serde_json::from_str(&message)?;
+                assert!(matches!(request.mode, wire::EngineMode::ThreatPair { .. }));
+                wire::send(&mut explicit, &pair("e2e4", best, cp)).await?;
+            }
+            let (status, threat) = threat.await??;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(threat["steps"].as_array().unwrap().len(), 2);
+
+            let (mut restarted, _) = listener.accept().await?;
+            message.clear();
+            BufReader::new(&mut restarted).read_line(&mut message).await?;
+            let request: wire::EngineRequest = serde_json::from_str(&message)?;
+            assert_eq!(request.fen, fen);
+            assert!(matches!(request.mode, wire::EngineMode::MoveAnalysisRoots));
+            for depth in [8, 10, 20] {
+                restarted.write_all(&frame(depth)?).await?;
+            }
+            drop(restarted);
+            for depth in [10, 20] {
+                let bytes = body.frame().await.unwrap()?.into_data().unwrap();
+                assert_eq!(serde_json::from_slice::<Value>(&bytes)?["depth"], depth);
+            }
+            assert!(body.frame().await.is_none());
+            Ok(())
+        }).await?
     }
 
     #[tokio::test]
