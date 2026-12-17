@@ -681,7 +681,7 @@ const visiblePreview = () => Response.json({
   staged: [{ position: "position", old: "Nc3", new: "Nf3", valid: true }],
 });
 
-test("mounted Coverage waits for automatic review of the displayed gap before requesting its threat", async t => {
+test("mounted Coverage requests its threat independently of pending and failed automatic review", async t => {
   const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0 })]]);
   const view = await coverageView(values);
   const { document, window, click } = view;
@@ -717,10 +717,14 @@ test("mounted Coverage waits for automatic review of the displayed gap before re
     await act(async () => pressBoardKey(window, board, "x"));
     assert.equal(document.querySelector("[data-threat-toggle]").getAttribute("aria-pressed"), "true");
     await waitForDebounce();
-    assert.deepEqual(threats, [], "the automatic gap review still owns this position's search");
+    assert.deepEqual(threats, [{ fen: gapPosition.fen }], "the pending gap review cannot block the explicit threat request");
+    assert.match(document.body.textContent, /Reviewing moves/);
+    assert.match(document.body.textContent, /Threat analysis is unavailable/);
     await act(async () => ordinary.resolve(review("unavailable")));
     await waitForDebounce();
-    assert.deepEqual(threats, [{ fen: gapPosition.fen }]);
+    assert.deepEqual(threats, [{ fen: gapPosition.fen }], "review failure does not restart the threat");
+    assert.match(document.body.textContent, /Move review is temporarily unavailable/);
+    assert.match(document.body.textContent, /Threat analysis is unavailable/);
   } finally {
     await view.unmount();
   }

@@ -44,7 +44,11 @@ execute and pass:
   sequence tests exercise the exact Chess positions, check, cap and partial
   failure. Mounted tests cover the shared board shortcut, Games replay,
   numbered arrows, evaluation differences, orientation, width, and cancelled
-  results.
+  results. Held and failed ordinary engine deliveries and Coverage gap reviews
+  cannot suppress or restart an explicit threat; Busy admission and Retry
+  remain authoritative for the threat itself. The mounted WorkspaceBoard,
+  Similar Moves, Games replay and Coverage cases exercise those independent
+  requests and relevant position changes.
 - Coverage forecast fixtures run with the locked chess-only Python tools project.
   Use `uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py`
   to run them directly. They check ownership of shared and variant gaps with

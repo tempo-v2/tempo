@@ -199,9 +199,15 @@ Study, Queue, Learning, saved content or profile database reads/writes. The comp
 existing optional addressed analysis cache reads/writes. No engine
 protocol or normal analysis mode changes. Stockfish admission failure does
 not gate other commands. The response is bounded to five legal moves and
-typed scores. Position changes cancel obsolete deliveries; turning threats off
-or hiding the board ends its outstanding read. Board orientation, manual
-drawings and other move arrows are independent of the threat search.
+typed scores. A visible, enabled threat uses only the displayed FEN and
+board scope. It starts independently of ordinary Stockfish analysis,
+gap review and other optional requests, even if those are pending or fail.
+Only server admission decides whether the engine is busy; a busy or
+unavailable threat offers an explicit retry. The browser coalesces seeks,
+keeps at most one threat delivery outstanding per board and cancels obsolete
+deliveries on position or scope changes, toggling off or hiding. Board
+orientation, manual drawings and other move arrows are independent of the
+threat search.
 
 ## Position evidence and comparison
 

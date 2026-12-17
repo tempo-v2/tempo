@@ -101,15 +101,18 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
 
     await key(section("line").querySelector('[aria-label="Line moves"]'));
     await settle();
-    assert.equal(requests.length, 0, "the ordinary engine delivery still owns this board's turn");
-    await render(first, "unavailable");
-    await settle();
     await frame();
-    assert.deepEqual(requests.map(entry => entry.fen), [first.fen()]);
+    assert.deepEqual(requests.map(entry => entry.fen), [first.fen()],
+      "the explicit threat starts while ordinary engine delivery remains pending");
     assert.equal(width("line"), 20);
     assert.match(section("line").querySelector('[role="status"]').textContent, /Black threat · Qh4#/);
     assert.equal(arrows("line", "#4f8a59").length, 1);
     assert.equal(threat("comparison"), undefined);
+    await render(first, "unavailable");
+    await settle();
+    assert.deepEqual(requests.map(entry => entry.fen), [first.fen()],
+      "failure of the ordinary engine neither clears nor restarts the threat");
+    assert.equal(width("line"), 20);
     const file = Number(threat("line").getAttribute("x1"));
     await key(board("line"), "f");
     await frame();
@@ -120,11 +123,11 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     assert.equal(requests.length, 1, "an ordinary retry during the same visit leaves the threat alone");
     assert.equal(width("line"), 20);
 
-    await render(second, "empty");
+    await render(second, "loading");
     await settle();
     assert.equal(requests.at(-1).fen, second.fen());
     assert.equal(threat("line"), undefined);
-    await render(third, "empty");
+    await render(third, "loading");
     await settle();
     assert.equal(requests.length, 2, "keep at most one delivery while an obsolete response is outstanding");
     assert.equal(requests.at(-1).signal.aborted, true);
@@ -134,7 +137,7 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     assert.deepEqual(requests.map(entry => entry.fen), [first.fen(), second.fen(), third.fen()]);
     assert.equal(width("line"), 14);
 
-    await render(second, "empty");
+    await render(second, "loading");
     await settle();
     assert.equal(requests.at(-1).fen, second.fen());
     await act(async () => completeSecond());

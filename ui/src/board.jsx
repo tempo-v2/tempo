@@ -269,12 +269,12 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
   </div>;
 }
 
-export function AnalysisBoard({ children, className, shortcutScope, threatScope, threatActive = true, stockfishPending, ...board }) {
+export function AnalysisBoard({ children, className, shortcutScope, threatScope, threatActive = true, ...board }) {
   const internalScope = useId();
   const scope = shortcutScope ?? internalScope;
   const threat = useThreatOverlay({
     fen: board.game.fen(), turn: board.game.turn(), scope: threatScope ?? board.identity,
-    active: threatActive, stockfishPending, shortcutScope: scope,
+    active: threatActive, shortcutScope: scope,
   });
   const shapes = threat.shapes.length ? [...(board.shapes ?? []), ...threat.shapes] : board.shapes;
   const content = <>
@@ -298,7 +298,7 @@ export function MoveSteps({ ply, end, seek, shortcutScope }) {
   </div>;
 }
 
-export function Replay({ route, color, ply, onPly, sounds, controlsTarget, renderPositionControls, children, threatScope, stockfishPending }) {
+export function Replay({ route, color, ply, onPly, sounds, controlsTarget, renderPositionControls, children, threatScope }) {
   const shortcutScope = useId();
   const forward = useRef(null);
   useLayoutEffect(() => sounds.cancel, [sounds]);
@@ -336,7 +336,7 @@ export function Replay({ route, color, ply, onPly, sounds, controlsTarget, rende
     {children}
     {renderPositionControls?.(game)}
   </>;
-  return <AnalysisBoard game={game} orientation={color} identity="replay" threatScope={threatScope} stockfishPending={stockfishPending}
+  return <AnalysisBoard game={game} orientation={color} identity="replay" threatScope={threatScope}
     flipIdentity={route} shortcutScope={shortcutScope} timeline={{ seek, ply, end: timeline.length }}>
     {controlsTarget ? createPortal(controls, controlsTarget) : controls}
   </AnalysisBoard>;

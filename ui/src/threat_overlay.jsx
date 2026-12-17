@@ -89,21 +89,17 @@ const messages = {
   in_check: "The side to move is in check.",
 };
 
-export function useThreatOverlay({ fen, turn, scope, active, stockfishPending, shortcutScope }) {
+export function useThreatOverlay({ fen, turn, scope, active, shortcutScope }) {
   const shown = useContext(ThreatVisibility) && active;
   const documentVisible = useSyncExternalStore(subscribeVisibility, visibleDocument);
   const [toggle, setToggle] = useState({ scope, enabled: false });
-  const [readyPosition, setReadyPosition] = useState(null);
   if (toggle.scope !== scope) setToggle({ scope, enabled: false });
 
   const enabled = shown && toggle.scope === scope && toggle.enabled;
   const key = JSON.stringify([scope, fen]);
   const visible = enabled && documentVisible;
-  // Keep readiness across ordinary engine retries for this visit.
-  const canRead = visible && (!stockfishPending || readyPosition === key);
-  const nextReadyPosition = canRead ? key : null;
-  if (readyPosition !== nextReadyPosition) setReadyPosition(nextReadyPosition);
-  const { value, retry } = useAnalysisSource(key, canRead, async signal =>
+  // Admission belongs to the server, not another view's analysis lifecycle.
+  const { value, retry } = useAnalysisSource(key, visible, async signal =>
     threatResult(await analysisRead("analysis/threat", { fen }, 5500, signal)));
 
   function flipToggle() {
@@ -114,7 +110,7 @@ export function useThreatOverlay({ fen, turn, scope, active, stockfishPending, s
   const ready = visible && value.kind === "ready";
   const side = opponent === "white" ? "White" : "Black";
   const status = ready ? `${side} threat · ${value.steps.map(step => step.san).join(" → ")}`
-    : messages[visible && !canRead ? "loading" : value.kind];
+    : messages[value.kind];
   const shapes = ready ? value.steps.map(step => ({
     orig: step.uci.slice(0, 2), dest: step.uci.slice(2, 4), brush: "red",
     modifiers: { lineWidth: threatWidth(step.before, step.after, opponent), hilite: "#f7c873" },
