@@ -119,7 +119,12 @@ pub enum Error {
     Incomplete,
 }
 
-pub type CacheFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+/// An optional cache lookup or write failed before yielding a definitive result.
+#[derive(Debug)]
+pub struct CacheUnavailable;
+
+pub type CacheFuture<'a, T> =
+    std::pin::Pin<Box<dyn Future<Output = Result<T, CacheUnavailable>> + Send + 'a>>;
 
 #[derive(Deserialize)]
 pub struct CachedAnalysis {
@@ -411,9 +416,13 @@ impl Stockfish {
                             biased;
                             () = &mut cancel => return Err(Error::Cancelled),
                             cached = tokio::time::timeout_at(until.into(), cache.get(key.clone(), until)) => {
-                                let outcome = if cached.is_ok() { Outcome::Ok } else { Outcome::Timeout };
+                                let outcome = match &cached {
+                                    Ok(Ok(_)) => Outcome::Ok,
+                                    Ok(Err(_)) => Outcome::Failed,
+                                    Err(_) => Outcome::Timeout,
+                                };
                                 timing(Operation::StockfishCacheLookupDelivery, outcome, start.elapsed());
-                                cached.ok().flatten().map(|entry| {
+                                cached.ok().and_then(Result::ok).flatten().map(|entry| {
                                     let age = entry.age();
                                     (entry.frame, CacheHit::Disk { age })
                                 })
@@ -451,7 +460,11 @@ impl Stockfish {
                         let start = Instant::now();
                         let until = deadline.min(start + Duration::from_millis(30));
                         let write = tokio::time::timeout_at(until.into(), cache.put(key, frame.clone(), until)).await;
-                        let outcome = if write.is_ok() { Outcome::Ok } else { Outcome::Timeout };
+                        let outcome = match write {
+                            Ok(Ok(())) => Outcome::Ok,
+                            Ok(Err(_)) => Outcome::Failed,
+                            Err(_) => Outcome::Timeout,
+                        };
                         timing(Operation::StockfishCacheWriteDelivery, outcome, start.elapsed());
                     }
                 }

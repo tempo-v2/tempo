@@ -10,7 +10,10 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tempo_stockfish_analysis::{Analysis, Coverage, Error, Options, Request, Stockfish};
+use tempo_stockfish_analysis::{
+    Analysis, CacheFuture, CacheUnavailable, CachedAnalysis, Coverage, Error, Options, Request,
+    Stockfish,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader},
     net::{UnixListener, UnixStream},
@@ -858,28 +861,26 @@ async fn accept_engine(
 struct ManagedCache(PathBuf);
 
 impl tempo_stockfish_analysis::AnalysisCache for ManagedCache {
-    fn get(
-        &self,
-        key: String,
-        until: std::time::Instant,
-    ) -> tempo_stockfish_analysis::CacheFuture<'_, Option<tempo_stockfish_analysis::CachedAnalysis>> {
+    fn get(&self, key: String, until: std::time::Instant) -> CacheFuture<'_, Option<CachedAnalysis>> {
         Box::pin(async move {
-            let expires = wire::cache_expires(until.saturating_duration_since(std::time::Instant::now())).ok()?;
-            let frame = wire::encode_frame(&Message::CacheGet { key, expires }).ok()?;
-            let value = request_frame(&self.0, &frame).await.ok()?;
-            serde_json::from_value(value).ok()
+            let expires = wire::cache_expires(until.saturating_duration_since(std::time::Instant::now()))
+                .map_err(|_| CacheUnavailable)?;
+            let frame = wire::encode_frame(&Message::CacheGet { key, expires })
+                .map_err(|_| CacheUnavailable)?;
+            let value = request_frame(&self.0, &frame).await.map_err(|_| CacheUnavailable)?;
+            serde_json::from_value(value).map_err(|_| CacheUnavailable)
         })
     }
 
-    fn put(&self, key: String, frame: Analysis, until: std::time::Instant) -> tempo_stockfish_analysis::CacheFuture<'_, ()> {
+    fn put(&self, key: String, frame: Analysis, until: std::time::Instant) -> CacheFuture<'_, ()> {
         Box::pin(async move {
-            if let (Ok(frame), Ok(expires)) = (
-                serde_json::to_value(frame),
-                wire::cache_expires(until.saturating_duration_since(std::time::Instant::now())),
-            ) && let Ok(bytes) = wire::encode_frame(&Message::CachePut { key, frame, expires })
-            {
-                let _ = request_frame(&self.0, &bytes).await;
-            }
+            let expires = wire::cache_expires(until.saturating_duration_since(std::time::Instant::now()))
+                .map_err(|_| CacheUnavailable)?;
+            let frame = serde_json::to_value(frame).map_err(|_| CacheUnavailable)?;
+            let bytes = wire::encode_frame(&Message::CachePut { key, frame, expires })
+                .map_err(|_| CacheUnavailable)?;
+            let reply = request_frame(&self.0, &bytes).await.map_err(|_| CacheUnavailable)?;
+            reply.is_null().then_some(()).ok_or(CacheUnavailable)
         })
     }
 }
@@ -1013,6 +1014,53 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn absent_cache_socket_reports_failure_and_delivers_fresh_evidence() -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use tempo_activity_wire::{Event, Operation, Outcome};
+
+        struct Scratch(PathBuf);
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let path = std::env::temp_dir().join(format!("tempo-absent-cache-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let scratch = Scratch(path);
+        let executable = scratch.0.join("stockfish");
+        fs::write(&executable, r#"#!/bin/sh
+printf 'id name Stockfish fixture\nuciok\n'
+while IFS= read -r line; do
+    case "$line" in
+        isready) printf 'readyok\n' ;;
+        'go depth 10') printf 'info depth 10 multipv 1 score cp 25 pv e2e4\nbestmove e2e4\n' ;;
+    esac
+done
+"#)?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        let (_registration, events) = tempo_activity_wire::register().context("Activity already registered")?;
+        let analysis = managed_engine(executable, &scratch.0.join("tempo.db"))
+            .analyze(Request {
+                fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".into(),
+                options: Options { depth: 10, coverage: Coverage::Top { count: 1 } },
+            })
+            .await?;
+        assert!(matches!(analysis, Analysis::Evaluated { depth: 10, ref lines, .. }
+            if lines.len() == 1 && lines[0].first_move == "e2e4"));
+        let cache_timings: Vec<_> = events.try_iter().filter_map(|event| match event {
+            Event::Timing(timing)
+                if matches!(timing.operation, Operation::StockfishCacheLookupDelivery | Operation::StockfishCacheWriteDelivery)
+                => Some((timing.operation, timing.outcome)),
+            _ => None,
+        }).collect();
+        assert!(cache_timings.contains(&(Operation::StockfishCacheLookupDelivery, Outcome::Failed)));
+        assert!(cache_timings.contains(&(Operation::StockfishCacheWriteDelivery, Outcome::Failed)));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn qualification_reuses_the_same_search_across_games() -> Result<()> {
