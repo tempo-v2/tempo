@@ -324,12 +324,16 @@ pub(super) async fn turn(
     else {
         if matches!(kind, Kind::Tactic) {
             quantum.tactic_add_build.take();
+        } else {
+            quantum.opening_add_build.take();
         }
         return Ok(false);
     };
     if request.day != today || request.expires <= now {
         if matches!(kind, Kind::Tactic) {
             quantum.tactic_add_build.take();
+        } else {
+            quantum.opening_add_build.take();
         }
         let outcome = if request.day != today {
             "expired"
@@ -337,9 +341,12 @@ pub(super) async fn turn(
             "unavailable"
         };
         tx.commit()?;
-        preparation.write_resumable(deadline, move |db| {
-            finish(db, &request.request, outcome, None)
-        }).await?;
+        let address = request.request.clone();
+        preparation.write_resumable(deadline, move |db| finish(db, &address, outcome, None)).await?;
+        if request.kind == "opening" {
+            let reason = if outcome == "expired" { "day_rollover" } else { "lease_elapsed" };
+            eprintln!("Opening Add More {}: {outcome} ({reason})", request.request);
+        }
         return Ok(true);
     }
     let Some(day) = day(&tx, &today)? else {
@@ -365,21 +372,24 @@ pub(super) async fn turn(
         super::tactics_paused(&tx)?
     };
     if day.intake_held || paused {
-        if !opening {
+        if opening {
+            quantum.opening_add_build.take();
+        } else {
             quantum.tactic_add_build.take();
         }
         tx.commit()?;
-        return preparation.write_resumable(deadline, move |db| {
+        let address = request.request.clone();
+        let settlement = preparation.write_resumable(deadline, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             let now = Utc::now().timestamp();
             if day_at(now)? != request.day || now >= request.expires {
-                return Ok(false);
+                return Ok(None);
             }
             let Some(held) = tx.query_row(
                 "SELECT intake_state<>'regular' FROM daily_day WHERE day=?1",
                 [&request.day], |row| row.get::<_, bool>(0),
             ).optional()? else {
-                return Ok(false);
+                return Ok(None);
             };
             let paused = !held && if opening {
                 !super::taking_new(&tx)?
@@ -387,13 +397,21 @@ pub(super) async fn turn(
                 super::tactics_paused(&tx)?
             };
             let Some(reply) = IntakeOutcome::blocked(held, paused) else {
-                return Ok(false);
+                return Ok(None);
             };
             let (outcome, added) = reply.receipt();
             finish(&tx, &request.request, outcome, added)?;
             tx.commit()?;
-            Ok(true)
-        }).await;
+            Ok(Some((outcome, held)))
+        }).await?;
+        if let Some((outcome, held)) = settlement {
+            if opening {
+                let reason = if held { "intake_hold" } else { "intake_paused" };
+                eprintln!("Opening Add More {address}: {outcome} ({reason})");
+            }
+            return Ok(true);
+        }
+        return Ok(false);
     }
 
     let old_limit = if opening {
@@ -456,51 +474,86 @@ pub(super) async fn turn(
     }
     let mut proposed = day.clone();
     proposed.opening_limit = ceiling;
-    let (mut draft, overlay) = {
-        let stopped = || preparation.stopped(deadline);
-        if request.opening_focus.is_some() {
-            let checkpoint = async || {
-                quantum.checkpoint().await;
-                stopped()
-            };
-            let input = capture_opening_rows(&tx, &proposed, &clock, &checkpoint).await?
-                .compile_resumable(&checkpoint, stopped).await?;
-            let draft = input
-                .draft_resumable(clock.openings, &[], input.source(&proposed), &[], checkpoint).await
-                .context(crate::daily_openings::OpeningProjectionExpired)?;
-            (draft, None)
-        } else {
-            let extension = priority::extended_draft(&tx, &proposed, &clock, stopped, quantum).await?;
-            (
-                extension.draft,
-                (clock.priority != 0).then_some((
-                    extension.prefix,
-                    extension.through,
-                    extension.basis,
-                    extension.revision,
-                    extension.retained_through,
-                    extension.updates,
-                )),
-            )
+    if request.opening_focus.is_none() {
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(
+            request.expires.saturating_sub(Utc::now().timestamp()).max(0) as u64,
+        ));
+        let basis = priority::AdditionBasis::capture(
+            &tx, &day, &clock, &request.request, request.expires, request.quantity, used,
+        )?;
+        let mut work = quantum.opening_add_build.borrow_mut();
+        #[cfg(test)]
+        if priority::discards_addition_progress() {
+            *work = None;
         }
-    };
-    let added = draft.selected.len().saturating_sub(baseline - used);
-    tx.commit()?;
-    let mut prepared_overlay = None;
-    let retained_overlay = overlay.as_ref().map(|(_, _, basis, revision, through, _)| (basis.clone(), *revision, *through));
-    if added != 0 {
-        stage_new_resumable(preparation, &day, &mut draft, deadline, true).await?;
-        if let Some((prefix, through, basis, _, _, updates)) = overlay {
-            prepared_overlay = Some((
-                priority::prepare_prefix(preparation, &day, draft.staged, &prefix, deadline, quantum).await?,
-                through,
-            ));
-            // Keep the completion evidence durable before any of these cards
-            // can be introduced, even when the next priority turn has not run.
-            if !priority::save_updates(preparation, &basis, &updates, deadline).await? {
+        if work.as_ref().is_none_or(|work| work.basis != basis) {
+            *work = Some(priority::Addition::new(&tx, &day, &clock, basis.clone())?);
+        }
+        let prepared = work.as_mut().unwrap().resume(
+            db, tx, preparation, &proposed, &clock, baseline - used, deadline, quantum,
+        ).await;
+        let prepared = match prepared {
+            Ok(Some(prepared)) => prepared,
+            Ok(None) => return Ok(true),
+            Err(error) => {
+                if priority::discard_addition(&error) {
+                    *work = None;
+                }
+                if priority::stale_addition(&error) {
+                    return Ok(true);
+                }
+                return Err(error);
+            }
+        };
+        let published = preparation.write_resumable(deadline, move |db| {
+            let tx = db.transaction_with_behavior(Immediate)?;
+            if !basis.current(&tx)? {
                 return Ok(false);
             }
-        }
+            let before = tx.total_changes();
+            let added = match &prepared {
+                priority::AdditionDraft::Zero => 0,
+                priority::AdditionDraft::Ready { draft, proof } => {
+                    if !publish_slots(&tx, &day, draft)? {
+                        return Ok(false);
+                    }
+                    let added = draft.selected.len() - (baseline - used);
+                    tx.execute(
+                        "UPDATE daily_day SET opening_extra=opening_extra+?2 WHERE day=?1",
+                        (&day.key, baseline - old_limit + added),
+                    )?;
+                    if let Some((inline, generation, through)) = proof {
+                        let basis = crate::opening_priority::Basis::current(&tx)?
+                            .context("Missing opening priority basis")?;
+                        crate::opening_priority::publish_prefix(&tx, &basis, inline, *generation, *through)?;
+                    }
+                    added
+                }
+            };
+            finish(&tx, &request.request, "added", Some(added))?;
+            ensure!(tx.total_changes() - before <= 128, "Opening addition publication exceeds write bound");
+            tx.commit()?;
+            Ok(true)
+        }).await?;
+        *work = None;
+        return Ok(published);
+    }
+
+    quantum.opening_add_build.take();
+    let stopped = || preparation.stopped(deadline);
+    let checkpoint = async || {
+        quantum.checkpoint().await;
+        stopped()
+    };
+    let input = capture_opening_rows(&tx, &proposed, &clock, &checkpoint).await?
+        .compile_resumable(&checkpoint, stopped).await?;
+    let mut draft = input
+        .draft_resumable(clock.openings, &[], input.source(&proposed), &[], checkpoint).await
+        .context(crate::daily_openings::OpeningProjectionExpired)?;
+    let added = draft.selected.len().saturating_sub(baseline - used);
+    tx.commit()?;
+    if added != 0 {
+        stage_new_resumable(preparation, &day, &mut draft, deadline, true).await?;
     }
 
     let checked = preparation.write_resumable(deadline, move |db| {
@@ -510,13 +563,6 @@ pub(super) async fn turn(
             return Ok(false);
         }
         if !draft_current(&tx, &day, &draft)? {
-            return Ok(false);
-        }
-        if let Some((basis, revision, through)) = &retained_overlay
-            && (crate::opening_priority::Basis::current(&tx)?.as_ref() != Some(basis)
-                || crate::opening_priority::published_revision(&tx, basis)? != *revision
-                || crate::opening_priority::compatible_frontier(&tx, basis)? != *through)
-        {
             return Ok(false);
         }
         if let Some(focus) = &request.opening_focus {
@@ -537,17 +583,6 @@ pub(super) async fn turn(
                 "UPDATE daily_day SET opening_extra=opening_extra+?2 WHERE day=?1",
                 (&day.key, change),
             )?;
-            if let Some(((inline, generation), through)) = &prepared_overlay {
-                let basis = crate::opening_priority::Basis::current(&tx)?
-                    .context("Missing opening priority basis")?;
-                crate::opening_priority::publish_prefix(
-                    &tx,
-                    &basis,
-                    inline,
-                    *generation,
-                    *through,
-                )?;
-            }
         }
         finish(&tx, &request.request, "added", Some(added))?;
         tx.commit()?;
