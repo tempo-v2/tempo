@@ -8,6 +8,7 @@ import { SimilarMoves } from "./similar_moves.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Study } from "./study.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
+import { GamePuzzleCollection } from "./game_puzzles.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
@@ -1041,7 +1042,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
           moves: { label: "Moves", render: line => <LinePreview route={line.route} /> },
           actions: { label: "Actions", render: line => <div className="repertoire-actions">
             {onStudyOpening && <button type="button" disabled={!canUseLibrary}
-              aria-label={"Study line " + line.name} onClick={() => studyLine(line)}>Study line</button>}
+              aria-label={"Study line " + line.name} className="study-link" onClick={() => studyLine(line)}>Study line</button>}
             <button type="button" disabled={lineEditBlocked}
             aria-label={"Edit line " + line.name} onClick={() => openEditor(line)}>Edit line</button></div> },
         }} />
@@ -1061,7 +1062,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
               onClick={() => browseRepertoire(entry)}>Browse moves</button>
             {onStudyOpening && <button type="button" disabled={!canUseLibrary}
               aria-label={"Study repertoire " + entry.example_line + " (" + entry.color + ")"}
-              onClick={() => studyRepertoire(entry)}>Study repertoire</button>}
+              className="study-link" onClick={() => studyRepertoire(entry)}>Study repertoire</button>}
             {(!rename || choiceKey(rename.entry) !== choiceKey(entry)) && <button type="button"
               disabled={renameBusy || renameBlocked || !canUseLibrary}
               aria-label={"Rename " + entry.example_line + " (" + entry.color + ")"}
@@ -1268,13 +1269,19 @@ const tacticBacklogs = [
   { source: "games", label: "From your games" },
 ];
 
-export function Tactics({ openGame, sounds, openCapture, captured, overlayOpen, libraryJump, onLibraryJump,
-  playbackDelayMs, showLichessAnalysis, onEditCard }) {
-  const [page, setPage] = useState("packs");
+export function Tactics({ openGame, sounds, captured, overlayOpen, libraryJump, onLibraryJump,
+  playbackDelayMs, onBacklogStudy, showLichessAnalysis, onEditCard, gamePuzzleJump, onGamePuzzleJump }) {
+  const [page, setPage] = useState(gamePuzzleJump ? "games" : "packs");
+  const [gameTab, setGameTab] = useState("puzzles");
   const libraryButton = useRef(null);
   const openingCapture = Boolean(libraryJump && captured?.id === libraryJump);
   const visiblePage = openingCapture ? "library" : page;
-  const backlog = tacticBacklogs.find(item => item.source === visiblePage);
+  const backlog = tacticBacklogs.find(item => item.source === visiblePage && (visiblePage !== "games" || gameTab === "study"));
+  useEffect(() => {
+    if (!backlog || !onBacklogStudy) return;
+    onBacklogStudy(backlog.source);
+    return () => onBacklogStudy(null);
+  }, [backlog, onBacklogStudy]);
   useLayoutEffect(() => {
     if (!openingCapture) return;
     setPage("library");
@@ -1283,22 +1290,29 @@ export function Tactics({ openGame, sounds, openCapture, captured, overlayOpen, 
   }, [openingCapture, onLibraryJump]);
   return <section aria-label="Tactics">
     <h1>Tactics</h1>
-    <div className="controls">
+    <nav className="section-nav" aria-label="Tactics">
       <button aria-pressed={visiblePage === "packs"} onClick={() => setPage("packs")}>Packs</button>
       {tacticBacklogs.map(({ source, label }) =>
         <button key={source} aria-pressed={visiblePage === source} onClick={() => setPage(source)}>{label}</button>)}
       <button ref={libraryButton} aria-pressed={visiblePage === "library"} onClick={() => setPage("library")}>Puzzle library</button>
-      <button className="primary" onClick={openCapture}>Capture</button>
-    </div>
+    </nav>
     {visiblePage === "packs" && <TacticPacks sounds={sounds} overlayOpen={overlayOpen} />}
-    {visiblePage === "library" && <TacticLibrary openGame={openGame} sounds={sounds} captured={captured} />}
+    {visiblePage === "library" && <TacticLibrary sounds={sounds} captured={captured} />}
+    {visiblePage === "games" && <>
+      <div className="controls view-switch" role="group" aria-label="Game tactics view">
+        <button aria-pressed={gameTab === "puzzles"} onClick={() => setGameTab("puzzles")}>Puzzles</button>
+        <button aria-pressed={gameTab === "study"} onClick={() => setGameTab("study")}>Scheduled Study</button>
+      </div>
+      {gameTab === "puzzles" && <GamePuzzleCollection sounds={sounds} openGame={openGame} overlayOpen={overlayOpen}
+        startAt={gamePuzzleJump} onJumpSettled={() => onGamePuzzleJump?.(null)} />}
+    </>}
     {backlog && <Study key={backlog.source} tacticBacklog={backlog} sounds={sounds} overlayOpen={overlayOpen}
       playbackDelayMs={playbackDelayMs} showLichessAnalysis={showLichessAnalysis}
       onOpenGame={openGame} onEditCard={onEditCard} />}
   </section>;
 }
 
-function TacticLibrary({ openGame, sounds, captured }) {
+function TacticLibrary({ sounds, captured }) {
   const list = useList("tactics");
   const [problem, setProblem] = useState(captured);
   const { desktop, ref: details } = useBoardDetails(problem?.id);
@@ -1315,7 +1329,7 @@ function TacticLibrary({ openGame, sounds, captured }) {
   }, [captured, load]);
 
   return <section aria-label="Puzzle library">
-    <div className="split">
+    <div className={problem ? "split" : "split list-only"}>
       <div>{problem && <>
         {!desktop && <h2>{problem.name}</h2>}
         <Replay sounds={sounds} route={problem.route} color={position(problem.route, 0).turn() === "w" ? "white" : "black"} ply={ply} onPly={setPly}
@@ -1324,7 +1338,6 @@ function TacticLibrary({ openGame, sounds, captured }) {
           {problem.source_url && <a href={problem.source_url} target="_blank" rel="noreferrer">
             {problem.source_url.startsWith("https://lichess.org/") ? "Open on Lichess" : "Open on Chess.com"}
           </a>}
-          {openGame && problem.source_game && <button onClick={() => openGame(problem.source_game, problem.source_ply)}>View source game</button>}
         </Replay>
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Puzzle details">

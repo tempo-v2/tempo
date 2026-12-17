@@ -767,11 +767,11 @@ impl SaveTactic {
     }
 }
 
-store_capability!(ApplicationContext, Query<(), Value>, queries::application_context, database);
+store_capability!(ApplicationContext, queries::ApplicationContextQuery, queries::application_context, database);
 
 impl ApplicationContext {
-    pub(super) async fn application_context(&self) -> ViewResult {
-        self.0.execute(()).await.map(json_view).map_err(ApiError)
+    pub(super) async fn application_context(&self) -> Result<queries::ApplicationContextReply, ApiError> {
+        self.0.read().await.map_err(ApiError)
     }
 }
 
@@ -846,6 +846,7 @@ impl SavePgnCapture {
             Ok(commands::Capture {
                 key,
                 puzzle,
+                placement: commands::CapturePlacement::Next,
                 permit: None,
             })
         })
@@ -988,6 +989,7 @@ impl SaveLichessCapture {
         let capture = commands::Capture {
             key,
             puzzle,
+            placement: commands::CapturePlacement::Backlog,
             permit: Some(permit),
         };
         command_json(self.save.execute_before(capture, deadline).await.map_err(ApiError)?)
@@ -1050,6 +1052,34 @@ store_capability!(PackStart, Command<lichess_play::Start, crate::study::FullLine
 
 impl PackStart {
     pub(super) async fn pack_start(&self, input: lichess_play::Start) -> ApiResult {
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
+    }
+}
+
+store_capability!(GamePuzzleCollection, Query<crate::game_puzzles::Browse, crate::game_puzzles::Page>, queries::game_puzzle_collection, database);
+impl GamePuzzleCollection {
+    pub(super) async fn read(&self, input: crate::game_puzzles::Browse) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(GamePuzzleStart, Command<crate::game_puzzles::Start, study::FullLineView>, commands::game_puzzle_start, writer);
+impl GamePuzzleStart {
+    pub(super) async fn start(&self, input: crate::game_puzzles::Start) -> ApiResult {
+        command_json(self.0.execute(input).await.map_err(ApiError)?)
+    }
+}
+
+store_capability!(GamePuzzleArchive, Query<queries::GamePuzzleArchiveQuery, queries::GamePuzzleArchiveStatus>, queries::game_puzzle_archive, database);
+impl GamePuzzleArchive {
+    pub(super) async fn read(&self, input: queries::GamePuzzleArchiveQuery) -> ViewResult {
+        self.0.execute(input).await.map(json_view).map_err(ApiError)
+    }
+}
+
+store_capability!(GamePuzzleArchiveControl, Command<job_store::PuzzleArchiveControl, job_store::PuzzleArchiveReceipt>, commands::game_puzzle_archive, writer);
+impl GamePuzzleArchiveControl {
+    pub(super) async fn control(&self, input: job_store::PuzzleArchiveControl) -> ApiResult {
         command_json(self.0.execute(input).await.map_err(ApiError)?)
     }
 }
@@ -1145,6 +1175,14 @@ impl MissedTactics {
     }
 }
 
+store_capability!(TacticScanStatus, Query<crate::game_pipeline::TacticStatusQuery, crate::game_pipeline::TacticStatus>, queries::tactic_scan_status, database);
+
+impl TacticScanStatus {
+    pub(super) async fn read(&self, query: crate::game_pipeline::TacticStatusQuery) -> ViewResult {
+        self.0.execute(query).await.map(json_view).map_err(ApiError)
+    }
+}
+
 store_capability!(BetterCaptures, Query<(String, games::better_captures::Query), games::better_captures::Review>, queries::better_captures, database);
 
 impl BetterCaptures {
@@ -1179,6 +1217,17 @@ impl ReadGameNote {
 store_capability!(ReadTacticFeedback,
     Query<(String, i64), Option<crate::game_tactic_feedback::View>>,
     db::interactive::tactic_feedback::query, database);
+
+store_capability!(ReadTacticDemonstration,
+    Query<(String, i64), Option<crate::game_tactic_feedback::Demonstration>>,
+    db::interactive::tactic_feedback::demonstration_query, database);
+
+impl ReadTacticDemonstration {
+    pub(super) async fn read(&self, dataset: String, play: i64) -> ViewResult {
+        let bytes = self.0.execute((dataset, play)).await.map_err(ApiError)?;
+        Ok(private_note_response(json_view(bytes)))
+    }
+}
 
 impl ReadTacticFeedback {
     pub(super) async fn read(&self, dataset: String, attempt: i64) -> ViewResult {
@@ -2080,7 +2129,11 @@ pub(super) async fn nightly_priority_gaps(
             nightly_gap_request(&db, day)
         }).await;
         if let Ok(Ok(Some((dataset, day)))) = ready {
-            if let Err(error) = crate::coverage::priority::run_nightly(path.clone(), writer.clone(), dataset, day).await {
+            let started = std::time::Instant::now();
+            let result = crate::coverage::priority::run_nightly(path.clone(), writer.clone(), dataset, day).await;
+            use tempo_activity_wire::{timing, Operation, Outcome};
+            timing(Operation::NightlyGaps, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+            if let Err(error) = result {
                 if !*stop.borrow() {
                     eprintln!("Nightly Priority Gaps unavailable: {error:#}");
                 }

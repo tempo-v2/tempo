@@ -1,5 +1,5 @@
 use super::{Analysis, Error, Line, MODE, Score, Search};
-use shakmaty::{Chess, Color, EnPassantMode, Position, fen::Fen, uci::UciMove};
+use shakmaty::{Chess, Color, Position, uci::UciMove};
 use std::{collections::HashSet, future::Future, path::Path, process::Stdio, time::Instant};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -11,12 +11,12 @@ const MAX_LINE_BYTES: usize = 8 * 1024;
 const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VARIATION_PLIES: usize = 256;
 
-pub(super) async fn analyze<const N: usize>(
+pub(super) async fn analyze(
     executable: &Path,
-    positions: [(Chess, Search); N],
+    positions: Vec<(Chess, Search)>,
     deadline: Instant,
     cancel: impl Future<Output = ()>,
-) -> Result<[Analysis; N], Error> {
+) -> Result<Vec<Analysis>, Error> {
     if Instant::now() >= deadline {
         return Err(Error::Timeout);
     }
@@ -27,6 +27,7 @@ pub(super) async fn analyze<const N: usize>(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| Error::EngineUnavailable)?;
+    let _observed_child = tempo_activity_wire::observe_child(tempo_activity_wire::Operation::Stockfish, child.id());
     let result = tokio::select! {
         biased;
         () = cancel => Err(Error::Cancelled),
@@ -40,10 +41,10 @@ pub(super) async fn analyze<const N: usize>(
     result
 }
 
-async fn exchange<const N: usize>(
+async fn exchange(
     child: &mut Child,
-    positions: [(Chess, Search); N],
-) -> Result<[Analysis; N], Error> {
+    positions: Vec<(Chess, Search)>,
+) -> Result<Vec<Analysis>, Error> {
     let mut input = child.stdin.take().ok_or(Error::Protocol)?;
     let mut output = Output {
         reader: BufReader::new(child.stdout.take().ok_or(Error::Protocol)?),
@@ -72,7 +73,7 @@ async fn exchange<const N: usize>(
         .write_all(b"setoption name Threads value 1\nsetoption name Hash value 16\n")
         .await
         .map_err(|_| Error::Protocol)?;
-    let mut results = Vec::with_capacity(N);
+    let mut results = Vec::with_capacity(positions.len());
     for (index, (board, search)) in positions.into_iter().enumerate() {
         if index != 0 {
             input
@@ -82,7 +83,7 @@ async fn exchange<const N: usize>(
         }
         results.push(search_position(&mut input, &mut output, &engine, board, search).await?);
     }
-    results.try_into().map_err(|_| Error::Protocol)
+    Ok(results)
 }
 
 async fn search_position(
@@ -98,8 +99,7 @@ async fn search_position(
         .await
         .map_err(|_| Error::Protocol)?;
     while output.next().await? != "readyok" {}
-    let fen = Fen::from_position(&board, EnPassantMode::Legal);
-    let command = format!("position fen {fen}\n{}", search.command());
+    let command = format!("{}{}", search.position_command, search.command());
     input
         .write_all(command.as_bytes())
         .await
@@ -292,7 +292,7 @@ fn parse_score(kind: Option<&str>, value: Option<&str>, turn: Color) -> Result<S
     }
 }
 
-fn parse_variation<'a>(
+pub(super) fn parse_variation<'a>(
     board: &Chess,
     fields: impl Iterator<Item = &'a str>,
 ) -> Result<(UciMove, Vec<String>), Error> {

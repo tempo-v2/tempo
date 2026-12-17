@@ -24,6 +24,7 @@ function jobLabel(job) {
     case "simple_tactics_new": return "Scan for tactics";
     case "mate_new": return "Scan for mates";
     case "mate_audit": return "Review existing game puzzles";
+    case "mate_review_recovery": return "Restore saved missed mates";
     case "mate_backfill": return "Scan archive for mates";
     case "publish": return "Publish tactics";
     default:
@@ -38,7 +39,8 @@ function jobResult(job) {
     case "publish": return `${job.found} puzzles published`;
     case "mate_audit":
     case "mate_backfill":
-    case "scan": return `${job.added} games scanned · ${job.found} new findings`;
+    case "scan": return `${job.added} games scanned`;
+    case "mate_review_recovery": return `${job.found} saved missed mates restored`;
     default: return job.provider === "archive" ? `${job.found} new findings` :
       `${job.added} added · ${job.existing} already present · ${job.rejected} rejected`;
   }
@@ -47,7 +49,7 @@ function jobResult(job) {
 const gameLabel = row => `${row.white} vs ${row.black}`;
 const dateKey = row => row.played_on?.replaceAll(".", "-") ?? "";
 
-export function Games({ jump, addOpening, settings, sounds, openBoard, onOpeningPatterns }) {
+export function Games({ jump, addOpening, settings, sounds, openBoard, onOpeningPatterns, onPracticeTactic }) {
   const [workspace, setWorkspace] = useState(null);
   const [game, setGame] = useState(null);
   const viewingAnalysis = Boolean(workspace && workspace.game === game);
@@ -401,11 +403,14 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   if (viewingAnalysis && visibleGame) return <AnalyzeLine
     line={workspace.line} startPly={workspace.ply} sounds={sounds} backLabel="Back to game"
     onBack={() => setWorkspace(null)} />;
-  return <section aria-label="Games"><h1>Games</h1>
-    <button onClick={onOpeningPatterns}>Opening Patterns</button>
+  return <section aria-label="Games">
+    <div className="page-heading">
+      <h1>Games</h1>
+      <button onClick={onOpeningPatterns}>Opening Patterns</button>
+    </div>
     {visibleGame && noteAddress?.game === game.id && noteAddress.dataset === game.dataset &&
       <PositionNote address={noteAddress} onClose={() => setNoteAddress(null)} />}
-    <div className={visibleGame ? "split" : "split games-archive-only"}>
+    <div className={visibleGame ? "split" : "split list-only"}>
       <div>{visibleGame && <>
         {!desktop && <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>}
         <Replay sounds={sounds} route={reviewRoute} color={game.learner_color} ply={ply} onPly={setPly}
@@ -436,13 +441,17 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
         {desktop && visibleGame && <h2>{game.white} vs {game.black}</h2>}
         {visibleGame && example && <section aria-label={example.motif ? "Review missed tactic" : "Review fork"} tabIndex={-1} ref={forkReviewPanel}>
           <h3>{example.motif ?? forkLabel(example.piece)}</h3>
-          <p>{tacticLine ?? (`Verified fork move · ${exampleSan}`)}</p>
+          <p>{tacticLine ?? (`Verified fork move · ${exampleSan}`)}{example.material_gain && ` · +${example.material_gain} material`}</p>
           <div className="controls">
             <button onClick={() => reviewPosition(example.ply)}>{example.motif ? "Before your move" : "Before the fork"}</button>
             <button aria-pressed={!variation && ply > example.ply}
               onClick={() => reviewPosition(example.ply + 1)}>Played continuation · {playedSan}</button>
             <button aria-pressed={Boolean(variation)} onClick={() =>
               showVariation(example.motif ? "tactic" : "fork", example.ply, example.movement, example.continuation)}>{example.motif ? "Show tactic" : "Correct fork"} · {exampleSan}</button>
+            {example.exercise && onPracticeTactic && <button onClick={() => onPracticeTactic({
+              ...example.exercise, dataset: game.dataset, game: game.id, ply: example.ply,
+              motif: example.motif, found: false,
+            })}>Practice tactic</button>}
           </div>
         </section>}
         {visibleGame && <div ref={setControlsTarget} />}
@@ -452,15 +461,32 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
         {visibleGame && !example && !variation && <GameFeedback key={game.id} game={game} ply={ply} onPly={reviewPosition}
           retained={repertoireChoice?.value} onSelect={confirmRepertoire} onAddLine={draftOpening} onAnalyze={analyzeMove} />}
         <h2>Game archive</h2>
+        <details className="game-import" ref={importDetails} onToggle={restoreUpload} onPointerDownCapture={preserveImportDisclosure}
+          onFocusCapture={preserveImportDisclosure} onClickCapture={preserveImportDisclosure}>
+          <summary>Import games</summary>
+          {openBoard && <p><button type="button" onClick={openBoard}>Review a game before importing</button></p>}
+          {["chesscom", "lichess"].map((provider) => <div key={provider} className="provider">
+            <strong>{labels[provider]}</strong>
+            <button disabled={jobPending} onClick={() => job("games/jobs", { provider, operation: "all" })}>Import all games</button>
+            <button disabled={jobPending} onClick={() => job("games/jobs", { provider, operation: "new" })}>Import new games</button>
+          </div>)}
+          <button onClick={settings}>Set provider usernames</button>
+          <form onSubmit={submitUpload}>
+            <label>PGN player name<input required readOnly={busy || !!pendingUpload} value={username} onInput={(e) => setUsername(e.target.value)} /></label>
+            <label>Games PGN<textarea required readOnly={busy || !!pendingUpload} value={pgn} onInput={(e) => setPgn(e.target.value)} /></label>
+            <label>Upload games PGN<input type="file" disabled={busy || !!pendingUpload} accept=".pgn,text/plain" onChange={chooseUploadFile} /></label>
+            <button className="primary" disabled={busy}>{pendingUpload ? "Retry PGN import" : "Import PGN"}</button>
+          </form>
+        </details>
         {replayFailure && <p className="error" role="alert">{replayFailure.message}{" "}
           <button onClick={() => openReplay(replayFailure.selection)}>Retry replay</button></p>}
-        <div className="controls" aria-label="Archive motif">
+        <div className="controls view-switch" role="group" aria-label="Archive motif">
           <button aria-pressed={mode === "games"} onClick={() => chooseArchive("games")}>All games</button>
           <button aria-pressed={mode === "forks"} onClick={() => chooseArchive("forks")}>Forks</button>
           <button aria-pressed={mode === "missed"} onClick={() => chooseArchive("missed")}>Missed tactics</button>
           <button disabled={jobPending} onClick={() => job("games/jobs", { provider: "archive", operation: "scan" })}>Scan archive</button>
         </div>
-        {scan && <p role="status">{scan.status === "done" ? `Archive scan complete · ${scan.added} games scanned`
+        {scan && mode !== "missed" && <p role="status">{scan.status === "done" ? `Archive scan complete · ${scan.added} games scanned`
           : scan.status === "failed" ? "Archive scan failed. See Recent jobs."
           : "Scanning archive…"}</p>}
         {mode === "forks" && dataset && <ForkReview key={dataset} dataset={dataset}
@@ -496,23 +522,6 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
             }} />}
           <More list={list} />
         </>}
-        <details ref={importDetails} onToggle={restoreUpload} onPointerDownCapture={preserveImportDisclosure}
-          onFocusCapture={preserveImportDisclosure} onClickCapture={preserveImportDisclosure}>
-          <summary>Import games</summary>
-          {openBoard && <p><button type="button" onClick={openBoard}>Review a game before importing</button></p>}
-          {["chesscom", "lichess"].map((provider) => <div key={provider} className="provider">
-            <strong>{labels[provider]}</strong>
-            <button disabled={jobPending} onClick={() => job("games/jobs", { provider, operation: "all" })}>Import all games</button>
-            <button disabled={jobPending} onClick={() => job("games/jobs", { provider, operation: "new" })}>Import new games</button>
-          </div>)}
-          <button onClick={settings}>Set provider usernames</button>
-          <form onSubmit={submitUpload}>
-            <label>PGN player name<input required readOnly={busy || !!pendingUpload} value={username} onInput={(e) => setUsername(e.target.value)} /></label>
-            <label>Games PGN<textarea required readOnly={busy || !!pendingUpload} value={pgn} onInput={(e) => setPgn(e.target.value)} /></label>
-            <label>Upload games PGN<input type="file" disabled={busy || !!pendingUpload} accept=".pgn,text/plain" onChange={chooseUploadFile} /></label>
-            <button className="primary" disabled={busy}>{pendingUpload ? "Retry PGN import" : "Import PGN"}</button>
-          </form>
-        </details>
         {error && <p className="error" role="alert">{error}</p>}
         {jobCommandError && <p className="error" role="alert">{jobCommandError}</p>}
         {jobsError && <p className="error" role="alert">{jobsError}</p>}

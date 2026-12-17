@@ -134,11 +134,6 @@ pub(super) fn retry(tx: &Transaction<'_>, id: i64, error: Failure, now: i64) -> 
     Ok(())
 }
 
-pub(super) fn reports_mate(db: &Connection, candidate: &Candidate) -> Result<bool> {
-    reports_mate_at(db, &candidate.work.game, candidate.work.ply, &candidate.position,
-                    &candidate.played, &candidate.work.fen)
-}
-
 pub(super) fn reports_mate_at(
     db: &Connection, game: &str, ply: usize, position: &str, played: &str, fen: &str,
 ) -> Result<bool> {

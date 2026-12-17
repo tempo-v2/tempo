@@ -38,6 +38,24 @@ fn read(
     )
 }
 
+pub(crate) fn demonstration_query(
+    database: PathBuf,
+) -> Query<(String, i64), Option<crate::game_tactic_feedback::Demonstration>> {
+    Query { database, slot: Reader::TacticDemonstration, read: demonstration }
+}
+
+fn demonstration(
+    db: &mut Connection,
+    (dataset, play): (String, i64),
+) -> Result<Option<crate::game_tactic_feedback::Demonstration>> {
+    let tx = db.transaction()?;
+    ensure!(db::dataset(&tx)? == dataset, Conflict::Dataset);
+    let Some((puzzle, version, root)) = crate::full_line_store::settled_feedback_address(&tx, play)? else {
+        return Ok(None);
+    };
+    game_tactic_feedback::read_demonstration(&tx, &puzzle, &version, &root)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,7 +74,7 @@ mod tests {
     fn accepted_misses_disclose_only_saved_scores() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("db");
-        let mut db = Database::init(&path)?;
+        let mut db = Database::predecessor(&path, 97)?;
         let fen = "4k3/8/8/n2n4/8/8/8/R2RK3 w - - 0 1";
         let played = "e1e2";
         let best = "a1a5";

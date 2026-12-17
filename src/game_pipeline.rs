@@ -1,4 +1,5 @@
 use std::time::Instant;
+use tempo_activity_wire::QueueAdmissions;
 // Application orchestration. Games archives, the scanner compares, and Tactics publishes.
 use crate::{
     capture_publication::{self, ForkFinding},
@@ -54,17 +55,19 @@ fn archive_game(
         }
     };
     games::record_import(&tx, &game_id, game, source)?;
-    job_store::record_archive_result(&tx, job, &game_id, added)?;
+    let admissions = job_store::record_archive_result(&tx, job, &game_id, added)?;
     checkpoint(&tx, false)?;
     tx.commit()?;
+    admissions.emit();
     Ok(())
 }
 
 #[cfg(test)]
 pub fn start_scan(db: &mut Connection, job: i64, cursor: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    job_store::start_archive_scan(&tx, job, cursor)?;
+    let admissions = job_store::start_archive_scan(&tx, job, cursor)?;
     tx.commit()?;
+    admissions.emit();
     Ok(())
 }
 
@@ -89,7 +92,6 @@ fn collect_tactics(
     deadline: Instant,
 ) -> Result<Vec<u8>> {
     ensure!(Instant::now() < deadline, "Games turn timed out.");
-    let (mainline, learner) = games::book_game(db, game)?;
     // The v1 mate format can settle a retained material audit. The
     // application supplies only the addressed audit facts to its intake.
     let audit = if detector == Detector::Mate {
@@ -97,6 +99,22 @@ fn collect_tactics(
     } else {
         Default::default()
     };
+    collect_proofs(db, game, scan, audit, deadline)
+}
+
+pub(crate) fn prepare_collection_tactics(
+    db: &Connection, game: &str, detector: Detector, version: i64, deadline: Instant,
+) -> Result<Vec<u8>> {
+    ensure!(matches!(detector, Detector::Mate | Detector::Simple), "Unsupported collection detector");
+    collect_proofs(db, game, scanner::tactic_program(detector, version)?, Default::default(), deadline)
+}
+
+fn collect_proofs(
+    db: &Connection, game: &str, scan: TacticProgram,
+    audit: std::collections::BTreeMap<usize, bool>, deadline: Instant,
+) -> Result<Vec<u8>> {
+    ensure!(Instant::now() < deadline, "Games turn timed out.");
+    let (mainline, learner) = games::book_game(db, game)?;
     let decisions = scanner::decisions(&mainline, learner)?;
     let mut bytes = Vec::new();
     scan(&decisions, deadline, &mut |mut finding| {
@@ -124,6 +142,44 @@ fn collect_tactics(
         Ok(())
     })?;
     Ok(bytes)
+}
+
+/// Finite recovery of a Games display projection from an already accepted mate.
+pub(super) struct MateReviewRecovery {
+    before: Option<String>,
+    findings: Vec<(String, scanner::MateFinding)>,
+}
+
+pub(super) fn prepare_mate_review_recovery(
+    db: &Connection,
+    job: i64,
+    deadline: Instant,
+) -> Result<MateReviewRecovery> {
+    let (before, through) = job_store::mate_recovery_window(db, job)?;
+    let after = before.as_deref().map(serde_json::from_str).transpose()?.unwrap_or_default();
+    let through = serde_json::from_str(&through)?;
+    let mut findings = Vec::new();
+    for (game, ply, position, distance) in game_mates::retained_misses(db, &after, &through)? {
+        let (mainline, learner) = games::book_game(db, &game)?;
+        let finding = scanner::reprove_retained_mate(&mainline, learner, ply, &position, distance, deadline)?;
+        findings.push((game, finding));
+    }
+    Ok(MateReviewRecovery { before, findings })
+}
+
+impl MateReviewRecovery {
+    pub(super) fn apply(self, tx: &rusqlite::Transaction<'_>, job: i64) -> Result<()> {
+        job_store::check_mate_recovery(tx, job, self.before.as_deref())?;
+        let Some((game, finding)) = self.findings.last() else {
+            return job_store::complete_in(tx, job, "archive", "", None);
+        };
+        let mut restored = 0;
+        for (game, finding) in &self.findings {
+            restored += game_mates::publish_missed_review(tx, game, finding)?;
+        }
+        let next = serde_json::to_string(&(game, finding.ply))?;
+        job_store::advance_mate_recovery(tx, job, &next, restored)
+    }
 }
 
 pub fn seal_detector(db: &mut Connection, job: i64, game: &str, file: &str) -> Result<()> {
@@ -174,17 +230,55 @@ impl DetectorBatch {
 #[cfg(test)]
 use job_store::{mark_scanned as complete, stage};
 
+pub(crate) type MaterialAudits =
+    std::collections::BTreeMap<usize, crate::capture_publication::MaterialAuditSafety>;
+
+pub(crate) fn prepare_material_audits(
+    snapshot: &rusqlite::Transaction<'_>,
+    batch: &DetectorBatch,
+    deadline: Instant,
+) -> Result<MaterialAudits> {
+    ensure!(batch.findings.len() <= max_findings_per_apply(batch.detector), "scan batch exceeds row budget");
+    let mut audits = MaterialAudits::new();
+    if batch.detector != Detector::Mate || batch.findings.is_empty() {
+        return Ok(audits);
+    }
+    for finding in &batch.findings {
+        if let Observation::NoShortMate { ply, .. } = finding
+            && let Some(safety) = crate::capture_publication::prepare_material_audit_safety(
+                snapshot, &batch.game, *ply, deadline,
+            )?
+        {
+            audits.insert(*ply, safety);
+        }
+    }
+    Ok(audits)
+}
+
+#[cfg(test)]
 pub fn apply_detector(db: &mut Connection, batch: &DetectorBatch) -> Result<()> {
+    let snapshot = db.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+    let audits = prepare_material_audits(&snapshot, batch, Instant::now() + std::time::Duration::from_secs(5))?;
+    snapshot.commit()?;
+    apply_prepared_detector(db, batch, &audits).map(|admissions| admissions.emit())
+}
+
+pub(crate) fn apply_prepared_detector(
+    db: &mut Connection,
+    batch: &DetectorBatch,
+    audits: &MaterialAudits,
+) -> Result<QueueAdmissions> {
     let tx = db.transaction_with_behavior(Immediate)?;
-    apply_detector_in(&tx, batch)?;
+    let admissions = apply_detector_in(&tx, batch, audits)?;
     tx.commit()?;
-    Ok(())
+    Ok(admissions)
 }
 
 pub(crate) fn apply_detector_in(
     tx: &rusqlite::Transaction<'_>,
     batch: &DetectorBatch,
-) -> Result<()> {
+    audits: &MaterialAudits,
+) -> Result<QueueAdmissions> {
     ensure!(
         batch.findings.len() <= max_findings_per_apply(batch.detector),
         "scan batch exceeds row budget"
@@ -196,7 +290,15 @@ pub(crate) fn apply_detector_in(
     let before = tx.total_changes();
     let checkpoint = batch.checkpoint();
     job_store::advance_detector_window(tx, &checkpoint)?;
+    let collection_scope = job_store::collection_scan_scope(tx, batch.job)?;
+    let collection_only = collection_scope.is_some();
+    let day = if collection_only && batch.detector == scanner::Detector::Mate && !batch.findings.is_empty() {
+        games::archived_source_day(tx, &batch.game)?
+    } else {
+        None
+    };
     let mut found = 0;
+    let mut admissions = QueueAdmissions::default();
     for observation in &batch.findings {
         ensure!(
             batch.detector.accepts(batch.version, observation),
@@ -204,7 +306,14 @@ pub(crate) fn apply_detector_in(
         );
         match observation {
             Observation::Mate(finding) => {
-                found += game_mates::publish(tx, &batch.game, finding)?;
+                if crate::db::Database::version(tx)? >= crate::db::GAME_MATERIAL_VERDICT_SCHEMA {
+                    found += game_mates::publish_shared(tx, &batch.game, finding)?;
+                } else if collection_only {
+                    crate::game_puzzles::publish_mate(tx, &batch.game, day, finding)?;
+                    continue;
+                } else {
+                    found += game_mates::publish(tx, &batch.game, finding)?;
+                }
                 crate::capture_publication::settle_fork_mate_prerequisite(
                     tx,
                     &batch.game,
@@ -212,8 +321,9 @@ pub(crate) fn apply_detector_in(
                     false,
                 )?;
             }
+            Observation::NoShortMate { .. } if collection_only => {}
             Observation::NoShortMate { ply, capture } => {
-                crate::capture_publication::finish_material_audit(
+                admissions.findings += capture_publication::finish_material_audit(
                     tx,
                     &batch.game,
                     *ply,
@@ -222,6 +332,7 @@ pub(crate) fn apply_detector_in(
                         version: scanner::CAPTURE_V1,
                         finding,
                     }),
+                    audits.get(ply),
                 )?;
             }
             Observation::Repertoire {
@@ -252,7 +363,7 @@ pub(crate) fn apply_detector_in(
                 played,
                 roots,
             } => {
-                found += capture_publication::record_fork(
+                let inserted = capture_publication::record_fork(
                     tx,
                     ForkFinding {
                         game: &batch.game,
@@ -264,18 +375,37 @@ pub(crate) fn apply_detector_in(
                         roots,
                     },
                 )?;
+                found += inserted;
+                admissions.findings += inserted as u64;
             }
             Observation::Capture(capture) => {
-                found += games::record_capture(tx, &batch.game, batch.version, capture)?;
+                let inserted = games::record_capture(tx, &batch.game, batch.version, capture)?;
+                found += inserted;
+                admissions.findings += inserted as u64;
             }
             Observation::Simple(finding) => {
-                found += capture_publication::simplest::record(tx, batch.version, &batch.game, finding, checkpoint.archive)?;
+                if let Some(archive) = collection_scope
+                    && batch.version != scanner::SHARED_MATERIAL_VERSION
+                {
+                    let accepted_mate = game_mates::has_accepted_mate(tx, &batch.game, finding.ply)?;
+                    let intake = capture_publication::simplest::record_collection(
+                        tx, batch.version, &batch.game, finding, archive, accepted_mate,
+                    )?;
+                    found += intake.changed;
+                    admissions.searches += intake.searches;
+                } else {
+                    let inserted = capture_publication::simplest::record(tx, batch.version, &batch.game, finding, collection_scope.unwrap_or(checkpoint.archive))?;
+                    found += inserted;
+                    admissions.searches += inserted as u64 * finding.legal.len() as u64;
+                }
             }
             Observation::Material(finding) => {
                 let detector = batch.detector.tactic().expect("validated material detector");
-                found += capture_publication::record_line(
+                let inserted = capture_publication::record_line(
                     tx, detector.key, batch.version, &batch.game, finding,
                 )?;
+                found += inserted;
+                admissions.findings += inserted as u64;
             }
         }
     }
@@ -284,7 +414,7 @@ pub(crate) fn apply_detector_in(
         tx.total_changes() - before <= MAX_APPLY_ROWS,
         "scan apply exceeds row budget"
     );
-    Ok(())
+    Ok(admissions)
 }
 
 /// One addressed feeder step. It shares the explicit comparison's durable
@@ -349,6 +479,19 @@ pub(crate) fn feed_feedback_in(
     }
     job_store::yield_turn(tx, job, None, 0)?;
     Ok(())
+}
+
+/// Resolve the Runner's archive permission at composition, preserving recent
+/// collection and ordinary work when optional archive control is unavailable.
+pub(crate) fn collection_admission(
+    db: &rusqlite::Connection,
+) -> crate::capture_publication::CollectionAdmission {
+    use crate::capture_publication::CollectionAdmission;
+    if crate::job_store::puzzle_archive_paused(db).unwrap_or(true) {
+        CollectionAdmission::RecentOnly
+    } else {
+        CollectionAdmission::RecentAndArchive
+    }
 }
 
 #[cfg(test)]
@@ -758,8 +901,9 @@ pub(crate) mod tests {
 
     pub(crate) fn run_mate_scan(db: &mut Connection, game: &str, scan: i64) -> Result<()> {
         let deadline = crate::capture_publication::test_support::test_deadline();
-        let bytes = prepare_tactics(db, game, Detector::Mate, scanner::MATE_VERSION, deadline)?;
-        run_fixture_scan(db, game, scan, Detector::Mate, &bytes)
+        let (version, _) = job_store::detector_checkpoint(db, scan)?;
+        let bytes = prepare_tactics(db, game, Detector::Mate, version, deadline)?;
+        run_fixture_scan(db, game, scan, Detector::Mate, version, &bytes)
     }
 
     pub(crate) fn run_capture_scan(db: &mut Connection, game: &str) -> Result<()> {
@@ -775,7 +919,7 @@ pub(crate) mod tests {
             [],
         )?;
         let scan = db.last_insert_rowid();
-        run_fixture_scan(db, game, scan, Detector::Capture, &bytes)?;
+        run_fixture_scan(db, game, scan, Detector::Capture, scanner::CAPTURE_V1, &bytes)?;
         db.execute("UPDATE jobs SET status='done' WHERE id=?1", [scan])?;
         Ok(())
     }
@@ -785,6 +929,7 @@ pub(crate) mod tests {
         game: &str,
         scan: i64,
         detector: Detector,
+        version: i64,
         bytes: &[u8],
     ) -> Result<()> {
         let findings = serde_json::Deserializer::from_slice(bytes)
@@ -802,7 +947,7 @@ pub(crate) mod tests {
             &DetectorBatch {
                 job: scan,
                 game: game.to_owned(),
-                version: 1,
+                version,
                 detector,
                 file,
                 before: 0,
@@ -1106,7 +1251,7 @@ pub(crate) mod tests {
         };
         let output = collect_tactics(&db, address, detector, alternate, deadline())?;
         let job = stage(&db, 1, job_store::scan_operation(detector, false))?;
-        run_fixture_scan(&mut db, address, job, detector, &output)?;
+        run_fixture_scan(&mut db, address, job, detector, detector.current_version(), &output)?;
         let work = capture_publication::next(&db, 0)?.expect("saved detector finding");
         assert_eq!(work.game, *address);
         assert_eq!(work.fen, FEN);
@@ -1142,9 +1287,11 @@ pub(crate) mod tests {
             .into_iter::<Observation>()
             .collect::<std::result::Result<_, _>>()?;
         batch.version = version;
-        apply_detector(&mut db, &batch)?;
+        let admissions = apply_prepared_detector(&mut db, &batch, &MaterialAudits::new())?;
+        assert_eq!(admissions.findings, 1);
+        assert_eq!(admissions.searches, 0);
         let after = db.total_changes();
-        assert!(apply_detector(&mut db, &batch).is_err());
+        assert!(apply_prepared_detector(&mut db, &batch, &MaterialAudits::new()).is_err());
         assert_eq!(db.total_changes(), after);
         assert_eq!(db.query_row("SELECT detector_version FROM fork_findings", [], |row| row.get::<_, i64>(0))?, version);
         Ok(())
@@ -1664,4 +1811,29 @@ pub(crate) mod tests {
         )?);
         Ok(())
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TacticStatusQuery {
+    dataset: String,
+}
+
+#[derive(serde::Serialize)]
+pub(crate) struct TacticStatus {
+    dataset: String,
+    #[serde(flatten)]
+    progress: job_store::TacticScanProgress,
+    qualification_pending: bool,
+}
+
+pub(crate) fn tactic_scan_status(db: &mut Connection, query: TacticStatusQuery) -> Result<TacticStatus> {
+    let snapshot = db.transaction()?;
+    let dataset = crate::db::dataset(&snapshot)?;
+    ensure!(dataset == query.dataset, games::DatasetChanged);
+    Ok(TacticStatus {
+        dataset,
+        progress: job_store::tactic_scan_progress(&snapshot)?,
+        qualification_pending: capture_publication::simplest::review_pending(&snapshot)?,
+    })
 }

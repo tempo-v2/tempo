@@ -2,7 +2,7 @@
 use crate::{
     chess, daily_store, db, full_line, full_line_store,
     learning::{self, Rating},
-    opening_line, queue_store,
+    opening_line, opening_retry, queue_store,
     study::{
         AcceptedView, AnswerAction, AnswerIntentV1, AnswerState, Conflict, Next, NextState,
         RepeatDisposition, Review,
@@ -11,13 +11,20 @@ use crate::{
 };
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{Connection, TransactionBehavior::Immediate};
+use rusqlite::{Connection, Transaction, TransactionBehavior::Immediate};
 
 pub use crate::daily_store::Preparing;
 
 pub fn counts(db: &mut Connection) -> Result<Option<serde_json::Value>> {
     let snapshot = db.transaction()?;
     queue_store::counts(&snapshot, Utc::now().timestamp())
+}
+
+fn completed_card(db: &Connection, card: &str) -> Result<()> {
+    if opening_retry::completed(db, card)? {
+        queue_store::invalidate_opening_retry_order(db)?;
+    }
+    Ok(())
 }
 
 pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView> {
@@ -34,6 +41,7 @@ pub fn answer(db: &mut Connection, input: AnswerIntentV1) -> Result<AcceptedView
     let now = Utc::now().timestamp();
     let (repeat, _) = record_rating(&tx, &issued.card, input.attempt, None, rating, now, None)?;
     finish_attempt(&tx, input.attempt, now)?;
+    completed_card(&tx, &issued.card)?;
     let accepted = study_store::accept_answer(&tx, &input, issued, rating, repeat)?;
     tx.commit()?;
     Ok(accepted)
@@ -50,6 +58,15 @@ pub fn move_full_line(
     db: &mut Connection,
     input: full_line::Move,
     surface: FullLineSurface,
+) -> Result<full_line::MoveReply> {
+    move_full_line_at(db, input, surface, Utc::now().timestamp())
+}
+
+pub(crate) fn move_full_line_at(
+    db: &mut Connection,
+    input: full_line::Move,
+    surface: FullLineSurface,
+    now: i64,
 ) -> Result<full_line::MoveReply> {
     let tx = db.transaction_with_behavior(Immediate)?;
     full_line_store::check_dataset(&tx, &input.dataset)?;
@@ -87,14 +104,20 @@ pub fn move_full_line(
         issued.ply,
         &action,
     )?;
-    let mut reviewed = None;
     let result = if let Some(rating) = step.rating {
         let mut outcome = crate::study::FullLineOutcome {
             rating,
             repeat: RepeatDisposition::None,
             due_day: None,
+            game_study: None,
         };
-        if issued.mode != "practice" {
+        if issued.mode == "practice" {
+            if matches!(surface, FullLineSurface::Tactics { .. })
+                && full_line_store::game_study_intent(&tx, input.play)?
+            {
+                settle_game_puzzle(&tx, input.play, &issued, rating, now, &mut outcome)?;
+            }
+        } else {
             let first = issued.mode == "first";
             let (card, attempt) = if first {
                 let FullLineSurface::Tactics { first_card } = surface else {
@@ -105,26 +128,78 @@ pub fn move_full_line(
                 let attempt = issued.review.ok_or(Conflict::Attempt)?;
                 (full_line_store::reviewed_card(&tx, attempt)?, attempt)
             };
-            let now = Utc::now().timestamp();
             let first_due = if first && matches!(rating, Rating::Good) {
                 Some(learning::first_pack_due(now, learning::draw_pack_days())?)
             } else {
                 None
             };
-            (outcome.repeat, outcome.due_day) =
-                record_rating(&tx, &card, attempt, None, rating, now, first_due)?;
-            if matches!(surface, FullLineSurface::Study) {
+            let study = matches!(surface, FullLineSurface::Study);
+            // Complete the issued board and its receipt even when a card has
+            // since been withdrawn or rebound to a different publication.
+            if !study || (crate::catalog::study_available(&tx, &card)?
+                && full_line_store::card_binding_matches(&tx, &card, &issued.puzzle, &issued.version)?)
+            {
+                (outcome.repeat, outcome.due_day) =
+                    record_rating(&tx, &card, attempt, None, rating, now, first_due)?;
+            }
+            if study {
+                completed_card(&tx, &card)?;
                 finish_attempt(&tx, attempt, now)?;
             }
-            reviewed = Some(attempt);
         }
         Some(outcome)
     } else {
         None
     };
-    let view = full_line_store::commit_move(&tx, &input, &encoded, step, result, reviewed)?;
+    let view = full_line_store::commit_move(&tx, &input, &encoded, step, result)?;
     tx.commit()?;
     Ok(full_line::MoveReply { view, before_fen })
+}
+
+fn settle_game_puzzle(
+    tx: &Transaction<'_>,
+    play: i64,
+    issued: &full_line_store::Play,
+    rating: Rating,
+    now: i64,
+    outcome: &mut crate::study::FullLineOutcome,
+) -> Result<()> {
+    use crate::study::GamePuzzleStudyEffect;
+    // Catalog resolves the exact target before Queue can check its hold.
+    tx.execute_batch("SAVEPOINT game_puzzle_enrollment")?;
+    let card = match crate::game_puzzles::enroll_issued(tx, &issued.puzzle, &issued.version)? {
+        Some(card) if !queue_store::permanently_held(tx, &card)? => card,
+        _ => {
+            tx.execute_batch("ROLLBACK TO game_puzzle_enrollment; RELEASE game_puzzle_enrollment")?;
+            outcome.game_study = Some(GamePuzzleStudyEffect::Unavailable);
+            return Ok(());
+        }
+    };
+    tx.execute_batch("RELEASE game_puzzle_enrollment")?;
+    let day = learning::day_at(now)?;
+    let first_grade = crate::game_puzzles::record_tactics_grade(tx, &card, &day, play)?;
+    let missed = matches!(rating, Rating::Again);
+    if !first_grade && !missed {
+        outcome.game_study = Some(GamePuzzleStudyEffect::AlreadyCounted);
+        return Ok(());
+    }
+
+    if first_grade {
+        let (_, due_at) = save_rating(tx, &card, rating, now, None)?;
+        queue_store::cancel_capture_introduction(tx, &card)?;
+        outcome.due_day = Some(learning::day_at(due_at)?);
+    }
+    outcome.game_study = Some(if missed {
+        let miss = queue_store::GamePuzzleMiss::for_play(play)?;
+        if queue_store::admit_game_puzzle_miss(tx, &card, miss, now)? {
+            GamePuzzleStudyEffect::ReviewQueued
+        } else {
+            GamePuzzleStudyEffect::Unavailable
+        }
+    } else {
+        GamePuzzleStudyEffect::Scheduled
+    });
+    Ok(())
 }
 
 /// The application coordinates Learning and Queue; neither owner calls Study.
@@ -181,7 +256,7 @@ fn apply_rating(
     first_due: Option<(i64, String)>,
     _write_budget: Option<u64>,
 ) -> Result<(queue_store::RepeatOutcome, Option<String>)> {
-    let day = save_rating(db, card, rating, now, first_due)?;
+    let (day, _) = save_rating(db, card, rating, now, first_due)?;
     let repeat = if matches!(rating, Rating::Again) {
         match opening_work {
             Some(work) => queue_store::admit_opening_repeat(db, card, attempt, work, now)?,
@@ -206,7 +281,7 @@ fn save_rating(
     rating: Rating,
     now: i64,
     first_due: Option<(i64, String)>,
-) -> Result<Option<String>> {
+) -> Result<(Option<String>, i64)> {
     let prior = db::prior_review(db, card)?;
     let first_review = prior.is_none();
     anyhow::ensure!(
@@ -218,11 +293,12 @@ fn save_rating(
         schedule.due_at = due;
         day
     });
+    let due_at = schedule.due_at;
     db::save_review(db, card, now, schedule)?;
     if first_review {
         daily_store::refresh_parent(db, card, now)?;
     }
-    Ok(day)
+    Ok((day, due_at))
 }
 
 fn finish_attempt(db: &Connection, attempt: i64, now: i64) -> Result<()> {
@@ -245,16 +321,23 @@ fn opening_assessment(
         )?,
         Conflict::Attempt
     );
-    let (repeat, _) = apply_rating(
-        db,
-        &assessment.card,
-        assessment.attempt,
-        assessment.work,
-        assessment.rating,
-        now,
-        None,
-        None,
-    )?;
+    if assessment.work.is_some() {
+        completed_card(db, &assessment.card)?;
+    }
+    let repeat = if let (Rating::Again, Some(route)) = (assessment.rating, &assessment.route) {
+        save_rating(db, &assessment.card, assessment.rating, now, None)?;
+        opening_retry::record(
+            db, route, &assessment.card, &assessment.version, assessment.epoch,
+            assessment.attempt, assessment.checkpoint, opening_retry::completion_basis(db)?,
+        )?;
+        queue_store::invalidate_opening_retry_order(db)?;
+        RepeatDisposition::Deferred
+    } else {
+        let (repeat, _) = apply_rating(
+            db, &assessment.card, assessment.attempt, assessment.work, assessment.rating, now, None, None,
+        )?;
+        repeat_view(repeat)
+    };
     match assessment.rating {
         Rating::Again => {
             let (due, day) = learning::next_study_day(now)?;
@@ -265,13 +348,19 @@ fn opening_assessment(
             )?;
         }
         Rating::Good => {
+            if let Some((route, checkpoint)) = assessment.route.as_ref().zip(assessment.checkpoint)
+                && let Some(work) = assessment.work
+                && opening_retry::accept_correct(db, route, &assessment.card, &assessment.version, checkpoint)?
+            {
+                queue_store::finish_opening_retry(db, work)?;
+            }
             db.execute(
                 "DELETE FROM opening_next_study_day WHERE card=?1 AND version=?2 AND due_day<=?3",
                 (&assessment.card, &assessment.version, &assessment.day),
             )?;
         }
     }
-    Ok(repeat_view(repeat))
+    Ok(repeat)
 }
 
 pub fn opening_command(
@@ -605,6 +694,8 @@ mod tests {
         assert_eq!(first.view.step, 2);
         assert_eq!(first.view.last_move.as_deref(), Some("g2g3"));
         assert!(first.view.result.is_none() && first.view.solution.is_none());
+        assert!(db.query_row("SELECT result IS NULL FROM attempts WHERE id=?1",
+            [review.attempt], |row| row.get::<_, bool>(0))?);
         assert_eq!(
             db.query_row("SELECT count(*) FROM learning", [], |r| r.get::<_, i64>(0))?,
             0
@@ -622,6 +713,11 @@ mod tests {
             Rating::Good
         ));
         assert_eq!(final_move.view.payoff, Some(true));
+        assert_eq!(
+            db.query_row("SELECT result FROM attempts WHERE id=?1", [review.attempt],
+                |row| row.get::<_, String>(0))?,
+            serde_json::to_string(&final_move.view)?,
+        );
         assert_eq!(
             final_move.view.solution.as_ref().unwrap().moves,
             ["d8h4", "g2g3", "h4d4"]
@@ -643,7 +739,8 @@ mod tests {
             AuthAction::Read {
                 table_name: "tactics" | "fork_findings" | "games" | "position_notes",
                 ..
-            } => Authorization::Deny,
+            }
+            | AuthAction::Read { table_name: "lichess_plays", column_name: "game_study" } => Authorization::Deny,
             _ => Authorization::Allow,
         }));
     }
@@ -833,10 +930,10 @@ mod tests {
                         "card_id" | "kind" | "active" | "availability_version" | "schedule_version"
                     ),
                     "queue_state" => matches!(column_name, "singleton" | "selected" | "last_kind"),
-                    // SQLite checks these keys when preparing the issued attempt
-                    // and the optional full-line play inserts.
+                    // SQLite checks these foreign keys when preparing the issued
+                    // attempt and the optional full-line play inserts.
                     "study_answer_archive" => column_name == "attempt",
-                    "opening_miss_receipts" => column_name == "assessment",
+                    "opening_miss_receipts" | "opening_route_miss" => column_name == "assessment",
                     "lichess_starts" | "lichess_moves" => column_name == "play",
                     "metadata"
                     | "study"
@@ -885,6 +982,7 @@ mod tests {
         for query in [
             "SELECT count(*) FROM main.daily_due_size",
             "SELECT max(ordinal) FROM main.daily_due",
+            "SELECT max(after_completion) FROM main.opening_route_miss",
         ] {
             db.execute_batch(&format!(
                 "CREATE TEMP VIEW study_order_entry AS
@@ -3171,6 +3269,7 @@ mod tests {
         let mut db = if fixture == ItalianFixture::Schema73 {
             let predecessor = db::Database::predecessor(&path, 73)?;
             db::Database::add_opening_focus_fixture(&predecessor)?;
+            db::Database::add_game_study_queue_fixture(&predecessor)?;
             predecessor
         } else {
             db::Database::init(&path)?
@@ -3404,6 +3503,7 @@ mod tests {
                 let reply = act(&mut db, &view, action.clone())?;
                 if fixture == ItalianFixture::Schema73 && role == "scheduled" && movement == "c2c3" {
                     db::Database::remove_opening_focus_fixture(&db)?;
+                    db::Database::remove_game_study_queue_fixture(&db)?;
                     db.execute("UPDATE study_order_state SET basis=revision", [])?;
                     drop(db);
                     db::Database::migrate_games(&path)?;
@@ -3726,6 +3826,20 @@ mod tests {
             None,
         )?;
         let now = Utc::now().timestamp();
+        let fen = chess::fen(&chess::position("")?);
+        let mut intervening = std::collections::BTreeMap::from([
+            ("other-a", "d2d4"),
+            ("other-b", "c2c4"),
+            ("other-c", "g1f3"),
+        ]);
+        // Seed ordinary due work before the day's schedule basis is frozen.
+        for (card, movement) in &intervening {
+            db.execute(
+                "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+                 VALUES(?1,'tactic',?1,'white',?2,?1,json_array(?3))",
+                (card, &fen, movement),
+            )?;
+        }
         db.execute(
             "INSERT INTO learning SELECT id,5,3,?1,?2 FROM cards",
             (now - 86400, now - 1),
@@ -3734,6 +3848,9 @@ mod tests {
         let first = open(&mut db, now)?;
         let correction = command(&mut db, &first, json!({"kind":"reveal"}), now)?;
         assert_eq!(correction["opening"]["feedback"]["rating"], "Again");
+        // This fixture has three due tactics so the retry can be solved on the
+        // same day. The prepared-order test exercises both spacing endpoints.
+        db.execute("UPDATE opening_route_miss SET required_completions=3", [])?;
         let obligation: (String, i64) = db.query_row(
             "SELECT due_day,due_at FROM opening_next_study_day",
             [],
@@ -3746,8 +3863,34 @@ mod tests {
             now,
         )?;
         command(&mut db, &complete, json!({"kind":"leave"}), now)?;
+        let mut next = Next {
+            after: None,
+            dataset: None,
+        };
+        for _ in 0..intervening.len() {
+            daily_store::order::prepare_test(&mut db, now)?;
+            let tactic = next_at(&mut db, next, now)?.expect("intervening due card");
+            assert_eq!(tactic.kind, "tactic", "the missed route must still be withheld");
+            let card = study_store::test_attempt_card(&db, tactic.attempt)?;
+            let movement = intervening.remove(card.as_str()).expect("a distinct other card");
+            let accepted = answer(
+                &mut db,
+                AnswerIntentV1 {
+                    attempt: tactic.attempt,
+                    dataset: tactic.dataset.clone(),
+                    action: AnswerAction::Play(movement.into()),
+                },
+            )?;
+            assert_eq!(serde_json::to_value(accepted)?["rating"], "Good");
+            next = Next {
+                after: Some(tactic.attempt),
+                dataset: Some(tactic.dataset),
+            };
+        }
         daily_store::order::prepare_test(&mut db, now)?;
-        let retry = open(&mut db, now)?;
+        let retry = serde_json::to_value(
+            next_at(&mut db, next, now)?.expect("opening retry after three completions"),
+        )?;
         let success = command(
             &mut db,
             &retry,

@@ -340,8 +340,36 @@ thread_local! {
 pub(super) struct InputExpiryFixture {
     pub expiries: std::sync::atomic::AtomicUsize,
     pub compile_expiries: std::sync::atomic::AtomicUsize,
+    pub ordinary_publication: Option<OrdinaryPublicationGate>,
     pub held_exact_scope: Option<String>,
     pub exact_expiries: std::sync::Mutex<Vec<(String, usize)>>,
+}
+
+#[cfg(test)]
+pub(super) struct OrdinaryPublicationGate {
+    pub version: i64,
+    pub waiting: std::sync::atomic::AtomicBool,
+    pub release: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+async fn hold_ordinary_publication(version: i64, preparation: Preparation<'_>) {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let fixture = INPUT_EXPIRY_FIXTURE.with(|slot| slot.borrow().clone());
+    let Some(gate) = fixture.as_ref().and_then(|fixture| fixture.ordinary_publication.as_ref()) else {
+        return;
+    };
+    if gate.version == version {
+        gate.waiting.store(true, SeqCst);
+        poll_fn(|_| {
+            if gate.release.load(SeqCst) || preparation.shutdown().is_some_and(|stop| *stop.borrow()) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }).await;
+    }
 }
 
 #[cfg(test)]
@@ -465,7 +493,7 @@ impl Publication {
             self.encoded = true;
         }
         let use_slots = !self.comparison.unchanged.unwrap()
-            && (day.opening_limit > usize::from(crate::queue::MAX_DAILY_NEW)
+            && (day.opening_limit > super::INLINE_NEW_SLOTS
                 || day.opening_head != 0);
         let chunk_bytes = 32 * 1024;
         #[cfg(test)]
@@ -993,6 +1021,8 @@ pub(super) async fn turn_ordinary(
         return Ok(true);
     }
     let draft = publication.draft.as_ref().unwrap().clone();
+    #[cfg(test)]
+    hold_ordinary_publication(draft.version, preparation).await;
     preparation.write_resumable(Instant::now() + Duration::from_secs(2), move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
         if stage_basis.current(&tx, day.opening_head, day.fresh)?

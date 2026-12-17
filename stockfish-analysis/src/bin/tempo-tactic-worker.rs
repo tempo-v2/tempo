@@ -12,7 +12,7 @@ use std::{
 };
 use tempo_stockfish_analysis::{Analysis, Coverage, Error, Options, Request, Stockfish};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, BufReader},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
     time::{Instant, sleep, sleep_until, timeout, timeout_at},
@@ -73,6 +73,13 @@ enum Turn {
     QueueDeferred,
 }
 
+fn try_engine_admission(admission: &Semaphore) -> std::result::Result<tokio::sync::SemaphorePermit<'_>, tokio::sync::TryAcquireError> {
+    admission.try_acquire().inspect_err(|_| {
+        tempo_activity_wire::timing(tempo_activity_wire::Operation::StockfishAdmission,
+            tempo_activity_wire::Outcome::Busy, Duration::ZERO);
+    })
+}
+
 async fn turn(
     path: &Path,
     engine: &Stockfish,
@@ -82,6 +89,9 @@ async fn turn(
 ) -> Result<Turn> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut offered_root = None;
+    let mut offered_history = None;
+    let mut exchange_variation = false;
+    let mut exchange_probe: Option<wire::ExchangeProbe> = None;
     let (work, mut root, mut followups, mut next_fen) = match pending.as_ref() {
         Some(Message::Submit {
             work,
@@ -101,9 +111,9 @@ async fn turn(
                 return Ok(Turn::Idle);
             };
             ensure!(
-                !matches!(offer, Message::NextShared)
-                    || matches!(work.kind, wire::FindingKind::Simple { .. }),
-                "Expected shared tactic work"
+                matches!(offer, Message::NextShared)
+                    == matches!(work.kind, wire::FindingKind::Simple { .. }),
+                "Tactic offer returned work from the other lane"
             );
             if let Some(evidence) = reply.get_mut("evidence") {
                 (work, Some(evidence.take()), Vec::new(), None)
@@ -111,9 +121,14 @@ async fn turn(
                 return Ok(Turn::Idle);
             } else {
                 offered_root = reply["root"].as_str().map(str::to_owned);
-                ensure!(offered_root.is_some() || !matches!(work.kind, wire::FindingKind::Simple { .. }),
+                offered_history = serde_json::from_value::<Option<wire::PositionHistory>>(
+                    reply["history"].take(),
+                )?;
+                exchange_probe = serde_json::from_value(reply["exchange_probe"].take())?;
+                ensure!(offered_root.is_some() || exchange_probe.is_some() || !matches!(work.kind, wire::FindingKind::Simple { .. }),
                     "Missing restricted tactic root");
-                let fen = work.fen.clone();
+                exchange_variation = reply["exchange_variation"] == true || exchange_probe.is_some();
+                let fen = exchange_probe.as_ref().map_or_else(|| work.fen.clone(), |probe| probe.fen.clone());
                 (work, None, Vec::new(), Some(fen))
             }
         }
@@ -125,10 +140,12 @@ async fn turn(
             if Instant::now() + Duration::from_secs(5) > search_deadline {
                 break Failure::Timeout;
             }
-            let Ok(permit) = admission.try_acquire() else {
+            let Ok(permit) = try_engine_admission(admission) else {
                 break Failure::Busy;
             };
-            let (depth, coverage) = if let Some(movement) = offered_root.take() {
+            let (depth, coverage) = if let Some(probe) = exchange_probe.take() {
+                (work.depth, Coverage::BestOf { moves: probe.roots })
+            } else if let Some(movement) = offered_root.take() {
                 (work.depth, Coverage::Moves { moves: vec![movement] })
             } else if let Some(moves) = comparison.take() {
                 (wire::FORK_COMPARISON_DEPTH, Coverage::Moves { moves })
@@ -140,15 +157,24 @@ async fn turn(
                 };
                 (depth, Coverage::All {})
             };
-            let search = evaluate_roots(engine, &fen, depth, coverage).await;
+            let search = evaluate_roots(
+                engine, &fen, depth, coverage, offered_history.take(), exchange_variation,
+            ).await;
             drop(permit);
-            let evidence = match search? {
+            let mut evidence = match search? {
                 Ok(evidence) => evidence,
                 Err(failure) => break failure,
             };
             if root.is_some() {
                 followups.push(wire::ScoredPosition { fen, evidence });
             } else {
+                if exchange_variation {
+                    let variation = evidence["lines"][0]
+                        .as_object_mut()
+                        .and_then(|line| line.remove("variation"))
+                        .context("Missing exchange root variation")?;
+                    followups.push(wire::ScoredPosition { fen, evidence: variation });
+                }
                 root = Some(evidence);
             }
         }
@@ -204,6 +230,7 @@ async fn turn(
 struct PublicationSlot {
     pending: Option<Message>,
     ready: Instant,
+    idle: bool,
 }
 
 async fn run_publication(
@@ -212,66 +239,42 @@ async fn run_publication(
     admission: &Semaphore,
     drain: bool,
 ) -> Result<()> {
-    let mut current = PublicationSlot {
+    let mut slots = [(); 2].map(|()| PublicationSlot {
         pending: None,
         ready: Instant::now(),
-    };
-    let mut parked: Option<PublicationSlot> = None;
+        idle: false,
+    });
+    let mut preferred = 0;
     loop {
         let now = Instant::now();
-        let has_parked = parked.is_some();
-        let parked_ready = parked.as_ref().is_some_and(|slot| slot.ready <= now);
-        let offer = if has_parked {
-            Message::NextShared
-        } else {
-            Message::Next
-        };
-        let active = if parked_ready {
-            parked.as_mut().expect("Ready predecessor slot")
-        } else if current.ready <= now {
-            &mut current
-        } else {
-            let wake = parked
-                .as_ref()
-                .map_or(current.ready, |slot| slot.ready.min(current.ready));
-            sleep_until(wake).await;
+        let Some(lane) = [preferred, 1 - preferred]
+            .into_iter()
+            .find(|&lane| slots[lane].ready <= now)
+        else {
+            sleep_until(slots[0].ready.min(slots[1].ready)).await;
             continue;
         };
-
-        match turn(path, engine, admission, &mut active.pending, offer).await {
-            Ok(Turn::QueueDeferred) if parked_ready => {
-                active.ready = Instant::now() + Duration::from_millis(250);
-            }
-            Ok(Turn::QueueDeferred) => {
-                // The predecessor was definitely deferred. Keep its exact Submit and
-                // leave the current slot available for work that can commit now.
-                parked = Some(PublicationSlot {
-                    pending: active.pending.take(),
-                    ready: Instant::now() + Duration::from_millis(250),
-                });
-            }
-            Ok(Turn::Replay) => active.ready = Instant::now() + Duration::from_secs(2),
-            Ok(Turn::Finished) if parked_ready => {
-                parked = None;
-                if current.pending.is_none() {
-                    current.ready = Instant::now();
-                }
-            }
-            Ok(Turn::Finished) => {}
-            Ok(Turn::Idle) if drain && !has_parked => return Ok(()),
-            Ok(Turn::Idle) => active.ready = Instant::now() + Duration::from_secs(5),
+        preferred = 1 - lane;
+        let slot = &mut slots[lane];
+        let offer = if lane == 0 { Message::NextShared } else { Message::NextRetained };
+        let result = turn(path, engine, admission, &mut slot.pending, offer).await;
+        slot.idle = matches!(result, Ok(Turn::Idle));
+        let delay = match result {
+            Ok(Turn::Finished) => Duration::ZERO,
+            Ok(Turn::QueueDeferred) => Duration::from_millis(250),
+            Ok(Turn::Replay) => Duration::from_secs(2),
+            Ok(Turn::Idle) => Duration::from_secs(5),
             Err(error) if drain => return Err(error),
             Err(error) => {
                 eprintln!("{error:#}");
-                if parked_ready && active.pending.is_none() {
-                    parked = None;
-                    if current.pending.is_none() {
-                        current.ready = Instant::now() + Duration::from_secs(30);
-                    }
-                } else {
-                    active.ready = Instant::now() + Duration::from_secs(30);
-                }
+                Duration::from_secs(30)
             }
+        };
+        let settled_at = Instant::now();
+        slot.ready = settled_at + delay;
+        // A turn on the other lane can outlast an earlier empty offer.
+        if drain && slots.iter().all(|slot| slot.idle && settled_at < slot.ready) {
+            return Ok(());
         }
     }
 }
@@ -281,13 +284,20 @@ async fn evaluate_roots(
     fen: &str,
     depth: u8,
     coverage: Coverage,
+    history: Option<wire::PositionHistory>,
+    exchange_variation: bool,
 ) -> Result<Result<Value, Failure>> {
-    let analysis = engine
-        .analyze(Request {
+    let analysis = match history {
+        Some(history) => engine.analyze_with_history(
+            Request { fen: history.start, options: Options { depth, coverage } },
+            &history.moves,
+            fen,
+        ).await,
+        None => engine.analyze(Request {
             fen: fen.to_owned(),
             options: Options { depth, coverage },
-        })
-        .await;
+        }).await,
+    };
     let analysis = match analysis {
         Ok(analysis @ Analysis::Evaluated { .. }) => analysis,
         Ok(Analysis::Terminal { .. }) => return Ok(Err(Failure::InvalidEvidence)),
@@ -298,9 +308,11 @@ async fn evaluate_roots(
         .as_array_mut()
         .context("Missing scored roots")?
     {
-        line.as_object_mut()
-            .context("Invalid scored root")?
-            .remove("variation");
+        if exchange_variation {
+            line["variation"].as_array_mut().context("Invalid scored variation")?.truncate(14);
+        } else {
+            line.as_object_mut().context("Invalid scored root")?.remove("variation");
+        }
     }
     Ok(Ok(evidence))
 }
@@ -313,7 +325,7 @@ async fn glyph_turn(path: &Path, engine: &Stockfish, admission: &Semaphore) -> R
     else {
         return Ok(false);
     };
-    let Ok(_permit) = admission.try_acquire() else {
+    let Ok(_permit) = try_engine_admission(admission) else {
         return Ok(false);
     };
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -420,7 +432,7 @@ impl EngineService {
 }
 
 async fn serve_engine(
-    mut stream: UnixStream,
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
     engine: &Stockfish,
     admission: &Semaphore,
     service: EngineService,
@@ -478,7 +490,7 @@ async fn serve_engine(
             use wire::QuickRootPairReply::{Compared, Failure};
             let response = if budget <= ENGINE_CLEANUP_MARGIN {
                 Failure(wire::QuickRootsReply::TimedOut {})
-            } else if let Ok(_permit) = admission.try_acquire() {
+            } else if let Ok(_permit) = try_engine_admission(admission) {
                 let result = engine
                     .quick_root_pair_until(
                         [request.fen, second_fen.clone()],
@@ -514,7 +526,7 @@ async fn serve_engine(
         }
     };
     let deadline = accepted_at + Duration::from_secs(5);
-    let reply = match admission.try_acquire() {
+    let reply = match try_engine_admission(admission) {
         Err(_) => EngineReply::Busy,
         Ok(_permit) => {
             let result = engine
@@ -575,7 +587,7 @@ async fn compare_replies(
     if moves[0] == moves[1] {
         return ReplyComparison::Unavailable;
     }
-    let Ok(_permit) = admission.try_acquire() else {
+    let Ok(_permit) = try_engine_admission(admission) else {
         return ReplyComparison::Busy;
     };
     let result = engine
@@ -641,7 +653,7 @@ async fn quick_roots(
     deadline: Instant,
 ) -> wire::QuickRootsReply {
     use wire::QuickRootsReply;
-    let Ok(_permit) = admission.try_acquire() else {
+    let Ok(_permit) = try_engine_admission(admission) else {
         return QuickRootsReply::Busy {};
     };
     let result = engine
@@ -668,7 +680,7 @@ async fn threat_pair(
     if deadline.saturating_duration_since(Instant::now()) <= ENGINE_CLEANUP_MARGIN {
         return Unavailable;
     }
-    let Ok(_permit) = admission.try_acquire() else { return Busy };
+    let Ok(_permit) = try_engine_admission(admission) else { return Busy };
     let result = engine.best_pair_until(
         fens, wire::THREAT_DEPTH, (deadline - ENGINE_CLEANUP_MARGIN).into_std(), async {
             let _ = reader.read_u8().await;
@@ -773,14 +785,55 @@ async fn accept_engine(
     }
 }
 
+struct ManagedCache(PathBuf);
+
+impl tempo_stockfish_analysis::AnalysisCache for ManagedCache {
+    fn get(
+        &self,
+        key: String,
+        until: std::time::Instant,
+    ) -> tempo_stockfish_analysis::CacheFuture<'_, Option<tempo_stockfish_analysis::CachedAnalysis>> {
+        Box::pin(async move {
+            let expires = wire::cache_expires(until.saturating_duration_since(std::time::Instant::now())).ok()?;
+            let frame = wire::encode_frame(&Message::CacheGet { key, expires }).ok()?;
+            let value = request_frame(&self.0, &frame).await.ok()?;
+            serde_json::from_value(value).ok()
+        })
+    }
+
+    fn put(&self, key: String, frame: Analysis, until: std::time::Instant) -> tempo_stockfish_analysis::CacheFuture<'_, ()> {
+        Box::pin(async move {
+            if let (Ok(frame), Ok(expires)) = (
+                serde_json::to_value(frame),
+                wire::cache_expires(until.saturating_duration_since(std::time::Instant::now())),
+            ) && let Ok(bytes) = wire::encode_frame(&Message::CachePut { key, frame, expires })
+            {
+                let _ = request_frame(&self.0, &bytes).await;
+            }
+        })
+    }
+}
+
+fn managed_engine(executable: PathBuf, database: &Path) -> Stockfish {
+    Stockfish::new(executable).with_cache(std::sync::Arc::new(ManagedCache(
+        wire::stockfish_cache_path(database),
+    )))
+}
+
+#[cfg(test)]
+fn engine_slot(executable: PathBuf) -> (Stockfish, std::sync::Arc<Semaphore>) {
+    // A fresh Stockfish owns its inner permit as well as this worker admission.
+    (Stockfish::new(executable), std::sync::Arc::new(Semaphore::new(1)))
+}
+
 fn start_engine_listener(
     database: &Path,
     path: &Path,
     engine: Stockfish,
-    admission: std::sync::Arc<Semaphore>,
     service: EngineService,
 ) -> Result<()> {
     let listener = bind_engine(database, path)?;
+    let admission = std::sync::Arc::new(Semaphore::new(1));
     // One running request and one bounded handshake can coexist.
     let connections = std::sync::Arc::new(Semaphore::new(2));
     tokio::spawn(accept_engine(listener, engine, admission, connections, service));
@@ -790,14 +843,11 @@ fn start_engine_listener(
 fn start_watch_engines(
     database: &Path,
     engine: &Stockfish,
-    admission: &std::sync::Arc<Semaphore>,
-    executable: PathBuf,
 ) {
     if let Err(error) = start_engine_listener(
         database,
         &wire::engine_path(database),
-        engine.clone(),
-        admission.clone(),
+        engine.separate_lane(),
         EngineService::Analysis,
     ) {
         eprintln!("Opening analysis unavailable: {error:#}");
@@ -805,8 +855,7 @@ fn start_watch_engines(
     if let Err(error) = start_engine_listener(
         database,
         &wire::verification_path(database),
-        Stockfish::new(executable),
-        std::sync::Arc::new(Semaphore::new(1)),
+        engine.separate_lane(),
         EngineService::Verification,
     ) {
         eprintln!("Authored tactic verification unavailable: {error:#}");
@@ -858,8 +907,12 @@ async fn main() -> Result<()> {
     _lock
         .try_lock_exclusive()
         .context("Another tactic worker owns this database")?;
-    let engine = Stockfish::new(executable.clone());
+    let _activity = tempo_activity_wire::forward(
+        tempo_activity_wire::socket_path(&database),
+        if glyph_batch { tempo_activity_wire::Source::GlyphWorker } else { tempo_activity_wire::Source::TacticWorker },
+    );
     if glyph_batch {
+        let engine = managed_engine(executable.clone(), &database);
         let slot = Semaphore::new(1);
         loop {
             match glyph_turn(&wire::glyph_path(&database), &engine, &slot).await {
@@ -874,9 +927,10 @@ async fn main() -> Result<()> {
             }
         }
     }
-    let admission = std::sync::Arc::new(Semaphore::new(1));
+    let engine = managed_engine(executable.clone(), &database);
+    let admission = Semaphore::new(1);
     if operation == "watch" {
-        start_watch_engines(&database, &engine, &admission, executable);
+        start_watch_engines(&database, &engine);
     }
     let drain = operation == "drain";
     run_publication(&path, &engine, &admission, drain).await?;
@@ -891,7 +945,130 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn queue_deferred_predecessor_yields_to_shared_work_and_replays_exactly() -> Result<()> {
+    async fn qualification_reuses_the_same_search_across_games() -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        struct Scratch(PathBuf);
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let scratch = std::env::temp_dir().join(format!("tempo-qualify-cache-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+        let scratch = Scratch(scratch);
+        let database = scratch.0.join("tempo.db");
+        let work_path = wire::socket_path(&database);
+        fs::DirBuilder::new().mode(0o700).create(work_path.parent().unwrap())?;
+        let publication = UnixListener::bind(&work_path)?;
+        let cache = UnixListener::bind(wire::stockfish_cache_path(&database))?;
+        let executable = scratch.0.join("stockfish");
+        fs::write(&executable, r#"#!/bin/sh
+printf 'id name Stockfish qualification fixture\nuciok\n'
+while IFS= read -r line; do
+    case "$line" in
+        isready) printf 'readyok\n' ;;
+        go*)
+            printf 'search\n' >> "${0%/*}/searches"
+            set -- $line
+            printf 'info depth %s multipv 1 score cp 20 pv e2e4\nbestmove e2e4\n' "$3"
+            ;;
+    esac
+done
+"#)?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+
+        let search_log = scratch.0.join("searches");
+        let qualify = async {
+            let admission = Semaphore::new(1);
+            for searches in [1, 1, 2] {
+                // Separate engine instances force the second game to use the socket.
+                let engine = managed_engine(executable.clone(), &database);
+                let mut pending = None;
+                assert_eq!(
+                    turn(&work_path, &engine, &admission, &mut pending, Message::NextShared).await?,
+                    Turn::Finished,
+                );
+                assert!(pending.is_none());
+                assert_eq!(fs::read_to_string(&search_log)?.lines().count(), searches);
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let deliver = async {
+            let mut first_evidence = None;
+            for (id, game) in [(1, "first-game"), (2, "second-game"), (3, "cache-miss-control")] {
+                let (mut stream, _) = publication.accept().await?;
+                assert!(matches!(wire::read::<Message>(&mut stream).await?, Message::NextShared));
+                let work = Work {
+                    kind: wire::FindingKind::Simple { id, cursor: 0, generation: 1 },
+                    game: game.into(),
+                    ply: 0,
+                    token: game.into(),
+                    fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1".into(),
+                    depth: 10,
+                };
+                wire::send(&mut stream, &serde_json::json!({
+                    "status": "ok", "work": work, "root": "e2e4",
+                })).await?;
+
+                let (mut stream, _) = publication.accept().await?;
+                let command = wire::read::<Message>(&mut stream).await?;
+                let Message::Submit { work, evidence, followups } = command else {
+                    anyhow::bail!("Expected qualification submit for {game}, got {command:?}");
+                };
+                assert_eq!(work.game, game);
+                assert_eq!(evidence["lines"][0]["first_move"], "e2e4");
+                assert_eq!(&evidence, first_evidence.get_or_insert_with(|| evidence.clone()));
+                assert!(followups.is_empty());
+                wire::send(&mut stream, &wire::SubmitReply::Ok {
+                    outcome: wire::Verdict::Kept,
+                }).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let serve_cache = async {
+            let mut stored = None;
+            let mut reads = 0;
+            let mut writes = 0;
+            // The third game sees the same address with the entry deliberately unavailable.
+            for _ in 0..5 {
+                let (mut stream, _) = cache.accept().await?;
+                let reply = match wire::read::<Message>(&mut stream).await? {
+                    Message::CacheGet { key, .. } => {
+                        reads += 1;
+                        if let Some((expected_key, frame)) = &stored {
+                            assert_eq!(&key, expected_key);
+                            if reads == 2 {
+                                serde_json::json!({"frame": frame, "stored_at": null})
+                            } else {
+                                Value::Null
+                            }
+                        } else {
+                            Value::Null
+                        }
+                    }
+                    Message::CachePut { key, frame, .. } => {
+                        writes += 1;
+                        stored = Some((key, frame));
+                        Value::Null
+                    }
+                    other => anyhow::bail!("Unexpected cache fixture request {other:?}"),
+                };
+                wire::send(&mut stream, &reply).await?;
+            }
+            assert_eq!((reads, writes), (3, 2));
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(8), async {
+            tokio::try_join!(qualify, deliver, serve_cache)
+        }).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ready_qualification_lanes_alternate_and_replay_independently() -> Result<()> {
         async fn receive(socket: &UnixListener) -> Result<(UnixStream, Vec<u8>, Message)> {
             let (mut stream, _) = socket.accept().await?;
             let mut frame = Vec::new();
@@ -900,7 +1077,7 @@ mod tests {
             Ok((stream, frame, request))
         }
 
-        let path = std::env::temp_dir().join(format!("tempo-parked-submit-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("tempo-qualification-lanes-{}", std::process::id()));
         let socket = UnixListener::bind(&path)?;
         let engine = Stockfish::new("/nonexistent/stockfish".into());
         let admission = Semaphore::new(0);
@@ -920,52 +1097,106 @@ mod tests {
         );
         let committed = wire::SubmitReply::Ok { outcome: wire::Verdict::Published };
         let deliver = async {
-            let (mut stream, _, command) = receive(&socket).await?;
-            assert!(matches!(command, Message::Next));
-            wire::send(&mut stream, &serde_json::json!({
-                "status": "ok", "work": legacy, "evidence": evidence,
-            })).await?;
-            let (mut stream, original, command) = receive(&socket).await?;
-            assert!(matches!(command, Message::Submit { work, .. } if work.token == legacy.token));
-            wire::send(&mut stream, &wire::SubmitReply::QueueDeferred).await?;
+            for (offer, work) in [
+                (Message::NextShared, shared(1)),
+                (Message::NextRetained, legacy.clone()),
+            ] {
+                let (mut stream, _, command) = receive(&socket).await?;
+                ensure!(
+                    std::mem::discriminant(&command) == std::mem::discriminant(&offer),
+                    "The ready qualification lanes did not alternate: expected {offer:?}, got {command:?}",
+                );
+                wire::send(&mut stream, &serde_json::json!({
+                    "status": "ok", "work": work, "evidence": evidence,
+                })).await?;
+                let (mut stream, _, command) = receive(&socket).await?;
+                assert!(matches!(command, Message::Submit { work: submitted, .. } if submitted.token == work.token));
+                wire::send(&mut stream, &committed).await?;
+            }
 
-            let (mut stream, _, command) = receive(&socket).await?;
-            ensure!(matches!(command, Message::NextShared), "Deferred predecessor did not yield");
-            wire::send(&mut stream, &serde_json::json!({
-                "status": "ok", "work": shared(1), "evidence": evidence,
-            })).await?;
-            let (mut stream, _, command) = receive(&socket).await?;
-            assert!(matches!(command, Message::Submit { work, .. } if work.token == "first"));
-            // As a real shared turn can outlast the retry interval, make the parked
-            // receipt due while this turn is busy, with more shared work ready.
-            sleep(Duration::from_millis(350)).await;
-            wire::send(&mut stream, &committed).await?;
-
-            let (mut stream, replay, _) = receive(&socket).await?;
-            assert_eq!(replay, original);
-            wire::send(&mut stream, &wire::SubmitReply::QueueDeferred).await?;
             let (mut stream, _, command) = receive(&socket).await?;
             assert!(matches!(command, Message::NextShared));
             wire::send(&mut stream, &serde_json::json!({
                 "status": "ok", "work": shared(2), "evidence": evidence,
             })).await?;
-            let (stream, pending_shared, command) = receive(&socket).await?;
+            let (stream, shared_frame, command) = receive(&socket).await?;
             assert!(matches!(command, Message::Submit { work, .. } if work.token == "second"));
-            // An ambiguous shared reply must preserve that Submit independently.
             drop(stream);
-            let (mut stream, replay, _) = receive(&socket).await?;
-            assert_eq!(replay, original);
-            wire::send(&mut stream, &committed).await?;
-            let (mut stream, replay, _) = receive(&socket).await?;
-            assert_eq!(replay, pending_shared);
-            wire::send(&mut stream, &committed).await?;
 
             let (mut stream, _, command) = receive(&socket).await?;
-            assert!(matches!(command, Message::Next));
+            assert!(matches!(command, Message::NextRetained));
+            let later_legacy = Work { token: "second-retained".into(), ..legacy };
+            wire::send(&mut stream, &serde_json::json!({
+                "status": "ok", "work": later_legacy, "evidence": evidence,
+            })).await?;
+            let (mut stream, retained_frame, command) = receive(&socket).await?;
+            assert!(matches!(command, Message::Submit { work, .. } if work.token == later_legacy.token));
+            wire::send(&mut stream, &wire::SubmitReply::QueueDeferred).await?;
+
+            let (mut stream, replay, _) = receive(&socket).await?;
+            assert_eq!(replay, retained_frame);
+            wire::send(&mut stream, &committed).await?;
+            let (mut stream, _, command) = receive(&socket).await?;
+            assert!(matches!(command, Message::NextRetained));
+            wire::send(&mut stream, &serde_json::json!({"status": "ok", "work": null})).await?;
+
+            let (mut stream, replay, _) = receive(&socket).await?;
+            assert_eq!(replay, shared_frame);
+            wire::send(&mut stream, &committed).await?;
+            let (mut stream, _, command) = receive(&socket).await?;
+            assert!(matches!(command, Message::NextShared));
             wire::send(&mut stream, &serde_json::json!({"status": "ok", "work": null})).await?;
             Ok::<_, anyhow::Error>(())
         };
         let result = timeout(Duration::from_secs(8), async {
+            tokio::try_join!(run_publication(&path, &engine, &admission, true), deliver)
+        }).await;
+        fs::remove_file(path)?;
+        result??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn qualification_drain_rechecks_an_expired_empty_offer() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("tempo-qualification-drain-{}", std::process::id()));
+        let socket = UnixListener::bind(&path)?;
+        let engine = Stockfish::new("/nonexistent/stockfish".into());
+        let admission = Semaphore::new(0);
+        let empty = serde_json::json!({"status": "ok", "work": null});
+        let deliver = async {
+            let (mut stream, _) = socket.accept().await?;
+            assert!(matches!(wire::read::<Message>(&mut stream).await?, Message::NextShared));
+            wire::send(&mut stream, &empty).await?;
+
+            let (mut stream, _) = socket.accept().await?;
+            assert!(matches!(wire::read::<Message>(&mut stream).await?, Message::NextRetained));
+            let work = Work {
+                game: "retained".into(),
+                ply: 0,
+                token: "retained".into(),
+                fen: "root".into(),
+                depth: 10,
+                kind: wire::FindingKind::Fork,
+            };
+            wire::send(&mut stream, &serde_json::json!({
+                "status": "ok", "work": work, "evidence": {"status":"evaluated"},
+            })).await?;
+            let (mut stream, _) = socket.accept().await?;
+            assert!(matches!(wire::read::<Message>(&mut stream).await?, Message::Submit { .. }));
+            sleep(Duration::from_secs(3)).await;
+            wire::send(&mut stream, &wire::SubmitReply::Ok { outcome: wire::Verdict::Kept }).await?;
+
+            let (mut stream, _) = socket.accept().await?;
+            assert!(matches!(wire::read::<Message>(&mut stream).await?, Message::NextRetained));
+            sleep(Duration::from_millis(2200)).await;
+            wire::send(&mut stream, &empty).await?;
+
+            let (mut stream, _) = socket.accept().await?;
+            assert!(matches!(wire::read::<Message>(&mut stream).await?, Message::NextShared));
+            wire::send(&mut stream, &empty).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = timeout(Duration::from_secs(9), async {
             tokio::try_join!(run_publication(&path, &engine, &admission, true), deliver)
         }).await;
         fs::remove_file(path)?;
@@ -987,7 +1218,7 @@ mod tests {
             let (mut intake, _) = socket.accept().await?;
             assert!(matches!(
                 wire::read::<Message>(&mut intake).await?,
-                Message::Next
+                Message::NextRetained
             ));
             wire::send(
                 &mut intake,
@@ -1020,7 +1251,7 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         };
         let (handled, delivered) = timeout_at(Instant::now() + Duration::from_secs(5), async {
-            tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::Next), deliver)
+            tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::NextRetained), deliver)
         })
         .await?;
         delivered?;
@@ -1079,7 +1310,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             };
             let (handled, delivered) =
-                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::Next), deliver);
+                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::NextRetained), deliver);
             delivered?;
             assert_eq!(handled?, outcome);
             assert_eq!(pending.is_none(), complete);
@@ -1133,7 +1364,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             };
             let (handled, delivered) =
-                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::Next), deliver);
+                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::NextRetained), deliver);
             delivered?;
             assert_eq!(handled?, Turn::Finished);
             assert!(pending.is_none());
@@ -1142,7 +1373,7 @@ mod tests {
                 let (mut stream, _) = socket.accept().await?;
                 assert!(matches!(
                     wire::read::<Message>(&mut stream).await?,
-                    Message::Next
+                    Message::NextRetained
                 ));
                 let second = Work {
                     ply: 1,
@@ -1157,7 +1388,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             };
             let (handled, delivered) =
-                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::Next), next);
+                tokio::join!(turn(&path, &engine, &admission, &mut pending, Message::NextRetained), next);
             delivered?;
             assert_eq!(handled?, Turn::Idle);
         }
@@ -1295,11 +1526,11 @@ mod tests {
         let engine = Stockfish::new("/nonexistent/stockfish".into());
         let mut pending = None;
         let (work, observed) =
-            tokio::join!(turn(&socket, &engine, &admission, &mut pending, Message::Next), async {
+            tokio::join!(turn(&socket, &engine, &admission, &mut pending, Message::NextRetained), async {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 assert!(matches!(
                     wire::read(&mut stream).await.unwrap(),
-                    Message::Next
+                    Message::NextRetained
                 ));
                 let permits = admission.available_permits();
                 wire::send(&mut stream, &serde_json::json!({"status":"ok","work":null}))
@@ -1387,10 +1618,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn watch_verification_runs_while_the_analysis_child_is_busy() -> Result<()> {
+    async fn watch_slots_keep_analysis_and_verification_independent() -> Result<()> {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         use tokio::io::AsyncWriteExt;
-        use wire::{EngineMode, EngineRequest, QuickRootPairReply, QuickRootsReply, ThreatPairReply};
+        use wire::{EngineMode, EngineRequest};
 
         struct Scratch(PathBuf);
         impl Drop for Scratch {
@@ -1398,14 +1629,36 @@ mod tests {
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
-        let scratch = std::env::temp_dir().join(format!("tempo-watch-{}", std::process::id()));
+        async fn wait_for_search(started: &Path) -> Result<()> {
+            timeout(Duration::from_secs(2), async {
+                while !started.exists() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            }).await.context("held search never entered the subprocess")
+        }
+        async fn exchange(
+            engine: &Stockfish,
+            admission: &Semaphore,
+            service: EngineService,
+            request: EngineRequest,
+        ) -> Result<Value> {
+            let (mut client, server) = tokio::io::duplex(wire::ENGINE_REQUEST_BYTES);
+            let (served, reply) = tokio::join!(
+                serve_engine(server, engine, admission, service, Instant::now()),
+                async {
+                    let mut frame = serde_json::to_vec(&request)?;
+                    frame.push(b'\n');
+                    client.write_all(&frame).await?;
+                    wire::read::<Value>(&mut client).await
+                },
+            );
+            served?;
+            Ok(reply?)
+        }
+
+        let scratch = std::env::temp_dir().join(format!("tempo-watch-slots-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&scratch)?;
         let scratch = Scratch(scratch);
-        let database = scratch.0.join("fixture.sqlite3");
-        fs::File::create(&database)?;
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(database.with_extension("tq"))?;
         let executable = scratch.0.join("stockfish");
         fs::write(
             &executable,
@@ -1417,12 +1670,13 @@ while IFS= read -r line; do
         'position fen rnbqkbnr/'*) stall=1 ;;
         go*)
             if [ "$stall" = 1 ]; then
-                : > "${0%/*}/analysis-started"
+                : > "${0%/*}/search-started"
                 exec /bin/sleep 30
             fi
-            printf 'info depth 6 multipv 1 score cp 20 pv d8g5\n'
-            printf 'info depth 6 multipv 2 score cp 15 pv g7f6\n'
-            printf 'info depth 6 multipv 3 score cp 9 pv g7h8\n'
+            set -- $line
+            printf 'info depth %s multipv 1 score cp 20 pv d8g5\n' "$3"
+            printf 'info depth %s multipv 2 score cp 15 pv g7f6\n' "$3"
+            printf 'info depth %s multipv 3 score cp 9 pv g7h8\n' "$3"
             printf 'bestmove d8g5\n'
             ;;
     esac
@@ -1431,77 +1685,76 @@ done
         )?;
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
 
-        let engine = Stockfish::new(executable.clone());
-        let admission = std::sync::Arc::new(Semaphore::new(1));
-        start_watch_engines(&database, &engine, &admission, executable);
+        // Use the same constructors as publication and the two watch listeners.
+        let (background, background_admission) = engine_slot(executable.clone());
+        let (analysis, analysis_admission) = engine_slot(executable.clone());
+        let (verification, verification_admission) = engine_slot(executable);
+        let background_permit = background_admission.clone().try_acquire_owned()?;
+        let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        let (stop, cancelled) = tokio::sync::oneshot::channel();
+        let running_background = tokio::spawn(async move {
+            let _permit = background_permit;
+            background.analyze_until(
+                Request { fen: start.into(), options: Options::default() },
+                async { let _ = cancelled.await; },
+            ).await
+        });
+        let started = scratch.0.join("search-started");
+        wait_for_search(&started).await?;
 
-        let open_request = |path: PathBuf, input: EngineRequest| async move {
-            let mut frame = serde_json::to_vec(&input)?;
-            frame.push(b'\n');
-            let mut stream = UnixStream::connect(path).await?;
-            stream.write_all(&frame).await?;
-            Ok::<_, anyhow::Error>(stream)
-        };
-        let analysis_fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
-        let threat = || EngineRequest {
-            fen: analysis_fen.into(),
-            mode: EngineMode::ThreatPair {
-                second_fen: analysis_fen.replace(" w ", " b "),
-                remaining_ms: wire::THREAT_MAX_MILLIS,
-            },
-        };
-        let analysis_path = wire::engine_path(&database);
-        let held = open_request(analysis_path.clone(), threat()).await?;
-        let started = scratch.0.join("analysis-started");
-        timeout(Duration::from_secs(2), async {
-            while !started.exists() {
-                sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .context("optional analysis never entered the subprocess")?;
+        let solver = "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1";
+        let scored = || EngineRequest { fen: solver.into(), mode: EngineMode::LineReviewRoots };
+        let reply = exchange(&analysis, &analysis_admission, EngineService::Analysis, scored()).await?;
+        assert_eq!(reply["status"], "evaluated", "background work blocked analysis: {reply}");
+        assert_eq!(reply["depth"], wire::LINE_REVIEW_DEPTH);
+        assert_eq!(reply["lines"].as_array().unwrap().len(), 3);
+        assert_eq!(reply["lines"][0]["first_move"], "d8g5");
+        assert!(!running_background.is_finished());
 
-        let solver_fen = "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1";
-        let mut verification = open_request(
-            wire::verification_path(&database),
-            EngineRequest {
-                fen: solver_fen.into(),
-                mode: EngineMode::QuickRootPair {
-                    second_fen: solver_fen.replace(" 0 1", " 1 2"),
-                    remaining_ms: wire::QUICK_MAX_MILLIS,
-                },
-            },
-        )
-        .await?;
-        let reply: QuickRootPairReply =
-            timeout(Duration::from_secs(2), wire::read(&mut verification)).await??;
-        let mut second_analysis = open_request(analysis_path, threat()).await?;
-        let busy = timeout(
-            Duration::from_secs(1),
-            wire::read::<ThreatPairReply>(&mut second_analysis),
-        )
-        .await??;
-        drop(held);
-        ensure!(
-            matches!(busy, ThreatPairReply::Busy),
-            "optional analysis already released its slot"
-        );
-        let QuickRootPairReply::Compared { frames } = &reply else {
-            anyhow::bail!(
-                "authored verification blocked by a live optional search: {}",
-                serde_json::to_string(&reply)?
-            );
+        // Holding foreground work still bounds that slot, without blocking verification.
+        fs::remove_file(&started)?;
+        let (mut held_client, server) = tokio::io::duplex(wire::ENGINE_REQUEST_BYTES);
+        let held_engine = analysis.clone();
+        let held_admission = analysis_admission.clone();
+        let running_analysis = tokio::spawn(async move {
+            serve_engine(server, &held_engine, &held_admission, EngineService::Analysis, Instant::now()).await
+        });
+        let mut held_frame = serde_json::to_vec(&EngineRequest {
+            fen: start.into(), mode: EngineMode::LineReviewRoots,
+        })?;
+        held_frame.push(b'\n');
+        held_client.write_all(&held_frame).await?;
+        wait_for_search(&started).await?;
+        let busy = exchange(&analysis, &analysis_admission, EngineService::Analysis, scored()).await?;
+        assert_eq!(busy["status"], "busy");
+
+        let verified = exchange(&verification, &verification_admission, EngineService::Verification,
+            EngineRequest { fen: solver.into(), mode: EngineMode::QuickRootPair {
+                second_fen: solver.replace(" 0 1", " 1 2"), remaining_ms: wire::QUICK_MAX_MILLIS,
+            } },
+        ).await?;
+        let wire::QuickRootPairReply::Compared { frames } = serde_json::from_value(verified.clone())? else {
+            anyhow::bail!("analysis blocked verification: {verified}");
         };
         for frame in frames {
-            let QuickRootsReply::Evaluated { depth: 6, lines, .. } = frame else {
-                anyhow::bail!(
-                    "missing exact verification frame: {}",
-                    serde_json::to_string(frame)?
-                );
+            let wire::QuickRootsReply::Evaluated { depth, lines, .. } = frame else {
+                anyhow::bail!("missing exact verification frame");
             };
+            assert_eq!(depth, wire::QUICK_MAX_DEPTH);
             assert_eq!(lines.len(), 3);
             assert_eq!(lines[0].first_move, "d8g5");
         }
+        assert!(!running_background.is_finished());
+        assert!(!running_analysis.is_finished());
+
+        drop(held_client);
+        // Disconnect may make the final reply unwritable; cleanup must still finish.
+        let _ = timeout(Duration::from_secs(2), running_analysis).await??;
+        let _ = stop.send(());
+        assert_eq!(timeout(Duration::from_secs(2), running_background).await??, Err(Error::Cancelled));
+        assert_eq!(background_admission.available_permits(), 1);
+        assert_eq!(analysis_admission.available_permits(), 1);
+        assert_eq!(verification_admission.available_permits(), 1);
         Ok(())
     }
 

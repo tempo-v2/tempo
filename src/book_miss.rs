@@ -539,6 +539,7 @@ fn worker(
             deadline: Instant::now() + TURN_LIMIT,
             shutdown: &shutdown,
         };
+        let started = Instant::now();
         let result = (|| {
             if read.is_none() {
                 let connection = db::Database::read_with_busy_timeout(&path, Duration::ZERO)?;
@@ -550,6 +551,11 @@ fn worker(
             }
             turn.read(read.as_ref().expect("opened book reader"), &mut book, work)
         })();
+        use tempo_activity_wire::{timing, Operation, Outcome};
+        let operation = if name == "tempo-book-cues" { Operation::BookCueRefresh } else { Operation::BookRecovery };
+        if !matches!(result, Ok(false)) {
+            timing(operation, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+        }
         let delay = match result {
             Ok(true) => continue,
             Ok(false) => IDLE_WAIT,
@@ -1402,12 +1408,12 @@ mod tests {
             };
             let old_retry = pending(&db)?;
             let request = "f1000000000000000000000000000006".to_owned();
-            let (line, repertoire) = db.query_row("SELECT id,repertoire_id FROM active_opening_routes", [],
+            let (line, repertoire): (String, String) = db.query_row("SELECT id,repertoire_id FROM active_opening_routes", [],
                 |r| Ok((r.get(0)?, r.get(1)?)))?;
             let dataset = db::dataset(&db)?;
             focus::apply(&mut db, focus::Command::Start {
                 dataset, request: request.clone(), day: daily_store::day_at(now)?, expected: 0,
-                scope: focus::Scope { repertoire, line: Some(line), color: "white".into() },
+                scope: focus::Scope { repertoire, line: Some(line.clone()), color: "white".into() },
             }, now)?;
             imported_game(&db, now, "Bb5")?;
             recover_forward(&path)?;
@@ -1418,11 +1424,12 @@ mod tests {
             view = play_parent(&mut db, now, &view, "g1f3", "recall")?;
             let again = study_command(&mut db, now, &view, json!({"kind":"play","movement":"f1b5"}))?;
             assert_eq!(again["opening"]["feedback"]["rating"], "Again");
-            if prior {
-                assert_eq!(pending(&db)?, old_retry);
-            } else {
-                assert_eq!(pending(&db)?.unwrap().2, Some(request));
-            }
+            assert_eq!(pending(&db)?, old_retry, "the route miss preserves an independent repeat");
+            assert_eq!(
+                db.query_row("SELECT line,card FROM opening_route_miss", [],
+                    |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?)))?,
+                (line, cards[2].clone()),
+            );
         }
         Ok(())
     }

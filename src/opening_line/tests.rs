@@ -236,6 +236,74 @@ fn italian_targets_in_both_orders_recall_shared_prefix_once_and_stop_at_target()
 }
 
 #[test]
+fn accepted_miss_handoff_survives_day_rollover_or_authored_reply_withdrawal() -> Result<()> {
+    for (withdraw, target_miss) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut f = Fixture::new()?;
+        let cards = f.route(&GP)?;
+        let prompt = f.start(&cards[3])?;
+        let (prompt, index, correction, moves) = if target_miss {
+            (f.prefix(prompt, false)?, 3, "c2c3", json!(["c2c3"]))
+        } else {
+            (prompt, 0, "e2e4", json!(["e2e4", "e7e5"]))
+        };
+        let miss = f.input(&prompt, json!({"kind": "play", "movement": "d2d4"}));
+        let accepted = f.command(miss.clone())?;
+        assert_eq!(
+            accepted.reply["view"]["opening"]["feedback"]["rating"],
+            "Again"
+        );
+        if withdraw {
+            f.db.execute("UPDATE cards SET active=0 WHERE id=?1", [&cards[3]])?;
+        } else {
+            f.now += 86_400;
+        }
+        let writes = f.db.total_changes();
+        let retained =
+            serde_json::to_value(current_at(&f.db, f.now)?.context("accepted feedback")?)?;
+        assert_eq!(retained["opening"]["phase"], "correction");
+        assert_eq!(f.command(miss)?.reply, accepted.reply);
+        assert_eq!(f.db.total_changes(), writes);
+        f.db.flush_prepared_statement_cache();
+        f.db.authorizer(Some(|event: AuthContext<'_>| match event.action {
+            AuthAction::Read { table_name, .. }
+                if !matches!(
+                    table_name,
+                    "metadata"
+                        | "opening_session_receipt"
+                        | "opening_command_archive"
+                        | "opening_session_current"
+                        | "opening_session_run"
+                ) =>
+            {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        for kind in ["advance", "replay", "reveal", "leave"] {
+            let error = f.send(&retained, json!({"kind": kind})).unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<Conflict>(),
+                Some(Conflict::Attempt)
+            ));
+        }
+        f.db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert_eq!(f.db.total_changes(), writes);
+        let terminal = f.play(&retained, correction)?;
+        assert_eq!(terminal["opening"]["phase"], "complete");
+        assert_eq!(terminal["opening"]["index"], index);
+        assert_eq!(terminal["opening"]["feedback"]["moves"], moves);
+        assert_eq!(
+            terminal["opening"]["assessment"],
+            retained["opening"]["assessment"]
+        );
+        let leave = f.command(f.input(&terminal, json!({"kind":"leave"})))?;
+        assert!(leave.reply["view"].is_null());
+        assert_eq!(f.assessments()?, 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn passive_current_cannot_resume_yesterdays_deep_prompt_as_todays_recall() -> Result<()> {
     let mut f = Fixture::new()?;
     let cards = f.route(&GP)?;
@@ -346,7 +414,7 @@ fn a_context_miss_is_again_once_and_correction_is_ungraded() -> Result<()> {
     assert!(replayed.finished.is_none());
     assert_eq!(writes, f.db.total_changes());
     let corrected = f.play(&correction, "e2e4")?;
-    assert_eq!(corrected["opening"]["phase"], "accepted");
+    assert_eq!(corrected["opening"]["phase"], "complete");
     assert_eq!(
         corrected["opening"]["feedback"]["moves"],
         json!(["e2e4", "e7e5"])
@@ -825,7 +893,9 @@ fn departure_disclosure_requires_the_current_revealed_revision() -> Result<()> {
         cards[0]
     );
     let accepted = f.play(&revealed, "e2e4")?;
-    let next = f.advance(&accepted)?;
+    assert_eq!(accepted["opening"]["phase"], "complete");
+    f.send(&accepted, json!({"kind":"leave"}))?;
+    let next = f.start(&cards[3])?;
     assert!(disclosed_step(&f.db, query(&accepted))?.is_none());
     assert!(disclosed_step(&f.db, query(&next))?.is_none());
     Ok(())

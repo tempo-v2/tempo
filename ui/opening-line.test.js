@@ -50,10 +50,17 @@ function italianCommands(title, miss, nudge, label) {
   if (nudge) steps.push([{ kind: "play", movement: "d2d4" }, card(beforeReview, reviewLegal, {
     revision: ++revision, index: 3, phase: "prompt", role: "scheduled", repertoire_nudge: true,
   })]);
-  if (miss) steps.push([{ kind: "reveal" }, card(beforeReview, reviewLegal, {
+  if (miss) steps.push([miss === "reveal" ? { kind: "reveal" } : { kind: "play", movement: "h2h3" }, card(beforeReview, reviewLegal, {
     revision: ++revision, index: 3, phase: "correction", role: null, guide: "c2c3",
     assessment: 21, feedback: { ...reviewFeedback, moves: [] },
   }), [21, "Again"]]);
+  if (miss) {
+    steps.push([{ kind: "play", movement: "c2c3" }, card(afterReview.fen(), [], {
+      revision: ++revision, index: 3, phase: "complete", role: null,
+      assessment: 21, feedback: reviewFeedback,
+    })], [{ kind: "leave" }, null]);
+    return { initial, steps };
+  }
   steps.push([{ kind: "play", movement: "c2c3" }, card(afterReview.fen(), [], {
     revision: ++revision, index: 3, phase: "accepted", role: null,
     assessment: 21, feedback: reviewFeedback,
@@ -181,32 +188,70 @@ test("mounted Study delivers the same opening commands and effects for every tit
 
   const armTimer = globalThis.setTimeout;
   let holdFocusRetry = false;
+  let releaseFocusRetry;
   let completionTimers = 0;
+  let attemptDeadline;
   const attemptTimers = t.mock.method(globalThis, "setTimeout", (callback, delay, ...args) => {
     if (delay === 800) completionTimers += 1;
-    return armTimer(callback, holdFocusRetry && delay === 100 ? 300 : delay === 3000 || delay === 5000 ? 25 : delay, ...args);
+    if (delay === 3000 || delay === 5000) {
+      attemptDeadline = { delay, expire: () => callback(...args) };
+    }
+    if (holdFocusRetry && delay === 100) {
+      const timer = armTimer(callback, 60_000, ...args);
+      releaseFocusRetry = () => {
+        clearTimeout(timer);
+        callback(...args);
+      };
+      return timer;
+    }
+    return armTimer(callback, delay, ...args);
   });
+  function loseDelivery(delay) {
+    // attemptApi arms its deadline synchronously before fetch. Capture the
+    // exact deadline so another request cannot replace it before body decoding.
+    assert.equal(attemptDeadline?.delay, delay);
+    const { expire } = attemptDeadline;
+    return () => {
+      queueMicrotask(expire);
+      return new Promise(() => {});
+    };
+  }
   try {
     const titles = [() => "Italian opening", revision => revision === 6 ? "Before rename" : "After rename", () => undefined];
-    for (const { miss, nudge, earlyLeave } of [{}, { miss: true }, { nudge: true }, { earlyLeave: true }]) {
+    for (const { miss, nudge, earlyLeave, interrupted, retained, edited } of [
+      {}, { miss: "reveal" }, { miss: "wrong" }, { nudge: true }, { earlyLeave: true },
+      { interrupted: true }, { interrupted: true, retained: true }, { edited: true },
+    ]) {
       let baseline;
-      for (const title of earlyLeave ? titles.slice(0, 1) : titles) {
+      for (const title of earlyLeave || edited ? titles.slice(0, 1) : titles) {
         desktop = title(6) !== undefined;
         const module = { exports: {} };
         new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
         const { Study, Notifications, ToastOutlet } = module.exports;
         const label = title(6) ? "Italian repertoire" : null;
-        const { initial, steps: lineSteps } = italianCommands(title, miss, nudge, label);
-        const steps = earlyLeave ? [[{ kind: "leave" }, null]] : lineSteps;
+        const { initial: prompt, steps: lineSteps } = italianCommands(title, miss, nudge, label);
+        const accepted = lineSteps[0][1];
+        const changed = { ...accepted, fen: prompt.fen, opening: {
+          ...accepted.opening, phase: "changed", revision: accepted.opening.revision + 1,
+          feedback: null, assessment: null,
+        } };
+        const initial = retained || edited ? changed : prompt;
+        const leave = [{ kind: "leave" }, null];
+        const steps = earlyLeave || retained || edited ? [leave] : interrupted
+          ? [lineSteps[0], [{ kind: "advance" }, changed], leave] : lineSteps;
         let current = initial;
         const trace = { commands: [], posted: [], next: [], saved: [], resolved: [], effects: [] };
         let notesReads = 0;
-        const probeMenu = !miss && !nudge && !earlyLeave && title(6) === "Italian opening";
+        const probeMenu = !edited && !miss && !nudge && !earlyLeave && !interrupted && title(6) === "Italian opening";
         const playReply = probeMenu ? Promise.withResolvers() : null;
         const leaveReply = probeMenu || earlyLeave ? Promise.withResolvers() : null;
         const nextReply = probeMenu ? Promise.withResolvers() : null;
         let lostReviewReceipt;
         let malformedAdvanceReceipt;
+        let lostOpeningReceipt;
+        let retryOpeningReply;
+        let firstCurrent = true;
+        let editedReads = 0;
         globalThis.openingJournal = {
           pending: null,
           leave: null,
@@ -233,7 +278,17 @@ test("mounted Study delivers the same opening commands and effects for every tit
           const url = new URL(path, "http://tempo.test");
           switch (url.pathname) {
             case "/api/context": return Response.json({ dataset });
-            case "/api/study": return Response.json(current);
+            case "/api/study":
+              if (edited && trace.next.length) {
+                editedReads += 1;
+                if (editedReads <= 4) return Response.json({ code: "view_unavailable" }, { status: 503 });
+                return Response.json({ ...prompt, attempt: run + 1, opening: { ...prompt.opening, run: run + 1 } });
+              }
+              if (retained && firstCurrent) {
+                Object.defineProperty(document, "hidden", { value: true, configurable: true });
+                firstCurrent = false;
+              }
+              return Response.json(current);
             case "/api/study/opening-corrections": return Response.json({ state: "unavailable" });
             case "/api/study/counts":
               return Response.json({ dataset, day, reviews: 1, new: 1, captured: 0, games: 0, immediate: 0, preparing: false });
@@ -248,14 +303,24 @@ test("mounted Study delivers the same opening commands and effects for every tit
               const next = JSON.parse(options.body);
               assert.deepEqual(next, { dataset, after: null });
               trace.next.push(next);
-              if (trace.next.length === 1) return new Promise(() => {});
+              if (edited) return Response.json({ code: "stale_dataset" }, { status: 409 });
+              if (trace.next.length === 1) return loseDelivery(3000)();
               if (nextReply) await nextReply.promise;
-              return Response.json(null);
+              return Response.json(interrupted ? {
+                ...prompt, attempt: run + 1, opening: { ...prompt.opening, run: run + 1 },
+              } : null);
             }
             case "/api/study/opening-line": {
               const intent = JSON.parse(options.body);
               assert.deepEqual(intent, globalThis.openingJournal.pending.intent);
               trace.posted.push(intent);
+              if (lostOpeningReceipt?.revision === intent.revision) {
+                assert.deepEqual(intent, trace.commands.at(-1), "recover the exact interrupted command");
+                const receipt = lostOpeningReceipt;
+                lostOpeningReceipt = null;
+                await retryOpeningReply.promise;
+                return Response.json(receipt);
+              }
               if (lostReviewReceipt?.revision === intent.revision) {
                 assert.deepEqual(intent, trace.commands[0], "recover the original unanswered delivery");
                 return Response.json(lostReviewReceipt);
@@ -270,9 +335,13 @@ test("mounted Study delivers the same opening commands and effects for every tit
               if (effect) trace.effects.push(effect);
               current = view;
               const receipt = { ...intent, view };
-              if ((miss && action.kind === "reveal") || (nudge && view?.opening.repertoire_nudge)) {
+              if (interrupted && (action.kind === "advance" || action.kind === "leave")) {
+                lostOpeningReceipt = receipt;
+                return { ok: true, json: loseDelivery(5000) };
+              }
+              if ((miss && intent.revision === prompt.opening.revision) || (nudge && view?.opening.repertoire_nudge)) {
                 lostReviewReceipt = receipt;
-                return { ok: true, json: () => new Promise(() => {}) };
+                return { ok: true, json: loseDelivery(5000) };
               }
               if (nudge && action.kind === "advance" && !malformedAdvanceReceipt) {
                 malformedAdvanceReceipt = receipt;
@@ -295,14 +364,86 @@ test("mounted Study delivers the same opening commands and effects for every tit
         const root = createRoot(document.querySelector("main"));
         try {
           const sounds = { play() {}, cancel() {} };
-          await act(async () => root.render(createElement(Notifications, null,
-            createElement(Study, { sounds, playbackDelayMs: 0, onEditCard: () => assert.fail("unexpected editor") }),
-            createElement(ToastOutlet, { surface: "page" }))));
-          await until(() => button("Reveal answer") &&
+          const render = (overlayOpen = false) => root.render(createElement(Notifications, null,
+            createElement(Study, { sounds, overlayOpen, openingEdited: edited ? { dataset } : undefined, playbackDelayMs: 0, onEditCard: () => assert.fail("unexpected editor") }),
+            createElement(ToastOutlet, { surface: "page" })));
+          await act(async () => render());
+          if (edited) {
+            await until(() => button("Retry next card"), "the edited opening handed off its accepted Leave");
+            assert.deepEqual(trace.resolved, trace.posted);
+            assert.deepEqual(trace.posted.map(intent => intent.action.kind), ["leave"]);
+            await act(async () => button("Retry next card").click());
+            await until(() => button("Retry"), "Current exhausted its read budget", 450);
+            assert.equal(editedReads, 4);
+            assert.equal(document.querySelector(".board-display"), null);
+            assert.ok(document.querySelector(".study-board-wait").contains(button("Retry")));
+            await act(async () => button("Retry").click());
+            await until(() => button("Reveal answer"), "manual recovery adopted the authoritative successor");
+            assert.equal(editedReads, 5);
+            assert.equal(trace.next.length, 1);
+            assert.equal(trace.posted.length, 1);
+            assert.deepEqual(trace.effects, []);
+            continue;
+          }
+          await until(() => retained ? !!document.querySelector(".board-display") : button("Reveal answer") &&
             document.querySelector(".study-queue-summary").textContent.includes("1 review"),
-          "blind c3 review and aggregate counts arrive");
+          "opening board and aggregate counts arrive");
           assertQuietScreen();
           assertNoActiveCount();
+          if (interrupted) {
+            if (!retained) {
+              await move("c2c3");
+              await until(() => button("Retry"), "the accepted Advance lost its response");
+              assert.deepEqual(trace.posted.map(intent => intent.action.kind), ["play", "advance"]);
+              assert.deepEqual(trace.effects, [[21, "Good"]]);
+              retryOpeningReply = Promise.withResolvers();
+              await clickAction("Retry");
+              await openMenu();
+              await act(async () => retryOpeningReply.resolve());
+              await until(() => trace.resolved.length === 2, "Advance is recovered with actions open");
+              assert.ok(document.querySelector("dialog[open]"));
+              assert.equal(button("Next card"), undefined);
+              assert.doesNotMatch(document.querySelector("main").textContent, /Opening work changed/);
+              assert.deepEqual(trace.posted.map(intent => intent.action.kind), ["play", "advance", "advance"]);
+              await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
+            } else {
+              assert.deepEqual(trace.posted, [], "a hidden retained interruption cannot send Leave");
+              await act(async () => render(true));
+              await act(async () => {
+                delete document.hidden;
+                document.dispatchEvent(new window.Event("visibilitychange"));
+              });
+              assert.deepEqual(trace.posted, [], "an overlay still holds the now-visible interruption");
+              Object.defineProperty(document, "hidden", { value: true, configurable: true });
+              await act(async () => render());
+              await act(async () => {
+                delete document.hidden;
+                document.dispatchEvent(new window.Event("visibilitychange"));
+              });
+            }
+            await until(() => button("Retry"), "automatic Leave was accepted but its response was lost");
+            assert.equal(trace.posted.at(-1).action.kind, "leave");
+            assert.equal(trace.next.length, 0, "Next waits for the exact Leave receipt");
+            retryOpeningReply = Promise.withResolvers();
+            await clickAction("Retry");
+            await openMenu();
+            await act(async () => retryOpeningReply.resolve());
+            await until(() => globalThis.openingJournal.leave, "the original Leave was acknowledged");
+            assert.equal(trace.next.length, 0, "accepted Leave holds Next while the menu is open");
+            assert.deepEqual(trace.posted.at(-1), trace.posted.at(-2));
+            await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
+            await until(() => button("Retry next card"), "interrupted Next offers Next-only recovery");
+            const beforeNextRetry = trace.posted.length;
+            await clickAction("Retry next card");
+            await until(() => button("Reveal answer") && !globalThis.openingJournal.leave,
+              "the successor arrives without a separate opening Next card action");
+            assert.equal(trace.next.length, 2);
+            assert.equal(trace.posted.length, beforeNextRetry);
+            assert.deepEqual(trace.effects, retained ? [] : [[21, "Good"]]);
+            if (baseline) assert.deepEqual(trace, baseline);
+            else baseline = trace;
+            continue;
+          }
           assert.equal(menuTrigger().closest(".floating-actions").getAttribute("data-side"), desktop ? "right" : null);
           const board = document.querySelector(".board-display");
           await act(async () => {
@@ -330,24 +471,20 @@ test("mounted Study delivers the same opening commands and effects for every tit
             continue;
           }
           if (miss) {
-            await clickAction("Reveal answer");
-            await until(() => button("Retry") || button("Play shown move"), "uncertain answer can recover");
+            if (miss === "reveal") await clickAction("Reveal answer");
+            else await move("h2h3");
+            await until(() => button("Retry"), "uncertain answer can recover");
             assert.equal(trace.next.length, 0);
-            if (!button("Play shown move")) {
-              assert.ok(menuTrigger().hasAttribute("aria-describedby"));
-              assert.match(document.querySelector("main").textContent, /outcome is unknown/);
-              await clickAction("Retry");
-            }
-            await until(() => button("Play shown move"), "Again produces guided correction");
-            assert.match(document.querySelector("main").textContent, /Marked for review/);
-            assertQuietScreen();
-            assertNoActiveCount();
-            if (desktop) await clickAction("Play shown move");
-            else await act(async () => {
-              const space = new window.Event("keydown", { cancelable: true });
-              Object.defineProperty(space, "code", { value: "Space" });
-              window.dispatchEvent(space);
-            });
+            assert.ok(menuTrigger().hasAttribute("aria-describedby"));
+            assert.match(document.querySelector("main").textContent, /outcome is unknown/);
+            await clickAction("Retry");
+            await until(() => document.querySelector("main").textContent.includes("Correct the move: c3") || trace.posted.length > 2, "the correction is available");
+            assert.equal(trace.posted.length, 2, "the browser must wait for the learner's correction");
+            assert.equal(trace.next.length, 0);
+            assert.equal(button("Leave line"), undefined);
+            assert.match(document.querySelector("main").textContent, /Correct the move: c3/);
+            if (miss === "reveal") await clickAction("Play shown move");
+            else await move("c2c3");
           } else {
             if (nudge) {
               await move("d2d4");
@@ -378,22 +515,24 @@ test("mounted Study delivers the same opening commands and effects for every tit
             assert.doesNotMatch(document.querySelector("main").textContent, /Try the move for/);
             await clickAction("Retry");
           }
-          await until(() => current?.opening.role === "recall" && button("Reveal answer"), "d4 remains a blind recall");
-          assert.doesNotMatch(document.querySelector("main").textContent, /Play b4/);
-          assertNoActiveCount();
-          await move("d2d4");
-          await until(() => current?.opening.role === "teach" && !button("Reveal answer"), "b4 is taught in the same run");
-          assert.equal(button("Reveal answer"), undefined);
-          assertQuietScreen();
-          assert.equal(notesReads, 0, "saved notes stay unloaded until requested in the menu");
-          await openMenu();
-          await until(() => document.querySelector("dialog[open]")?.textContent.includes("Saved opening note"),
-            "the actions menu shows the saved note");
-          assert.match(document.querySelector("dialog[open]").textContent, /Play b4/);
-          assert.equal(notesReads, 1);
-          await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
-          assertNoActiveCount();
-          await move("b2b4");
+          if (!miss) {
+            await until(() => current?.opening.role === "recall" && button("Reveal answer"), "d4 remains a blind recall");
+            assert.doesNotMatch(document.querySelector("main").textContent, /Play b4/);
+            assertNoActiveCount();
+            await move("d2d4");
+            await until(() => current?.opening.role === "teach" && !button("Reveal answer"), "b4 is taught in the same run");
+            assert.equal(button("Reveal answer"), undefined);
+            assertQuietScreen();
+            assert.equal(notesReads, 0, "saved notes stay unloaded until requested in the menu");
+            await openMenu();
+            await until(() => document.querySelector("dialog[open]")?.textContent.includes("Saved opening note"),
+              "the actions menu shows the saved note");
+            assert.match(document.querySelector("dialog[open]").textContent, /Play b4/);
+            assert.equal(notesReads, 1);
+            await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
+            assertNoActiveCount();
+            await move("b2b4");
+          }
           if (leaveReply) {
             await until(() => trace.commands.at(-1)?.action.kind === "leave", "final glide sends Leave");
             await openMenu();
@@ -411,7 +550,7 @@ test("mounted Study delivers the same opening commands and effects for every tit
           assert.equal(completionTimers, 0, "opening Leave has no separate completion-display timer");
           assert.doesNotMatch(document.querySelector("main").textContent, /Opening review complete|Practiced b4/);
           assert.equal(globalThis.openingJournal.pending, null);
-          assert.deepEqual(trace.effects, [[21, miss ? "Again" : "Good"], [22, "Good"]]);
+          assert.deepEqual(trace.effects, miss ? [[21, "Again"]] : [[21, "Good"], [22, "Good"]]);
           assert.deepEqual(trace.resolved, trace.commands);
           assert.deepEqual(trace.saved.map(entry => entry.intent), trace.commands);
           const deliveries = trace.commands.flatMap((intent, index) =>
@@ -434,6 +573,8 @@ test("mounted Study delivers the same opening commands and effects for every tit
           if (baseline) assert.deepEqual(trace, baseline);
           else baseline = trace;
         } finally {
+          if (retained) delete document.hidden;
+          retryOpeningReply?.resolve();
           playReply?.resolve();
           leaveReply?.resolve();
           nextReply?.resolve();
@@ -613,13 +754,14 @@ test("mounted Study delivers the same opening commands and effects for every tit
       for (const change of ["end", "peer"]) {
         replacement = false;
         holdFocusRetry = true;
+        releaseFocusRetry = undefined;
         deliveries = 0;
         preparingDeliveries = 1;
         observedNextScopes = [];
         const originalFocus = { dataset, request: "original-focus", day,
           scope: { repertoire: "italian", color: "white", line: "selected" }, remaining_slots: 1, paused: false };
         focus = originalFocus;
-        const now = performance.now();
+        let now = performance.now();
         const clock = t.mock.method(performance, "now", () => now);
         try {
           await act(async () => render(change));
@@ -627,15 +769,24 @@ test("mounted Study delivers the same opening commands and effects for every tit
           await act(async () => click("Next card"));
           await until(() => main.textContent.includes("Preparing the next card"), "the focused Next retry is pending");
           assert.deepEqual(observedNextScopes, [originalFocus.request]);
+          assert.equal(typeof releaseFocusRetry, "function", "the original automatic retry was scheduled");
+          const expireOriginalRetry = releaseFocusRetry;
           if (change === "end") {
             await act(async () => click("End focused study"));
             await until(() => focusStops === 1 && !button("End focused study"), "the Focus stop has settled");
           } else {
             focus = { ...originalFocus, request: "peer-focus", scope: { ...originalFocus.scope, line: null } };
-            await act(async () => window.dispatchEvent(new window.Event("focus")));
+            for (const hidden of [true, false]) {
+              await act(async () => {
+                document.hidden = hidden;
+                document.dispatchEvent(new window.Event("visibilitychange"));
+              });
+            }
             await until(() => main.textContent.includes("Learning new moves from a repertoire"), "Study observes the peer's Focus");
           }
-          await act(() => new Promise(resolve => armTimer(resolve, 350)));
+          // Exercise a timer whose callback was already queued when Focus changed.
+          now += 350;
+          await act(async () => expireOriginalRetry());
           assert.equal(deliveries, 1, "changed Focus retires the automatic retry in the same mount");
           assert.match(main.textContent, /Again/);
           await act(async () => click("Retry next card"));
@@ -743,6 +894,23 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
     }
     assert.deepEqual(commands, [{ kind: "advance" }, { kind: "advance" }]);
 
+    const oldMiss = structuredClone(retained);
+    oldMiss.opening.assessment = 21;
+    Object.assign(oldMiss.opening.feedback, { correct: false, shown: "e2e4", rating: "Again" });
+    const resumed = createRoot(document.querySelector("main"));
+    try {
+      await act(async () => resumed.render(createElement(OpeningLineBoard, {
+        card: decodeOpeningLine(oldMiss, dataset),
+        send: command => commands.push(command),
+        playbackDelayMs: 0,
+        sounds: { cancel() {}, play() {}, activation() {} },
+      })));
+      assert.deepEqual(commands.at(-1), { kind: "leave" },
+        "an accepted predecessor correction hands off without advancing its line");
+    } finally {
+      await act(async () => resumed.unmount());
+    }
+
     const root = createRoot(document.querySelector("main"));
     const view = structuredClone(retained);
     view.fen = before;
@@ -753,8 +921,9 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
     });
     const card = decodeOpeningLine(view, dataset);
     const sounds = { cancel() {}, play() {}, activation() {} };
-    const render = blocked => act(async () => root.render(createElement(OpeningLineBoard, {
-      card, blocked, send: () => {}, playbackDelayMs: 0, sounds, actionsOpen: true,
+    const handoff = [];
+    const render = (blocked, actionsOpen = true) => act(async () => root.render(createElement(OpeningLineBoard, {
+      card, blocked, send: action => handoff.push(action), playbackDelayMs: 0, sounds, actionsOpen,
     })));
     try {
       await render(false);
@@ -765,8 +934,9 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
       deferFeedback = true;
       await render(false);
       assert.equal(signals.length, 2, "the current result starts one of each optional read");
-      assert.equal([...document.querySelectorAll("button")].find(button => button.textContent === "Play shown move")?.disabled,
-        false, "optional reads do not gate a correction");
+      await render(false, false);
+      assert.deepEqual(handoff, [], "feedback never plays the correction for the learner");
+      assert.match(document.querySelector("main").textContent, /Correct the move: e4/);
       await render(true);
       assert.ok(signals.every(signal => signal.aborted), "an invalidated Study card cancels both reads");
       await act(async () => deferred.resolve());

@@ -193,7 +193,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const root = createRoot(document.querySelector("main"));
       const board = () => document.querySelector('[aria-label="Interactive chessboard"]');
       const played = () => [...document.querySelectorAll('[aria-label="Game moves"] button')].map(button => button.textContent);
-      const button = label => [...document.querySelectorAll("button")].find(button => button.textContent === label);
+      const button = label => [...document.querySelectorAll("button")].find(button => (button.textContent === label || button.dataset.san === label));
       const click = label => { assert.ok(button(label) && !button(label).disabled, label); button(label).click(); };
       async function waitForBook(count) {
         for (let tick = 0; tick < 50 && bookReads.length < count; tick += 1) {
@@ -727,7 +727,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       default: unexpected.push(path); return Response.json({}, { status: 404 });
     }
   });
-  const button = label => [...document.querySelectorAll("button")].find(button => button.textContent === label);
+  const button = label => [...document.querySelectorAll("button")].find(button => (button.textContent === label || button.dataset.san === label));
   const click = label => act(async () => {
     const target = button(label);
     assert.ok(target && !target.disabled, label);
@@ -1176,7 +1176,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
 
     async function openLibrary() {
       await click("Openings");
-      await click("Library");
+      await click("Repertoires");
     }
     await openLibrary();
     assert.deepEqual(repertoireReads.at(-1), { expected: "A", active: "A" });
@@ -1437,7 +1437,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(document.querySelector("h1").textContent, "Opening Patterns", "detached acceptance cannot navigate");
     assert.equal(session.get(parkedA), JSON.stringify(newerDraft), "a newer parked request for the same continuation survives");
 
-    await click("Library");
+    await click("Repertoires");
     await click("Create a line");
     await playA3();
     await submit("Save opening");
@@ -1753,7 +1753,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.deepEqual(deliveries.at(-1).route, deletedDestination.route);
     assert.equal(local.has(journalKey), false);
 
-    await click("Library");
+    await click("Repertoires");
     manualGame = true;
     session.set("tempo-opening-browser", JSON.stringify({ dataset: "A", game: caroMoves, gamePly: caroMoves.length,
       selected: { id: "saved", color: "white", example_line: "A repertoire" } }));

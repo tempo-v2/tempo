@@ -1162,8 +1162,8 @@ impl std::error::Error for OverBudget {}
 pub const ONLINE_WRITE_LIMIT: usize = 128;
 // Reply, catalog membership, prepared membership, availability stamp, and revisions.
 pub const OPENING_REPLY_WRITES: usize = 8;
-// Route payload, catalog membership, line and daily revisions, and a restored label.
-pub const OPENING_LINE_WRITES: usize = 6;
+// Route payload, catalog membership and incarnation, line and daily revisions, and a restored label.
+pub const OPENING_LINE_WRITES: usize = 7;
 
 pub fn check_opening_write_budget(db: &Connection, before: u64) -> Result<()> {
     ensure!(
@@ -1873,11 +1873,66 @@ pub(crate) fn tactic_origin(db: &Connection, card: &str) -> Result<Option<(Strin
     ).optional()?)
 }
 
+pub(crate) struct GameMaterialRecipe {
+    pub label: String,
+    pub theme: chess::PuzzleTheme,
+    pub branches: Vec<crate::full_line::Branch>,
+}
+
+/// Address the active, already-qualified material recipe owned by this occurrence.
+/// A predecessor capture retains its typed theme when bound to published branches.
+pub(crate) fn game_material_recipe(
+    db: &Connection, game: &str, ply: usize, fen: &str, played: &str,
+) -> Result<Option<GameMaterialRecipe>> {
+    let saved: Option<(String, Option<String>, Option<String>, bool, bool)> = db.query_row(
+        "SELECT t.name,CASE WHEN octet_length(c.answers)<=4096 THEN c.answers END,
+                CASE WHEN octet_length(v.branches)<=65536 THEN v.branches END,l.card IS NOT NULL,t.game_discovery
+         FROM tactics t JOIN cards c ON c.id=t.id
+         LEFT JOIN lichess_cards l ON l.card=t.id
+         LEFT JOIN lichess_versions v ON v.puzzle=l.puzzle AND v.version=l.version AND v.fen=c.fen
+         WHERE t.game_id=?1 AND t.game_ply=?2 AND c.fen=?3 AND c.played_move=?4
+           AND t.retired=0 AND c.quarantined=0 AND c.kind='tactic'
+           AND ((l.card IS NULL AND t.game_discovery=0) OR v.branches IS NOT NULL)",
+        params![game, ply, fen, played], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    ).optional()?;
+    let Some((label, Some(answers), branches, full_line, discovery)) = saved else { return Ok(None) };
+    let Ok(answers) = serde_json::from_str::<Vec<String>>(&answers) else { return Ok(None) };
+    if answers.iter().any(|root| root == played) {
+        return Ok(None);
+    }
+    let (theme, branches) = if let Some(branches) = branches {
+        let Ok(branches) = serde_json::from_str::<Vec<crate::full_line::Branch>>(&branches) else { return Ok(None) };
+        let roots = branches.iter().filter_map(|branch| branch.moves.first()).collect::<std::collections::BTreeSet<_>>();
+        if roots != answers.iter().collect() {
+            return Ok(None);
+        }
+        let theme = if discovery { chess::PuzzleTheme::Unclassified } else { chess::PuzzleTheme::HangingPiece };
+        (theme, branches)
+    } else if full_line {
+        return Ok(None);
+    } else {
+        let branches = answers.into_iter().map(|movement| crate::full_line::Branch {
+            moves: vec![movement], endings: Vec::new(), checkmate_finish: false,
+        }).collect();
+        (chess::PuzzleTheme::HangingPiece, branches)
+    };
+    Ok(Some(GameMaterialRecipe { label, theme, branches }))
+}
+
+#[cfg(test)]
 pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
-    let mut q = db.prepare(
+    tactics_page(db, after, "tactic_listed", "")
+}
+
+pub(crate) fn personal_tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
+    tactics_page(db, after, "tactic_personal_listed", "AND game_id IS NULL")
+}
+
+fn tactics_page(db: &Connection, after: &str, index: &str, predicate: &str) -> Result<Vec<Tactic>> {
+    let mut q = db.prepare(&format!(
         "WITH page AS MATERIALIZED (
              SELECT id,name,route,game_id,game_ply,source_url
-             FROM tactics WHERE id>?1 AND retired=0 ORDER BY id LIMIT 100
+             FROM tactics INDEXED BY {index} WHERE id>?1 AND retired=0 {predicate} ORDER BY id LIMIT 100
          )
          SELECT page.id,page.name,
                 CASE WHEN v.fen IS NULL THEN page.route
@@ -1887,7 +1942,7 @@ pub fn tactics(db: &Connection, after: &str) -> Result<Vec<Tactic>> {
          LEFT JOIN lichess_cards b ON b.card=page.id
          LEFT JOIN lichess_versions v ON v.puzzle=b.puzzle AND v.version=b.version
          ORDER BY page.id",
-    )?;
+    ))?;
     Ok(q.query_map([after], tactic_row)?
         .collect::<rusqlite::Result<_>>()?)
 }
@@ -2328,6 +2383,25 @@ fn apply_tactic_intake(
     Ok(plan.id.clone())
 }
 
+/// The existing verified tactic identity for one game decision.
+pub(crate) fn game_study_candidate(db: &Connection, game: &str, ply: i64) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT id FROM tactics WHERE game_id=?1 AND game_ply=?2",
+        (game, ply), |row| row.get(0),
+    ).optional()?)
+}
+
+/// Current collection authority for one tactic's rebuildable Queue projection.
+pub(crate) fn game_study_due_exempt(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM game_puzzle_study s JOIN lichess_cards b ON b.card=s.card
+             WHERE s.card=?1 AND s.publication_current=1 AND (s.bound_puzzle,s.bound_version)=(b.puzzle,b.version)
+         )",
+        [card], |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn publish_game_puzzle_day(
     db: &Connection,
     card: &str,
@@ -2426,9 +2500,72 @@ pub(crate) fn capture_queue_impact(
 
 pub(crate) fn active_game_material(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM tactics WHERE game_id=?1 AND game_ply=?2 AND retired=0)",
+        "SELECT EXISTS(SELECT 1 FROM tactics WHERE game_id=?1 AND game_ply=?2 AND retired=0
+            AND NOT EXISTS(SELECT 1 FROM game_mate_cards WHERE card=tactics.id))",
         params![game, ply],
         |row| row.get(0),
+    )?)
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct RetainedGameMaterial {
+    pub card: String,
+    pub route: Route,
+    pub answers: Vec<String>,
+}
+
+const RETAINED_GAME_MATERIAL: &str = "SELECT t.id,
+    CASE WHEN octet_length(t.route)<=4096 THEN t.route END,
+    CASE WHEN octet_length(c.answers)<=4096 THEN c.answers END
+    FROM tactics t JOIN cards c ON c.id=t.id";
+
+type RetainedMaterialRow = (String, String, String);
+
+fn retained_material_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RetainedMaterialRow> {
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+fn decode_retained_material((card, route, answers): RetainedMaterialRow) -> Result<RetainedGameMaterial> {
+    Ok(RetainedGameMaterial {
+        card,
+        route: serde_json::from_str(&route)?,
+        answers: serde_json::from_str(&answers)?,
+    })
+}
+
+/// Enumerate the active game-generated cohort for a stopped benchmark snapshot.
+pub(crate) fn benchmark_game_tactic_ids(db: &Connection) -> Result<Vec<String>> {
+    const MAX_CARDS: usize = 50_000;
+    let mut query = db.prepare(
+        "SELECT id FROM tactics WHERE game_id IS NOT NULL AND retired=0 ORDER BY id LIMIT ?1",
+    )?;
+    let ids = query.query_map([MAX_CARDS + 1], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(ids.len() <= MAX_CARDS, "Benchmark cohort exceeds the inventory bound");
+    Ok(ids)
+}
+
+/// One bounded Catalog row at a time for the stopped material safety migration.
+pub(crate) fn next_retained_game_material(
+    db: &Connection,
+    after: &str,
+) -> Result<Option<RetainedGameMaterial>> {
+    db.query_row(
+        &format!("{RETAINED_GAME_MATERIAL} WHERE t.id>?1 AND t.game_id IS NOT NULL
+                  AND t.retired=0 ORDER BY t.id LIMIT 1"),
+        [after],
+        retained_material_row,
+    )
+    .optional()?
+    .map(decode_retained_material)
+    .transpose()
+}
+
+pub(crate) fn retained_game_material(db: &Connection, card: &str) -> Result<RetainedGameMaterial> {
+    decode_retained_material(db.query_row(
+        &format!("{RETAINED_GAME_MATERIAL} WHERE t.id=?1 AND t.game_id IS NOT NULL"),
+        [card],
+        retained_material_row,
     )?)
 }
 
@@ -2544,7 +2681,8 @@ fn revise_game_line(
 
 pub(crate) fn withdraw_game_material_at(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     Ok(db.execute(
-        "UPDATE tactics SET retired=1 WHERE game_id=?1 AND game_ply=?2 AND retired=0",
+        "UPDATE tactics SET retired=1 WHERE game_id=?1 AND game_ply=?2 AND retired=0
+            AND NOT EXISTS(SELECT 1 FROM game_mate_cards WHERE card=tactics.id)",
         params![game, ply],
     )? == 1)
 }
@@ -2928,14 +3066,20 @@ pub fn qualify_game_tactic(
     } else {
         archive_game_tactic_content(db, &id)?;
     }
-    db.execute(
-        "UPDATE tactics SET route=?2 WHERE id=?1",
-        params![id, plan.route],
-    )?;
-    db.execute(
-        "UPDATE cards SET answers=?2 WHERE id=?1",
-        params![id, plan.answers],
-    )?;
+    if crate::full_line_store::published_version(db, &id)?.is_some() {
+        let key = crate::full_line_store::current_game_exercise_key(db, &id)?;
+        let (namespace, local) = key.split_once(':').context("Invalid game exercise key")?;
+        let exercise = crate::full_line::PublishedExercise::from_source(
+            namespace, local, chess::id(&["retained-capture", &plan.answers]),
+            Route { fen: fen.to_owned(), moves: vec![answers[0].clone()] },
+        )?.with_branches(answers.iter().map(|movement| crate::full_line::Branch {
+            moves: vec![movement.clone()], endings: vec![], checkmate_finish: false,
+        }).collect())?;
+        revise_game_line(db, &id, &exercise, answers, "Hanging piece")?;
+    } else {
+        db.execute("UPDATE tactics SET route=?2 WHERE id=?1", params![id, plan.route])?;
+        db.execute("UPDATE cards SET answers=?2 WHERE id=?1", params![id, plan.answers])?;
+    }
     Ok(if answers.len() == 1 {
         GameTacticQualification::Narrowed
     } else {
@@ -3174,6 +3318,51 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn personal_tactics_page_skips_both_retired_and_game_rows() -> Result<()> {
+        use axum::{ServiceExt, body::Body, http::{Request, StatusCode}};
+        use std::sync::Arc;
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("personal-tactics");
+        let db = crate::db::Database::init(&path)?;
+        db.execute_batch(
+            r#"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000)
+             INSERT INTO tactics(id,name,route,retired,game_id,game_ply)
+             SELECT printf('a%05d',i),'Past','{"fen":"","moves":[]}',0,printf('game%05d',i),0 FROM n
+             UNION ALL SELECT printf('b%05d',i),'Retired','{"fen":"","moves":[]}',1,NULL,NULL FROM n;
+             INSERT INTO tactics(id,name,route) VALUES('c','Personal','{"fen":"","moves":[]}');"#,
+        )?;
+        db.progress_handler(256, Some(|| true));
+        let page = personal_tactics(&db, "")?;
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].id, "c");
+        db.progress_handler(0, None::<fn() -> bool>);
+        assert_eq!(tactics(&db, "a09999")?[0].source_game.as_deref(), Some("game10000"));
+
+        let writer = crate::writer::Writer::start(db, None)?;
+        let app = Arc::new(crate::application::Runtime::new(path, writer, None));
+        let routes = crate::router(directory.path(), 0, app);
+        let request = |uri| {
+            Request::builder().uri(uri).header("host", "127.0.0.1:0").body(Body::empty())
+        };
+        async fn send<S>(mut routes: S, request: Request<Body>) -> Result<axum::response::Response>
+        where
+            S: ServiceExt<Request<Body>, Response = axum::response::Response, Error = std::convert::Infallible>,
+        {
+            Ok(routes.call(request).await?)
+        }
+        let reply = send(routes.clone(), request("/api/tactics")?).await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(reply.into_body(), 16_384).await?;
+        let rows: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["id"], "c");
+        let reply = send(routes, request("/api/tactics/library")?).await?;
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        Ok(())
+    }
+
     #[test]
     fn tactics_pages_skip_retired_ids_using_the_filtered_index() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -3198,4 +3387,48 @@ mod tests {
         assert!(tactics(&db, "b")?.is_empty());
         Ok(())
     }
+}
+
+/// The latest accepted verdict, including a verdict with no published content.
+pub(crate) fn material_verdict_revision(
+    db: &rusqlite::Connection,
+    game: &str,
+    ply: usize,
+) -> anyhow::Result<i64> {
+    if crate::db::Database::version(db)? < crate::db::GAME_MATERIAL_VERDICT_SCHEMA {
+        return Ok(0);
+    }
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT revision FROM catalog_game_material_verdicts WHERE game_id=?1 AND ply=?2), 0)",
+        rusqlite::params![game, ply],
+        |row| row.get(0),
+    )?)
+}
+
+pub(crate) fn accept_material_verdict(
+    tx: &rusqlite::Transaction<'_>,
+    game: &str,
+    ply: usize,
+    revision: i64,
+) -> anyhow::Result<()> {
+    tx.execute(
+        "INSERT INTO catalog_game_material_verdicts(game_id,ply,revision) VALUES(?1,?2,?3)
+         ON CONFLICT(game_id,ply) DO UPDATE SET revision=excluded.revision
+         WHERE excluded.revision>revision",
+        rusqlite::params![game, ply, revision],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn extend_game_puzzle_recency(
+    db: &Connection, card: &str, day: Option<chrono::NaiveDate>,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO game_puzzle_day VALUES(?1,?2)
+         ON CONFLICT(card) DO UPDATE SET played_day=excluded.played_day
+         WHERE excluded.played_day IS NOT NULL AND
+            (played_day IS NULL OR excluded.played_day>played_day)",
+        (card, day.map(|day| day.to_string())),
+    )?;
+    Ok(())
 }

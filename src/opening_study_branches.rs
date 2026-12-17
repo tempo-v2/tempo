@@ -331,8 +331,11 @@ pub(crate) fn start(
                     1000,
                     Some(move || *cancel.borrow() || Instant::now() >= deadline),
                 );
-                if let Err(error) = refresh(&mut db, &writer, &shutdown, deadline)
-                    && !*shutdown.borrow()
+                let started = Instant::now();
+                let result = refresh(&mut db, &writer, &shutdown, deadline);
+                use tempo_activity_wire::{timing, Operation, Outcome};
+                timing(Operation::OpeningPreparation, if result.is_ok() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+                if let Err(error) = result && !*shutdown.borrow()
                 {
                     eprintln!("Opening branch preparation: {error:#}");
                 }
@@ -503,6 +506,13 @@ mod tests {
             daily_store::prepare_test_day(&mut db, now)?;
 
             let predecessor_prompt = preseason.then(|| issue(&mut db, now)).transpose()?;
+            if preseason {
+                db.execute(
+                    "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.first_ply')
+                     WHERE id=(SELECT run FROM opening_session_current)",
+                    [],
+                )?;
+            }
             let predecessor_receipt = if result == "replay" {
                 let view = predecessor_prompt
                     .as_ref()
@@ -515,6 +525,11 @@ mod tests {
                 None
             };
             if preseason {
+                db.execute(
+                    "UPDATE opening_session_run SET exercise=json_remove(exercise,'$.source_epoch')
+                     WHERE id=(SELECT run FROM opening_session_current)",
+                    [],
+                )?;
                 db::Database::remove_opening_focus_fixture(&db)?;
             }
             drop(db);

@@ -33,6 +33,7 @@ pub enum Conflict {
     Submission,
     Attempt,
     PackChanged,
+    PuzzleChanged,
     IllegalMove,
     FullSolution,
     ExternalAssessment,
@@ -45,6 +46,7 @@ impl Conflict {
             Self::Submission => "answer_conflict",
             Self::Attempt => "stale_attempt",
             Self::PackChanged => "pack_changed",
+            Self::PuzzleChanged => "puzzle_changed",
             Self::IllegalMove => "illegal_move",
             Self::FullSolution => "refresh_required",
             Self::ExternalAssessment => "wrong_assessment_surface",
@@ -59,6 +61,7 @@ impl std::fmt::Display for Conflict {
             Self::Submission => "This card already has a different accepted answer.",
             Self::Attempt => "This attempt is no longer available.",
             Self::PackChanged => "The puzzle catalog changed. Reload the pack.",
+            Self::PuzzleChanged => "This puzzle changed. Reload the game puzzle list.",
             Self::IllegalMove => "That move is illegal in this position.",
             Self::ExternalAssessment => "This assessment belongs to an external missed move.",
             Self::FullSolution => "Reload Tempo to continue the full puzzle.",
@@ -270,7 +273,19 @@ pub struct FullLineOutcome {
     pub rating: Rating,
     pub repeat: RepeatDisposition,
     pub due_day: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_study: Option<GamePuzzleStudyEffect>,
 }
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GamePuzzleStudyEffect {
+    Scheduled,
+    ReviewQueued,
+    AlreadyCounted,
+    Unavailable,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct FullLineView {
     pub dataset: String,

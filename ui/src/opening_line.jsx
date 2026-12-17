@@ -74,7 +74,9 @@ export function decodeOpeningLine(body, dataset) {
       !Number.isInteger(line.index) || line.index < 0 || !Number.isInteger(line.prompts) ||
       line.prompts <= line.index || line.prompts > 512 ||
       (guided ? !isMove(line.guide) : line.guide !== undefined) ||
-      (line.phase === "complete" && line.index + 1 !== line.prompts) ||
+      (line.phase === "complete" && line.index + 1 !== line.prompts &&
+        (line.feedback?.correct !== false || line.feedback.rating !== "Again" ||
+          line.feedback.moves?.[0] !== line.feedback.shown)) ||
       (line.phase === "accepted" && line.index + 1 >= line.prompts) ||
       (prompt ? !roles.includes(line.role) : line.role !== null) ||
       !(line.assessment === null || Number.isSafeInteger(line.assessment) && line.assessment > 0) ||
@@ -153,6 +155,9 @@ function openingReceipt(body, { version, intent, issued }) {
     return view;
   }
   if (action.kind === "advance") {
+    if (issued.phase === "accepted" && issued.correct !== true &&
+        line.phase === "complete" && feedback?.correct === false &&
+        line.index === issued.index && sameBoard(view.fen, issued.fen)) return view;
     if (issued.phase !== "accepted" || line.phase !== "prompt" ||
         line.index !== issued.index + 1 || !sameBoard(view.fen, issued.fen)) throw invalid();
     return view;
@@ -160,8 +165,11 @@ function openingReceipt(body, { version, intent, issued }) {
   if (!["play", "reveal", "replay"].includes(action.kind) || line.index !== issued.index ||
       !feedback || !sameBoard(feedback.before, issued.fen)) throw invalid();
   if (issued.phase === "correction") {
-    if (action.kind !== "play" || action.movement !== issued.guide ||
-        feedback.moves[0] !== issued.guide || !["accepted", "complete"].includes(line.phase)) throw invalid();
+    if (feedback.moves[0] !== issued.guide) throw invalid();
+    if (action.kind === "replay") {
+      if (feedback.correct || line.phase !== "complete") throw invalid();
+    } else if (action.kind !== "play" || action.movement !== issued.guide ||
+        !["accepted", "complete"].includes(line.phase)) throw invalid();
   } else {
     if (issued.phase !== "prompt") throw invalid();
     if (action.kind === "replay") {
@@ -235,7 +243,8 @@ export async function deliverOpeningAction(entry, recovering = false, onStaleDat
 export function openingActionDelivery(intent, card, onStaleDataset) {
   const { index, phase, prompts, role, guide } = card.opening;
   let entry = { version: 2, intent, issued: {
-    index, phase, prompts, role, guide, fen: card.fen, repertoireNudge: card.opening.repertoire_nudge,
+    index, phase, prompts, role, guide, fen: card.fen, correct: card.opening.feedback?.correct,
+    repertoireNudge: card.opening.repertoire_nudge,
   } };
   let saved = false;
   return async () => {
@@ -330,6 +339,7 @@ export function OpeningLineBoard({
   const complete = line.phase === "complete";
   const replay = ["replay", "show"].includes(line.role);
   const blind = line.phase === "prompt" && !replay && line.role !== "teach";
+  const missed = correction && feedback?.correct === false;
   const interactive = line.phase === "prompt" && !replay || correction;
   const { arrival } = line;
   const motion = useBoardPlayback({
@@ -351,12 +361,20 @@ export function OpeningLineBoard({
   useLayoutEffect(() => {
     if (held) sounds.cancel();
   }, [held, sounds]);
-  const automaticAction = complete ? "leave" : replay ? "replay" : line.phase === "accepted" ? "advance" : null;
+  const accepted = line.phase === "accepted";
+  const automaticAction = complete || changed || accepted && feedback?.correct === false ? "leave"
+    : replay ? "replay" : accepted ? "advance" : null;
   useEffect(() => {
-    if (!automaticAction || blocked || held || moving || actionsOpen || document.hidden ||
-        auto.current === line.revision) return;
-    auto.current = line.revision;
-    send({ kind: automaticAction });
+    if (!automaticAction || blocked || held || moving || actionsOpen) return;
+    const decision = `${line.revision}/${automaticAction}`;
+    function resume() {
+      if (document.hidden || auto.current === decision) return;
+      auto.current = decision;
+      send({ kind: automaticAction });
+    }
+    document.addEventListener("visibilitychange", resume);
+    resume();
+    return () => document.removeEventListener("visibilitychange", resume);
   }, [automaticAction, line.revision, held, blocked, moving, send, actionsOpen]);
 
   const settledFeedback = line.settled_feedback === true && (line.phase === "accepted" || correction || complete);
@@ -373,6 +391,7 @@ export function OpeningLineBoard({
     send({ kind: "play", movement, repertoire_retry: true });
   };
   const shown = line.guide ?? feedback?.shown;
+  const shownNotation = correction ? play(new Chess(card.fen), shown).san : null;
   const directed = line.role === "teach" || correction;
   const guideShapes = shown && !moving && !motion.previewed && directed
     ? moveShapes(shown, line.role === "teach" ? "yellow" : "green") : [];
@@ -397,11 +416,12 @@ export function OpeningLineBoard({
   };
   const context = <h2 className="opening-repertoire-heading">{label || "Opening line"}</h2>;
   return <>
-    <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board} />
-    {!moving && (line.repertoire_nudge || correction || changed) && <ActionMenuSlot group="exercise">
+    <ExerciseLayout label="Study" top={heading} detailIdentity={line.run} context={context} board={board}>
+      {missed && !moving && <p role="status">Correct the move: {shownNotation}</p>}
+    </ExerciseLayout>
+    {!moving && (line.repertoire_nudge || correction) && <ActionMenuSlot group="exercise">
       <p>{line.repertoire_nudge ? `Try the move for ${label || "this repertoire"}.`
-        : changed ? "Opening work changed. Continue to the next card."
-        : <>Your repertoire move is {play(new Chess(card.fen), shown).san}.
+        : <>Your repertoire move is {shownNotation}.
           {feedback.rating === "Again" && " Marked for review."}</>}</p>
     </ActionMenuSlot>}
     {blind && <ActionMenuButton group="exercise" icon="reveal" disabled={locked}
@@ -411,10 +431,7 @@ export function OpeningLineBoard({
     </ActionMenuSlot>}
     {correction && <ActionMenuButton group="exercise" className="primary" disabled={locked}
       ref={nextButton} aria-keyshortcuts="Space" onClick={() => acceptMove(shown)}>Play shown move</ActionMenuButton>}
-    {!complete && <ActionMenuButton group="exercise" {...leaveProps}
-      ref={changed ? nextButton : undefined} aria-keyshortcuts={changed ? "Space" : undefined}>
-      {changed ? "Next card" : "Leave line"}
-    </ActionMenuButton>}
+    {!complete && !changed && !missed && <ActionMenuButton group="exercise" {...leaveProps}>Leave line</ActionMenuButton>}
     {!changed && cardActions?.(moving || held || blocked)}
     {actionsOpen && visibleResult && (annotations?.played.length > 0 || !badges && annotations?.move.length > 0) &&
       <ActionMenuSlot group="card">

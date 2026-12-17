@@ -221,7 +221,7 @@ async fn imported_line_motifs_publish_and_issue_through_real_workers() -> Result
         ensure!(post(upload_request).await? == upload_response, "Upload receipt changed");
 
         let findings = |is_retained| db.query_row(
-            "SELECT count(*) FROM simple_game_tactic_work WHERE (game_id=?1)=?2",
+            "SELECT count(*) FROM simple_game_tactic_work WHERE (game_id=?1)=?2 AND collection_detector_revision IS NULL",
             (&retained.game.id, is_retained),
             |row| row.get::<_, usize>(0),
         );
@@ -239,11 +239,16 @@ async fn imported_line_motifs_publish_and_issue_through_real_workers() -> Result
         let retained_findings = findings(true)?;
         ensure!(retained_findings > 0, "Manual scan missed the retained game");
 
+        let status = || http.get(format!("{origin}/api/games/tactic-scan-status?dataset={dataset}"));
+        let before_qualification: Value = status().send().await?.error_for_status()?.json().await?;
+        ensure!(before_qualification["scan"] == "scanned", "Current candidate scan did not finish");
+        ensure!(before_qualification["qualification_pending"] == true, "Unfinished candidates appeared settled");
+
         let socket = wire::socket_path(&database);
         let mut delivered = 0;
         let mut committed = 0;
         loop {
-            let next = deliver(&socket, &Request::Next).await?;
+            let next = deliver(&socket, &Request::NextShared).await?;
             ensure!(next["status"] == "ok", "Worker offer: {next}");
             let Some(work) = serde_json::from_value::<Option<Work>>(next["work"].clone())? else {
                 break;
@@ -256,10 +261,12 @@ async fn imported_line_motifs_publish_and_issue_through_real_workers() -> Result
             ensure!(delivered <= 1024, "Too many offers for five positions");
             ensure!(work.ply == 0, "The learner has only one turn in each game");
             qualify(&socket, work, &next, example).await?;
-            committed = db.query_row("SELECT count(*) FROM simple_game_tactic_work WHERE outcome IS NOT NULL",
+            committed = db.query_row("SELECT count(*) FROM simple_game_tactic_work WHERE outcome IS NOT NULL AND collection_detector_revision IS NULL",
                 [], |r| r.get::<_, usize>(0))?;
         }
         ensure!(committed == new_findings + retained_findings, "Missing completed occurrence verdicts");
+        let qualified: Value = status().send().await?.error_for_status()?.json().await?;
+        ensure!(qualified["qualification_pending"] == false, "Saved verdicts still appeared pending");
         let review: Value = http.get(format!("{origin}/api/games/missed-tactics?dataset={dataset}"))
             .send().await?.error_for_status()?.json().await?;
         ensure!(review["rows"].as_array().is_some_and(|rows| rows.len() == committed),
@@ -415,7 +422,7 @@ async fn archive_rescan_keeps_issued_capture_feedback_and_settles_the_new_verdic
         let socket = wire::socket_path(&database);
         let mut submitted = 0;
         loop {
-            let next = deliver(&socket, &Request::Next).await?;
+            let next = deliver(&socket, &Request::NextShared).await?;
             let Some(work) = serde_json::from_value::<Option<Work>>(next["work"].clone())? else {
                 break;
             };
@@ -427,12 +434,12 @@ async fn archive_rescan_keeps_issued_capture_feedback_and_settles_the_new_verdic
         let (outcome, feedback_records, active_captures): (String, u64, u64) = db.query_row(
             "SELECT outcome,
                     (SELECT count(*) FROM game_tactic_feedback WHERE card=?2),
-                    (SELECT count(*) FROM tactics WHERE id=?2 AND retired=0 AND game_discovery=0)
+                    (SELECT count(*) FROM tactics WHERE id=?2 AND retired=0)
              FROM simple_game_tactic_work WHERE game_id=?1 AND ply=0",
             rusqlite::params![game, card],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        assert_eq!((outcome.as_str(), feedback_records, active_captures), ("published", 1, 1));
+        assert_eq!((outcome.as_str(), feedback_records, active_captures), ("published", 3, 1));
         let feedback: Value = http.get(format!("{origin}/api/study/tactic-feedback/{attempt}?dataset={dataset}"))
             .send().await?.error_for_status()?.json().await?;
         assert_eq!(feedback, old_feedback);

@@ -1,3 +1,4 @@
+mod activity;
 mod application;
 mod book_miss;
 mod capture_publication;
@@ -20,6 +21,7 @@ mod game_departure;
 mod game_feedback;
 mod game_ir;
 mod game_mates;
+mod game_puzzles;
 mod game_opening_review;
 mod game_payload_migration;
 mod game_payload_store;
@@ -44,6 +46,7 @@ mod opening_edit;
 mod opening_engine;
 mod threat_analysis;
 mod opening_line;
+mod opening_retry;
 mod opening_learning_store;
 mod opening_maia;
 mod opening_patterns;
@@ -51,6 +54,8 @@ mod opening_study_branches;
 mod study_marks;
 use opening_study as opening_session;
 mod game_tactic_feedback;
+mod game_tactic_publication;
+mod game_tactic_reconcile;
 #[cfg(test)]
 mod game_tactic_integration;
 mod move_glyph_batch;
@@ -78,12 +83,14 @@ mod study_card_actions;
 mod study_disclosure;
 mod study_store;
 mod tactic_audit;
+mod tactic_depth_benchmark;
 mod tactic_capture;
 mod tactic_evidence;
 mod tactic_import;
 mod tactic_qualification;
 mod tactic_worker_protocol;
 mod tactic_worker_socket;
+mod stockfish_cache;
 mod uploads;
 mod variant_authoring;
 mod writer;
@@ -961,10 +968,15 @@ async fn capture_context(State(api): State<application::CaptureContext>) -> View
 
 async fn application_context(
     State(api): State<application::ApplicationContext>,
+    activity: Option<axum::Extension<activity::View>>,
 ) -> impl IntoResponse {
+    let context = api.application_context().await;
+    if let (Ok(context), Some(axum::Extension(activity))) = (&context, activity) {
+        activity.observe_dataset(&context.dataset);
+    }
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
-        api.application_context().await.into_response(),
+        context.map(|context| crate::json_view::json_view(context.json)).into_response(),
     )
 }
 
@@ -1107,6 +1119,13 @@ async fn missed_tactics(
     api.browse(query).await
 }
 
+async fn tactic_scan_status(
+    State(api): State<application::TacticScanStatus>,
+    Query(query): Query<game_pipeline::TacticStatusQuery>,
+) -> ViewResult {
+    api.read(query).await
+}
+
 async fn better_captures(
     State(api): State<application::BetterCaptures>,
     UrlPath(id): UrlPath<String>,
@@ -1130,6 +1149,14 @@ async fn read_tactic_feedback(
     Query(query): Query<db::interactive::tactic_feedback::Request>,
 ) -> ViewResult {
     api.read(query.dataset, attempt).await
+}
+
+async fn read_tactic_demonstration(
+    State(api): State<application::ReadTacticDemonstration>,
+    UrlPath(play): UrlPath<i64>,
+    Query(query): Query<db::interactive::tactic_feedback::Request>,
+) -> ViewResult {
+    api.read(query.dataset, play).await
 }
 
 async fn read_move_glyphs(
@@ -1522,6 +1549,30 @@ async fn pack_start(
 ) -> ApiResult {
     api.pack_start(input).await
 }
+async fn game_puzzle_collection(
+    State(api): State<application::GamePuzzleCollection>,
+    Query(input): Query<game_puzzles::Browse>,
+) -> ViewResult {
+    api.read(input).await
+}
+async fn game_puzzle_start(
+    State(api): State<application::GamePuzzleStart>,
+    Json(input): Json<game_puzzles::Start>,
+) -> ApiResult {
+    api.start(input).await
+}
+async fn game_puzzle_archive(
+    State(api): State<application::GamePuzzleArchive>,
+    Query(input): Query<db::interactive::queries::GamePuzzleArchiveQuery>,
+) -> ViewResult {
+    api.read(input).await
+}
+async fn game_puzzle_archive_control(
+    State(api): State<application::GamePuzzleArchiveControl>,
+    Json(input): Json<job_store::PuzzleArchiveControl>,
+) -> ApiResult {
+    api.control(input).await
+}
 async fn pack_move(
     State(api): State<application::PackMove>,
     Json(input): Json<full_line::Move>,
@@ -1876,6 +1927,11 @@ async fn serve_on(
             None
         }
     };
+    let activity = if cfg!(test) {
+        None
+    } else {
+        activity::Collector::start(&db)
+    };
     let (shutdown, _) = tokio::sync::watch::channel(false);
     let (writer, writer_thread) =
         writer::Writer::start_joinable(connection, Some(database_lock), shutdown.subscribe())?;
@@ -1976,6 +2032,10 @@ async fn serve_on(
     let desktop_routes = router(&path, port, runtime.clone()).layer(
         middleware::from_fn_with_state(shutdown.subscribe(), bound_shutdown_body),
     );
+    let desktop_routes = match &activity {
+        Some(activity) => desktop_routes.layer(axum::Extension(activity.view.clone())),
+        None => desktop_routes,
+    };
     let desktop = axum::serve(listener, desktop_routes)
         .with_graceful_shutdown(wait_for_shutdown(desktop_stop));
     println!("Tempo at http://127.0.0.1:{port}");
@@ -1996,18 +2056,19 @@ async fn serve_on(
             result
         },
         async {
-            if let Some((listener, access)) = private
-                && let Err(error) = axum::serve(
-                    listener,
-                    private_router(&path, access, runtime.clone()).layer(middleware::from_fn_with_state(
-                        private_stop.clone(),
-                        bound_shutdown_body,
-                    )),
-                )
-                .with_graceful_shutdown(wait_for_shutdown(private_stop))
-                .await
-            {
-                eprintln!("Lean private web listener stopped: {error}");
+            if let Some((listener, access)) = private {
+                let routes = private_router(&path, access, runtime.clone()).layer(middleware::from_fn_with_state(
+                    private_stop.clone(), bound_shutdown_body,
+                ));
+                let routes = match &activity {
+                    Some(activity) => routes.layer(axum::Extension(activity.view.clone())),
+                    None => routes,
+                };
+                if let Err(error) = axum::serve(listener, routes)
+                    .with_graceful_shutdown(wait_for_shutdown(private_stop)).await
+                {
+                    eprintln!("Lean private web listener stopped: {error}");
+                }
             }
         },
         async {
@@ -2201,6 +2262,7 @@ fn router(path: &Path, port: u16, app: App) -> Router {
         )
         .route_service("/", ServeFile::new(path.join("index.html")))
         .nest_service("/assets", ServeDir::new(path.join("assets")))
+        .layer(middleware::from_fn(observe_browser_request))
         .layer(middleware::from_fn_with_state(port, loopback))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(app)
@@ -2210,9 +2272,30 @@ fn private_router(path: &Path, access: private_web::Access, app: App) -> Router 
     browser_routes(&app)
         .route_service("/", ServeFile::new(path.join("private.html")))
         .nest_service("/assets", ServeDir::new(path.join("assets")))
+        .layer(middleware::from_fn(observe_browser_request))
         .layer(middleware::from_fn_with_state(access, private_web::admit))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(app)
+}
+
+async fn observe_browser_request(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use tempo_activity_wire::{timing, Operation, Outcome};
+    let operation = match request.uri().path().strip_prefix("/api/").and_then(|path| path.split('/').next()) {
+        None | Some("activity") => None,
+        Some("study" | "next" | "answer") => Some(Operation::StudyApi),
+        Some("games") => Some(Operation::GamesApi),
+        Some("tactics") => Some(Operation::TacticsApi),
+        Some("openings") => Some(Operation::OpeningsApi),
+        Some("drill") => Some(Operation::DrillApi),
+        Some("settings") => Some(Operation::SettingsApi),
+        Some(_) => Some(Operation::Http),
+    };
+    let started = Instant::now();
+    let response = next.run(request).await;
+    if let Some(operation) = operation {
+        timing(operation, if response.status().is_success() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+    }
+    response
 }
 
 fn browser_routes(app: &App) -> Router<App> {
@@ -2239,6 +2322,7 @@ fn browser_routes(app: &App) -> Router<App> {
         )
         .route("/api/tactics", get(tactics))
         .route("/api/context", get(application_context))
+        .route("/api/activity", get(activity::read))
         .route("/api/tactics/capture-context", get(capture_context))
         .route(
             "/api/tactics/capture-receipts/{request}",
@@ -2273,8 +2357,12 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/tactics/packs", get(pack_index))
         .route("/api/tactics/packs/{theme}", get(pack_theme))
         .route("/api/tactics/packs/{theme}/{band}", get(pack_members))
+        .route("/api/tactics/game-puzzles", get(game_puzzle_collection))
+        .route("/api/tactics/game-puzzles/start", post(game_puzzle_start))
+        .route("/api/tactics/game-puzzles/archive", get(game_puzzle_archive).post(game_puzzle_archive_control))
         .route("/api/tactics/plays", get(pack_pending).post(pack_start))
         .route("/api/tactics/plays/{play}", get(pack_resume))
+        .route("/api/tactics/demonstrations/{play}", get(read_tactic_demonstration))
         .route("/api/tactics/plays/move", post(pack_move))
         .route("/api/study/puzzle-move", post(study_puzzle_move))
         .route("/api/study", get(current))
@@ -2472,6 +2560,7 @@ fn browser_routes(app: &App) -> Router<App> {
         .route("/api/games", get(archives))
         .route("/api/games/forks", get(fork_review))
         .route("/api/games/missed-tactics", get(missed_tactics))
+        .route("/api/games/tactic-scan-status", get(tactic_scan_status))
         .route(
             "/api/games/archive/{id}/notes/{ply}",
             get(read_game_note)
@@ -2635,6 +2724,17 @@ async fn main() -> Result<()> {
             let directory = PathBuf::from(directory);
             tokio::task::spawn_blocking(move || daily_forecast::worker(&directory)).await?
         }
+        [command, directory] if command == "stockfish-cache-usage" => {
+            stockfish_cache::describe_usage(Path::new(directory))
+        }
+        [command, directory, owner, parent] if command == "serve-stockfish-cache" => {
+            stockfish_cache::serve(PathBuf::from(directory), owner.parse()?, parent.parse()?).await
+        }
+        [command, db, backup] if command == "seed-stockfish-cache" => {
+            let path = Path::new(db);
+            let _lock = lock_database(path)?;
+            stockfish_cache::seed(path, Path::new(backup))
+        }
         [command, db] if command == "migrate-games" => {
             let path = Path::new(db);
             let _lock = lock_database(path)?;
@@ -2647,6 +2747,19 @@ async fn main() -> Result<()> {
             let report = lichess_catalog::import(&mut database, Path::new(artifact))?;
             println!("{}", serde_json::to_string(&report)?);
             Ok(())
+        }
+        [command, db] if command == "export-game-tactic-depth-cohort" => {
+            let db = Database::read(Path::new(db))?;
+            println!("{}", tactic_depth_benchmark::cohort(&db)?);
+            Ok(())
+        }
+        [command, db] if command == "audit-game-material" => {
+            let db = Database::read(Path::new(db))?;
+            let snapshot = db.unchecked_transaction()?;
+            capture_publication::audit_game_material(&snapshot, |card| {
+                println!("{}", serde_json::to_string(card)?);
+                Ok(())
+            })
         }
         [command, db] if command == "audit-authored-puzzles" => print_tactic_audit(db, "").await,
         [command, db, after] if command == "audit-authored-puzzles" => {
@@ -2697,7 +2810,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         _ => anyhow::bail!(
-            "usage: tempo serve NEW_DB [PORT [--no-worker]] | tempo daily-queue-worker DIRECTORY | tempo migrate-games DB | tempo import-lichess-packs DB CATALOG | tempo import-content DB opening|tactic|gap INPUT | tempo audit-authored-puzzles DB [AFTER]"
+            "usage: tempo serve NEW_DB [PORT [--no-worker]] | tempo daily-queue-worker DIRECTORY | tempo migrate-games DB | tempo import-lichess-packs DB CATALOG | tempo import-content DB opening|tactic|gap INPUT | tempo audit-game-material DB | tempo audit-authored-puzzles DB [AFTER]"
         ),
     }
 }
@@ -5467,13 +5580,13 @@ mod preview_tests {
     async fn authored_capture_checks_all_solver_variations_independently_of_source_links() -> Result<()> {
         use std::sync::atomic::Ordering::SeqCst;
 
-        async fn submit<S>(mut router: S, command: Value) -> Result<(StatusCode, Value)>
+        async fn submit<S>(mut router: S, path: &str, command: Value) -> Result<(StatusCode, Value)>
         where
             S: axum::ServiceExt<Request, Response = Response, Error = std::convert::Infallible>,
         {
             let request = Request::builder()
                 .method("POST")
-                .uri("/api/tactics/capture")
+                .uri(path)
                 .header("host", "127.0.0.1:0")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(serde_json::to_vec(&command)?))?;
@@ -5494,7 +5607,7 @@ mod preview_tests {
             Runtime::new(database.clone(), writer::Writer::start(db, None)?, None)
                 .with_test_engine(owner),
         );
-        let router = router(Path::new("."), 0, app);
+        let router = router(Path::new("."), 0, app.clone());
         let command = |serial: usize, input| json!({
             "dataset":dataset,
             "request":format!("00000000-0000-4000-8000-{serial:012}"),
@@ -5523,7 +5636,7 @@ mod preview_tests {
                     let mut input = json!({"pgn":pgn,"format":format});
                     input[field] = policy;
                     serial += 1;
-                    let (status, reply) = submit(router.clone(), command(serial, input)).await?;
+                    let (status, reply) = submit(router.clone(), "/api/tactics/capture", command(serial, input)).await?;
                     if mode == 7 {
                         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{field} {pgn}: {reply}");
                         assert_eq!(reply["code"], "capture_inconclusive");
@@ -5547,13 +5660,14 @@ mod preview_tests {
         // An older explicit format selects the start when both frames are near-best.
         // Explicitly choosing the old Lichess convention also retains its main-line-only route.
         behavior.store(0, SeqCst);
+        let mut latest = Value::Null;
         for (format, first_move) in [("lichess_pgn", "c2c4"), ("chess_com_puzzle", "e7e5")] {
             serial += 1;
             let input = json!({
                 "pgn":format!("[Link \"{CHAPTER}\"]\n\n1. c4 (1. d4) e5 2. Nc3 *"),
                 "format":format,
             });
-            let (status, older) = submit(router.clone(), command(serial, input)).await?;
+            let (status, older) = submit(router.clone(), "/api/tactics/capture", command(serial, input)).await?;
             assert_eq!(status, StatusCode::OK, "{format}: {older}");
             assert_eq!(older["puzzle"]["route"]["moves"][0], first_move);
             let answers: String = read.query_row(
@@ -5562,7 +5676,20 @@ mod preview_tests {
                 |row| row.get(0),
             )?;
             assert_eq!(serde_json::from_str::<Value>(&answers)?, json!([first_move]));
+            latest = older["id"].clone();
         }
+        let calls_before_study = calls.load(SeqCst);
+        app.test_writer().submit(true, |db| {
+            while !queue_store::seed_batch(db)? {}
+            daily_store::prepare_test_day(db, chrono::Utc::now().timestamp())
+        })?.wait().await?;
+        let (status, response) = submit(
+            router, "/api/study/next?source=captured", json!({"dataset":dataset})
+        ).await?;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let attempt = response["attempt"].as_i64().context("missing issued attempt")?;
+        assert_eq!(crate::study_store::test_attempt_card(&read, attempt)?, latest.as_str().unwrap());
+        assert_eq!(calls.load(SeqCst), calls_before_study);
         engine.abort();
         Ok(())
     }

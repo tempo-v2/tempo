@@ -250,6 +250,9 @@ async fn evaluate(
         .kill_on_drop(true)
         .spawn()
         .context("Maia is unavailable. Check the Tempo host model setup.")?;
+    use tempo_activity_wire::{Operation, Outcome};
+    let _observed_child = tempo_activity_wire::observe_child(tempo_activity_wire::Operation::CoverageModel, child.id());
+    let activity = tempo_activity_wire::PhysicalWork::start(Operation::CoverageModel);
     #[cfg(test)]
     let held_reap = fixture.map(|fixture| {
         let _ = fixture.spawned.send(child.id().expect("fixture child started"));
@@ -295,12 +298,16 @@ async fn evaluate(
         } else {
             None
         };
-        child.wait().await?;
+        if let Err(error) = child.wait().await {
+            activity.finish(Outcome::Failed);
+            return Err(error.into());
+        }
         #[cfg(test)]
         if let Some(reaped) = reaped {
             let _ = reaped.send(());
         }
     }
+    activity.finish(if result.is_ok() { Outcome::Ok } else { Outcome::Failed });
     result
 }
 

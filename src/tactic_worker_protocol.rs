@@ -4,10 +4,28 @@ use std::{
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const LIMIT: usize = 64 * 1024;
+pub const CACHE_CLIENT_TIMEOUT: Duration = Duration::from_millis(30);
+
+/// Cache peers share the host monotonic clock. Forward the remaining budget
+/// by absolute address so a connection queued at the listener cannot renew it.
+pub fn cache_clock() -> io::Result<u64> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // clock_gettime initializes the supplied time on success.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let time = unsafe { time.assume_init() };
+    Ok((time.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(time.tv_nsec as u64))
+}
+
+pub fn cache_expires(remaining: Duration) -> io::Result<u64> {
+    Ok(cache_clock()?.saturating_add(remaining.min(CACHE_CLIENT_TIMEOUT).as_nanos() as u64))
+}
 pub const ENGINE_REQUEST_BYTES: usize = 1024;
 pub const ENGINE_BUSY_FRAME: &[u8] = br#"{"status":"busy"}"#;
 pub const TACTIC_QUALIFICATION_DEPTH: u8 = 10;
@@ -71,10 +89,27 @@ pub struct Work {
     pub depth: u8,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PositionHistory {
+    pub start: String,
+    pub moves: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExchangeProbe {
+    pub fen: String,
+    pub roots: Vec<String>,
+    pub defense: bool,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    Next,
+    CacheGet { key: String, expires: u64 },
+    CachePut { key: String, frame: Value, expires: u64 },
+    NextRetained,
     NextShared,
     Status,
     GlyphStatus,
@@ -332,4 +367,8 @@ pub struct GlyphWork {
     pub movement: Option<String>,
     pub cached_engine: Option<String>,
     pub defense_fen: Option<String>,
+}
+
+pub fn stockfish_cache_path(database: &Path) -> PathBuf {
+    socket_path(database).with_file_name("sf-cache")
 }

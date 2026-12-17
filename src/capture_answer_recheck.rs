@@ -1,14 +1,13 @@
 //! Finite policy recheck of committed missed-capture findings.
 use super::{
     Candidate, Evidence, GameTacticQualification, InvalidEvidence, PreparedMaterial, PublicationPermit, catalog,
-    checked_position, chess, fork_reports_mate, game_mates, games, params,
-    publish_capture_feedback, saved_opposite_mate, scores_report_mate, supersede_fork_recheck,
+    checked_position, chess, game_mates, games, params,
+    publish_capture_feedback, scores_report_mate, supersede_fork_recheck,
     tactic_qualification,
 };
 use crate::{
     db::{CAPTURE_ANSWER_SCHEMA, Database},
     queue_store,
-    tactic_worker_protocol::FindingKind,
     writer::Unavailable,
 };
 use anyhow::{Result, ensure};
@@ -33,7 +32,8 @@ pub(super) fn state(db: &Connection, game: &str, ply: usize) -> Result<Option<Op
         .optional()?)
 }
 
-pub(super) fn reports_mate(db: &Connection, game: &str, ply: usize) -> Result<bool> {
+#[cfg(test)]
+fn reports_mate(db: &Connection, game: &str, ply: usize) -> Result<bool> {
     if !available(db)? {
         return Ok(false);
     }
@@ -104,7 +104,12 @@ pub(super) fn prepare(
     let decision = if learner_mate {
         RecheckDecision::LearnerMate
     } else {
-        answers.map_or(RecheckDecision::Unchanged, RecheckDecision::Answers)
+        match answers {
+            Some(answers) if super::safe_answers(&board, &answers, deadline)? => {
+                RecheckDecision::Answers(answers)
+            }
+            _ => RecheckDecision::Unchanged,
+        }
     };
     Ok(PreparedMaterial::CaptureAnswerRecheck(decision))
 }
@@ -131,19 +136,7 @@ pub(super) fn apply(
                     return Err(super::PendingMateAudit.into());
                 }
                 game_mates::MaterialClaim::Open => {
-                    let board =
-                        checked_position(&work.fen, &candidate.position, &candidate.played)?;
-                    if fork_reports_mate(tx, &work.game, work.ply)?
-                        || saved_opposite_mate(
-                            tx,
-                            FindingKind::Fork,
-                            &work.game,
-                            work.ply,
-                            &work.fen,
-                            &candidate.played,
-                            &board,
-                        )?
-                    {
+                    if game_mates::has_material_mate(tx, &work.game, work.ply, &work.fen, &candidate.played)? {
                         "kept"
                     } else {
                         apply_qualified(tx, candidate, evidence, answers, permit)?
@@ -291,8 +284,9 @@ pub(super) fn status(db: &Connection) -> Result<Option<Value>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tactic_worker_protocol::FindingKind;
     use crate::{
-        capture_publication::{self, submit_with_permit, worker_offer},
+        capture_publication::{self, submit_with_permit, worker_retained_offer},
         catalog::TacticInput,
         queue_store, review,
         study::{AnswerAction, AnswerIntentV1},
@@ -314,7 +308,7 @@ mod tests {
         let deadline = || capture_publication::test_support::test_deadline();
         let offer = |db: &Connection| -> Result<Work> {
             Ok(serde_json::from_value(
-                worker_offer(db, 0)?["work"].clone(),
+                worker_retained_offer(db, 0)?["work"].clone(),
             )?)
         };
         for (publish_material, pending_mate_audit) in [(true, false), (true, true), (false, false)]
@@ -377,7 +371,7 @@ mod tests {
             let released = publish_material && !pending_mate_audit;
             let recheck = offer(&db)?;
             assert!(
-                !worker_offer(&db, 0)?
+                !worker_retained_offer(&db, 0)?
                     .as_object()
                     .unwrap()
                     .contains_key("evidence")
@@ -504,7 +498,7 @@ mod tests {
         let scan = db.last_insert_rowid();
         crate::game_pipeline::tests::run_mate_scan(&mut db, &game, scan)?;
         assert_eq!(catalog::tactics(&db, "")?[0].route.moves, ["e1e8"]);
-        let offered = worker_offer(&db, 0)?;
+        let offered = worker_retained_offer(&db, 0)?;
         let work: Work = serde_json::from_value(offered["work"].clone())?;
         assert!(offered.get("evidence").is_none());
         let input = capture_publication::test_support::fixture_evidence(&work, "a1a4")?;
@@ -642,14 +636,14 @@ mod tests {
             Database::migrate_games(&path)?;
             let mut db = Database::init(&path)?;
             let deadline = || Instant::now() + Duration::from_secs(5);
-            let offered = worker_offer(&db, 0)?;
+            let offered = worker_retained_offer(&db, 0)?;
             let recheck: Work = serde_json::from_value(offered["work"].clone())?;
             assert_ne!(recheck.token, original.token);
             if missing_evidence {
                 assert!(offered.get("evidence").is_none());
                 capture_publication::retry(&mut db, &recheck, Failure::Busy, 0, deadline())?;
-                assert!(worker_offer(&db, 0)?["work"].is_null());
-                assert_eq!(worker_offer(&db, 60)?["work"]["token"], recheck.token);
+                assert!(worker_retained_offer(&db, 0)?["work"].is_null());
+                assert_eq!(worker_retained_offer(&db, 60)?["work"]["token"], recheck.token);
             } else {
                 assert_eq!(offered["evidence"], serde_json::to_value(&evidence)?);
             }
@@ -660,7 +654,10 @@ mod tests {
             );
             let settle_mate_audit = |db: &mut Connection| -> Result<()> {
                 let tx = db.transaction()?;
-                capture_publication::finish_material_audit(&tx, &game, 0, None)?;
+                let safety = capture_publication::prepare_material_audit_safety(
+                    &tx, &game, 0, Instant::now() + std::time::Duration::from_secs(5),
+                )?;
+                capture_publication::finish_material_audit(&tx, &game, 0, None, safety.as_ref())?;
                 tx.commit()?;
                 assert!(game_mates::material_audit_withdrew(db, &card)?);
                 Ok(())
@@ -744,7 +741,7 @@ mod tests {
                 assert_eq!(status(&db)?.unwrap()["revised"], 1);
                 assert!(!catalog::retired_game_tactic(&db, &card)?);
             }
-            assert!(worker_offer(&db, 60)?["work"].is_null());
+            assert!(worker_retained_offer(&db, 60)?["work"].is_null());
             assert_eq!(
                 db.query_row(
                     "SELECT evidence FROM capture_qualification WHERE game_id=?1",

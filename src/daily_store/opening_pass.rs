@@ -1,7 +1,7 @@
 //! Queue preparation for taking eligible work along one authored route.
 use super::{Day, order::Entry};
 use crate::{
-    catalog, chess,
+    catalog, chess, opening_retry,
     daily_store::Preparing,
     opening_catalog::{daily_reads, study_content},
 };
@@ -83,6 +83,7 @@ pub(super) struct RouteContent {
     version: String,
     route: chess::Route,
     start_at: usize,
+    checkpoint: Option<(usize, i64)>,
     repertoire: String,
     color: String,
     prepared: study_content::Prepared,
@@ -103,6 +104,16 @@ pub(super) struct Witness {
 }
 
 impl Witness {
+    pub(super) fn retry_anchor(&self) -> bool {
+        self.content.checkpoint == self.member.opening_retry.map(|id| (self.member.ply, id))
+            && self.content.checkpoint.is_some()
+    }
+
+    pub(super) fn blocked_suffix(&self) -> bool {
+        self.content.checkpoint.is_some_and(|(ply, _)| self.member.ply >= ply)
+            && !self.retry_anchor()
+    }
+
     pub(super) fn into_single(self, balance: Option<i64>, selected: i64) -> Payload {
         let exhausted_focus_repeat = self.focus.is_some()
             && self.member.pending_after.is_some_and(|after| after > selected);
@@ -132,6 +143,8 @@ pub(crate) struct Member {
     pub pending_after: Option<i64>,
     pub pending_accepted_at: Option<i64>,
     pub obligation: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opening_retry: Option<i64>,
     pub introduction: bool,
     pub(super) review_slot: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,6 +217,7 @@ fn eligible(
                     pending_after: r.get(2)?,
                     pending_accepted_at: r.get(3)?,
                     obligation: r.get(4)?,
+                    opening_retry: None,
                     introduction: r.get(5)?,
                     review_slot: r.get(7)?,
                     game: None,
@@ -215,6 +229,17 @@ fn eligible(
     .optional()
     .map_err(Into::into)
 }
+
+#[derive(Debug)]
+pub(super) struct WaitingForOpeningRetry;
+
+impl std::fmt::Display for WaitingForOpeningRetry {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the authored route is waiting for a missed move")
+    }
+}
+
+impl std::error::Error for WaitingForOpeningRetry {}
 
 /// Prepare a single witness without optimizing how many other targets share it.
 pub(super) async fn prepare_one(
@@ -250,18 +275,35 @@ pub(super) async fn prepare_one(
     if !crate::opening_catalog::daily_reads::issued_position_available(db, &entry.card, &position, &color)? {
         return Ok(None);
     }
+    let retry = match entry.opening_retry {
+        Some(assessment) => Some(opening_retry::offer(db, assessment, &entry.card)?.ok_or(Preparing)?),
+        None => None,
+    };
+    let exact = retry.as_ref().map(|miss| miss.route.line.as_str())
+        .or_else(|| focus.and_then(|scope| scope.line.as_deref()));
+    let mut recent = None;
+    let mut waiting = false;
+    let mut grouped_only = None;
     let mut after = String::new();
     loop {
         quantum.checkpoint().await;
         ensure!(Instant::now() < deadline, Preparing);
         let witnesses = daily_reads::study_routes(
-            db, &entry.card, &repertoire, &color, focus.and_then(|scope| scope.line.as_deref()),
+            db, &entry.card, &repertoire, &color, exact,
             &after, daily_reads::STUDY_ROUTE_PAGE, remaining,
         )?;
         for row in witnesses.routes {
             quantum.checkpoint().await;
             ensure!(Instant::now() < deadline, Preparing);
             let Some(raw) = row.route else { continue };
+            let version = chess::id(&[&raw]);
+            if retry.as_ref().is_some_and(|miss| miss.route.version != version) {
+                continue;
+            }
+            let checkpoint = opening_retry::for_route(db, &row.line, &version)?;
+            if checkpoint.is_some() && recent.is_none() {
+                recent = Some(opening_retry::recent(db)?);
+            }
             let Ok(mut route) = serde_json::from_str::<chess::Route>(&raw) else { continue };
             if route.moves.len() > chess::MAX_PLIES {
                 continue;
@@ -276,9 +318,15 @@ pub(super) async fn prepare_one(
                     && chess::position_id(&board) == position
                     && answers.contains(&chess::uci(movement))
                 {
+                    if let Some(miss) = &retry
+                        && ply != miss.route.ply
+                    {
+                        board.play_unchecked(movement);
+                        continue;
+                    }
                     let authored = if ply >= row.start_at {
                         true
-                    } else if focus.is_some_and(|scope| scope.line.is_some()) {
+                    } else if retry.is_some() || focus.is_some_and(|scope| scope.line.is_some()) {
                         let mut proof = catalog::PrefixWitness::new(
                             &repertoire, &color, &route.fen, &route.moves[..=ply],
                         )?.ok_or(Preparing)?;
@@ -299,10 +347,37 @@ pub(super) async fn prepare_one(
                 board.play_unchecked(movement);
             }
             if let Some(ply) = target {
+                // A blocked suffix may be prepared with its ready retry, but can
+                // never be issued on its own while the exact obligation remains.
+                if let Some(miss) = &checkpoint
+                    && retry.is_none()
+                    && (ply <= miss.route.ply || !opening_retry::ready(miss, recent.as_deref().unwrap_or_default()))
+                {
+                    waiting = true;
+                    continue;
+                }
                 let introductions = day.opening_limit != 0 && !day.opening_paused;
-                let work = eligible(db, day, &entry.card, ply, introductions, focus_request.as_deref())?
-                    .ok_or(Preparing)?;
-                ensure!(work.waiting == 0 && work.member.matches(entry), Preparing);
+                let member = if let Some(miss) = &retry {
+                    ensure!(opening_retry::ready(miss, recent.as_deref().unwrap_or_default()), Preparing);
+                    Member {
+                        ply,
+                        card: entry.card.clone(),
+                        schedule: entry.schedule,
+                        availability: entry.availability,
+                        pending_after: entry.pending_after,
+                        pending_accepted_at: entry.pending_accepted_at,
+                        obligation: entry.obligation,
+                        opening_retry: entry.opening_retry,
+                        introduction: false,
+                        review_slot: false,
+                        game: None,
+                    }
+                } else {
+                    let work = eligible(db, day, &entry.card, ply, introductions, focus_request.as_deref())?
+                        .ok_or(Preparing)?;
+                    ensure!(work.waiting == 0 && work.member.matches(entry), Preparing);
+                    work.member
+                };
                 route.moves.truncate(ply + 1);
                 let prepared = match study_content::prepare(
                     db, &repertoire, &color, &route, remaining, async || {
@@ -318,25 +393,37 @@ pub(super) async fn prepare_one(
                 };
                 let reserved = raw.len() + row.line.len() + entry.card.len() + 512;
                 *remaining = remaining.checked_sub(reserved).ok_or(Preparing)?;
-                return Ok(Some(Witness {
-                    member: work.member,
+                let witness = Witness {
+                    member,
                     content: RouteContent {
                         line: row.line,
-                        version: chess::id(&[&raw]),
+                        version,
                         route,
                         start_at: row.start_at,
-                        repertoire,
-                        color,
+                        checkpoint: checkpoint.map(|miss| (miss.route.ply,miss.assessment)),
+                        repertoire: repertoire.clone(),
+                        color: color.clone(),
                         prepared,
                     },
-                    focus: focus_request,
-                }));
+                    focus: focus_request.clone(),
+                };
+                if witness.blocked_suffix() {
+                    if grouped_only.is_none() {
+                        grouped_only = Some(witness);
+                    }
+                    continue;
+                }
+                return Ok(Some(witness));
             }
         }
         ensure!(!witnesses.budget_exhausted, Preparing);
         let Some(next) = witnesses.next else { break };
         after = next;
     }
+    if grouped_only.is_some() {
+        return Ok(grouped_only);
+    }
+    ensure!(!waiting, WaitingForOpeningRetry);
     Ok(None)
 }
 
@@ -403,11 +490,15 @@ pub(super) async fn alternate_routes<'a>(
                 },
             ).await;
             if let Ok(prepared) = prepared {
+                let version = chess::id(&[&raw]);
+                let checkpoint = opening_retry::for_route(db, &row.line, &version)?
+                    .map(|miss| (miss.route.ply, miss.assessment));
                 routes.push(RouteContent {
                     line: row.line,
-                    version: chess::id(&[&raw]),
+                    version,
                     route,
                     start_at: row.start_at,
+                    checkpoint,
                     repertoire: content.repertoire.clone(),
                     color: content.color.clone(),
                     prepared,
@@ -430,11 +521,13 @@ pub(super) async fn connect(
     debug_assert!(limit > 1);
     let anchor_witness = &witnesses[anchor];
     let scope = &anchor_witness.content;
+    let retry = anchor_witness.retry_anchor();
     let mut best: Option<(&RouteContent, Vec<Member>)> = None;
     let mut candidates: Vec<_> = ready.iter().filter_map(|card| witnesses.get(*card))
         .map(|witness| &witness.content)
         .chain(alternates)
-        .filter(|other| other.repertoire == scope.repertoire && other.color == scope.color)
+        .filter(|other| other.repertoire == scope.repertoire && other.color == scope.color
+            && (!retry || (other.line == scope.line && other.version == scope.version)))
         .collect();
     candidates.sort_unstable_by(|a, b| {
         (&a.line, &a.version, a.route.moves.len()).cmp(&(&b.line, &b.version, b.route.moves.len()))
@@ -475,6 +568,11 @@ pub(super) async fn connect(
         let mut seen = HashSet::new();
         let mut members = Vec::new();
         for (ply, card) in route.prepared.authored_occurrences() {
+            if let Some((missed, _)) = route.checkpoint {
+                if !retry || ply < missed {
+                    continue;
+                }
+            }
             if !ready.contains(card) || seen.contains(card) {
                 continue;
             }
@@ -492,7 +590,7 @@ pub(super) async fn connect(
         }
         let Some(anchor_index) = members.iter().position(|member| member.card == anchor)
         else { continue };
-        if members.len() < 2 {
+        if members.len() < 2 || (retry && anchor_index != 0) {
             continue;
         }
         // Members already follow authored order. Keep the earliest ones and,
@@ -561,6 +659,127 @@ mod tests {
     use std::{cell::Cell, time::Duration};
 
     #[test]
+    fn retry_on_an_authored_prelude_requires_a_current_exact_prefix() -> Result<()> {
+        let files = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&files.path().join("prelude-retry.sqlite3"))?;
+        let now = chrono::Utc::now().timestamp();
+        let author = |pgn: &str, start_at, repertoire: Option<&str>| -> Result<String> {
+            catalog::save_opening(
+                &db,
+                &catalog::OpeningInput {
+                    name: "Prelude retry proof".into(),
+                    color: "white".into(),
+                    route: chess::parse_gap_pgn(pgn)?.main,
+                    start_at,
+                },
+                repertoire,
+            )
+        };
+        let root = author("1. Nf3 Nf6 2. g3 g6 3. Bg2 *", 0, None)?;
+        let line = author("1. Nf3 Nf6 2. g3 g6 3. Bg2 Bg7 4. O-O *", 6, Some(&root))?;
+        author("1. g3 g6 2. Nf3 Nf6 3. Bg2 Bg7 4. O-O *", 4, Some(&root))?;
+        let raw: String = db.query_row("SELECT route FROM active_opening_routes WHERE id=?1", [&line], |r| r.get(0))?;
+        let route: chess::Route = serde_json::from_str(&raw)?;
+        let position = chess::position_id(&chess::board_at(&route,4)?);
+        let (card, version, epoch): (String, String, i64) = db.query_row(
+            "SELECT a.id,a.answer_version,r.epoch FROM active_opening_position a
+             JOIN current_opening_catalog_reply r ON r.card=a.id WHERE a.position_id=?1",
+            [&position], |result| Ok((result.get(0)?,result.get(1)?,result.get(2)?)),
+        )?;
+        db.execute(
+            "INSERT INTO learning VALUES(?1,5,3,?2,?2)", (&card, now - 86_400),
+        )?;
+        db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
+        let assessment = db.last_insert_rowid();
+        let exact = opening_retry::Address { route_epoch: crate::opening_catalog::line_epoch(&db,&line)?.unwrap(), line, version: chess::id(&[&raw]), ply: 4 };
+        opening_retry::record(&db, &exact, &card, &version, epoch, assessment, None, 0)?;
+        let required: i64 = db.query_row(
+            "SELECT required_completions FROM opening_route_miss WHERE assessment=?1",
+            [assessment], |r| r.get(0),
+        )?;
+        for index in 0..required {
+            opening_retry::completed(&db, &format!("other-{index}"))?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        daily_store::prepare_test_day(&mut db, now)?;
+        let (availability, schedule) = db.query_row(
+            "SELECT availability_version,schedule_version FROM prepared_queue WHERE card_id=?1",
+            [&card], |r| Ok((r.get(0)?,r.get(1)?)),
+        )?;
+        let entry = Entry {
+            card, kind: "opening".into(), availability, schedule, affects_kind_order: true,
+            balance: None, pending_after: None, pending_accepted_at: None, obligation: None,
+            opening_retry: Some(assessment), generation: 0, ordinal: 0,
+            opening_pass: None, opening_prepared: None, opening_singleton: None,
+        };
+        let day = daily_store::day(&db, &daily_store::day_at(now)?)?.context("prepared day")?;
+        let prepare = |db: &Connection| {
+            crate::daily_plan::complete_inline(prepare_one(
+                db, &day, None, &entry, &mut daily_store::CAPTURE_BYTES.clone(),
+                Instant::now() + Duration::from_secs(2), &daily_store::Quantum::default(),
+            ))
+        };
+        assert!(prepare(&db)?.is_some(), "the original exact prefix is authored");
+        let previous = crate::opening_catalog::head(&db, &root, "white")?;
+        let staged = crate::opening_catalog::reserve(&db, &root, "white")?;
+        let lines = db.prepare("SELECT id FROM active_opening_routes")?.query_map([], |r| r.get::<_,String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for line in lines {
+            crate::opening_catalog::stage_line(&db, &root, "white", staged, &line)?;
+        }
+        let replies = db.prepare("SELECT id FROM active_cards WHERE kind='opening'")?
+            .query_map([], |r| r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for reply in replies {
+            crate::opening_catalog::stage_reply(&db, &root, "white", staged, &reply, None)?;
+        }
+        let revision = db.query_row("SELECT revision FROM opening_line_revision WHERE repertoire=?1",
+            [&root], |r| r.get(0))?;
+        let replies = crate::opening_catalog::reply_revision(&db, &root)?;
+        assert!(crate::opening_catalog::publish(&db, &root, "white", previous, staged, revision, replies)?);
+        assert_eq!(crate::opening_catalog::line_epoch(&db,&exact.line)?, Some(exact.route_epoch));
+        assert!(opening_retry::offer(&db, assessment, &entry.card)?.is_some(),
+            "an uninterrupted Catalog head switch preserves its checkpoint");
+        crate::opening_catalog::archive_line(&db, &root)?;
+        assert!(opening_retry::offer(&db, assessment, &entry.card)?.is_some(),
+            "the transposition preserves the exact reply incarnation");
+        assert!(prepare(&db)?.is_none(),
+            "a transposition cannot authorize a retired exact prelude");
+        db.execute(
+            "UPDATE daily_day SET high_water=(SELECT sequence FROM daily_clock WHERE singleton=1)
+             WHERE day=?1", [&day.key],
+        )?;
+        daily_store::prepare_test_day(&mut db, now)?;
+        review::next_at(&mut db, study::Next { after: None, dataset: None }, now)?
+            .context("ordinary issuance through the independent authored route")?;
+        let (actual, route): (String, String) = db.query_row(
+            "SELECT q.card_id,json_extract(p.plan,'$.line') FROM queue_issued q
+             JOIN queue_opening_pass p ON p.work=q.work",
+            [], |row| Ok((row.get(0)?,row.get(1)?)),
+        )?;
+        assert_eq!(actual, entry.card);
+        assert_ne!(route, exact.line);
+        assert!(opening_retry::offer(&db, assessment, &entry.card)?.is_some(),
+            "ordinary independent issuance does not settle a different route's obligation");
+        crate::opening_catalog::archive_line(&db, &exact.line)?;
+        assert!(opening_retry::offer(&db, assessment, &entry.card)?.is_none());
+        let restored = catalog::save_opening(
+            &db,
+            &catalog::OpeningInput {
+                name: "Restored identical route".into(), color: "white".into(),
+                route: chess::parse_gap_pgn("1. Nf3 Nf6 2. g3 g6 3. Bg2 Bg7 4. O-O *")?.main,
+                start_at: 6,
+            },
+            Some(&root),
+        )?;
+        assert_eq!(restored, exact.line, "the actual Catalog restored the same payload");
+        assert_ne!(crate::opening_catalog::line_epoch(&db,&restored)?, Some(exact.route_epoch));
+        assert_eq!(crate::opening_catalog::reply_epoch(&db,&entry.card)?,Some(epoch));
+        assert!(opening_retry::offer(&db, assessment, &entry.card)?.is_none(),
+            "a restored line and continuously live transposed reply must not revive its old miss");
+        Ok(())
+    }
+
+    #[test]
     fn alternate_routes_stop_after_first_unadmitted_probe() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let db = crate::db::Database::init(&directory.path().join("alternate-budget.sqlite3"))?;
@@ -586,6 +805,7 @@ mod tests {
             version: chess::id(&[&raw]),
             route,
             start_at: 0,
+            checkpoint: None,
             repertoire,
             color: "white".into(),
             prepared,
@@ -605,6 +825,7 @@ mod tests {
                             pending_after: None,
                             pending_accepted_at: None,
                             obligation: None,
+                            opening_retry: None,
                             introduction: false,
                             review_slot: true,
                             game: None,

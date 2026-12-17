@@ -67,13 +67,17 @@ target/release/tempo-tactic-worker watch /path/to/tempo.sqlite3 /opt/homebrew/bi
 ```
 
 Run the server before starting the worker. `drain` processes currently ready
-work and waits for a parked predecessor submission to settle. The counts
+work and waits for unresolved submissions in both lanes to settle. The counts
 printed by `drain` and `status` describe predecessor work only.
 Run `drain` against a disposable served backup to preview catalog impact.
 `watch` waits for new work and for deferred retries, making it suitable for a
 separately managed LaunchAgent. One worker
-per database owns one slot for generated tactics and optional analysis and a
-reserved slot for authored puzzle verification. If the companion is stopped,
+per database owns separate slots for generated tactics, optional analysis and
+authored puzzle verification. Background tactic generation cannot occupy the
+analysis slot used by interactive requests. Each slot admits one engine process
+at a time; the existing one-thread, 16 MiB hash limits apply to each process.
+Concurrent requests on the same analysis slot can still return Busy, and optional
+CLI audits share that analysis slot. If the companion is stopped,
 Games import and Study continue and new material candidates remain pending.
 
 The owner-only `engine` and `verify` sockets each permit two concurrent

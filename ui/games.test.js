@@ -105,6 +105,10 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
     assert.deepEqual(archiveRequests, [""]);
 
     const archiveTable = document.querySelector('table[aria-label="Game archive"]');
+    const archiveRegion = document.querySelector('[aria-label="Game details"]');
+    const tasks = [...archiveRegion.querySelectorAll("summary, table")];
+    assert.equal(tasks[0].textContent, "Import games", "import is reachable before paging the archive");
+    assert.ok(tasks.includes(archiveTable));
     const archivePages = document.querySelector('nav[aria-label="Game archive pages"]');
     const sortGame = archiveTable.querySelector("thead button");
     const nextPage = [...archivePages.querySelectorAll("button")].find(button => button.textContent === "Next");
@@ -493,8 +497,9 @@ test("mounted Games opens a confirmed tactic and replays the proved continuation
     route: { fen: "4k3/8/8/4n3/8/8/8/R6K w - - 0 1", moves: ["a1a2"] },
   };
   const finding = { ...game, ply: 0, played: "a1a2", movement: "a1e1", motif: "Pin",
-    continuation: ["a1e1", "e8f7", "e1e5"] };
+    continuation: ["a1e1", "e8f7", "e1e5"], exercise: { puzzle: "fixture:tactic", revision: "v2" } };
   const reads = [];
+  const launched = [];
   t.mock.method(globalThis, "fetch", async path => {
     const request = new URL(path, "http://tempo.test");
     reads.push(request.pathname);
@@ -505,6 +510,10 @@ test("mounted Games opens a confirmed tactic and replays the proved continuation
         return Response.json({ code: "view_unavailable" }, { status: 503 });
       case "/api/context":
         return Response.json({ dataset: game.dataset });
+      case "/api/games/tactic-scan-status":
+        assert.equal(request.searchParams.get("dataset"), game.dataset);
+        return Response.json({ dataset: game.dataset, recovery: "running", scan: "previous",
+          qualification_pending: true });
       case "/api/games/missed-tactics":
         assert.equal(request.searchParams.get("dataset"), game.dataset);
         return Response.json({ dataset: game.dataset, rows: [finding], more: false });
@@ -523,18 +532,94 @@ test("mounted Games opens a confirmed tactic and replays the proved continuation
   };
   try {
     const Games = await gamesComponent();
-    await act(async () => root.render(createElement(Games, { sounds: { cancel() {}, play() {} } })));
+    await act(async () => root.render(createElement(Games, { sounds: { cancel() {}, play() {} }, onPracticeTactic: entry => launched.push(entry) })));
     assert.ok(!reads.includes("/api/games/missed-tactics"));
     await click("Missed tactics");
+    assert.match(document.body.textContent, /previous archive scan used older tactic detectors/);
+    assert.match(document.body.textContent, /awaiting engine qualification/);
+    assert.match(document.body.textContent, /Restoring saved missed mates/);
     await click("Pin · Learner vs Opponent");
     const panel = document.querySelector('[aria-label="Review missed tactic"]');
     assert.match(panel.textContent, /Re1 Kf7 Rxe5/);
+    await click("Practice tactic");
+    assert.deepEqual(launched.map(({ puzzle, revision }) => [puzzle, revision]), [["fixture:tactic", "v2"]]);
     await click("Show tactic · Re1");
     assert.equal(button("Show tactic · Re1").getAttribute("aria-pressed"), "true");
     await click("All games");
     assert.equal(document.querySelector('[aria-label="Review missed tactic"]'), null);
     assert.equal(reads.filter(read => read === "/api/games/missed-tactics").length, 1);
     assert.ok(!reads.some(read => read.startsWith("/api/analysis")));
+  } finally {
+    await act(async () => root.unmount());
+    delete globalThis.document;
+    delete globalThis.window;
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  }
+});
+
+test("mounted Games keeps a retained empty missed-tactics page scoped to the list after scan completion", async t => {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
+  window.matchMedia = () => ({ matches: true });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  const dataset = "profile";
+  const finding = { id: "recovered-game", ply: 0, white: "Learner", black: "Opponent",
+    played: "a1a2", movement: "a1e1", motif: "Pin", continuation: ["a1e1"] };
+  let scanComplete = false;
+  let listUnavailable = false;
+  let rows = [];
+  let listReads = 0;
+  t.mock.method(globalThis, "fetch", async path => {
+    const request = new URL(path, "http://tempo.test");
+    switch (request.pathname) {
+      case "/api/games":
+        return Response.json([], { headers: { "x-tempo-archive-basis": "fixture" } });
+      case "/api/games/jobs":
+        return Response.json([]);
+      case "/api/context":
+        return Response.json({ dataset });
+      case "/api/games/tactic-scan-status":
+        assert.equal(request.searchParams.get("dataset"), dataset);
+        return Response.json({ dataset, scan: scanComplete ? "scanned" : "scanning",
+          recovery: scanComplete ? "done" : "running", qualification_pending: !scanComplete });
+      case "/api/games/missed-tactics":
+        assert.equal(request.searchParams.get("dataset"), dataset);
+        listReads++;
+        return listUnavailable
+          ? Response.json({ code: "view_unavailable" }, { status: 503 })
+          : Response.json({ dataset, rows, more: false });
+      default:
+        assert.fail("Unexpected Games read " + path);
+    }
+  });
+  try {
+    const Games = await gamesComponent();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const advance = milliseconds => act(async () => { t.mock.timers.tick(milliseconds); });
+    await act(async () => root.render(createElement(Games, { sounds: { cancel() {}, play() {} } })));
+    const missedTactics = [...document.querySelectorAll("button")]
+      .find(button => button.textContent === "Missed tactics");
+    await act(async () => missedTactics.click());
+    const page = document.querySelector('[aria-label="Missed tactics from your games"]');
+    assert.match(page.textContent, /Scanning for tactic candidates/);
+    assert.match(page.textContent, /No confirmed misses/);
+    assert.equal(listReads, 1);
+
+    scanComplete = true;
+    listUnavailable = true;
+    await advance(5000);
+    await advance(300);
+    assert.equal(listReads, 3, "the list refresh and its retry both failed");
+    assert.match(page.textContent, /Candidate scan complete/);
+    assert.match(page.textContent, /No confirmed misses on this page\./);
+
+    listUnavailable = false;
+    rows = [finding];
+    await advance(5000);
+    assert.equal(listReads, 4);
+    assert.match(page.textContent, /Pin · Learner vs Opponent/);
+    assert.doesNotMatch(page.textContent, /No confirmed misses/);
   } finally {
     await act(async () => root.unmount());
     delete globalThis.document;

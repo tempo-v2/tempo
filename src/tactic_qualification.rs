@@ -37,6 +37,7 @@ pub fn qualify<'a>(
     evidence: &'a Evidence,
 ) -> Result<Decision<'a>> {
     Ok(unique_decision(
+        board,
         candidates,
         qualification_frame(board, candidates, evidence)?,
     ))
@@ -60,7 +61,13 @@ pub(crate) fn qualify_capture_at_depth<'a>(
     depth: u8,
 ) -> Result<(Decision<'a>, Option<Vec<String>>)> {
     let lines = qualification_frame_at_depth(board, candidates, evidence, depth)?;
-    let ordinary = unique_decision(candidates, lines);
+    let ordinary = unique_decision(board, candidates, lines);
+    let group = same_piece_answers(board, candidates, lines)?.filter(|group| !group.iter().any(|root| root == played));
+    Ok((ordinary, group))
+}
+
+/// Compare a complete, already validated score frame for one material gain.
+pub(crate) fn same_piece_answers(board: &Chess, candidates: &[String], lines: &[Root]) -> Result<Option<Vec<String>>> {
     let best = &lines[0];
     let decisive = |score| match score {
         Score::Centipawns { white } => {
@@ -70,7 +77,7 @@ pub(crate) fn qualify_capture_at_depth<'a>(
         Score::Mate { .. } => false,
     };
     if !decisive(best.score) || !candidates.contains(&best.first_move) {
-        return Ok((ordinary, None));
+        return Ok(None);
     }
 
     let target = chess::parse_move(board, &best.first_move)?.to();
@@ -83,16 +90,15 @@ pub(crate) fn qualify_capture_at_depth<'a>(
     }
     let one_lesson = group.len() >= 2
         && group.first() == Some(&best.first_move)
-        && !group.iter().any(|root| root == played)
         && lines
             .iter()
             .take_while(|root| best.score.equivalent_to(root.score))
             .all(|root| group.contains(&root.first_move));
     if one_lesson {
         group[1..].sort_unstable();
-        return Ok((ordinary, Some(group)));
+        return Ok(Some(group));
     }
-    Ok((ordinary, None))
+    Ok(None)
 }
 
 fn qualification_frame<'a>(
@@ -118,8 +124,15 @@ fn qualification_frame_at_depth<'a>(
     Ok(lines)
 }
 
-fn unique_decision<'a>(candidates: &[String], lines: &'a [Root]) -> Decision<'a> {
+fn unique_decision<'a>(board: &Chess, candidates: &[String], lines: &'a [Root]) -> Decision<'a> {
     let best = &lines[0];
+    let solver = match board.turn() {
+        Color::White => crate::tactic_worker_protocol::Side::White,
+        Color::Black => crate::tactic_worker_protocol::Side::Black,
+    };
+    if matches!(best.score, Score::Mate { winner, .. } if winner != solver) {
+        return Decision::BestOutsideCandidates(&best.first_move);
+    }
     if lines
         .iter()
         .skip(1)

@@ -53,6 +53,10 @@ impl JobReads {
         self.0.progress_handler(1, Some(move || interrupted.load(Relaxed)));
     }
 
+    pub fn recover_mate_review(&self, job: i64, deadline: Instant) -> Result<game_pipeline::MateReviewRecovery> {
+        game_pipeline::prepare_mate_review_recovery(&self.0, job, deadline)
+    }
+
     pub fn cursor(&self, id: i64) -> Result<Option<String>> {
         job_store::cursor(&self.0, id)
     }
@@ -89,6 +93,25 @@ impl JobReads {
         deadline: Instant,
     ) -> Result<Vec<u8>> {
         game_pipeline::prepare_tactics(&self.0, game, detector, version, deadline)
+    }
+
+    pub(super) fn collection_tactic_plan(
+        &self, game: &str, detector: Detector, version: i64, deadline: Instant,
+    ) -> Result<Vec<u8>> {
+        game_pipeline::prepare_collection_tactics(&self.0, game, detector, version, deadline)
+    }
+
+    pub fn prepare_material_audits(
+        &self,
+        batch: &game_pipeline::DetectorBatch,
+        deadline: Instant,
+    ) -> Result<game_pipeline::MaterialAudits> {
+        if batch.detector != Detector::Mate || batch.findings.is_empty() {
+            return Ok(game_pipeline::MaterialAudits::new());
+        }
+        crate::db::Database::with_read_snapshot(&self.0, |snapshot| {
+            game_pipeline::prepare_material_audits(snapshot, batch, deadline)
+        })
     }
 
     pub fn feedback_cursor(&self, job: i64) -> Result<Option<FeedbackCursor>> {

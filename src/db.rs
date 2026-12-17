@@ -27,7 +27,22 @@ pub(crate) const TACTIC_DETECTOR_SCHEMA: i32 = 90;
 pub(crate) const OPENING_CORRECTION_SCHEMA: i32 = 91;
 pub(crate) const SIMPLE_GAME_TACTICS_SCHEMA: i32 = 92;
 const QUEUE_REBUILD_SCHEMA: i32 = 93;
-pub(crate) const SCHEMA: i32 = QUEUE_REBUILD_SCHEMA;
+const MISSED_MATE_REVIEW_SCHEMA: i32 = 94;
+const GAME_MATERIAL_MATE_SCHEMA: i32 = 95;
+pub(crate) const GAME_PUZZLE_COLLECTION_SCHEMA: i32 = 96;
+const GAME_PUZZLE_FILTER_SCHEMA: i32 = 97;
+pub(crate) const GAME_MATERIAL_VERDICT_SCHEMA: i32 = 98;
+const GAME_PUZZLE_STUDY_SCHEMA: i32 = 99;
+const OPENING_ROUTE_MISS_SCHEMA: i32 = 100;
+const STOCKFISH_CACHE_SCHEMA: i32 = 101;
+const STOCKFISH_SIDECAR_SCHEMA: i32 = 102;
+const OPENING_RETRY_SPACING_SCHEMA: i32 = 103;
+pub(crate) const SCHEMA: i32 = 104;
+const DAILY_QUEUE_PREFERENCES: &str = include_str!("daily_queue_preferences.sql");
+const OPENING_RETRY_SPACING: &str = include_str!("opening_retry_spacing.sql");
+const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
+    card TEXT PRIMARY KEY REFERENCES tactics(id)
+) STRICT, WITHOUT ROWID;";
 const QUEUE_REBUILD: &str = include_str!("queue_rebuild.sql");
 const OPENING_CORRECTION_COUNT: &str = include_str!("opening_correction_count.sql");
 const PREPARED_OPENING_CONTENT: &str = include_str!("prepared_opening_content.sql");
@@ -187,17 +202,141 @@ impl Database {
                 "stop Tempo and run tempo migrate-games DATABASE before serving this database"
             );
             ensure!(
-                db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
-                        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )?,
+                Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?
+                    && !crate::game_tactic_reconcile::pending(&db)?,
                 "stop Tempo and run tempo migrate-games DATABASE before serving this earlier candidate database"
             );
             return Ok(db);
         }
         Self::create(path, SCHEMA)
+    }
+
+    fn current_game_layout(db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='book_reply_insert')
+                        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='game_output_reclaimed')
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mate_review_recovery_pending')
+                        AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='game_material_mate_withdrawals')
+                        AND 2=(SELECT count(*) FROM pragma_table_info('game_puzzle_collection')
+                               WHERE name IN ('first_piece','verified_motif'))
+                        AND EXISTS(SELECT 1 FROM pragma_table_info('simple_game_tactic_work')
+                            WHERE name='exchange_variations')
+                        AND 4=(SELECT count(*) FROM sqlite_schema WHERE type='index' AND name IN
+                            ('game_puzzle_study_rebind','game_puzzle_study_occurrence_version',
+                             'game_puzzle_study_occurrence_day','game_puzzle_study_alias'))",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?)
+    }
+
+    fn has_legacy_stockfish_cache(db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='stockfish_cache')",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn install_opening_retry(db: &Connection, randomized_spacing: bool) -> Result<()> {
+        db.execute_batch(include_str!("opening_retry.sql"))?;
+        db.execute_batch(include_str!("opening_route_identity.sql"))?;
+        db.execute_batch(include_str!("opening_retry_projection.sql"))?;
+        if randomized_spacing {
+            db.execute_batch(OPENING_RETRY_SPACING)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_opening_retry_fixture(db: &Connection) -> Result<()> {
+        // These fixtures rewind before schema 100, so later cache state must
+        // also be absent when they rehearse the original migration path.
+        db.execute_batch(
+            "DROP TABLE IF EXISTS stockfish_cache;
+             DROP VIEW current_opening_route_pause;
+             DROP VIEW active_opening_route_identity;
+             DROP TRIGGER opening_catalog_line_epoch_insert;
+             DROP TABLE opening_catalog_line_epoch;
+             DROP TABLE retained_opening_first_ply;
+             ALTER TABLE queue_issued DROP COLUMN opening_retry;
+             DROP TABLE study_order_retry_defer;
+             DROP TABLE study_order_retry_state;
+             DROP TABLE study_recent_completion;
+             DROP TABLE study_completion_clock;
+             DROP TABLE opening_route_miss;",
+        )?;
+        Ok(())
+    }
+
+    /// Rewind Queue preferences on a disposable fixture before emulating an
+    /// earlier schema. Preserve its saved settings, revision, and frozen days.
+    #[cfg(test)]
+    pub(crate) fn remove_daily_queue_preferences_fixture(db: &Connection) -> Result<()> {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(
+            "DROP TRIGGER new_opening_settings_revision;
+             DROP TRIGGER study_order_pause;
+             ALTER TABLE new_opening_settings DROP COLUMN tactics_paused;",
+        )?;
+        // SQLite needs a default while adding a NOT NULL column to populated
+        // tables. Replace that initial value with each row's retained quota.
+        for (table, default) in [("new_opening_settings", 20), ("daily_day", 0)] {
+            for limit in ["opening_limit", "tactic_limit"] {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN predecessor_{limit} INTEGER NOT NULL DEFAULT {default}
+                         CHECK(predecessor_{limit} BETWEEN 0 AND 20);
+                     UPDATE {table} SET predecessor_{limit}={limit};
+                     ALTER TABLE {table} DROP COLUMN {limit};
+                     ALTER TABLE {table} RENAME COLUMN predecessor_{limit} TO {limit};",
+                ))?;
+            }
+        }
+        tx.execute_batch(
+            "CREATE TRIGGER new_opening_settings_revision
+             AFTER UPDATE OF paused, ordering, opening_limit, tactic_limit ON new_opening_settings
+             BEGIN
+                 UPDATE new_opening_settings SET revision=revision+1 WHERE singleton=NEW.singleton;
+             END;
+             CREATE TRIGGER study_order_pause AFTER UPDATE OF paused ON new_opening_settings
+             WHEN new.paused<>old.paused
+             BEGIN
+                 UPDATE study_order_state SET revision=revision+1
+                 WHERE singleton=1 AND (basis=revision OR captured_revision=revision);
+             END;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Restore the collection-free predecessor layout in a disposable migration fixture.
+    #[cfg(test)]
+    pub(crate) fn remove_game_puzzle_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "DROP TABLE game_puzzle_tactics_grade;
+             DROP TABLE game_puzzle_study_seed;
+             DROP TABLE game_puzzle_study_intake;
+             DROP TRIGGER game_puzzle_study_occurrence_insert;
+             DROP TRIGGER game_puzzle_study_occurrence_update;
+             DROP TRIGGER game_puzzle_study_occurrence_delete;
+             DROP TABLE game_puzzle_study_occurrences;
+             DROP TRIGGER fence_revised_full_line_game_study;
+             DROP TRIGGER fence_deleted_full_line_game_study;
+             DROP TRIGGER invalidate_game_study_due;
+             DROP TABLE game_puzzle_study;
+             ALTER TABLE prepared_queue DROP COLUMN game_recency_exempt;
+             ALTER TABLE lichess_plays DROP COLUMN game_study;
+             ALTER TABLE queue_pending DROP COLUMN immediate;
+             ALTER TABLE queue_issued DROP COLUMN immediate;
+             DROP TABLE game_puzzle_launches;
+             DROP TABLE game_puzzle_reuse_pending;
+             DROP TABLE game_puzzle_archive;
+             DROP TABLE game_puzzle_collection;
+             DROP INDEX simple_collection_archive_pending;
+             DROP INDEX simple_tactic_study_unpaused_archive;
+             DROP INDEX tactic_personal_listed;
+             ALTER TABLE simple_game_tactic_work DROP COLUMN collection_detector_revision;",
+        )?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -208,6 +347,14 @@ impl Database {
         );
         let db = Self::create(path, version)?;
         db.execute_batch(&STUDY_ORDER_ROUTE_DEFER.replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+        // The current command code can seed an ordinary predecessor exercise.
+        // Empty retry storage exists only on this fixture connection.
+        db.execute_batch(&include_str!("opening_retry.sql").replace("CREATE TABLE", "CREATE TEMP TABLE"))?;
+        db.execute_batch(OPENING_RETRY_SPACING)?;
+        db.execute_batch(
+            "CREATE TEMP VIEW active_opening_route_identity AS SELECT id,0 AS epoch FROM active_opening_routes;
+             CREATE TEMP VIEW current_opening_route_pause AS SELECT line,version FROM opening_route_miss WHERE 0;",
+        )?;
         // Current fixture commands can seed an ordinary predecessor exercise.
         // Empty Game capabilities live only on this fixture connection.
         if version < GAME_OPENING_PRIORITY_SCHEMA {
@@ -336,6 +483,7 @@ impl Database {
     pub(crate) fn add_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
         db.execute_batch(STUDY_SUMMARY_BUCKET)?;
         Self::add_opening_focus_fixture(db)?;
+        Self::add_game_study_queue_fixture(db)?;
         db.execute_batch(
             "ALTER TABLE prepared_queue ADD COLUMN tactic_source TEXT;
              ALTER TABLE prepared_queue ADD COLUMN tactic_hold_until TEXT;
@@ -354,6 +502,7 @@ impl Database {
     #[cfg(test)]
     pub(crate) fn remove_legacy_tactic_order_fixture(db: &Connection) -> Result<()> {
         Self::remove_opening_focus_fixture(db)?;
+        Self::remove_game_study_queue_fixture(db)?;
         db.execute_batch(
             "ALTER TABLE attempts DROP COLUMN summary_bucket;
              DROP INDEX prepared_immediate_tactic;
@@ -367,6 +516,27 @@ impl Database {
              ALTER TABLE prepared_queue DROP COLUMN tactic_hold_until;
              ALTER TABLE prepared_queue DROP COLUMN tactic_source;
              ALTER TABLE study_order_entry DROP COLUMN affects_kind_order;",
+        )?;
+        Ok(())
+    }
+
+    /// Borrow neutral Queue columns while issuing or preparing old test data.
+    #[cfg(test)]
+    pub(crate) fn add_game_study_queue_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "ALTER TABLE prepared_queue ADD COLUMN game_recency_exempt INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE queue_pending ADD COLUMN immediate INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE queue_issued ADD COLUMN immediate INTEGER NOT NULL DEFAULT 0;",
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_game_study_queue_fixture(db: &Connection) -> Result<()> {
+        db.execute_batch(
+            "ALTER TABLE prepared_queue DROP COLUMN game_recency_exempt;
+             ALTER TABLE queue_pending DROP COLUMN immediate;
+             ALTER TABLE queue_issued DROP COLUMN immediate;",
         )?;
         Ok(())
     }
@@ -600,9 +770,43 @@ impl Database {
         if version >= QUEUE_REBUILD_SCHEMA {
             install_queue_rebuild(&db)?;
         }
+        if version >= MISSED_MATE_REVIEW_SCHEMA {
+            db.execute_batch(include_str!("missed_mate_review.sql"))?;
+        }
+        if version >= GAME_MATERIAL_MATE_SCHEMA {
+            db.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
+        }
+        if version >= GAME_PUZZLE_COLLECTION_SCHEMA {
+            db.execute_batch(include_str!("game_puzzle_collection.sql"))?;
+        }
+        if version >= GAME_PUZZLE_FILTER_SCHEMA {
+            db.execute_batch(include_str!("game_puzzle_filters.sql"))?;
+        }
+        if version >= GAME_MATERIAL_VERDICT_SCHEMA {
+            db.execute_batch(include_str!("material_verdicts.sql"))?;
+        }
+        if version >= GAME_PUZZLE_STUDY_SCHEMA {
+            db.execute_batch(include_str!("game_puzzle_study.sql"))?;
+        }
+        if version >= OPENING_ROUTE_MISS_SCHEMA {
+            Self::install_opening_retry(&db, version >= OPENING_RETRY_SPACING_SCHEMA)?;
+        }
+        if version == STOCKFISH_CACHE_SCHEMA {
+            db.execute_batch(include_str!("stockfish_cache.sql"))?;
+        }
+        if version >= SCHEMA {
+            db.execute_batch(DAILY_QUEUE_PREFERENCES)?;
+        }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
         Ok(db)
+    }
+
+    pub(crate) fn with_read_snapshot<T>(
+        db: &Connection, read: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let snapshot = db.unchecked_transaction()?;
+        read(&snapshot)
     }
 
     pub(crate) fn version(db: &Connection) -> Result<i32> {
@@ -613,14 +817,83 @@ impl Database {
     pub fn migrate_games(path: &Path) -> Result<()> {
         let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
         let version = Self::version(&db)?;
+        if version == SCHEMA {
+            ensure!(Self::current_game_layout(&db)? && !Self::has_legacy_stockfish_cache(&db)?,
+                    "earlier candidate layout is unsupported");
+            return crate::game_tactic_reconcile::finish(&mut db);
+        }
+        if version < GAME_MATERIAL_MATE_SCHEMA {
+            Self::migrate_through_missed_mate_review(path)?;
+        }
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let previous = Self::version(&tx)?;
+        if matches!(previous, OPENING_ROUTE_MISS_SCHEMA | STOCKFISH_CACHE_SCHEMA | STOCKFISH_SIDECAR_SCHEMA | OPENING_RETRY_SPACING_SCHEMA) {
+            ensure!(Self::current_game_layout(&tx)?
+                    && Self::has_legacy_stockfish_cache(&tx)? == (previous == STOCKFISH_CACHE_SCHEMA),
+                    "earlier candidate layout is unsupported");
+            if previous == STOCKFISH_CACHE_SCHEMA {
+                tx.execute_batch("DROP TABLE stockfish_cache;")?;
+            }
+            if previous < OPENING_RETRY_SPACING_SCHEMA {
+                tx.execute_batch(OPENING_RETRY_SPACING)?;
+            }
+            tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return crate::game_tactic_reconcile::finish(&mut db);
+        }
+        match previous {
+            MISSED_MATE_REVIEW_SCHEMA => {
+                tx.execute_batch(GAME_MATERIAL_MATE_WITHDRAWALS)?;
+                crate::capture_publication::retire_unsafe_material(&tx)?;
+            }
+            GAME_MATERIAL_MATE_SCHEMA | GAME_PUZZLE_COLLECTION_SCHEMA | GAME_PUZZLE_FILTER_SCHEMA
+            | GAME_MATERIAL_VERDICT_SCHEMA | GAME_PUZZLE_STUDY_SCHEMA => {}
+            _ => anyhow::bail!("Game migration is incomplete"),
+        }
+        if previous < GAME_PUZZLE_COLLECTION_SCHEMA {
+            tx.execute_batch(include_str!("game_puzzle_collection.sql"))?;
+        }
+        if previous < GAME_PUZZLE_FILTER_SCHEMA {
+            tx.execute_batch(include_str!("game_puzzle_filters.sql"))?;
+            crate::game_puzzles::backfill_browse_metadata(&tx)?;
+        }
+        if previous < GAME_MATERIAL_VERDICT_SCHEMA {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            tx.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
+            let material_verdicts = crate::capture_publication::migrate_material_verdicts(&tx, deadline);
+            tx.progress_handler(0, None::<fn() -> bool>);
+            material_verdicts?;
+            tx.execute("INSERT INTO game_tactic_reconciliation(singleton) VALUES(1)", [])?;
+        }
+        if previous < GAME_PUZZLE_STUDY_SCHEMA {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            tx.progress_handler(1000, Some(move || std::time::Instant::now() >= deadline));
+            let game_study = tx.execute_batch(include_str!("game_puzzle_study.sql"));
+            tx.progress_handler(0, None::<fn() -> bool>);
+            game_study?;
+        }
+        Self::install_opening_retry(&tx, true)?;
+        crate::opening_line::migrate_current_first_ply(&tx)?;
+        ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
+        tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
+        tx.pragma_update(None, "user_version", SCHEMA)?;
+        tx.commit()?;
+        crate::game_tactic_reconcile::finish(&mut db)
+    }
+
+    fn migrate_through_missed_mate_review(path: &Path) -> Result<()> {
+        let mut db = Self::open_for_migration(path, Duration::from_secs(2))?;
+        let version = Self::version(&db)?;
         ensure!(
-            version <= SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
+            version <= MISSED_MATE_REVIEW_SCHEMA || version == GAME_PAYLOAD_INCOMPLETE,
             "this Tempo database requires a newer release"
         );
-        if version == SIMPLE_GAME_TACTICS_SCHEMA {
+        if matches!(version, SIMPLE_GAME_TACTICS_SCHEMA | QUEUE_REBUILD_SCHEMA) {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             install_queue_rebuild(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            install_missed_mate_review(&tx)?;
+            tx.pragma_update(None, "user_version", MISSED_MATE_REVIEW_SCHEMA)?;
             tx.commit()?;
             return Ok(());
         }
@@ -631,7 +904,8 @@ impl Database {
             tx.execute_batch(OPENING_CORRECTION_COUNT)?;
             install_simple_game_tactics(&tx)?;
             install_queue_rebuild(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            install_missed_mate_review(&tx)?;
+            tx.pragma_update(None, "user_version", MISSED_MATE_REVIEW_SCHEMA)?;
             tx.commit()?;
             return Ok(());
         }
@@ -647,11 +921,12 @@ impl Database {
             tx.execute_batch(OPENING_CORRECTION_COUNT)?;
             install_simple_game_tactics(&tx)?;
             install_queue_rebuild(&tx)?;
-            tx.pragma_update(None, "user_version", SCHEMA)?;
+            install_missed_mate_review(&tx)?;
+            tx.pragma_update(None, "user_version", MISSED_MATE_REVIEW_SCHEMA)?;
             tx.commit()?;
             return Ok(());
         }
-        if matches!(version, GAME_PAYLOAD_SCHEMA | STUDY_ROUTE_DEFER_SCHEMA | GAME_OPENING_PRIORITY_SCHEMA | SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
+        if matches!(version, GAME_PAYLOAD_SCHEMA | STUDY_ROUTE_DEFER_SCHEMA | GAME_OPENING_PRIORITY_SCHEMA | MISSED_MATE_REVIEW_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
             // Earlier, unpublished candidates could already have created the
             // payload tables. Fix their owner boundaries before resuming
             // the same stopped migration, without touching accepted rows.
@@ -676,7 +951,7 @@ impl Database {
                 tx.execute_batch(include_str!("opening_book_authority.sql"))?;
             }
             tx.execute_batch("DROP TRIGGER IF EXISTS game_output_reclaimed")?;
-            if version != SCHEMA {
+            if version != MISSED_MATE_REVIEW_SCHEMA {
                 tx.execute_batch(STUDY_ORDER_ROUTE_DEFER)?;
                 install_game_opening_priority(&tx)?;
                 upgrade_responsive_study_order(&tx)?;
@@ -687,18 +962,22 @@ impl Database {
                 tx.execute_batch(OPENING_CORRECTION_COUNT)?;
                 install_simple_game_tactics(&tx)?;
                 install_queue_rebuild(&tx)?;
+                install_missed_mate_review(&tx)?;
                 if matches!(version, GAME_PAYLOAD_SCHEMA | GAME_PAYLOAD_INCOMPLETE) {
                     tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
                 }
                 let next_schema = if crate::game_payload_migration::ready(&tx)? {
-                    SCHEMA
+                    MISSED_MATE_REVIEW_SCHEMA
                 } else {
                     GAME_PAYLOAD_INCOMPLETE
                 };
                 tx.pragma_update(None, "user_version", next_schema)?;
+            } else {
+                // A previous schema 94 candidate already staged the repair as a job.
+                tx.execute_batch(include_str!("missed_mate_review.sql"))?;
             }
             tx.commit()?;
-            return crate::game_payload_migration::complete(&mut db, path, SCHEMA);
+            return crate::game_payload_migration::complete(&mut db, path, MISSED_MATE_REVIEW_SCHEMA);
         }
         if version >= 7 {
             // The ordinal cursor changes job interpretation, not the table layout.
@@ -957,10 +1236,11 @@ impl Database {
             tx.execute_batch(OPENING_CORRECTION_COUNT)?;
             install_simple_game_tactics(&tx)?;
             install_queue_rebuild(&tx)?;
+            install_missed_mate_review(&tx)?;
             tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
             tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
             tx.commit()?;
-            return crate::game_payload_migration::complete(&mut db, path, SCHEMA);
+            return crate::game_payload_migration::complete(&mut db, path, MISSED_MATE_REVIEW_SCHEMA);
         }
         // Replace the referenced parent table without cascading child rows.
         // Check the complete replacement before committing the upgrade.
@@ -1088,11 +1368,12 @@ impl Database {
         tx.execute_batch(OPENING_CORRECTION_COUNT)?;
         install_simple_game_tactics(&tx)?;
         install_queue_rebuild(&tx)?;
+        install_missed_mate_review(&tx)?;
         tx.execute_batch(include_str!("fence_unvalidated_opening_order.sql"))?;
         tx.pragma_update(None, "user_version", GAME_PAYLOAD_INCOMPLETE)?;
         tx.commit()?;
         db.pragma_update(None, "foreign_keys", true)?;
-        crate::game_payload_migration::complete(&mut db, path, SCHEMA)
+        crate::game_payload_migration::complete(&mut db, path, MISSED_MATE_REVIEW_SCHEMA)
     }
 
     fn configure(db: &Connection) -> Result<()> {
@@ -1118,6 +1399,20 @@ fn install_simple_game_tactics(db: &Connection) -> Result<()> {
     if !installed {
         db.execute_batch(include_str!("simple_game_tactics.sql"))?;
     }
+    Ok(())
+}
+
+fn install_missed_mate_review(db: &Connection) -> Result<()> {
+    db.execute_batch(include_str!("missed_mate_review.sql"))?;
+    db.execute(
+        "INSERT INTO mate_review_recovery_pending(singleton, game_id, ply)
+         SELECT 1, game_id, ply FROM game_mate_findings
+         WHERE outcome IN ('published','duplicate')
+           AND NOT EXISTS (SELECT 1 FROM jobs WHERE operation='mate_review_recovery')
+         ORDER BY game_id DESC, ply DESC LIMIT 1
+         ON CONFLICT(singleton) DO NOTHING",
+        [],
+    )?;
     Ok(())
 }
 
@@ -1481,6 +1776,96 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stockfish_cache_upgrade_rejects_unsupported_schema_100_without_writes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("predecessor.sqlite3");
+        let db = Database::create(&path, OPENING_ROUTE_MISS_SCHEMA)?;
+        db.execute_batch("DROP INDEX game_puzzle_study_rebind")?;
+        drop(db);
+
+        let error = Database::migrate_games(&path).unwrap_err();
+        assert!(error.to_string().contains("earlier candidate layout is unsupported"));
+        let db = Database::open_for_migration(&path, Duration::from_secs(2))?;
+        assert_eq!(Database::version(&db)?, OPENING_ROUTE_MISS_SCHEMA);
+        assert!(!Database::has_legacy_stockfish_cache(&db)?);
+        Ok(())
+    }
+
+    #[test]
+    fn stockfish_cache_upgrade_preserves_malformed_retained_qualification() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        for version in [OPENING_ROUTE_MISS_SCHEMA, STOCKFISH_CACHE_SCHEMA] {
+            let path = directory.path().join(format!("predecessor-{version}.sqlite3"));
+            let db = Database::create(&path, version)?;
+            db.execute(
+                "INSERT INTO games(id,white,black,learner_color,game_ir,occurrence,outcome)
+                 VALUES('retained','White','Black','white',zeroblob(8),'retained','*')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO simple_game_tactic_work(game_id,ply,revision,archive,position_id,played,fen,candidates,legal,exchange_progress)
+                 VALUES('retained',0,1,0,'retained','e2e4','retained','{}','[broken','{broken')",
+                [],
+            )?;
+            if version == STOCKFISH_CACHE_SCHEMA {
+                db.execute(
+                    "INSERT INTO stockfish_cache(digest,frame) VALUES(?1,'{}')",
+                    ["a".repeat(64)],
+                )?;
+            }
+            drop(db);
+
+            Database::migrate_games(&path)?;
+            Database::migrate_games(&path)?;
+            let db = Database::init(&path)?;
+            assert_eq!(Database::version(&db)?, SCHEMA);
+            assert_eq!(db.query_row("SELECT legal FROM simple_game_tactic_work", [], |row| row.get::<_, String>(0))?, "[broken");
+            assert!(!Database::has_legacy_stockfish_cache(&db)?);
+        }
+        let fresh = Database::init(&directory.path().join("fresh.sqlite3"))?;
+        assert!(!Database::has_legacy_stockfish_cache(&fresh)?);
+        Ok(())
+    }
+
+    #[test]
+    fn opening_retry_spacing_preserves_schema_102_obligation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("retry-spacing.sqlite3");
+        let db = Database::create(&path, STOCKFISH_SIDECAR_SCHEMA)?;
+        let route = crate::catalog::save_opening(&db, &crate::catalog::OpeningInput {
+            name: "Retained spacing".into(),
+            color: "white".into(),
+            route: crate::chess::parse_gap_pgn("1. e4 *")?.main,
+            start_at: 0,
+        }, None)?;
+        let (card, version): (String, String) = db.query_row(
+            "SELECT id,answer_version FROM cards WHERE kind='opening'", [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        db.execute("INSERT INTO attempts(card_id) VALUES(?1)", [&card])?;
+        let assessment = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO opening_route_miss VALUES(?1,'retained',0,0,?2,?3,0,?4,8)",
+            (&route, &card, &version, assessment),
+        )?;
+        db.execute("UPDATE study_completion_clock SET value=10", [])?;
+        db.execute("INSERT INTO study_recent_completion VALUES('one',9),('two',10)", [])?;
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let db = Database::open(&path)?;
+        let saved = db.query_row(
+            "SELECT assessment,after_completion,required_completions FROM opening_route_miss", [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+        )?;
+        assert_eq!(saved, (assessment, 8, 3));
+        assert_eq!(crate::opening_retry::recent(&db)?.len(), 2);
+        assert_eq!(crate::opening_retry::completion_basis(&db)?, 10);
+        Ok(())
+    }
+
+    #[test]
     fn schema_86_adds_priority_gaps_without_refencing_study_or_reconverting_games() -> Result<()> {
         use crate::{
             chess, daily_store, games, queue_store, review,
@@ -1506,6 +1891,8 @@ mod tests {
             db.execute("INSERT INTO learning VALUES(?1,1,1,?2,?2)", (card, now - 1))?;
         }
         while !queue_store::seed_batch(&mut db)? {}
+        Database::add_game_study_queue_fixture(&db)?;
+        Database::install_opening_retry(&db, true)?;
         daily_store::prepare_required_test_day(&mut db, now)?;
         let first = review::next_at(
             &mut db,
@@ -1548,6 +1935,8 @@ mod tests {
         let retained_basis = order_basis(&db)?;
         let retained_target = prepared_target(&db)?;
         assert_eq!(retained_basis.2, Some(retained_basis.1));
+        Database::remove_opening_retry_fixture(&db)?;
+        Database::remove_game_study_queue_fixture(&db)?;
 
         let archive = |db: &Connection, pgn| -> Result<String> {
             let pgn = chess::parse_pgn(pgn, false, 1)?.remove(0)?;

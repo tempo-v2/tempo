@@ -1,5 +1,6 @@
 use crate::{
     daily_store::{self, Preparing, opening_pass},
+    opening_retry,
     queue::{self, NewOpeningOrder, NewOpeningSettings, UpdateNewOpeningSettings},
 };
 use anyhow::{Result, ensure};
@@ -28,8 +29,8 @@ mod settings_tests {
     use super::*;
     use crate::db::Database;
 
-    fn request(dataset: &str, revision: i64, opening: u8, tactic: u8) -> UpdateNewOpeningSettings {
-        UpdateNewOpeningSettings { dataset: dataset.into(), revision, paused: false,
+    fn request(dataset: &str, revision: i64, opening: u64, tactic: u64) -> UpdateNewOpeningSettings {
+        UpdateNewOpeningSettings { dataset: dataset.into(), revision, paused: false, tactics_paused: None,
             ordering: NewOpeningOrder::Maia, opening_limit: Some(opening), tactic_limit: Some(tactic) }
     }
 
@@ -52,6 +53,46 @@ mod settings_tests {
     }
 
     #[test]
+    fn schema_103_preserves_settings_and_frozen_days_and_accepts_larger_targets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("predecessor.sqlite3");
+        let db = Database::predecessor(&path, 103)?;
+        db.execute("UPDATE new_opening_settings SET paused=1,opening_limit=5,tactic_limit=15", [])?;
+        db.execute(
+            "INSERT INTO daily_day(day,cutoff,high_water,opening_limit,tactic_limit,mode)
+             VALUES('2026-12-15',123,456,5,15,'maia')", [],
+        )?;
+        let revision: i64 = db.query_row("SELECT revision FROM new_opening_settings", [], |r| r.get(0))?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        let initial = new_opening_settings(&db)?;
+        assert_eq!((initial.paused, initial.tactics_paused, initial.revision), (true, false, revision));
+        assert_eq!((initial.opening_limit, initial.tactic_limit), (5, 15));
+        let mut update = request(&initial.dataset, initial.revision, 30, 300);
+        update.tactics_paused = Some(true);
+        let saved = save_new_opening_settings(&db, update)?;
+        assert_eq!((saved.opening_limit, saved.tactic_limit), (30, 300));
+        assert_eq!((saved.paused, saved.tactics_paused), (false, true));
+        let old_day = db.query_row(
+            "SELECT cutoff,high_water,opening_limit,tactic_limit FROM daily_day WHERE day='2026-12-15'",
+            [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, u64>(2)?, r.get::<_, u64>(3)?)),
+        )?;
+        assert_eq!(old_day, (123, 456, 5, 15));
+        assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        for limit in [serde_json::json!(-1), serde_json::json!(12.5)] {
+            assert!(serde_json::from_value::<UpdateNewOpeningSettings>(serde_json::json!({
+                "dataset":saved.dataset,"revision":saved.revision,"paused":false,
+                "ordering":"maia","opening_limit":limit,"tactic_limit":0
+            })).is_err());
+        }
+        assert!(db.execute("UPDATE new_opening_settings SET tactic_limit=-1", []).is_err());
+        assert!(db.execute("UPDATE daily_day SET opening_limit=1.5", []).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn settings_revision_migrates_schema_77_without_changing_preferences() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("predecessor.sqlite3");
@@ -69,10 +110,10 @@ mod settings_tests {
 }
 
 pub fn new_opening_settings(db: &Connection) -> Result<NewOpeningSettings> {
-    let (paused, ordering, opening_limit, tactic_limit, revision): (bool, String, u8, u8, i64) = db.query_row(
-        "SELECT paused,ordering,opening_limit,tactic_limit,revision FROM new_opening_settings WHERE singleton=1",
+    let (paused, ordering, opening_limit, tactic_limit, revision, tactics_paused): (bool, String, u64, u64, i64, bool) = db.query_row(
+        "SELECT paused,ordering,opening_limit,tactic_limit,revision,tactics_paused FROM new_opening_settings WHERE singleton=1",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
     )?;
     let ordering = match ordering.as_str() {
         "maia" => NewOpeningOrder::Maia,
@@ -83,6 +124,7 @@ pub fn new_opening_settings(db: &Connection) -> Result<NewOpeningSettings> {
         dataset: crate::db::dataset(db)?,
         revision,
         paused,
+        tactics_paused,
         ordering,
         opening_limit,
         tactic_limit,
@@ -111,19 +153,20 @@ pub fn save_new_opening_settings(
         dataset: saved.dataset,
         revision: saved.revision,
         paused: update.paused,
+        tactics_paused: update.tactics_paused.unwrap_or(saved.tactics_paused),
         ordering: update.ordering,
         opening_limit: update.opening_limit.unwrap_or(saved.opening_limit),
         tactic_limit: update.tactic_limit.unwrap_or(saved.tactic_limit),
     };
-    anyhow::ensure!(
-        preferences.opening_limit <= queue::MAX_DAILY_NEW
-            && preferences.tactic_limit <= queue::MAX_DAILY_NEW,
-        "Daily new card limits must be between 0 and {}.",
-        queue::MAX_DAILY_NEW
+    ensure!(
+        preferences.opening_limit <= queue::MAX_EXACT_BROWSER_INTEGER
+            && preferences.tactic_limit <= queue::MAX_EXACT_BROWSER_INTEGER,
+        "Daily targets must be whole numbers the browser can represent exactly."
     );
     db.execute(
-        "UPDATE new_opening_settings SET paused=?1,ordering=?2,opening_limit=?3,tactic_limit=?4 WHERE singleton=1",
-        params![preferences.paused, preferences.ordering.as_str(), preferences.opening_limit, preferences.tactic_limit],
+        "UPDATE new_opening_settings SET paused=?1,ordering=?2,opening_limit=?3,tactic_limit=?4,tactics_paused=?5 WHERE singleton=1",
+        params![preferences.paused, preferences.ordering.as_str(), preferences.opening_limit,
+            preferences.tactic_limit, preferences.tactics_paused],
     )?;
     new_opening_settings(db)
 }
@@ -169,17 +212,20 @@ pub fn can_repeat(db: &Connection, card: &str) -> Result<bool> {
     crate::catalog::study_available(db, card)
 }
 
+/// The addressed card was removed from Study through a permanent hold.
+pub(crate) fn permanently_held(db: &Connection, card: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM study_card_holds WHERE card=?1 AND until_day IS NULL)",
+        [card],
+        |row| row.get(0),
+    )?)
+}
+
 /// Save only this failed target. In particular, accepting Again never draws,
 /// charges, or reserves other targets to fill a speculative repeat deck.
 /// The saved draw counts subsequent real target selections, not context moves.
 pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Result<RepeatOutcome> {
-    if !can_repeat(db, card)?
-        || db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM study_card_holds WHERE card=?1 AND until_day IS NULL)",
-            [card],
-            |row| row.get::<_, bool>(0),
-        )?
-    {
+    if !can_repeat(db, card)? || permanently_held(db, card)? {
         return Ok(RepeatOutcome::None);
     }
     if let Some(obligation) = db
@@ -200,6 +246,85 @@ pub fn admit_repeat(db: &Connection, card: &str, attempt: i64, now: i64) -> Resu
         obligation: attempt,
         draw,
     })
+}
+
+// Selected positions are nonnegative; this priority precedes all spaced work.
+pub(crate) const GAME_PUZZLE_MISS_PRIORITY: i64 = -1;
+// Positive obligation IDs are Study attempts and negative IDs are Tactics plays.
+// Zero is a Queue-local lease marker for an issued one-shot PGN capture.
+const CAPTURE_LEASE: i64 = 0;
+
+pub(crate) fn is_immediate_priority(after: Option<i64>) -> bool {
+    after.is_some_and(|after| after <= GAME_PUZZLE_MISS_PRIORITY)
+}
+
+/// Priority values before the game-miss band are one-shot PGN captures.
+pub(crate) fn is_capture_priority(after: Option<i64>) -> bool {
+    after.is_some_and(|after| after < GAME_PUZZLE_MISS_PRIORITY)
+}
+
+/// Add only an unissued, unscheduled published capture. The first pending index
+/// entry supplies the front position, without renumbering any existing work.
+pub(crate) fn prepend_capture(tx: &rusqlite::Transaction<'_>, card: &str, now: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at)
+         SELECT p.card_id,p.kind,p.availability_version,
+                min(?3,coalesce((SELECT available_after FROM queue_pending
+                                 ORDER BY available_after LIMIT 1),?3))-1,?2
+         FROM prepared_queue p
+         WHERE p.card_id=?1 AND p.kind='tactic' AND p.active=1
+           AND p.tactic_source='captured' AND p.due_at IS NULL
+           AND (p.tactic_hold_until IS NULL OR p.tactic_hold_until<=?4)
+           AND (p.reserved=0 OR (
+                EXISTS(SELECT 1 FROM queue_pending q
+                       WHERE q.card_id=p.card_id AND q.obligation IS NULL AND q.immediate=0)
+                AND NOT EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=p.card_id)))
+         ON CONFLICT(card_id) DO UPDATE SET
+           available_after=excluded.available_after,accepted_at=excluded.accepted_at
+         WHERE queue_pending.obligation IS NULL AND queue_pending.immediate=0",
+        params![card, now, GAME_PUZZLE_MISS_PRIORITY, daily_store::day_at(now)?],
+    )?;
+    Ok(())
+}
+
+/// A hold or independently accepted first grade supersedes an unissued introduction.
+pub(crate) fn cancel_capture_introduction(db: &Connection, card: &str) -> Result<()> {
+    db.execute(
+        "DELETE FROM queue_pending WHERE card_id=?1 AND available_after<?2",
+        (card, GAME_PUZZLE_MISS_PRIORITY),
+    )?;
+    Ok(())
+}
+
+/// Use a distinct obligation namespace for Tactics receipts. Ordinary
+/// attempts use positive SQLite row identifiers.
+pub(crate) struct GamePuzzleMiss(i64);
+
+impl GamePuzzleMiss {
+    pub(crate) fn for_play(play: i64) -> Result<Self> {
+        ensure!(play > 0, "Invalid game puzzle play");
+        Ok(Self(-play))
+    }
+}
+
+/// Admit an external game-puzzle miss ahead of spaced retries. Each
+/// acceptance owns its own work identity, even when it replaces pending work.
+pub(crate) fn admit_game_puzzle_miss(
+    db: &Connection, card: &str, miss: GamePuzzleMiss, now: i64,
+) -> Result<bool> {
+    if !can_repeat(db, card)? || permanently_held(db, card)? {
+        return Ok(false);
+    }
+    seed_card(db, card, true)?;
+    Ok(db.execute(
+        "INSERT INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation,immediate)
+         SELECT card_id,kind,availability_version,?4,?3,?2,1 FROM prepared_queue
+         WHERE card_id=?1 AND active=1 AND kind='tactic'
+         ON CONFLICT(card_id) DO UPDATE SET availability=excluded.availability,
+             available_after=excluded.available_after,accepted_at=excluded.accepted_at,
+             obligation=excluded.obligation,immediate=excluded.immediate",
+        params![card, miss.0, now, GAME_PUZZLE_MISS_PRIORITY],
+    )? == 1)
 }
 
 fn save_repeat(
@@ -316,6 +441,7 @@ pub(crate) fn hold_card(
                 [],
             )?;
         } else {
+            cancel_capture_introduction(db, card)?;
             let (personal, unscheduled): (bool, bool) = db
                 .query_row(
                     "SELECT tactic_source IS NOT NULL,due_at IS NULL FROM prepared_queue WHERE card_id=?1",
@@ -409,12 +535,14 @@ fn issue(
             " AND (?9 IS NULL OR q.card_id IS NULL OR q.opening_focus=?9)",
         )
     } else {
-        ("", "", "")
+        (",immediate", ",q.immediate IS 1", "")
     };
     let pending_guard = if preserve_pending { " AND 0" } else { "" };
+    let capture = is_capture_priority(entry.pending_after);
+    let issued_obligation = if capture { CAPTURE_LEASE.to_string() } else { "q.obligation".to_owned() };
     let query = format!(
         "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,obligation{column})
-         SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,q.obligation{value}
+         SELECT p.card_id,p.kind,p.availability_version,p.schedule_version,?2,{issued_obligation}{value}
          FROM prepared_queue p LEFT JOIN queue_pending q ON q.card_id=p.card_id{pending_guard}
          WHERE p.card_id=?1 AND p.active=1 AND p.availability_version=?3 AND p.schedule_version=?4
            AND p.kind=?8 AND q.available_after IS ?5 AND q.accepted_at IS ?6 AND q.obligation IS ?7{focus_guard}
@@ -436,7 +564,8 @@ fn issue(
             "UPDATE queue_state SET selected=selected+1,last_kind=?1 WHERE singleton=1",
             [kind],
         )?;
-    } else {
+    } else if !capture {
+        // Inserting a capture does not advance ordinary retry spacing.
         db.execute(
             "UPDATE queue_state SET selected=selected+1 WHERE singleton=1",
             [],
@@ -448,6 +577,45 @@ fn issue(
         kind: kind.to_owned(),
         opening_pass: None,
     })
+}
+
+fn issue_opening_retry(
+    db: &Connection, member: &opening_pass::Member, now: i64,
+) -> Result<Option<Selected>> {
+    let Some(assessment) = member.opening_retry else { return Ok(None); };
+    let day = daily_store::day_at(now)?;
+    let work = db.query_row(
+        "INSERT INTO queue_issued(card_id,kind,availability,schedule,issued_at,opening_retry)
+         SELECT p.card_id,'opening',p.availability_version,p.schedule_version,?2,?5
+         FROM prepared_queue p WHERE p.card_id=?1 AND p.kind='opening' AND p.active=1
+          AND p.availability_version=?3 AND p.schedule_version=?4
+          AND NOT EXISTS(SELECT 1 FROM study_card_holds h
+                         WHERE h.card=p.card_id AND (h.until_day IS NULL OR h.until_day>?6))
+         RETURNING work",
+        (&member.card, now, member.availability, member.schedule, assessment, &day),
+        |row| row.get(0),
+    ).optional()?;
+    if work.is_some() {
+        daily_store::commit_slot(db, &member.card, now)?;
+        db.execute("UPDATE queue_state SET selected=selected+1,last_kind='opening' WHERE singleton=1", [])?;
+    }
+    Ok(work.map(|work| Selected {
+        work,
+        card: member.card.clone(),
+        kind: "opening".to_owned(),
+        opening_pass: None,
+    }))
+}
+
+fn opening_pass_allowed(
+    db: &Connection, pass: &opening_pass::Pass, member: &opening_pass::Member,
+) -> Result<bool> {
+    let Some(miss) = opening_retry::for_route(db, &pass.line, &pass.version)? else {
+        return Ok(member.opening_retry.is_none());
+    };
+    Ok(member.ply == miss.route.ply && member.card == miss.card
+        && member.opening_retry == Some(miss.assessment)
+        && opening_retry::ready(&miss, &opening_retry::recent(db)?))
 }
 
 /// Queue recorded an addressed repair. Commit it while returning Preparing.
@@ -622,25 +790,30 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 let (data, prepared) = trimmed.as_ref()
                     .map_or((data, prepared.as_str()), |(plan, content)| (plan.as_str(), content.as_str()));
                 let pass = &payload.pass;
-                let single = pass.members.len() == 1 && pass.focus.is_none()
-                    && pass.members[0].game.is_none();
-                let selected = if single {
+                let first = &pass.members[0];
+                let single = pass.members.len() == 1 && pass.focus.is_none() && first.game.is_none();
+                let selected = if !opening_pass_allowed(db, pass, first)? {
+                    None
+                } else if first.opening_retry.is_some() {
+                    let selected = issue_opening_retry(db, first, now)?;
+                    if single && selected.is_some() {
+                        daily_store::order::advance(db, &key, &entry)?;
+                    }
+                    selected
+                } else if single {
                     daily_store::commit_slot(db, &entry.card, now)?;
                     let selected = issue(db, &entry, now, None, false)?;
                     daily_store::order::advance(db, &key, &entry)?;
                     Some(selected)
                 } else {
-                    match pass.members.first() {
-                        Some(first) => issue_pass_member(
-                            db,
-                            &key,
-                            first,
-                            now,
-                            pass.exhausted_focus_repeat && pass.members.len() == 1,
-                            pass.focus.as_deref(),
-                        )?,
-                        None => None,
-                    }
+                    issue_pass_member(
+                        db,
+                        &key,
+                        first,
+                        now,
+                        pass.exhausted_focus_repeat && pass.members.len() == 1,
+                        pass.focus.as_deref(),
+                    )?
                 };
                 let Some(mut selected) = selected else {
                     if game {
@@ -667,7 +840,9 @@ fn select_order(db: &Connection, now: i64, singleton: Option<&str>) -> Result<Op
                 daily_store::order::discard_game_entry(db, &entry)?;
                 continue;
             }
-            daily_store::commit_slot(db, &entry.card, now)?;
+            if !is_immediate_priority(entry.pending_after) {
+                daily_store::commit_slot(db, &entry.card, now)?;
+            }
             let selected = issue(db, &entry, now, None, false)?;
             daily_store::order::advance(db, &key, &entry)?;
             return Ok(Some(selected));
@@ -754,6 +929,40 @@ pub(crate) fn select_tactic(
         )?,
     };
     anyhow::ensure!(!expired, Preparing);
+    if matches!(source, TacticSource::Captured) {
+        let capture = db.query_row(
+            "WITH head AS MATERIALIZED (
+               SELECT card_id,available_after,accepted_at
+               FROM queue_pending INDEXED BY queue_pending_order WHERE available_after<?1
+               ORDER BY available_after,accepted_at,card_id LIMIT 1
+             )
+             SELECT q.card_id,p.availability_version,p.schedule_version,q.available_after,q.accepted_at
+             FROM head q CROSS JOIN prepared_queue p ON p.card_id=q.card_id
+             WHERE p.active=1 AND p.tactic_source='captured' AND p.tactic_hold_until IS NULL AND p.due_at IS NULL",
+            [GAME_PUZZLE_MISS_PRIORITY],
+            |row| Ok(daily_store::order::Entry {
+                card: row.get(0)?,
+                kind: "tactic".to_owned(),
+                availability: row.get(1)?,
+                schedule: row.get(2)?,
+                affects_kind_order: false,
+                balance: None,
+                pending_after: Some(row.get(3)?),
+                pending_accepted_at: Some(row.get(4)?),
+                obligation: None,
+                opening_retry: None,
+                generation: 0,
+                ordinal: 0,
+                opening_pass: None,
+                opening_prepared: None,
+                opening_singleton: None,
+            }),
+        ).optional()?;
+        if let Some(entry) = capture {
+            db.execute("DELETE FROM queue_issued", [])?;
+            return issue(db, &entry, now, None, false).map(Some);
+        }
+    }
     for (operator, due) in [("<=", Some(now)), ("IS", None)] {
         let entry_from_row = |row: &rusqlite::Row<'_>| {
             Ok(daily_store::order::Entry {
@@ -766,6 +975,7 @@ pub(crate) fn select_tactic(
                 pending_after: None,
                 pending_accepted_at: None,
                 obligation: None,
+                opening_retry: None,
                 generation: 0,
                 ordinal: 0,
                 opening_pass: None,
@@ -883,6 +1093,7 @@ fn issue_pass_member(
         pending_after: member.pending_after,
         pending_accepted_at: member.pending_accepted_at,
         obligation: member.obligation,
+        opening_retry: member.opening_retry,
         generation: 0,
         ordinal: 0,
         opening_pass: None,
@@ -923,6 +1134,9 @@ fn game_offer_current(
     else {
         return Ok(false);
     };
+    if !opening_pass_allowed(db, &pass, member)? {
+        return Ok(false);
+    }
     pass_member_current(db, day, member, false, pass.focus.as_deref())
 }
 
@@ -939,6 +1153,46 @@ fn valid_order_head(db: &Connection, day: &str) -> Result<Option<daily_store::or
         return daily_store::order::head(db, day);
     }
     Ok(head)
+}
+
+fn expire_opening_retry_deferrals(db: &Connection) -> Result<()> {
+    db.execute("UPDATE study_order_retry_state SET epoch=epoch+1 WHERE singleton=1", [])?;
+    Ok(())
+}
+
+/// Fence the prepared order when an accepted checkpoint changes eligibility.
+pub(crate) fn invalidate_opening_retry_order(db: &Connection) -> Result<()> {
+    expire_opening_retry_deferrals(db)?;
+    db.execute(
+        "UPDATE study_order_state SET revision=revision+1
+         WHERE singleton=1 AND (basis=revision OR captured_revision=revision)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// A resolved route gate makes its suffix eligible again. A prepared pass
+/// already presents that suffix without waiting for another build.
+pub(crate) fn finish_opening_retry(db: &Connection, work: i64) -> Result<()> {
+    let continuable = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM queue_opening_pass p
+           JOIN queue_issued q ON q.work=p.work
+           WHERE p.singleton=1 AND q.work=?1 AND q.opening_retry IS NOT NULL
+             AND p.cursor < json_array_length(p.plan,'$.members'))",
+        [work], |row| row.get::<_, bool>(0),
+    )?;
+    if !continuable {
+        invalidate_opening_retry_order(db)?;
+    } else {
+        expire_opening_retry_deferrals(db)?;
+        db.execute(
+            "INSERT INTO study_order_witness_progress(singleton,generation)
+             SELECT 1,head FROM study_order_state WHERE singleton=1 AND head IS NOT NULL
+             ON CONFLICT(singleton) DO UPDATE SET generation=excluded.generation",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Result<Option<i64>> {
@@ -963,6 +1217,9 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
     else {
         return Ok(None);
     };
+    if !opening_pass_allowed(db, &plan, member)? {
+        return Ok(None);
+    }
     // Only the first member has a lease. Every continuation must consume
     // the current published head, including passes saved by older releases.
     let head = match valid_order_head(db, &day) {
@@ -993,6 +1250,7 @@ pub(crate) fn advance_opening_pass(db: &Connection, card: &str, now: i64) -> Res
 /// Release exactly the addressed lease. An interrupted exercise is pending
 /// Queue work again, so its next presentation is identical to every other source.
 /// An unfinished target waits for one other actual selection when available.
+/// A one-shot Capture offer returns to its regular source backlog on close.
 /// Completion cannot clear a newer retry obligation saved during assessment.
 pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<()> {
     db.execute_batch("SAVEPOINT queue_finish")?;
@@ -1003,22 +1261,40 @@ pub fn finish(db: &Connection, work: i64, completed: bool, now: i64) -> Result<(
         ).optional()?;
         let lease = if let Some((kind, card)) = issued {
             let mut game = false;
+            let mut retry = false;
             if kind == "opening" {
                 game = daily_store::game_openings::finish(db, work, &card, completed)?;
+                if !completed && !game {
+                    retry = db.query_row(
+                        "SELECT opening_retry IS NOT NULL FROM queue_issued WHERE work=?1",
+                        [work], |r| r.get(0),
+                    )?;
+                }
             }
-            (!game && !completed).then_some((kind, card))
+            if retry && !completed {
+                invalidate_opening_retry_order(db)?;
+            }
+            (!game && !retry && !completed).then_some((kind, card))
         } else {
             None
         };
         if let Some((kind, card)) = lease
             && (kind != "opening" || opening_current(db, &card)?)
         {
+            let spaced = "(SELECT selected+1 FROM queue_state WHERE singleton=1)";
+            let (column, immediate, after, recovery_guard) = if kind == "tactic" {
+                (",immediate", ",q.immediate",
+                    format!("CASE q.immediate WHEN 1 THEN {GAME_PUZZLE_MISS_PRIORITY} ELSE {spaced} END"),
+                    format!(" AND q.obligation IS NOT {CAPTURE_LEASE}"))
+            } else {
+                ("", "", spaced.to_owned(), String::new())
+            };
             let inserted = db.execute(
-                "INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation)
-                 SELECT q.card_id,q.kind,q.availability,(SELECT selected+1 FROM queue_state WHERE singleton=1),
-                    ?2,q.obligation FROM queue_issued q
+                &format!("INSERT OR IGNORE INTO queue_pending(card_id,kind,availability,available_after,accepted_at,obligation{column})
+                 SELECT q.card_id,q.kind,q.availability,{after},
+                    ?2,q.obligation{immediate} FROM queue_issued q
                  CROSS JOIN prepared_queue p ON p.card_id=q.card_id
-                 WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability",
+                 WHERE q.work=?1 AND p.active=1 AND p.availability_version=q.availability{recovery_guard}"),
                 params![work, now],
             )?;
             if inserted != 0 && kind == "opening" {
@@ -1195,7 +1471,7 @@ fn seed_card(db: &Connection, card: &str, active: bool) -> Result<()> {
         )?
         .query_row([card], |row| row.get::<_, String>(0))
         .optional()?;
-    let (columns, due, rank, extras, joins) = match kind.as_deref() {
+    let (columns, due, rank, extras, joins, game_study_due_exempt) = match kind.as_deref() {
         Some("opening") => (
             ",opening_due_at",
             "CASE WHEN n.due_at IS NOT NULL AND (l.due_at IS NULL OR n.due_at<l.due_at)
@@ -1204,27 +1480,34 @@ fn seed_card(db: &Connection, card: &str, active: bool) -> Result<()> {
             ",n.due_at",
             "LEFT JOIN opening_order o ON o.card_id=c.id
              LEFT JOIN opening_next_study_day n ON n.card=c.id AND n.version=c.answer_version",
+            None,
         ),
         Some("tactic") => (
-            ",tactic_source,tactic_hold_until,game_played_day",
+            ",tactic_source,tactic_hold_until,game_played_day,game_recency_exempt",
             "l.due_at",
             "NULL",
             ",CASE WHEN c.tactic_captured=1 THEN 'captured'
                    WHEN c.source_game_id IS NOT NULL AND c.source_ply IS NOT NULL THEN 'games' END,
-             CASE WHEN h.card IS NOT NULL THEN coalesce(h.until_day,'~') END,g.played_day",
+             CASE WHEN h.card IS NOT NULL THEN coalesce(h.until_day,'~') END,g.played_day,?3",
             "LEFT JOIN study_card_holds h ON h.card=c.id
              LEFT JOIN game_puzzle_day g ON g.card=c.id",
+            Some(crate::catalog::game_study_due_exempt(db, card)?),
         ),
         _ => return Ok(()),
     };
-    db.prepare_cached(&format!(
+    let mut insert = db.prepare_cached(&format!(
         "INSERT OR IGNORE INTO prepared_queue(card_id,kind,active,due_at,rank,reserved,capture_order{columns})
          SELECT c.id,c.kind,?2,{due},{rank},EXISTS(SELECT 1 FROM queue_issued q WHERE q.card_id=c.id)
                 OR EXISTS(SELECT 1 FROM queue_pending q WHERE q.card_id=c.id),c.capture_order{extras}
          FROM cards c
          LEFT JOIN learning l ON l.card_id=c.id {joins}
          WHERE c.id=?1",
-    ))?.execute((card, active))?;
+    ))?;
+    if let Some(exempt) = game_study_due_exempt {
+        insert.execute((card, active, exempt))?;
+    } else {
+        insert.execute((card, active))?;
+    }
     Ok(())
 }
 
@@ -1412,8 +1695,35 @@ mod tests {
                         "id" | "kind" | "retired" | "quarantined" | "color" | "repertoire_id"
                     ) || matches!(operation, QueueOperation::Prepare)
                         && matches!(column_name, "answers" | "answer_version" | "position_id" | "fen")
+                    || matches!(operation, QueueOperation::Address) && column_name == "answer_version"
                 }
-                "current_opening_catalog_reply" => column_name == "card",
+                "current_opening_catalog_reply" => column_name == "card"
+                    || matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                        && column_name == "epoch",
+                "opening_route_miss" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && matches!(column_name, "line" | "version" | "route_epoch" | "ply" | "card" | "answer_version"
+                        | "reply_epoch" | "assessment" | "after_completion" | "required_completions" | ""),
+                "study_recent_completion" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && matches!(column_name, "card" | "completed"),
+                "current_opening_route_pause" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && matches!(column_name, "line" | "version"),
+                "openings" if event.accessor == Some("active_opening_route_identity") =>
+                    matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && matches!(column_name, "id" | "repertoire_id" | "color"),
+                "active_opening_route_identity" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && matches!(column_name, "id" | "epoch"),
+                "opening_catalog_line" => matches!(operation, QueueOperation::Prepare)
+                    || matches!(operation, QueueOperation::Address)
+                        && event.accessor == Some("active_opening_route_identity")
+                        && matches!(column_name, "repertoire" | "color" | "generation" | "line"),
+                "study_order_retry_state" => matches!(operation, QueueOperation::Prepare | QueueOperation::Address)
+                    && matches!(column_name, "singleton" | "epoch"),
+                "study_order_retry_defer" => matches!(operation, QueueOperation::Prepare)
+                    && matches!(column_name, "day" | "card" | "availability" | "schedule" | "authoring" | "epoch"),
+                "opening_catalog_line_epoch" => (matches!(operation, QueueOperation::Prepare)
+                    || matches!(operation, QueueOperation::Address)
+                        && event.accessor == Some("active_opening_route_identity"))
+                    && matches!(column_name, "repertoire" | "color" | "generation" | "line" | "epoch"),
                 // These are private Queue records. Carryover and counts use
                 // only the lease's identity and quota distinction.
                 "opening_game_lease" => match operation {
@@ -1478,7 +1788,6 @@ mod tests {
                 | "daily_opening_order"
                 | "forecast_order_state"
                 | "learning"
-                | "opening_catalog_line"
                 | "openings" => {
                     matches!(operation, QueueOperation::Prepare)
                 }
@@ -1488,6 +1797,7 @@ mod tests {
                 QueueOperation::Prepare => matches!(
                     table_name,
                     "daily_day" | "daily_new" | "daily_new_size" | "study_order_entry"
+                    | "study_order_retry_defer" | "study_order_witness_progress"
                 ),
                 QueueOperation::Address => matches!(
                     table_name,
@@ -1495,6 +1805,11 @@ mod tests {
                 ),
                 QueueOperation::Summary => false,
             },
+            Update { table_name: "study_order_retry_state", column_name: "epoch" } =>
+                matches!(operation, QueueOperation::Address),
+            Update { table_name: "study_order_retry_defer", column_name } =>
+                matches!(operation, QueueOperation::Prepare)
+                    && matches!(column_name, "availability" | "schedule" | "authoring" | "epoch"),
             Update { table_name, .. } => match operation {
                 QueueOperation::Prepare => matches!(
                     table_name,
@@ -1628,7 +1943,7 @@ mod tests {
                     ],
                     "prepared_queue_state" => &["ready", "singleton"],
                     "queue_issued" => &["availability", "card_id", "kind", "work"],
-                    "queue_pending" => &["accepted_at", "available_after", "card_id", "obligation"],
+                    "queue_pending" => &["accepted_at", "available_after", "card_id", "immediate", "obligation"],
                     "queue_state" => &["selected", "singleton"],
                     "study_order_state" => &["basis", "captured_revision", "revision", "singleton"],
                     _ => &[],
@@ -2011,6 +2326,33 @@ mod tests {
             assert_eq!(counts(db, now)?.unwrap()["new"], 2);
             Ok(())
         })?;
+
+        // These probes use the same capability dispatcher as the real
+        // Select and Summary above, with fresh SQLite statement preparation.
+        for (operation, mut denied) in [
+            (QueueOperation::Summary, vec![
+                "SELECT generation FROM opening_catalog_line",
+                "SELECT epoch FROM study_order_retry_state",
+            ]),
+            (QueueOperation::Address, vec![
+                "SELECT line FROM opening_catalog_line",
+                "SELECT drill_root FROM opening_catalog_line",
+            ]),
+        ] {
+            denied.extend([
+                "SELECT drill_path FROM opening_catalog_line",
+                "SELECT epoch FROM study_order_retry_defer",
+                "SELECT epoch FROM opening_catalog_line_epoch",
+            ]);
+            db.flush_prepared_statement_cache();
+            db.authorizer(Some(move |event: AuthContext<'_>| {
+                if opening_queue_access(operation, event) { Authorization::Allow } else { Authorization::Deny }
+            }));
+            for sql in denied {
+                assert!(db.prepare(sql).is_err(), "{operation:?} unexpectedly allowed {sql}");
+            }
+            db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        }
 
         // A pending introduction stays pinned during a real replan. Its
         // existence comes from Queue's lease.

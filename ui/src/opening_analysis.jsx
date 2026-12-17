@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { TempoDataTable } from "./tempo_data_table.jsx";
 import { analysisRead, useAnalysisSource } from "./analysis_source.js";
-import { explorerLink, mastersResults } from "./opening_explorer.js";
+import { explorerLink, gameTotal, mastersResults, positionGameTotal } from "./opening_explorer.js";
 
 const sourceLabels = {
   stockfish: "Stockfish",
@@ -33,13 +32,26 @@ export function score(value) {
   }).format(value.white / 100);
 }
 
-function rates(counts, color) {
-  if (!counts) return "—";
-  const total = counts.white + counts.black + counts.draws;
-  if (!total) return "0 games";
-  const wins = counts[color];
-  return total.toLocaleString() + " · " + [wins, counts.draws, total - wins - counts.draws]
-    .map(n => (100 * n / total).toFixed(1) + "%").join(" / ");
+function GameResults({ label, counts, total }) {
+  const games = gameTotal(counts);
+  if (games === null) return <span className="analysis-result"><span>{label}</span><span>—</span></span>;
+  const share = total > 0 && total >= games ? ` (${(100 * games / total).toFixed(1)}%)` : "";
+  const outcomes = ["white", "draws", "black"].map(kind => games ? 100 * counts[kind] / games : 0);
+  const description = outcomes.map(value => value.toFixed(1) + "%").join(" / ");
+  return <span className="analysis-result">
+    <span className="analysis-result-label">{label} · {games.toLocaleString()} games{share}</span>
+    {games > 0 && <span className="analysis-result-bar" title={`White / Draw / Black: ${description}`}>
+      {outcomes.map((value, index) => <span key={index} aria-hidden="true" className={["white", "draw", "black"][index]}
+        style={{ flexBasis: value + "%" }}>{value >= 12 ? value.toFixed(1) + "%" : ""}</span>)}
+      <span className="analysis-result-accessible">White / Draw / Black: {description}</span>
+    </span>}
+  </span>;
+}
+
+function scoreLoss(value, best, side) {
+  if (value?.kind !== "centipawns" || best?.kind !== "centipawns") return null;
+  const loss = Math.max(0, (side === "white" ? 1 : -1) * (best.white - value.white));
+  return (loss ? "−" : "") + (loss / 100).toFixed(2);
 }
 
 function SourceStatus({ source, state, onSettings }) {
@@ -90,9 +102,7 @@ export function useOpeningAnalysis({ game, route, book, dataset, staleSources, o
     signal => checkDataset("lichess", analysisRead("openings/explorer",
       { dataset, fen, ...(allRatedMoves ? { all_moves: true } : {}) }, 5500, signal), signal));
   const masters = useAnalysisSource(fen, enabled.masters && legal.size > 0, async signal => ({
-    kind: "ready",
-    moves: [...await mastersResults(fen, legal, AbortSignal.any([signal, AbortSignal.timeout(5000)]))]
-      .map(([uci, counts]) => ({ uci, ...counts })),
+    kind: "ready", ...await mastersResults(fen, legal, AbortSignal.any([signal, AbortSignal.timeout(5000)])),
   }));
   const unavailable = { value: { kind: "dataset_changed" } };
   const sources = { stockfish: stock, similar: similarChanged && enabled.similar && book ? unavailable : matches,
@@ -135,15 +145,18 @@ function EngineVariation({ game, move, other }) {
   return <button type="button" onClick={result.retry}>Retry variation</button>;
 }
 
-export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSettings, enabled, setEnabled, game, selectedMove, gapMode = false }) {
+export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSettings, enabled, setEnabled, game, selectedMove, gapMode = false, onHighlight, highlightedMove }) {
   const [showAll, setShowAll] = useState(false);
   const [openedLine, openLine] = useState(null);
+  const fen = game?.fen();
+  useEffect(() => () => onHighlight?.(null), [fen, onHighlight]);
   const { legal, sources } = data;
   const { stockfish: stock, similar: matches, maia: human, lichess: community, masters } = sources;
   const color = book?.color ?? side;
   const evaluations = new Map(stock.value.moves?.map(move => [move.first_move, move]));
   const distances = new Map(matches.value.moves?.map(move => [move.first_move, move.distance]));
   const rated = new Map(community.value.moves?.map(move => [move.uci, move]));
+  const ratedTotal = positionGameTotal(community.value);
   const master = new Map(masters.value.moves?.map(move => [move.uci, move]));
   const recommendation = gapMode ? null : nearbyRecommendation(stock.value, matches.value, next, side);
   const probabilities = human.value.probabilities ?? {};
@@ -152,6 +165,7 @@ export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSet
     ...likely, ...[...distances.keys()].slice(0, 5), ...[...rated.keys()].slice(0, 5),
     ...[...master.keys()].slice(0, 5)])].filter(uci => legal.has(uci));
   const rows = showAll ? [...new Set([...suggested, ...legal.keys()])] : suggested;
+  useEffect(() => { if (highlightedMove && !rows.includes(highlightedMove)) onHighlight?.(null); }, [highlightedMove, rows, onHighlight]);
   return <section aria-label="Move analysis" className="opening-analysis">
     <h2>Move analysis</h2>
     <div className="controls" role="group" aria-label="Analysis sources">
@@ -166,33 +180,36 @@ export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSet
       <SourceStatus key={source} source={source} state={state} onSettings={onSettings} />)}</ul>
     {legal.has(recommendation) && <p><strong>Suggested move · {legal.get(recommendation).san}</strong>{" "}
       Closest saved match among Stockfish’s top five moves within 0.30 of its best score or preserving its best mate.</p>}
-    {rows.length > 0 && <TempoDataTable label="Move analysis" rows={rows} rowKey={uci => uci}
-      maxRows={rows.length}
-      columnOrder={["move", ...["stockfish", "similar", "maia", "lichess", "masters"].filter(source => enabled[source])]}
-      columns={{
-        move: { label: "Play move", rowHeader: true, render: uci => <>
-          <button type="button" aria-pressed={gapMode ? selectedMove === uci : undefined}
-            onClick={() => onMove(uci)}>{legal.get(uci).san}</button>
-          {next.includes(uci) && <small> In book</small>}
-        </> },
-        stockfish: { label: "Stockfish · White", render: uci => {
-          const expanded = openedLine?.fen === game?.fen() && openedLine?.move === uci;
-          return <>{score(evaluations.get(uci)?.score)}
-            {game && evaluations.has(uci) && evaluations.size > 1 && <div>
-              <button type="button" aria-expanded={expanded}
-                onClick={() => openLine(expanded ? null : { fen: game.fen(), move: uci })}>Engine line</button>
-              {expanded && <EngineVariation game={game} move={uci}
-                other={[...evaluations.keys()].find(move => move !== uci)} />}
-            </div>}
-          </>;
-        } },
-        similar: { label: "Repertoire distance", render: uci => distances.get(uci) ?? "—" },
-        maia: { label: "Maia 1500 · Move chance", render: uci =>
-          probabilities[uci] === undefined ? "—" : (100 * probabilities[uci]).toFixed(1) + "%" },
-        lichess: { label: "Lichess rated", render: uci => rates(rated.get(uci), color) },
-        masters: { label: "Masters", render: uci => rates(master.get(uci), color) },
-      }} />}
-    {(enabled.lichess || enabled.masters) && <p>Game counts and win / draw / loss for {color === "white" ? "White" : "Black"}.</p>}
+    {rows.length > 0 && <div className="analysis-moves" role="list" aria-label="Move candidates">
+      {rows.map(uci => {
+        const evaluation = evaluations.get(uci)?.score;
+        const loss = scoreLoss(evaluation, stock.value.moves?.[0]?.score, side);
+        const expanded = openedLine?.fen === fen && openedLine?.move === uci;
+        const san = legal.get(uci).san;
+        return <div className="analysis-move" role="listitem" key={uci}>
+          <button type="button" className="analysis-move-row" data-san={san}
+            aria-pressed={gapMode ? selectedMove === uci : undefined}
+            onClick={() => { onHighlight?.(null); onMove(uci); }}
+            onPointerEnter={() => onHighlight?.(uci)} onPointerLeave={() => onHighlight?.(null)}
+            onFocus={() => onHighlight?.(uci)} onBlur={() => onHighlight?.(null)}>
+            <span className="analysis-move-summary">
+              <strong>{san}{next.includes(uci) && <small> · In book</small>}</strong>
+              {enabled.stockfish && <span><small>Stockfish · White</small><span>{score(evaluation)}{loss !== null && <span className="analysis-loss" title="Loss versus best move for side to move"> ({loss})</span>}</span></span>}
+              {enabled.maia && <span><small>Maia 1500</small>{probabilities[uci] === undefined ? "—" : (100 * probabilities[uci]).toFixed(1) + "%"}</span>}
+              {enabled.similar && distances.has(uci) && <span><small>Repertoire distance</small>{distances.get(uci)}</span>}
+            </span>
+            {enabled.lichess && <GameResults label="Lichess rated" counts={rated.get(uci)} total={ratedTotal} />}
+            {enabled.masters && <GameResults label="Masters" counts={master.get(uci)} total={masters.value.total} />}
+          </button>
+          {enabled.stockfish && game && evaluations.has(uci) && evaluations.size > 1 && <div className="analysis-engine-line">
+            <button type="button" aria-expanded={expanded} onClick={() => openLine(expanded ? null : { fen, move: uci })}>Engine line</button>
+            {expanded && <EngineVariation game={game} move={uci} other={[...evaluations.keys()].find(move => move !== uci)} />}
+          </div>}
+        </div>;
+      })}
+    </div>}
+    {enabled.stockfish && <p className="analysis-legend">Stockfish: evaluation for White (loss versus the best move for the side to move).</p>}
+    {(enabled.lichess || enabled.masters) && <p className="analysis-legend">Results: White wins / Draws / Black wins. Game share is of all games at this position, when known.</p>}
     {(enabled.lichess || enabled.masters) && game && <a href={explorerLink(game.fen(), color)}
       target="_blank" rel="noreferrer">Open game examples in Lichess Explorer</a>}
     {legal.size > suggested.length && <button type="button" onClick={() => setShowAll(value => !value)}>

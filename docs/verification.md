@@ -24,6 +24,10 @@ each named Rust case to execute and pass:
   the selected card.
 - Current remains available without optional Catalog name reads.
 - Opening issuance and recovery use the correct repertoire at a shared position.
+- An interrupted opening returns at its missed move after three distinct accepted
+  cards. The live Study command path preserves prior acceptance across cutover,
+  rejects a withdrawn exact prelude despite a current transposed reply, and
+  issues the retry even when an unscheduled suffix has malformed answers.
 - A prepared opening remains issuable and gradable with oversized or unreadable legacy
   card titles. Replay preserves the accepted receipt after reopening the database.
 - The real private router admits the owner to shared browser operations and

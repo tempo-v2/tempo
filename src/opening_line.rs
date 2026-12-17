@@ -52,6 +52,9 @@ pub struct Assessment {
     answers: Vec<String>,
     action: AnswerAction,
     pub rating: Rating,
+    pub(crate) route: Option<crate::opening_retry::Address>,
+    pub(crate) checkpoint: Option<i64>,
+    pub(crate) epoch: i64,
 }
 
 pub struct Applied {
@@ -95,6 +98,12 @@ struct Exercise {
     context_version: String,
     #[serde(default)]
     source: Option<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_epoch: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_ply: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<(usize, i64)>,
     steps: Vec<session::Step>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     repertoire_retries: std::collections::BTreeMap<usize, Vec<String>>,
@@ -274,6 +283,7 @@ fn hydrate(
             && template.steps.len() <= chess::MAX_PLIES / 2 + 1,
         ContextUnavailable
     );
+    let first_ply = template.steps.first().map(|step| step.ply);
     let mut label = None;
     for (ply, card) in &targets {
         ensure!(template.contains(*ply, card), ContextUnavailable);
@@ -333,6 +343,9 @@ fn hydrate(
             repertoire: template.repertoire,
             context_version,
             source,
+            source_epoch: None,
+            first_ply,
+            checkpoint: None,
             steps,
             repertoire_retries,
             content,
@@ -453,6 +466,24 @@ pub(crate) fn start_pass(
         #[cfg(not(test))]
         None => return Err(ContextUnavailable.into()),
     };
+    if let Some((line, _)) = &exercise.source {
+        exercise.source_epoch = crate::opening_catalog::line_epoch(db, line)?;
+        ensure!(exercise.source_epoch.is_some(), ContextUnavailable);
+    }
+    let target_index = exercise.steps.iter().position(|step| step.target).ok_or(ContextUnavailable)?;
+    let target = exercise.content[target_index].as_ref().filter(|content| content.card == card)
+        .ok_or(ContextUnavailable)?;
+    if let Some((((line, version), first_ply), route_epoch)) = exercise.source.as_ref().zip(exercise.first_ply).zip(exercise.source_epoch)
+        && let Some(assessment) = crate::opening_retry::issued_checkpoint(
+            db,
+            &crate::opening_retry::Address {
+                line: line.clone(), version: version.clone(), route_epoch, ply: first_ply + 2 * target_index,
+            },
+            &target.card, &target.version, target.epoch,
+        )?
+    {
+        exercise.checkpoint = Some((target_index, assessment));
+    }
     let mut encoded = serde_json::to_string(&exercise)?;
     if encoded.len() > MAX_EXERCISE_BYTES && !exercise.repertoire_retries.is_empty() {
         exercise.repertoire_retries.clear();
@@ -460,14 +491,10 @@ pub(crate) fn start_pass(
     }
     ensure!(encoded.len() <= MAX_EXERCISE_BYTES, ContextUnavailable);
     let day = learning::day_at(now)?;
-    let state = session::State::new(&exercise.steps[0], covered(db, &exercise, 0, &day)?);
-    let target = exercise
-        .steps
-        .iter()
-        .position(|step| step.target)
-        .and_then(|index| exercise.content[index].as_ref())
-        .filter(|content| content.card == card)
-        .ok_or(ContextUnavailable)?;
+    let state = session::State::new(
+        &exercise.steps[0],
+        exercise.checkpoint.is_some_and(|(index, _)| index > 0) || covered(db, &exercise, 0, &day)?,
+    );
     let attempt = insert_attempt(db, target)?;
     db.execute(
         "INSERT INTO opening_session_run(work,target,attempt,day,exercise,state,issued_repertoire_label)
@@ -898,6 +925,55 @@ pub(crate) fn close_card_controls(db: &Connection, run: i64) -> Result<()> {
     Ok(())
 }
 
+/// Recover the authored address for the single retained schema-99 run.
+pub(crate) fn migrate_current_first_ply(db: &Connection) -> Result<()> {
+    let Some((run, encoded)) = db.query_row(
+        "SELECT r.id,r.exercise FROM opening_session_current c
+         CROSS JOIN opening_session_run r ON r.id=c.run WHERE c.singleton=1",
+        [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    ).optional()? else { return Ok(()); };
+    let exercise: Exercise = serde_json::from_str(&encoded)?;
+    let Some((line, version)) = exercise.source else { return Ok(()); };
+    let raw = db.query_row(
+        "SELECT CASE WHEN octet_length(route)<=?2 THEN route END
+         FROM active_opening_routes WHERE id=?1",
+        (&line, crate::catalog::MAX_PUBLISHED_ROUTE_BYTES),
+        |row| row.get::<_, Option<String>>(0),
+    ).optional()?.flatten();
+    let Some(raw) = raw.filter(|raw| chess::id(&[raw]) == version) else { return Ok(()); };
+    let route: chess::Route = serde_json::from_str(&raw)?;
+    let first_ply = usize::from(chess::color_name(chess::position(&route.fen)?.turn()) != exercise.color);
+    if exercise.steps.first().is_some_and(|first|
+        chess::board_at(&route, first_ply).is_ok_and(|board| chess::fen(&board) == first.fen)
+    ) {
+        let epoch = crate::opening_catalog::line_epoch(db, &line)?.ok_or(ContextUnavailable)?;
+        db.execute("INSERT INTO retained_opening_first_ply VALUES(?1,?2,?3)", (run,first_ply,epoch))?;
+    }
+    Ok(())
+}
+
+fn assessment_route(db: &Connection, run: &Run) -> Result<Option<crate::opening_retry::Address>> {
+    let Some((line, version)) = &run.exercise.source else { return Ok(None); };
+    let address = match run.exercise.first_ply.zip(run.exercise.source_epoch) {
+        Some(address) => Some(address),
+        None => db.query_row(
+            "SELECT ply,route_epoch FROM retained_opening_first_ply WHERE run=?1",
+            [run.id], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional()?,
+    };
+    Ok(address.map(|(ply, route_epoch)| crate::opening_retry::Address {
+        line: line.clone(),
+        version: version.clone(),
+        route_epoch,
+        ply: ply + 2 * run.state.index,
+    }))
+}
+
+fn accepted_miss_feedback(state: &session::State) -> bool {
+    matches!(state.phase, Phase::Correction | Phase::Accepted)
+        && state.feedback.as_ref().is_some_and(|feedback| !feedback.correct)
+}
+
 pub fn current(db: &Connection) -> Result<Option<Review>> {
     current_at(db, chrono::Utc::now().timestamp())
 }
@@ -909,7 +985,8 @@ pub fn current_at(db: &Connection, now: i64) -> Result<Option<Review>> {
     if matches!(
         run.state.phase,
         Phase::Prompt | Phase::Accepted | Phase::Correction
-    ) && (run.day != learning::day_at(now)? || !content_current(db, &run, run.state.index)?)
+    ) && !accepted_miss_feedback(&run.state)
+        && (run.day != learning::day_at(now)? || !content_current(db, &run, run.state.index)?)
     {
         // A passive read cannot accept a command or release Queue work. Keep
         // the revision so Leave can close the saved exercise normally, but
@@ -952,6 +1029,17 @@ pub fn unanswered_card(db: &Connection) -> Result<Option<String>> {
 
 fn content_current(db: &Connection, run: &Run, index: usize) -> Result<bool> {
     if let Some((line, version)) = &run.exercise.source {
+        let issued = if let Some(epoch) = run.exercise.source_epoch {
+            Some(epoch)
+        } else {
+            db.query_row(
+                "SELECT route_epoch FROM retained_opening_first_ply WHERE run=?1", [run.id], |row| row.get(0),
+            ).optional()?
+        };
+        let Some(issued) = issued else { return Ok(false); };
+        if crate::opening_catalog::line_epoch(db, line)? != Some(issued) {
+            return Ok(false);
+        }
         return Ok(study_content::current_line(db, line, version)? && step_current(db, run, index)?);
     }
     let target = run
@@ -1045,6 +1133,7 @@ pub(crate) fn next_target(db: &Connection, input: &Command, now: i64) -> Result<
     if run.id != input.run
         || run.state.revision != input.revision
         || run.state.phase != Phase::Accepted
+        || run.state.feedback.as_ref().is_some_and(|feedback| !feedback.correct)
         || !run.settled
         || run.exercise.source.is_none()
         || run.day != learning::day_at(now)?
@@ -1078,12 +1167,20 @@ pub fn apply(
         .ok_or(Conflict::Attempt)?;
     let mut action: Action =
         serde_json::from_value(input.action.clone()).map_err(|_| Conflict::Attempt)?;
+    let missed_feedback = accepted_miss_feedback(&run.state);
+    let correct_accepted_miss = run.state.phase == Phase::Correction && missed_feedback;
+    ensure!(
+        !correct_accepted_miss || matches!(action, Action::Play { .. }),
+        Conflict::Attempt
+    );
     let day = learning::day_at(now)?;
     let mut finished = None;
     let mut graded_play = false;
     let mut assessment = None;
-    let next = run.state.index + usize::from(matches!(action, Action::Advance));
-    let valid = matches!(action, Action::Leave)
+    let close_missed = matches!(action, Action::Advance)
+        && run.state.phase == Phase::Accepted && missed_feedback;
+    let next = run.state.index + usize::from(matches!(action, Action::Advance) && !close_missed);
+    let valid = matches!(action, Action::Leave) || close_missed || correct_accepted_miss
         || run.day == day
             && next < run.exercise.steps.len()
             && content_current(db, &run, next)?
@@ -1114,8 +1211,8 @@ pub fn apply(
                     .map_err(|_| Conflict::IllegalMove)?,
             );
         }
-        let next_covered = if matches!(action, Action::Advance) {
-            covered(db, &run.exercise, next, &day)?
+        let next_covered = if matches!(action, Action::Advance) && !close_missed {
+            run.exercise.checkpoint.is_some_and(|(index, _)| next < index) || covered(db, &run.exercise, next, &day)?
         } else {
             false
         };
@@ -1134,7 +1231,7 @@ pub fn apply(
                     session::Invalid::Correction => Conflict::IllegalMove,
                 })?
         };
-        if matches!(action, Action::Advance | Action::Leave) {
+        if matches!(action, Action::Leave) || matches!(action, Action::Advance) && !close_missed {
             run.assessment = None;
         }
         if let Some(correct) = effects.assessment {
@@ -1160,6 +1257,9 @@ pub fn apply(
                 answers: content.answers.clone(),
                 action: answer_action,
                 rating: rating(correct),
+                epoch: content.epoch,
+                checkpoint: run.exercise.checkpoint.filter(|(missed, _)| *missed == index).map(|(_, assessment)| assessment),
+                route: assessment_route(db, &run)?,
             });
             run.assessment = Some(attempt);
             graded_play = matches!(action, Action::Play { .. });

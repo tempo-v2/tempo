@@ -213,9 +213,15 @@ command!(
     }
 );
 
+pub(crate) enum CapturePlacement {
+    Backlog,
+    Next,
+}
+
 pub(crate) struct Capture {
     pub(crate) key: tactic_capture::Key,
     pub(crate) puzzle: tactic_import::Prepared,
+    pub(crate) placement: CapturePlacement,
     pub(crate) permit: Option<SemaphorePermit<'static>>,
 }
 
@@ -223,9 +229,15 @@ command!(capture, Capture, Value, |db, capture| {
     let Capture {
         key,
         puzzle,
+        placement,
         permit: _permit,
     } = capture;
-    key.apply(db, &puzzle)
+    key.apply_with(db, &puzzle, |tx, card| {
+        if matches!(placement, CapturePlacement::Next) {
+            crate::queue_store::prepend_capture(tx, card, chrono::Utc::now().timestamp())?;
+        }
+        Ok(())
+    })
 });
 
 #[derive(Clone)]
@@ -310,3 +322,6 @@ command!(retry_job, (i64, jobs::Admission), Value, |db,
     job_store::retry(db, id)?;
     Ok(json!({"id":id}))
 });
+
+command!(game_puzzle_start, crate::game_puzzles::Start, crate::study::FullLineView, crate::game_puzzles::start);
+command!(game_puzzle_archive, job_store::PuzzleArchiveControl, job_store::PuzzleArchiveReceipt, job_store::puzzle_archive_control);

@@ -28,8 +28,13 @@ cues and the Study actions menu for commands.
 ## Visible behavior
 
 - A completed single answer or tactic demonstrates the missed or revealed move
-  with a green board cue and chess notation. A continuing opening shows its
-  correction on the same board and offers **Play shown move** in Study actions.
+  with a green board cue and chess notation. After a miss or Reveal, Opening
+  Study shows the authored move on the same board and waits for the learner to
+  play it. **Play shown move** is also available in Study actions. The miss
+  records Again once. The guided correction ends the line without another
+  grade, and the missed move returns for blind recall after a saved random
+  wait of 3–15 distinct other completed Study cards. An accepted alternative
+  can still offer a guided return to its authored line.
 - A published missed-capture lesson can accept more than one move for the
   same material win. Feedback lists all issued answers and demonstrates one.
   Any optional engine preference is displayed separately from the assessment.
@@ -44,11 +49,12 @@ cues and the Study actions menu for commands.
   exercise or dataset dismisses the menu. The trigger sits at the lower right
   on desktop and the lower left on narrow screens. Space activates the
   available correction or Next action.
-- Opening progression continues after the last staged move settles. Once the
-  selected target is complete, Study sends Leave and proceeds through its
-  receipt to Next. Visibility, overlay, pending-command and failure holds
+- Opening progression continues after the last staged move settles. When the
+  opening completes or Study reports that the issued line can no longer
+  continue, the browser sends Leave and proceeds through its receipt to Next.
+  Visibility, overlay, pending-command and failure holds
   apply to new and resumed results. Opening playback and completion have no
-  inline prompts or completion toast.
+  completion toast.
 - Completed ordinary Study cards use **Next card** and show **Good** when
   accepted. Ungraded opening context and automatic replay carry no assessment.
   An accepted alternate prefix reply may require a guided return to the
@@ -224,8 +230,9 @@ handling does not retain an old exercise interpreter.
 
 Opening Leave retains its acknowledged handoff until Next resolves. Receipt
 replay must cause no additional server effect. Showing or restoring feedback
-sends no additional grading command; the user's guided correction is an explicit
-progression command against the existing run revision.
+sends no additional grading command. The automatic correction and the user's
+guided restoration both use addressed progression commands against the existing
+run revision.
 
 Tactics checks a restored play's exact dataset, play and step in the journal
 before enabling input. If a replay's fresh play read advances to a different
@@ -347,8 +354,20 @@ as updating; an absent matching snapshot shows an updating placeholder, never
 invented zeroes. Provisional or stale totals do not prove that Study is complete
 and do not replace the existing fresh-count and command-admission checks.
 
-Queue chooses the oldest due card in that source, then the first unseen card by
-stable identity. A saved capture takes precedence over a recorded game
+A puzzle accepted through PGN Capture goes to the front of Study and Captured
+practice when it is active, unheld, unissued, and unscheduled. The newest
+eligible capture goes first in ordinary Study and Captured practice. An active
+exercise resumes before it. The next unissued member of a grouped opening pass
+may be replanned. Explicit opening focus keeps its opening-only scope. Capture
+commits with its exact receipt and published puzzle version. Replaying the
+receipt adds no work. The priority offer consumes no daily slot and advances
+neither the ordinary mix nor spaced retries. Bury or an ungraded close releases
+that one-shot priority. The puzzle remains in the Captured backlog, subject to
+its hold. A fresh PGN capture can restore priority as soon as the hold expires
+or promote an existing ungraded reservation. A first accepted grade for the
+same puzzle replaces any unissued capture priority with its Learning schedule.
+When these priority offers are exhausted, Captured practice resumes
+with the oldest due card, then the first unseen card by stable identity. A saved capture takes precedence over a recorded game
 occurrence. Capture acceptance and replacement preserve capture membership.
 The Catalog's published game and ply identify game tactics. Includes eligible
 retained single-answer and full-line tactics. Titles, source links, Games jobs,
@@ -360,8 +379,8 @@ operation.
 
 Queue seeks its transactionally maintained source index on the existing
 prepared card projection, after checking projection readiness. The request
-seeks at most one due and one unseen card and excludes held cards through the
-index. The daily Queue worker releases expired projected holds in batches of
+seeks at most one priority capture, one due card and one unseen card. Held
+cards wait for the projected hold to expire. The daily Queue worker releases expired projected holds in batches of
 32. An outstanding expiry for the requested source yields preparing until the
 worker refreshes it. No card content is hydrated until one target wins. Selection obtains the ordinary addressed lease, invalidates any
 incompatible daily order and issues one Study attempt in the existing writer
