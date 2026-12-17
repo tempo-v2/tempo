@@ -390,6 +390,7 @@ case "${1:-develop}" in
     check_boundary queue_store::settings_tests::schema_103_preserves_settings_and_frozen_days_and_accepts_larger_targets
     check_boundary daily_store::tests::predecessor_queue_seed_fixture_requires_the_real_pause_schema_afterward
     check_boundary daily_store::tests::tactics_pause_fences_prepared_next_and_preserves_reviews_and_the_daily_target
+    check_boundary daily_store::tests::large_tactic_target_and_add_new_publish_complete_staged_lanes
     check_boundary review::tests::opening_queue_failure_rolls_back_accepted_assessment_and_receipt
     check_boundary book_recovery_tests::games_archive_and_comparison_progress_during_held_and_failed_book_capture
     check_boundary book_recovery_tests::book_worker_checkpoint_rolls_back_again_learning_repeat_and_chain
@@ -468,6 +469,8 @@ case "${1:-develop}" in
     check_boundary daily_store::priority::tests::waiting_priority_slot_comparison_seeks_by_ordinal_on_fresh_and_upgraded_databases
     check_boundary daily_store::priority::tests::solved_priority_proof_keeps_partial_observation_private_across_deadlines
     check_boundary daily_store::priority::tests::published_priority_prefix_resumes_chunks_and_json_tokens_across_deadlines
+    check_boundary daily_store::priority::tests::large_priority_allowance_publishes_and_refills_a_bounded_prefix
+    check_boundary daily_store::priority::tests::retained_priority_prefix_capture_finishes_before_authored_input_reads
     check_boundary daily_store::tests::daily_worker_rotates_tactics_during_live_due_capture
     check_boundary daily_store::tests::daily_worker_publishes_current_order_during_slow_due_and_refills_its_window
     check_boundary daily_store::order::tests::dirty_order_replacement_due_fences_mutations_during_worker_capture
