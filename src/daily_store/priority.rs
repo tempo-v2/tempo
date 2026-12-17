@@ -5,7 +5,7 @@ use super::{
 };
 use crate::daily_openings::OpeningProjectionExpired;
 use crate::opening_priority::{
-    self as goals, Basis, Goal, Graph, PrefixScan, Proof, Resolution, Resolver, RootScan, Update,
+    self as goals, Basis, Goal, Graph, PrefixCount, Proof, Resolution, Resolver, RootScan, Update,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate};
@@ -743,7 +743,7 @@ pub(super) struct InitialInput {
     prior_rank: Option<String>,
     schedule_floor: i64,
     through: i64,
-    prefix_scan: Option<PrefixScan>,
+    prefix_scan: Option<PrefixCount>,
     published: Option<usize>,
     authored: Option<PrerequisiteCapture>,
     scope: Option<focus::Scope>,
@@ -781,7 +781,7 @@ impl InitialInput {
             prior_rank,
             schedule_floor: clock.sequence,
             through,
-            prefix_scan: priority.then(|| PrefixScan::bounded(CAPTURE_BYTES)),
+            prefix_scan: priority.then(PrefixCount::default),
             published: None,
             authored,
             scope,
@@ -809,7 +809,7 @@ impl InitialInput {
             let Some(published) = scan.resume(db, basis, stopped).await? else {
                 return Ok(None);
             };
-            self.published = published.map(|entries| entries.len());
+            self.published = published;
             self.prefix_scan = None;
         }
         if let Some(input) = self.rows.as_mut() {
@@ -1504,6 +1504,7 @@ pub(super) async fn extended_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::opening_priority::PrefixScan;
     use std::cell::Cell;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

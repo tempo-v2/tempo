@@ -392,8 +392,33 @@ pub(crate) struct PrefixScan {
     after_comma: bool,
     closed: bool,
     entries: Vec<Proof>,
+    count_only: bool,
+    decoded_entries: usize,
     capture_limit: Option<usize>,
     decoded_bytes: usize,
+}
+
+/// Required preparation only needs the size of a compatible prior prefix.
+/// Preserve the encoded capture bound and discard each decoded entry so legacy
+/// prefixes also fit when retaining their full decoded proof would not.
+pub(crate) struct PrefixCount(PrefixScan);
+
+impl Default for PrefixCount {
+    fn default() -> Self {
+        Self(PrefixScan { count_only: true, ..PrefixScan::default() })
+    }
+}
+
+impl PrefixCount {
+    pub(crate) async fn resume(
+        &mut self,
+        db: &Connection,
+        basis: &Basis,
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<Option<Option<usize>>> {
+        let result = self.0.resume(db, basis, stopped).await?;
+        Ok(result.map(|published| published.map(|_| self.0.decoded_entries)))
+    }
 }
 
 impl PrefixScan {
@@ -476,7 +501,7 @@ impl PrefixScan {
                 self.decode += 1;
                 continue;
             }
-            if !self.entries.is_empty() && !self.after_comma {
+            if self.decoded_entries != 0 && !self.after_comma {
                 ensure!(remaining.starts_with(b","), "Invalid opening priority proof array");
                 self.after_comma = true;
                 self.decode += 1;
@@ -491,7 +516,10 @@ impl PrefixScan {
                 self.decoded_bytes += entry.decoded_bytes();
                 ensure!(self.within_budget(self.payload.len(), self.decoded_bytes), crate::daily_store::Preparing);
             }
-            self.entries.push(entry);
+            self.decoded_entries += 1;
+            if !self.count_only {
+                self.entries.push(entry);
+            }
             self.after_comma = false;
         }
         Ok(None)
@@ -828,6 +856,9 @@ mod tests {
         let error = PrefixScan::bounded(encoded.len())
             .resume(&db, &basis, &async || false).await.unwrap_err();
         assert!(error.is::<Preparing>());
+        let mut count = PrefixCount::default();
+        assert_eq!(count.resume(&db, &basis, &async || false).await?, Some(Some(1)));
+        assert!(count.0.entries.is_empty());
         let prefix = PrefixScan::bounded(1024).resume(&db, &basis, &async || false).await?;
         assert_eq!(prefix, Some(Some(expected)));
 
