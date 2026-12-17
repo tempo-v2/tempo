@@ -30,7 +30,8 @@ cues and the Study actions menu for commands.
 - A completed single answer or tactic demonstrates the missed or revealed move
   with a green board cue and chess notation. After a miss or Reveal, Opening
   Study shows the authored move on the same board and waits for the learner to
-  play it. **Play shown move** is also available in Study actions. The miss
+  play it. A toast names the repertoire move and says **Marked for review**
+  after an accepted Again. **Play shown move** is available in Study actions. The miss
   records Again once. The guided correction ends the line without another
   grade, and the missed move returns for blind recall after a saved random
   wait of 3–15 distinct other completed Study cards. An accepted alternative
