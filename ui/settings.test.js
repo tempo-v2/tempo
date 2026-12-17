@@ -109,7 +109,7 @@ test("two Settings clients retain a stale draft on conflict and protect edited u
   const { Settings, Notifications } = await loadSettings();
   const { window, document } = parseHTML("<html><body><main id='a'></main><main id='b'></main></body></html>");
   Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
-  let current = { dataset: "A", revision: 0, paused: false, ordering: "maia", opening_limit: 10, tactic_limit: 20 };
+  let current = { dataset: "A", revision: 0, paused: false, tactics_paused: false, ordering: "maia", opening_limit: 30, tactic_limit: 300 };
   let accounts = { chesscom: "old", lichess: "old" };
   const accountWrites = [];
   const heldNames = [];
@@ -153,10 +153,39 @@ test("two Settings clients retain a stale draft on conflict and protect edited u
     });
     assert.deepEqual(accountWrites, [{ chesscom: "typed" }, { lichess: "second" }]);
     assert.deepEqual(accounts, { chesscom: "typed", lichess: "second" });
+    const [openings, tactics] = queue("a").querySelectorAll('input[type="number"]');
+    const [pauseOpenings, pauseTactics] = queue("a").querySelectorAll('input[role="switch"]');
+    const toggle = (input, checked) => act(async () => {
+      input.checked = checked;
+      input.dispatchEvent(new window.Event("click", { bubbles: true }));
+    });
+    assert.deepEqual([openings.value, tactics.value], ["30", "300"]);
+    assert.deepEqual([openings.getAttribute("max"), tactics.getAttribute("max")], [null, null]);
+    const typeTarget = (input, value) => act(async () => {
+      input.value = value;
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    for (const invalid of ["1.00000000000000001", "9007199254740990.5", "9007199254740992"]) {
+      await typeTarget(openings, invalid);
+      await submit("a");
+      assert.equal(current.revision, 0, `must not round and save ${invalid}`);
+      assert.match(queue("a").querySelector('[role="alert"]').textContent, /whole number/);
+    }
+    await typeTarget(openings, "0");
+    await typeTarget(tactics, String(Number.MAX_SAFE_INTEGER));
+    await toggle(pauseOpenings, true);
+    assert.equal(openings.disabled, true);
+    assert.equal(tactics.disabled, false);
+    await toggle(pauseOpenings, false);
+    await toggle(pauseTactics, true);
+    assert.equal(openings.disabled, false);
+    assert.equal(tactics.disabled, true);
     const select = queue("a").querySelector("select");
     await act(async () => { select.querySelector('option[value="standard"]').selected = true; select.dispatchEvent(new window.Event("change", { bubbles: true })); });
     await submit("a");
     assert.equal(current.revision, 1);
+    assert.deepEqual([current.paused, current.tactics_paused, current.opening_limit, current.tactic_limit],
+      [false, true, 0, Number.MAX_SAFE_INTEGER]);
     await submit("b");
     assert.match(queue("b").querySelector('[role="alert"]').textContent, /changed/);
     assert.equal(queue("b").querySelector("select").value, "maia");

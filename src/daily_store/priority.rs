@@ -493,7 +493,7 @@ impl Publication {
             self.encoded = true;
         }
         let use_slots = !self.comparison.unchanged.unwrap()
-            && (day.opening_limit > usize::from(crate::queue::MAX_DAILY_NEW)
+            && (day.opening_limit > super::INLINE_NEW_SLOTS
                 || day.opening_head != 0);
         let chunk_bytes = 32 * 1024;
         #[cfg(test)]

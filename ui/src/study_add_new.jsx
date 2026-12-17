@@ -102,7 +102,7 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
             return;
           }
           case "paused":
-            complete("New opening moves are paused.");
+            complete(command.kind === "opening" ? "New opening moves are paused." : "New tactics are paused.");
             return;
           case "expired":
             complete("That study day ended. Submit again for today.");

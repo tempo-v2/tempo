@@ -106,8 +106,11 @@ callers can cancel a page and resume from the last completed cursor.
 
 ### Daily Study queue
 
-Tempo prepares today's due reviews and up to 20 new opening moves and 20 new
-tactics. Settings owns both limits. Review membership uses the first build's
+Tempo prepares today's due reviews and applies the daily targets for new
+opening moves and tactics. Each target defaults to 20. In Settings, set either
+target to a non-negative whole number and pause either kind independently.
+Target changes apply to the next Study day. A saved pause takes effect on
+uncommitted daily introductions. Review membership uses the first build's
 cutoff. New catalog entries join the next day's candidate pool, and retained
 attempts and repeats keep their place. For an opening chain, each move takes a
 slot and a child can be issued after its required parents are introduced.

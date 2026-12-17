@@ -382,6 +382,9 @@ case "${1:-develop}" in
     check_boundary queue_store::tests::opening_daily_preparation_and_selection_cannot_read_study_state
     check_boundary queue_store::settings_tests::stale_settings_conflict_and_old_requests_cannot_revert_newer_values
     check_boundary queue_store::settings_tests::settings_revision_migrates_schema_77_without_changing_preferences
+    check_boundary queue_store::settings_tests::schema_103_preserves_settings_and_frozen_days_and_accepts_larger_targets
+    check_boundary daily_store::tests::predecessor_queue_seed_fixture_requires_the_real_pause_schema_afterward
+    check_boundary daily_store::tests::tactics_pause_fences_prepared_next_and_preserves_reviews_and_the_daily_target
     check_boundary review::tests::opening_queue_failure_rolls_back_accepted_assessment_and_receipt
     check_boundary book_recovery_tests::games_archive_and_comparison_progress_during_held_and_failed_book_capture
     check_boundary book_recovery_tests::book_worker_checkpoint_rolls_back_again_learning_repeat_and_chain
@@ -505,6 +508,7 @@ case "${1:-develop}" in
     check_boundary preview_tests::library_repertoire_reads_reject_a_stale_dataset
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
     check_boundary drill::tests::selected_line_recalls_its_own_branch_without_writing_learning
+    check_boundary daily_store::add_new::tests::focused_slots_use_the_pause_at_receipt_commit
     check_boundary daily_store::add_new::tests::focused_slot_request_stays_fulfilled_at_zero_after_next_uses_the_slot
     check_boundary daily_store::add_new::tests::unavailable_opening_add_new_does_not_block_tactic_add_new
     check_boundary daily_store::tests::focused_line_uses_ordinary_intake_and_preserves_competing_moves
