@@ -441,6 +441,8 @@ case "${1:-develop}" in
     check_boundary game_feedback::tests::bounded_apply_restarts_without_publishing_a_partial_report
     check_boundary game_feedback::tests::retained_v2_report_applies_its_saved_codec_and_drill_projection
     check_boundary uploads::tests::output_resume_preserves_live_prefix_and_recovers_complete_without_source
+    check_boundary uploads::tests::matching_upload_resumes_committed_prefix_after_interruption
+    check_boundary uploads::tests::maximum_upload_resumes_while_foreground_answer_commits
     check_boundary db::tests::schema_86_adds_priority_gaps_without_refencing_study_or_reconverting_games
     check_boundary game_payload_migration::tests::legacy_provider_without_spool_keeps_exact_capacity_across_windows
     check_boundary game_payload_migration::tests::missing_predecessor_sidecar_fences_schema_until_resumed
