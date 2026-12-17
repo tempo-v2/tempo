@@ -290,7 +290,13 @@ mod tests {
     async fn explicit_threat_preempts_progressive_analysis_and_then_resumes() -> Result<()> {
         use http_body_util::BodyExt;
         use tokio::io::AsyncWriteExt;
-        use tower::Service;
+
+        async fn route<S>(mut app: S, request: extract::Request) -> Result<Response>
+        where
+            S: axum::ServiceExt<extract::Request, Response = Response, Error = std::convert::Infallible>,
+        {
+            Ok(app.call(request).await?)
+        }
 
         tokio::time::timeout(Duration::from_secs(3), async {
             let temp = tempfile::Builder::new().prefix("th").tempdir_in("/tmp")?;
@@ -322,7 +328,7 @@ mod tests {
                 Ok(bytes)
             };
 
-            let response = app.clone().call(moves(json!({"fen":fen,"move_analysis":true}))?).await?;
+            let response = route(app.clone(), moves(json!({"fen":fen,"move_analysis":true}))?).await?;
             let mut body = response.into_body();
             let (mut active, _) = listener.accept().await?;
             let mut message = String::new();
@@ -337,7 +343,7 @@ mod tests {
             assert_eq!(active.read(&mut [0]).await?, 0, "explicit threat must cancel the automatic search");
             assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err(),
                 "explicit dispatch must wait for companion cleanup");
-            let scored = app.clone().call(moves(json!({"fen":fen,"scored":true}))?).await?;
+            let scored = route(app.clone(), moves(json!({"fen":fen,"scored":true}))?).await?;
             let bytes = axum::body::to_bytes(scored.into_body(), 1024).await?;
             assert_eq!(serde_json::from_slice::<Value>(&bytes)?["status"], "busy");
             drop(active);
