@@ -717,7 +717,19 @@ mod tests {
 
     #[tokio::test]
     async fn exited_cache_does_not_leave_its_probe_running() -> Result<()> {
+        use std::{ffi::CString, io::Read, os::unix::ffi::OsStrExt};
+
         let directory = tempfile::tempdir()?;
+        let probe = directory.path().join("probe.fifo");
+        let fifo = CString::new(probe.as_os_str().as_bytes())?;
+        // The fixture's inherited writer disappears when the probe exits.
+        if unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&probe)?;
         let path = directory.path().join("failing-cache");
         let mut executable = OpenOptions::new()
             .write(true)
@@ -726,41 +738,53 @@ mod tests {
             .open(&path)?;
         executable.write_all(
             br#"#!/bin/sh
-sleep 3 &
-echo "$!" > "$2/probe.pid"
+set -eu
+exec 3> "$2/probe.fifo"
+# Wait for the background probe to acknowledge startup before exiting.
+started=$(
+    (
+        printf x >&3
+        printf 'ready\n'
+        exec /bin/sleep 4 3>&3 >/dev/null
+    ) &
+)
+[ "$started" = ready ]
 exit 75
 "#,
         )?;
         drop(executable);
         let owner = fs::metadata(directory.path())?.uid();
-        let probe = directory.path().join("probe.pid");
         let (stop, stopping) = watch::channel(false);
         let test_directory = directory.path().to_owned();
         let supervisor =
             tokio::spawn(
                 async move { run_supervisor(&path, &test_directory, owner, stopping).await },
             );
+        let mut started = false;
         let observed = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut byte = [0];
             loop {
-                if let Ok(pid) = fs::read_to_string(&probe)
-                    && let Ok(pid) = pid.trim().parse::<u32>()
-                {
-                    let output = Command::new("/bin/ps")
-                        .args(["-o", "stat=", "-p", &pid.to_string()])
-                        .output()
-                        .await?;
-                    let state = String::from_utf8_lossy(&output.stdout);
-                    if state.trim().is_empty() || state.trim().starts_with('Z') {
-                        return anyhow::Ok(());
-                    }
+                match reader.read(&mut byte) {
+                    Ok(0) if started => return anyhow::Ok(()),
+                    Ok(0) => {}
+                    Ok(_) => started = true,
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(error.into()),
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await;
         stop.send(true).ok();
-        supervisor.await??;
-        observed.context("The abnormal exit left its usage probe alive")??;
+        let stopped = supervisor.await;
+        observed.with_context(|| {
+            if started {
+                "The abnormal exit left its usage probe alive"
+            } else {
+                "The fixture's usage probe never acknowledged startup"
+            }
+        })??;
+        stopped??;
         Ok(())
     }
 

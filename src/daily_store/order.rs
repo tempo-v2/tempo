@@ -1735,6 +1735,11 @@ pub(super) async fn prepare(
 
 #[cfg(test)]
 pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
+    super::with_predecessor_queue_preferences(db, |db| prepare_test_order(db, now))
+}
+
+#[cfg(test)]
+fn prepare_test_order(db: &mut Connection, now: i64) -> Result<()> {
     // Some predecessor fixtures use the current worker to create an issued
     // exercise before restoring the previous table shape for migration.
     match db.prepare("SELECT opening_prepared FROM study_order_entry LIMIT 0") {
@@ -2111,6 +2116,7 @@ mod tests {
             [view["opening"]["run"].as_i64().context("run id")?],
         )?;
         Database::remove_opening_retry_fixture(&db)?;
+        Database::remove_daily_queue_preferences_fixture(&db)?;
         db.pragma_update(None, "user_version", 99)?;
         let receipts: i64 = db.query_row("SELECT count(*) FROM opening_session_receipt", [], |r| r.get(0))?;
         drop(db);
@@ -2280,6 +2286,7 @@ mod tests {
             [view["opening"]["run"].as_i64().context("run id")?],
         )?;
         Database::remove_opening_retry_fixture(&db)?;
+        Database::remove_daily_queue_preferences_fixture(&db)?;
         db.pragma_update(None, "user_version", 99)?;
         let repeat = |db: &Connection| -> Result<(i64,i64,i64)> {
             Ok(db.query_row(
@@ -2328,6 +2335,7 @@ mod tests {
             [],
         )?;
         Database::remove_opening_retry_fixture(&db)?;
+        Database::remove_daily_queue_preferences_fixture(&db)?;
         db.pragma_update(None, "user_version", 99)?;
         drop(db);
         Database::migrate_games(&path)?;

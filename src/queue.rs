@@ -3,16 +3,18 @@ use serde::{Deserialize, Serialize};
 
 pub const COUNT_CAP: usize = 10_000;
 
-pub const MAX_DAILY_NEW: u8 = 20;
+// The Settings wire uses JSON numbers, which the browser reads as f64.
+pub const MAX_EXACT_BROWSER_INTEGER: u64 = (1 << 53) - 1;
 
 #[derive(Debug, Serialize)]
 pub struct NewOpeningSettings {
     pub dataset: String,
     pub revision: i64,
     pub paused: bool,
+    pub tactics_paused: bool,
     pub ordering: NewOpeningOrder,
-    pub opening_limit: u8,
-    pub tactic_limit: u8,
+    pub opening_limit: u64,
+    pub tactic_limit: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -21,10 +23,11 @@ pub struct UpdateNewOpeningSettings {
     pub dataset: String,
     pub revision: i64,
     pub paused: bool,
+    pub tactics_paused: Option<bool>,
     pub ordering: NewOpeningOrder,
     // Legacy Settings forms never supplied these fields.
-    pub opening_limit: Option<u8>,
-    pub tactic_limit: Option<u8>,
+    pub opening_limit: Option<u64>,
+    pub tactic_limit: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
