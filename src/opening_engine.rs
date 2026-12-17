@@ -182,15 +182,8 @@ async fn progressive_browse(endpoint: Option<Endpoint>, fen: String, board: Ches
         let mut last = 0;
         let mut permit = permit;
         for restarted in [false, true] {
-            let connected = tokio::select! {
-                _ = sender.closed() => return,
-                result = connect_progressive(&endpoint, &fen, deadline) => result,
-            };
-            let Ok((stream, sent)) = connected else {
-                let _ = sender.try_send(progressive_frame(&EngineReply::Unavailable));
-                return;
-            };
-            let resume = deliver_progressive(stream, sent, &board, deadline, &mut preempt, &sender, &mut last).await;
+            let resume = progressive_attempt(endpoint.connect(), &fen, &board, deadline,
+                &mut preempt, &sender, &mut last).await;
             drop(permit);
             if !resume { return; }
             if restarted {
@@ -222,17 +215,52 @@ async fn progressive_browse(endpoint: Option<Endpoint>, fen: String, board: Ches
     progressive_response(axum::body::Body::from_stream(frames))
 }
 
-async fn connect_progressive(endpoint: &Endpoint, fen: &str, deadline: Instant) -> io::Result<(UnixStream, bool)> {
-    timeout_at(deadline, async {
-        let mut stream = endpoint.connect().await?;
-        let mut message = serde_json::to_vec(&wire::EngineRequest { fen: fen.to_owned(), mode: wire::EngineMode::MoveAnalysisRoots })?;
-        message.push(b'\n');
-        if message.len() > wire::ENGINE_REQUEST_BYTES {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Oversized request"));
+async fn progressive_attempt<S: AsyncRead + AsyncWrite + Unpin>(
+    connect: impl std::future::Future<Output = io::Result<S>>,
+    fen: &str,
+    board: &Chess,
+    deadline: Instant,
+    preempt: &mut watch::Receiver<()>,
+    sender: &tokio::sync::mpsc::Sender<axum::body::Bytes>,
+    last: &mut u8,
+) -> bool {
+    use wire::EngineReply;
+    let connected = tokio::select! {
+        biased;
+        _ = sender.closed() => return false,
+        Ok(()) = preempt.changed() => return true,
+        result = timeout_at(deadline, connect) => result,
+    };
+    let Ok(Ok(mut stream)) = connected else {
+        let _ = sender.try_send(progressive_frame(&EngineReply::Unavailable));
+        return false;
+    };
+    let Ok(mut request) = serde_json::to_vec(&wire::EngineRequest {
+        fen: fen.to_owned(), mode: wire::EngineMode::MoveAnalysisRoots,
+    }) else {
+        let _ = sender.try_send(progressive_frame(&EngineReply::Unavailable));
+        return false;
+    };
+    request.push(b'\n');
+    if request.len() > wire::ENGINE_REQUEST_BYTES {
+        let _ = sender.try_send(progressive_frame(&EngineReply::Unavailable));
+        return false;
+    }
+
+    let sent = tokio::select! {
+        biased;
+        _ = sender.closed() => {
+            stop_progressive(BufReader::new(stream), deadline).await;
+            return false;
         }
-        let sent = stream.write_all(&message).await.is_ok();
-        Ok((stream, sent))
-    }).await?
+        Ok(()) = preempt.changed() => {
+            // A partial write can already be visible to the companion.
+            // Keep admission until it acknowledges the half-close.
+            return stop_progressive(BufReader::new(stream), deadline).await;
+        }
+        result = timeout_at(deadline, stream.write_all(&request)) => matches!(result, Ok(Ok(()))),
+    };
+    deliver_progressive(stream, sent, board, deadline, preempt, sender, last).await
 }
 
 async fn deliver_progressive(
@@ -288,6 +316,14 @@ async fn deliver_progressive(
         };
         if sender.try_send(progressive_frame(&reply)).is_err() || done { break false; }
     };
+    let cleaned = stop_progressive(reader, deadline).await;
+    resume && cleaned
+}
+
+async fn stop_progressive(
+    mut reader: BufReader<impl AsyncRead + AsyncWrite + Unpin>,
+    deadline: Instant,
+) -> bool {
     // Half-close the request to cancel, and hold admission until the companion
     // closes its reply side after physical cleanup. Drain a bounded reply.
     let cleaned = timeout_at(deadline, async {
@@ -295,7 +331,7 @@ async fn deliver_progressive(
         let limit = 7 * (wire::LIMIT + 1) as u64;
         tokio::io::copy(&mut reader.take(limit + 1), &mut tokio::io::sink()).await.map(|bytes| bytes <= limit)
     }).await;
-    resume && matches!(cleaned, Ok(Ok(true)))
+    matches!(cleaned, Ok(Ok(true)))
 }
 
 pub(crate) struct ExplicitTurn<'a> {
@@ -541,6 +577,40 @@ mod tests {
             deliver_progressive(stream, sent, &board, deadline, &mut receiver, &sender, &mut 0).await;
         });
         receiver
+    }
+
+    #[tokio::test]
+    async fn explicit_priority_preempts_dispatched_and_undispatched_ipc() -> Result<()> {
+        let request = chess::fen(&Chess::default());
+        let board = Chess::default();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (frames, _recipient) = tokio::sync::mpsc::channel(7);
+
+        let (preempt, mut cancelled) = watch::channel(());
+        let mut last = 0;
+        let mut connecting = Box::pin(progressive_attempt(
+            std::future::pending::<io::Result<UnixStream>>(),
+            &request, &board, deadline, &mut cancelled, &frames, &mut last,
+        ));
+        assert!(futures_util::poll!(&mut connecting).is_pending());
+        preempt.send_replace(());
+        assert!(tokio::time::timeout(Duration::from_millis(100), connecting).await?);
+
+        let (preempt, mut cancelled) = watch::channel(());
+        let (stream, mut peer) = tokio::io::duplex(1);
+        let mut sending = Box::pin(progressive_attempt(
+            std::future::ready(Ok(stream)),
+            &request, &board, deadline, &mut cancelled, &frames, &mut last,
+        ));
+        assert!(futures_util::poll!(&mut sending).is_pending());
+        preempt.send_replace(());
+        assert!(futures_util::poll!(&mut sending).is_pending(), "partial IPC must await cleanup");
+        let mut partial = Vec::new();
+        peer.read_to_end(&mut partial).await?;
+        assert_eq!(partial, b"{");
+        drop(peer);
+        assert!(tokio::time::timeout(Duration::from_millis(100), sending).await?);
+        Ok(())
     }
 
     #[tokio::test]

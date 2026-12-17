@@ -48,6 +48,7 @@ case "${1:-develop}" in
     check_boundary http_analysis::tests::progressive_engine_receive_failures_use_one_ndjson_frame
     check_boundary opening_engine::tests::progressive_companion_reply_payload_limit
     check_boundary opening_engine::tests::unpolled_progressive_body_releases_admission_at_deadline
+    check_boundary opening_engine::tests::explicit_priority_preempts_dispatched_and_undispatched_ipc
     check_boundary threat_analysis::tests::explicit_threat_preempts_progressive_analysis_and_then_resumes
     check_boundary preview_tests::preparation_slots_keep_preview_staging_and_commands_independent
     check_boundary preview_tests::shutdown_retains_database_lock_until_detached_gap_preparation_exits
