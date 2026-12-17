@@ -544,6 +544,8 @@ test("mounted move analysis publishes incremental depth, sorts by practice turn,
     await act(async () => send(12, [["e2e4", 70], ["d2d4", 30]]));
     assert.deepEqual(rows(), ["d4", "e4"]);
     assert.match(document.body.textContent, /depth 12\/20/);
+    const whiteExplorer = document.querySelector(".analysis-actions a").getAttribute("href");
+    assert.equal(new URL(whiteExplorer).searchParams.get("color"), "white");
     await act(async () => controller.close());
     assert.match(document.body.textContent, /depth 12\/20.*interrupted/);
     assert.deepEqual(rows(), ["d4", "e4"]);
