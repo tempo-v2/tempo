@@ -112,6 +112,7 @@ struct Quantum {
     correction_cursor: Cell<game_openings::correction_count::Cursor>,
     tactic_build: RefCell<Option<TacticBuild>>,
     tactic_add_build: RefCell<Option<TacticBuild>>,
+    opening_add_build: RefCell<Option<priority::Addition>>,
     idle_reader: RefCell<Option<Connection>>,
     game_scan: RefCell<Option<game_openings::ScanContinuation>>,
     game_prefixes: game_openings::PrefixCache,
@@ -3273,6 +3274,7 @@ mod tests {
 
     thread_local! {
         static SCHEDULER_SQL_GUARD: RefCell<Option<WorkerSqlGuard>> = const { RefCell::new(None) };
+        static SCHEDULER_SQL_LANE: Cell<Option<Lane>> = const { Cell::new(None) };
     }
 
     pub(super) struct SchedulerLaneGuard(bool);
@@ -3286,6 +3288,9 @@ mod tests {
     }
 
     pub(super) fn guard_scheduler_lane(lane: Lane) -> SchedulerLaneGuard {
+        if SCHEDULER_SQL_LANE.with(|only| only.get().is_some_and(|only| only != lane)) {
+            return SchedulerLaneGuard(false);
+        }
         let guard = SCHEDULER_SQL_GUARD.with(|current| current.borrow().clone());
         if let Some(guard) = guard {
             WORKER_READ_GUARD.with(|current| current.replace(Some((lane, guard))));
@@ -3355,7 +3360,8 @@ mod tests {
             };
         }
         match (lane, writer, table) {
-            (Lane::AddNew | Lane::TacticAddNew, true, "study_add_new") => &["outcome", "request"],
+            (Lane::AddNew, true, "study_add_new") => &["day", "expires", "kind", "opening_focus", "outcome", "quantity", "request"],
+            (Lane::TacticAddNew, true, "study_add_new") => &["outcome", "request"],
             (Lane::AddNew | Lane::TacticAddNew, false, "study_add_new") => &["ROWID", "day", "expires", "kind", "opening_focus", "outcome", "quantity", "request"],
             (Lane::GameOpening, _, "study_order_state") => &["basis", "cursor", "day", "complete", "size", "grouped_ready", "authored_prefix_ready", "head", "revision", "singleton"],
             (Lane::GameOpening, _, "study_order_entry") => &["generation", "ordinal"],
@@ -3390,7 +3396,8 @@ mod tests {
             (Lane::TacticAddNew, false, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "openings", "priority", "sequence", "tactics"],
             (Lane::AddNew, true, "daily_clock") => &["authoring", "coverage", "current_day", "introduction_reset", "last_order_day", "new_generation", "openings", "priority", "sequence", "tactics"],
             (Lane::TacticAddNew, true, "daily_clock") => &["authoring", "coverage", "current_day", "last_order_day", "new_generation", "openings", "priority", "sequence", "tactics"],
-            (Lane::AddNew | Lane::TacticAddNew, _, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_charged", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_charged", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
+            (Lane::AddNew, _, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_charged", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "order_profile", "openings_version", "tactic_charged", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
+            (Lane::TacticAddNew, _, "daily_day") => &["commitments", "cutoff", "day", "due_coverage", "due_head", "fresh_order", "high_water", "intake_state", "mix_balance", "mode", "opening_charged", "opening_extra", "opening_limit", "opening_new_head", "opening_order", "openings_version", "tactic_charged", "tactic_extra", "tactic_first_grades", "tactic_limit", "tactic_new_head", "tactics_version"],
             (Lane::AddNew, _, "new_opening_settings") => &["paused"],
             (Lane::TacticAddNew, _, "new_opening_settings") => &["paused", "tactics_paused"],
             (Lane::AddNew | Lane::TacticAddNew, false, "daily_new") => &["card_id", "committed", "day", "generation"],
@@ -3414,6 +3421,7 @@ mod tests {
             (Lane::AddNew, true, "opening_priority") => &["id", "state"],
             (Lane::AddNew, false, "opening_priority_projection") => &["allowance", "commitments", "day", "openings", "paused", "prefix", "prefix_generation", "priority", "processed_through", "revision"],
             (Lane::AddNew, true, "opening_priority_projection") => &["allowance", "commitments", "day", "openings", "paused", "priority", "processed_through", "revision", "singleton"],
+            (Lane::AddNew, false, "daily_opening_order") => &["card_id", "day", "ordinal"],
             (Lane::AddNew, false, "daily_new_prefix") => &["generation", "ordinal", "payload"],
             (Lane::AddNew, false, "openings") => &["canonical_route", "id", "start_at"],
             (Lane::AddNew, false, "queue_issued" | "queue_pending") => &["availability", "card_id"],
@@ -3808,7 +3816,7 @@ mod tests {
             }
             AuthAction::Insert { table_name: name } => match (lane, writer) {
                 (Lane::Day, true) => matches!(name, "daily_day" | "daily_new" | "daily_new_size"),
-                (Lane::AddNew, true) => matches!(name, "daily_new" | "daily_new_parent" | "daily_new_size" | "daily_new_stage" | "opening_priority_projection"),
+                (Lane::AddNew, true) => matches!(name, "daily_new" | "daily_new_parent" | "daily_new_prefix" | "daily_new_size" | "daily_new_stage" | "opening_priority_projection"),
                 (Lane::TacticAddNew, true) => matches!(name, "daily_new" | "daily_new_size" | "daily_new_stage"),
                 (Lane::Due, true) => matches!(name, "daily_due" | "daily_due_size" | "study_order_entry" | "study_order_route_defer" | "study_order_retry_defer" | "study_order_witness_progress"),
                 (Lane::Openings, true) => matches!(name, "daily_new" | "daily_new_size" | "daily_new_stage" | "daily_new_parent"),
@@ -3993,6 +4001,184 @@ mod tests {
         }
         assert_eq!(order::head(&after, &day_at(now)?)?.unwrap().card, higher);
         assert_eq!(after.query_row("SELECT state FROM queue_rebuild WHERE request=?1", [request], |row| row.get::<_, String>(0))?, "rebuilt");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opening_add_more_resumes_the_addressed_request_across_slices() -> Result<()> {
+        use axum::response::Response;
+        use axum::body::{Body, to_bytes};
+        use axum::http::{Request, StatusCode};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let files = tempfile::tempdir()?;
+        let path = files.path().join("resumable-add-more.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let today = day_at(now)?;
+        let dataset = db::dataset(&db)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0,tactic_limit=0", [])?;
+        for index in 0..42 {
+            opening(&db, &format!("Add More repertoire {index}"), &["e2e4", "e7e5", "g1f3"])?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        prepare_test_day(&mut db, now)?;
+        let (target, epoch) = db.query_row(
+            "SELECT r.card,r.epoch FROM current_opening_catalog_reply r JOIN cards c ON c.id=r.card
+             WHERE c.answers=json_array('g1f3') ORDER BY r.card LIMIT 1",
+            [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        crate::opening_priority::join(&db, &target, epoch)?;
+        let before_version = clock(&db)?.openings;
+        let writer = Writer::start(db, None)?;
+        let sql = WorkerSqlGuard::default();
+        let fixture = Arc::new(priority::InputExpiryFixture {
+            discard_addition_progress: std::env::var_os("TEMPO_TEST_DISCARD_ADD_MORE_PROGRESS").is_some(),
+            addition_publication: Some(priority::OrdinaryPublicationGate {
+                version: before_version,
+                waiting: Default::default(),
+                release: Default::default(),
+            }),
+            ..Default::default()
+        });
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::task::spawn_blocking({
+            let writer = writer.clone();
+            let fixture = fixture.clone();
+            let path = path.clone();
+            let sql = sql.clone();
+            move || {
+                SCHEDULER_SQL_GUARD.with(|slot| slot.replace(Some(sql)));
+                SCHEDULER_SQL_LANE.with(|slot| slot.set(Some(Lane::AddNew)));
+                priority::INPUT_EXPIRY_FIXTURE.with(|slot| slot.replace(Some(fixture)));
+                run(&path, writer, shutdown)
+            }
+        });
+        let runtime = Arc::new(crate::Runtime::new(path.clone(), writer.clone(), None));
+        let routes = crate::router(files.path(), 0, runtime);
+        async fn send<S>(mut routes: S, request: Request<Body>) -> Result<Value>
+        where
+            S: axum::ServiceExt<Request<Body>, Response = Response, Error = std::convert::Infallible>,
+        {
+            let response = routes.call(request).await?;
+            let status = response.status();
+            let body: Value = serde_json::from_slice(&to_bytes(response.into_body(), 4096).await?)?;
+            ensure!(status == StatusCode::OK, "Study addition HTTP {status}: {body}");
+            Ok(body)
+        }
+        let send_request = |method, uri: String, body| async {
+            let request = Request::builder()
+                .method(method).uri(uri).header("host", "127.0.0.1:0")
+                .header("content-type", "application/json").body(body)?;
+            send(routes.clone(), request).await
+        };
+        let result = async {
+            let mut total = 0;
+            for (index, quantity) in [30, 30, 20].into_iter().enumerate() {
+                let request = format!("{:032x}", index + 1);
+                let envelope = json!({
+                    "dataset":dataset, "day":today, "request":request, "kind":"opening", "quantity":quantity
+                });
+                let submit = || send_request(
+                    axum::http::Method::POST, "/api/study/add-new".into(), Body::from(envelope.to_string()),
+                );
+                let receipt = || send_request(
+                    axum::http::Method::GET, format!("/api/study/add-new/{request}?dataset={dataset}"), Body::empty(),
+                );
+                let before = fixture.addition_expiries.load(SeqCst);
+                let staging_before = fixture.addition_stage_expiries.load(SeqCst);
+                assert_eq!(submit().await?, json!({"status":"pending"}));
+                let started = Instant::now();
+                let rejected_stage = if index == 0 {
+                    let gate = fixture.addition_publication.as_ref().unwrap();
+                    tokio::time::timeout(Duration::from_secs(18), async {
+                        while !gate.waiting.load(SeqCst) {
+                            let status = receipt().await?;
+                            ensure!(status == json!({"status":"pending"}), "Opening Add More settled before the stage gate: {status}");
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    }).await.with_context(|| format!(
+                        "Opening Add More restarted before reaching publication ({} input slices, {} stage slices)",
+                        fixture.addition_expiries.load(SeqCst), fixture.addition_stage_expiries.load(SeqCst),
+                    ))??;
+                    assert_eq!(receipt().await?, json!({"status":"pending"}));
+                    let read = Database::read(&path)?;
+                    let (generation, card): (i64, String) = read.query_row(
+                        "SELECT n.generation,n.card_id FROM daily_new n
+                         JOIN daily_new_stage s ON s.generation=n.generation
+                         JOIN cards c ON c.id=n.card_id
+                         WHERE n.day=?1 AND n.kind='opening' AND s.expires IS NOT NULL
+                           AND c.repertoire_id<>(SELECT repertoire_id FROM cards WHERE id=?2)
+                         ORDER BY n.generation DESC,n.ordinal LIMIT 1",
+                        (&today, &target), |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    let changed_card = card.clone();
+                    writer.foreground(move |db| {
+                        let tx = db.transaction_with_behavior(Immediate)?;
+                        let old_version = clock(&tx)?.openings;
+                        queue_store::hold_card(&tx, &changed_card, "opening", None)?;
+                        ensure!(clock(&tx)?.openings != old_version);
+                        tx.commit()?;
+                        Ok(())
+                    }).await?;
+                    gate.release.store(true, SeqCst);
+                    Some((generation, card))
+                } else {
+                    None
+                };
+                let added = tokio::time::timeout(Duration::from_secs(18), async {
+                    loop {
+                        let read = Database::read(&path)?;
+                        let snapshot = read.unchecked_transaction()?;
+                        match add_new::status(&snapshot, &request, &dataset)? {
+                            add_new::Reply::Pending => {
+                                assert_eq!(day(&snapshot, &today)?.unwrap().opening_limit, total);
+                            }
+                            add_new::Reply::Added { added } => return Ok::<_, anyhow::Error>(added),
+                            _ => anyhow::bail!("Opening addition terminated without a grant"),
+                        }
+                        drop(snapshot);
+                        drop(read);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await.context("Opening Add More restarted before completing its request")??;
+                assert_eq!(added, quantity);
+                assert!(fixture.addition_expiries.load(SeqCst) > before);
+                assert!(fixture.addition_stage_expiries.load(SeqCst) > staging_before);
+                total += added;
+                let accepted = json!({"status":"added", "added":added});
+                assert_eq!(receipt().await?, accepted);
+                assert_eq!(submit().await?, accepted);
+                let read = Database::read(&path)?;
+                let day = day(&read, &today)?.unwrap();
+                assert_eq!(day.opening_limit, total);
+                assert_eq!(lane_size(&read, &day, "opening")?.0, total as i64);
+                if let Some((generation, card)) = rejected_stage {
+                    assert_ne!(day.opening_head, generation);
+                    let selected: bool = read.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM daily_new WHERE generation=?1 AND card_id=?2)",
+                        (day.opening_head, &card), |row| row.get(0),
+                    )?;
+                    assert!(!selected, "The staged card was held before publication");
+                }
+                eprintln!(
+                    "Opening Add More {quantity}: {:?}, {} interrupted slices, {} interrupted stage slices",
+                    started.elapsed(), fixture.addition_expiries.load(SeqCst) - before,
+                    fixture.addition_stage_expiries.load(SeqCst) - staging_before,
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        stop.send_replace(true);
+        worker.await??;
+        writer.close();
+        result?;
+        assert_worker_guard(&sql);
+        let read = Database::read(&path)?;
+        let basis = crate::opening_priority::Basis::current(&read)?.context("Missing final priority basis")?;
+        let proof = crate::opening_priority::published_prefix(&read, &basis)?.context("Missing final priority proof")?;
+        assert!(proof.iter().any(|entry| entry.card == target));
         Ok(())
     }
 

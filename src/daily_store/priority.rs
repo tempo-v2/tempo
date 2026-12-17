@@ -1,6 +1,6 @@
 use super::{
     AuthoredRows, BATCH, CAPTURE_BYTES, Clock, Day, Draft, Openings, PrerequisiteCapture,
-    Preparation, Preparing, Quantum, capture_opening_rows, charged, focus, insert_slots,
+    Preparation, Preparing, Quantum, charged, focus, insert_slots,
     order_focus_cards, publish_slots, saved_rank_day, saved_rank_page, stage_allocation,
 };
 use crate::daily_openings::OpeningProjectionExpired;
@@ -366,7 +366,11 @@ thread_local! {
 pub(super) struct InputExpiryFixture {
     pub expiries: std::sync::atomic::AtomicUsize,
     pub compile_expiries: std::sync::atomic::AtomicUsize,
+    pub discard_addition_progress: bool,
+    pub addition_expiries: std::sync::atomic::AtomicUsize,
+    pub addition_stage_expiries: std::sync::atomic::AtomicUsize,
     pub ordinary_publication: Option<OrdinaryPublicationGate>,
+    pub addition_publication: Option<OrdinaryPublicationGate>,
     pub held_exact_scope: Option<String>,
     pub exact_expiries: std::sync::Mutex<Vec<(String, usize)>>,
 }
@@ -379,14 +383,16 @@ pub(super) struct OrdinaryPublicationGate {
 }
 
 #[cfg(test)]
-async fn hold_ordinary_publication(version: i64, preparation: Preparation<'_>) {
+async fn hold_publication(version: i64, preparation: Preparation<'_>, addition: bool) {
     use std::sync::atomic::Ordering::SeqCst;
 
     let fixture = INPUT_EXPIRY_FIXTURE.with(|slot| slot.borrow().clone());
-    let Some(gate) = fixture.as_ref().and_then(|fixture| fixture.ordinary_publication.as_ref()) else {
+    let Some(gate) = fixture.as_ref().and_then(|fixture| {
+        if addition { fixture.addition_publication.as_ref() } else { fixture.ordinary_publication.as_ref() }
+    }) else {
         return;
     };
-    if gate.version == version {
+    if addition || gate.version == version {
         gate.waiting.store(true, SeqCst);
         poll_fn(|_| {
             if gate.release.load(SeqCst) || preparation.shutdown().is_some_and(|stop| *stop.borrow()) {
@@ -396,6 +402,13 @@ async fn hold_ordinary_publication(version: i64, preparation: Preparation<'_>) {
             }
         }).await;
     }
+}
+
+#[cfg(test)]
+pub(super) fn discards_addition_progress() -> bool {
+    INPUT_EXPIRY_FIXTURE.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|fixture| fixture.discard_addition_progress)
+    })
 }
 
 #[cfg(test)]
@@ -498,8 +511,25 @@ impl Publication {
         quantum: &Quantum,
     ) -> Result<bool> {
         let stopped = || preparation.stopped(deadline);
+        #[cfg(test)]
+        let stage_steps = std::cell::Cell::new(0);
         let checkpoint = async || {
             quantum.checkpoint().await;
+            #[cfg(test)]
+            if matches!(basis, StageBasis::Addition(_))
+                && INPUT_EXPIRY_FIXTURE.with(|slot| {
+                    let fixture = slot.borrow();
+                    let Some(fixture) = fixture.as_ref() else { return false; };
+                    let step = stage_steps.get();
+                    stage_steps.set(step + 1);
+                    if step == 3 {
+                        fixture.addition_stage_expiries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    step >= 3
+                })
+            {
+                return true;
+            }
             stopped()
         };
         while self.proof_index < proof.len() {
@@ -520,12 +550,14 @@ impl Publication {
             self.encoded = true;
         }
         let use_slots = !self.comparison.unchanged.unwrap()
-            && (day.opening_limit > super::INLINE_NEW_SLOTS
+            && (matches!(basis, StageBasis::Addition(_)) || day.opening_limit > super::INLINE_NEW_SLOTS
                 || day.opening_head != 0);
         let chunk_bytes = 32 * 1024;
         #[cfg(test)]
         let chunk_bytes = STAGE_EXPIRY_FIXTURE.with(|slot| {
-            if slot.borrow().is_some() { 64 } else { chunk_bytes }
+            let addition = matches!(basis, StageBasis::Addition(_))
+                && INPUT_EXPIRY_FIXTURE.with(|slot| slot.borrow().is_some());
+            if slot.borrow().is_some() || addition { 64 } else { chunk_bytes }
         });
         let use_prefix = self.payload.len() > chunk_bytes;
         if !use_slots && !use_prefix {
@@ -708,12 +740,14 @@ impl OrdinaryBasis {
 enum StageBasis {
     Priority(Basis),
     Ordinary(OrdinaryBasis),
+    Addition(Box<AdditionBasis>),
 }
 
 impl StageBasis {
     fn current(&self, db: &Connection, head: i64, fresh: bool) -> Result<bool> {
         match self {
             Self::Priority(basis) => publication_current(db, basis, head, fresh),
+            Self::Addition(basis) => basis.current(db),
             Self::Ordinary(basis) => {
                 if super::day_at(chrono::Utc::now().timestamp())? != basis.day {
                     return Ok(false);
@@ -755,6 +789,7 @@ pub(super) struct InitialInput {
     rank_after: String,
     rank_bytes: usize,
     compile: Option<CompileWork>,
+    combined_budget: bool,
 }
 
 impl InitialInput {
@@ -793,6 +828,7 @@ impl InitialInput {
             rank_after: String::new(),
             rank_bytes: 0,
             compile: None,
+            combined_budget: false,
         })
     }
 
@@ -802,12 +838,24 @@ impl InitialInput {
         day: &Day,
         stopped: &impl AsyncFn() -> bool,
     ) -> Result<Option<Openings>> {
+        if !self.capture(db, day, stopped).await? {
+            return Ok(None);
+        }
+        self.compile(stopped).await
+    }
+
+    async fn capture(
+        &mut self,
+        db: &Connection,
+        day: &Day,
+        stopped: &impl AsyncFn() -> bool,
+    ) -> Result<bool> {
         // Only the size of the previous prefix survives this phase. Do not
         // hold its captured payload alongside the authored input capture.
         if let Some(scan) = self.prefix_scan.as_mut() {
             let basis = self.basis.as_ref().expect("priority prefix capture basis");
             let Some(published) = scan.resume(db, basis, stopped).await? else {
-                return Ok(None);
+                return Ok(false);
             };
             self.published = published;
             self.prefix_scan = None;
@@ -817,21 +865,21 @@ impl InitialInput {
                 let scope = self.scope.as_ref().unwrap();
                 #[cfg(test)]
                 if scope.line.as_deref().is_some_and(exact_focus_fixture_held) {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 let Some(cards) = scan.resume(db, scope, stopped).await? else {
                     #[cfg(test)]
                     if let Some((line, ply)) = scope.line.as_deref().zip(scan.exact_ply()) {
                         record_exact_focus_expiry(line, ply);
                     }
-                    return Ok(None);
+                    return Ok(false);
                 };
                 input.focus = Some((scope.clone(), cards));
                 self.focus_cards = None;
             }
             if let Some(capture) = self.authored.as_mut() {
                 let Some(authored) = capture.resume(db, stopped).await? else {
-                    return Ok(None);
+                    return Ok(false);
                 };
                 self.bytes = authored.bytes;
                 input.authored = Some(authored);
@@ -844,7 +892,7 @@ impl InitialInput {
             );
             while self.member < count {
                 if stopped().await {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 let end = (self.member + BATCH).min(count);
                 let mut focused = HashSet::new();
@@ -865,10 +913,10 @@ impl InitialInput {
                 self.member = end;
             }
             if let Some(previous) = &self.prior_rank {
-                let budget = if scoped { CAPTURE_BYTES - self.bytes } else { CAPTURE_BYTES };
+                let budget = if scoped || self.combined_budget { CAPTURE_BYTES - self.bytes } else { CAPTURE_BYTES };
                 loop {
                     if stopped().await {
-                        return Ok(None);
+                        return Ok(false);
                     }
                     let exhausted = if let Some(scope) = &self.scope {
                         let page = crate::opening_catalog::daily_reads::scope_cards_after(
@@ -921,6 +969,10 @@ impl InitialInput {
                 input.compile_resumable(checkpoint, || false).await
             }));
         }
+        Ok(true)
+    }
+
+    async fn compile(&mut self, stopped: &impl AsyncFn() -> bool) -> Result<Option<Openings>> {
         let compile = self.compile.as_mut().unwrap();
         while !stopped().await {
             match compile.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
@@ -1063,7 +1115,7 @@ pub(super) async fn turn_ordinary(
     }
     let draft = publication.draft.as_ref().unwrap().clone();
     #[cfg(test)]
-    hold_ordinary_publication(draft.version, preparation).await;
+    hold_publication(draft.version, preparation, false).await;
     preparation.write_resumable(Instant::now() + Duration::from_secs(2), move |db| {
         let tx = db.transaction_with_behavior(Immediate)?;
         if stage_basis.current(&tx, day.opening_head, day.fresh)?
@@ -1168,7 +1220,7 @@ pub(super) async fn turn(
     }
     let write_deadline = || Instant::now() + Duration::from_secs(2);
     // Save the completion proof before Study can consume newly published slots.
-    if !save_updates_from(preparation, &basis, &pass.pending_updates, &mut pass.update_cursor, write_deadline()).await? {
+    if !save_updates_from(preparation, &basis, &pass.pending_updates, &mut pass.update_cursor, write_deadline(), None).await? {
         *active = None;
         return Ok(true);
     }
@@ -1341,21 +1393,13 @@ pub(super) async fn turn(
     Ok(true)
 }
 
-pub(super) async fn save_updates(
-    preparation: Preparation<'_>,
-    basis: &Basis,
-    updates: &[Update],
-    deadline: Instant,
-) -> Result<bool> {
-    save_updates_from(preparation, basis, updates, &mut 0, deadline).await
-}
-
 async fn save_updates_from(
     preparation: Preparation<'_>,
     basis: &Basis,
     updates: &[Update],
     cursor: &mut usize,
     deadline: Instant,
+    addition: Option<&AdditionBasis>,
 ) -> Result<bool> {
     while *cursor < updates.len() {
         let remaining = &updates[*cursor..];
@@ -1374,9 +1418,11 @@ async fn save_updates_from(
         );
         let batch = remaining[..count].to_vec();
         let basis = basis.clone();
+        let addition = addition.cloned();
         if !preparation.write_resumable(deadline, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
             if super::day_at(chrono::Utc::now().timestamp())? != basis.day
+                || match &addition { Some(addition) => !addition.current(&tx)?, None => false }
                 || !goals::publish_updates(&tx, &basis, &batch)?
             {
                 return Ok(false);
@@ -1391,152 +1437,218 @@ async fn save_updates_from(
     Ok(true)
 }
 
-pub(super) async fn prepare_prefix(
-    preparation: Preparation<'_>,
-    day: &Day,
-    staged: Option<i64>,
-    prefix: &[Proof],
-    deadline: Instant,
-    quantum: &Quantum,
-) -> Result<(String, i64)> {
-    let mut payload = vec![b'['];
-    for (index, proof) in prefix.iter().enumerate() {
-        quantum.checkpoint().await;
-        ensure!(!preparation.stopped(deadline), OpeningProjectionExpired);
-        if index != 0 {
-            payload.push(b',');
-        }
-        serde_json::to_writer(&mut payload, proof)?;
-        ensure!(
-            payload.len() < super::CAPTURE_BYTES,
-            "Opening priority prefix exceeds its byte budget"
-        );
-    }
-    payload.push(b']');
-    if payload.len() <= 32 * 1024 {
-        return Ok((String::from_utf8(payload)?, 0));
-    }
-    let generation = match staged {
-        Some(generation) => generation,
-        None => preparation.write_resumable(deadline, stage_allocation(day.key.clone(), "opening")).await?,
-    };
-    for (ordinal, chunk) in payload.chunks(32 * 1024).enumerate() {
-        let chunk = chunk.to_vec();
-        preparation.write_resumable(deadline, move |db| {
-            db.execute(
-                "INSERT INTO daily_new_prefix VALUES(?1,?2,?3)",
-                (generation, ordinal, &chunk),
-            )?;
-            Ok(())
-        }).await?;
-    }
-    Ok(("[]".into(), generation))
+/// The proposed ceiling is separate from the published allowance in the fence.
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct AdditionBasis {
+    basis: Basis,
+    request: String,
+    expires: i64,
+    quantity: u32,
+    head: i64,
+    fresh: bool,
+    charged: usize,
+    prior_rank: Option<String>,
+    revision: Option<i64>,
+    frontier: Option<i64>,
 }
 
-pub(super) struct Extension {
-    pub draft: Draft,
-    pub prefix: Vec<Proof>,
-    pub through: i64,
-    pub basis: Basis,
-    pub revision: Option<i64>,
-    pub retained_through: Option<i64>,
-    pub updates: Vec<Update>,
+impl AdditionBasis {
+    pub(super) fn capture(
+        db: &Connection, day: &Day, clock: &Clock, request: &str, expires: i64, quantity: u32, charged: usize,
+    ) -> Result<Self> {
+        let basis = Basis::current(db)?.context("Missing opening priority basis")?;
+        let revision = if clock.priority == 0 { None } else { goals::published_revision(db, &basis)? };
+        let frontier = if clock.priority == 0 { None } else { goals::compatible_frontier(db, &basis)? };
+        Ok(Self {
+            basis, request: request.to_owned(), expires, quantity, head: day.opening_head, fresh: day.fresh,
+            charged, prior_rank: saved_rank_day(db, day, clock)?.map(str::to_owned), revision, frontier,
+        })
+    }
+
+    pub(super) fn current(&self, db: &Connection) -> Result<bool> {
+        let now = chrono::Utc::now().timestamp();
+        if now >= self.expires || super::day_at(now)? != self.basis.day {
+            return Ok(false);
+        }
+        let Some(day) = super::day(db, &self.basis.day)? else { return Ok(false); };
+        if day.intake_held || day.opening_paused || day.opening_head != self.head || day.fresh != self.fresh {
+            return Ok(false);
+        }
+        let pending = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM study_add_new
+                WHERE request=?1 AND day=?2 AND expires=?3 AND quantity=?4
+                  AND kind='opening' AND opening_focus IS NULL AND outcome IS NULL)",
+            (&self.request, &self.basis.day, self.expires, self.quantity), |row| row.get::<_, bool>(0),
+        )?;
+        Ok(pending && Self::capture(
+            db, &day, &super::clock(db)?, &self.request, self.expires, self.quantity, charged(db, &day, "opening")?,
+        )? == *self)
+    }
 }
 
-/// Resolve the same priority prefix against the proposed ceiling before settling
-/// an explicit addition. Ordinary ordering fills the space left by that prefix.
-pub(super) async fn extended_draft(
-    db: &rusqlite::Connection,
-    day: &Day,
-    clock: &Clock,
-    stopped: impl Fn() -> bool,
-    quantum: &Quantum,
-) -> Result<Extension> {
-    let checkpoint = async || {
-        quantum.checkpoint().await;
-        stopped()
-    };
-    let basis = Basis::current(db)?.context("Missing opening priority basis")?;
-    let (published, through, revision) = if clock.priority != 0 {
-        let count = PrefixCount::default().resume(db, &basis, &checkpoint).await?
-            .context(OpeningProjectionExpired)?;
-        let through = goals::compatible_frontier(db, &basis)?;
-        (count, through, goals::published_revision(db, &basis)?)
-    } else {
-        (None, None, None)
-    };
-    if let (None, Some(frontier)) = (published, through) {
-        return Ok(Extension {
-            draft: Draft {
-                selected: Vec::new(),
-                kind: "opening",
-                version: clock.openings,
-                source: "standard",
-                priority: clock.priority,
-                staged: None,
-            },
-            prefix: Vec::new(),
-            through: frontier,
-            basis,
-            revision,
-            retained_through: through,
-            updates: Vec::new(),
-        });
+pub(super) struct Addition {
+    pub(super) basis: AdditionBasis,
+    input: Option<InitialInput>,
+    pass: Option<Pass>,
+    update_bytes: usize,
+}
+
+pub(super) enum AdditionDraft {
+    Zero,
+    Ready {
+        draft: Arc<Draft>,
+        proof: Option<(String, i64, i64)>,
+    },
+}
+
+impl Addition {
+    pub(super) fn new(db: &Connection, day: &Day, clock: &Clock, basis: AdditionBasis) -> Result<Self> {
+        let mut input = InitialInput::new(
+            db, (clock.priority != 0).then(|| basis.basis.clone()), day, clock, None,
+        )?;
+        input.combined_budget = true;
+        Ok(Self { basis, input: Some(input), pass: None, update_bytes: 0 })
     }
-    let input = capture_opening_rows(db, day, clock, &checkpoint).await?
-        .compile_resumable(&checkpoint, &stopped).await?;
-    let mut pass = Pass::new(basis.clone(), input, day.fresh, clock.sequence, None, 0);
-    let mut updates = Vec::new();
-    let mut update_bytes = 0;
-    while clock.priority != 0 && !pass.prefix_full && pass.prefix.len() < pass.input.limit {
-        ensure!(!stopped(), OpeningProjectionExpired);
-        pass.roots = goals::roots_resumable(db, pass.cursor, &checkpoint).await?.into();
-        if pass.roots.is_empty() {
-            pass.exhausted = true;
-            break;
+
+    pub(super) async fn resume(
+        &mut self,
+        db: &Connection,
+        tx: Transaction<'_>,
+        preparation: Preparation<'_>,
+        proposed: &Day,
+        clock: &Clock,
+        prior_slots: usize,
+        deadline: Instant,
+        quantum: &Quantum,
+    ) -> Result<Option<AdditionDraft>> {
+        let stopped = || preparation.stopped(deadline);
+        #[cfg(test)]
+        let input_work = std::cell::Cell::new(0);
+        let checkpoint = async || {
+            quantum.checkpoint().await;
+            #[cfg(test)]
+            if INPUT_EXPIRY_FIXTURE.with(|slot| {
+                let fixture = slot.borrow();
+                let Some(fixture) = fixture.as_ref() else { return false; };
+                let step = input_work.get();
+                input_work.set(step + 1);
+                if step == 128 {
+                    fixture.addition_expiries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                step >= 128
+            }) {
+                return true;
+            }
+            stopped()
+        };
+        if self.basis.revision.is_none() && self.basis.frontier.is_some() {
+            return Ok(Some(AdditionDraft::Zero));
         }
-        for update in pass.advance(&stopped, quantum, false).await? {
-            update_bytes += serde_json::to_vec(&update.summary)?.len()
-                + update.completion_cards.as_ref().map_or(0, Vec::len);
-            ensure!(
-                update_bytes <= super::CAPTURE_BYTES,
-                "Opening priority evidence exceeds its byte budget"
+        if let Some(input) = self.input.as_mut()
+            && !input.capture(&tx, proposed, &checkpoint).await?
+        {
+            return Ok(None);
+        }
+        tx.commit()?;
+
+        if let Some(input) = self.input.as_mut() {
+            let Some(compiled) = input.compile(&checkpoint).await? else { return Ok(None); };
+            self.pass = Some(Pass::new(
+                self.basis.basis.clone(), compiled, proposed.fresh, input.schedule_floor,
+                input.published, input.through,
+            ));
+            self.input = None;
+        }
+        let pass = self.pass.as_mut().unwrap();
+        if clock.priority != 0 && pass.publication.is_none() {
+            while !pass.exhausted && (!pass.roots.is_empty()
+                || (!pass.prefix_full && pass.prefix.len() < pass.input.limit))
+            {
+                if checkpoint().await {
+                    return Ok(None);
+                }
+                if pass.roots.is_empty() {
+                    let tx = db.unchecked_transaction()?;
+                    if !self.basis.current(&tx)? {
+                        return Err(PublicationStale.into());
+                    }
+                    let Some(page) = pass.root_scan.resume(&tx, pass.cursor, &checkpoint).await? else {
+                        return Ok(None);
+                    };
+                    tx.commit()?;
+                    pass.exhausted = page.is_empty();
+                    pass.roots = page.into();
+                }
+                for update in pass.advance(stopped, quantum, false).await? {
+                    self.update_bytes += serde_json::to_vec(&update.summary)?.len()
+                        + update.completion_cards.as_ref().map_or(0, Vec::len);
+                    ensure!(self.update_bytes <= CAPTURE_BYTES, "Opening priority evidence exceeds its byte budget");
+                    pass.pending_updates.push(update);
+                }
+            }
+            if pass.published.is_some_and(|count| pass.prefix.len() < count)
+                || (pass.cursor < pass.published_through && !pass.exhausted)
+            {
+                return Ok(Some(AdditionDraft::Zero));
+            }
+        }
+        let publication = pass.publication.get_or_insert_with(|| {
+            let mut publication = Publication::new(
+                pass.input.clone(), pass.prefix.clone(), None, proposed, clock,
             );
-            updates.push(update);
+            publication.comparison.unchanged = Some(false);
+            publication
+        });
+        if let Some(build) = publication.build.as_mut() {
+            while !checkpoint().await {
+                if let Poll::Ready((_, draft)) =
+                    build.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                {
+                    publication.draft = Some(Arc::new(draft));
+                    publication.build = None;
+                    break;
+                }
+            }
         }
-        ensure!(pass.roots.is_empty(), OpeningProjectionExpired);
+        let Some(draft) = publication.draft.as_ref() else { return Ok(None); };
+        if draft.selected.len() <= prior_slots {
+            return Ok(Some(AdditionDraft::Zero));
+        }
+        if !publication.stage(
+            preparation, proposed, &StageBasis::Addition(Box::new(self.basis.clone())),
+            &pass.prefix, deadline, quantum,
+        ).await? {
+            return Ok(None);
+        }
+        if !save_updates_from(
+            preparation, &self.basis.basis, &pass.pending_updates, &mut pass.update_cursor,
+            deadline, Some(&self.basis),
+        ).await? {
+            return Err(PublicationStale.into());
+        }
+        let proof = if clock.priority == 0 {
+            None
+        } else {
+            let (inline, generation) = if publication.prefix_offset == 0 {
+                (String::from_utf8(publication.payload.clone())?, 0)
+            } else {
+                ("[]".into(), publication.generation.unwrap())
+            };
+            Some((inline, generation, pass.cursor.max(pass.published_through)))
+        };
+        #[cfg(test)]
+        hold_publication(clock.openings, preparation, true).await;
+        Ok(Some(AdditionDraft::Ready { draft: publication.draft.as_ref().unwrap().clone(), proof }))
     }
-    let source = if day.fresh {
-        "maia"
-    } else if pass.input.saved_order.is_empty() {
-        "standard"
-    } else {
-        "saved"
-    };
-    let order = pass
-        .input
-        .saved_order_resumable(&checkpoint).await
-        .context(OpeningProjectionExpired)?;
-    let mut draft = pass
-        .input
-        .draft_resumable(clock.openings, &order, source, &pass.prefix, checkpoint).await
-        .context(OpeningProjectionExpired)?;
-    let unvisited_frontier = through.is_some_and(|through| through > pass.cursor) && !pass.exhausted;
-    let shorter_proof = published.is_some_and(|count| pass.prefix.len() < count);
-    if shorter_proof || unvisited_frontier {
-        // An unfilled request cannot replace a compatible priority proof
-        // with ordinary candidates past a shorter captured frontier.
-        draft.selected.clear();
-    }
-    Ok(Extension {
-        draft,
-        prefix: Rc::try_unwrap(pass.prefix).unwrap(),
-        through: pass.cursor.max(through.unwrap_or_default()),
-        basis,
-        revision,
-        retained_through: through,
-        updates,
-    })
+}
+
+pub(super) fn stale_addition(error: &anyhow::Error) -> bool {
+    error.is::<PublicationStale>()
+}
+
+pub(super) fn discard_addition(error: &anyhow::Error) -> bool {
+    !super::interrupted(error) && !error.is::<crate::writer::Unavailable>()
+        && !error.is::<OpeningProjectionExpired>()
 }
 
 #[cfg(test)]

@@ -339,7 +339,8 @@ pub fn roots(db: &Connection, after: i64) -> Result<Vec<Goal>> {
     crate::daily_plan::complete_inline(roots_resumable(db, after, &async || false))
 }
 
-pub(crate) async fn roots_resumable(
+#[cfg(test)]
+async fn roots_resumable(
     db: &Connection,
     after: i64,
     stopped: &impl AsyncFn() -> bool,
