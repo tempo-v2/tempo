@@ -194,10 +194,11 @@ If later analysis is unavailable or busy, keep the completed prefix and
 identify why it stopped. Each board starts with threats off.
 
 The optional analysis operation owns only the displayed canonical FEN. Its
-existing 2,048-byte request limit, one admitted HTTP request, zero admission
-wait and five-second whole-operation deadline also bound the entire sequence:
-at most five existing two-root, depth-10 Stockfish comparisons, sequentially,
-using the same remaining deadline and physical engine slot. It has no dataset,
+2,048-byte request limit, one immediate HTTP admission and five-second
+whole-operation deadline bound the entire sequence. The threat reserves the
+shared optional engine across at most five sequential two-root, depth-10
+comparisons. That reservation can cancel automatic Move analysis and covers
+any wait for physical cleanup inside the same deadline. It has no dataset,
 Study, Queue, Learning, saved content or profile database reads/writes. The companion retains its
 existing optional addressed analysis cache reads/writes. No engine
 protocol or normal analysis mode changes. Stockfish admission failure does

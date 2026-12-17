@@ -405,6 +405,42 @@ fn describe(operation: Operation) -> Descriptor {
             "stockfish-analysis/src/bin/tempo-tactic-worker.rs",
             "tempo_tactic_worker::try_engine_admission",
         ),
+        Operation::StockfishCacheLookupDelivery => (
+            "Stockfish",
+            "Cache lookup delivery",
+            "stockfish-analysis/src/lib.rs",
+            "Stockfish::run_positions",
+        ),
+        Operation::StockfishCacheWriteDelivery => (
+            "Stockfish",
+            "Cache write delivery",
+            "stockfish-analysis/src/lib.rs",
+            "Stockfish::run_positions",
+        ),
+        Operation::StockfishCacheOpen => (
+            "Stockfish",
+            "Cache open",
+            "src/stockfish_cache.rs",
+            "Partition::open_writer / Partition::get",
+        ),
+        Operation::StockfishCacheLookup => (
+            "Stockfish",
+            "Cache lookup",
+            "src/stockfish_cache.rs",
+            "stockfish_cache::serve",
+        ),
+        Operation::StockfishCacheWrite => (
+            "Stockfish",
+            "Cache write",
+            "src/stockfish_cache.rs",
+            "stockfish_cache::serve",
+        ),
+        Operation::StockfishCacheRestart => (
+            "Stockfish",
+            "Cache restart delay",
+            "src/stockfish_cache.rs",
+            "stockfish_cache::run_supervisor",
+        ),
         Operation::ScanJobAdmission => (
             "Tactic Detection",
             "Game scan jobs queued",
@@ -542,6 +578,30 @@ fn describe(operation: Operation) -> Descriptor {
             "Study",
             "src/main.rs",
             "browser_routes",
+        ),
+        Operation::StudyNext => (
+            "Other Tempo Services",
+            "Study Next",
+            "src/main.rs",
+            "next_review",
+        ),
+        Operation::StudyDecision => (
+            "Other Tempo Services",
+            "Study decision",
+            "src/main.rs",
+            "observe_browser_request",
+        ),
+        Operation::StudyAddition => (
+            "Other Tempo Services",
+            "Study Add More",
+            "src/main.rs",
+            "add_study_new",
+        ),
+        Operation::StudyAdditionReceipt => (
+            "Other Tempo Services",
+            "Study Add More receipt",
+            "src/main.rs",
+            "study_add_new_status",
         ),
         Operation::GamesApi => (
             "Other Tempo Services",
@@ -820,6 +880,11 @@ impl State {
                         timing.operation,
                         Operation::Stockfish
                             | Operation::StockfishAdmission
+                            | Operation::StockfishCacheLookupDelivery
+                            | Operation::StockfishCacheWriteDelivery
+                            | Operation::StockfishCacheOpen
+                            | Operation::StockfishCacheLookup
+                            | Operation::StockfishCacheWrite
                             | Operation::DailyModel
                     )
                 {

@@ -6,6 +6,11 @@ import { useNotifications } from "./notifications.jsx";
 const legacyJournalKey = "tempo.study.add-new";
 const journalFor = dataset => legacyJournalKey + ":" + dataset;
 const labels = { opening: "opening moves", tactic: "tactics" };
+const retryDelays = [300, 750, 1500, 3000, 5000];
+function transient(error) {
+  return ["writer_busy", "study_preparing", "study_preparation_unavailable", "view_unavailable"].includes(error.code) ||
+    error.name === "TimeoutError" || error instanceof TypeError || error instanceof SyntaxError || (!error.code && [502, 503, 504].includes(error.status));
+}
 
 function readPending(dataset) {
   if (!dataset) return null;
@@ -48,6 +53,12 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
     let timer;
     let inFlight = false;
     let admitted = false;
+    let retries = 0;
+    let parked = false;
+    function schedule(delay) {
+      clearTimeout(timer);
+      if (!document.hidden && !controller.signal.aborted) timer = setTimeout(deliver, delay);
+    }
     const path = "study/add-new";
     const receiptPath = path + "/" + command.request + "?" + new URLSearchParams({ dataset: command.dataset });
     const profileMessage = "Return to the original Study profile to confirm this addition.";
@@ -66,12 +77,14 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
     }
 
     async function deliver() {
-      if (inFlight || document.hidden || controller.signal.aborted) return;
+      if (inFlight || document.hidden || controller.signal.aborted || parked) return;
       inFlight = true;
       try {
         if (needsDatasetCheck.current) {
           const context = await readView("context", controller.signal);
+          if (document.hidden || controller.signal.aborted) return;
           if (context?.dataset !== command.dataset) {
+            parked = true;
             setFailed(true);
             setStatus(profileMessage);
             return;
@@ -84,9 +97,10 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
         needsDatasetCheck.current = false;
         if (reply?.status === "pending") {
           admitted = true;
+          retries = 0;
           setFailed(false);
           setStatus("Preparing additional cards…");
-          timer = setTimeout(deliver, 750);
+          schedule(750);
           return;
         }
         switch (reply?.status) {
@@ -101,6 +115,12 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
             notify(`Added ${count} ${type}.`);
             return;
           }
+          case "missing":
+            // An acknowledged admission has no readable receipt. Do not spin on
+            // its missing status: redeliver the same immutable identity.
+            if (!admitted) break;
+            admitted = false;
+            throw new TypeError("Missing Study addition receipt");
           case "paused":
             complete(command.kind === "opening" ? "New opening moves are paused." : "New tactics are paused.");
             return;
@@ -114,16 +134,19 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
             complete("The request no longer matches this Study queue.");
             return;
         }
-        throw new Error("Incomplete Study addition reply");
+        throw new TypeError("Incomplete Study addition reply");
       } catch (error) {
         if (!controller.signal.aborted) {
           const profileChanged = error.status === 409 && error.code === "stale_dataset";
           if (profileChanged) needsDatasetCheck.current = true;
-          setFailed(true);
-          if (error.code === "study_preparation_unavailable") {
-            setStatus("Study preparation is unavailable. Your request is saved for retry.");
+          if (!profileChanged && transient(error)) {
+            setFailed(false);
+            setStatus("Reconnecting to confirm your addition…");
+            schedule(retryDelays[Math.min(retries++, retryDelays.length - 1)]);
           } else {
-            setStatus(profileChanged ? profileMessage : error.name === "TimeoutError" ? error.message : "The addition could not be confirmed.");
+            parked = true;
+            setFailed(true);
+            setStatus(profileChanged ? profileMessage : "The addition could not be confirmed.");
           }
         }
       } finally {
@@ -132,7 +155,11 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
     }
     const onVisibility = () => {
       clearTimeout(timer);
-      if (!document.hidden) void deliver();
+      if (!document.hidden) {
+        // A profile change requires rechecking context before any original command.
+        if (parked && needsDatasetCheck.current) parked = false;
+        void deliver();
+      }
     };
     document.addEventListener("visibilitychange", onVisibility);
     void deliver();

@@ -29,9 +29,12 @@ import { useNotifications } from "./notifications.jsx";
 import { GameTacticComparison, remainingSubmittedGlyphs, useGameTacticFeedback } from "./game_tactic_feedback.jsx";
 import { PositionNote, checkStudyNoteAddress } from "./position_note.jsx";
 
-const nextRetryDelaysMs = [100, 250, 750];
-const nextRetryWindowMs = 3000;
-const retryableNext = new Set(["study_preparing", "writer_busy"]);
+const nextRetryDelaysMs = [100, 250, 750, 1500, 3000, 5000];
+const retryableNext = new Set(["study_preparing", "writer_busy", "study_preparation_unavailable", "view_unavailable"]);
+function retryableDelivery(error) {
+  return retryableNext.has(error.code) || error.name === "TimeoutError" || error instanceof TypeError || error instanceof SyntaxError ||
+    (!error.code && [502, 503, 504].includes(error.status));
+}
 const recoveryPage = 8;
 const tacticPayoffNoticeMs = 5000;
 const studyActionGroups = ["exercise", "card", "session"];
@@ -595,41 +598,39 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     "study_preparing", "writer_busy", "study_preparation_unavailable", "study_unavailable",
   ].includes(error.code);
   const retryWindow = error?.nextRecovery;
-  const retryDelay = nextRetryDelaysMs[retryWindow?.retries];
-  const openingMenuOpen = Boolean(opening && actionMenuOpen);
+  const retryDelay = retryWindow && nextRetryDelaysMs[Math.min(retryWindow.retries, nextRetryDelaysMs.length - 1)];
   useEffect(() => {
     const dataset = error?.studyNext?.dataset;
     const op = retry.current;
     if (retryDelay === undefined || pending || staleDataset || dataset !== recoveryDataset || !op) return;
-    const deadline = retryWindow.startedAt + nextRetryWindowMs;
-    const earliest = retryWindow.failedAt + retryDelay;
     let timer;
+    let active = true;
     function schedule() {
       clearTimeout(timer);
-      const now = performance.now();
-      if (now >= deadline || focusRequestFor(dataset) !== retryWindow.focusRequest) {
+      if (!active || !mounted.current || retry.current !== op || !hasCurrentDataset(dataset)) return;
+      if (focusRequestFor(dataset) !== retryWindow.focusRequest) {
         setError(current => current === error ? { ...error, nextRecovery: undefined } : current);
         return;
       }
-      const visible = !document.hidden && !covered.current && !openingMenuOpen && !waiting.current;
-      const delay = visible ? Math.max(earliest - now, 0) : deadline - now;
+      if (document.hidden || covered.current || actionMenuShown.current || waiting.current) return;
       timer = setTimeout(() => {
-        if (!mounted.current || retry.current !== op || !hasCurrentDataset(dataset)) return;
-        if (document.hidden || covered.current || openingMenuOpen || waiting.current || performance.now() >= deadline ||
+        if (!active || !mounted.current || retry.current !== op || !hasCurrentDataset(dataset)) return;
+        if (document.hidden || covered.current || actionMenuShown.current || waiting.current ||
             focusRequestFor(dataset) !== retryWindow.focusRequest) {
           schedule();
           return;
         }
         retryPreparedNext(op, error);
-      }, delay);
+      }, retryDelay);
     }
     schedule();
     document.addEventListener("visibilitychange", schedule);
     return () => {
+      active = false;
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", schedule);
     };
-  }, [error, retryWindow, retryDelay, pending, studyCovered, openingMenuOpen, staleDataset, recoveryDataset, focus?.request]);
+  }, [error, retryWindow, retryDelay, pending, studyCovered, actionMenuOpen, staleDataset, recoveryDataset, focus?.request]);
   function dismissStudyNotice() {
     if (noticeId.current === null) return;
     dismiss(noticeId.current);
@@ -728,25 +729,20 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   }
   async function requestNext(payload, failedNext) {
     const previous = failedNext?.nextRecovery;
-    const startedAt = previous?.startedAt ?? performance.now();
     const retries = previous ? previous.retries + 1 : 0;
     const focusRequest = previous ? previous.focusRequest : focusRequestFor(payload.dataset);
+    let body;
     try {
       const endpoint = tacticBacklog ? `study/next?source=${tacticBacklog.source}` : "study/next";
-      const timeout = previous ? Math.max(1, startedAt + nextRetryWindowMs - performance.now()) : nextRetryWindowMs;
-      const body = await selectionAttempt(endpoint, payload, timeout);
-      return decodeStudyReply(body, payload.dataset);
+      body = await selectionAttempt(endpoint, payload);
     } catch (error) {
       if (error.code === "stale_dataset") invalidateDataset(payload.dataset);
       error.studyNext = payload;
-      if (retryableNext.has(error.code)) {
-        const failedAt = performance.now();
-        if (failedAt + nextRetryDelaysMs[retries] < startedAt + nextRetryWindowMs) {
-          error.nextRecovery = { startedAt, retries, failedAt, focusRequest };
-        }
-      }
+      if (retryableDelivery(error)) error.nextRecovery = { retries, focusRequest };
       throw error;
     }
+    try { return decodeStudyReply(body, payload.dataset); }
+    catch (error) { error.studyNext = payload; throw error; }
   }
   function hasCurrentDataset(dataset) {
     return dataset === recoveryBasis.current && staleBasis.current?.dataset !== dataset;
@@ -788,10 +784,9 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
     if (failedNext && focusRequestFor(leave.dataset) !== failedNext.nextRecovery.focusRequest) {
       throw Object.assign(new Error(failedNext.message), failedNext, { nextRecovery: undefined });
     }
-    // Journal inspection can outlast the retry window or a visibility change.
-    // Keep the original retry budget when no Next was sent.
+    // Journal inspection can outlast a visibility change. Keep the same recovery scope.
     const paused = document.hidden || covered.current || actionMenuShown.current;
-    if (failedNext && (paused || performance.now() >= failedNext.nextRecovery.startedAt + nextRetryWindowMs)) {
+    if (failedNext && paused) {
       throw Object.assign(new Error(failedNext.message), failedNext);
     }
     if (paused) {
@@ -1358,8 +1353,8 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
   </>;
   const countsUpdating = countsReadState === "updating" ||
     countsReadState === "ready" && (!counts?.fresh || partialFields.length > 0);
-  const nextPreparing = nextUnavailable && error.code === "study_preparing" && retryDelay !== undefined;
-  const summaryStatus = nextPreparing ? "Preparing the next card…"
+  const nextPreparing = retryDelay !== undefined;
+  const summaryStatus = nextPreparing ? (error.code === "study_preparing" ? "Preparing the next card…" : "Reconnecting to Study…")
     : generalSummary && (countsUpdating || corrections.state === "updating") ? "Updating counts…"
       : generalSummary && countsReadState === "unavailable" ? (displayCounts ? "Showing last reported counts" : "Counts unavailable")
         : null;
@@ -1421,7 +1416,7 @@ export function Study({ sounds, playbackDelayMs, overlayOpen = false, onAddOpeni
       </div>
     </section>}
   </>;
-  const continuationError = error && !requiredReadUnavailable && (nextUnavailable
+  const continuationError = error && !requiredReadUnavailable && !nextPreparing && (nextUnavailable
     ? retryDelay === undefined
       ? <div role="alert">Study can’t load another card right now.{" "}
         <button disabled={pending} onClick={() => run(retry.current)}>Retry next card</button>

@@ -69,12 +69,25 @@ identity for completion. Issuance, Current and opening command replies do not
 read or persist a per-attempt count category. Existing saved attempts and
 replayed opening receipts retain their original bytes.
 
-Study continues with ready work after an accepted result. If Next returns a
-transient preparation outcome, the visible Study controller can retry the same
-Next up to three times within the original three-second selection window.
-Study keeps the accepted result visible and offers **Retry next card** when
-preparation stays unavailable. Queue availability
-does not change the recovery rules for an uncertain Answer or lost Next reply.
+Study continues with ready work after an accepted result. For transient preparation, writer or transport failures, the visible Study
+controller retries the same addressed Next after 100, 250, 750, 1500, 3000,
+and then 5000 ms between attempts. Each delivery has its own three-second
+deadline; at most one delivery is in flight. Hide, coverage and an open action
+menu pause retries; navigation, dataset or Focus change retire the old scope.
+The accepted result remains visible with a nonblocking reconnect/preparation
+status. Explicit retry remains for non-transient errors or a changed scope.
+A lost Next never repeats an accepted Answer or opening Leave.
+
+Add more retains its immutable dataset/day/request journal. An uncertain
+submission replays the original POST; after acknowledgement it polls only the
+addressed receipt (missing receipt reconciles using the original POST).
+Transport or temporary service failure retries at 300, 750, 1500, 3000, then
+5000 ms, only while mounted and visible, one delivery at a time. The existing
+five-second command and one-second read deadlines apply. A confirmed terminal
+unavailable, expired, paused or conflict receipt ends the request; it never
+creates a fresh request automatically. Profile mismatch parks the original
+intent until its dataset can be reconfirmed. This does not change allowance,
+acceptance, or preparation policy.
 
 ## Lichess analysis
 

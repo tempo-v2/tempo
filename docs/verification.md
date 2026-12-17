@@ -48,8 +48,11 @@ each named Rust case to execute and pass:
   failure. Mounted tests cover the shared board shortcut, Games replay,
   numbered arrows, evaluation differences, orientation, width, and cancelled
   results. Held and failed ordinary engine deliveries and Coverage gap reviews
-  cannot suppress or restart an explicit threat; Busy admission and Retry
-  remain authoritative for the threat itself. The mounted WorkspaceBoard,
+  cannot suppress or restart an explicit threat. Routed tests hold automatic
+  Stockfish analysis through cancellation and require acknowledgement before
+  dispatching the threat. They verify one visible resume and strictly deeper
+  scores. Worker tests verify engine cleanup before acknowledging its slot.
+  The mounted WorkspaceBoard,
   Similar Moves, Games replay and Coverage cases exercise those independent
   requests and relevant position changes.
 - Coverage forecast fixtures run with the locked chess-only Python tools project.

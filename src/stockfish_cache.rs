@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tempo_activity_wire::StockfishCache;
+use tempo_activity_wire::{Operation, Outcome, StockfishCache, timing};
 use tokio::sync::watch;
 #[cfg(not(test))]
 use tokio::task::JoinHandle;
@@ -79,10 +79,13 @@ async fn run_supervisor(
         };
         result?;
         eprintln!("Stockfish cache process exited: {status}");
+        let exited_at = Instant::now();
         tokio::select! {
             _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
             () = tokio::time::sleep(Duration::from_secs(30)) => {}
         }
+        let outcome = if status.code() == Some(75) { Outcome::Timeout } else { Outcome::Failed };
+        timing(Operation::StockfishCacheRestart, outcome, exited_at.elapsed());
     }
 }
 
@@ -279,12 +282,18 @@ pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result
         let Ok(Some((request, deadline))) = receive(&mut stream, owner).await else {
             continue;
         };
+        let operation = if matches!(&request, Request::CacheGet { .. }) {
+            Operation::StockfishCacheLookup
+        } else {
+            Operation::StockfishCacheWrite
+        };
+        let start = Instant::now();
         let directory = directory.clone();
         let mut work = tokio::task::spawn_blocking(move || {
             let result = (|| {
                 ensure!(Instant::now() < deadline, "Stockfish cache deadline passed");
                 if cache.is_none() {
-                    cache = Some(Cache::open(&directory, MAIN_PAGES, MIN_FREE)?);
+                    cache = Some(observe_open(|| Cache::open(&directory, MAIN_PAGES, MIN_FREE))?);
                 }
                 let cache = cache.as_mut().context("Stockfish cache unavailable")?;
                 cache.dispatch(request, deadline)
@@ -295,9 +304,15 @@ pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result
             Ok(done) => {
                 let (returned, response) = done?;
                 cache = returned;
-                if let Ok(response) = response {
-                    let _ = timeout_at(deadline.into(), wire::send(&mut stream, &response)).await;
-                }
+                let outcome = match response {
+                    Ok(response) => match timeout_at(deadline.into(), wire::send(&mut stream, &response)).await {
+                        Ok(Ok(())) => Outcome::Ok,
+                        Ok(Err(_)) => Outcome::Failed,
+                        Err(_) => Outcome::Timeout,
+                    },
+                    Err(_) => Outcome::Failed,
+                };
+                timing(operation, outcome, start.elapsed());
                 if let (Some(cache), Ok(mut status)) = (&cache, report.try_lock()) {
                     status.evictions = cache.evictions;
                     status.writes_paused = cache.writes_paused;
@@ -305,6 +320,7 @@ pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result
                 }
             }
             Err(_) => {
+                timing(operation, Outcome::Timeout, start.elapsed());
                 drop(stream);
                 work.abort();
                 // No new request is admitted until physical I/O has stopped. If
@@ -318,6 +334,14 @@ pub(crate) async fn serve(directory: PathBuf, owner: u32, parent: u32) -> Result
             }
         }
     }
+}
+
+fn observe_open<T>(open: impl FnOnce() -> Result<T>) -> Result<T> {
+    let start = Instant::now();
+    let result = open();
+    let outcome = if result.is_ok() { Outcome::Ok } else { Outcome::Failed };
+    timing(Operation::StockfishCacheOpen, outcome, start.elapsed());
+    result
 }
 
 struct Partition {
@@ -382,12 +406,14 @@ impl Partition {
                 Err(error) => return Err(error.into()),
             };
             ensure!(metadata.is_file(), "Unsafe Stockfish cache partition");
-            let db = Connection::open_with_flags(
-                &self.path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )?;
-            db.busy_timeout(Duration::ZERO)?;
-            self.db = Some(db);
+            self.db = Some(observe_open(|| {
+                let db = Connection::open_with_flags(
+                    &self.path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )?;
+                db.busy_timeout(Duration::ZERO)?;
+                Ok(db)
+            })?);
         }
         let row = self
             .db
@@ -424,7 +450,9 @@ impl Partition {
         deadline: Instant,
     ) -> Result<u64> {
         ensure!(Instant::now() < deadline, "Stockfish cache deadline passed");
-        self.open_writer()?;
+        if !self.writable {
+            observe_open(|| self.open_writer())?;
+        }
         let spare = self
             .page_limit
             .saturating_sub(self.page_count("page_count")?)
@@ -478,12 +506,18 @@ impl Cache {
         match request {
             Request::CacheGet { key, .. } => {
                 let key = digest(&key)?;
+                let mut fault = None;
                 for partition in &mut self.partitions {
-                    if let Ok(Some(value)) = partition.get(&key) {
-                        return Ok(value);
+                    match partition.get(&key) {
+                        Ok(Some(value)) => return Ok(value),
+                        Ok(None) => {}
+                        Err(error) => fault = Some(error),
                     }
                 }
-                Ok(Value::Null)
+                match fault {
+                    Some(error) => Err(error),
+                    None => Ok(Value::Null),
+                }
             }
             Request::CachePut { key, frame, .. } => {
                 self.put(
