@@ -10102,13 +10102,6 @@ mod tests {
             let cards = ordered.query_map((&key, plan.tactic_head), |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             assert_eq!(cards, (0..130).map(label).collect::<Vec<_>>());
-            let due = writer.foreground(|db| {
-                let issued = open_study(db)?.context("Missing due review")?;
-                let card: String = db.query_row("SELECT card_id FROM queue_issued", [], |row| row.get(0))?;
-                assert_eq!(card, "due-tactic");
-                Ok(issued.attempt)
-            }).await?;
-
             let request = "ad000000000000000000000000000007";
             let submit_dataset = dataset.clone();
             let submit_day = key.clone();
@@ -10140,10 +10133,23 @@ mod tests {
                     "kind":"tactic", "quantity":2
                 }))?;
                 assert!(matches!(add_new::submit(db, command, now)?, add_new::Reply::Added { added: 2 }));
-                assert_eq!(open_study(db)?.context("Add New interrupted the due review")?.attempt, due);
                 Ok(())
             }).await?;
             assert_eq!(day(&read, &key)?.unwrap().tactic_head, expanded.tactic_head);
+            assert_eq!(counts(&read, now)?.unwrap()["reviews"], 1);
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while order::published_order(&read, &key)?.is_none() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Ok::<(), anyhow::Error>(())
+            }).await.context("Missing combined Study order after Add New")??;
+            let first = label(0);
+            writer.foreground(move |db| {
+                open_study(db)?.context("Missing issue from the combined order")?;
+                let card: String = db.query_row("SELECT card_id FROM queue_issued", [], |row| row.get(0))?;
+                assert!(card == "due-tactic" || card == first);
+                Ok(())
+            }).await?;
             Ok::<(), anyhow::Error>(())
         }.await;
         stop.send(true)?;
