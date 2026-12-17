@@ -517,10 +517,11 @@ async fn forward<T: serde::de::DeserializeOwned>(
     use wire::QuickRootsReply::{Busy, Unavailable};
 
     let endpoint = endpoint.ok_or(Unavailable {})?;
-    let reservation = endpoint.explicit.borrow();
-    if *reservation { return Err(Busy {}); }
-    let _permit = endpoint.admission.try_acquire().map_err(|_| Busy {})?;
-    drop(reservation);
+    let _permit = {
+        let reservation = endpoint.explicit.borrow();
+        if *reservation { return Err(Busy {}); }
+        endpoint.admission.try_acquire().map_err(|_| Busy {})?
+    };
     forward_admitted(endpoint, request, deadline).await
 }
 
