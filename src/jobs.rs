@@ -1373,7 +1373,22 @@ mod tests {
 
         let scan = job_store::next(&mut db, None, true)?.context("missing scan")?;
         assert_eq!(scan.id, parent);
-        run_job(&scan)?;
+        // Seed the admitted comparator lane through the real scan transaction.
+        // Its separate paced expansion test exercises archive admission and
+        // rollback; this fixture needs the committed scan before holding the
+        // foreground writer during comparison.
+        let cursor = read.within_turn(deadline(), || {
+            ArchiveCheckpoint::decode(read.cursor(parent)?.as_deref())?.into_ordinal(&read)
+        })?;
+        let saved = serde_json::to_string(&cursor)?;
+        let admissions = writer.background_until(deadline(), move |db| {
+            let tx = db.transaction()?;
+            let admissions = job_store::start_archive_scan(&tx, parent, &saved)?;
+            tx.commit()?;
+            Ok(admissions)
+        })?;
+        assert_eq!(admissions.scan_jobs, 1);
+        assert!(db.query_row("SELECT archive_scan_plan IS NULL FROM jobs WHERE id=?1", [parent], |row| row.get::<_, bool>(0))?);
         let feeder = job_store::next(&mut db, None, true)?.context("missing archive feeder")?;
         assert_eq!(feeder.operation, "compare_all");
         run_job(&feeder)?;
