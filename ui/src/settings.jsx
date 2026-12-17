@@ -299,8 +299,10 @@ function BookMissSettings() {
   </section>;
 }
 
-function validDailyTarget(value) {
-  return Number.isSafeInteger(value) && value >= 0;
+function parseDailyTarget(value) {
+  if (value === "" || /[^0-9]/.test(value)) return null;
+  const target = Number(value);
+  return Number.isSafeInteger(target) ? target : null;
 }
 
 function DailyQueueSettings() {
@@ -333,14 +335,18 @@ function DailyQueueSettings() {
 
   async function save(event) {
     event.preventDefault();
-    if (![settings.opening_limit, settings.tactic_limit].every(validDailyTarget)) {
+    const openingLimit = parseDailyTarget(settings.opening_limit);
+    const tacticLimit = parseDailyTarget(settings.tactic_limit);
+    if (openingLimit === null || tacticLimit === null) {
       setError("Enter a non-negative whole number for each daily target.");
       return;
     }
     setSaving(true);
     setError("");
     try {
-      const saved = await commandAttempt("settings/new-openings", settings);
+      const saved = await commandAttempt("settings/new-openings", {
+        ...settings, opening_limit: openingLimit, tactic_limit: tacticLimit,
+      });
       if (!saved || saved.dataset !== settings.dataset || !Number.isSafeInteger(saved.revision)) {
         throw new Error("The save outcome is unknown. Retry or reload the current settings.");
       }
@@ -373,7 +379,7 @@ function DailyQueueSettings() {
             <label className={settings[pause] ? "daily-queue-target-paused" : undefined}>
               New {kind} per day
               <input type="number" min="0" step="1" required value={settings[limit]} disabled={saving || settings[pause]}
-                onChange={(event) => edit({ ...settings, [limit]: event.target.value === "" ? "" : event.target.valueAsNumber })} />
+                onInput={(event) => edit({ ...settings, [limit]: event.target.value })} />
             </label>
             <label className="settings-toggle daily-queue-pause">
               <input type="checkbox" role="switch" checked={Boolean(settings[pause])} disabled={saving}
@@ -381,7 +387,7 @@ function DailyQueueSettings() {
                   const paused = event.target.checked;
                   const value = settings[limit];
                   edit({ ...settings, [pause]: paused,
-                    [limit]: paused && !validDailyTarget(value) ? accepted.current[limit] : value });
+                    [limit]: paused && parseDailyTarget(value) === null ? accepted.current[limit] : value });
                 }} />
               Pause new {kind}
             </label>

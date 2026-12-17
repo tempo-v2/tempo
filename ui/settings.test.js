@@ -161,6 +161,18 @@ test("two Settings clients retain a stale draft on conflict and protect edited u
     });
     assert.deepEqual([openings.value, tactics.value], ["30", "300"]);
     assert.deepEqual([openings.getAttribute("max"), tactics.getAttribute("max")], [null, null]);
+    const typeTarget = (input, value) => act(async () => {
+      input.value = value;
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    for (const invalid of ["1.00000000000000001", "9007199254740990.5", "9007199254740992"]) {
+      await typeTarget(openings, invalid);
+      await submit("a");
+      assert.equal(current.revision, 0, `must not round and save ${invalid}`);
+      assert.match(queue("a").querySelector('[role="alert"]').textContent, /whole number/);
+    }
+    await typeTarget(openings, "0");
+    await typeTarget(tactics, String(Number.MAX_SAFE_INTEGER));
     await toggle(pauseOpenings, true);
     assert.equal(openings.disabled, true);
     assert.equal(tactics.disabled, false);
@@ -173,7 +185,7 @@ test("two Settings clients retain a stale draft on conflict and protect edited u
     await submit("a");
     assert.equal(current.revision, 1);
     assert.deepEqual([current.paused, current.tactics_paused, current.opening_limit, current.tactic_limit],
-      [false, true, 30, 300]);
+      [false, true, 0, Number.MAX_SAFE_INTEGER]);
     await submit("b");
     assert.match(queue("b").querySelector('[role="alert"]').textContent, /changed/);
     assert.equal(queue("b").querySelector("select").value, "maia");

@@ -3221,6 +3221,7 @@ mod tests {
             (Lane::AddNew, false, "opening_catalog_line") => &["color", "generation", "line", "repertoire"],
             // Focus admits one extra slot only for the addressed current request.
             (Lane::AddNew, false, "opening_study_focus") => &["active", "color", "day", "line", "repertoire", "request"],
+            (Lane::AddNew, true, "opening_study_focus") => &["active", "day", "request"],
             // Priority uses only the published reply epoch and Queue-owned
             // goal/completion facts for the proposed allowance.
             (Lane::AddNew, false, "current_opening_catalog_reply") => &["card", "epoch"],
