@@ -29,8 +29,8 @@ mod settings_tests {
     use super::*;
     use crate::db::Database;
 
-    fn request(dataset: &str, revision: i64, opening: u8, tactic: u8) -> UpdateNewOpeningSettings {
-        UpdateNewOpeningSettings { dataset: dataset.into(), revision, paused: false,
+    fn request(dataset: &str, revision: i64, opening: u64, tactic: u64) -> UpdateNewOpeningSettings {
+        UpdateNewOpeningSettings { dataset: dataset.into(), revision, paused: false, tactics_paused: None,
             ordering: NewOpeningOrder::Maia, opening_limit: Some(opening), tactic_limit: Some(tactic) }
     }
 
@@ -53,6 +53,46 @@ mod settings_tests {
     }
 
     #[test]
+    fn schema_103_preserves_settings_and_frozen_days_and_accepts_larger_targets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("predecessor.sqlite3");
+        let db = Database::predecessor(&path, 103)?;
+        db.execute("UPDATE new_opening_settings SET paused=1,opening_limit=5,tactic_limit=15", [])?;
+        db.execute(
+            "INSERT INTO daily_day(day,cutoff,high_water,opening_limit,tactic_limit,mode)
+             VALUES('2026-12-15',123,456,5,15,'maia')", [],
+        )?;
+        let revision: i64 = db.query_row("SELECT revision FROM new_opening_settings", [], |r| r.get(0))?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        let initial = new_opening_settings(&db)?;
+        assert_eq!((initial.paused, initial.tactics_paused, initial.revision), (true, false, revision));
+        assert_eq!((initial.opening_limit, initial.tactic_limit), (5, 15));
+        let mut update = request(&initial.dataset, initial.revision, 30, 300);
+        update.tactics_paused = Some(true);
+        let saved = save_new_opening_settings(&db, update)?;
+        assert_eq!((saved.opening_limit, saved.tactic_limit), (30, 300));
+        assert_eq!((saved.paused, saved.tactics_paused), (false, true));
+        let old_day = db.query_row(
+            "SELECT cutoff,high_water,opening_limit,tactic_limit FROM daily_day WHERE day='2026-12-15'",
+            [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, u64>(2)?, r.get::<_, u64>(3)?)),
+        )?;
+        assert_eq!(old_day, (123, 456, 5, 15));
+        assert!(!db.prepare("PRAGMA foreign_key_check")?.exists([])?);
+        for limit in [serde_json::json!(-1), serde_json::json!(12.5)] {
+            assert!(serde_json::from_value::<UpdateNewOpeningSettings>(serde_json::json!({
+                "dataset":saved.dataset,"revision":saved.revision,"paused":false,
+                "ordering":"maia","opening_limit":limit,"tactic_limit":0
+            })).is_err());
+        }
+        assert!(db.execute("UPDATE new_opening_settings SET tactic_limit=-1", []).is_err());
+        assert!(db.execute("UPDATE daily_day SET opening_limit=1.5", []).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn settings_revision_migrates_schema_77_without_changing_preferences() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("predecessor.sqlite3");
@@ -70,10 +110,10 @@ mod settings_tests {
 }
 
 pub fn new_opening_settings(db: &Connection) -> Result<NewOpeningSettings> {
-    let (paused, ordering, opening_limit, tactic_limit, revision): (bool, String, u8, u8, i64) = db.query_row(
-        "SELECT paused,ordering,opening_limit,tactic_limit,revision FROM new_opening_settings WHERE singleton=1",
+    let (paused, ordering, opening_limit, tactic_limit, revision, tactics_paused): (bool, String, u64, u64, i64, bool) = db.query_row(
+        "SELECT paused,ordering,opening_limit,tactic_limit,revision,tactics_paused FROM new_opening_settings WHERE singleton=1",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
     )?;
     let ordering = match ordering.as_str() {
         "maia" => NewOpeningOrder::Maia,
@@ -84,6 +124,7 @@ pub fn new_opening_settings(db: &Connection) -> Result<NewOpeningSettings> {
         dataset: crate::db::dataset(db)?,
         revision,
         paused,
+        tactics_paused,
         ordering,
         opening_limit,
         tactic_limit,
@@ -112,19 +153,20 @@ pub fn save_new_opening_settings(
         dataset: saved.dataset,
         revision: saved.revision,
         paused: update.paused,
+        tactics_paused: update.tactics_paused.unwrap_or(saved.tactics_paused),
         ordering: update.ordering,
         opening_limit: update.opening_limit.unwrap_or(saved.opening_limit),
         tactic_limit: update.tactic_limit.unwrap_or(saved.tactic_limit),
     };
-    anyhow::ensure!(
-        preferences.opening_limit <= queue::MAX_DAILY_NEW
-            && preferences.tactic_limit <= queue::MAX_DAILY_NEW,
-        "Daily new card limits must be between 0 and {}.",
-        queue::MAX_DAILY_NEW
+    ensure!(
+        preferences.opening_limit <= queue::MAX_EXACT_BROWSER_INTEGER
+            && preferences.tactic_limit <= queue::MAX_EXACT_BROWSER_INTEGER,
+        "Daily targets must be whole numbers the browser can represent exactly."
     );
     db.execute(
-        "UPDATE new_opening_settings SET paused=?1,ordering=?2,opening_limit=?3,tactic_limit=?4 WHERE singleton=1",
-        params![preferences.paused, preferences.ordering.as_str(), preferences.opening_limit, preferences.tactic_limit],
+        "UPDATE new_opening_settings SET paused=?1,ordering=?2,opening_limit=?3,tactic_limit=?4,tactics_paused=?5 WHERE singleton=1",
+        params![preferences.paused, preferences.ordering.as_str(), preferences.opening_limit,
+            preferences.tactic_limit, preferences.tactics_paused],
     )?;
     new_opening_settings(db)
 }

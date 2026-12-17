@@ -299,12 +299,17 @@ function BookMissSettings() {
   </section>;
 }
 
+function validDailyTarget(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
 function DailyQueueSettings() {
   const { notify } = useNotifications();
   const [settings, setSettings] = useState(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [conflict, setConflict] = useState(null);
+  const accepted = useRef(null);
   const dirty = useRef(false);
   const version = useRef(0);
   const edit = (values) => { dirty.current = true; setSettings(values); };
@@ -316,7 +321,10 @@ function DailyQueueSettings() {
     try {
       const values = await readViewWithRetry("settings/new-openings", signal);
       if (signal.aborted) return;
-      if (!dirty.current && observed === version.current) setSettings(values);
+      if (!dirty.current && observed === version.current) {
+        accepted.current = values;
+        setSettings(values);
+      }
       setReadError("");
     } catch (failure) {
       if (!signal.aborted) setReadError(failure.message);
@@ -325,6 +333,10 @@ function DailyQueueSettings() {
 
   async function save(event) {
     event.preventDefault();
+    if (![settings.opening_limit, settings.tactic_limit].every(validDailyTarget)) {
+      setError("Enter a non-negative whole number for each daily target.");
+      return;
+    }
     setSaving(true);
     setError("");
     try {
@@ -335,10 +347,14 @@ function DailyQueueSettings() {
       version.current++;
       dirty.current = false;
       setConflict(null);
+      accepted.current = saved;
       setSettings(saved);
       notify("Daily queue settings saved.");
     } catch (error) {
-      if (error.code === "daily_queue_settings_conflict") setConflict(error.current);
+      if (error.code === "daily_queue_settings_conflict") {
+        accepted.current = error.current;
+        setConflict(error.current);
+      }
       setError(error.message);
     } finally {
       setSaving(false);
@@ -348,19 +364,30 @@ function DailyQueueSettings() {
   return <section aria-labelledby="daily-queue-settings">
     <h2 id="daily-queue-settings">Daily queue</h2>
     {settings && <form onSubmit={save}>
-      <label>New openings per day
-        <input type="number" min="0" max="20" step="1" required value={settings.opening_limit} disabled={saving}
-          onChange={(event) => edit({ ...settings, opening_limit: event.target.value === "" ? "" : event.target.valueAsNumber })} />
-      </label>
-      <label>New tactics per day
-        <input type="number" min="0" max="20" step="1" required value={settings.tactic_limit} disabled={saving}
-          onChange={(event) => edit({ ...settings, tactic_limit: event.target.value === "" ? "" : event.target.valueAsNumber })} />
-      </label>
-      <label className="settings-toggle">
-        <input type="checkbox" checked={settings.paused} disabled={saving}
-          onChange={(event) => edit({ ...settings, paused: event.target.checked })} />
-        Pause adding new openings to the queue
-      </label>
+      <div className="daily-queue-targets">
+        {[
+          ["opening_limit", "paused", "openings"],
+          ["tactic_limit", "tactics_paused", "tactics"],
+        ].map(([limit, pause, kind]) => (
+          <div className="daily-queue-target" key={limit}>
+            <label className={settings[pause] ? "daily-queue-target-paused" : undefined}>
+              New {kind} per day
+              <input type="number" min="0" step="1" required value={settings[limit]} disabled={saving || settings[pause]}
+                onChange={(event) => edit({ ...settings, [limit]: event.target.value === "" ? "" : event.target.valueAsNumber })} />
+            </label>
+            <label className="settings-toggle daily-queue-pause">
+              <input type="checkbox" role="switch" checked={Boolean(settings[pause])} disabled={saving}
+                onChange={(event) => {
+                  const paused = event.target.checked;
+                  const value = settings[limit];
+                  edit({ ...settings, [pause]: paused,
+                    [limit]: paused && !validDailyTarget(value) ? accepted.current[limit] : value });
+                }} />
+              Pause new {kind}
+            </label>
+          </div>
+        ))}
+      </div>
       <label>New opening order
         <select value={settings.ordering} disabled={saving}
           onChange={(event) => edit({ ...settings, ordering: event.target.value })}>
@@ -368,7 +395,7 @@ function DailyQueueSettings() {
           <option value="standard">Standard · Tempo’s built-in order</option>
         </select>
       </label>
-      <small>Limits and order apply to the next study day. Pausing takes effect immediately for uncommitted new openings.</small>
+      <small>Daily targets and opening order apply to the next study day. When saved, pausing stops daily introductions of that type immediately while reviews continue.</small>
       <button className="primary" disabled={saving}>Save daily queue settings</button>
     </form>}
     <QueueRebuild />
@@ -376,7 +403,8 @@ function DailyQueueSettings() {
       <button onClick={() => retryRead((n) => n + 1)}>Retry daily queue settings</button></p>}
     {error && <p className="error" role="alert">{error}</p>}
     {conflict && <div><p>Current settings: openings {conflict.opening_limit}, tactics {conflict.tactic_limit},
-      openings {conflict.paused ? "paused" : "active"}, order {conflict.ordering}.</p>
+      openings {conflict.paused ? "paused" : "active"}, tactics {conflict.tactics_paused ? "paused" : "active"},
+      order {conflict.ordering}.</p>
       {conflict.dataset === settings?.dataset && <button type="button" onClick={() => {
         setSettings(draft => ({ ...draft, revision: conflict.revision })); setConflict(null); setError("");
       }}>Keep my draft and review before saving</button>}

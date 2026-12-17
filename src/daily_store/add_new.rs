@@ -299,7 +299,8 @@ pub(super) async fn turn(
         return Ok(true);
     }
     let opening = request.kind == "opening";
-    if day.intake_held || opening && day.opening_paused {
+    let paused = if opening { day.opening_paused } else { super::tactics_paused(&tx)? };
+    if day.intake_held || paused {
         tx.commit()?;
         let outcome = if day.intake_held {
             "unavailable"
