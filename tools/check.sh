@@ -447,6 +447,8 @@ case "${1:-develop}" in
     check_boundary game_feedback::tests::bounded_apply_restarts_without_publishing_a_partial_report
     check_boundary game_feedback::tests::retained_v2_report_applies_its_saved_codec_and_drill_projection
     check_boundary uploads::tests::output_resume_preserves_live_prefix_and_recovers_complete_without_source
+    check_boundary uploads::tests::matching_upload_resumes_committed_prefix_after_interruption
+    check_boundary uploads::tests::maximum_upload_resumes_while_foreground_answer_commits
     check_boundary db::tests::schema_86_adds_priority_gaps_without_refencing_study_or_reconverting_games
     check_boundary game_payload_migration::tests::legacy_provider_without_spool_keeps_exact_capacity_across_windows
     check_boundary game_payload_migration::tests::missing_predecessor_sidecar_fences_schema_until_resumed
@@ -555,7 +557,9 @@ case "${1:-develop}" in
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
     time npm --prefix ui test -- board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
-    check_boundary writer::tests::admitted_foreground_keeps_its_order_under_replenished_study
+    check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
+    check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes
+    check_boundary uploads::tests::payload_reclaimer_yields_ordinary_writer_admission
     check_boundary writer::tests::limits_waiting_work_and_reserves_a_background_turn
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;

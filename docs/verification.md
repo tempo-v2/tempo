@@ -88,6 +88,20 @@ receipts survive and that a repeat command adds no effects. Sample the
 prepared order generation across unchanged idle periods and verify that a
 real eligibility change still triggers publication.
 
+Admitted Study Next, Answer, opening-line and puzzle-move commands take
+priority in arrival order within Study. An active transaction finishes before
+a new turn starts. Study retains two waiting admissions and the two-second
+claim deadline. After four consecutive Study dispatches, a waiting general
+proposal gets a turn. These turns alternate between general foreground and
+background queues while both are waiting. Required preparation, including
+startup seeding and prepared-order publication, retains its reserved
+admission and shares arrival order with other background proposals. The
+existing general-lane rotation applies when Study is empty. The SQLite Study
+Next check holds the active writer, queues unrelated work first, and verifies
+that both unrelated turns see the lease already committed. The writer check
+keeps Study replenished and verifies the order of committed foreground,
+background and required work while Study remains queued.
+
 The read executors retain at most one read-only connection per existing
 physical worker for application context, Current Study, Study counts and the
 opening correction count. Each query gets its own transaction and work limits.
@@ -99,7 +113,7 @@ can start capture between 60-second deferred-proof and cleanup sweeps.
 
 Games Runner starts at most one archive or comparison turn per 100 ms cooldown. Other
 eligible Games work can claim during that interval. The background scan
-intake, detector publication, comparison feeder and comparison report apply yield to foreground
+intake, detector publication, comparison feeder, comparison report apply, and payload reclamation yield to foreground
 commands and required Queue publication through the optional writer slot.
 Admission into that slot is limited to 15 ms and the transaction receives a
 10 ms pre-commit budget. Detector apply takes at most four observations per turn. Comparison
