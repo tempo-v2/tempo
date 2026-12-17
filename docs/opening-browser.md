@@ -84,8 +84,8 @@ before admission, credential access or external dispatch when the verified
 dataset differs from its registration. The rated adapter admits one
 request, uses a five-second deadline and a 64 KiB response cap, validates
 legal moves and counts, and observes rate-limit backoff. Masters uses the existing
-independent anonymous browser adapter. Each shows sample size and
-win/draw/loss for the selected practice side. Browser requests cancel on
+independent anonymous browser adapter. Each shows the per-move sample size and
+a White/draw/Black outcome bar for any positive count. Browser requests cancel on
 position change, hide or unmount. An unavailable source leaves the other
 sources, board and authoring controls available.
 
@@ -160,8 +160,9 @@ separate Save action publishes the selected line.
 
 The shared **Move analysis** panel requests each available source while its
 board is visible. Stockfish, Maia, and repertoire distances appear on the move
-row. Rated and Masters results show a game count and, when the source supplies
-validated position totals, the share and White/draw/Black outcome bar. Sources
+row. Rated and Masters each show a positive per-move game count alongside the
+White/draw/Black outcome bar. The count includes the move’s share of all games
+at the position when the source supplies validated position totals. Sources
 with no results for the move take up no row space. Moving or leaving the board
 cancels or fences the old result. Optional analysis never settles an edit.
 
@@ -169,8 +170,8 @@ Move analysis posts one current FEN with `move_analysis: true` to
 `POST /api/openings/engine-moves`. The endpoint immediately admits at most one
 body reader, caps that body at 2 KiB, and ends reception after one second.
 It releases the receive slot when extraction ends. The panel accepts a complete,
-legal, distinct set of White-relative root scores at depth 20. It uses the existing owner-checked
-companion socket with a 1 KiB request, a 64 KiB reply cap, and immediate
+legal, distinct set of White-relative root scores at depth 20. It uses the
+existing owner-checked companion socket with a 1 KiB request, a 64 KiB reply cap, and immediate
 admission to one optional analysis slot. The 90-second application deadline
 includes receiving the body and socket exchange. The companion has a bounded
 search with one Stockfish thread, 16 MiB hash, a 4 MiB engine output cap and
