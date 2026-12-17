@@ -639,6 +639,10 @@ mod tests {
         Ok(())
     }
 
+    async fn poll_pending(mut future: std::pin::Pin<&mut impl std::future::Future>) -> bool {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx).is_pending())).await
+    }
+
     #[tokio::test]
     async fn explicit_priority_preempts_dispatched_and_undispatched_ipc() -> Result<()> {
         let request = chess::fen(&Chess::default());
@@ -652,7 +656,7 @@ mod tests {
             std::future::pending::<io::Result<UnixStream>>(),
             &request, &board, deadline, &mut cancelled, &frames, &mut last,
         ));
-        assert!(futures_util::poll!(&mut connecting).is_pending());
+        assert!(poll_pending(connecting.as_mut()).await);
         preempt.send_replace(());
         assert!(tokio::time::timeout(Duration::from_millis(100), connecting).await?);
 
@@ -662,9 +666,9 @@ mod tests {
             std::future::ready(Ok(stream)),
             &request, &board, deadline, &mut cancelled, &frames, &mut last,
         ));
-        assert!(futures_util::poll!(&mut sending).is_pending());
+        assert!(poll_pending(sending.as_mut()).await);
         preempt.send_replace(());
-        assert!(futures_util::poll!(&mut sending).is_pending(), "partial IPC must await cleanup");
+        assert!(poll_pending(sending.as_mut()).await, "partial IPC must await cleanup");
         let mut partial = Vec::new();
         peer.read_to_end(&mut partial).await?;
         assert_eq!(partial, b"{");
