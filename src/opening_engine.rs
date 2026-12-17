@@ -45,7 +45,7 @@ pub struct Endpoint {
     path: PathBuf,
     owner: u32,
     admission: Arc<Semaphore>,
-    explicit: Arc<Semaphore>,
+    explicit: watch::Sender<bool>,
     preempt: watch::Sender<()>,
 }
 
@@ -59,7 +59,7 @@ impl Endpoint {
             path,
             owner,
             admission: Arc::new(Semaphore::new(1)),
-            explicit: Arc::new(Semaphore::new(1)),
+            explicit: watch::Sender::new(false),
             preempt: watch::Sender::new(()),
         }
     }
@@ -168,14 +168,15 @@ async fn progressive_browse(endpoint: Option<Endpoint>, fen: String, board: Ches
     use wire::EngineReply;
     let Some(endpoint) = endpoint else { return progressive_single(EngineReply::Unavailable); };
     let mut preempt = endpoint.preempt.subscribe();
-    let Ok(turn) = endpoint.explicit.try_acquire() else {
+    let reservation = endpoint.explicit.borrow();
+    if *reservation {
         return progressive_single(EngineReply::Busy);
-    };
+    }
     let Ok(permit) = endpoint.admission.clone().try_acquire_owned() else {
         return progressive_single(EngineReply::Busy);
     };
     preempt.borrow_and_update();
-    drop(turn);
+    drop(reservation);
 
     let (sender, receiver) = tokio::sync::mpsc::channel(7);
     tokio::spawn(async move {
@@ -192,27 +193,42 @@ async fn progressive_browse(endpoint: Option<Endpoint>, fen: String, board: Ches
             }
             // Stay within the original delivery and resume once. While the
             // explicit reservation is held, no new progressive delivery starts.
-            let turn = tokio::select! {
+            let next = tokio::select! {
                 _ = sender.closed() => return,
-                turn = timeout_at(deadline, endpoint.explicit.acquire()) => turn,
+                next = timeout_at(deadline, resume_progressive(&endpoint, &mut preempt)) => next,
             };
-            let Ok(Ok(turn)) = turn else {
-                let _ = sender.try_send(progressive_frame(&EngineReply::Unavailable));
-                return;
-            };
-            let Ok(next) = endpoint.admission.clone().try_acquire_owned() else {
-                let _ = sender.try_send(progressive_frame(&EngineReply::Busy));
-                return;
-            };
-            permit = next;
-            preempt.borrow_and_update();
-            drop(turn);
+            match next {
+                Ok(Some(next)) => permit = next,
+                Ok(None) => {
+                    let _ = sender.try_send(progressive_frame(&EngineReply::Busy));
+                    return;
+                }
+                Err(_) => {
+                    let _ = sender.try_send(progressive_frame(&EngineReply::Unavailable));
+                    return;
+                }
+            }
         }
     });
     let frames = futures_util::stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|bytes| (Ok::<_, std::convert::Infallible>(bytes), receiver))
     });
     progressive_response(axum::body::Body::from_stream(frames))
+}
+
+async fn resume_progressive(endpoint: &Endpoint, preempt: &mut watch::Receiver<()>)
+    -> Option<tokio::sync::OwnedSemaphorePermit>
+{
+    let mut explicit = endpoint.explicit.subscribe();
+    loop {
+        explicit.wait_for(|reserved| !*reserved).await.ok()?;
+        let reservation = endpoint.explicit.borrow();
+        if !*reservation {
+            let permit = endpoint.admission.clone().try_acquire_owned().ok()?;
+            preempt.borrow_and_update();
+            return Some(permit);
+        }
+    }
 }
 
 async fn progressive_attempt<S: AsyncRead + AsyncWrite + Unpin>(
@@ -337,7 +353,15 @@ async fn stop_progressive(
 pub(crate) struct ExplicitTurn<'a> {
     endpoint: &'a Endpoint,
     _admission: SemaphorePermit<'a>,
-    _reservation: SemaphorePermit<'a>,
+    _reservation: ExplicitReservation<'a>,
+}
+
+struct ExplicitReservation<'a>(&'a watch::Sender<bool>);
+
+impl Drop for ExplicitReservation<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
 }
 
 pub(crate) async fn reserve_explicit(endpoint: Option<&Endpoint>, deadline: Instant)
@@ -345,8 +369,14 @@ pub(crate) async fn reserve_explicit(endpoint: Option<&Endpoint>, deadline: Inst
 {
     use wire::QuickRootsReply::{Busy, TimedOut, Unavailable};
     let endpoint = endpoint.ok_or(Unavailable {})?;
-    let reservation = endpoint.explicit.try_acquire().map_err(|_| Busy {})?;
-    endpoint.preempt.send_replace(());
+    let reserved = endpoint.explicit.send_if_modified(|reserved| {
+        if *reserved { return false; }
+        *reserved = true;
+        endpoint.preempt.send_replace(());
+        true
+    });
+    if !reserved { return Err(Busy {}); }
+    let reservation = ExplicitReservation(&endpoint.explicit);
     let admission = timeout_at(deadline, endpoint.admission.acquire()).await
         .map_err(|_| TimedOut {})?.map_err(|_| Unavailable {})?;
     Ok(ExplicitTurn { endpoint, _admission: admission, _reservation: reservation })
@@ -487,9 +517,10 @@ async fn forward<T: serde::de::DeserializeOwned>(
     use wire::QuickRootsReply::{Busy, Unavailable};
 
     let endpoint = endpoint.ok_or(Unavailable {})?;
-    let _turn = endpoint.explicit.try_acquire().map_err(|_| Busy {})?;
+    let reservation = endpoint.explicit.borrow();
+    if *reservation { return Err(Busy {}); }
     let _permit = endpoint.admission.try_acquire().map_err(|_| Busy {})?;
-    drop(_turn);
+    drop(reservation);
     forward_admitted(endpoint, request, deadline).await
 }
 
@@ -577,6 +608,34 @@ mod tests {
             deliver_progressive(stream, sent, &board, deadline, &mut receiver, &sender, &mut 0).await;
         });
         receiver
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn automatic_admission_cannot_claim_the_explicit_reservation() -> Result<()> {
+        let endpoint = Endpoint::at("/unused".into(), 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let automatic_critical_section = endpoint.explicit.borrow();
+        assert!(!*automatic_critical_section);
+        let automatic = endpoint.admission.try_acquire()?;
+        let mut preempt = endpoint.preempt.subscribe();
+        let (started, attempting) = std::sync::mpsc::channel();
+        let contender = endpoint.clone();
+        let request = tokio::spawn(async move {
+            started.send(()).unwrap();
+            reserve_explicit(Some(&contender), deadline).await.is_ok()
+        });
+        // The automatic request can protect its atomic handoff without taking
+        // the visible reservation or rejecting the explicit request.
+        attempting.recv_timeout(Duration::from_secs(1))?;
+        assert!(!request.is_finished());
+        drop(automatic_critical_section);
+        tokio::time::timeout(Duration::from_secs(1), preempt.changed()).await??;
+        assert!(*endpoint.explicit.borrow());
+        assert!(!request.is_finished());
+        drop(automatic);
+        assert!(request.await?);
+        assert!(!*endpoint.explicit.borrow());
+        Ok(())
     }
 
     #[tokio::test]
