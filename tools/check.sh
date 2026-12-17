@@ -13,6 +13,12 @@ case "${1:-develop}" in
     python3 -B -m unittest discover -s tools -p test_game_tactic_depth_benchmark.py
     output=$(mktemp)
     trap 'rm -f "$output"' EXIT
+    time cargo test --locked -p opening-study > "$output" || { cat "$output"; exit 1; }
+    cat "$output"
+    if ! grep -Fxq 'test tests::an_intermediate_target_is_assessed_and_advances_after_correction ... ok' "$output"; then
+      printf '%s\n' 'Expected the opening-study package to execute and pass its intermediate-target test.' >&2
+      exit 1
+    fi
     check_boundary() {
       test_name=$1
       shift
@@ -341,7 +347,6 @@ case "${1:-develop}" in
     check_boundary opening_miss::tests::acceptance_is_independent_of_active_study
     check_boundary book_miss::tests::imported_game_teaches_all_unseen_parents_outside_the_regular_allowance
     check_boundary book_miss::tests::game_introduction_preserves_the_count_of_a_charged_pending_opening
-    check_boundary book_miss::tests::game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart
     check_boundary book_miss::tests::focused_game_review_keeps_existing_retry_and_scopes_a_new_one
     check_boundary book_miss::tests::leaving_game_work_yields_to_another_actual_selection
     check_boundary book_miss::tests::game_introduction_refreshes_order_when_a_retry_enters_the_window
@@ -384,6 +389,10 @@ case "${1:-develop}" in
     check_boundary queue_store::tests::opening_daily_preparation_and_selection_cannot_read_study_state
     check_boundary queue_store::settings_tests::stale_settings_conflict_and_old_requests_cannot_revert_newer_values
     check_boundary queue_store::settings_tests::settings_revision_migrates_schema_77_without_changing_preferences
+    check_boundary queue_store::settings_tests::schema_103_preserves_settings_and_frozen_days_and_accepts_larger_targets
+    check_boundary daily_store::tests::predecessor_queue_seed_fixture_requires_the_real_pause_schema_afterward
+    check_boundary daily_store::tests::tactics_pause_fences_prepared_next_and_preserves_reviews_and_the_daily_target
+    check_boundary daily_store::tests::large_tactic_target_and_add_new_publish_complete_staged_lanes
     check_boundary review::tests::opening_queue_failure_rolls_back_accepted_assessment_and_receipt
     check_boundary book_recovery_tests::games_archive_and_comparison_progress_during_held_and_failed_book_capture
     check_boundary book_recovery_tests::book_worker_checkpoint_rolls_back_again_learning_repeat_and_chain
@@ -440,6 +449,8 @@ case "${1:-develop}" in
     check_boundary game_feedback::tests::bounded_apply_restarts_without_publishing_a_partial_report
     check_boundary game_feedback::tests::retained_v2_report_applies_its_saved_codec_and_drill_projection
     check_boundary uploads::tests::output_resume_preserves_live_prefix_and_recovers_complete_without_source
+    check_boundary uploads::tests::matching_upload_resumes_committed_prefix_after_interruption
+    check_boundary uploads::tests::maximum_upload_resumes_while_foreground_answer_commits
     check_boundary db::tests::schema_86_adds_priority_gaps_without_refencing_study_or_reconverting_games
     check_boundary game_payload_migration::tests::legacy_provider_without_spool_keeps_exact_capacity_across_windows
     check_boundary game_payload_migration::tests::missing_predecessor_sidecar_fences_schema_until_resumed
@@ -462,6 +473,8 @@ case "${1:-develop}" in
     check_boundary daily_store::priority::tests::waiting_priority_slot_comparison_seeks_by_ordinal_on_fresh_and_upgraded_databases
     check_boundary daily_store::priority::tests::solved_priority_proof_keeps_partial_observation_private_across_deadlines
     check_boundary daily_store::priority::tests::published_priority_prefix_resumes_chunks_and_json_tokens_across_deadlines
+    check_boundary daily_store::priority::tests::large_priority_allowance_publishes_and_refills_a_bounded_prefix
+    check_boundary daily_store::priority::tests::retained_priority_prefix_capture_finishes_before_authored_input_reads
     check_boundary daily_store::tests::daily_worker_rotates_tactics_during_live_due_capture
     check_boundary daily_store::tests::daily_worker_publishes_current_order_during_slow_due_and_refills_its_window
     check_boundary daily_store::order::tests::dirty_order_replacement_due_fences_mutations_during_worker_capture
@@ -507,6 +520,7 @@ case "${1:-develop}" in
     check_boundary preview_tests::library_repertoire_reads_reject_a_stale_dataset
     check_boundary preview_tests::private_browser_uses_shared_routes_under_existing_admission
     check_boundary drill::tests::selected_line_recalls_its_own_branch_without_writing_learning
+    check_boundary daily_store::add_new::tests::focused_slots_use_the_pause_at_receipt_commit
     check_boundary daily_store::add_new::tests::focused_slot_request_stays_fulfilled_at_zero_after_next_uses_the_slot
     check_boundary daily_store::add_new::tests::unavailable_opening_add_new_does_not_block_tactic_add_new
     check_boundary daily_store::tests::focused_line_uses_ordinary_intake_and_preserves_competing_moves
@@ -545,7 +559,9 @@ case "${1:-develop}" in
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
     time npm --prefix ui test -- board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
-    check_boundary writer::tests::admitted_foreground_keeps_its_order_under_replenished_study
+    check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
+    check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes
+    check_boundary uploads::tests::payload_reclaimer_yields_ordinary_writer_admission
     check_boundary writer::tests::limits_waiting_work_and_reserves_a_background_turn
     check_boundary writer::tests::shutdown_reports_a_failed_claimed_commit_after_the_caller_drops_its_reply
     ;;

@@ -222,6 +222,8 @@ struct Waiting {
     foreground: VecDeque<Proposal>,
     background: VecDeque<Proposal>,
     foreground_turns: usize,
+    study_turns: usize,
+    last_general_was_background: bool,
     closed: bool,
     optional: Option<Proposal>,
 }
@@ -307,6 +309,16 @@ impl Writer {
     }
 
     #[cfg(test)]
+    pub(crate) fn queued_study(&self) -> usize {
+        self.0.mailbox.0.lock().unwrap().study.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queued_optional(&self) -> bool {
+        self.0.mailbox.0.lock().unwrap().optional.is_some()
+    }
+
+    #[cfg(test)]
     pub fn start(db: Connection, ownership: Option<File>) -> Result<Self> {
         let (_stop, shutdown) = watch::channel(false);
         Ok(Self::start_joinable(db, ownership, shutdown)?.0)
@@ -345,10 +357,28 @@ impl Writer {
                                     && state.optional.is_none()
                             })
                             .unwrap();
-                        let foreground = !state.study.is_empty() || !state.foreground.is_empty();
+                        let foreground = !state.foreground.is_empty();
                         let background = !state.required.is_empty() || !state.background.is_empty();
-                        if background && (!foreground || state.foreground_turns >= FOREGROUND_TURNS) {
+                        let study_ready = !state.study.is_empty();
+                        let study_yields = study_ready
+                            && state.study_turns == FOREGROUND_TURNS
+                            && (foreground || background);
+                        // Alternate the shared turns under sustained Study. Required
+                        // and ordinary background proposals retain their common FIFO.
+                        let prefer_background = if study_yields {
+                            !state.last_general_was_background
+                        } else {
+                            state.foreground_turns >= FOREGROUND_TURNS
+                        };
+                        if study_ready && !study_yields {
+                            state.study_turns = (state.study_turns + 1).min(FOREGROUND_TURNS);
+                            state.foreground_turns =
+                                (state.foreground_turns + 1).min(FOREGROUND_TURNS);
+                            state.study.pop_front().unwrap()
+                        } else if background && (!foreground || prefer_background) {
+                            state.study_turns = 0;
                             state.foreground_turns = 0;
+                            state.last_general_was_background = true;
                             // Keep one slot for required preparation, while preserving FIFO
                             // among already admitted background operations.
                             let required_first = match (state.required.front(), state.background.front()) {
@@ -362,21 +392,13 @@ impl Writer {
                                 state.background.pop_front().unwrap()
                             }
                         } else if foreground {
+                            state.study_turns = 0;
+                            state.last_general_was_background = false;
                             state.foreground_turns =
                                 (state.foreground_turns + 1).min(FOREGROUND_TURNS);
-                            // Study has reserved admission. Dispatch the oldest
-                            // foreground proposal once both lanes are admitted.
-                            let study_first = match (state.study.front(), state.foreground.front()) {
-                                (Some(study), Some(general)) => study.enqueued < general.enqueued,
-                                (Some(_), None) => true,
-                                _ => false,
-                            };
-                            if study_first {
-                                state.study.pop_front().unwrap()
-                            } else {
-                                state.foreground.pop_front().unwrap()
-                            }
+                            state.foreground.pop_front().unwrap()
                         } else if let Some(forecast) = state.optional.take() {
+                            state.study_turns = 0;
                             forecast
                         } else {
                             break;
@@ -1061,7 +1083,7 @@ mod tests {
     }
 
     #[test]
-    fn admitted_foreground_keeps_its_order_under_replenished_study() -> Result<()> {
+    fn study_claims_first_and_general_lanes_resume_in_order() -> Result<()> {
         let writer = Writer::start(Connection::open_in_memory()?, None)?;
         let (opened, entered) = std::sync::mpsc::channel();
         let (release, gate) = std::sync::mpsc::channel();
@@ -1080,33 +1102,51 @@ mod tests {
             }
         }
 
+        fn enqueue_study(writer: &Writer, tags: &'static [&'static str]) -> Result<Admission<()>> {
+            let refill = writer.clone();
+            writer.submit_in(Lane::Study, Instant::now() + WAIT_LIMIT, None, move |db| {
+                let (tag, remaining) = tags.split_first().unwrap();
+                record(tag)(db)?;
+                if !remaining.is_empty() {
+                    enqueue_study(&refill, remaining)?;
+                }
+                Ok(())
+            })
+        }
+
         let earlier = writer.submit(false, record("earlier foreground"))?;
-        let refill = writer.clone();
-        let study_first = writer.submit_in(Lane::Study, Instant::now() + WAIT_LIMIT, None, move |db| {
-            record("first Study")(db)?;
-            refill.submit_in(Lane::Study, Instant::now() + WAIT_LIMIT, None, record("refilled Study"))
-        })?;
+        let study_first = enqueue_study(&writer, &[
+            "study 1", "study 3", "study 4", "study 5", "study 6", "study 7", "study 8",
+            "study 9", "study 10", "study 11", "study 12", "study 13", "study 14",
+            "study 15", "study 16", "study 17",
+        ])?;
         let study_second = writer.submit_in(
-            Lane::Study, Instant::now() + WAIT_LIMIT, None, record("second Study"),
+            Lane::Study, Instant::now() + WAIT_LIMIT, None, record("study 2"),
         )?;
         let later = writer.submit(false, record("later foreground"))?;
         let background = writer.submit(true, record("background"))?;
+        let required = writer.submit_in(Lane::Required, Instant::now() + WAIT_LIMIT, None, record("required preparation"))?;
 
         release.send(())?;
         in_flight.reply.blocking_recv()??;
         earlier.reply.blocking_recv()??;
-        let supplemented = study_first.reply.blocking_recv()??;
+        study_first.reply.blocking_recv()??;
         study_second.reply.blocking_recv()??;
         later.reply.blocking_recv()??;
         background.reply.blocking_recv()??;
-        supplemented.reply.blocking_recv()??;
-        let observed = writer.submit(false, |db| {
+        required.reply.blocking_recv()??;
+        let observed = writer.submit_in(Lane::Study, Instant::now() + WAIT_LIMIT, None, |db| {
             Ok(db.query_row(
                 "SELECT group_concat(tag) FROM (SELECT tag FROM turns ORDER BY rowid)",
                 [], |row| row.get::<_, String>(0),
             )?)
         })?.reply.blocking_recv()??;
-        assert_eq!(observed, "earlier foreground,first Study,second Study,background,later foreground,refilled Study");
+        assert_eq!(observed, concat!(
+            "study 1,study 2,study 3,study 4,background,",
+            "study 5,study 6,study 7,study 8,earlier foreground,",
+            "study 9,study 10,study 11,study 12,required preparation,",
+            "study 13,study 14,study 15,study 16,later foreground,study 17",
+        ));
         Ok(())
     }
 

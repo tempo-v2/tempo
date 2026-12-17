@@ -483,8 +483,19 @@ test("mounted Study delivers the same opening commands and effects for every tit
             assert.equal(trace.next.length, 0);
             assert.equal(button("Leave line"), undefined);
             assert.match(document.querySelector("main").textContent, /Correct the move: c3/);
+            const feedback = "Your repertoire move is c3. Marked for review.";
+            const toast = () => document.querySelector(".ui-toast-message");
+            assert.equal(toast()?.textContent, feedback);
+            const shownToast = toast();
+            await openMenu();
+            assert.doesNotMatch(document.querySelector("dialog[open]").textContent, /Your repertoire move|Marked for review/);
+            assert.ok(button("Play shown move"));
+            await act(async () => document.querySelector('button[aria-label="Close actions"]').click());
+            assert.equal(toast(), shownToast, "opening and closing the menu does not replay the toast");
             if (miss === "reveal") await clickAction("Play shown move");
             else await move("c2c3");
+            await until(() => !button("Play shown move"), "the displayed correction settles");
+            assert.equal(toast(), null, "the correction toast clears when its board changes");
           } else {
             if (nudge) {
               await move("d2d4");
@@ -815,7 +826,7 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   const uiDir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
     stdin: {
-      contents: 'export { OpeningLineBoard, decodeOpeningLine } from "./src/opening_line.jsx";',
+      contents: 'export { OpeningLineBoard, decodeOpeningLine } from "./src/opening_line.jsx"; export { Notifications, ToastOutlet } from "./src/notifications.jsx";',
       resolveDir: uiDir,
     },
     bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"],
@@ -868,14 +879,16 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
   try {
     const module = { exports: {} };
     new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
-    const { OpeningLineBoard, decodeOpeningLine } = module.exports;
+    const { OpeningLineBoard, decodeOpeningLine, Notifications, ToastOutlet } = module.exports;
+    const board = props => createElement(Notifications, null,
+      createElement(OpeningLineBoard, props), createElement(ToastOutlet, { surface: "page" }));
     for (const settled of [false, true]) {
       const root = createRoot(document.querySelector("main"));
       const view = structuredClone(retained);
       if (settled) view.opening.settled_feedback = true;
       const card = decodeOpeningLine(view, dataset);
       try {
-        await act(async () => root.render(createElement(OpeningLineBoard, {
+        await act(async () => root.render(board({
           card, send: command => commands.push(command), playbackDelayMs: 0,
           sounds: { cancel() {}, play() {}, activation() {} },
         })));
@@ -899,7 +912,7 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
     Object.assign(oldMiss.opening.feedback, { correct: false, shown: "e2e4", rating: "Again" });
     const resumed = createRoot(document.querySelector("main"));
     try {
-      await act(async () => resumed.render(createElement(OpeningLineBoard, {
+      await act(async () => resumed.render(board({
         card: decodeOpeningLine(oldMiss, dataset),
         send: command => commands.push(command),
         playbackDelayMs: 0,
@@ -911,7 +924,6 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
       await act(async () => resumed.unmount());
     }
 
-    const root = createRoot(document.querySelector("main"));
     const view = structuredClone(retained);
     view.fen = before;
     view.legal = new Chess(before).moves({ verbose: true }).map(move => move.lan);
@@ -921,12 +933,30 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
     });
     const card = decodeOpeningLine(view, dataset);
     const sounds = { cancel() {}, play() {}, activation() {} };
+    const alternate = structuredClone(view);
+    // A correct alternate on a non-target prefix has no assessment.
+    alternate.opening.assessment = null;
+    Object.assign(alternate.opening.feedback, { correct: true, rating: null });
+    const alternateRoot = createRoot(document.querySelector("main"));
+    try {
+      await act(async () => alternateRoot.render(board({
+        card: decodeOpeningLine(alternate, dataset), playbackDelayMs: 0, sounds,
+        send: () => assert.fail("a guided return waits for the learner"),
+      })));
+      assert.equal(document.querySelector(".ui-toast-message")?.textContent,
+        "Your repertoire move is e4.", "an accepted alternate does not mark the move for review");
+    } finally {
+      await act(async () => alternateRoot.unmount());
+    }
+
+    const root = createRoot(document.querySelector("main"));
     const handoff = [];
-    const render = (blocked, actionsOpen = true) => act(async () => root.render(createElement(OpeningLineBoard, {
+    const render = (blocked, actionsOpen = true) => act(async () => root.render(board({
       card, blocked, send: action => handoff.push(action), playbackDelayMs: 0, sounds, actionsOpen,
     })));
     try {
       await render(false);
+      assert.equal(document.querySelector(".ui-toast-message"), null, "the modal holds the page toast");
       await act(() => new Promise(resolve => requestAnimationFrame(resolve)));
       assert.equal(document.querySelectorAll(".cg-shapes line").length, 2,
         "both the repertoire move and the game departure appear on the board");
@@ -935,6 +965,7 @@ test("opening feedback only shows glyphs and game cues for a current settled dec
       await render(false);
       assert.equal(signals.length, 2, "the current result starts one of each optional read");
       await render(false, false);
+      assert.equal(document.querySelector(".ui-toast-message")?.textContent, "Your repertoire move is e4. Marked for review.");
       assert.deepEqual(handoff, [], "feedback never plays the correction for the learner");
       assert.match(document.querySelector("main").textContent, /Correct the move: e4/);
       await render(true);

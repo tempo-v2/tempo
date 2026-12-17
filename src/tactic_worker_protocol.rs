@@ -263,6 +263,7 @@ pub enum EngineMode {
     TopFive,
     ScoredRoots,
     LineReviewRoots,
+    MoveAnalysisRoots,
     CompareReplies {
         moves: [String; 2],
     },
@@ -285,6 +286,8 @@ impl EngineMode {
 }
 
 pub const LINE_REVIEW_DEPTH: u8 = 8;
+pub const MOVE_ANALYSIS_DEPTH: u8 = 20;
+pub const MOVE_ANALYSIS_SECONDS: u64 = 90;
 pub const REPLY_COMPARISON_DEPTH: u8 = 8;
 pub const REPLY_COMPARISON_PLIES: usize = 5;
 pub const THREAT_DEPTH: u8 = 10;

@@ -120,11 +120,26 @@ pub(super) async fn gap_save_progress(
     app.call(command).await
 }
 
+static BROWSE_ENGINE_RECEIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 pub(super) async fn browse_engine_moves(
     State(app): State<application::BrowseEngineMoves>,
-    Json(request): Json<crate::opening_engine::BrowseRequest>,
+    request: Request,
 ) -> ViewResult {
-    app.call(request).await
+    use crate::tactic_worker_protocol::EngineReply;
+    use tokio::time::{Duration, Instant, timeout_at};
+
+    let received_at = Instant::now();
+    let Ok(permit) = BROWSE_ENGINE_RECEIVE.try_acquire() else {
+        return Ok(Json(EngineReply::Busy).into_response());
+    };
+    let input = timeout_at(received_at + Duration::from_secs(1), Json::from_request(request, &())).await;
+    drop(permit);
+    match input {
+        Ok(Ok(Json(input))) => app.call(input, received_at).await,
+        Ok(Err(rejection)) => Ok(rejection.into_response()),
+        Err(_) => Ok(Json(EngineReply::Unavailable).into_response()),
+    }
 }
 
 static THREAT_RECEIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);

@@ -70,6 +70,59 @@ mod tests {
     };
 
     #[tokio::test]
+    async fn study_next_issues_before_older_unrelated_writes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::Database::init(&directory.path().join("study.sqlite3"))?;
+        let dataset = crate::db::dataset(&db)?;
+        let now = chrono::Utc::now().timestamp();
+        let fen = crate::chess::fen(&crate::chess::position("")?);
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers)
+             VALUES('review','tactic','Review','white',?1,'review','[\"e2e4\"]')",
+            [&fen],
+        )?;
+        db.execute("INSERT INTO learning VALUES('review',1,1,?1,?1)", [now - 86_400])?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, now)?;
+
+        let writer = Writer::start(db, None)?;
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (release, in_flight) = std::sync::mpsc::channel();
+        let active = writer.submit(false, move |_| {
+            let _ = started.send(());
+            in_flight.recv_timeout(Duration::from_secs(2))?;
+            Ok(())
+        })?;
+        entered.await?;
+
+        let observe_lease = |db: &mut Connection| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM queue_issued WHERE card_id='review')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?)
+        };
+        let foreground = writer.submit(false, observe_lease)?;
+        let background = writer.submit(true, observe_lease)?;
+        let next = study::next(writer.clone());
+        let delivery = tokio::spawn(async move {
+            next.execute((crate::study::Next { after: None, dataset: Some(dataset) }, None)).await
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while writer.queued_study() == 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await?;
+        assert!(!delivery.is_finished());
+        release.send(())?;
+        active.wait().await?;
+        assert!(delivery.await??.is_some());
+        assert!(foreground.wait().await?, "an older general write ran before Study Next");
+        assert!(background.wait().await?, "an older background write ran before Study Next");
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn claimed_tactic_save_delivers_its_receipt_after_the_admission_deadline() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("authoring.sqlite3");

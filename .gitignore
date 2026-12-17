@@ -2,6 +2,7 @@
 /ui/node_modules
 /ui/dist/
 /.local/
+/.tmp/
 /tools/node_modules
 /tools/python/.venv/
 __pycache__/

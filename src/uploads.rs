@@ -4,7 +4,7 @@ use crate::{
     writer::Writer,
 };
 use anyhow::{Result, ensure};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 use std::{
     collections::HashMap,
     path::Path,
@@ -16,15 +16,21 @@ pub(crate) use crate::game_payload_store::{MAX_PGN, Unavailable};
 
 const MANUAL_RETRY_MILLIS: i64 = 30_000;
 
+#[cfg(test)]
 pub(crate) fn reclaim_payload(db: &mut Connection, live: &[String], now: i64) -> Result<bool> {
     let tx = db.transaction()?;
-    let Reclaim::Progress { removed_output } = game_payload_store::reclaim(&tx, live, now)? else {
+    let progressed = reclaim_payload_in(&tx, live, now)?;
+    tx.commit()?;
+    Ok(progressed)
+}
+
+fn reclaim_payload_in(tx: &Transaction<'_>, live: &[String], now: i64) -> Result<bool> {
+    let Reclaim::Progress { removed_output } = game_payload_store::reclaim(tx, live, now)? else {
         return Ok(false);
     };
     if let Some(job) = removed_output {
-        job_store::finish_reclaimed_output(&tx, job)?;
+        job_store::finish_reclaimed_output(tx, job)?;
     }
-    tx.commit()?;
     Ok(true)
 }
 
@@ -172,10 +178,9 @@ impl Staging {
                 while !*shutdown.borrow() {
                     let active = leases.clone();
                     let started = Instant::now();
-                    let result = writer.recovery_until(
-                        Instant::now() + Duration::from_millis(250),
-                        &shutdown,
-                        move |db| {
+                    let result = writer.archive_write(
+                        started + Duration::from_millis(250),
+                        move |tx| {
                             let live: Vec<_> = active
                                 .try_lock()
                                 .map_err(|_| Unavailable)?
@@ -183,8 +188,8 @@ impl Staging {
                                 .filter(|(_, lease)| lease.strong_count() > 0)
                                 .map(|(id, _)| id.clone())
                                 .collect();
-                            reclaim_payload(
-                                db,
+                            reclaim_payload_in(
+                                tx,
                                 &live,
                                 chrono::Utc::now().timestamp_millis(),
                             )
@@ -473,7 +478,55 @@ impl Staging {
 mod tests {
     use super::*;
     use crate::{db::Database, job_store::UploadIdentity};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn payload_reclaimer_yields_ordinary_writer_admission() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("reclaim-lane.sqlite3");
+        let mut db = Database::init(&db_path)?;
+        game_payload_store::reserve(&db, "expired", Kind::Pgn, 1, 0)?;
+        game_payload_store::append(&mut db, "expired", 0, b"a")?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let (writer, writer_thread) = Writer::start_joinable(db, None, shutdown.clone())?;
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let active = writer.submit(false, move |_| {
+            let _ = started.send(());
+            held.recv_timeout(Duration::from_secs(2))?;
+            Ok(())
+        })?;
+        entered.await?;
+        let (staging, reclaimer) = Staging::start_joinable(&db_path, writer.clone(), shutdown)?;
+        let used_optional = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if writer.queued_background() != 0 {
+                    break false;
+                }
+                if writer.queued_optional() {
+                    break true;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await;
+        release.send(())?;
+        active.wait().await?;
+        let reclaimed = tokio::time::timeout(Duration::from_secs(2), staging.reclaim_progress()).await;
+        stop.send_replace(true);
+        tokio::task::spawn_blocking(move || reclaimer.join().expect("reclaimer panicked")).await??;
+        writer.close();
+        tokio::task::spawn_blocking(move || writer_thread.join().expect("writer panicked")).await??;
+        assert!(used_optional?, "Games cleanup took ordinary writer admission");
+        reclaimed?;
+        let db = Database::read(&db_path)?;
+        let still_present = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM game_payload WHERE id='expired')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        assert!(!still_present);
+        Ok(())
+    }
 
     #[test]
     fn failed_unsealed_detector_releases_capacity_and_retries_through_admission() -> Result<()> {
@@ -659,12 +712,40 @@ mod tests {
         Ok(())
     }
 
+    // The cancellation callback may be polled at several validation and staging
+    // boundaries. The fixtures interrupt only after a real chunk transaction.
+    fn mark_upload_chunk_write(db: &Connection) -> Arc<AtomicBool> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let chunk = Arc::new(AtomicBool::new(false));
+        let write_marker = chunk.clone();
+        db.authorizer(Some(move |context: AuthContext<'_>| {
+            if matches!(
+                context.action,
+                AuthAction::Update { table_name: "game_payload", column_name: "written" }
+            ) {
+                write_marker.store(true, Ordering::Relaxed);
+            }
+            Authorization::Allow
+        }));
+        chunk
+    }
+
     #[test]
     fn matching_upload_resumes_committed_prefix_after_interruption() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("resume.sqlite3");
         let db = Database::init(&database)?;
         let dataset = crate::db::dataset(&db)?;
+        let chunk = mark_upload_chunk_write(&db);
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let committed = interrupted.clone();
+        db.commit_hook(Some(move || {
+            if chunk.swap(false, Ordering::Relaxed) {
+                committed.store(true, Ordering::Relaxed);
+            }
+            false
+        }));
         let writer = Writer::start(db, None)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -676,12 +757,11 @@ mod tests {
             UploadIdentity::new(dataset.clone(), request.clone(), "Learner", &pgn, &|| false)?;
         let key = identity.provisional_key();
         let staging = Staging::start(&database)?.manual_capability(writer.clone());
-        let checks = AtomicUsize::new(0);
         let failure = staging.execute(
             key.clone(),
             &pgn,
             Instant::now() + Duration::from_secs(3),
-            Arc::new(move || checks.fetch_add(1, Ordering::Relaxed) >= 4),
+            Arc::new(move || interrupted.load(Ordering::Relaxed)),
         );
         assert!(failure.err().is_some_and(|error| error.is::<Unavailable>()));
         let db = Database::read(&database)?;
@@ -720,7 +800,6 @@ mod tests {
             catalog, chess, daily_store, queue_store, review,
             study::{AnswerAction, AnswerIntentV1, Next},
         };
-        use std::sync::atomic::AtomicBool;
 
         let directory = tempfile::tempdir()?;
         let database = directory.path().join("maximum.sqlite3");
@@ -755,10 +834,12 @@ mod tests {
             row.get::<_, i64>(0)
         })?;
 
-        let observe_chunk = Arc::new(AtomicBool::new(false));
+        let chunks_written = Arc::new(AtomicUsize::new(0));
+        let committed_chunks = chunks_written.clone();
+        let half_chunks = MAX_PGN / 2 / CHUNK;
         let measure_answer = Arc::new(AtomicBool::new(false));
         let answer_marker = measure_answer.clone();
-        let chunk_marker = observe_chunk.clone();
+        let chunk_marker = mark_upload_chunk_write(&db);
         let (in_commit, entered) = tokio::sync::oneshot::channel();
         let (continue_commit, continue_chunk) = std::sync::mpsc::channel();
         let (answer_commit, answer_in_commit) = tokio::sync::oneshot::channel();
@@ -768,11 +849,12 @@ mod tests {
                 if let Some(entered) = answer_started.take() {
                     let _ = entered.send(Instant::now());
                 }
-            } else if chunk_marker.swap(false, Ordering::Relaxed)
-                && let Some(entered) = chunk_started.take()
-            {
-                let _ = entered.send(());
-                return continue_chunk.recv_timeout(Duration::from_secs(3)).is_err();
+            } else if chunk_marker.swap(false, Ordering::Relaxed) {
+                let previous = committed_chunks.fetch_add(1, Ordering::Relaxed);
+                if previous == half_chunks && let Some(entered) = chunk_started.take() {
+                    let _ = entered.send(());
+                    return continue_chunk.recv_timeout(Duration::from_secs(3)).is_err();
+                }
             }
             false
         }));
@@ -787,7 +869,6 @@ mod tests {
         )?;
         let key = identity.provisional_key();
         let start = Instant::now();
-        let checks = AtomicUsize::new(0);
         let stopped = tokio::task::spawn_blocking({
             let staging = Staging::start(&database)?.manual_capability(writer.clone());
             let pgn = pgn.clone();
@@ -797,7 +878,7 @@ mod tests {
                     key,
                     &pgn,
                     start + Duration::from_secs(10),
-                    Arc::new(move || checks.fetch_add(1, Ordering::Relaxed) >= 258),
+                    Arc::new(move || chunks_written.load(Ordering::Relaxed) >= half_chunks),
                 )
             }
         })
@@ -816,19 +897,12 @@ mod tests {
         let resumed = tokio::task::spawn_blocking({
             let staging = Staging::start(&database)?.manual_capability(writer.clone());
             let key = key.clone();
-            let checks = AtomicUsize::new(0);
             move || {
                 staging.execute(
                     key,
                     &pgn,
                     started_stage + Duration::from_secs(10),
-                    Arc::new(move || {
-                        // Arm the physical writer hook on the first resumed chunk.
-                        if checks.fetch_add(1, Ordering::Relaxed) == 3 {
-                            observe_chunk.store(true, Ordering::Relaxed);
-                        }
-                        false
-                    }),
+                    Arc::new(|| false),
                 )
             }
         });

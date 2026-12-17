@@ -5,7 +5,7 @@ use super::{
 };
 use crate::daily_openings::OpeningProjectionExpired;
 use crate::opening_priority::{
-    self as goals, Basis, Goal, Graph, PrefixScan, Proof, Resolution, Resolver, RootScan, Update,
+    self as goals, Basis, Goal, Graph, PrefixCount, Proof, Resolution, Resolver, RootScan, Update,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior::Immediate};
@@ -20,6 +20,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Count the serialized array and the decoded proof together. Reserving half
+// the capture budget covers spare vector capacity and per-entry scratch space
+// while the worker retains a window (one goal's witness is separately bounded).
+const PREFIX_WINDOW_BYTES: usize = CAPTURE_BYTES / 2;
+
+#[cfg(test)]
+thread_local! {
+    static PREFIX_WINDOW_FIXTURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// Disposable state under one coherent generation fence. The persisted prefix
 /// lets optional rank publication reuse the selected dependencies.
 pub(super) struct Pass {
@@ -32,10 +42,11 @@ pub(super) struct Pass {
     root_scan: RootScan,
     observation: Option<Observation>,
     prefix: Rc<Vec<Proof>>,
+    prefix_bytes: usize,
+    prefix_full: bool,
     allocated: HashSet<String>,
     done: bool,
     published: Option<usize>,
-    prefix_scan: Option<PrefixScan>,
     published_through: i64,
     pending_updates: Vec<Update>,
     fresh_order: bool,
@@ -67,9 +78,10 @@ impl Pass {
             root_scan: RootScan::default(),
             observation: None,
             prefix: Rc::default(),
+            prefix_bytes: 2,
+            prefix_full: false,
             done: false,
             published,
-            prefix_scan: None,
             published_through,
             pending_updates: Vec::new(),
             fresh_order,
@@ -172,6 +184,7 @@ impl Pass {
             if observation.remaining != observation.entries.len() + 1 {
                 observation.hash.update(b",");
             }
+            let bytes_before = observation.hash.count();
             serde_json::to_writer(&mut observation.hash, &entry)?;
             if let Some(cards) = observation.completion_cards.as_mut() {
                 if cards.len() > 1 {
@@ -180,7 +193,7 @@ impl Pass {
                 serde_json::to_writer(&mut *cards, &entry.card)?;
                 ensure!(cards.len() < 512 * 1024, "Opening priority witness exceeds its byte budget");
             }
-            if self.prefix.len() + observation.selected.len() < self.input.limit
+            if !self.prefix_full && self.prefix.len() + observation.selected.len() < self.input.limit
                 && !self.allocated.contains(&entry.card)
                 && !observation.allocated.contains(&entry.card)
                 && self.input.priority_available.contains_key(&entry.card)
@@ -188,8 +201,21 @@ impl Pass {
                     self.allocated.contains(parent) || observation.allocated.contains(parent)
                 })
             {
-                observation.allocated.insert(entry.card.clone());
-                observation.selected.push(entry);
+                let encoded_bytes = usize::try_from(observation.hash.count() - bytes_before)?;
+                let bytes = self.prefix_bytes + encoded_bytes + entry.decoded_bytes() + 1;
+                let budget = PREFIX_WINDOW_BYTES;
+                #[cfg(test)]
+                let budget = PREFIX_WINDOW_FIXTURE.with(|limit| limit.get().unwrap_or(budget));
+                if bytes <= budget {
+                    self.prefix_bytes = bytes;
+                    observation.allocated.insert(entry.card.clone());
+                    observation.selected.push(entry);
+                } else {
+                    // Keep the overlay in goal order. This pass can still
+                    // update the durable goal witnesses. Accepted work changes
+                    // the basis and leaves less of the proof to prepare.
+                    self.prefix_full = true;
+                }
             }
         }
         let mut observation = self.observation.take().unwrap();
@@ -480,12 +506,13 @@ impl Publication {
             if checkpoint().await {
                 return Ok(false);
             }
+            let encoded = serde_json::to_vec(&proof[self.proof_index])?;
+            ensure!(self.payload.len() + encoded.len() + 1 < super::CAPTURE_BYTES,
+                "Opening priority prefix exceeds its byte budget");
             if self.proof_index != 0 {
                 self.payload.push(b',');
             }
-            serde_json::to_writer(&mut self.payload, &proof[self.proof_index])?;
-            ensure!(self.payload.len() < super::CAPTURE_BYTES,
-                "Opening priority prefix exceeds its byte budget");
+            self.payload.extend(encoded);
             self.proof_index += 1;
         }
         if !self.encoded {
@@ -493,7 +520,7 @@ impl Publication {
             self.encoded = true;
         }
         let use_slots = !self.comparison.unchanged.unwrap()
-            && (day.opening_limit > usize::from(crate::queue::MAX_DAILY_NEW)
+            && (day.opening_limit > super::INLINE_NEW_SLOTS
                 || day.opening_head != 0);
         let chunk_bytes = 32 * 1024;
         #[cfg(test)]
@@ -716,6 +743,8 @@ pub(super) struct InitialInput {
     prior_rank: Option<String>,
     schedule_floor: i64,
     through: i64,
+    prefix_scan: Option<PrefixCount>,
+    published: Option<usize>,
     authored: Option<PrerequisiteCapture>,
     scope: Option<focus::Scope>,
     focus_cards: Option<focus::CardsCapture>,
@@ -752,6 +781,8 @@ impl InitialInput {
             prior_rank,
             schedule_floor: clock.sequence,
             through,
+            prefix_scan: priority.then(PrefixCount::default),
+            published: None,
             authored,
             scope,
             focus_cards,
@@ -771,6 +802,16 @@ impl InitialInput {
         day: &Day,
         stopped: &impl AsyncFn() -> bool,
     ) -> Result<Option<Openings>> {
+        // Only the size of the previous prefix survives this phase. Do not
+        // hold its captured payload alongside the authored input capture.
+        if let Some(scan) = self.prefix_scan.as_mut() {
+            let basis = self.basis.as_ref().expect("priority prefix capture basis");
+            let Some(published) = scan.resume(db, basis, stopped).await? else {
+                return Ok(None);
+            };
+            self.published = published;
+            self.prefix_scan = None;
+        }
         if let Some(input) = self.rows.as_mut() {
             if let Some(scan) = self.focus_cards.as_mut() {
                 let scope = self.scope.as_ref().unwrap();
@@ -1094,10 +1135,9 @@ pub(super) async fn turn(
                 return Err(error);
             }
         };
-        let mut pass = Pass::new(
-            basis.clone(), rows, day.fresh, input.schedule_floor, None, input.through,
+        let pass = Pass::new(
+            basis.clone(), rows, day.fresh, input.schedule_floor, input.published, input.through,
         );
-        pass.prefix_scan = Some(PrefixScan::default());
         *active = Some(Work::Preparing(Box::new(pass)));
     }
     let Some(Work::Preparing(pass)) = active.as_mut() else {
@@ -1105,13 +1145,6 @@ pub(super) async fn turn(
     };
     if pass.done {
         return Ok(false);
-    }
-    if let Some(scan) = pass.prefix_scan.as_mut() {
-        let Some(published) = scan.resume(&tx, &basis, &checkpoint).await? else {
-            return Ok(true);
-        };
-        pass.published = published.map(|entries| entries.len());
-        pass.prefix_scan = None;
     }
     if pass.publication.is_none() && pass.roots.is_empty() && pass.pending_updates.is_empty() {
         let Some(page) = pass.root_scan.resume(&tx, pass.cursor, &checkpoint).await? else {
@@ -1405,6 +1438,8 @@ pub(super) struct Extension {
     pub prefix: Vec<Proof>,
     pub through: i64,
     pub basis: Basis,
+    pub revision: Option<i64>,
+    pub retained_through: Option<i64>,
     pub updates: Vec<Update>,
 }
 
@@ -1421,16 +1456,43 @@ pub(super) async fn extended_draft(
         quantum.checkpoint().await;
         stopped()
     };
+    let basis = Basis::current(db)?.context("Missing opening priority basis")?;
+    let (published, through, revision) = if clock.priority != 0 {
+        let count = PrefixCount::default().resume(db, &basis, &checkpoint).await?
+            .context(OpeningProjectionExpired)?;
+        let through = goals::compatible_frontier(db, &basis)?;
+        (count, through, goals::published_revision(db, &basis)?)
+    } else {
+        (None, None, None)
+    };
+    if let (None, Some(frontier)) = (published, through) {
+        return Ok(Extension {
+            draft: Draft {
+                selected: Vec::new(),
+                kind: "opening",
+                version: clock.openings,
+                source: "standard",
+                priority: clock.priority,
+                staged: None,
+            },
+            prefix: Vec::new(),
+            through: frontier,
+            basis,
+            revision,
+            retained_through: through,
+            updates: Vec::new(),
+        });
+    }
     let input = capture_opening_rows(db, day, clock, &checkpoint).await?
         .compile_resumable(&checkpoint, &stopped).await?;
-    let basis = Basis::current(db)?.context("Missing opening priority basis")?;
     let mut pass = Pass::new(basis.clone(), input, day.fresh, clock.sequence, None, 0);
     let mut updates = Vec::new();
     let mut update_bytes = 0;
-    while clock.priority != 0 && pass.prefix.len() < pass.input.limit {
+    while clock.priority != 0 && !pass.prefix_full && pass.prefix.len() < pass.input.limit {
         ensure!(!stopped(), OpeningProjectionExpired);
         pass.roots = goals::roots_resumable(db, pass.cursor, &checkpoint).await?.into();
         if pass.roots.is_empty() {
+            pass.exhausted = true;
             break;
         }
         for update in pass.advance(&stopped, quantum, false).await? {
@@ -1455,15 +1517,24 @@ pub(super) async fn extended_draft(
         .input
         .saved_order_resumable(&checkpoint).await
         .context(OpeningProjectionExpired)?;
-    let draft = pass
+    let mut draft = pass
         .input
         .draft_resumable(clock.openings, &order, source, &pass.prefix, checkpoint).await
         .context(OpeningProjectionExpired)?;
+    let unvisited_frontier = through.is_some_and(|through| through > pass.cursor) && !pass.exhausted;
+    let shorter_proof = published.is_some_and(|count| pass.prefix.len() < count);
+    if shorter_proof || unvisited_frontier {
+        // An unfilled request cannot replace a compatible priority proof
+        // with ordinary candidates past a shorter captured frontier.
+        draft.selected.clear();
+    }
     Ok(Extension {
         draft,
         prefix: Rc::try_unwrap(pass.prefix).unwrap(),
-        through: pass.cursor,
+        through: pass.cursor.max(through.unwrap_or_default()),
         basis,
+        revision,
+        retained_through: through,
         updates,
     })
 }
@@ -1471,7 +1542,189 @@ pub(super) async fn extended_draft(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::opening_priority::PrefixScan;
     use std::cell::Cell;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn large_priority_allowance_publishes_and_refills_a_bounded_prefix() -> Result<()> {
+        use super::super::{Lane, add_new, commit_slot, order, refresh_parent, turn};
+        use crate::{Database, catalog, chess, db, queue_store, writer::Writer};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("large-priority.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = chrono::Utc::now().timestamp();
+        let day_key = super::super::day_at(now)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=2,tactic_limit=0", [])?;
+        for (name, moves) in [("Main line", &["e2e4", "e7e5", "g1f3"][..]), ("Later goal", &["d2d4"][..])] {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: name.into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::Route {
+                    fen: chess::fen(&chess::position("")?),
+                    moves: moves.iter().map(|movement| (*movement).to_owned()).collect(),
+                },
+            }, None)?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        super::super::prepare_test_day(&mut db, now)?;
+        let card = |movement: &str| db.query_row(
+            "SELECT id FROM cards WHERE answers=json_array(?1)",
+            [movement], |row| row.get::<_, String>(0),
+        );
+        let first = card("e2e4")?;
+        let next = card("g1f3")?;
+        let later = card("d2d4")?;
+        for target in [&next, &later] {
+            let epoch = crate::opening_catalog::reply_epoch(&db, target)?.context("Missing reply")?;
+            goals::join(&db, target, epoch)?;
+        }
+        let dataset = db::dataset(&db)?;
+        let writer = Writer::start(db, None)?;
+        let make_turn = |lane| tokio::task::block_in_place(|| PREFIX_WINDOW_FIXTURE.with(|limit| {
+            let previous = limit.replace(Some(300));
+            let result = turn(&path, &writer, now, lane, &mut None);
+            limit.set(previous);
+            result
+        }));
+        let check_prefix = |read: &Connection, expected: &str| -> Result<()> {
+            let basis = Basis::current(read)?.context("Missing basis")?;
+            let mut scan = PrefixScan::bounded(300);
+            let prefix = crate::daily_plan::complete_inline(scan.resume(read, &basis, &async || false))?
+                .flatten().context("Missing published prefix")?;
+            assert_eq!(prefix, vec![Proof { card: expected.into(), parents: vec![] }]);
+            assert_eq!(order::peek_test(read, now)?, Some((expected.into(), "opening".into())));
+            Ok(())
+        };
+
+        make_turn(Lane::Openings)?;
+        check_prefix(&Database::read(&path)?, &first)?;
+
+        let retained = vec![Proof { card: first.clone(), parents: vec![] },
+            Proof { card: next.clone(), parents: vec![first.clone()] }];
+        let encoded = serde_json::to_string(&retained)?;
+        let revision = writer.submit(false, move |db| {
+            let basis = Basis::current(db)?.context("Missing basis")?;
+            goals::publish_prefix(db, &basis, &encoded, 0, 2)?;
+            goals::published_revision(db, &basis)
+        })?.wait().await?;
+        for (index, request) in ["e0000000000000000000000000000000", "e1000000000000000000000000000000"]
+            .into_iter().enumerate()
+        {
+            if index == 1 {
+                let key = day_key.clone();
+                writer.submit(false, move |db| {
+                    db.execute("UPDATE daily_day SET commitments=commitments+1 WHERE day=?1", [&key])?;
+                    Ok(())
+                })?.wait().await?;
+            }
+            let read = Database::read(&path)?;
+            let before = super::super::day(&read, &day_key)?.context("Missing day")?;
+            drop(read);
+            let command = || serde_json::from_value(json!({
+                "dataset":dataset, "day":day_key, "request":request, "kind":"opening", "quantity":1
+            }));
+            let original = command()?;
+            writer.submit(false, move |db| add_new::submit(db, original, now))?.wait().await?;
+            if index == 0 {
+                make_turn(Lane::AddNew)?;
+            } else {
+                use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+                let read = Database::read(&path)?;
+                read.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                    AuthAction::Read { table_name: "opening_catalog_head" | "opening_priority", .. } =>
+                        Authorization::Deny,
+                    _ => Authorization::Allow,
+                }));
+                let (_running, stop) = tokio::sync::watch::channel(false);
+                let preparation = Preparation::Required(&writer, &stop);
+                assert!(add_new::turn(&read, preparation, now, add_new::Kind::Opening, &Quantum::default()).await?);
+            }
+            let replay = command()?;
+            assert!(matches!(writer.submit(false, move |db| add_new::submit(db, replay, now))?
+                .wait().await?, add_new::Reply::Added { added: 0 }));
+            let read = Database::read(&path)?;
+            let after = super::super::day(&read, &day_key)?.context("Missing day")?;
+            assert_eq!((after.opening_limit, after.opening_head), (before.opening_limit, before.opening_head));
+            let unchanged_revision: Option<i64> = read.query_row("SELECT revision FROM opening_priority_projection", [], |row| row.get(0)).optional()?;
+            assert_eq!(revision, unchanged_revision);
+        }
+        let encoded = serde_json::to_string(&retained[..1])?;
+        writer.submit(false, move |db| {
+            let basis = Basis::current(db)?.context("Missing basis")?;
+            goals::publish_prefix(db, &basis, &encoded, 0, 2)
+        })?.wait().await?;
+
+        let request = "f0000000000000000000000000000000";
+        let command = serde_json::from_value(json!({
+            "dataset":dataset, "day":day_key, "request":request, "kind":"opening", "quantity":1
+        }))?;
+        writer.submit(false, move |db| add_new::submit(db, command, now))?.wait().await?;
+        make_turn(Lane::AddNew)?;
+        let read = Database::read(&path)?;
+        assert!(matches!(add_new::status(&read, request, &dataset)?, add_new::Reply::Added { added: 1 }));
+        assert_eq!(super::super::day(&read, &day_key)?.unwrap().opening_limit, 3);
+        check_prefix(&read, &first)?;
+        drop(read);
+
+        writer.submit(false, move |db| {
+            let tx = db.transaction()?;
+            commit_slot(&tx, &first, now)?;
+            tx.execute("INSERT INTO learning VALUES(?1,1.0,1.0,?2,?3)", (&first, now, now + 86_400))?;
+            refresh_parent(&tx, &first, now)?;
+            tx.commit()?;
+            Ok(())
+        })?.wait().await?;
+        make_turn(Lane::Openings)?;
+        let read = Database::read(&path)?;
+        check_prefix(&read, &next)?;
+        assert_eq!(super::super::day(&read, &day_key)?.unwrap().opening_limit, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_priority_prefix_capture_finishes_before_authored_input_reads() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("priority-captures.sqlite3");
+        let mut db = crate::Database::init(&path)?;
+        let now = chrono::Utc::now().timestamp();
+        let day_key = super::super::day_at(now)?;
+        super::super::open_day(&mut db, &day_key, now)?;
+        let basis = Basis::current(&db)?.context("Missing basis")?;
+        let generation = stage_allocation(day_key.clone(), "opening")(&mut db)?;
+        let proof = [Proof { card: "goal".into(), parents: vec!["prior".into()] }];
+        for (ordinal, chunk) in serde_json::to_vec(&proof)?.chunks(1).enumerate() {
+            db.execute("INSERT INTO daily_new_prefix VALUES(?1,?2,?3)", (generation, ordinal, chunk))?;
+        }
+        goals::publish_prefix(&db, &basis, "[]", generation, 1)?;
+        drop(db);
+
+        let db = crate::Database::read(&path)?;
+        let day = super::super::day(&db, &day_key)?.context("Missing Study day")?;
+        let clock = super::super::clock(&db)?;
+        let mut input = InitialInput::new(&db, Some(basis), &day, &clock, None)?;
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "opening_catalog_head", .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let steps = Cell::new(0);
+        assert!(input.resume(&db, &day, &async || {
+            steps.set(steps.get() + 1);
+            steps.get() > 4
+        }).await?.is_none());
+        assert!(input.prefix_scan.is_some());
+        assert!(input.published.is_none());
+
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert!(input.resume(&db, &day, &async || false).await?.is_some());
+        assert!(input.prefix_scan.is_none());
+        assert_eq!(input.published, Some(1));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn waiting_priority_slot_comparison_seeks_by_ordinal_on_fresh_and_upgraded_databases() -> Result<()> {

@@ -36,7 +36,9 @@ const GAME_PUZZLE_STUDY_SCHEMA: i32 = 99;
 const OPENING_ROUTE_MISS_SCHEMA: i32 = 100;
 const STOCKFISH_CACHE_SCHEMA: i32 = 101;
 const STOCKFISH_SIDECAR_SCHEMA: i32 = 102;
-pub(crate) const SCHEMA: i32 = 103;
+const OPENING_RETRY_SPACING_SCHEMA: i32 = 103;
+pub(crate) const SCHEMA: i32 = 104;
+const DAILY_QUEUE_PREFERENCES: &str = include_str!("daily_queue_preferences.sql");
 const OPENING_RETRY_SPACING: &str = include_str!("opening_retry_spacing.sql");
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
     card TEXT PRIMARY KEY REFERENCES tactics(id)
@@ -263,6 +265,46 @@ impl Database {
              DROP TABLE study_completion_clock;
              DROP TABLE opening_route_miss;",
         )?;
+        Ok(())
+    }
+
+    /// Rewind Queue preferences on a disposable fixture before emulating an
+    /// earlier schema. Preserve its saved settings, revision, and frozen days.
+    #[cfg(test)]
+    pub(crate) fn remove_daily_queue_preferences_fixture(db: &Connection) -> Result<()> {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(
+            "DROP TRIGGER new_opening_settings_revision;
+             DROP TRIGGER study_order_pause;
+             ALTER TABLE new_opening_settings DROP COLUMN tactics_paused;",
+        )?;
+        // SQLite needs a default while adding a NOT NULL column to populated
+        // tables. Replace that initial value with each row's retained quota.
+        for (table, default) in [("new_opening_settings", 20), ("daily_day", 0)] {
+            for limit in ["opening_limit", "tactic_limit"] {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN predecessor_{limit} INTEGER NOT NULL DEFAULT {default}
+                         CHECK(predecessor_{limit} BETWEEN 0 AND 20);
+                     UPDATE {table} SET predecessor_{limit}={limit};
+                     ALTER TABLE {table} DROP COLUMN {limit};
+                     ALTER TABLE {table} RENAME COLUMN predecessor_{limit} TO {limit};",
+                ))?;
+            }
+        }
+        tx.execute_batch(
+            "CREATE TRIGGER new_opening_settings_revision
+             AFTER UPDATE OF paused, ordering, opening_limit, tactic_limit ON new_opening_settings
+             BEGIN
+                 UPDATE new_opening_settings SET revision=revision+1 WHERE singleton=NEW.singleton;
+             END;
+             CREATE TRIGGER study_order_pause AFTER UPDATE OF paused ON new_opening_settings
+             WHEN new.paused<>old.paused
+             BEGIN
+                 UPDATE study_order_state SET revision=revision+1
+                 WHERE singleton=1 AND (basis=revision OR captured_revision=revision);
+             END;",
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -747,10 +789,13 @@ impl Database {
             db.execute_batch(include_str!("game_puzzle_study.sql"))?;
         }
         if version >= OPENING_ROUTE_MISS_SCHEMA {
-            Self::install_opening_retry(&db, version >= SCHEMA)?;
+            Self::install_opening_retry(&db, version >= OPENING_RETRY_SPACING_SCHEMA)?;
         }
         if version == STOCKFISH_CACHE_SCHEMA {
             db.execute_batch(include_str!("stockfish_cache.sql"))?;
+        }
+        if version >= SCHEMA {
+            db.execute_batch(DAILY_QUEUE_PREFERENCES)?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -782,14 +827,17 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
-        if matches!(previous, OPENING_ROUTE_MISS_SCHEMA | STOCKFISH_CACHE_SCHEMA | STOCKFISH_SIDECAR_SCHEMA) {
+        if matches!(previous, OPENING_ROUTE_MISS_SCHEMA | STOCKFISH_CACHE_SCHEMA | STOCKFISH_SIDECAR_SCHEMA | OPENING_RETRY_SPACING_SCHEMA) {
             ensure!(Self::current_game_layout(&tx)?
                     && Self::has_legacy_stockfish_cache(&tx)? == (previous == STOCKFISH_CACHE_SCHEMA),
                     "earlier candidate layout is unsupported");
             if previous == STOCKFISH_CACHE_SCHEMA {
                 tx.execute_batch("DROP TABLE stockfish_cache;")?;
             }
-            tx.execute_batch(OPENING_RETRY_SPACING)?;
+            if previous < OPENING_RETRY_SPACING_SCHEMA {
+                tx.execute_batch(OPENING_RETRY_SPACING)?;
+            }
+            tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -828,6 +876,7 @@ impl Database {
         Self::install_opening_retry(&tx, true)?;
         crate::opening_line::migrate_current_first_ply(&tx)?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
+        tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         crate::game_tactic_reconcile::finish(&mut db)

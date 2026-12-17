@@ -36,32 +36,46 @@ test("mounted Masters results remain available before profile confirmation and w
   const root = createRoot(document.querySelector("main"));
   const paths = [];
   let rated;
+  let releaseMasters;
+  const masters = new Promise(resolve => { releaseMasters = resolve; });
+  const stall = signal => new Promise((_resolve, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  });
   t.mock.method(globalThis, "fetch", (path, request) => {
     paths.push(String(path).split("?")[0]);
     if (path === "/api/openings/explorer") {
       rated = request.signal;
-      return new Promise((_resolve, reject) => {
-        rated.addEventListener("abort", () => reject(rated.reason), { once: true });
-      });
+      return stall(rated);
     }
+    if (path === "/api/openings/engine-moves") {
+      assert.deepEqual(JSON.parse(request.body), { fen: new Chess().fen(), move_analysis: true });
+      return stall(request.signal);
+    }
+    if (path === "/api/openings/maia") return Promise.resolve(Response.json({ kind: "unavailable" }));
     if (path === "/api/openings/similar-moves") return Promise.resolve(Response.json({ status: "ranked", moves: [] }));
-    return Promise.resolve(Response.json({ moves: [{ uci: "e2e4", white: 9, draws: 5, black: 2 }] }));
+    return masters;
   });
 
   try {
     const game = new Chess();
     const props = {
-      enabled: { stockfish: false, similar: true, maia: false, lichess: true, masters: true },
       game, route: { fen: game.fen(), moves: [] }, book: { id: "opening", color: "white" }, next: [],
-      onMove: () => {}, setEnabled: () => {}, onSettings: () => {},
+      onMove: () => {}, onSettings: () => {},
     };
     await act(async () => root.render(createElement(Analysis, props)));
     await settleSources();
-    assert.deepEqual(paths, ["https://explorer.lichess.org/masters"], "unverified profile cannot request either scoped source");
+    assert.deepEqual(paths, ["/api/openings/engine-moves", "/api/openings/maia", "https://explorer.lichess.org/masters"], "unverified profile cannot request either scoped source");
+    const panel = document.querySelector(".opening-analysis");
+    assert.match(panel.textContent, /Checking Stockfish/);
+    assert.equal(panel.querySelector(".analysis-move-row"), null);
+    assert.equal(panel.querySelector("h2").nextElementSibling.textContent.trim(), "Stockfish | Maia | Distance");
+    assert.equal(panel.querySelectorAll(".analysis-legend").length, 1);
+    await act(async () => releaseMasters(Response.json({ moves: [{ uci: "e2e4", white: 9, draws: 5, black: 2 }] })));
     await act(async () => root.render(createElement(Analysis, { ...props, dataset: "A" })));
     await settleSources();
-    assert.deepEqual(paths, ["https://explorer.lichess.org/masters", "/api/openings/similar-moves", "/api/openings/explorer"]);
-    assert.match(document.body.textContent, /16 · 56\.3% \/ 31\.3% \/ 12\.5%/);
+    assert.deepEqual(paths.slice(-2), ["/api/openings/similar-moves", "/api/openings/explorer"]);
+    assert.match(document.body.textContent, /16 games/);
+    assert.match(document.body.textContent, /White \/ Draw \/ Black: 56\.3% \/ 31\.3% \/ 12\.5%/);
   } finally {
     await act(async () => root.unmount());
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
@@ -69,6 +83,69 @@ test("mounted Masters results remain available before profile confirmation and w
     delete globalThis.window;
   }
   assert.equal(rated.aborted, true);
+});
+
+test("mounted game shares reject contradictory position outcomes without hiding individual results", async t => {
+  const { OpeningAnalysis, useOpeningAnalysis } = await analysisModule();
+  function Analysis(props) {
+    const data = useOpeningAnalysis(props);
+    return createElement(OpeningAnalysis, { ...props, data, side: "white" });
+  }
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  const valid = { white: 40, draws: 20, black: 40 };
+  // Each move fits individually, and the grand total is large enough. But
+  // both moves combined exceed the reported White total.
+  const contradictory = { white: 29, draws: 50, black: 21 };
+  const moves = [
+    { uci: "e2e4", white: 20, draws: 3, black: 7 },
+    { uci: "d2d4", white: 10, draws: 2, black: 3 },
+  ];
+  let ratedAggregate, mastersAggregate;
+  let mastersAvailable = true;
+  const paths = [];
+  t.mock.method(globalThis, "fetch", async path => {
+    paths.push(String(path).split("?")[0]);
+    if (path === "/api/openings/explorer") return Response.json({ kind: "ready", ...ratedAggregate, moves });
+    if (String(path).startsWith("https://explorer.lichess.org/masters?")) {
+      return mastersAvailable ? Response.json({ ...mastersAggregate, moves }) : new Response(null, { status: 503 });
+    }
+    if (path === "/api/openings/engine-moves") return Response.json({ status: "unavailable" });
+    if (path === "/api/openings/maia") return Response.json({ kind: "unavailable" });
+    throw new Error("Unexpected request " + path);
+  });
+  try {
+    const scenarios = [
+      [[], contradictory, valid, ["30 games", "30 games (30.0%)"]],
+      [["a3", "a6"], valid, contradictory, ["30 games (30.0%)", "30 games"]],
+      [["h3", "h6"], {}, {}, ["30 games", "30 games"]],
+      [["b3", "b6"], valid, null, ["30 games (30.0%)"]],
+    ];
+    for (const [history, rated, masters, expected] of scenarios) {
+      ratedAggregate = rated;
+      mastersAggregate = masters;
+      mastersAvailable = masters !== null;
+      const game = new Chess();
+      for (const san of history) game.move(san);
+      await act(async () => root.render(createElement(Analysis, {
+        game, route: { fen: game.fen(), moves: [] }, dataset: "A", next: [],
+        onMove: () => {}, onSettings: () => {},
+      })));
+      await settleSources();
+      const row = document.querySelector('button[data-san="e4"]');
+      assert.ok(row);
+      assert.deepEqual([...row.querySelectorAll(".analysis-result-label")].map(label => label.textContent), expected);
+      assert.deepEqual([...row.querySelectorAll(".analysis-result-bar")].map(bar => bar.title),
+        Array(expected.length).fill("White / Draw / Black: 66.7% / 10.0% / 23.3%"));
+    }
+    assert.deepEqual(paths, Array(4).fill(["/api/openings/engine-moves", "/api/openings/maia", "/api/openings/explorer", "https://explorer.lichess.org/masters"]).flat());
+  } finally {
+    await act(async () => root.unmount());
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    delete globalThis.document;
+    delete globalThis.window;
+  }
 });
 
 test("mounted opening analysis retires only the scoped source that rejects the board dataset", async t => {
@@ -109,14 +186,15 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     const body = request.body && JSON.parse(request.body);
     if (String(path).startsWith("https://explorer.lichess.org/masters?")) {
       masters.push(path);
-      return Response.json({ moves: [{ uci: "d2d4", white: 9, draws: 5, black: 2 }] });
+      return Response.json({ white: 60, draws: 20, black: 20, moves: [{ uci: "d2d4", white: 9, draws: 5, black: 2 }] });
     }
     switch (path) {
       case "/api/context": return Response.json({ dataset: "A" });
       case "/api/openings/browse": return Response.json({ kind: "page", disclosure_basis: "constant", books: [] });
       case "/api/openings/engine-moves":
+        assert.deepEqual(body, { fen: body.fen, move_analysis: true });
         engine.push(body.fen);
-        return Response.json({ status: "evaluated", engine: "Stockfish", depth: 12, lines:
+        return Response.json({ status: "evaluated", engine: "Stockfish", depth: 20, lines:
           (body.fen.includes(" b ") ? [["e7e5", -40], ["c7c5", 20], ["e7e6", 20]] :
             [["e2e4", 40], ["d2d4", 20], ["g1f3", 20]]).map(([first_move, white]) =>
               ({ first_move, score: { kind: "centipawns", white } })) });
@@ -125,7 +203,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
         return Response.json({ kind: "ready", probabilities: { d2d4: 0.1, e2e4: 0.35, g1f3: 0.55 } });
       case "/api/openings/explorer":
         rated.push(body);
-        return Response.json(body.dataset === ratedDataset ? { kind: "ready", moves: [
+        return Response.json(body.dataset === ratedDataset ? { kind: "ready", white: 250, draws: 50, black: 100, moves: [
           ...(body.fen.includes(" b ") ? [] : [{ uci: "d2d4", white: 100, draws: 20, black: 80 }]),
           { uci: body.fen.includes(" b ") ? "e7e5" : "g1f3", white: 22, draws: 4, black: 6 },
         ] } : { kind: "dataset_changed" });
@@ -137,7 +215,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
       default: throw new Error("Unexpected request " + path);
     }
   });
-  const button = label => [...document.querySelectorAll("button")].find(button => button.textContent === label);
+  const button = label => [...document.querySelectorAll("button")].find(button => (button.textContent === label || button.dataset.san === label));
   const frame = () => act(() => new Promise(resolve => requestAnimationFrame(resolve)));
   async function click(label) {
     await act(async () => {
@@ -178,11 +256,32 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     assert.ok(savedBoards.every(saved => !Object.hasOwn(saved, "sources")), "legacy source fields are not retained");
     assertScoped(game);
     await frame();
+    const panel = document.querySelector(".opening-analysis");
+    assert.equal(panel.querySelector(".analysis-legend").textContent.trim(), "Stockfish | Maia | Distance");
+    assert.equal(panel.querySelector('input[type="checkbox"]'), null);
+    assert.doesNotMatch(panel.textContent, /Engine line|Depth 20/);
+    assert.equal(button("d4").querySelector(".analysis-metrics").textContent, "+0.20 (−0.20) | 10.0%");
+    assert.equal(button("Nf3").querySelector(".analysis-metrics").textContent, "+0.20 (−0.20) | 55.0% | 43");
+    assert.deepEqual([...button("d4").querySelectorAll(".analysis-result-label")].map(node => node.textContent),
+      ["200 games (50.0%)", "16 games (16.0%)"]);
+    assert.equal(button("e4").querySelector(".analysis-result"), null);
     const stockfish = arrows();
     assert.equal(stockfish.length, 3);
     assert.equal(stockfish[0].color, "#4f8a59");
     assert.ok(stockfish[0].width > stockfish[1].width);
     assert.equal(stockfish[1].width, stockfish[2].width, "equal scores have equal widths");
+    const hover = async (button, type) => {
+      await act(async () => button.dispatchEvent(new window.Event(type, { bubbles: true })));
+      await frame();
+    };
+    const beforeHover = [engine.length, similar.length, rated.length, maia.length, masters.length];
+    await hover(button("e4"), "pointerover");
+    assert.equal(arrows().at(-1).color, "#4e7ca8", "hover turns the exact candidate blue");
+    assert.equal(arrows().at(-1).file, stockfish[0].file);
+    assert.equal(arrows().length, stockfish.length, "no duplicate arrow for the highlighted move");
+    assert.deepEqual([engine.length, similar.length, rated.length, maia.length, masters.length], beforeHover);
+    await hover(button("e4"), "pointerout");
+    assert.deepEqual(arrows(), stockfish, "leave restores the original ranked arrows");
     await selectArrows("similar");
     assert.deepEqual(arrows().map(arrow => arrow.color), ["#4e7ca8"]);
     await selectArrows("maia");
@@ -210,10 +309,11 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     await click("e4");
     game.move("e4");
     assertScoped(game);
-    const e5Row = button("e5").closest("tr");
-    assert.equal(e5Row.querySelectorAll("td")[1].textContent, "43", "rated mismatch leaves the verified Similar result visible");
+    const e5Row = button("e5");
+    assert.equal(e5Row.querySelector('[title="Repertoire distance"]').textContent, "43", "rated mismatch leaves the verified Similar result visible");
     assert.deepEqual(arrows(), [], "a stale source cannot leave arrows on the next position");
     await selectArrows("stockfish");
+    assert.match(button("c5").textContent, /\+0.20 \(−0.60\)/);
     const blackArrows = arrows();
     assert.equal(blackArrows.length, 3);
     assert.ok(blackArrows[0].width > blackArrows[1].width, "use the engine's side-to-move order");
@@ -247,29 +347,20 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     await click("e4");
     assert.match(document.body.textContent, /profile changed for Similar moves/);
     assert.doesNotMatch(document.body.textContent, /profile changed for Lichess rated/);
-    assert.match(document.querySelector(".opening-analysis table").textContent, /32 · 68\.8%/);
+    assert.match(document.querySelector(".analysis-moves").textContent, /32 games.*68\.8%/);
     assert.equal(Boolean(button("Retry Similar moves")), false);
     await click("e5");
     assert.equal(similar.length, 2, "only the Similar source stops after its mismatch");
     assert.equal(rated.length, 3);
     assert.equal(rated.at(-1).fen, game.fen());
 
-    const stockfishCheckbox = () => [...document.querySelectorAll('.opening-analysis input[type="checkbox"]')][0];
-    assert.equal(stockfishCheckbox()?.checked, true);
-    const writesBeforeToggle = savedBoards.length;
-    await act(async () => {
-      stockfishCheckbox().checked = false;
-      stockfishCheckbox().dispatchEvent(new window.Event("click", { bubbles: true }));
-    });
-    assert.doesNotMatch(document.querySelector(".opening-analysis table").textContent, /Stockfish/);
-    assert.equal(savedBoards.length, writesBeforeToggle, "current source controls never write board storage");
     const requestsBeforeExit = [engine.length, similar.length, rated.length, maia.length, masters.length];
     await click("Back to game");
-    assert.equal(stockfishCheckbox(), undefined);
+    assert.equal(document.querySelector(".opening-analysis"), null);
     assert.deepEqual([engine.length, similar.length, rated.length, maia.length, masters.length], requestsBeforeExit,
       "leaving analysis does not issue source reads");
     await click("Analyze position");
-    assert.equal(stockfishCheckbox()?.checked, true, "a new analysis uses the shared baseline");
+    assert.ok(document.querySelector(".opening-analysis .analysis-metrics"));
     assert.equal(engine.length, requestsBeforeExit[0] + 1);
     assert.ok(savedBoards.every(saved => !Object.hasOwn(saved, "sources")));
 
@@ -285,7 +376,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
       repertoire_id: "opening", color: "white", other_positions: true });
     assert.match(document.body.textContent, /profile changed/);
     assert.equal(Boolean(button("Retry Similar moves")), false);
-    assert.match(document.body.textContent, /Stockfish.*Depth 12/);
+    assert.match(document.querySelector(".analysis-moves").textContent, /\+0.40/);
   } finally {
     await act(async () => root.unmount());
     for (const [key, descriptor] of Object.entries(previous)) {
@@ -371,7 +462,7 @@ test("game and opening draft ask Stockfish only for the explicitly chosen positi
   const used = [];
   const mount = props => act(async () => root.render(createElement(PositionEngineReview, props)));
   const click = label => act(async () => {
-    const button = [...document.querySelectorAll("button")].find(node => node.textContent.trim() === label);
+    const button = [...document.querySelectorAll("button")].find(node => (node.textContent.trim() === label || node.dataset.san === label));
     assert.ok(button, label);
     button.click();
   });
