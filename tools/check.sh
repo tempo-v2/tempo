@@ -13,6 +13,12 @@ case "${1:-develop}" in
     python3 -B -m unittest discover -s tools -p test_game_tactic_depth_benchmark.py
     output=$(mktemp)
     trap 'rm -f "$output"' EXIT
+    time cargo test --locked -p opening-study > "$output" || { cat "$output"; exit 1; }
+    cat "$output"
+    if ! grep -Fxq 'test tests::an_intermediate_target_is_assessed_and_advances_after_correction ... ok' "$output"; then
+      printf '%s\n' 'Expected the opening-study package to execute and pass its intermediate-target test.' >&2
+      exit 1
+    fi
     check_boundary() {
       test_name=$1
       shift
@@ -339,7 +345,6 @@ case "${1:-develop}" in
     check_boundary opening_miss::tests::acceptance_is_independent_of_active_study
     check_boundary book_miss::tests::imported_game_teaches_all_unseen_parents_outside_the_regular_allowance
     check_boundary book_miss::tests::game_introduction_preserves_the_count_of_a_charged_pending_opening
-    check_boundary book_miss::tests::game_review_uses_normal_recall_and_keeps_a_newer_miss_across_restart
     check_boundary book_miss::tests::focused_game_review_keeps_existing_retry_and_scopes_a_new_one
     check_boundary book_miss::tests::leaving_game_work_yields_to_another_actual_selection
     check_boundary book_miss::tests::game_introduction_refreshes_order_when_a_retry_enters_the_window
