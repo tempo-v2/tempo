@@ -193,7 +193,7 @@ test("mounted Openings plays while profile confirmation is pending and restores 
       const root = createRoot(document.querySelector("main"));
       const board = () => document.querySelector('[aria-label="Interactive chessboard"]');
       const played = () => [...document.querySelectorAll('[aria-label="Game moves"] button')].map(button => button.textContent);
-      const button = label => [...document.querySelectorAll("button")].find(button => button.textContent === label);
+      const button = label => [...document.querySelectorAll("button")].find(button => (button.textContent === label || button.dataset.san === label));
       const click = label => { assert.ok(button(label) && !button(label).disabled, label); button(label).click(); };
       async function waitForBook(count) {
         for (let tick = 0; tick < 50 && bookReads.length < count; tick += 1) {
@@ -727,7 +727,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       default: unexpected.push(path); return Response.json({}, { status: 404 });
     }
   });
-  const button = label => [...document.querySelectorAll("button")].find(button => button.textContent === label);
+  const button = label => [...document.querySelectorAll("button")].find(button => (button.textContent === label || button.dataset.san === label));
   const click = label => act(async () => {
     const target = button(label);
     assert.ok(target && !target.disabled, label);
