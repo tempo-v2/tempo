@@ -140,15 +140,32 @@ pub async fn browse(
     Ok(Json(reply).into_response())
 }
 
+pub(crate) const PROGRESSIVE_MEDIA_TYPE: &str = "application/x-ndjson";
+
+fn progressive_response(body: axum::body::Body) -> axum::response::Response {
+    ([(axum::http::header::CONTENT_TYPE, PROGRESSIVE_MEDIA_TYPE)], body).into_response()
+}
+
+fn progressive_frame(reply: &wire::EngineReply) -> axum::body::Bytes {
+    let mut encoded = wire::encode_frame(reply)
+        .unwrap_or_else(|_| b"{\"status\":\"unavailable\"}".to_vec());
+    encoded.push(b'\n');
+    encoded.into()
+}
+
+pub(crate) fn progressive_single(reply: wire::EngineReply) -> axum::response::Response {
+    progressive_response(axum::body::Body::from(progressive_frame(&reply)))
+}
+
 // The bounded producer owns the socket and admission permit. Dropping the
 // response body closes its receiver and cancels the companion search.
 async fn progressive_browse(endpoint: Option<Endpoint>, fen: String, board: Chess, deadline: Instant)
     -> axum::response::Response
 {
     use wire::EngineReply;
-    let Some(endpoint) = endpoint else { return Json(EngineReply::Unavailable).into_response(); };
+    let Some(endpoint) = endpoint else { return progressive_single(EngineReply::Unavailable); };
     let Ok(permit) = endpoint.admission.clone().try_acquire_owned() else {
-        return Json(EngineReply::Busy).into_response();
+        return progressive_single(EngineReply::Busy);
     };
     let connected = timeout_at(deadline, async {
         let mut stream = endpoint.connect().await?;
@@ -160,12 +177,12 @@ async fn progressive_browse(endpoint: Option<Endpoint>, fen: String, board: Ches
         let sent = stream.write_all(&message).await.is_ok();
         Ok::<_, io::Error>((stream, sent))
     }).await;
-    let Ok(Ok((stream, sent))) = connected else { return Json(EngineReply::Unavailable).into_response(); };
+    let Ok(Ok((stream, sent))) = connected else { return progressive_single(EngineReply::Unavailable); };
     let receiver = progressive_frames(stream, sent, permit, board, deadline);
     let frames = futures_util::stream::unfold(receiver, |mut receiver| async move {
         receiver.recv().await.map(|bytes| (Ok::<_, std::convert::Infallible>(bytes), receiver))
     });
-    ([(axum::http::header::CONTENT_TYPE, "application/x-ndjson")], axum::body::Body::from_stream(frames)).into_response()
+    progressive_response(axum::body::Body::from_stream(frames))
 }
 
 fn progressive_frames(
@@ -195,9 +212,14 @@ fn progressive_frames(
                 && (matches!(read, Ok(Ok(_))) || matches!(read, Ok(Err(ref error)) if error.kind() == io::ErrorKind::ConnectionReset))
             {
                 EngineReply::Busy
-            } else if sent && matches!(read, Ok(Ok(n)) if n > 0 && n <= wire::LIMIT + 1) {
-                serde_json::from_slice::<EngineReply>(&bytes).unwrap_or(EngineReply::Unavailable)
-            } else { EngineReply::Unavailable };
+            } else {
+                let payload = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+                if sent && matches!(read, Ok(Ok(_))) && payload.len() <= wire::LIMIT {
+                    serde_json::from_slice::<EngineReply>(payload).unwrap_or(EngineReply::Unavailable)
+                } else {
+                    EngineReply::Unavailable
+                }
+            };
             let (reply, done) = match reply {
                 EngineReply::Evaluated { engine, depth, lines }
                     if (8..=wire::MOVE_ANALYSIS_DEPTH).contains(&depth) && depth % 2 == 0 && depth > last =>
@@ -213,11 +235,9 @@ fn progressive_frames(
                 EngineReply::Busy | EngineReply::Terminal | EngineReply::Unavailable => (reply, true),
                 _ => (EngineReply::Unavailable, true),
             };
-            let mut encoded = wire::encode_frame(&reply).unwrap_or_else(|_| b"{\"status\":\"unavailable\"}".to_vec());
-            encoded.push(b'\n');
             // No waiting on browser backpressure. The channel has capacity
             // for the entire bounded delivery, including a final error.
-            if sender.try_send(axum::body::Bytes::from(encoded)).is_err() || done { break; }
+            if sender.try_send(progressive_frame(&reply)).is_err() || done { break; }
         }
     });
     receiver
@@ -414,6 +434,44 @@ async fn exchange<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn progressive_companion_reply_payload_limit() -> Result<()> {
+        for (payload_len, delimiter, accepted) in [
+            (wire::LIMIT, false, true),
+            (wire::LIMIT, true, true),
+            (wire::LIMIT + 1, false, false),
+            (wire::LIMIT + 1, true, false),
+        ] {
+            let mut frame = serde_json::to_vec(&wire::EngineReply::Terminal)?;
+            frame.resize(payload_len, b' ');
+            if delimiter {
+                frame.push(b'\n');
+            }
+            let (stream, mut companion) = tokio::io::duplex(frame.len());
+            companion.write_all(&frame).await?;
+            companion.shutdown().await?;
+            let permit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+            let mut receiver = progressive_frames(
+                stream,
+                true,
+                permit,
+                Chess::default(),
+                Instant::now() + Duration::from_secs(1),
+            );
+            let delivered = receiver.recv().await.expect("one final reply");
+            let reply: wire::EngineReply = serde_json::from_slice(&delivered)?;
+            assert!(
+                matches!(
+                    (reply, accepted),
+                    (wire::EngineReply::Terminal, true) | (wire::EngineReply::Unavailable, false)
+                ),
+                "unexpected reply for payload length {payload_len} and delimiter {delimiter}"
+            );
+            assert!(receiver.recv().await.is_none());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn unpolled_progressive_body_releases_admission_at_deadline() -> Result<()> {
