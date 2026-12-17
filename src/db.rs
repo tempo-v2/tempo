@@ -268,6 +268,46 @@ impl Database {
         Ok(())
     }
 
+    /// Rewind Queue preferences on a disposable fixture before emulating an
+    /// earlier schema. Preserve its saved settings, revision, and frozen days.
+    #[cfg(test)]
+    pub(crate) fn remove_daily_queue_preferences_fixture(db: &Connection) -> Result<()> {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(
+            "DROP TRIGGER new_opening_settings_revision;
+             DROP TRIGGER study_order_pause;
+             ALTER TABLE new_opening_settings DROP COLUMN tactics_paused;",
+        )?;
+        // SQLite needs a default while adding a NOT NULL column to populated
+        // tables. Replace that initial value with each row's retained quota.
+        for (table, default) in [("new_opening_settings", 20), ("daily_day", 0)] {
+            for limit in ["opening_limit", "tactic_limit"] {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN predecessor_{limit} INTEGER NOT NULL DEFAULT {default}
+                         CHECK(predecessor_{limit} BETWEEN 0 AND 20);
+                     UPDATE {table} SET predecessor_{limit}={limit};
+                     ALTER TABLE {table} DROP COLUMN {limit};
+                     ALTER TABLE {table} RENAME COLUMN predecessor_{limit} TO {limit};",
+                ))?;
+            }
+        }
+        tx.execute_batch(
+            "CREATE TRIGGER new_opening_settings_revision
+             AFTER UPDATE OF paused, ordering, opening_limit, tactic_limit ON new_opening_settings
+             BEGIN
+                 UPDATE new_opening_settings SET revision=revision+1 WHERE singleton=NEW.singleton;
+             END;
+             CREATE TRIGGER study_order_pause AFTER UPDATE OF paused ON new_opening_settings
+             WHEN new.paused<>old.paused
+             BEGIN
+                 UPDATE study_order_state SET revision=revision+1
+                 WHERE singleton=1 AND (basis=revision OR captured_revision=revision);
+             END;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Restore the collection-free predecessor layout in a disposable migration fixture.
     #[cfg(test)]
     pub(crate) fn remove_game_puzzle_fixture(db: &Connection) -> Result<()> {
