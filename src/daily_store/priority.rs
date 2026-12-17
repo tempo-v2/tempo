@@ -47,7 +47,6 @@ pub(super) struct Pass {
     allocated: HashSet<String>,
     done: bool,
     published: Option<usize>,
-    prefix_scan: Option<PrefixScan>,
     published_through: i64,
     pending_updates: Vec<Update>,
     fresh_order: bool,
@@ -83,7 +82,6 @@ impl Pass {
             prefix_full: false,
             done: false,
             published,
-            prefix_scan: None,
             published_through,
             pending_updates: Vec::new(),
             fresh_order,
@@ -745,6 +743,8 @@ pub(super) struct InitialInput {
     prior_rank: Option<String>,
     schedule_floor: i64,
     through: i64,
+    prefix_scan: Option<PrefixScan>,
+    published: Option<usize>,
     authored: Option<PrerequisiteCapture>,
     scope: Option<focus::Scope>,
     focus_cards: Option<focus::CardsCapture>,
@@ -781,6 +781,8 @@ impl InitialInput {
             prior_rank,
             schedule_floor: clock.sequence,
             through,
+            prefix_scan: priority.then(|| PrefixScan::bounded(CAPTURE_BYTES)),
+            published: None,
             authored,
             scope,
             focus_cards,
@@ -800,6 +802,16 @@ impl InitialInput {
         day: &Day,
         stopped: &impl AsyncFn() -> bool,
     ) -> Result<Option<Openings>> {
+        // Only the size of the previous prefix survives this phase. Do not
+        // hold its captured payload alongside the authored input capture.
+        if let Some(scan) = self.prefix_scan.as_mut() {
+            let basis = self.basis.as_ref().expect("priority prefix capture basis");
+            let Some(published) = scan.resume(db, basis, stopped).await? else {
+                return Ok(None);
+            };
+            self.published = published.map(|entries| entries.len());
+            self.prefix_scan = None;
+        }
         if let Some(input) = self.rows.as_mut() {
             if let Some(scan) = self.focus_cards.as_mut() {
                 let scope = self.scope.as_ref().unwrap();
@@ -1123,10 +1135,9 @@ pub(super) async fn turn(
                 return Err(error);
             }
         };
-        let mut pass = Pass::new(
-            basis.clone(), rows, day.fresh, input.schedule_floor, None, input.through,
+        let pass = Pass::new(
+            basis.clone(), rows, day.fresh, input.schedule_floor, input.published, input.through,
         );
-        pass.prefix_scan = Some(PrefixScan::default());
         *active = Some(Work::Preparing(Box::new(pass)));
     }
     let Some(Work::Preparing(pass)) = active.as_mut() else {
@@ -1134,13 +1145,6 @@ pub(super) async fn turn(
     };
     if pass.done {
         return Ok(false);
-    }
-    if let Some(scan) = pass.prefix_scan.as_mut() {
-        let Some(published) = scan.resume(&tx, &basis, &checkpoint).await? else {
-            return Ok(true);
-        };
-        pass.published = published.map(|entries| entries.len());
-        pass.prefix_scan = None;
     }
     if pass.publication.is_none() && pass.roots.is_empty() && pass.pending_updates.is_empty() {
         let Some(page) = pass.root_scan.resume(&tx, pass.cursor, &checkpoint).await? else {
@@ -1582,6 +1586,48 @@ mod tests {
         let read = Database::read(&path)?;
         check_prefix(&read, &next)?;
         assert_eq!(super::super::day(&read, &day_key)?.unwrap().opening_limit, 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retained_priority_prefix_capture_finishes_before_authored_input_reads() -> Result<()> {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("priority-captures.sqlite3");
+        let mut db = crate::Database::init(&path)?;
+        let now = chrono::Utc::now().timestamp();
+        let day_key = super::super::day_at(now)?;
+        super::super::open_day(&mut db, &day_key, now)?;
+        let basis = Basis::current(&db)?.context("Missing basis")?;
+        let generation = stage_allocation(day_key.clone(), "opening")(&mut db)?;
+        let proof = [Proof { card: "goal".into(), parents: vec!["prior".into()] }];
+        for (ordinal, chunk) in serde_json::to_vec(&proof)?.chunks(1).enumerate() {
+            db.execute("INSERT INTO daily_new_prefix VALUES(?1,?2,?3)", (generation, ordinal, chunk))?;
+        }
+        goals::publish_prefix(&db, &basis, "[]", generation, 1)?;
+        drop(db);
+
+        let db = crate::Database::read(&path)?;
+        let day = super::super::day(&db, &day_key)?.context("Missing Study day")?;
+        let clock = super::super::clock(&db)?;
+        let mut input = InitialInput::new(&db, Some(basis), &day, &clock, None)?;
+        db.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read { table_name: "opening_catalog_head", .. } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        let steps = Cell::new(0);
+        assert!(input.resume(&db, &day, &async || {
+            steps.set(steps.get() + 1);
+            steps.get() > 4
+        }).await?.is_none());
+        assert!(input.prefix_scan.is_some());
+        assert!(input.published.is_none());
+
+        db.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+        assert!(input.resume(&db, &day, &async || false).await?.is_some());
+        assert!(input.prefix_scan.is_none());
+        assert_eq!(input.published, Some(1));
         Ok(())
     }
 
