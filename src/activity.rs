@@ -543,6 +543,30 @@ fn describe(operation: Operation) -> Descriptor {
             "src/main.rs",
             "browser_routes",
         ),
+        Operation::StudyNext => (
+            "Other Tempo Services",
+            "Study Next",
+            "src/main.rs",
+            "next_review",
+        ),
+        Operation::StudyDecision => (
+            "Other Tempo Services",
+            "Study decision",
+            "src/main.rs",
+            "observe_browser_request",
+        ),
+        Operation::StudyAddition => (
+            "Other Tempo Services",
+            "Study Add More",
+            "src/main.rs",
+            "study_add_new",
+        ),
+        Operation::StudyAdditionReceipt => (
+            "Other Tempo Services",
+            "Study Add More receipt",
+            "src/main.rs",
+            "study_add_new_status",
+        ),
         Operation::GamesApi => (
             "Other Tempo Services",
             "Games",

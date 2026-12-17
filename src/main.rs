@@ -417,6 +417,7 @@ impl IntoResponse for ApiError {
         if self.0.is::<review::Preparing>() {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
+                Extension(tempo_activity_wire::Outcome::Handled),
                 Json(json!({
                     "code":"study_preparing", "error":self.0.to_string()
                 })),
@@ -455,6 +456,7 @@ impl IntoResponse for ApiError {
         if self.0.is::<writer::Unavailable>() {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
+                Extension(tempo_activity_wire::Outcome::Busy),
                 Json(json!({
                     "code":"writer_busy", "error":self.0.to_string()
                 })),
@@ -2280,20 +2282,31 @@ fn private_router(path: &Path, access: private_web::Access, app: App) -> Router 
 
 async fn observe_browser_request(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
     use tempo_activity_wire::{timing, Operation, Outcome};
-    let operation = match request.uri().path().strip_prefix("/api/").and_then(|path| path.split('/').next()) {
-        None | Some("activity") => None,
-        Some("study" | "next" | "answer") => Some(Operation::StudyApi),
-        Some("games") => Some(Operation::GamesApi),
-        Some("tactics") => Some(Operation::TacticsApi),
-        Some("openings") => Some(Operation::OpeningsApi),
-        Some("drill") => Some(Operation::DrillApi),
-        Some("settings") => Some(Operation::SettingsApi),
-        Some(_) => Some(Operation::Http),
+    let operation = match request.uri().path() {
+        "/api/study/next" => Some(Operation::StudyNext),
+        "/api/study/answer" | "/api/study/opening-line" | "/api/study/puzzle-move" => {
+            Some(Operation::StudyDecision)
+        }
+        "/api/study/add-new" => Some(Operation::StudyAddition),
+        path if path.starts_with("/api/study/add-new/") => Some(Operation::StudyAdditionReceipt),
+        path => match path.strip_prefix("/api/").and_then(|path| path.split('/').next()) {
+            None | Some("activity") => None,
+            Some("study" | "next" | "answer") => Some(Operation::StudyApi),
+            Some("games") => Some(Operation::GamesApi),
+            Some("tactics") => Some(Operation::TacticsApi),
+            Some("openings") => Some(Operation::OpeningsApi),
+            Some("drill") => Some(Operation::DrillApi),
+            Some("settings") => Some(Operation::SettingsApi),
+            Some(_) => Some(Operation::Http),
+        },
     };
     let started = Instant::now();
     let response = next.run(request).await;
     if let Some(operation) = operation {
-        timing(operation, if response.status().is_success() { Outcome::Ok } else { Outcome::Failed }, started.elapsed());
+        let outcome = response.extensions().get::<Outcome>().copied().unwrap_or_else(|| {
+            if response.status().is_success() { Outcome::Ok } else { Outcome::Failed }
+        });
+        timing(operation, outcome, started.elapsed());
     }
     response
 }
