@@ -13,6 +13,7 @@ const ACTIVE: &str = "('preparing','pending','blocked')";
 pub const ROOTS: usize = 64;
 const MAX_CARDS: usize = 4096;
 const MAX_ALTERNATIVES: usize = 8192;
+const MAX_PREFIX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
 
 #[cfg(test)]
 thread_local! {
@@ -393,6 +394,8 @@ pub(crate) struct PrefixScan {
     closed: bool,
     entries: Vec<Proof>,
     count_only: bool,
+    #[cfg(test)]
+    encoded_limit: Option<usize>,
     decoded_entries: usize,
     capture_limit: Option<usize>,
     decoded_bytes: usize,
@@ -430,50 +433,60 @@ impl PrefixScan {
         self.capture_limit.is_none_or(|limit| payload.saturating_add(decoded) <= limit)
     }
 
+    fn encoded_value<T>(&self, value: Option<T>) -> Result<T> {
+        if self.capture_limit.is_some() {
+            value.ok_or_else(|| crate::daily_store::Preparing.into())
+        } else {
+            value.ok_or_else(|| anyhow::anyhow!("Opening priority prefix exceeds its byte budget"))
+        }
+    }
+
     pub(crate) async fn resume(
         &mut self,
         db: &Connection,
         basis: &Basis,
         stopped: &impl AsyncFn() -> bool,
     ) -> Result<Option<Option<Vec<Proof>>>> {
+        let hard_limit = MAX_PREFIX_CAPTURE_BYTES;
+        #[cfg(test)]
+        let hard_limit = self.encoded_limit.unwrap_or(hard_limit);
+        let encoded_limit = self.capture_limit.map_or(hard_limit, |limit| limit.min(hard_limit));
         if self.head.is_none() {
             let head = db.query_row(
-                &format!("SELECT prefix,prefix_generation FROM opening_priority_projection WHERE {PROJECTION_MATCH}"),
-                projection_params(basis), |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                &format!("SELECT CASE WHEN prefix_generation=0 AND octet_length(prefix)<=?7 THEN prefix END,
+                          prefix_generation FROM opening_priority_projection WHERE {PROJECTION_MATCH}"),
+                (&basis.day, basis.openings, basis.priority, basis.commitments,
+                    basis.paused, basis.allowance, encoded_limit),
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?)),
             ).optional()?;
             let Some((inline, generation)) = head else {
                 return Ok(Some(None));
             };
+            if generation == 0 {
+                self.payload = self.encoded_value(inline)?.into_bytes();
+            }
             self.head = Some(generation);
             self.ordinal = -1;
-            if generation == 0 {
-                ensure!(self.within_budget(inline.len(), 0), crate::daily_store::Preparing);
-                self.payload = inline.into_bytes();
-            }
         }
         if let Some(generation) = self.head.filter(|generation| *generation != 0) {
             let mut query = db.prepare_cached(
-                "SELECT ordinal,payload FROM daily_new_prefix
+                "SELECT ordinal,CASE WHEN octet_length(payload)<=?3 THEN payload END
+                 FROM daily_new_prefix
                  WHERE generation=?1 AND ordinal>?2 ORDER BY ordinal LIMIT 1",
             )?;
             loop {
                 if stopped().await {
                     return Ok(None);
                 }
-                let chunk = query.query_row((generation, self.ordinal),
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                let remaining = encoded_limit.saturating_sub(self.payload.len());
+                let chunk = query.query_row((generation, self.ordinal, remaining),
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
                 ).optional()?;
                 let Some((ordinal, chunk)) = chunk else {
                     self.head = Some(0);
                     break;
                 };
-                let captured = self.payload.len() + chunk.len();
-                ensure!(self.within_budget(captured, 0), crate::daily_store::Preparing);
-                ensure!(
-                    captured <= 32 * 1024 * 1024,
-                    "Opening priority prefix exceeds its byte budget"
-                );
-                self.payload.extend(chunk);
+                self.payload.extend(self.encoded_value(chunk)?);
                 self.ordinal = ordinal;
             }
         }
@@ -859,6 +872,29 @@ mod tests {
         let mut count = PrefixCount::default();
         assert_eq!(count.resume(&db, &basis, &async || false).await?, Some(Some(1)));
         assert!(count.0.entries.is_empty());
+
+        let truncated = || PrefixCount(PrefixScan {
+            count_only: true,
+            encoded_limit: Some(encoded.len() - 1),
+            ..PrefixScan::default()
+        });
+        let mut staged = truncated();
+        assert!(staged.resume(&db, &basis, &async || false).await.is_err());
+        assert!(staged.0.payload.len() < encoded.len());
+        let inline = std::str::from_utf8(&encoded)?;
+        publish_prefix(&db, &basis, inline, 0, 1)?;
+        let mut inline_scan = truncated();
+        assert!(inline_scan.resume(&db, &basis, &async || false).await.is_err());
+        assert!(inline_scan.0.payload.is_empty());
+        // A staged head addresses chunks and never reads its unused inline value.
+        let filler = format!("[{}]", " ".repeat(encoded.len() * 2));
+        publish_prefix(&db, &basis, &filler, 1, 1)?;
+        let mut staged = PrefixCount(PrefixScan {
+            count_only: true,
+            encoded_limit: Some(encoded.len()),
+            ..PrefixScan::default()
+        });
+        assert_eq!(staged.resume(&db, &basis, &async || false).await?, Some(Some(1)));
         let prefix = PrefixScan::bounded(1024).resume(&db, &basis, &async || false).await?;
         assert_eq!(prefix, Some(Some(expected)));
 

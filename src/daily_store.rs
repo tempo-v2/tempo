@@ -3412,7 +3412,9 @@ mod tests {
             (Lane::AddNew, false, "opening_priority") => &["completion_cards", "game_line", "id", "reply_epoch", "state", "summary", "target"],
             (Lane::AddNew, false, "opening_priority_introduction") => &["authoring", "card_id", "introduction_reset", "schedule_version"],
             (Lane::AddNew, true, "opening_priority") => &["id", "state"],
-            (Lane::AddNew, true, "opening_priority_projection") => &["revision", "singleton"],
+            (Lane::AddNew, false, "opening_priority_projection") => &["allowance", "commitments", "day", "openings", "paused", "prefix", "prefix_generation", "priority", "processed_through", "revision"],
+            (Lane::AddNew, true, "opening_priority_projection") => &["allowance", "commitments", "day", "openings", "paused", "priority", "processed_through", "revision", "singleton"],
+            (Lane::AddNew, false, "daily_new_prefix") => &["generation", "ordinal", "payload"],
             (Lane::AddNew, false, "openings") => &["canonical_route", "id", "start_at"],
             (Lane::AddNew, false, "queue_issued" | "queue_pending") => &["availability", "card_id"],
             // Slot validation uses active_cards and expands its underlying

@@ -1438,6 +1438,8 @@ pub(super) struct Extension {
     pub prefix: Vec<Proof>,
     pub through: i64,
     pub basis: Basis,
+    pub revision: Option<i64>,
+    pub retained_through: Option<i64>,
     pub updates: Vec<Update>,
 }
 
@@ -1454,9 +1456,17 @@ pub(super) async fn extended_draft(
         quantum.checkpoint().await;
         stopped()
     };
+    let basis = Basis::current(db)?.context("Missing opening priority basis")?;
+    let (published, through, revision) = if clock.priority != 0 {
+        let count = PrefixCount::default().resume(db, &basis, &checkpoint).await?
+            .context(OpeningProjectionExpired)?;
+        let through = goals::compatible_frontier(db, &basis)?;
+        (count.unwrap_or_default(), through, goals::published_revision(db, &basis)?)
+    } else {
+        (0, None, None)
+    };
     let input = capture_opening_rows(db, day, clock, &checkpoint).await?
         .compile_resumable(&checkpoint, &stopped).await?;
-    let basis = Basis::current(db)?.context("Missing opening priority basis")?;
     let mut pass = Pass::new(basis.clone(), input, day.fresh, clock.sequence, None, 0);
     let mut updates = Vec::new();
     let mut update_bytes = 0;
@@ -1464,6 +1474,7 @@ pub(super) async fn extended_draft(
         ensure!(!stopped(), OpeningProjectionExpired);
         pass.roots = goals::roots_resumable(db, pass.cursor, &checkpoint).await?.into();
         if pass.roots.is_empty() {
+            pass.exhausted = true;
             break;
         }
         for update in pass.advance(&stopped, quantum, false).await? {
@@ -1488,15 +1499,23 @@ pub(super) async fn extended_draft(
         .input
         .saved_order_resumable(&checkpoint).await
         .context(OpeningProjectionExpired)?;
-    let draft = pass
+    let mut draft = pass
         .input
         .draft_resumable(clock.openings, &order, source, &pass.prefix, checkpoint).await
         .context(OpeningProjectionExpired)?;
+    let unvisited_frontier = through.is_some_and(|through| through > pass.cursor) && !pass.exhausted;
+    if pass.prefix.len() < published || unvisited_frontier {
+        // An unfilled request cannot replace a compatible priority proof
+        // with ordinary candidates past a shorter captured frontier.
+        draft.selected.clear();
+    }
     Ok(Extension {
         draft,
         prefix: Rc::try_unwrap(pass.prefix).unwrap(),
-        through: pass.cursor,
+        through: pass.cursor.max(through.unwrap_or_default()),
         basis,
+        revision,
+        retained_through: through,
         updates,
     })
 }
@@ -1562,6 +1581,48 @@ mod tests {
 
         make_turn(Lane::Openings)?;
         check_prefix(&Database::read(&path)?, &first)?;
+
+        let retained = vec![Proof { card: first.clone(), parents: vec![] },
+            Proof { card: next.clone(), parents: vec![first.clone()] }];
+        let encoded = serde_json::to_string(&retained)?;
+        let revision = writer.submit(false, move |db| {
+            let basis = Basis::current(db)?.context("Missing basis")?;
+            goals::publish_prefix(db, &basis, &encoded, 0, 3)?;
+            goals::published_revision(db, &basis)
+        })?.wait().await?;
+        for (index, request) in ["e0000000000000000000000000000000", "e1000000000000000000000000000000"]
+            .into_iter().enumerate()
+        {
+            if index == 1 {
+                let key = day_key.clone();
+                writer.submit(false, move |db| {
+                    db.execute("UPDATE daily_day SET commitments=commitments+1 WHERE day=?1", [&key])?;
+                    Ok(())
+                })?.wait().await?;
+            }
+            let read = Database::read(&path)?;
+            let before = super::super::day(&read, &day_key)?.context("Missing day")?;
+            drop(read);
+            let command = || serde_json::from_value(json!({
+                "dataset":dataset, "day":day_key, "request":request, "kind":"opening", "quantity":1
+            }));
+            let original = command()?;
+            writer.submit(false, move |db| add_new::submit(db, original, now))?.wait().await?;
+            make_turn(Lane::AddNew)?;
+            let replay = command()?;
+            assert!(matches!(writer.submit(false, move |db| add_new::submit(db, replay, now))?
+                .wait().await?, add_new::Reply::Added { added: 0 }));
+            let read = Database::read(&path)?;
+            let after = super::super::day(&read, &day_key)?.context("Missing day")?;
+            assert_eq!((after.opening_limit, after.opening_head), (before.opening_limit, before.opening_head));
+            let unchanged_revision: Option<i64> = read.query_row("SELECT revision FROM opening_priority_projection", [], |row| row.get(0)).optional()?;
+            assert_eq!(revision, unchanged_revision);
+        }
+        let encoded = serde_json::to_string(&retained[..1])?;
+        writer.submit(false, move |db| {
+            let basis = Basis::current(db)?.context("Missing basis")?;
+            goals::publish_prefix(db, &basis, &encoded, 0, 2)
+        })?.wait().await?;
 
         let request = "f0000000000000000000000000000000";
         let command = serde_json::from_value(json!({

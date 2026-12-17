@@ -477,6 +477,8 @@ pub(super) async fn turn(
                     extension.prefix,
                     extension.through,
                     extension.basis,
+                    extension.revision,
+                    extension.retained_through,
                     extension.updates,
                 )),
             )
@@ -485,9 +487,10 @@ pub(super) async fn turn(
     let added = draft.selected.len().saturating_sub(baseline - used);
     tx.commit()?;
     let mut prepared_overlay = None;
+    let retained_overlay = overlay.as_ref().map(|(_, _, basis, revision, through, _)| (basis.clone(), *revision, *through));
     if added != 0 {
         stage_new_resumable(preparation, &day, &mut draft, deadline, true).await?;
-        if let Some((prefix, through, basis, updates)) = overlay {
+        if let Some((prefix, through, basis, _, _, updates)) = overlay {
             prepared_overlay = Some((
                 priority::prepare_prefix(preparation, &day, draft.staged, &prefix, deadline, quantum).await?,
                 through,
@@ -507,6 +510,13 @@ pub(super) async fn turn(
             return Ok(false);
         }
         if !draft_current(&tx, &day, &draft)? {
+            return Ok(false);
+        }
+        if let Some((basis, revision, through)) = &retained_overlay
+            && (crate::opening_priority::Basis::current(&tx)?.as_ref() != Some(basis)
+                || crate::opening_priority::published_revision(&tx, basis)? != *revision
+                || crate::opening_priority::compatible_frontier(&tx, basis)? != *through)
+        {
             return Ok(false);
         }
         if let Some(focus) = &request.opening_focus {
