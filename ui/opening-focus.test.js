@@ -105,6 +105,7 @@ test("mounted Opening study settles the original start before starting a differe
       let countsDataset = scenario.foreignFocus ? null : dataset;
       let statusDataset = scenario.foreignFocus ? "replacement" : null;
       let contextDataset = null;
+      let heldContext;
       let switchDuringBasis = false;
       let additionDataset = "original";
       let additionReceipt = null;
@@ -144,7 +145,12 @@ test("mounted Opening study settles the original start before starting a differe
       t.mock.method(globalThis, "fetch", async (path, options) => {
         const url = new URL(path, "http://tempo.test");
         switch (url.pathname) {
-          case "/api/context": return Response.json({ dataset: contextDataset ?? dataset });
+          case "/api/context": {
+            const context = heldContext;
+            heldContext = null;
+            if (context) await context.promise;
+            return Response.json({ dataset: contextDataset ?? dataset });
+          }
           case "/api/settings/opening-playback":
             playbackReads.push(options.method ?? "GET");
             return playbackUnavailable
@@ -640,7 +646,16 @@ test("mounted Opening study settles the original start before starting a differe
 
           contextDataset = "original";
           additionDataset = "original";
+          const context = heldContext = Promise.withResolvers();
           await click(retry);
+          await until(() => !heldContext, "recovery reads the original profile before delivery");
+          Object.defineProperty(document, "hidden", { value: true, configurable: true });
+          await visibilityChange();
+          await act(async () => context.resolve());
+          assert.equal(additionDeliveries.length, deliveredBefore, "a context reply cannot start a hidden delivery");
+          assert.equal(session.get(journal), saved);
+          delete document.hidden;
+          await visibilityChange();
           await until(() => !session.has(journal), "A recovers and confirms the original receipt");
           assert.deepEqual(additionDeliveries.at(-1), { method: "POST", body: saved, servedBy: "original" });
           assert.deepEqual(additions, [intent], "replaying the accepted addition did not add another slot");

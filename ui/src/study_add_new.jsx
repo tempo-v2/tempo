@@ -82,6 +82,7 @@ export function StudyAddNew({ day, dataset, ready, canSubmit, refreshCounts, foc
       try {
         if (needsDatasetCheck.current) {
           const context = await readView("context", controller.signal);
+          if (document.hidden || controller.signal.aborted) return;
           if (context?.dataset !== command.dataset) {
             parked = true;
             setFailed(true);

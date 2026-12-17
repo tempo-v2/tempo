@@ -30,7 +30,7 @@ import { GameTacticComparison, remainingSubmittedGlyphs, useGameTacticFeedback }
 import { PositionNote, checkStudyNoteAddress } from "./position_note.jsx";
 
 const nextRetryDelaysMs = [100, 250, 750, 1500, 3000, 5000];
-const retryableNext = new Set(["study_preparing", "writer_busy", "study_preparation_unavailable"]);
+const retryableNext = new Set(["study_preparing", "writer_busy", "study_preparation_unavailable", "view_unavailable"]);
 function retryableDelivery(error) {
   return retryableNext.has(error.code) || error.name === "TimeoutError" || error instanceof TypeError || error instanceof SyntaxError ||
     (!error.code && [502, 503, 504].includes(error.status));
