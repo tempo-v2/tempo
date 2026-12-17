@@ -4185,7 +4185,9 @@ mod tests {
             if already_accepted {
                 crate::daily_store::prepare_test_day(&mut db, now)?;
             }
-            assert_eq!(review::counts(&mut db)?.unwrap()["preparing"], false);
+            let counts = crate::daily_store::with_predecessor_queue_preferences(&mut db, review::counts)?
+                .context("predecessor Study counts")?;
+            assert_eq!(counts["preparing"], false);
             // The predecessor did not persist the display category.
             db.execute(
                 "UPDATE attempts SET summary_bucket=NULL WHERE id=?1",

@@ -1,4 +1,4 @@
-import React, { useId, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
 import { Chess } from "chess.js";
 import { AnalysisBoard, MoveSteps, position } from "./board.jsx";
 import { OpeningAnalysis, useOpeningAnalysis, score } from "./opening_analysis.jsx";
@@ -19,8 +19,15 @@ export function useWorkspaceAnalysis({ game, route, book, dataset, enabled, allR
     enabled, allRepertoires, allRatedMoves });
   const measure = enabled[arrowMeasure] ? arrowMeasure : "off";
   const side = game.turn() === "w" ? "white" : "black";
+  const fen = game.fen();
+  const [highlight, setHighlight] = useState(null);
+  const onHighlight = useCallback(move => setHighlight(move ? { fen, move } : null), [fen]);
   const arrows = moveArrows(measure, data.sources[measure]?.value, data.legal, side);
-  return { data, measure, setArrowMeasure, side, arrows };
+  const movement = highlight?.fen === fen && data.legal.has(highlight.move) ? highlight.move : null;
+  const path = movement && { orig: movement.slice(0, 2), dest: movement.slice(2, 4), brush: "blue" };
+  const shown = path ? [...(arrows ?? []).filter(shape => shape.orig !== path.orig || shape.dest !== path.dest),
+    { ...path, modifiers: { lineWidth: 20 } }] : arrows;
+  return { data, measure, setArrowMeasure, side, arrows: shown, onHighlight, highlightedMove: movement };
 }
 
 export function WorkspaceBoard({ identity, game, orientation, history, ply, seek, onMove, onRejectedMove,
@@ -77,7 +84,7 @@ export function WorkspaceTools({ game, analysis, enabled, setEnabled, next = [],
   return <div>
     {visible && !editing && <OpeningAnalysis data={analysis.data} book={book} side={analysis.side} game={game} dataset={dataset}
       next={next} onMove={onMove} onSettings={onSettings} enabled={enabled} setEnabled={setEnabled}
-      selectedMove={selectedMove} gapMode={gapMode} />}
+      selectedMove={selectedMove} gapMode={gapMode} onHighlight={analysis.onHighlight} highlightedMove={analysis.highlightedMove} />}
     {comparison && dataset && <>
       {visible && !editing && <button type="button" aria-expanded={compare} onClick={() => setCompare(value => !value)}>
         Similar positions

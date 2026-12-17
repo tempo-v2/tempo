@@ -2028,13 +2028,13 @@ mod tests {
         assert_eq!(status["scan"], "previous");
         assert_eq!(status["recovery"], "queued");
         assert!(job_store::next(&mut db, None, true)?.is_none());
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build()?;
-        let _enter = runtime.enter();
-        let writer = Writer::start(Database::open(&path)?, None)?;
+        // Exercise the real seed transaction twice. Archive writer admission
+        // and deadline behavior are covered by the separate pacing tests.
         for _ in 0..2 {
-            writer.archive_write(Instant::now() + CLAIM_WAIT, job_store::seed_mate_review_recovery)?;
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            job_store::seed_mate_review_recovery(&tx)?;
+            tx.commit()?;
         }
-        writer.close();
         assert_eq!(rows(&db, jobs_sql)?.len(), before_jobs.len() + 1);
         assert!(rows(&db, "SELECT * FROM mate_review_recovery_pending")?.is_empty());
         let job = job_store::next(&mut db, None, true)?.context("missing mate review recovery")?;
@@ -2055,6 +2055,7 @@ mod tests {
         // Recreate the earlier schema-94 candidate that had staged the job.
         Database::remove_opening_retry_fixture(&db)?;
         Database::remove_game_puzzle_fixture(&db)?;
+        Database::remove_daily_queue_preferences_fixture(&db)?;
         db.execute_batch(
             "ALTER TABLE simple_game_tactic_work DROP COLUMN exchange_variations;
              ALTER TABLE simple_game_tactic_work DROP COLUMN exchange_step;

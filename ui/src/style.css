@@ -334,6 +334,36 @@ textarea { min-height: 5rem; }
 .settings-page select { height: 2.35em; }
 .settings-toggle { grid-template-columns: auto minmax(0, 1fr); align-items: start; column-gap: .5rem; }
 .settings-toggle input { width: 1rem; height: 1rem; margin: .2em 0 0; }
+.daily-queue-targets { display: grid; gap: .65rem; }
+.daily-queue-target {
+  display: grid;
+  grid-template-columns: minmax(0, 12rem) minmax(0, 1fr);
+  align-items: end;
+  gap: 1rem;
+}
+.daily-queue-target-paused { opacity: .55; }
+.daily-queue-pause { align-items: center; justify-self: start; min-height: 2.35em; }
+.daily-queue-pause input {
+  appearance: none;
+  display: grid;
+  align-items: center;
+  width: 2rem;
+  height: 1.125rem;
+  margin: 0;
+  padding: .125rem;
+  border: 1px solid var(--muted);
+  border-radius: 1rem;
+}
+.daily-queue-pause input::before {
+  content: "";
+  width: .7rem;
+  height: .7rem;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.daily-queue-pause input:checked { background: var(--primary); }
+.daily-queue-pause input:checked::before { justify-self: end; background: white; }
+.daily-queue-pause input:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 details { margin: .7rem 0; }
 summary { cursor: pointer; font-weight: 650; margin-bottom: .5rem; }
 .items { padding: 0; list-style: none; }
@@ -664,9 +694,6 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
   align-items: center;
   white-space: nowrap;
 }
-.opening-analysis .tempo-data-table :is(th, td) { overflow-wrap: normal; }
-.opening-analysis .tempo-data-table td { font-variant-numeric: tabular-nums; }
-.opening-analysis .tempo-data-table :is(th, td) button { white-space: nowrap; }
 
 .pattern-filters, .pattern-source-status {
   display: flex; flex-wrap: wrap; gap: .75rem 1rem; align-items: center;
@@ -772,4 +799,36 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
 
 .activity-resource-grid .activity-summary {
   margin: 0;
+}
+
+/* Candidate rows use the whole pane, not a horizontally scrolling matrix. */
+.opening-analysis { container-type: inline-size; }
+.analysis-moves { display: grid; gap: .4rem; min-width: 0; }
+.analysis-move { min-width: 0; border: 1px solid var(--divider); border-radius: .4rem; }
+.analysis-move-row { display: grid; width: 100%; gap: .45rem; text-align: left; border: 0; border-radius: .35rem; padding: .55rem .65rem; background: transparent; font-variant-numeric: tabular-nums; }
+.analysis-move-row:hover, .analysis-move-row:focus-visible { background: var(--hover); }
+.analysis-move-summary { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem 1rem; }
+.analysis-move-summary > strong { min-width: 3.25rem; font-size: 1.1em; }
+.analysis-move-summary > span { display: grid; }
+.analysis-move-summary small, .analysis-loss, .analysis-legend { color: var(--muted); font-size: .8em; }
+.analysis-loss { display: inline; }
+.analysis-result { display: grid; gap: .15rem; min-width: 0; }
+@container (min-width: 26rem) {
+  .analysis-result { grid-template-columns: minmax(0, 12rem) minmax(0, 1fr); align-items: center; }
+}
+.analysis-result-label { font-size: .8em; color: var(--muted); }
+.analysis-result-bar { position: relative; display: flex; height: 1.35rem; border-radius: .25rem; overflow: hidden; font-size: .75rem; line-height: 1.35rem; }
+.analysis-result-bar > span:not(.analysis-result-accessible) { flex-shrink: 0; min-width: 0; overflow: hidden; text-align: center; white-space: nowrap; }
+.analysis-result-bar .white { background: #edece7; color: #222; }
+.analysis-result-bar .draw { background: #91958f; color: #141414; }
+.analysis-result-bar .black { background: #343938; color: #fff; }
+.analysis-result-accessible { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.analysis-engine-line { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; padding: 0 .65rem .4rem; }
+.analysis-engine-line button { font-size: .8em; padding: .2rem .4rem; }
+.opening-stage-actions { position: sticky; top: 0; z-index: 1; background: var(--page); padding-block: .4rem; }
+@media (min-width: 761px) and (not ((pointer: coarse) and (max-height: 500px))) {
+  main:has(> .opening-line-editor, > section > .opening-line-editor) { width: calc(100% - 2rem); }
+  .opening-editor-split { grid-template-columns: minmax(0, min(48%, 36rem, 65dvh)) minmax(0, 1fr); gap: clamp(1rem, 2vw, 2rem); }
+  .opening-editor-split > :first-child { overflow-y: auto; scrollbar-gutter: stable; }
+  .opening-editor-split > :first-child .board-shell { width: min(100%, max(0px, 100cqh - 5rem)); }
 }

@@ -389,6 +389,7 @@ fn schema_88_opening_pass_migrates_with_its_active_run_and_receipt() -> Result<(
     )?, 1);
     db::Database::remove_opening_retry_fixture(&fixture.db)?;
     db::Database::remove_game_puzzle_fixture(&fixture.db)?;
+    db::Database::remove_daily_queue_preferences_fixture(&fixture.db)?;
     fixture.db.execute_batch(
         "ALTER TABLE study_order_entry DROP COLUMN opening_singleton;
          ALTER TABLE study_order_entry DROP COLUMN opening_prepared;

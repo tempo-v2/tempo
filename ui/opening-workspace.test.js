@@ -111,7 +111,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
         throw new Error("Unexpected call " + path);
     }
   });
-  const button = (label, region = document) => [...region.querySelectorAll("button")].find(node => node.textContent.trim() === label);
+  const button = (label, region = document) => [...region.querySelectorAll("button")].find(node => (node.textContent.trim() === label || node.dataset.san === label));
   const settle = () => act(() => new Promise(resolve => setTimeout(resolve, 140)));
   const setHidden = value => act(async () => {
     document.hidden = value;
@@ -125,7 +125,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     .map(call => call.query);
   const threatCalls = () => calls.filter(call => call.path === "/api/analysis/threat").map(call => call.input);
   const click = label => act(async () => {
-    const control = [...document.querySelectorAll("button")].find(node => node.textContent.trim() === label && !node.disabled);
+    const control = [...document.querySelectorAll("button")].find(node => (node.textContent.trim() === label || node.dataset.san === label) && !node.disabled);
     assert.ok(control && !control.disabled, label);
     control.click();
   });
@@ -174,6 +174,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await click("d5");
     assert.equal(saved.length, 0);
     assert.equal(button("Preview reply replacement"), undefined, "an exploratory move has not staged a save");
+    assert.equal(button("Use d5 in this edit").closest(".opening-stage-actions").parentElement.getAttribute("aria-label"), "Line details", "staging is in the visible details pane, not below the timeline");
     await click("Use d5 in this edit");
     const originalDraft = document.querySelector("textarea").value;
     assert.match(originalDraft, /O-O d5$/);
