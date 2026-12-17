@@ -464,6 +464,7 @@ case "${1:-develop}" in
     check_boundary daily_store::priority::tests::waiting_priority_slot_comparison_seeks_by_ordinal_on_fresh_and_upgraded_databases
     check_boundary daily_store::priority::tests::solved_priority_proof_keeps_partial_observation_private_across_deadlines
     check_boundary daily_store::priority::tests::published_priority_prefix_resumes_chunks_and_json_tokens_across_deadlines
+    check_boundary daily_store::priority::tests::large_priority_allowance_publishes_and_refills_a_bounded_prefix
     check_boundary daily_store::tests::daily_worker_rotates_tactics_during_live_due_capture
     check_boundary daily_store::tests::daily_worker_publishes_current_order_during_slow_due_and_refills_its_window
     check_boundary daily_store::order::tests::dirty_order_replacement_due_fences_mutations_during_worker_capture

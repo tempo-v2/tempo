@@ -20,6 +20,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Count the serialized array and the decoded proof together. Reserving half
+// the capture budget covers spare vector capacity and per-entry scratch space
+// while the worker retains a window (one goal's witness is separately bounded).
+const PREFIX_WINDOW_BYTES: usize = CAPTURE_BYTES / 2;
+
+#[cfg(test)]
+thread_local! {
+    static PREFIX_WINDOW_FIXTURE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// Disposable state under one coherent generation fence. The persisted prefix
 /// lets optional rank publication reuse the selected dependencies.
 pub(super) struct Pass {
@@ -32,6 +42,8 @@ pub(super) struct Pass {
     root_scan: RootScan,
     observation: Option<Observation>,
     prefix: Rc<Vec<Proof>>,
+    prefix_bytes: usize,
+    prefix_full: bool,
     allocated: HashSet<String>,
     done: bool,
     published: Option<usize>,
@@ -67,6 +79,8 @@ impl Pass {
             root_scan: RootScan::default(),
             observation: None,
             prefix: Rc::default(),
+            prefix_bytes: 2,
+            prefix_full: false,
             done: false,
             published,
             prefix_scan: None,
@@ -172,6 +186,7 @@ impl Pass {
             if observation.remaining != observation.entries.len() + 1 {
                 observation.hash.update(b",");
             }
+            let bytes_before = observation.hash.count();
             serde_json::to_writer(&mut observation.hash, &entry)?;
             if let Some(cards) = observation.completion_cards.as_mut() {
                 if cards.len() > 1 {
@@ -180,7 +195,7 @@ impl Pass {
                 serde_json::to_writer(&mut *cards, &entry.card)?;
                 ensure!(cards.len() < 512 * 1024, "Opening priority witness exceeds its byte budget");
             }
-            if self.prefix.len() + observation.selected.len() < self.input.limit
+            if !self.prefix_full && self.prefix.len() + observation.selected.len() < self.input.limit
                 && !self.allocated.contains(&entry.card)
                 && !observation.allocated.contains(&entry.card)
                 && self.input.priority_available.contains_key(&entry.card)
@@ -188,8 +203,21 @@ impl Pass {
                     self.allocated.contains(parent) || observation.allocated.contains(parent)
                 })
             {
-                observation.allocated.insert(entry.card.clone());
-                observation.selected.push(entry);
+                let encoded_bytes = usize::try_from(observation.hash.count() - bytes_before)?;
+                let bytes = self.prefix_bytes + encoded_bytes + entry.decoded_bytes() + 1;
+                let budget = PREFIX_WINDOW_BYTES;
+                #[cfg(test)]
+                let budget = PREFIX_WINDOW_FIXTURE.with(|limit| limit.get().unwrap_or(budget));
+                if bytes <= budget {
+                    self.prefix_bytes = bytes;
+                    observation.allocated.insert(entry.card.clone());
+                    observation.selected.push(entry);
+                } else {
+                    // Keep the overlay in goal order. This pass can still
+                    // update the durable goal witnesses. Accepted work changes
+                    // the basis and leaves less of the proof to prepare.
+                    self.prefix_full = true;
+                }
             }
         }
         let mut observation = self.observation.take().unwrap();
@@ -480,12 +508,13 @@ impl Publication {
             if checkpoint().await {
                 return Ok(false);
             }
+            let encoded = serde_json::to_vec(&proof[self.proof_index])?;
+            ensure!(self.payload.len() + encoded.len() + 1 < super::CAPTURE_BYTES,
+                "Opening priority prefix exceeds its byte budget");
             if self.proof_index != 0 {
                 self.payload.push(b',');
             }
-            serde_json::to_writer(&mut self.payload, &proof[self.proof_index])?;
-            ensure!(self.payload.len() < super::CAPTURE_BYTES,
-                "Opening priority prefix exceeds its byte budget");
+            self.payload.extend(encoded);
             self.proof_index += 1;
         }
         if !self.encoded {
@@ -1427,7 +1456,7 @@ pub(super) async fn extended_draft(
     let mut pass = Pass::new(basis.clone(), input, day.fresh, clock.sequence, None, 0);
     let mut updates = Vec::new();
     let mut update_bytes = 0;
-    while clock.priority != 0 && pass.prefix.len() < pass.input.limit {
+    while clock.priority != 0 && !pass.prefix_full && pass.prefix.len() < pass.input.limit {
         ensure!(!stopped(), OpeningProjectionExpired);
         pass.roots = goals::roots_resumable(db, pass.cursor, &checkpoint).await?.into();
         if pass.roots.is_empty() {
@@ -1472,6 +1501,89 @@ pub(super) async fn extended_draft(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn large_priority_allowance_publishes_and_refills_a_bounded_prefix() -> Result<()> {
+        use super::super::{Lane, add_new, commit_slot, order, refresh_parent, turn};
+        use crate::{Database, catalog, chess, db, queue_store, writer::Writer};
+
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("large-priority.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = chrono::Utc::now().timestamp();
+        let day_key = super::super::day_at(now)?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=2,tactic_limit=0", [])?;
+        for (name, moves) in [("Main line", &["e2e4", "e7e5", "g1f3"][..]), ("Later goal", &["d2d4"][..])] {
+            catalog::save_opening(&db, &catalog::OpeningInput {
+                name: name.into(),
+                color: "white".into(),
+                start_at: 0,
+                route: chess::Route {
+                    fen: chess::fen(&chess::position("")?),
+                    moves: moves.iter().map(|movement| (*movement).to_owned()).collect(),
+                },
+            }, None)?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        super::super::prepare_test_day(&mut db, now)?;
+        let card = |movement: &str| db.query_row(
+            "SELECT id FROM cards WHERE answers=json_array(?1)",
+            [movement], |row| row.get::<_, String>(0),
+        );
+        let first = card("e2e4")?;
+        let next = card("g1f3")?;
+        let later = card("d2d4")?;
+        for target in [&next, &later] {
+            let epoch = crate::opening_catalog::reply_epoch(&db, target)?.context("Missing reply")?;
+            goals::join(&db, target, epoch)?;
+        }
+        let dataset = db::dataset(&db)?;
+        let writer = Writer::start(db, None)?;
+        let make_turn = |lane| tokio::task::block_in_place(|| PREFIX_WINDOW_FIXTURE.with(|limit| {
+            let previous = limit.replace(Some(300));
+            let result = turn(&path, &writer, now, lane, &mut None);
+            limit.set(previous);
+            result
+        }));
+        let check_prefix = |read: &Connection, expected: &str| -> Result<()> {
+            let basis = Basis::current(read)?.context("Missing basis")?;
+            let mut scan = PrefixScan::bounded(300);
+            let prefix = crate::daily_plan::complete_inline(scan.resume(read, &basis, &async || false))?
+                .flatten().context("Missing published prefix")?;
+            assert_eq!(prefix, vec![Proof { card: expected.into(), parents: vec![] }]);
+            assert_eq!(order::peek_test(read, now)?, Some((expected.into(), "opening".into())));
+            Ok(())
+        };
+
+        make_turn(Lane::Openings)?;
+        check_prefix(&Database::read(&path)?, &first)?;
+
+        let request = "f0000000000000000000000000000000";
+        let command = serde_json::from_value(json!({
+            "dataset":dataset, "day":day_key, "request":request, "kind":"opening", "quantity":1
+        }))?;
+        writer.submit(false, move |db| add_new::submit(db, command, now))?.wait().await?;
+        make_turn(Lane::AddNew)?;
+        let read = Database::read(&path)?;
+        assert!(matches!(add_new::status(&read, request, &dataset)?, add_new::Reply::Added { added: 1 }));
+        assert_eq!(super::super::day(&read, &day_key)?.unwrap().opening_limit, 3);
+        check_prefix(&read, &first)?;
+        drop(read);
+
+        writer.submit(false, move |db| {
+            let tx = db.transaction()?;
+            commit_slot(&tx, &first, now)?;
+            tx.execute("INSERT INTO learning VALUES(?1,1.0,1.0,?2,?3)", (&first, now, now + 86_400))?;
+            refresh_parent(&tx, &first, now)?;
+            tx.commit()?;
+            Ok(())
+        })?.wait().await?;
+        make_turn(Lane::Openings)?;
+        let read = Database::read(&path)?;
+        check_prefix(&read, &next)?;
+        assert_eq!(super::super::day(&read, &day_key)?.unwrap().opening_limit, 3);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn waiting_priority_slot_comparison_seeks_by_ordinal_on_fresh_and_upgraded_databases() -> Result<()> {

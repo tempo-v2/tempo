@@ -354,6 +354,13 @@ pub struct Proof {
     pub parents: Vec<String>,
 }
 
+impl Proof {
+    pub(crate) fn decoded_bytes(&self) -> usize {
+        size_of::<Self>() + self.card.len()
+            + self.parents.iter().map(|parent| size_of::<String>() + parent.len()).sum::<usize>()
+    }
+}
+
 const PROJECTION_MATCH: &str =
     "day=?1 AND openings=?2 AND priority=?3 AND commitments=?4 AND paused=?5 AND allowance=?6";
 
@@ -481,8 +488,7 @@ impl PrefixScan {
                 .ok_or_else(|| anyhow::anyhow!("Missing opening priority proof"))?;
             self.decode += items.byte_offset();
             if self.capture_limit.is_some() {
-                self.decoded_bytes += size_of::<Proof>() + entry.card.len()
-                    + entry.parents.iter().map(|parent| size_of::<String>() + parent.len()).sum::<usize>();
+                self.decoded_bytes += entry.decoded_bytes();
                 ensure!(self.within_budget(self.payload.len(), self.decoded_bytes), crate::daily_store::Preparing);
             }
             self.entries.push(entry);
