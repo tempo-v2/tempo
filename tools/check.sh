@@ -385,6 +385,7 @@ case "${1:-develop}" in
     check_boundary queue_store::settings_tests::schema_103_preserves_settings_and_frozen_days_and_accepts_larger_targets
     check_boundary daily_store::tests::predecessor_queue_seed_fixture_requires_the_real_pause_schema_afterward
     check_boundary daily_store::tests::tactics_pause_fences_prepared_next_and_preserves_reviews_and_the_daily_target
+    check_boundary daily_store::tests::large_tactic_target_and_add_new_publish_complete_staged_lanes
     check_boundary review::tests::opening_queue_failure_rolls_back_accepted_assessment_and_receipt
     check_boundary book_recovery_tests::games_archive_and_comparison_progress_during_held_and_failed_book_capture
     check_boundary book_recovery_tests::book_worker_checkpoint_rolls_back_again_learning_repeat_and_chain

@@ -322,9 +322,15 @@ pub(super) async fn turn(
         )
         .optional()?
     else {
+        if matches!(kind, Kind::Tactic) {
+            quantum.tactic_add_build.take();
+        }
         return Ok(false);
     };
     if request.day != today || request.expires <= now {
+        if matches!(kind, Kind::Tactic) {
+            quantum.tactic_add_build.take();
+        }
         let outcome = if request.day != today {
             "expired"
         } else {
@@ -359,6 +365,9 @@ pub(super) async fn turn(
         super::tactics_paused(&tx)?
     };
     if day.intake_held || paused {
+        if !opening {
+            quantum.tactic_add_build.take();
+        }
         tx.commit()?;
         return preparation.write_resumable(deadline, move |db| {
             let tx = db.transaction_with_behavior(Immediate)?;
@@ -417,9 +426,37 @@ pub(super) async fn turn(
     let ceiling = baseline
         .checked_add(request.quantity as usize)
         .context("Introduction limit overflow")?;
+    if !opening {
+        let TacticPreparation::Complete { draft, count } = prepare_tactic_page(
+            tx, preparation, &day, clock.tactics, ceiling - used, Some((&request.request, baseline - used)),
+            deadline, &quantum.tactic_add_build,
+        ).await? else {
+            return Ok(true);
+        };
+        let added = count.saturating_sub(baseline - used);
+        let checked = preparation.write_resumable(deadline, move |db| {
+            let tx = db.transaction_with_behavior(Immediate)?;
+            let now = Utc::now().timestamp();
+            if day_at(now)? != request.day || now >= request.expires || !draft_current(&tx, &day, &draft)? {
+                return Ok(false);
+            }
+            if added != 0 {
+                if !publish_slot_count(&tx, &day, &draft, count)? {
+                    return Ok(false);
+                }
+                tx.execute("UPDATE daily_day SET tactic_extra=tactic_extra+?2 WHERE day=?1",
+                    (&day.key, baseline - old_limit + added))?;
+            }
+            finish(&tx, &request.request, "added", Some(added))?;
+            tx.commit()?;
+            Ok(true)
+        }).await?;
+        quantum.tactic_add_build.take();
+        return Ok(checked);
+    }
     let mut proposed = day.clone();
-    let (mut draft, overlay) = if opening {
-        proposed.opening_limit = ceiling;
+    proposed.opening_limit = ceiling;
+    let (mut draft, overlay) = {
         let stopped = || preparation.stopped(deadline);
         if request.opening_focus.is_some() {
             let checkpoint = async || {
@@ -444,9 +481,6 @@ pub(super) async fn turn(
                 )),
             )
         }
-    } else {
-        proposed.tactic_limit = ceiling;
-        (capture_tactic_draft(&tx, &proposed, clock.tactics, quantum).await?, None)
     };
     let added = draft.selected.len().saturating_sub(baseline - used);
     tx.commit()?;
@@ -490,9 +524,8 @@ pub(super) async fn turn(
             }
             let change = baseline - old_limit + added;
             tx.execute(
-                "UPDATE daily_day SET opening_extra=opening_extra+CASE WHEN ?2 THEN ?3 ELSE 0 END,
-                 tactic_extra=tactic_extra+CASE WHEN ?2 THEN 0 ELSE ?3 END WHERE day=?1",
-                (&day.key, opening, change),
+                "UPDATE daily_day SET opening_extra=opening_extra+?2 WHERE day=?1",
+                (&day.key, change),
             )?;
             if let Some(((inline, generation), through)) = &prepared_overlay {
                 let basis = crate::opening_priority::Basis::current(&tx)?

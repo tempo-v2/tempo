@@ -110,6 +110,8 @@ struct Quantum {
     empty_order_retry: Cell<Option<order::EmptyOrderRetry>>,
     opening_retry_scan: RefCell<Option<order::OpeningRetryScan>>,
     correction_cursor: Cell<game_openings::correction_count::Cursor>,
+    tactic_build: RefCell<Option<TacticBuild>>,
+    tactic_add_build: RefCell<Option<TacticBuild>>,
     idle_reader: RefCell<Option<Connection>>,
     game_scan: RefCell<Option<game_openings::ScanContinuation>>,
     game_prefixes: game_openings::PrefixCache,
@@ -1062,13 +1064,46 @@ fn charged(db: &Connection, day: &Day, kind: &str) -> Result<usize> {
 
 #[cfg(test)]
 fn tactic_draft(db: &Connection, day: &Day, version: i64) -> Result<Draft> {
-    daily_plan::complete_inline(capture_tactic_draft(db, day, version, &Quantum::default()))
+    let limit = day.tactic_limit.saturating_sub(charged(db, day, "tactic")?);
+    let mut draft = tactic_lane_draft(version);
+    let mut after = String::new();
+    loop {
+        let page = capture_tactic_page(db, day, &after, limit - draft.selected.len())?;
+        draft.selected.extend(page.selected);
+        if page.complete {
+            return Ok(draft);
+        }
+        after = page.after;
+    }
 }
 
-async fn capture_tactic_draft(
-    db: &Connection, day: &Day, version: i64, quantum: &Quantum,
-) -> Result<Draft> {
-    let limit = day.tactic_limit.saturating_sub(charged(db, day, "tactic")?);
+fn tactic_lane_draft(version: i64) -> Draft {
+    Draft {
+        selected: Vec::new(),
+        kind: "tactic",
+        version,
+        priority: 0,
+        staged: None,
+        source: "standard",
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TACTIC_CAPTURE_TEST_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+struct TacticPage {
+    selected: Vec<(Selection, i64)>,
+    after: String,
+    complete: bool,
+}
+
+fn capture_tactic_page(db: &Connection, day: &Day, after: &str, remaining: usize) -> Result<TacticPage> {
+    let mut page = TacticPage { selected: Vec::new(), after: after.into(), complete: true };
+    if remaining == 0 {
+        return Ok(page);
+    }
     let mut query = db.prepare_cached(
         "WITH page AS MATERIALIZED (
            SELECT card_id,availability_version,schedule_version
@@ -1083,39 +1118,142 @@ async fn capture_tactic_draft(
            AND NOT EXISTS(SELECT 1 FROM daily_new n WHERE n.day=?4 AND n.generation=0 AND n.card_id=page.card_id AND n.committed=1)
          FROM page ORDER BY card_id",
     )?;
-    let mut selected = Vec::new();
-    let mut after = String::new();
+    // The page can insert at most 126 rows including the count trigger,
+    // leaving room for stage expiry renewal in the same write transaction.
+    let page_size = (BATCH - 1).min(remaining);
+    let mut rows = query.query((after, page_size, day.high_water, &day.key))?;
+    let mut scanned = 0;
     let mut bytes = 0;
-    while selected.len() < limit {
-        quantum.checkpoint().await;
-        let page_size = BATCH.min(limit - selected.len());
-        let mut rows = query.query((&after, page_size, day.high_water, &day.key))?;
-        let mut scanned = 0;
-        while let Some(row) = rows.next()? {
-            let card: String = row.get(0)?;
-            after.clone_from(&card);
-            scanned += 1;
-            if row.get::<_, bool>(2)? {
-                bytes += card.len() + size_of::<(Selection, i64)>();
-                ensure!(bytes <= CAPTURE_BYTES, "Daily tactics exceed their capture budget");
-                selected.push((Selection { card, waiting_on: Vec::new() }, row.get(1)?));
-                if selected.len() == limit {
-                    break;
-                }
-            }
+    let budget = CAPTURE_BYTES;
+    #[cfg(test)]
+    let budget = TACTIC_CAPTURE_TEST_BYTES.with(|bytes| bytes.get().unwrap_or(budget));
+    while let Some(row) = rows.next()? {
+        let card = row.get_ref(0)?.as_str()?;
+        let eligible = row.get::<_, bool>(2)?;
+        let cost = card.len() * 2 + size_of::<(Selection, i64)>();
+        ensure!(cost <= budget, "Tactic address exceeds its capture budget");
+        if bytes + cost > budget {
+            page.complete = false;
+            return Ok(page);
         }
-        if scanned < page_size {
-            break;
+        bytes += cost;
+        page.after.clear();
+        page.after.push_str(card);
+        scanned += 1;
+        if eligible {
+            page.selected.push((Selection { card: card.into(), waiting_on: Vec::new() }, row.get(1)?));
         }
     }
-    Ok(Draft {
-        selected,
-        kind: "tactic",
-        version,
-        priority: 0,
-        staged: None,
-        source: "standard",
-    })
+    page.complete = scanned < page_size || page.selected.len() == remaining;
+    Ok(page)
+}
+
+#[derive(Clone)]
+struct TacticBuild {
+    day: Day,
+    version: i64,
+    generation: Option<i64>,
+    limit: usize,
+    after: String,
+    count: usize,
+    request: Option<String>,
+}
+
+enum TacticPreparation {
+    More,
+    Complete { draft: Draft, count: usize },
+}
+
+async fn prepare_tactic_page(
+    tx: rusqlite::Transaction<'_>,
+    preparation: Preparation<'_>,
+    day: &Day,
+    version: i64,
+    limit: usize,
+    addition: Option<(&str, usize)>,
+    deadline: Instant,
+    progress: &RefCell<Option<TacticBuild>>,
+) -> Result<TacticPreparation> {
+    let request = addition.map(|(request, _)| request);
+    // The same Queue fence authorizes every snapshot and the final head
+    // switch. The cursor is private, and the previous head stays published.
+    let previous = progress.borrow().clone();
+    let mut build = match previous {
+        Some(build) if build.request.as_deref() == request && build.limit == limit
+            && build.version == version && build.day.key == day.key
+            && draft_current(&tx, &build.day, &tactic_lane_draft(build.version))? => build,
+        _ => {
+            progress.take();
+            TacticBuild {
+                day: day.clone(),
+                version,
+                generation: None,
+                limit,
+                after: String::new(),
+                count: 0,
+                request: request.map(str::to_owned),
+            }
+        }
+    };
+    let page = capture_tactic_page(&tx, &build.day, &build.after, limit - build.count)?;
+    tx.commit()?;
+
+    let mut draft = tactic_lane_draft(version);
+    if page.complete && build.generation.is_none()
+        && match addition {
+            Some((_, prior_limit)) => page.selected.len() <= prior_limit,
+            None => day.tactic_limit <= INLINE_NEW_SLOTS && day.tactic_head == 0,
+        }
+    {
+        let count = page.selected.len();
+        draft.selected = page.selected;
+        return Ok(TacticPreparation::Complete { draft, count });
+    }
+    let generation = match build.generation {
+        Some(generation) => generation,
+        None => preparation.write_resumable(deadline, stage_allocation(day.key.clone(), "tactic")).await?,
+    };
+    let count = build.count;
+    let selected = page.selected.len();
+    let write_day = build.day.clone();
+    let fence = tactic_lane_draft(build.version);
+    let staged = preparation.write_resumable(deadline, move |db| {
+        let tx = db.transaction_with_behavior(Immediate)?;
+        let now = Utc::now().timestamp();
+        if day_at(now)? != write_day.key || !draft_current(&tx, &write_day, &fence)? {
+            return Ok(false);
+        }
+        if staged_slot_count(&tx, generation, now)? != Some(count) {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        let writes_before = tx.total_changes();
+        tx.execute("UPDATE daily_new_stage SET expires=?2 WHERE generation=?1",
+            (generation, now + 120))?;
+        insert_slots(&tx, &write_day.key, "tactic", generation, count, &page.selected)?;
+        if staged_slot_count(&tx, generation, now)? != Some(count + selected) {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        assert!(tx.total_changes() - writes_before <= 128, "Tactic page exceeded the writer budget");
+        tx.commit()?;
+        Ok(true)
+    }).await?;
+    if !staged {
+        progress.take();
+        return Ok(TacticPreparation::More);
+    }
+    build.generation = Some(generation);
+    build.count += selected;
+    build.after = page.after;
+    let count = build.count;
+    progress.replace(Some(build));
+    if page.complete {
+        draft.staged = Some(generation);
+        Ok(TacticPreparation::Complete { draft, count })
+    } else {
+        Ok(TacticPreparation::More)
+    }
 }
 
 struct Authored {
@@ -2248,30 +2386,35 @@ fn draft_current(tx: &Connection, day: &Day, draft: &Draft) -> Result<bool> {
                     current.fresh == day.fresh && current.opening_paused == day.opening_paused
                 } else {
                     current.tactic_first_grades == day.tactic_first_grades
+                        && current.tactic_limit == day.tactic_limit
                 }
         })
         && (!opening || draft.priority == clock.priority))
 }
 
+fn staged_slot_count(tx: &Connection, generation: i64, now: i64) -> Result<Option<usize>> {
+    Ok(tx.query_row(
+        "SELECT coalesce((SELECT total FROM daily_new_size
+         WHERE day=s.day AND kind=s.kind AND generation=s.generation),0)
+         FROM daily_new_stage s WHERE generation=?1 AND expires>?2",
+        (generation, now), |row| row.get(0),
+    ).optional()?)
+}
+
 fn publish_slots(tx: &Connection, day: &Day, draft: &Draft) -> Result<bool> {
+    publish_slot_count(tx, day, draft, draft.selected.len())
+}
+
+fn publish_slot_count(tx: &Connection, day: &Day, draft: &Draft, expected: usize) -> Result<bool> {
     if !draft_current(tx, day, draft)? {
         return Ok(false);
     }
     let opening = draft.kind == "opening";
     let head = day.head(draft.kind);
-    if let Some(generation) = draft.staged {
-        let count = tx
-            .query_row(
-                "SELECT coalesce((SELECT total FROM daily_new_size
-             WHERE day=s.day AND kind=s.kind AND generation=s.generation),0)
-             FROM daily_new_stage s WHERE generation=?1 AND expires>?2",
-                (generation, Utc::now().timestamp()),
-                |row| row.get::<_, usize>(0),
-            )
-            .optional()?;
-        if count != Some(draft.selected.len()) {
-            return Ok(false);
-        }
+    if let Some(generation) = draft.staged
+        && staged_slot_count(tx, generation, Utc::now().timestamp())? != Some(expected)
+    {
+        return Ok(false);
     }
     // Generation zero also holds charged cards. Retire its bounded
     // uncommitted rows before switching so later charges can occupy those keys.
@@ -2737,11 +2880,25 @@ async fn turn_controlled(
         }
         return order::replace_due(path, preparation, key, generation, coverage, deadline, quantum).await;
     }
-    if matches!(lane, Lane::Tactics) && day.tactics != Some(clock.tactics) && !tactics_paused(&tx)? {
-        let mut draft = capture_tactic_draft(&tx, &day, clock.tactics, quantum).await?;
-        tx.commit()?;
-        stage_if_needed(preparation, &day, &mut draft, deadline, true).await?;
-        preparation.write_resumable(deadline, move |db| activate_new(db, &day, &draft)).await?;
+    if matches!(lane, Lane::Tactics) {
+        if day.tactics == Some(clock.tactics) || tactics_paused(&tx)? {
+            quantum.tactic_build.take();
+            return Ok(false);
+        }
+        let limit = day.tactic_limit.saturating_sub(charged(&tx, &day, "tactic")?);
+        if let TacticPreparation::Complete { draft, count } = prepare_tactic_page(
+            tx, preparation, &day, clock.tactics, limit, None, deadline, &quantum.tactic_build,
+        ).await? {
+            preparation.write_resumable(deadline, move |db| {
+                let tx = db.transaction_with_behavior(Immediate)?;
+                if day_at(Utc::now().timestamp())? == day.key {
+                    publish_slot_count(&tx, &day, &draft, count)?;
+                }
+                tx.commit()?;
+                Ok(())
+            }).await?;
+            quantum.tactic_build.take();
+        }
         return Ok(true);
     }
     if matches!(lane, Lane::Openings)
@@ -9881,6 +10038,118 @@ mod tests {
         assert_eq!(resumed.tactic_head, planned.tactic_head);
         assert_eq!(lane_size(&read, &resumed, "tactic")?.0, 31);
         Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn large_tactic_target_and_add_new_publish_complete_staged_lanes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("tactic-pages.sqlite3");
+        let mut db = Database::init(&path)?;
+        let now = Utc::now().timestamp();
+        let key = day_at(now)?;
+        let saved = queue_store::new_opening_settings(&db)?;
+        let dataset = saved.dataset.clone();
+        queue_store::save_new_opening_settings(&db, crate::queue::UpdateNewOpeningSettings {
+            dataset: saved.dataset, revision: saved.revision, paused: false, tactics_paused: Some(false),
+            ordering: crate::queue::NewOpeningOrder::Standard, opening_limit: Some(0),
+            tactic_limit: Some(130),
+        })?;
+        tactic(&db, "due-tactic", Some(now - 30))?;
+        let label = |index| format!("new-tactic-{index:03}-{}", "a".repeat(96));
+        for index in 0..133 {
+            tactic(&db, &label(index), None)?;
+        }
+        while !queue_store::seed_batch(&mut db)? {}
+        let writer = Writer::start(db, None)?;
+        let guard = WorkerSqlGuard::default();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let worker = tokio::task::spawn_blocking({
+            let path = path.clone();
+            let writer = writer.clone();
+            let guard = guard.clone();
+            move || {
+                SCHEDULER_SQL_GUARD.with(|current| current.replace(Some(guard)));
+                // The addresses exceed this budget in aggregate, but every
+                // bounded read can stage a fresh prefix of the exact plan.
+                TACTIC_CAPTURE_TEST_BYTES.set(Some(8 * 1024));
+                let result = run(&path, writer, shutdown);
+                TACTIC_CAPTURE_TEST_BYTES.set(None);
+                SCHEDULER_SQL_GUARD.with(|current| current.replace(None));
+                result
+            }
+        });
+        let verified = async {
+            let read = Database::read(&path)?;
+            let plan = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    if let Some(plan) = day(&read, &key)?
+                        && plan.tactic_head != 0
+                        && order::published_order(&read, &key)?.is_some()
+                    {
+                        break Ok::<Day, anyhow::Error>(plan);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.context("Bounded tactic capture never published the daily lane")??;
+            assert_eq!(lane_size(&read, &plan, "tactic")?, (130, 130));
+            let status = counts(&read, now)?.context("Missing Study counts")?;
+            assert_eq!(status["new"], 130);
+            assert_eq!(status["reviews"], 1);
+            let mut ordered = read.prepare(
+                "SELECT card_id FROM daily_new WHERE day=?1 AND generation=?2 AND kind='tactic'
+                 ORDER BY ordinal",
+            )?;
+            let cards = ordered.query_map((&key, plan.tactic_head), |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(cards, (0..130).map(label).collect::<Vec<_>>());
+            let due = writer.foreground(|db| {
+                let issued = open_study(db)?.context("Missing due review")?;
+                let card: String = db.query_row("SELECT card_id FROM queue_issued", [], |row| row.get(0))?;
+                assert_eq!(card, "due-tactic");
+                Ok(issued.attempt)
+            }).await?;
+
+            let request = "ad000000000000000000000000000007";
+            let submit_dataset = dataset.clone();
+            let submit_day = key.clone();
+            writer.foreground(move |db| {
+                let command = serde_json::from_value(json!({
+                    "request":request, "day":submit_day, "dataset":submit_dataset,
+                    "kind":"tactic", "quantity":2
+                }))?;
+                assert!(matches!(add_new::submit(db, command, now)?, add_new::Reply::Pending));
+                Ok(())
+            }).await?;
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    match add_new::status(&read, request, &dataset)? {
+                        add_new::Reply::Pending => tokio::time::sleep(Duration::from_millis(10)).await,
+                        add_new::Reply::Added { added } => break Ok::<usize, anyhow::Error>(added),
+                        _ => anyhow::bail!("Tactic addition failed"),
+                    }
+                }
+            }).await.context("Bounded tactic capture never settled Add New")??;
+            let expanded = day(&read, &key)?.context("Missing updated Study day")?;
+            assert_ne!(plan.tactic_head, expanded.tactic_head);
+            assert_eq!(expanded.tactic_limit, 132);
+            assert_eq!(lane_size(&read, &expanded, "tactic")?, (132, 132));
+            let replay_day = key.clone();
+            writer.foreground(move |db| {
+                let command = serde_json::from_value(json!({
+                    "request":request, "day":replay_day, "dataset":dataset,
+                    "kind":"tactic", "quantity":2
+                }))?;
+                assert!(matches!(add_new::submit(db, command, now)?, add_new::Reply::Added { added: 2 }));
+                assert_eq!(open_study(db)?.context("Add New interrupted the due review")?.attempt, due);
+                Ok(())
+            }).await?;
+            assert_eq!(day(&read, &key)?.unwrap().tactic_head, expanded.tactic_head);
+            Ok::<(), anyhow::Error>(())
+        }.await;
+        stop.send(true)?;
+        worker.await??;
+        assert_worker_guard(&guard);
+        verified
     }
 
     #[test]
