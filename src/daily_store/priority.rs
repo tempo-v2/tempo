@@ -1465,6 +1465,24 @@ pub(super) async fn extended_draft(
     } else {
         (None, None, None)
     };
+    if let (None, Some(frontier)) = (published, through) {
+        return Ok(Extension {
+            draft: Draft {
+                selected: Vec::new(),
+                kind: "opening",
+                version: clock.openings,
+                source: "standard",
+                priority: clock.priority,
+                staged: None,
+            },
+            prefix: Vec::new(),
+            through: frontier,
+            basis,
+            revision,
+            retained_through: through,
+            updates: Vec::new(),
+        });
+    }
     let input = capture_opening_rows(db, day, clock, &checkpoint).await?
         .compile_resumable(&checkpoint, &stopped).await?;
     let mut pass = Pass::new(basis.clone(), input, day.fresh, clock.sequence, None, 0);
@@ -1505,8 +1523,7 @@ pub(super) async fn extended_draft(
         .context(OpeningProjectionExpired)?;
     let unvisited_frontier = through.is_some_and(|through| through > pass.cursor) && !pass.exhausted;
     let shorter_proof = published.is_some_and(|count| pass.prefix.len() < count);
-    let older_commitments = published.is_none() && through.is_some();
-    if shorter_proof || older_commitments || unvisited_frontier {
+    if shorter_proof || unvisited_frontier {
         // An unfilled request cannot replace a compatible priority proof
         // with ordinary candidates past a shorter captured frontier.
         draft.selected.clear();
@@ -1610,7 +1627,21 @@ mod tests {
             }));
             let original = command()?;
             writer.submit(false, move |db| add_new::submit(db, original, now))?.wait().await?;
-            make_turn(Lane::AddNew)?;
+            if index == 0 {
+                make_turn(Lane::AddNew)?;
+            } else {
+                use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+                let read = Database::read(&path)?;
+                read.authorizer(Some(|context: AuthContext<'_>| match context.action {
+                    AuthAction::Read { table_name: "opening_catalog_head" | "opening_priority", .. } =>
+                        Authorization::Deny,
+                    _ => Authorization::Allow,
+                }));
+                let (_running, stop) = tokio::sync::watch::channel(false);
+                let preparation = Preparation::Required(&writer, &stop);
+                assert!(add_new::turn(&read, preparation, now, add_new::Kind::Opening, &Quantum::default()).await?);
+            }
             let replay = command()?;
             assert!(matches!(writer.submit(false, move |db| add_new::submit(db, replay, now))?
                 .wait().await?, add_new::Reply::Added { added: 0 }));
