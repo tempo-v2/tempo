@@ -246,7 +246,7 @@ export function OpeningAnalysis({ data, book, side, practiceColor, next, dataset
       })}
     </div>}
     <div className="analysis-actions">
-      {game && <a href={explorerLink(fen, color)} target="_blank" rel="noreferrer">Open game examples in Lichess Explorer</a>}
+      {game && <a href={explorerLink(fen, color ?? side)} target="_blank" rel="noreferrer">Open game examples in Lichess Explorer</a>}
       {legal.size > suggested.length && <button type="button" onClick={() => setShowAll(value => !value)}>
         {showAll ? "Show suggested moves" : "Show all legal moves"}
       </button>}

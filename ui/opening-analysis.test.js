@@ -509,7 +509,8 @@ test("game and opening draft ask Stockfish only for the explicitly chosen positi
 test("mounted move analysis publishes incremental depth, sorts by practice turn, and bounds streamed frames", async t => {
   const { OpeningAnalysis, useOpeningAnalysis } = await analysisModule();
   function Analysis(props) {
-    return createElement(OpeningAnalysis, { ...props, data: useOpeningAnalysis(props), side: "white" });
+    return createElement(OpeningAnalysis, { ...props, data: useOpeningAnalysis(props),
+      side: props.game.turn() === "w" ? "white" : "black" });
   }
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
@@ -562,6 +563,14 @@ test("mounted move analysis publishes incremental depth, sorts by practice turn,
       assert.doesNotMatch(document.body.textContent, /depth 20|\+2\.00/);
     }
     assert.equal(engineCalls, 3);
+
+    const reply = new Chess();
+    reply.move("e4");
+    await act(async () => root.render(createElement(Analysis, {
+      ...props, game: reply, route: { fen: game.fen(), moves: ["e2e4"] }, book: null,
+    })));
+    const explorer = document.querySelector(".analysis-actions a").getAttribute("href");
+    assert.equal(new URL(explorer).searchParams.get("color"), "black");
   } finally {
     await act(async () => root.unmount());
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;
