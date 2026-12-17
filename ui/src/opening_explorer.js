@@ -32,7 +32,7 @@ export async function mastersResults(fen, legal, signal) {
     if (bytes > maxBytes) await reader.cancel();
     reader.releaseLock();
   }
-  const { moves } = JSON.parse(text + decoder.decode());
+  const { moves, white, draws, black } = JSON.parse(text + decoder.decode());
   if (!Array.isArray(moves) || moves.length > legal.size) throw new Error("Incomplete Masters results.");
   const results = new Map();
   for (const { uci: providerUci, white, draws, black } of moves) {
@@ -47,5 +47,8 @@ export async function mastersResults(fen, legal, signal) {
     }
     results.set(uci, { white, draws, black });
   }
-  return results;
+  const total = [white, draws, black, white + draws + black].every(n => Number.isSafeInteger(n) && n >= 0)
+    && white + draws + black >= [...results.values()].reduce((sum, row) => sum + row.white + row.draws + row.black, 0)
+    ? white + draws + black : null;
+  return { moves: [...results].map(([uci, counts]) => ({ uci, ...counts })), total };
 }

@@ -467,24 +467,23 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   function stageMove() {
     if (canStage && alternative) change(notation(position(viewingRoute, basePly + 1)));
   }
-  return <section aria-label={authorized ? "Edit repertoire line" : undefined}>
+  return <section className="opening-line-editor" aria-label={authorized ? "Edit repertoire line" : undefined}>
     {authorized && <><h1>Edit line</h1>{!desktop && <h2>{line.name}</h2>}</>}
-    <div className="split">{authorized && <div inert={comparingEdit || undefined}>
+    <div className="split opening-editor-split">{authorized && <div inert={comparingEdit || undefined}>
       <WorkspaceBoard game={board} focusTimeline orientation={line.color} identity={line.id} analysis={analysis}
         threatActive={!comparingEdit}
         history={history} ply={ply} seek={setCursor} enabled={toolsOpen && !comparingEdit ? enabled : null}
-        onRejectedMove={() => sounds.play("illegal")} onMove={comparingEdit || ply >= 1024 ? undefined : explore}>
-        {(exploration || replacement) && <div className="controls">
+        onRejectedMove={() => sounds.play("illegal")} onMove={comparingEdit || ply >= 1024 ? undefined : explore} />
+    </div>}<div tabIndex={authorized && desktop ? 0 : undefined} role={authorized ? "region" : undefined}
+      aria-label={authorized ? "Line details" : undefined}>
+      {authorized && (exploration || replacement) && <div className="controls opening-stage-actions" inert={comparingEdit || undefined}>
           {exploration && <button type="button" onClick={returnToLine}>Back to line</button>}
           {replacement && !exploration && <button type="button" onClick={() => {
             setSavedView(!savedView);
             setCursor(savedView ? replacement.ply + 1 : replacement.ply);
           }}>{savedView ? "View staged reply" : "View saved line"}</button>}
-          {canStage && alternative && <button type="button" onClick={stageMove}>Use {alternative.san} in this edit</button>}
-        </div>}
-      </WorkspaceBoard>
-    </div>}<div tabIndex={authorized && desktop ? 0 : undefined} role={authorized ? "region" : undefined}
-      aria-label={authorized ? "Line details" : undefined}>
+          {canStage && alternative && <button className="primary" type="button" onClick={stageMove}>Use {alternative.san} in this edit</button>}
+      </div>}
       {authorized && <div inert={comparingEdit || undefined}>
       {desktop && <h2>{line.name}</h2>}
       <label>Line moves<textarea value={text} readOnly={Boolean(initialMovement)} disabled={Boolean(saving || attempt)} maxLength={16384}

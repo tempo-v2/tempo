@@ -45,13 +45,13 @@ test("Masters castling aliases apply only to legal castling moves", async t => {
   const castle = new Chess("5k2/8/8/8/8/8/8/4K2R w K - 0 1");
   const castleLegal = legalMoves(castle);
   assert.deepEqual(castleLegal.get("e1g1"), { san: "O-O+", castle: true });
-  assert.deepEqual(await mastersResults(castle.fen(), castleLegal), new Map([["e1g1", counts]]));
+  assert.deepEqual(await mastersResults(castle.fen(), castleLegal), { moves: [{ uci: "e1g1", ...counts }], total: null });
 
   const queenside = new Chess("4k3/8/8/8/8/8/8/R3K3 w Q - 0 1");
   const queensideLegal = legalMoves(queenside);
   move = "e1a1";
   assert.deepEqual(queensideLegal.get("e1c1"), { san: "O-O-O", castle: true });
-  assert.deepEqual(await mastersResults(queenside.fen(), queensideLegal), new Map([["e1c1", counts]]));
+  assert.deepEqual(await mastersResults(queenside.fen(), queensideLegal), { moves: [{ uci: "e1c1", ...counts }], total: null });
 
   const rook = new Chess("1k6/8/8/8/8/8/K7/4R2N w - - 0 1");
   const legal = legalMoves(rook);
@@ -63,11 +63,11 @@ test("Masters castling aliases apply only to legal castling moves", async t => {
   await assert.rejects(mastersResults(rook.fen(), legal), { message: "Invalid Masters results." },
     "Display SAN cannot authorize an alias");
   move = "e1g1";
-  assert.deepEqual(await mastersResults(rook.fen(), legal), new Map([["e1g1", counts]]));
+  assert.deepEqual(await mastersResults(rook.fen(), legal), { moves: [{ uci: "e1g1", ...counts }], total: null });
 
   const openH1 = new Chess("1k6/8/8/8/8/8/K7/4R3 w - - 0 1");
   const openH1Legal = legalMoves(openH1);
   move = "e1h1";
   assert.deepEqual(openH1Legal.get(move), { san: "Rh1", castle: false });
-  assert.deepEqual(await mastersResults(openH1.fen(), openH1Legal), new Map([[move, counts]]));
+  assert.deepEqual(await mastersResults(openH1.fen(), openH1Legal), { moves: [{ uci: move, ...counts }], total: null });
 });
