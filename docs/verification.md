@@ -85,6 +85,17 @@ receipts survive and that a repeat command adds no effects. Sample the
 prepared order generation across unchanged idle periods and verify that a
 real eligibility change still triggers publication.
 
+The writer gives admitted Study Next, Answer, opening-line and puzzle-move
+commands the next available turn, in arrival order within Study. An active
+transaction finishes before a new turn starts. Study retains two waiting
+admissions and the two-second claim deadline. Four consecutive Study dispatches
+leave one turn for required preparation, including startup seeding and
+publication of the prepared order. The existing rotation between general foreground and
+background work resumes when Study has no pending commands. Verify this
+through the Study Next command on SQLite by holding the active writer,
+queuing unrelated work first, and checking that both unrelated turns see the
+lease already committed.
+
 The read executors retain at most one read-only connection per existing
 physical worker for application context, Current Study, Study counts and the
 opening correction count. Each query gets its own transaction and work limits.
@@ -96,7 +107,7 @@ can start capture between 60-second deferred-proof and cleanup sweeps.
 
 Games Runner starts at most one archive or comparison turn per 100 ms cooldown. Other
 eligible Games work can claim during that interval. The background scan
-intake, detector publication, comparison feeder and comparison report apply yield to foreground
+intake, detector publication, comparison feeder, comparison report apply, and payload reclamation yield to foreground
 commands and required Queue publication through the optional writer slot.
 Admission into that slot is limited to 15 ms and the transaction receives a
 10 ms pre-commit budget. Detector apply takes at most four observations per turn. Comparison

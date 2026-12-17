@@ -4,7 +4,7 @@ use crate::{
     writer::Writer,
 };
 use anyhow::{Result, ensure};
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 use std::{
     collections::HashMap,
     path::Path,
@@ -16,15 +16,21 @@ pub(crate) use crate::game_payload_store::{MAX_PGN, Unavailable};
 
 const MANUAL_RETRY_MILLIS: i64 = 30_000;
 
+#[cfg(test)]
 pub(crate) fn reclaim_payload(db: &mut Connection, live: &[String], now: i64) -> Result<bool> {
     let tx = db.transaction()?;
-    let Reclaim::Progress { removed_output } = game_payload_store::reclaim(&tx, live, now)? else {
+    let progressed = reclaim_payload_in(&tx, live, now)?;
+    tx.commit()?;
+    Ok(progressed)
+}
+
+fn reclaim_payload_in(tx: &Transaction<'_>, live: &[String], now: i64) -> Result<bool> {
+    let Reclaim::Progress { removed_output } = game_payload_store::reclaim(tx, live, now)? else {
         return Ok(false);
     };
     if let Some(job) = removed_output {
-        job_store::finish_reclaimed_output(&tx, job)?;
+        job_store::finish_reclaimed_output(tx, job)?;
     }
-    tx.commit()?;
     Ok(true)
 }
 
@@ -172,10 +178,9 @@ impl Staging {
                 while !*shutdown.borrow() {
                     let active = leases.clone();
                     let started = Instant::now();
-                    let result = writer.recovery_until(
-                        Instant::now() + Duration::from_millis(250),
-                        &shutdown,
-                        move |db| {
+                    let result = writer.archive_write(
+                        started + Duration::from_millis(250),
+                        move |tx| {
                             let live: Vec<_> = active
                                 .try_lock()
                                 .map_err(|_| Unavailable)?
@@ -183,8 +188,8 @@ impl Staging {
                                 .filter(|(_, lease)| lease.strong_count() > 0)
                                 .map(|(id, _)| id.clone())
                                 .collect();
-                            reclaim_payload(
-                                db,
+                            reclaim_payload_in(
+                                tx,
                                 &live,
                                 chrono::Utc::now().timestamp_millis(),
                             )
@@ -474,6 +479,54 @@ mod tests {
     use super::*;
     use crate::{db::Database, job_store::UploadIdentity};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn payload_reclaimer_yields_ordinary_writer_admission() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db_path = directory.path().join("reclaim-lane.sqlite3");
+        let mut db = Database::init(&db_path)?;
+        game_payload_store::reserve(&db, "expired", Kind::Pgn, 1, 0)?;
+        game_payload_store::append(&mut db, "expired", 0, b"a")?;
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let (writer, writer_thread) = Writer::start_joinable(db, None, shutdown.clone())?;
+        let (started, entered) = tokio::sync::oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let active = writer.submit(false, move |_| {
+            let _ = started.send(());
+            held.recv_timeout(Duration::from_secs(2))?;
+            Ok(())
+        })?;
+        entered.await?;
+        let (staging, reclaimer) = Staging::start_joinable(&db_path, writer.clone(), shutdown)?;
+        let used_optional = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if writer.queued_background() != 0 {
+                    break false;
+                }
+                if writer.queued_optional() {
+                    break true;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await;
+        release.send(())?;
+        active.wait().await?;
+        let reclaimed = tokio::time::timeout(Duration::from_secs(2), staging.reclaim_progress()).await;
+        stop.send_replace(true);
+        tokio::task::spawn_blocking(move || reclaimer.join().expect("reclaimer panicked")).await??;
+        writer.close();
+        tokio::task::spawn_blocking(move || writer_thread.join().expect("writer panicked")).await??;
+        assert!(used_optional?, "Games cleanup took ordinary writer admission");
+        reclaimed?;
+        let db = Database::read(&db_path)?;
+        let still_present = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM game_payload WHERE id='expired')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+        assert!(!still_present);
+        Ok(())
+    }
 
     #[test]
     fn failed_unsealed_detector_releases_capacity_and_retries_through_admission() -> Result<()> {
