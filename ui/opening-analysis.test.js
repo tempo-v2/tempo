@@ -503,3 +503,52 @@ test("game and opening draft ask Stockfish only for the explicitly chosen positi
     delete globalThis.window;
   }
 });
+
+test("mounted move analysis publishes incremental depth, sorts by repertoire turn, and retains scores on interruption", async t => {
+  const { OpeningAnalysis, useOpeningAnalysis } = await analysisModule();
+  function Analysis(props) {
+    return createElement(OpeningAnalysis, { ...props, data: useOpeningAnalysis(props), side: "white" });
+  }
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  let controller, engineCalls = 0;
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/openings/engine-moves") {
+      engineCalls++;
+      return new Response(new ReadableStream({ start(c) { controller = c; } }),
+        { headers: { "content-type": "application/x-ndjson" } });
+    }
+    if (path === "/api/openings/maia") return Response.json({ kind: "ready", probabilities: { d2d4: .8, e2e4: .2 } });
+    return Response.json({ kind: "unavailable" });
+  });
+  const game = new Chess();
+  const props = { game, route: { fen: game.fen(), moves: [] }, book: { id: "book", color: "white" }, next: [], onMove() {} };
+  const send = (depth, moves) => controller.enqueue(new TextEncoder().encode(JSON.stringify({
+    status: "evaluated", depth, lines: moves.map(([first_move, white]) => ({ first_move, score: { kind: "centipawns", white } })),
+  }) + "\n"));
+  const rows = () => [...document.querySelectorAll(".analysis-move-row")].map(row => row.dataset.san);
+  try {
+    await act(async () => root.render(createElement(Analysis, props)));
+    await settleSources();
+    assert.deepEqual(rows(), ["d4", "e4"]);
+    await act(async () => send(8, [["e2e4", 50], ["d2d4", 10]]));
+    assert.deepEqual(rows(), ["e4", "d4"]);
+    assert.match(document.body.textContent, /depth 8\/20.*Analyzing/);
+    await act(async () => send(10, [["d2d4", 60], ["e2e4", 20]]));
+    assert.deepEqual(rows(), ["d4", "e4"]);
+    await act(async () => root.render(createElement(Analysis, { ...props, book: { id: "book", color: "black" } })));
+    await act(async () => send(12, [["e2e4", 70], ["d2d4", 30]]));
+    assert.deepEqual(rows(), ["d4", "e4"]);
+    assert.match(document.body.textContent, /depth 12\/20/);
+    await act(async () => controller.close());
+    assert.match(document.body.textContent, /depth 12\/20.*interrupted/);
+    assert.deepEqual(rows(), ["d4", "e4"]);
+    assert.equal(engineCalls, 1);
+  } finally {
+    await act(async () => root.unmount());
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});

@@ -522,3 +522,47 @@ impl Drop for Fixture {
         let _ = fs::remove_dir_all(&self.path);
     }
 }
+
+#[tokio::test]
+async fn progressive_roots_publish_complete_even_depths_from_one_search() {
+    let fixture = Fixture::new(r#"printf 'id name Stockfish progressive fixture\nuciok\n'
+while IFS= read -r line; do
+    case "$line" in
+        isready) printf 'readyok\n' ;;
+        go*)
+            printf '%s\n' "$line" >> "${0%/*}/commands"
+            for depth in 8 9 10 12 14 16 18 20; do
+                printf 'info depth %s multipv 1 score cp %s pv d8g5\n' "$depth" "$depth"
+                printf 'info depth %s multipv 2 score cp 15 pv g7f6\n' "$depth"
+                printf 'info depth %s multipv 3 score cp 9 pv g7h8\n' "$depth"
+                if [ "$depth" = 8 ]; then
+                    while [ ! -f "${0%/*}/continue" ]; do /bin/sleep .01; done
+                fi
+            done
+            printf 'bestmove d8g5\n'
+            ;;
+    esac
+done"#);
+    let stockfish = fixture.stockfish();
+    let (sender, mut frames) = tokio::sync::mpsc::channel(6);
+    let engine = stockfish.clone();
+    let work = tokio::spawn(async move {
+        engine.score_roots_until(THREE_ROOTS.into(), 20, Instant::now() + Duration::from_secs(5),
+            sender, std::future::pending()).await
+    });
+    let first = timeout(Duration::from_secs(2), frames.recv()).await.unwrap().unwrap();
+    let check = |frame: Analysis, expected| {
+        let Analysis::Evaluated { depth, lines, .. } = frame else { panic!("Expected evaluated frame"); };
+        assert_eq!(depth, expected);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].score, tempo_stockfish_analysis::Score::Centipawns { white: -i32::from(depth) });
+    };
+    check(first, 8);
+    assert!(!work.is_finished());
+    fs::write(fixture.path.join("continue"), "").unwrap();
+    for depth in [10, 12, 14, 16, 18] {
+        check(timeout(Duration::from_secs(2), frames.recv()).await.unwrap().unwrap(), depth);
+    }
+    check(work.await.unwrap().unwrap(), 20);
+    assert_eq!(fs::read_to_string(fixture.path.join("commands")).unwrap(), "go depth 20\n");
+}

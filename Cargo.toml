@@ -12,6 +12,7 @@ axum = "0.8"
 blake3 = "1"
 chrono = { version = "0.4", features = ["clock"] }
 fsrs = "=6.6.2"
+futures-util = { version = "0.3", default-features = false }
 http-body = "1"
 http-body-util = "0.1"
 libc = "0.2"

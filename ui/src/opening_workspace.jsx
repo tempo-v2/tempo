@@ -48,7 +48,7 @@ export function WorkspaceBoard({ identity, game, orientation, history, ply, seek
     onMove={onMove} onRejectedMove={onRejectedMove} lastMove={last && [last.from, last.to]}
     onFlip={flipBoard} shortcutScope={shortcutScope} timeline={{ seek, ply, end: history.length }}
     threatScope={threatScope} threatActive={threatActive}
-    stockfishPending={analysis.data.sources.stockfish.value.kind === "loading"}>
+    stockfishPending={analysis.data.sources.stockfish.value.kind === "loading" || analysis.data.sources.stockfish.value.pending}>
     <div className="controls opening-workspace-controls" data-board-shortcuts={shortcutScope}>
       <MoveSteps ply={ply} end={history.length} seek={seek} />
       <button type="button" onClick={flipBoard} title="Flip board (F)" aria-keyshortcuts="F">Flip board</button>

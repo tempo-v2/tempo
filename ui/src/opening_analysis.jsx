@@ -12,9 +12,56 @@ const sourceLabels = {
 
 function stockfish(reply) {
   return reply.status === "evaluated" && Array.isArray(reply.lines)
-    ? { kind: "ready", moves: reply.lines.filter(line => line?.score &&
+    ? { kind: "ready", depth: reply.depth, moves: reply.lines.filter(line => line?.score &&
       (line.score.kind === "mate" || Number.isFinite(line.score.white))) }
     : { kind: reply.status };
+}
+
+// One bounded delivery; each complete depth replaces the previous score set.
+async function streamStockfish(fen, signal, publish) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(91000)]);
+  let latest = null;
+  let reader;
+  try {
+    const response = await fetch("/api/openings/engine-moves", {
+      method: "POST", signal: deadline, headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fen, move_analysis: true }),
+    });
+    deadline.throwIfAborted();
+    if (!response.ok) throw new Error("Stockfish unavailable");
+    if (!response.headers.get("content-type")?.includes("application/x-ndjson")) {
+      const frame = stockfish(await response.json());
+      return frame.kind !== "ready" || frame.depth === 20 ? frame : { kind: "unavailable" };
+    }
+    reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "", bytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      deadline.throwIfAborted();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > 7 * (65536 + 1)) throw new Error("Oversized analysis");
+      buffer += decoder.decode(value, { stream: true });
+      let newline;
+      while ((newline = buffer.indexOf("\n")) !== -1) {
+        const frame = stockfish(JSON.parse(buffer.slice(0, newline)));
+        buffer = buffer.slice(newline + 1);
+        if (frame.kind !== "ready") return latest ? { ...latest, pending: false, incomplete: true } : frame;
+        if (!Number.isInteger(frame.depth) || frame.depth < 8 || frame.depth > 20 ||
+            frame.depth % 2 || frame.depth <= (latest?.depth ?? 0)) throw new Error("Invalid analysis depth");
+        latest = { ...frame, pending: frame.depth < 20 };
+        publish(latest);
+        if (!latest.pending) return latest;
+      }
+      if (buffer.length > 65536) throw new Error("Oversized analysis frame");
+    }
+  } catch (error) {
+    if (signal.aborted) throw error;
+  } finally {
+    if (reader) await reader.cancel().catch(() => {});
+  }
+  return latest ? { ...latest, pending: false, incomplete: true } : { kind: "unavailable" };
 }
 
 function similar(reply) {
@@ -59,7 +106,9 @@ function SourceStatus({ source, state, onSettings }) {
   switch (value.kind) {
     case "empty": return null;
     case "loading": return <li role="status">Checking {label}…</li>;
-    case "ready": return null;
+    case "ready": return source === "stockfish" && Number.isInteger(value.depth)
+      ? <li role="status">Stockfish depth {value.depth}/20{value.pending ? " · Analyzing…" : value.incomplete ? " · Analysis interrupted" : ""}{value.incomplete && <>{" "}<button type="button" onClick={retry}>Retry Stockfish</button></>}</li>
+      : null;
     case "terminal": return null;
     case "dataset_changed": return <li role="status">The Tempo profile changed for {label}. Reopen Tempo to use this source.</li>;
     case "withheld": return <li>Saved replies are hidden during your active Study exercise.</li>;
@@ -90,8 +139,7 @@ export function useOpeningAnalysis({ game, route, book, dataset, staleSources, o
     if (result.kind === "dataset_changed" && !signal.aborted) onScopedDatasetChanged(source, dataset);
     return result;
   }
-  const stock = useAnalysisSource(fen, playable, async signal =>
-    stockfish(await analysisRead("openings/engine-moves", { fen, move_analysis: true }, 91000, signal)));
+  const stock = useAnalysisSource(fen, playable, (signal, publish) => streamStockfish(fen, signal, publish));
   const matches = useAnalysisSource(JSON.stringify([dataset, fen, bookKey, allRepertoires]), scopedReads && !similarChanged && Boolean(book), signal =>
     checkDataset("similar", analysisRead("openings/similar-moves", {
       dataset, fen, repertoire_id: book.id, color: book.color, other_positions: true,
@@ -142,7 +190,16 @@ export function OpeningAnalysis({ data, book, side, next, dataset, onMove, onSet
   const suggested = [...new Set([...(selectedMove ? [selectedMove] : []), ...next, ...[...evaluations.keys()].slice(0, 5),
     ...likely, ...[...distances.keys()].slice(0, 5), ...[...rated.keys()].slice(0, 5),
     ...[...master.keys()].slice(0, 5)])].filter(uci => legal.has(uci));
-  const rows = showAll ? [...new Set([...suggested, ...legal.keys()])] : suggested;
+  const ranks = new Map([...evaluations.keys()].map((uci, index) => [uci, index]));
+  const rows = (showAll ? [...new Set([...suggested, ...legal.keys()])] : suggested).sort((a, b) => {
+    // The server ranks complete root sets from the side-to-move perspective,
+    // including mate distance. Unknown values follow known ones.
+    const engineRank = uci => ranks.get(uci) ?? Infinity;
+    const probability = uci => Number.isFinite(probabilities[uci]) ? probabilities[uci] : -Infinity;
+    const byEngine = engineRank(a) - engineRank(b);
+    const byMaia = probability(b) - probability(a);
+    return color === side ? (byEngine || byMaia) : (byMaia || byEngine);
+  });
   useEffect(() => { if (highlightedMove && !rows.includes(highlightedMove)) onHighlight?.(null); }, [highlightedMove, rows, onHighlight]);
   return <section aria-label="Move analysis" className="opening-analysis">
     <h2>Move analysis</h2>

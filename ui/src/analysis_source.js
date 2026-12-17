@@ -23,7 +23,7 @@ export function useAnalysisSource(key, enabled, load) {
         if (signal.aborted) return;
       }
       if (signal.aborted) return;
-      const pending = Promise.resolve().then(() => load(signal));
+      const pending = Promise.resolve().then(() => load(signal, value => { if (!signal.aborted) setResult({ key, value }); }));
       delivery.current = pending.then(() => {}, () => {});
       const settled = delivery.current;
       try {

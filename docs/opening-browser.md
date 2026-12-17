@@ -169,9 +169,16 @@ cancels or fences the old result. Optional analysis never settles an edit.
 Move analysis posts one current FEN with `move_analysis: true` to
 `POST /api/openings/engine-moves`. The endpoint immediately admits at most one
 body reader, caps that body at 2 KiB, and ends reception after one second.
-It releases the receive slot when extraction ends. The panel accepts a complete,
-legal, distinct set of White-relative root scores at depth 20. It uses the
-existing owner-checked companion socket with a 1 KiB request, a 64 KiB reply cap, and immediate
+It releases the receive slot when extraction ends. The response streams newline-delimited JSON frames: complete, legal, distinct
+sets of White-relative root scores at depths 8, 10, 12, 14, 16, 18 and 20
+when completed by the same search. A cached final result may arrive immediately.
+The panel replaces the previous score set atomically, shows the current depth,
+and retains the last completed set if the search ends early. Candidate rows rank
+by Stockfish's side-to-move ordering on the repertoire's turn (Maia supplies
+preliminary ordering until scores arrive) and Maia probability on the opponent's turn
+(Stockfish breaks ties or supplies preliminary ordering). Unknown scores sort
+after known scores for the primary metric. It uses the
+existing owner-checked companion socket with a 1 KiB request, a 64 KiB cap per frame (at most seven frames), and immediate
 admission to one optional analysis slot. The 90-second application deadline
 includes receiving the body and socket exchange. The companion has a bounded
 search with one Stockfish thread, 16 MiB hash, a 4 MiB engine output cap and
