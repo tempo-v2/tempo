@@ -2986,12 +2986,12 @@ fn prepare_test_due(db: &mut Connection, day: &Day, clock: &Clock) -> Result<()>
     publish_due(db, &day.key, generation, clock.coverage)
 }
 
-// Historical fixtures use today's planner to seed durable Queue rows. Supply
-// the default added in schema 104 on that fixture connection only.
+// Historical fixtures can use current Queue code to seed durable rows or read
+// predecessor state. Supply the schema 104 default on that connection only.
 #[cfg(test)]
-fn with_predecessor_queue_preferences<T>(
+pub(crate) fn with_predecessor_queue_preferences<T>(
     db: &mut Connection,
-    seed: impl FnOnce(&mut Connection) -> Result<T>,
+    operation: impl FnOnce(&mut Connection) -> Result<T>,
 ) -> Result<T> {
     const DAILY_TACTIC_PAUSE_SCHEMA: i32 = 104;
     let needs_fixture = match db.prepare("SELECT tactics_paused FROM new_opening_settings LIMIT 0") {
@@ -3005,14 +3005,14 @@ fn with_predecessor_queue_preferences<T>(
         Err(error) => return Err(error.into()),
     };
     if !needs_fixture {
-        return seed(db);
+        return operation(db);
     }
     db.execute_batch(
         "CREATE TEMP VIEW new_opening_settings AS
          SELECT paused, ordering, opening_limit, tactic_limit, 0 AS tactics_paused
          FROM main.new_opening_settings",
     )?;
-    let result = seed(db);
+    let result = operation(db);
     db.execute_batch("DROP VIEW temp.new_opening_settings")?;
     result
 }
