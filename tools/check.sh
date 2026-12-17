@@ -234,6 +234,7 @@ case "${1:-develop}" in
     check_boundary tests::qualification_drain_rechecks_an_expired_empty_offer -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary tests::watch_slots_keep_analysis_and_verification_independent -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary tests::busy_or_lost_submit_replays_the_exact_frame_without_searching -p tempo-stockfish-analysis --bin tempo-tactic-worker
+    check_boundary tests::absent_cache_socket_reports_failure_and_delivers_fresh_evidence -p tempo-stockfish-analysis --bin tempo-tactic-worker
     check_boundary stalled_cache_reads_and_writes_do_not_trap_engine_results -p tempo-stockfish-analysis --test contract
     check_boundary separate_lane_does_not_wait_for_an_unfinished_exact_search -p tempo-stockfish-analysis --test contract
     check_boundary capture_publication::simplest::retained_mate_tests::retained_mate_receipt_fences_review_and_catalog_in_both_orders
