@@ -39,8 +39,11 @@ execute and pass:
   addressed original and corrected content.
 - Authored Capture commits and replays its exact receipt during a held
   browser engine request. The threat route verifies legal turns, exact move
-  notation, and bounded failure without a readable profile database. Mounted
-  tests cover the shared board shortcut, Games replay, width, and cancelled
+  notation, successive played positions, absolute advantage threshold, and
+  bounded failure without a readable profile database. Socket-independent
+  sequence tests exercise the exact Chess positions, check, cap and partial
+  failure. Mounted tests cover the shared board shortcut, Games replay,
+  numbered arrows, evaluation differences, orientation, width, and cancelled
   results.
 - Coverage forecast fixtures run with the locked chess-only Python tools project.
   Use `uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py`

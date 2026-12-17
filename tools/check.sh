@@ -34,6 +34,8 @@ case "${1:-develop}" in
     check_boundary preview_tests::authored_capture_checks_all_solver_variations_independently_of_source_links
     check_boundary preview_tests::capture_verification_is_independent_of_a_held_browser_engine
     check_boundary threat_analysis::tests::threat_http_compares_only_the_two_legal_turns
+    check_boundary threat_analysis::tests::consecutive_threats_use_played_positions_and_stop_at_decisive_advantage
+    check_boundary threat_analysis::tests::threat_sequence_stops_at_check_cap_or_optional_failure
     check_boundary tactic_import::tests::confirmed_fork_uses_selected_evidence_when_automatic_needs_both_starts
     check_boundary tactic_import::tests::confirmed_start_only_compares_an_alternate_after_a_decisive_main_loss
     check_boundary opening_engine::tests::contradictory_status_rejects_a_valid_root_pair

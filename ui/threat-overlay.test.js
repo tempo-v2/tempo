@@ -43,7 +43,9 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
   const requests = [];
   let completeSecond;
   const cp = white => ({ kind: "centipawns", white });
-  const ready = (uci, san, before, after) => Response.json({ status: "evaluated", uci, san, before, after });
+  const ready = (uci, san, before, after, extra = []) => Response.json({
+    status: "evaluated", steps: [{ uci, san, before, after }, ...extra], stop: "decisive",
+  });
   t.mock.method(globalThis, "fetch", async (path, request) => {
     assert.equal(path, "/api/analysis/threat");
     const { fen } = JSON.parse(request.body);
@@ -54,7 +56,10 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     });
     if (fen === third.fen()) return ready("c6d4", "Nd4", cp(100), cp(-50));
     assert.equal(fen, quiet.fen());
-    return ready("e7e5", "e5", cp(0), cp(0));
+    return ready("e7e5", "e5", cp(0), cp(0), [
+      { uci: "g8f6", san: "Nf6", before: cp(0), after: cp(-120) },
+      { uci: "f8c5", san: "Bc5", before: cp(-120), after: cp(-300) },
+    ]);
   });
   const h = createElement;
   const section = id => document.getElementById(id);
@@ -141,6 +146,14 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     await settle();
     await frame();
     assert.equal(width("comparison"), 8);
+    assert.equal(arrows("comparison", "#b45f50").length, 3);
+    assert.deepEqual([...section("comparison").querySelectorAll(".threat-number")].map(node => node.textContent), ["1", "2", "3"]);
+    assert.match(section("comparison").querySelector(".threat-evaluations").textContent, /Bc5 · −1.20 → −3.00/);
+    const label = section("comparison").querySelector('[data-threat-square="e5"]');
+    const beforeFlip = label.style.left;
+    await key(board("comparison"), "f");
+    await frame();
+    assert.notEqual(section("comparison").querySelector('[data-threat-square="e5"]').style.left, beforeFlip);
     assert.equal(width("line"), 17);
     await key(board("line"), "x", { repeat: true });
     assert.equal(toggle("line").getAttribute("aria-pressed"), "true");
@@ -155,6 +168,7 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     });
     await frame();
     assert.equal(threat("comparison"), undefined);
+    assert.equal(section("comparison").querySelector(".threat-number"), null);
     await act(async () => {
       document.hidden = false;
       document.dispatchEvent(new window.Event("visibilitychange"));

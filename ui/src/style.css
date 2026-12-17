@@ -773,3 +773,25 @@ button.gap-recommended:not(:disabled) { background-color: var(--emphasis); borde
 .activity-resource-grid .activity-summary {
   margin: 0;
 }
+
+
+.threat-evaluations { flex-basis: 100%; font-variant-numeric: tabular-nums; }
+.threat-evaluations ol { margin: .3rem 0; padding-left: 1.6rem; }
+.threat-evaluations li { margin-block: .15rem; }
+.threat-number {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: grid;
+  place-items: center;
+  min-width: 5%;
+  min-height: 5%;
+  padding-inline: .12em;
+  border-radius: 50%;
+  background: #a24336;
+  border: 1px solid #f7c873;
+  color: white;
+  font-size: clamp(.65rem, 2vw, 1rem);
+  font-weight: 700;
+  line-height: 1;
+  pointer-events: none;
+}
