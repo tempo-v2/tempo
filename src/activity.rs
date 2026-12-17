@@ -595,7 +595,7 @@ fn describe(operation: Operation) -> Descriptor {
             "Other Tempo Services",
             "Study Add More",
             "src/main.rs",
-            "study_add_new",
+            "add_study_new",
         ),
         Operation::StudyAdditionReceipt => (
             "Other Tempo Services",
