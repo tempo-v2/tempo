@@ -87,43 +87,38 @@ pub struct BrowseRequest {
     fen: String,
     #[serde(default)]
     scored: bool,
-    roots: Option<[String; 2]>,
+    #[serde(default)]
+    move_analysis: bool,
 }
 
 pub async fn browse(
     opening_engine: Option<crate::opening_engine::Endpoint>,
     request: BrowseRequest,
+    received_at: Instant,
 ) -> ViewResult {
     let board = chess::strict_position(&request.fen)
         .map_err(|_| ApiError(anyhow::anyhow!("InvalidRequest")))?;
-    if let Some(roots) = request.roots {
-        let legal = chess::legal(&board);
-        if roots[0] == roots[1] || !roots.iter().all(|root| legal.contains(root)) {
-            return Err(ApiError(anyhow::anyhow!("InvalidRequest")));
-        }
-        let reply = compare_replies(opening_engine.as_ref(), request.fen, roots,
-            Instant::now() + Duration::from_secs(5)).await;
-        return Ok(Json(reply).into_response());
+    if request.move_analysis && request.scored {
+        return Err(ApiError(anyhow::anyhow!("InvalidRequest")));
     }
-    let mode = if request.scored {
-        wire::EngineMode::LineReviewRoots
+    let (mode, expected_depth, seconds) = if request.move_analysis {
+        (wire::EngineMode::MoveAnalysisRoots, Some(wire::MOVE_ANALYSIS_DEPTH), wire::MOVE_ANALYSIS_SECONDS)
+    } else if request.scored {
+        (wire::EngineMode::LineReviewRoots, Some(wire::LINE_REVIEW_DEPTH), 5)
     } else {
-        wire::EngineMode::TopFive
+        (wire::EngineMode::TopFive, None, 5)
     };
-    let reply = evaluate(
+    let reply = evaluate_before(
         opening_engine.as_ref(),
-        wire::EngineRequest {
-            fen: request.fen,
-            mode,
-        },
-    )
-    .await;
+        wire::EngineRequest { fen: request.fen, mode },
+        received_at + Duration::from_secs(seconds),
+    ).await;
     let reply = match reply {
         wire::EngineReply::Evaluated {
             engine,
             depth,
             lines,
-        } if request.scored && depth == wire::LINE_REVIEW_DEPTH => {
+        } if expected_depth == Some(depth) => {
             match rank_roots(&board, lines) {
                 Ok(lines) => wire::EngineReply::Evaluated {
                     engine,
@@ -134,7 +129,7 @@ pub async fn browse(
             }
         }
         wire::EngineReply::Evaluated { .. } | wire::EngineReply::Ranked { .. }
-            if request.scored =>
+            if expected_depth.is_some() =>
         {
             wire::EngineReply::Unavailable
         }
@@ -147,7 +142,15 @@ pub async fn evaluate(
     endpoint: Option<&Endpoint>,
     request: wire::EngineRequest,
 ) -> wire::EngineReply {
-    forward(endpoint, request, Instant::now() + Duration::from_secs(5))
+    evaluate_before(endpoint, request, Instant::now() + Duration::from_secs(5)).await
+}
+
+async fn evaluate_before(
+    endpoint: Option<&Endpoint>,
+    request: wire::EngineRequest,
+    deadline: Instant,
+) -> wire::EngineReply {
+    forward(endpoint, request, deadline)
         .await
         .unwrap_or_else(|failure| match failure {
             wire::QuickRootsReply::Busy {} => wire::EngineReply::Busy,

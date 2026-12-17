@@ -458,7 +458,7 @@ async fn serve_engine(
     ensure!(service.accepts(&request.mode), "Unsupported engine operation");
     let coverage = match &request.mode {
         EngineMode::TopFive => Coverage::Top { count: 5 },
-        EngineMode::ScoredRoots | EngineMode::LineReviewRoots => Coverage::All {},
+        EngineMode::ScoredRoots | EngineMode::LineReviewRoots | EngineMode::MoveAnalysisRoots => Coverage::All {},
         EngineMode::CompareReplies { moves } => {
             let deadline = accepted_at + Duration::from_secs(5);
             let result =
@@ -525,12 +525,21 @@ async fn serve_engine(
             return Ok(());
         }
     };
-    let deadline = accepted_at + Duration::from_secs(5);
+    let deep = matches!(request.mode, EngineMode::MoveAnalysisRoots);
+    let deadline = accepted_at + Duration::from_secs(if deep { wire::MOVE_ANALYSIS_SECONDS } else { 5 });
     let reply = match try_engine_admission(admission) {
         Err(_) => EngineReply::Busy,
         Ok(_permit) => {
-            let result = engine
-                .analyze_until(
+            let cancel = async { let _ = timeout_at(deadline, reader.read_u8()).await; };
+            let result = if deep {
+                engine.score_roots_until(
+                    request.fen,
+                    wire::MOVE_ANALYSIS_DEPTH,
+                    (deadline - ENGINE_CLEANUP_MARGIN).into_std(),
+                    cancel,
+                ).await
+            } else {
+                engine.analyze_until(
                     Request {
                         fen: request.fen,
                         options: Options {
@@ -542,11 +551,9 @@ async fn serve_engine(
                             },
                         },
                     },
-                    async {
-                        let _ = timeout_at(deadline, reader.read_u8()).await;
-                    },
-                )
-                .await;
+                    cancel,
+                ).await
+            };
             match result {
                 Ok(Analysis::Evaluated {
                     engine,
@@ -1703,10 +1710,14 @@ done
         wait_for_search(&started).await?;
 
         let solver = "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1";
-        let scored = || EngineRequest { fen: solver.into(), mode: EngineMode::LineReviewRoots };
+        let scored = || EngineRequest { fen: solver.into(), mode: EngineMode::MoveAnalysisRoots };
         let reply = exchange(&analysis, &analysis_admission, EngineService::Analysis, scored()).await?;
         assert_eq!(reply["status"], "evaluated", "background work blocked analysis: {reply}");
-        assert_eq!(reply["depth"], wire::LINE_REVIEW_DEPTH);
+        assert_eq!(reply["depth"], 20);
+        let legacy = exchange(&analysis, &analysis_admission, EngineService::Analysis,
+            EngineRequest { fen: solver.into(), mode: EngineMode::LineReviewRoots }).await?;
+        assert_eq!(legacy["status"], "evaluated");
+        assert_eq!(legacy["depth"], 8);
         assert_eq!(reply["lines"].as_array().unwrap().len(), 3);
         assert_eq!(reply["lines"][0]["first_move"], "d8g5");
         assert!(!running_background.is_finished());
@@ -1720,7 +1731,7 @@ done
             serve_engine(server, &held_engine, &held_admission, EngineService::Analysis, Instant::now()).await
         });
         let mut held_frame = serde_json::to_vec(&EngineRequest {
-            fen: start.into(), mode: EngineMode::LineReviewRoots,
+            fen: start.into(), mode: EngineMode::MoveAnalysisRoots,
         })?;
         held_frame.push(b'\n');
         held_client.write_all(&held_frame).await?;

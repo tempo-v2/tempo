@@ -84,7 +84,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
         }
       case "/api/openings/engine-moves":
         if (holdStockfish) await new Promise(resolve => heldStockfish.push(resolve));
-        return Response.json({ status: "evaluated", depth: 8, lines: [
+        return Response.json({ status: "evaluated", depth: 20, lines: [
           { first_move: "b4c3", score: { kind: "centipawns", white: 20 } },
           { first_move: "d7d5", score: { kind: "centipawns", white: 64 } },
         ] });
@@ -161,7 +161,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await settle();
     assert.equal(heldStockfish.length, 1, "ordinary Stockfish started for the revisited position");
     assert.deepEqual(calls.filter(call => call.path === "/api/openings/engine-moves").slice(-2).map(call => call.input), [
-      { fen: firstMoves[14].before, scored: true }, { fen: firstFen, scored: true },
+      { fen: firstMoves[14].before, move_analysis: true }, { fen: firstFen, move_analysis: true },
     ]);
     assert.deepEqual(threatCalls(), [{ fen: firstFen }], "returning to the same FEN waits for its fresh Stockfish delivery");
     holdStockfish = false;

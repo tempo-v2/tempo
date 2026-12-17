@@ -2206,7 +2206,7 @@ impl SaveGap {
     }
 }
 owned_operation!(GapSaveProgress { database: PathBuf }, crate::gap_edit::progress, (command: String) -> crate::ViewResult);
-owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest) -> ViewResult);
+owned_operation!(BrowseEngineMoves { opening_engine: Option<opening_engine::Endpoint> }, crate::opening_engine::browse, (request: crate::opening_engine::BrowseRequest, received_at: tokio::time::Instant) -> ViewResult);
 owned_operation!(AnalyzeThreat { opening_engine: Option<opening_engine::Endpoint> }, crate::threat_analysis::analyze, (request: crate::threat_analysis::Request, deadline: tokio::time::Instant) -> ViewResult);
 pub(super) struct BrowseSimilarMoves(PathBuf);
 

@@ -4,7 +4,6 @@ import { api, disposableAttempt, readViewWithRetry, retryView, visibleRead } fro
 import { play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
-import { analysisSources } from "./opening_analysis.jsx";
 import { moveLabel, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis } from "./opening_workspace.jsx";
 import { repertoireKey } from "./repertoire_pages.js";
 import { decodeContinuation, readContinuation, resumeContinuation, subscribeContinuation } from "./opening_continuation.js";
@@ -175,7 +174,6 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const [session, setSession] = useState(fresh);
   const [activeDataset, setActiveDataset] = useState(null);
   const [comparingEdit, setComparingEdit] = useState(false);
-  const [enabled, setEnabled] = useState(analysisSources);
   const [notation, setNotation] = useState("");
   const [notationError, setNotationError] = useState("");
   const [replacementPrompt, setReplacementPrompt] = useState(null);
@@ -189,7 +187,6 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const checkingHandoff = handoff?.state === "checking" && handoff.request === start;
   if (dataset && activeDataset !== dataset) {
     setActiveDataset(dataset);
-    if (activeDataset) setEnabled(analysisSources);
     // Every local session edit replaces fresh, including a reset back to the starting position.
     if (activeDataset || (session === fresh && !notation)) {
       const restored = restore(dataset);
@@ -230,8 +227,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const enteredRoute = usesSavedTape(analysis) ? null : route;
   const game = useMemo(() => position(route), [route]);
   const visibleAnalysis = Boolean(analysis) && !comparingEdit;
-  const activeSources = visibleAnalysis ? enabled : {};
-  const workspace = useWorkspaceAnalysis({ game, route, book: selected, dataset, enabled: activeSources });
+  const workspace = useWorkspaceAnalysis({ game, route, book: selected, dataset, active: visibleAnalysis });
   const legalMoves = useMemo(() => [...workspace.data.legal.keys()], [workspace.data.legal]);
   const history = useMemo(() => position({ fen: rootFen, moves: moveHistory }).history({ verbose: true }), [moveHistory]);
   // Keep the first departure of the original entry visible while rewinding it.
@@ -250,7 +246,6 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     const { moves } = pendingStart.route;
     setSession({ ...session, selected: authorizedBook.repertoire, flipped: false,
       analysis: { moves, ply: moves.length, savedReply: true, disclosureBasis: bookResult.disclosure_basis } });
-    setEnabled(analysisSources);
     setHandoff({ ...handoff, state: "opened" });
   }
   const groups = current?.books ?? [];
@@ -343,7 +338,6 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   }
 
   function analyze(line = null, book = selected) {
-    setEnabled(analysisSources);
     let moves = shown;
     if (line) moves = line.moves;
     else if (departureMove && book === selected) {
@@ -396,7 +390,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
       <div inert={comparingEdit || undefined}>
         <WorkspaceBoard game={game} orientation={orientation} identity={analysis ? "opening-analysis" : "opening-game"}
           threatActive={!comparingEdit}
-          history={history} ply={ply} seek={seek} analysis={workspace} enabled={visibleAnalysis ? enabled : null}
+          history={history} ply={ply} seek={seek} analysis={workspace}
           flipped={flipped} onFlip={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
@@ -520,7 +514,6 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         </div>
         {analysis && <WorkspaceTools game={game} analysis={workspace} book={selected} dataset={dataset}
           next={next} onMove={enter} onSettings={onSettings}
-          enabled={enabled} setEnabled={setEnabled}
           onEditing={setComparingEdit} onEdited={retry}
           renderEditor={renderEditor} />}
       </div>

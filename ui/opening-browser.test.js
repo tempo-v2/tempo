@@ -648,8 +648,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         const first = suggestedLine[index];
         const roots = board.moves({ verbose: true }).map(move => move.lan);
         assert.ok(roots.includes(first));
-        if (!input.scored) return Response.json({ status: "ranked", first_moves: [first] });
-        return Response.json({ status: "evaluated", depth: 8, lines: [first, ...roots.filter(move => move !== first)]
+        if (!input.scored && !input.move_analysis) return Response.json({ status: "ranked", first_moves: [first] });
+        return Response.json({ status: "evaluated", depth: input.move_analysis ? 20 : 8, lines: [first, ...roots.filter(move => move !== first)]
           .map((first_move, index) => ({ first_move, score: { kind: "centipawns", white: index ? -24 : 118 } })) });
       }
       case "/api/openings/explorer": return Response.json({ kind: "needs_token" });
