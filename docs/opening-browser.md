@@ -190,9 +190,10 @@ cancellation on socket closure. The physical slot stays occupied until the
 engine exits. A busy, late or incomplete result leaves the other sources and
 manual editing available. Any cache reuse is scoped to the exact Stockfish
 search. The existing draft scored-move request still uses depth 8.
-A newly visible threat overlay waits for the pending position evaluation to
-settle before requesting its own result. The position request has a 91-second
-client deadline and cancels on a change of position, page hide or unmount.
+An enabled threat overlay requests its own result independently of the position
+evaluation. Either request can receive Busy when the shared analysis slot is
+occupied. The position request has a 91-second client deadline and cancels on a
+change of position, page hide or unmount.
 
 The shared browser journal retains one exact add command per dataset, including
 its resolved anchor, before delivery from Browse or Games. Commands carry the

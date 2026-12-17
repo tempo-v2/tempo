@@ -14,7 +14,7 @@ import { installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixt
 const caroMoves = ["e2e4", "c7c6", "d2d4", "d7d5", "e4d5", "c6d5", "g1f3", "b8c6", "c2c4", "g8f6", "b1c3"];
 const caroSan = ["1. e4", "1… c6", "2. d4", "2… d5", "3. exd5", "3… cxd5", "4. Nf3", "4… Nc6", "5. c4", "5… Nf6", "6. Nc3"];
 
-test("mounted Similar Moves waits for the engine delivery for its displayed board", async t => {
+test("mounted Similar Moves requests its threat during the ordinary engine delivery", async t => {
   const { outputFiles: [bundle] } = await build({
     absWorkingDir: fileURLToPath(new URL(".", import.meta.url)), entryPoints: ["src/similar_moves.jsx"],
     bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], write: false,
@@ -49,7 +49,8 @@ test("mounted Similar Moves waits for the engine delivery for its displayed boar
     });
     if (path === "/api/openings/engine-moves") return engine.promise;
     assert.equal(path, "/api/analysis/threat");
-    return Response.json({ status: "unavailable" });
+    const count = requests.filter(request => request.path === "/api/analysis/threat").length;
+    return Response.json({ status: count === 1 ? "busy" : "unavailable" });
   });
   const threatRequests = () => requests.filter(request => request.path === "/api/analysis/threat").map(request => request.input);
   const waitForDebounce = () => act(() => new Promise(resolve => setTimeout(resolve, 150)));
@@ -64,10 +65,16 @@ test("mounted Similar Moves waits for the engine delivery for its displayed boar
     await act(async () => pressBoardKey(window, board, "x"));
     assert.equal(document.querySelector("[data-threat-toggle]").getAttribute("aria-pressed"), "true");
     await waitForDebounce();
-    assert.deepEqual(threatRequests(), [], "the held Stockfish request owns this position's search");
+    assert.deepEqual(threatRequests(), [{ fen }], "the held ordinary engine request cannot block the threat");
+    assert.match(document.body.textContent, /Stockfish is busy/);
+    const retry = [...document.querySelectorAll("button")].find(button => button.textContent === "Retry threat");
+    assert.ok(retry, "engine admission returns an explicit retryable busy result");
+    await act(async () => retry.click());
+    await waitForDebounce();
+    assert.deepEqual(threatRequests(), [{ fen }, { fen }], "an explicit retry is independent too");
     await act(async () => engine.resolve(Response.json({ status: "unavailable" })));
     await waitForDebounce();
-    assert.deepEqual(threatRequests(), [{ fen }]);
+    assert.deepEqual(threatRequests(), [{ fen }, { fen }], "ordinary engine failure does not restart threat");
   } finally {
     await act(async () => root.unmount());
     for (const [key, descriptor] of Object.entries(original)) {

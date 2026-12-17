@@ -113,7 +113,6 @@ export function GapReview({ report, index, fen, color, start, staged, canReview,
   return <section aria-label="Review gap">
     <div className="similar-moves-board">
       <AnalysisBoard game={new Chess(displayedFen)} orientation={color} threatScope={report}
-        stockfishPending={loading && displayedFen === fen}
         identity={savedFen ? "saved-gap-example" : "coverage-gap"} shapes={shapes} />
     </div>
     {loading && <p role="status">Reviewing moves…</p>}

@@ -43,7 +43,9 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
   const requests = [];
   let completeSecond;
   const cp = white => ({ kind: "centipawns", white });
-  const ready = (uci, san, before, after) => Response.json({ status: "evaluated", uci, san, before, after });
+  const ready = (uci, san, before, after, extra = []) => Response.json({
+    status: "evaluated", steps: [{ uci, san, before, after }, ...extra], stop: "decisive",
+  });
   t.mock.method(globalThis, "fetch", async (path, request) => {
     assert.equal(path, "/api/analysis/threat");
     const { fen } = JSON.parse(request.body);
@@ -54,7 +56,10 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     });
     if (fen === third.fen()) return ready("c6d4", "Nd4", cp(100), cp(-50));
     assert.equal(fen, quiet.fen());
-    return ready("e7e5", "e5", cp(0), cp(0));
+    return ready("e7e5", "e5", cp(0), cp(0), [
+      { uci: "g8f6", san: "Nf6", before: cp(0), after: cp(-120) },
+      { uci: "f8c5", san: "Bc5", before: cp(-120), after: cp(-300) },
+    ]);
   });
   const h = createElement;
   const section = id => document.getElementById(id);
@@ -96,15 +101,18 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
 
     await key(section("line").querySelector('[aria-label="Line moves"]'));
     await settle();
-    assert.equal(requests.length, 0, "the ordinary engine delivery still owns this board's turn");
-    await render(first, "unavailable");
-    await settle();
     await frame();
-    assert.deepEqual(requests.map(entry => entry.fen), [first.fen()]);
+    assert.deepEqual(requests.map(entry => entry.fen), [first.fen()],
+      "the explicit threat starts while ordinary engine delivery remains pending");
     assert.equal(width("line"), 20);
     assert.match(section("line").querySelector('[role="status"]').textContent, /Black threat · Qh4#/);
     assert.equal(arrows("line", "#4f8a59").length, 1);
     assert.equal(threat("comparison"), undefined);
+    await render(first, "unavailable");
+    await settle();
+    assert.deepEqual(requests.map(entry => entry.fen), [first.fen()],
+      "failure of the ordinary engine neither clears nor restarts the threat");
+    assert.equal(width("line"), 20);
     const file = Number(threat("line").getAttribute("x1"));
     await key(board("line"), "f");
     await frame();
@@ -115,11 +123,11 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     assert.equal(requests.length, 1, "an ordinary retry during the same visit leaves the threat alone");
     assert.equal(width("line"), 20);
 
-    await render(second, "empty");
+    await render(second, "loading");
     await settle();
     assert.equal(requests.at(-1).fen, second.fen());
     assert.equal(threat("line"), undefined);
-    await render(third, "empty");
+    await render(third, "loading");
     await settle();
     assert.equal(requests.length, 2, "keep at most one delivery while an obsolete response is outstanding");
     assert.equal(requests.at(-1).signal.aborted, true);
@@ -129,7 +137,7 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     assert.deepEqual(requests.map(entry => entry.fen), [first.fen(), second.fen(), third.fen()]);
     assert.equal(width("line"), 14);
 
-    await render(second, "empty");
+    await render(second, "loading");
     await settle();
     assert.equal(requests.at(-1).fen, second.fen());
     await act(async () => completeSecond());
@@ -141,6 +149,14 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     await settle();
     await frame();
     assert.equal(width("comparison"), 8);
+    assert.equal(arrows("comparison", "#b45f50").length, 3);
+    assert.deepEqual([...section("comparison").querySelectorAll(".threat-number")].map(node => node.textContent), ["1", "2", "3"]);
+    assert.match(section("comparison").querySelector(".threat-evaluations").textContent, /Bc5 · −1.20 → −3.00/);
+    const label = section("comparison").querySelector('[data-threat-square="e5"]');
+    const beforeFlip = label.style.left;
+    await key(board("comparison"), "f");
+    await frame();
+    assert.notEqual(section("comparison").querySelector('[data-threat-square="e5"]').style.left, beforeFlip);
     assert.equal(width("line"), 17);
     await key(board("line"), "x", { repeat: true });
     assert.equal(toggle("line").getAttribute("aria-pressed"), "true");
@@ -155,6 +171,7 @@ test("mounted analysis scopes X and keeps threat shapes current and independent"
     });
     await frame();
     assert.equal(threat("comparison"), undefined);
+    assert.equal(section("comparison").querySelector(".threat-number"), null);
     await act(async () => {
       document.hidden = false;
       document.dispatchEvent(new window.Event("visibilitychange"));

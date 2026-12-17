@@ -177,16 +177,40 @@ issued solver root, which can differ from the normal starting position.
 
 Press **X** with focus on an analysis or review board or its move navigation.
 The **Threat (X)** button also works by touch. Open **Review solution** to use
-it on a completed puzzle. The outlined red arrow shows
-Stockfish's best move for the side that is waiting, as if that side could
-move immediately. The arrow is thin when the evaluation barely changes and
-thicker when giving that side the move improves its position. Check and
-terminal positions have no threat arrow. Each board starts with threats off.
+it on a completed puzzle. Numbered red arrows illustrate Stockfish's best
+successive moves for the waiting side, assuming the other side passes each
+time. Each move is applied to the hypothetical board before the next search.
+The displayed position and its saved drawings are never changed. Arrow width
+shows how much granting that particular move improves the threatening side's
+evaluation; the list shows the actual-turn and hypothetical-pass evaluations
+and their difference from White's perspective. These are ordinary engine
+evaluations assuming legal defense afterward, not a forced variation or proof
+of mate under real play.
 
-The threat request uses only the displayed position and the existing
-Stockfish analysis companion. Position changes cancel obsolete deliveries.
-Turning threats off or hiding the board ends its outstanding read. Board
-orientation and other move arrows are independent of the threat search.
+Stop after the threatening side's evaluation reaches an absolute advantage
+of 300 centipawns or a mate in its favor; also stop on check, terminal positions,
+or after five moves. Check/terminal at the starting position produces no arrow.
+If later analysis is unavailable or busy, keep the completed prefix and
+identify why it stopped. Each board starts with threats off.
+
+The optional analysis operation owns only the displayed canonical FEN. Its
+existing 2,048-byte request limit, one admitted HTTP request, zero admission
+wait and five-second whole-operation deadline also bound the entire sequence:
+at most five existing two-root, depth-10 Stockfish comparisons, sequentially,
+using the same remaining deadline and physical engine slot. It has no dataset,
+Study, Queue, Learning, saved content or profile database reads/writes. The companion retains its
+existing optional addressed analysis cache reads/writes. No engine
+protocol or normal analysis mode changes. Stockfish admission failure does
+not gate other commands. The response is bounded to five legal moves and
+typed scores. A visible, enabled threat uses only the displayed FEN and
+board scope. It starts independently of ordinary Stockfish analysis,
+gap review and other optional requests, even if those are pending or fail.
+Only server admission decides whether the engine is busy; a busy or
+unavailable threat offers an explicit retry. The browser coalesces seeks,
+keeps at most one threat delivery outstanding per board and cancels obsolete
+deliveries on position or scope changes, toggling off or hiding. Board
+orientation, manual drawings and other move arrows are independent of the
+threat search.
 
 ## Position evidence and comparison
 

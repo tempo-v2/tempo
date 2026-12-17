@@ -173,7 +173,7 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
   }
 });
 
-test("mounted Games sequences a new replay threat after its automatic Stockfish review", async t => {
+test("mounted Games requests a new replay threat independently of its automatic Stockfish review", async t => {
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   t.after(installBoardGeometry(window));
   window.matchMedia = () => ({ matches: true });
@@ -229,14 +229,14 @@ test("mounted Games sequences a new replay threat after its automatic Stockfish 
     assert.equal(document.querySelector(".board-display").dataset.fen, reviewFen);
     assert.deepEqual(stockfish.map(entry => entry.body), [{ fen: reviewFen, scored: true }]);
     await advance(140);
-    assert.deepEqual(threats, [{ fen: initialFen }], "the new position waits for its ordinary Stockfish delivery");
+    assert.deepEqual(threats, [{ fen: initialFen }, { fen: reviewFen }], "an active ordinary engine delivery cannot block a new position's threat");
     await click("Analyze your move with Stockfish");
     await advance(140);
     assert.equal(stockfish.length, 1, "a repeated feedback action shares the active delivery");
-    assert.deepEqual(threats, [{ fen: initialFen }], "the repeated action keeps the wait in place");
+    assert.deepEqual(threats, [{ fen: initialFen }, { fen: reviewFen }], "repeated ordinary action cannot restart the threat");
     await act(async () => stockfish[0].resolve(Response.json({ status: "unavailable" })));
     await advance(140);
-    assert.deepEqual(threats, [{ fen: initialFen }, { fen: reviewFen }], "an unavailable result still releases exactly one threat");
+    assert.deepEqual(threats, [{ fen: initialFen }, { fen: reviewFen }], "an unavailable result cannot restart the threat");
 
     await click("First position");
     await advance(140);

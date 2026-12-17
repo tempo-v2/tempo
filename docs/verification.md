@@ -42,9 +42,16 @@ each named Rust case to execute and pass:
   addressed original and corrected content.
 - Authored Capture commits and replays its exact receipt during a held
   browser engine request. The threat route verifies legal turns, exact move
-  notation, and bounded failure without a readable profile database. Mounted
-  tests cover the shared board shortcut, Games replay, width, and cancelled
-  results.
+  notation, successive played positions, absolute advantage threshold, and
+  bounded failure without a readable profile database. Socket-independent
+  sequence tests exercise the exact Chess positions, check, cap and partial
+  failure. Mounted tests cover the shared board shortcut, Games replay,
+  numbered arrows, evaluation differences, orientation, width, and cancelled
+  results. Held and failed ordinary engine deliveries and Coverage gap reviews
+  cannot suppress or restart an explicit threat; Busy admission and Retry
+  remain authoritative for the threat itself. The mounted WorkspaceBoard,
+  Similar Moves, Games replay and Coverage cases exercise those independent
+  requests and relevant position changes.
 - Coverage forecast fixtures run with the locked chess-only Python tools project.
   Use `uv run --project tools/python --locked --no-dev python -B tools/test_coverage.py`
   to run them directly. They check ownership of shared and variant gaps with
