@@ -140,7 +140,10 @@ an independent gap reads no unrelated variant routes and requires no
 model, Games evidence or newly published ranking.
 Older exact receipts remain recoverable after the projection is rebuilt. Fresh saves require a combined report address.
 
-The default reply uses the closest saved position across active same-color repertoires if Stockfish rates the move within 30 centipawns of its best. Similarity owns the distance threshold. The current repertoire contributes other positions, and another repertoire can also contribute a reply at the exact position. If no similar reply qualifies, the board suggests the most played Masters move, or Stockfish's best if a complete rated Lichess result puts it in the top three by win percentage. A player can choose any legal reply directly.
+The default reply uses the closest saved position across active same-color repertoires if Stockfish rates the move within 30 centipawns of its best. Similarity owns the distance threshold. The current repertoire contributes other positions, and another repertoire can also contribute a reply at the exact position. If no similar reply qualifies, the board suggests the most played Masters move, or Stockfish's best if a complete rated Lichess result puts it in the top three by win percentage. Automatic recommendations use complete depth-20 scores. While Stockfish is
+streaming, interim scores update the display and row order. If analysis is
+interrupted, the last scores remain visible and the recommendation can use
+Masters. A player can choose and confirm any legal reply directly at any depth.
 
 Openings Browse, saved-line replay, game replay and the opening editor use the same board timeline and sources. The user can step through a published route, try moves in memory and return to the original route. Only the owning editor can stage or save a reply. Study supplies the authorized published card address and handles return after a save. Analysis receives an authorized route and never supplies a Study move, assessment or Queue input.
 

@@ -193,11 +193,13 @@ test("mounted opening analysis retires only the scoped source that rejects the b
       case "/api/openings/browse": return Response.json({ kind: "page", disclosure_basis: "constant", books: [] });
       case "/api/openings/engine-moves":
         assert.deepEqual(body, { fen: body.fen, move_analysis: true });
+        assert.equal(request.headers.Accept, "application/x-ndjson");
         engine.push(body.fen);
-        return Response.json({ status: "evaluated", engine: "Stockfish", depth: 20, lines:
+        return new Response(JSON.stringify({ status: "evaluated", engine: "Stockfish", depth: 20, lines:
           (body.fen.includes(" b ") ? [["e7e5", -40], ["c7c5", 20], ["e7e6", 20]] :
             [["e2e4", 40], ["d2d4", 20], ["g1f3", 20]]).map(([first_move, white]) =>
-              ({ first_move, score: { kind: "centipawns", white } })) });
+              ({ first_move, score: { kind: "centipawns", white } })) }) + "\n",
+          { headers: { "Content-Type": "application/x-ndjson" } });
       case "/api/openings/maia":
         maia.push(body);
         return Response.json({ kind: "ready", probabilities: { d2d4: 0.1, e2e4: 0.35, g1f3: 0.55 } });
@@ -504,7 +506,7 @@ test("game and opening draft ask Stockfish only for the explicitly chosen positi
   }
 });
 
-test("mounted move analysis publishes incremental depth, sorts by repertoire turn, and retains scores on interruption", async t => {
+test("mounted move analysis publishes incremental depth, sorts by practice turn, and bounds streamed frames", async t => {
   const { OpeningAnalysis, useOpeningAnalysis } = await analysisModule();
   function Analysis(props) {
     return createElement(OpeningAnalysis, { ...props, data: useOpeningAnalysis(props), side: "white" });
@@ -537,7 +539,7 @@ test("mounted move analysis publishes incremental depth, sorts by repertoire tur
     assert.match(document.body.textContent, /depth 8\/20.*Analyzing/);
     await act(async () => send(10, [["d2d4", 60], ["e2e4", 20]]));
     assert.deepEqual(rows(), ["d4", "e4"]);
-    await act(async () => root.render(createElement(Analysis, { ...props, book: { id: "book", color: "black" } })));
+    await act(async () => root.render(createElement(Analysis, { ...props, book: null, practiceColor: "black" })));
     await act(async () => send(12, [["e2e4", 70], ["d2d4", 30]]));
     assert.deepEqual(rows(), ["d4", "e4"]);
     assert.match(document.body.textContent, /depth 12\/20/);
@@ -545,6 +547,21 @@ test("mounted move analysis publishes incremental depth, sorts by repertoire tur
     assert.match(document.body.textContent, /depth 12\/20.*interrupted/);
     assert.deepEqual(rows(), ["d4", "e4"]);
     assert.equal(engineCalls, 1);
+    const oversized = new TextEncoder().encode(JSON.stringify({
+      status: "evaluated", depth: 20, lines: [
+        { first_move: "e2e4", score: { kind: "centipawns", white: 200 } },
+      ], padding: "é".repeat(33000),
+    }) + "\n");
+    for (const fragmented of [false, true]) {
+      await act(async () => [...document.querySelectorAll("button")].find(button =>
+        button.textContent === "Retry Stockfish").click());
+      await settleSources();
+      if (fragmented) await act(async () => controller.enqueue(oversized.subarray(0, 33001)));
+      await act(async () => controller.enqueue(fragmented ? oversized.subarray(33001) : oversized));
+      assert.match(document.body.textContent, /Stockfish is unavailable/);
+      assert.doesNotMatch(document.body.textContent, /depth 20|\+2\.00/);
+    }
+    assert.equal(engineCalls, 3);
   } finally {
     await act(async () => root.unmount());
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;

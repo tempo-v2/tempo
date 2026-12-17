@@ -18,9 +18,9 @@ export function recommendGapMove({ legal, sources }, side) {
   const similar = sources.similar.value;
   const masters = sources.masters.value;
   const lichess = sources.lichess.value;
-  const roots = stock.moves ?? [];
+  const roots = stock.kind === "ready" && !stock.incomplete ? stock.moves ?? [] : [];
   const best = roots[0];
-  if (stock.kind === "loading" || similar.kind === "loading") return { kind: "loading" };
+  if (stock.kind === "loading" || stock.pending || similar.kind === "loading") return { kind: "loading" };
   if (best && roots.length === legal.size && Number.isFinite(similar.nearbyDistance)) {
     const byDistance = new Map(similar.moves?.map(move => [move.first_move, move.distance]));
     const closest = roots.filter(root => legal.has(root.first_move) &&
