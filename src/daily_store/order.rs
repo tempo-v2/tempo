@@ -1735,6 +1735,11 @@ pub(super) async fn prepare(
 
 #[cfg(test)]
 pub(crate) fn prepare_test(db: &mut Connection, now: i64) -> Result<()> {
+    super::with_predecessor_queue_preferences(db, |db| prepare_test_order(db, now))
+}
+
+#[cfg(test)]
+fn prepare_test_order(db: &mut Connection, now: i64) -> Result<()> {
     // Some predecessor fixtures use the current worker to create an issued
     // exercise before restoring the previous table shape for migration.
     match db.prepare("SELECT opening_prepared FROM study_order_entry LIMIT 0") {

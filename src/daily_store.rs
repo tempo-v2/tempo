@@ -379,17 +379,11 @@ fn taking_new(db: &Connection) -> Result<bool> {
 }
 
 fn tactics_paused(db: &Connection) -> Result<bool> {
-    let paused = db.query_row(
-        "SELECT tactics_paused FROM new_opening_settings", [], |row| row.get(0),
-    );
-    // Migration tests can seed actual predecessors using the current planner.
-    #[cfg(test)]
-    if let Err(rusqlite::Error::SqlInputError { msg, .. }) = &paused
-        && msg == "no such column: tactics_paused"
-    {
-        return Ok(false);
-    }
-    Ok(paused?)
+    Ok(db.query_row(
+        "SELECT tactics_paused FROM new_opening_settings",
+        [],
+        |row| row.get(0),
+    )?)
 }
 
 struct ReadyWork {
@@ -2992,16 +2986,49 @@ fn prepare_test_due(db: &mut Connection, day: &Day, clock: &Clock) -> Result<()>
     publish_due(db, &day.key, generation, clock.coverage)
 }
 
+// Historical fixtures use today's planner to seed durable Queue rows. Supply
+// the default added in schema 104 on that fixture connection only.
+#[cfg(test)]
+fn with_predecessor_queue_preferences<T>(
+    db: &mut Connection,
+    seed: impl FnOnce(&mut Connection) -> Result<T>,
+) -> Result<T> {
+    const DAILY_TACTIC_PAUSE_SCHEMA: i32 = 104;
+    let needs_fixture = match db.prepare("SELECT tactics_paused FROM new_opening_settings LIMIT 0") {
+        Ok(_) => false,
+        Err(rusqlite::Error::SqlInputError { msg, .. }
+            | rusqlite::Error::SqliteFailure(_, Some(msg)))
+            if msg.starts_with("no such column: tactics_paused") =>
+        {
+            Database::version(db)? < DAILY_TACTIC_PAUSE_SCHEMA
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if !needs_fixture {
+        return seed(db);
+    }
+    db.execute_batch(
+        "CREATE TEMP VIEW new_opening_settings AS
+         SELECT paused, ordering, opening_limit, tactic_limit, 0 AS tactics_paused
+         FROM main.new_opening_settings",
+    )?;
+    let result = seed(db);
+    db.execute_batch("DROP VIEW temp.new_opening_settings")?;
+    result
+}
+
 #[cfg(test)]
 fn prepare_test_tactic_lanes(db: &mut Connection, now: i64) -> Result<(Day, Clock)> {
-    let key = day_at(now)?;
-    open_day(db, &key, now)?;
-    let day = day(db, &key)?.unwrap();
-    let clock = clock(db)?;
-    prepare_test_due(db, &day, &clock)?;
-    let tactics = tactic_draft(db, &day, clock.tactics)?;
-    activate_new(db, &day, &tactics)?;
-    Ok((day, clock))
+    with_predecessor_queue_preferences(db, |db| {
+        let key = day_at(now)?;
+        open_day(db, &key, now)?;
+        let day = day(db, &key)?.unwrap();
+        let clock = clock(db)?;
+        prepare_test_due(db, &day, &clock)?;
+        let tactics = tactic_draft(db, &day, clock.tactics)?;
+        activate_new(db, &day, &tactics)?;
+        Ok((day, clock))
+    })
 }
 
 #[cfg(test)]
@@ -9705,6 +9732,32 @@ mod tests {
         );
         assert!(crate::db::prior_review(&db, "ordinary")?.is_none());
         assert_eq!(counts(&db, now)?.unwrap()["immediate"], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn predecessor_queue_seed_fixture_requires_the_real_pause_schema_afterward() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("predecessor-pause.sqlite3");
+        let mut db = Database::predecessor(&path, 103)?;
+        let missing = tactics_paused(&db).expect_err("a predecessor has no tactic pause flag");
+        assert!(missing.to_string().contains("no such column: tactics_paused"));
+        let rejected: Result<()> = with_predecessor_queue_preferences(&mut db, |db| {
+            assert!(!tactics_paused(db)?);
+            anyhow::bail!("controlled predecessor seed failure");
+        });
+        assert_eq!(
+            rejected.expect_err("the seed failure must be kept").to_string(),
+            "controlled predecessor seed failure"
+        );
+        assert!(tactics_paused(&db).is_err(), "fixture view must be dropped on error");
+        drop(db);
+
+        Database::migrate_games(&path)?;
+        let db = Database::init(&path)?;
+        assert!(!tactics_paused(&db)?);
+        db.execute("UPDATE new_opening_settings SET tactics_paused=1", [])?;
+        assert!(tactics_paused(&db)?);
         Ok(())
     }
 
