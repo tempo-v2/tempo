@@ -234,6 +234,22 @@ impl Stockfish {
         self.run(board, search, deadline, cancel).await
     }
 
+    /// Score every legal move at one exact depth within the caller’s deadline.
+    pub async fn score_roots_until(
+        &self,
+        fen: String,
+        depth: u8,
+        deadline: Instant,
+        cancel: impl Future<Output = ()>,
+    ) -> Result<Analysis, Error> {
+        let (board, search) = Search::validate_history_with_limit(
+            Request { fen, options: Options { coverage: Coverage::All {}, depth } },
+            &[],
+            20,
+        )?;
+        self.run(board, search, deadline, cancel).await
+    }
+
     /// Analyze the final position of a bounded, legally replayed game prefix.
     pub async fn analyze_with_history(
         &self,
@@ -520,9 +536,14 @@ impl Search {
         Self::validate_history(request, &[])
     }
 
-    fn validate_history(
+    fn validate_history(request: Request, moves: &[String]) -> Result<(Chess, Search), Error> {
+        Self::validate_history_with_limit(request, moves, 18)
+    }
+
+    fn validate_history_with_limit(
         Request { fen, options }: Request,
         moves: &[String],
+        max_depth: u8,
     ) -> Result<(Chess, Search), Error> {
         let invalid = |reason| Error::InvalidRequest { reason };
         let fields = fen.split_ascii_whitespace();
@@ -591,8 +612,8 @@ impl Search {
         if !counters_supported(&board) {
             return Err(invalid("FEN counters exceed Stockfish limits"));
         }
-        if !(1..=18).contains(&options.depth) {
-            return Err(invalid("depth must be between 1 and 18"));
+        if !(1..=max_depth).contains(&options.depth) {
+            return Err(invalid("depth outside the supported range"));
         }
         let legal: HashSet<_> = board
             .legal_moves()

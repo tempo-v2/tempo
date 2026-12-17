@@ -11,13 +11,13 @@ export function moveLabel(move) {
   return move.before.split(" ").at(-1) + (move.color === "w" ? ". " : "… ") + move.san;
 }
 
-export function useWorkspaceAnalysis({ game, route, book, dataset, enabled, allRepertoires, allRatedMoves }) {
+export function useWorkspaceAnalysis({ game, route, book, dataset, active = true, allRepertoires, allRatedMoves }) {
   const [staleSources, setStaleSources] = useState({});
   const [arrowMeasure, setArrowMeasure] = useState("stockfish");
   const data = useOpeningAnalysis({ game, route, book, dataset, staleSources,
     onScopedDatasetChanged: (source, scope) => setStaleSources(prior => ({ ...prior, [source]: scope })),
-    enabled, allRepertoires, allRatedMoves });
-  const measure = enabled[arrowMeasure] ? arrowMeasure : "off";
+    active, allRepertoires, allRatedMoves });
+  const measure = active ? arrowMeasure : "off";
   const side = game.turn() === "w" ? "white" : "black";
   const fen = game.fen();
   const [highlight, setHighlight] = useState(null);
@@ -27,11 +27,11 @@ export function useWorkspaceAnalysis({ game, route, book, dataset, enabled, allR
   const path = movement && { orig: movement.slice(0, 2), dest: movement.slice(2, 4), brush: "blue" };
   const shown = path ? [...(arrows ?? []).filter(shape => shape.orig !== path.orig || shape.dest !== path.dest),
     { ...path, modifiers: { lineWidth: 20 } }] : arrows;
-  return { data, measure, setArrowMeasure, side, arrows: shown, onHighlight, highlightedMove: movement };
+  return { active, data, measure, setArrowMeasure, side, arrows: shown, onHighlight, highlightedMove: movement };
 }
 
 export function WorkspaceBoard({ identity, game, orientation, history, ply, seek, onMove, onRejectedMove,
-  enabled, analysis, departure, children, flipped: flip, onFlip, focusTimeline, moveLabelText = "Line moves",
+  analysis, departure, children, flipped: flip, onFlip, focusTimeline, moveLabelText = "Line moves",
   threatActive, threatScope }) {
   const [localFlip, setFlipped] = useState(false);
   const flipped = flip ?? localFlip;
@@ -60,12 +60,12 @@ export function WorkspaceBoard({ identity, game, orientation, history, ply, seek
         className={index === departure ? "opening-departure-ply" : undefined}
         onClick={() => seek(index + 1)}>{moveLabel(move)}</button>)}
     </div>
-    {enabled && <MoveArrowControl measure={analysis.measure} onMeasure={analysis.setArrowMeasure} enabled={enabled} />}
+    {analysis.active && <MoveArrowControl measure={analysis.measure} onMeasure={analysis.setArrowMeasure} />}
     {children}
   </AnalysisBoard>;
 }
 
-export function WorkspaceTools({ game, analysis, enabled, setEnabled, next = [], dataset, book,
+export function WorkspaceTools({ game, analysis, next = [], dataset, book,
   onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true, selectedMove, gapMode }) {
   const [compare, setCompare] = useState(false);
   const [editorScope, setEditorScope] = useState(null);
@@ -83,7 +83,7 @@ export function WorkspaceTools({ game, analysis, enabled, setEnabled, next = [],
   if (!visible && !editing) return null;
   return <div>
     {visible && !editing && <OpeningAnalysis data={analysis.data} book={book} side={analysis.side} game={game} dataset={dataset}
-      next={next} onMove={onMove} onSettings={onSettings} enabled={enabled} setEnabled={setEnabled}
+      next={next} onMove={onMove} onSettings={onSettings}
       selectedMove={selectedMove} gapMode={gapMode} onHighlight={analysis.onHighlight} highlightedMove={analysis.highlightedMove} />}
     {comparison && dataset && <>
       {visible && !editing && <button type="button" aria-expanded={compare} onClick={() => setCompare(value => !value)}>

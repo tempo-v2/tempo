@@ -57,7 +57,7 @@ export function moveArrows(measure, value, legal, side) {
   return shapes;
 }
 
-export function MoveArrowControl({ measure, onMeasure, enabled }) {
+export function MoveArrowControl({ measure, onMeasure }) {
   const selected = measures[measure];
   const gameScoreSelected = measure === "lichess" || measure === "masters";
   return <div className="controls opening-move-arrows">
@@ -66,7 +66,7 @@ export function MoveArrowControl({ measure, onMeasure, enabled }) {
       Move arrows{" "}
       <select value={measure} onChange={event => onMeasure(event.target.value)}>
         <option value="off">Off</option>
-        {Object.entries(measures).filter(([source]) => enabled[source]).map(([source, { label }]) =>
+        {Object.entries(measures).map(([source, { label }]) =>
           <option key={source} value={source}>{label}</option>)}
       </select>
     </label>

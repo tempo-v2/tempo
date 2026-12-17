@@ -4,7 +4,6 @@ import { Gaps } from "./gaps.jsx";
 import { acknowledgementKey, claimCommand, journalChanged, settleCommand, storageFor, stored } from "./gap_journal.js";
 import { play, position } from "./board.jsx";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
-import { analysisSources } from "./opening_analysis.jsx";
 import { WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis } from "./opening_workspace.jsx";
 import { recommendGapMove } from "./gap_recommendation.js";
 import { exclusionEndpoint, OutsideMove, OutsideMoves } from "./coverage_exclusions.jsx";
@@ -608,7 +607,6 @@ function AddressedBoard({ dataset, active, boardCheck, boardRead, owner, target,
 function PriorityAnalysis({ route, color, dataset, book, owner, saveDisabled, markDisabled,
   onSettings, onConfirm, onMark, markRefresh, onWithheld, onBoardEdit }) {
   const [ply, seek] = useState(route.moves.length);
-  const [enabled, setEnabled] = useState(analysisSources);
   const [choice, choose] = useState(null);
   const chosen = choice?.ply === ply ? choice.move : null;
   const select = move => { onBoardEdit(); choose({ ply, move }); };
@@ -616,7 +614,7 @@ function PriorityAnalysis({ route, color, dataset, book, owner, saveDisabled, ma
   const history = useMemo(() => position(route).history({ verbose: true }), [route]);
   const game = useMemo(() => position(route, ply), [route, ply]);
   const analysis = useWorkspaceAnalysis({ game, route: { fen: route.fen, moves: route.moves.slice(0, ply) },
-    book: book ? { id: book, color } : null, dataset, enabled, allRepertoires: true, allRatedMoves: true });
+    book: book ? { id: book, color } : null, dataset, allRepertoires: true, allRatedMoves: true });
   const withheld = analysis.data.sources.similar.value.kind === "withheld";
   useEffect(() => { if (withheld) onWithheld(); }, [withheld]);
   const atGap = ply === route.moves.length;
@@ -630,7 +628,7 @@ function PriorityAnalysis({ route, color, dataset, book, owner, saveDisabled, ma
   return <div className="split">
     <WorkspaceBoard identity={game.fen()} game={game} orientation={color} history={history}
       threatScope={JSON.stringify([dataset, book, route.fen, route.moves])}
-      ply={ply} seek={nextPly => { onBoardEdit(); seek(nextPly); }} onMove={select} enabled={enabled} analysis={analysis}>
+      ply={ply} seek={nextPly => { onBoardEdit(); seek(nextPly); }} onMove={select} analysis={analysis}>
       <LichessAnalysis route={route} color={color} opening />
     </WorkspaceBoard>
     <div>
@@ -641,7 +639,7 @@ function PriorityAnalysis({ route, color, dataset, book, owner, saveDisabled, ma
       <OutsideMove key={JSON.stringify([markPly, forMark, owner])}
         dataset={dataset} label={markLabel} disabled={markDisabled} refresh={markRefresh} onMark={onMark}
         start={{ route: { fen: route.fen, moves: route.moves.slice(0, markPly) }, color, movement: forMark, target: owner || null }} />
-      <WorkspaceTools game={game} analysis={analysis} enabled={enabled} setEnabled={setEnabled}
+      <WorkspaceTools game={game} analysis={analysis}
         dataset={dataset} book={book ? { id: book, color } : null} onMove={select}
         onSettings={onSettings} comparison={false} selectedMove={selected} gapMode />
     </div>

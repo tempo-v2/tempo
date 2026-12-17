@@ -6,7 +6,6 @@ import { api, commandAttempt, readView, readViewWithRetry, visibleRead } from ".
 import { play, position } from "./board.jsx";
 import { useDesktopBoard } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
-import { analysisSources } from "./opening_analysis.jsx";
 import { WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis } from "./opening_workspace.jsx";
 import { readOpeningJournal, retryOpeningCleanup, settleOpeningJournal, useOpeningJournal } from "./opening_journal.js";
 
@@ -271,7 +270,6 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   const [cursor, setCursor] = useState(initialMovement ? initialPly + 1 : initialPly);
   const [exploration, setExploration] = useState(null);
   const [savedView, setSavedView] = useState(false);
-  const [enabled, setEnabled] = useState(analysisSources);
   const [toolsOpen, setToolsOpen] = useState(!initialMovement);
   const [comparingEdit, setComparingEdit] = useState(false);
   const [impact, setImpact] = useState(null);
@@ -308,8 +306,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   const route = useMemo(() => ({ fen: viewingRoute.fen, moves: viewingRoute.moves.slice(0, ply) }), [viewingRoute, ply]);
   const board = useMemo(() => position(route), [route]);
   const book = line.repertoire_id ? { id: line.repertoire_id, color: line.color, example_line: line.repertoire_example ?? line.name } : null;
-  const activeSources = authorized && toolsOpen && !comparingEdit ? enabled : {};
-  const analysis = useWorkspaceAnalysis({ game: board, route, book, dataset: line.dataset, enabled: activeSources });
+  const analysis = useWorkspaceAnalysis({ game: board, route, book, dataset: line.dataset, active: authorized && toolsOpen && !comparingEdit });
   const invalidPrefix = line.route.moves.slice(0, line.start_at).some((move, i) => move !== moves[i]);
   const issue = error || (invalidPrefix ? "Keep the moves leading to this line’s starting position." : "") ||
     (focused && moves.length < initialPly ? "Keep the moves leading to this position." : "");
@@ -472,7 +469,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     <div className="split opening-editor-split">{authorized && <div inert={comparingEdit || undefined}>
       <WorkspaceBoard game={board} focusTimeline orientation={line.color} identity={line.id} analysis={analysis}
         threatActive={!comparingEdit}
-        history={history} ply={ply} seek={setCursor} enabled={toolsOpen && !comparingEdit ? enabled : null}
+        history={history} ply={ply} seek={setCursor}
         onRejectedMove={() => sounds.play("illegal")} onMove={comparingEdit || ply >= 1024 ? undefined : explore} />
     </div>}<div tabIndex={authorized && desktop ? 0 : undefined} role={authorized ? "region" : undefined}
       aria-label={authorized ? "Line details" : undefined}>
@@ -522,8 +519,8 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
       <button type="button" aria-expanded={toolsOpen} disabled={comparingEdit}
         onClick={() => setToolsOpen(value => !value)}>{toolsOpen ? "Hide analysis" : "Show analysis"}</button>
       </div>}
-      {toolsOpen && <WorkspaceTools visible={authorized} game={board} analysis={analysis} enabled={enabled}
-        setEnabled={setEnabled} next={savedNext} dataset={line.dataset} book={book} onMove={explore}
+      {toolsOpen && <WorkspaceTools visible={authorized} game={board} analysis={analysis}
+        next={savedNext} dataset={line.dataset} book={book} onMove={explore}
         comparison={allowComparison} onEdited={updated => {
           if (updated.repertoire?.id === line.repertoire_id) {
             setStale(true);
@@ -611,14 +608,13 @@ export function StudyOpeningEditor({ target, onPendingSave, ...props }) {
 export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdited, authored = false }) {
   const [moves, setMoves] = useState(line.route.moves);
   const [ply, setPly] = useState(startPly);
-  const [enabled, setEnabled] = useState(analysisSources);
   const [editing, setEditing] = useState(false);
   const [stale, setStale] = useState(false);
   const history = useMemo(() => position({ fen: line.route.fen, moves }).history({ verbose: true }), [line.route.fen, moves]);
   const route = useMemo(() => ({ fen: line.route.fen, moves: moves.slice(0, ply) }), [line.route.fen, moves, ply]);
   const game = useMemo(() => position(route), [route]);
   const book = line.repertoire_id ? { id: line.repertoire_id, color: line.color, example_line: line.repertoire_example ?? line.name } : null;
-  const analysis = useWorkspaceAnalysis({ game, route, book, dataset: line.dataset, enabled: editing ? {} : enabled });
+  const analysis = useWorkspaceAnalysis({ game, route, book, dataset: line.dataset, active: !editing });
   const next = authored && !stale && line.route.moves[ply] && route.moves.every((move, i) => move === line.route.moves[i])
     ? [line.route.moves[ply]] : [];
   function explore(uci) {
@@ -643,10 +639,10 @@ export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdite
       <div inert={editing || undefined}>
         <WorkspaceBoard game={game} focusTimeline orientation={line.color} identity={line.id} history={history} ply={ply} seek={setPly}
           threatActive={!editing}
-          onMove={ply < 1024 ? explore : undefined} onRejectedMove={() => sounds.play("illegal")} analysis={analysis} enabled={enabled} />
+          onMove={ply < 1024 ? explore : undefined} onRejectedMove={() => sounds.play("illegal")} analysis={analysis} />
       </div>
       <WorkspaceTools game={game} analysis={analysis} book={book} dataset={line.dataset}
-        next={next} onMove={explore} enabled={enabled} setEnabled={setEnabled}
+        next={next} onMove={explore}
         onEditing={setEditing} onEdited={updated => {
           if (authored && updated.repertoire?.id === line.repertoire_id) setStale(true);
           onEdited?.(updated);

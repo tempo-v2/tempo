@@ -158,6 +158,26 @@ verified profile removes its optional results. Preview writes no persistent
 data. **Use this continuation** appends the preview to the draft only, and the
 separate Save action publishes the selected line.
 
+The shared **Move analysis** panel requests each available source while its
+board is visible. Stockfish, Maia, and repertoire distances appear on the move
+row. Rated and Masters results show a game count and, when the source supplies
+validated position totals, the share and White/draw/Black outcome bar. Sources
+with no results for the move take up no row space. Moving or leaving the board
+cancels or fences the old result. Optional analysis never settles an edit.
+
+Move analysis posts one current FEN with `move_analysis: true` to
+`POST /api/openings/engine-moves`. The endpoint allows a 2 KiB body and a
+one-second receive deadline. It accepts a complete, legal, distinct set of
+White-relative root scores at depth 20. It uses the existing owner-checked
+companion socket with a 1 KiB request, a 64 KiB reply cap, and immediate
+admission to one optional analysis slot. The 90-second application deadline
+includes receiving the body and socket exchange. The companion has a bounded
+search with one Stockfish thread, 16 MiB hash, a 4 MiB engine output cap and
+cancellation on socket closure. The physical slot stays occupied until the
+engine exits. A busy, late or incomplete result leaves the other sources and
+manual editing available. Any cache reuse is scoped to the exact Stockfish
+search. The existing draft scored-move request still uses depth 8.
+
 The shared browser journal retains one exact add command per dataset, including
 its resolved anchor, before delivery from Browse or Games. Commands carry the
 dataset and a UUID through the ordinary authoring entry point. A competing

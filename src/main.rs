@@ -5530,14 +5530,15 @@ mod preview_tests {
         let post = |path: &'static str, input| submit(router.clone(), path, input);
         let browse = tokio::spawn(post(
             "/api/openings/engine-moves",
-            json!({"fen": chess::fen(&chess::position("")?)}),
+            json!({"fen": chess::fen(&chess::position("")?), "move_analysis": true}),
         ));
         let (mut held, _) = tokio::time::timeout(Duration::from_secs(2), browser.accept()).await??;
         let mut frame = String::new();
         tokio::time::timeout(Duration::from_secs(2), BufReader::new(&mut held).read_line(&mut frame))
             .await
             .context("The optional engine request never arrived")??;
-        assert!(!frame.is_empty());
+        let request: wire::EngineRequest = serde_json::from_str(&frame)?;
+        assert!(matches!(request.mode, wire::EngineMode::MoveAnalysisRoots));
         let command = json!({
             "dataset":dataset,
             "request":"00000000-0000-4000-8000-000000000001",
@@ -5558,8 +5559,18 @@ mod preview_tests {
         assert_eq!(calls.load(SeqCst), 1);
         assert_eq!(version()?, before);
         assert!(!browse.is_finished());
-        drop(held);
-        browse.await??;
+        wire::send(&mut held, &wire::EngineReply::Evaluated {
+            engine: "fixture".into(),
+            depth: 20,
+            lines: chess::legal(&chess::strict_position(&request.fen)?).into_iter()
+                .map(|first_move| wire::Root { first_move, score: wire::Score::Centipawns { white: 0 } })
+                .collect(),
+        }).await?;
+        let (status, moves) = browse.await??;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(moves["status"], "evaluated");
+        assert_eq!(moves["depth"], 20);
+        assert_eq!(moves["lines"].as_array().unwrap().len(), 20);
         Ok(())
     }
 

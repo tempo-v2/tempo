@@ -122,9 +122,15 @@ pub(super) async fn gap_save_progress(
 
 pub(super) async fn browse_engine_moves(
     State(app): State<application::BrowseEngineMoves>,
-    Json(request): Json<crate::opening_engine::BrowseRequest>,
+    request: Request,
 ) -> ViewResult {
-    app.call(request).await
+    use tokio::time::{Duration, Instant, timeout};
+    let received_at = Instant::now();
+    match timeout(Duration::from_secs(1), Json::from_request(request, &())).await {
+        Ok(Ok(Json(input))) => app.call(input, received_at).await,
+        Ok(Err(rejection)) => Ok(rejection.into_response()),
+        Err(_) => Ok(Json(crate::tactic_worker_protocol::EngineReply::Unavailable).into_response()),
+    }
 }
 
 static THREAT_RECEIVE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
