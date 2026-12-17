@@ -2729,6 +2729,28 @@ mod tests {
                 after_queue_offer(submit).await?
             } else {
                 assert!(offered.is_none());
+                // Discard delivery after sending the exact original command.
+                // Observe its durable acceptance separately before replaying it.
+                let mut stream = UnixStream::connect(wire::socket_path(&path)).await?;
+                wire::send(
+                    &mut stream,
+                    &wire::Request::Submit {
+                        work: work.clone(),
+                        evidence: evidence.clone(),
+                        followups: followups.clone(),
+                    },
+                )
+                .await?;
+                drop(stream);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        if status(&reader)?["forks"]["published"] == 1 {
+                            break Ok::<_, anyhow::Error>(());
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await??;
                 submit().await?
             };
             assert_eq!(accepted, json!({"status":"ok","outcome":"published"}));

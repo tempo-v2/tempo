@@ -161,11 +161,8 @@ impl From<std::fs::Metadata> for ExecutableIdentity {
     }
 }
 
-#[derive(Default)]
-struct CacheState {
-    flights: BTreeMap<String, Weak<tokio::sync::Mutex<()>>>,
-    recent: std::collections::VecDeque<(String, Analysis)>,
-}
+type CacheFlights = BTreeMap<String, Weak<tokio::sync::Mutex<()>>>;
+type RecentAnalyses = std::collections::VecDeque<(String, Analysis)>;
 
 #[derive(Clone)]
 pub struct Stockfish {
@@ -173,7 +170,8 @@ pub struct Stockfish {
     slot: Arc<Semaphore>,
     cache: Option<Arc<dyn AnalysisCache>>,
     executable_identity: Option<Arc<(ExecutableIdentity, [u8; 32])>>,
-    cache_state: Arc<Mutex<CacheState>>,
+    flights: Arc<Mutex<CacheFlights>>,
+    recent: Arc<Mutex<RecentAnalyses>>,
 }
 
 impl Stockfish {
@@ -184,7 +182,8 @@ impl Stockfish {
             slot: Arc::new(Semaphore::new(1)),
             cache: None,
             executable_identity: None,
-            cache_state: Arc::default(),
+            flights: Arc::default(),
+            recent: Arc::default(),
         }
     }
 
@@ -213,9 +212,13 @@ impl Stockfish {
         (*identity == current).then_some(*digest)
     }
 
-    /// A separate physical slot sharing the managed process cache.
+    /// A separate physical slot that can reuse finished analysis from other lanes.
     pub fn separate_lane(&self) -> Self {
-        Self { slot: Arc::new(Semaphore::new(1)), ..self.clone() }
+        Self {
+            slot: Arc::new(Semaphore::new(1)),
+            flights: Arc::default(),
+            ..self.clone()
+        }
     }
 
     pub async fn analyze(&self, request: Request) -> Result<Analysis, Error> {
@@ -368,9 +371,9 @@ impl Stockfish {
         let _flight = if N == 1 {
             if let Some(key) = &keys[0] {
                 let slot = {
-                    let mut cache = self.cache_state.lock().unwrap();
-                    cache.flights.retain(|_, slot| slot.strong_count() > 0);
-                    let entry = cache.flights.entry(key.clone()).or_default();
+                    let mut flights = self.flights.lock().unwrap();
+                    flights.retain(|_, slot| slot.strong_count() > 0);
+                    let entry = flights.entry(key.clone()).or_default();
                     entry.upgrade().unwrap_or_else(|| {
                         let slot = Arc::new(tokio::sync::Mutex::new(()));
                         *entry = Arc::downgrade(&slot);
@@ -397,20 +400,25 @@ impl Stockfish {
             let key = keys[index].clone();
             if let (Some(cache), Some(key)) = (&self.cache, &key) {
                 let until = deadline.min(Instant::now() + Duration::from_millis(30));
-                let recent = self.cache_state.lock().unwrap().recent.iter()
+                let recent = self.recent.lock().unwrap().iter()
                     .find(|(digest, _)| digest == key).map(|(_, frame)| frame.clone());
-                use tempo_activity_wire::CacheHit;
+                use tempo_activity_wire::{CacheHit, Operation, Outcome, timing};
                 let cached = match recent {
                     Some(frame) => Some((frame, CacheHit::Memory)),
-                    None => tokio::select! {
-                        biased;
-                        () = &mut cancel => return Err(Error::Cancelled),
-                        cached = tokio::time::timeout_at(until.into(), cache.get(key.clone(), until)) => {
-                            cached.ok().flatten().map(|entry| {
-                                let age = entry.age();
-                                (entry.frame, CacheHit::Disk { age })
-                            })
-                        },
+                    None => {
+                        let start = Instant::now();
+                        tokio::select! {
+                            biased;
+                            () = &mut cancel => return Err(Error::Cancelled),
+                            cached = tokio::time::timeout_at(until.into(), cache.get(key.clone(), until)) => {
+                                let outcome = if cached.is_ok() { Outcome::Ok } else { Outcome::Timeout };
+                                timing(Operation::StockfishCacheLookupDelivery, outcome, start.elapsed());
+                                cached.ok().flatten().map(|entry| {
+                                    let age = entry.age();
+                                    (entry.frame, CacheHit::Disk { age })
+                                })
+                            },
+                        }
                     },
                 };
                 if let Some((frame, hit)) = cached.filter(|(frame, _)| {
@@ -432,14 +440,19 @@ impl Stockfish {
                         && serde_json::to_vec(&frame).is_ok_and(|bytes| bytes.len() <= 32768)
                     {
                         {
-                            let mut state = self.cache_state.lock().unwrap();
-                            if state.recent.len() == 32 {
-                                state.recent.pop_front();
+                            let mut recent = self.recent.lock().unwrap();
+                            recent.retain(|(digest, _)| digest != &key);
+                            if recent.len() == 32 {
+                                recent.pop_front();
                             }
-                            state.recent.push_back((key.clone(), frame.clone()));
+                            recent.push_back((key.clone(), frame.clone()));
                         }
-                        let until = deadline.min(Instant::now() + Duration::from_millis(30));
-                        let _ = tokio::time::timeout_at(until.into(), cache.put(key, frame.clone(), until)).await;
+                        use tempo_activity_wire::{Operation, Outcome, timing};
+                        let start = Instant::now();
+                        let until = deadline.min(start + Duration::from_millis(30));
+                        let write = tokio::time::timeout_at(until.into(), cache.put(key, frame.clone(), until)).await;
+                        let outcome = if write.is_ok() { Outcome::Ok } else { Outcome::Timeout };
+                        timing(Operation::StockfishCacheWriteDelivery, outcome, start.elapsed());
                     }
                 }
                 result[index] = Some(frame);

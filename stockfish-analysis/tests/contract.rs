@@ -10,7 +10,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
-use tempo_stockfish_analysis::{Analysis, Error, Options, Request, Stockfish};
+use tempo_stockfish_analysis::{Analysis, AnalysisCache, CacheFuture, CachedAnalysis, Coverage, Error, Options, Request, Stockfish};
 use tokio::time::{sleep, timeout};
 
 const THREE_ROOTS: &str = "rnbq1r2/1ppp2kp/3n4/3B4/pP6/N1PpB3/P6P/R3K1R1 b Q - 0 1";
@@ -178,6 +178,102 @@ async fn contention_and_cancellation_keep_one_physical_slot() {
     work.abort();
     timeout_reap(&pid).await;
     assert_dead(&pid);
+}
+
+#[derive(Default)]
+struct StalledCache {
+    lookups: AtomicUsize,
+    writes: AtomicUsize,
+}
+
+impl AnalysisCache for StalledCache {
+    fn get(&self, _: String, _: Instant) -> CacheFuture<'_, Option<CachedAnalysis>> {
+        self.lookups.fetch_add(1, Ordering::Relaxed);
+        Box::pin(std::future::pending())
+    }
+
+    fn put(&self, _: String, _: Analysis, _: Instant) -> CacheFuture<'_, ()> {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Box::pin(std::future::pending())
+    }
+}
+
+fn three_root_fixture(before_handshake: &str) -> Fixture {
+    Fixture::new(&format!(
+        r#"{before_handshake}
+printf 'id name Stockfish fixture\nuciok\n'
+while IFS= read -r line; do
+    case "$line" in
+        isready) printf 'readyok\n' ;;
+        'go depth 10')
+            printf 'info depth 10 multipv 1 score cp 20 pv d8g5\ninfo depth 10 multipv 2 score cp 15 pv g7f6\ninfo depth 10 multipv 3 score cp 9 pv g7h8\nbestmove d8g5\n'
+            ;;
+        go*) exit 1 ;;
+    esac
+done"#
+    ))
+}
+
+#[tokio::test]
+async fn stalled_cache_reads_and_writes_do_not_trap_engine_results() {
+    let fixture = three_root_fixture("");
+    let cache = std::sync::Arc::new(StalledCache::default());
+    let engine = fixture.stockfish().with_cache(cache.clone());
+    let result = timeout(Duration::from_secs(2), engine.analyze(Request {
+        fen: THREE_ROOTS.into(),
+        options: Options::default(),
+    })).await.expect("stalled cache trapped the engine result").unwrap();
+    let Analysis::Evaluated { depth: 10, lines, .. } = result else {
+        panic!("expected a complete fresh search");
+    };
+    assert_eq!(lines.len(), 3);
+    assert_eq!(cache.lookups.load(Ordering::Relaxed), 1);
+    assert_eq!(cache.writes.load(Ordering::Relaxed), 1);
+    assert_dead(&fixture.pid().await);
+}
+
+#[tokio::test]
+async fn separate_lane_does_not_wait_for_an_unfinished_exact_search() {
+    let fixture = three_root_fixture(r#"
+if mkdir "${0%/*}/first" 2>/dev/null; then
+    cp "${0%/*}/pid" "${0%/*}/first/pid"
+    exec /bin/sleep 30
+fi"#);
+    let cache = std::sync::Arc::new(StalledCache::default());
+    let background = fixture.stockfish().with_cache(cache.clone());
+    let interactive = background.separate_lane();
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let work = tokio::spawn(async move {
+        background.analyze_until(
+            Request { fen: THREE_ROOTS.into(), options: Options::default() },
+            async { let _ = cancelled.await; },
+        ).await
+    });
+    let old_pid = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Ok(pid) = fs::read_to_string(fixture.path.join("first/pid"))
+                && let Ok(pid) = pid.trim().parse::<u32>()
+            {
+                break pid.to_string();
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let request = || Request {
+        fen: THREE_ROOTS.into(),
+        options: Options { depth: 10, coverage: Coverage::Top { count: 5 } },
+    };
+    let interactive_result = timeout(Duration::from_secs(2), interactive.analyze(request())).await;
+    assert!(is_alive(&old_pid));
+    cancel.send(()).unwrap();
+    assert_eq!(work.await.unwrap(), Err(Error::Cancelled));
+    assert_dead(&old_pid);
+    let result = interactive_result.expect("another lane's search held the cache flight").unwrap();
+    assert!(matches!(result, Analysis::Evaluated { depth: 10, .. }));
+    assert_eq!(cache.lookups.load(Ordering::Relaxed), 2);
+    // A later lane can still reuse the completed frame without a disk lookup.
+    assert_eq!(interactive.separate_lane().analyze(request()).await.unwrap(), result);
+    assert_eq!(cache.lookups.load(Ordering::Relaxed), 2);
 }
 
 #[test]
