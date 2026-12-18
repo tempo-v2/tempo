@@ -1291,23 +1291,4 @@ mod tests {
         );
         Ok(())
     }
-    #[test]
-    fn migration_preserves_existing_profile() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("spar-predecessor.sqlite");
-        let db = db::Database::init(&path)?;
-        db.execute_batch("DROP TABLE spar_ply_evidence; DROP TABLE spar_reports; DROP TABLE spar_receipts; DROP TABLE spar_games; DROP TABLE spar_lines; PRAGMA user_version=104;")?;
-        let dataset = db::dataset(&db)?;
-        drop(db);
-        db::Database::migrate_games(&path)?;
-        let db = db::Database::open(&path)?;
-        assert_eq!(db::dataset(&db)?, dataset);
-        assert_eq!(db::Database::version(&db)?, 105);
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM spar_games", [], |r| r
-                .get::<_, i64>(0))?,
-            0
-        );
-        Ok(())
-    }
 }

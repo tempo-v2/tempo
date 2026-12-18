@@ -30,7 +30,7 @@ case "${1:-develop}" in
         exit 1
       fi
     }
-    check_boundary spar::tests::migration_preserves_existing_profile
+    check_boundary db::tests::spar_schema_104_preserves_retained_learning_receipts_and_games
     check_boundary spar::tests::persisted_game_retries_and_ignores_unrelated_repertoire
     check_boundary spar::tests::report_marks_changed_repertoire_basis_unknown
     check_boundary spar::tests::weighted_choice_and_draw_rules
