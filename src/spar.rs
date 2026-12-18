@@ -1,0 +1,1313 @@
+//! Spar's addressed game state. No Study, Queue, or Games archive intake.
+use crate::{
+    chess::{self, Route},
+    db, opening_maia, writer,
+};
+use anyhow::{Result, ensure};
+use pgn_reader::shakmaty::Position;
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub(crate) struct Line {
+    id: String,
+    name: String,
+    repertoire: String,
+    color: String,
+    moves: Vec<String>,
+    #[serde(default)]
+    revision: i64,
+    #[serde(default)]
+    repertoire_basis: Option<i64>,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub(crate) struct Game {
+    id: String,
+    revision: i64,
+    line: Line,
+    route: Route,
+    departure: Option<usize>,
+    free: bool,
+    result: Option<String>,
+    started_at: i64,
+    finished_at: Option<i64>,
+    timing: Vec<Value>,
+    model_moves: Vec<ModelMove>,
+    draw_claim: bool,
+    repertoire_basis: Option<i64>,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+struct ModelMove {
+    ply: usize,
+    evidence: ModelEvidence,
+}
+#[derive(Clone, Serialize, Deserialize, Debug)]
+struct ModelEvidence {
+    profile: String,
+    distribution: String,
+    draw: String,
+    probability: String,
+}
+struct ModelChoice {
+    movement: String,
+    evidence: ModelEvidence,
+}
+impl Game {
+    fn board(&self) -> Result<pgn_reader::shakmaty::Chess> {
+        chess::board_at(&self.route, self.route.moves.len())
+    }
+    fn learner_turn(&self) -> Result<bool> {
+        Ok(chess::color_name(self.board()?.turn()) == self.line.color)
+    }
+    fn append(
+        &mut self,
+        movement: String,
+        timing: Value,
+        model: Option<ModelEvidence>,
+    ) -> Result<()> {
+        ensure!(self.result.is_none(), "Game ended");
+        ensure!(
+            self.route.moves.len() < chess::MAX_PLIES,
+            "Game move limit reached; end for review"
+        );
+        let board = self.board()?;
+        let legal = chess::parse_move(&board, &movement)?;
+        let movement = chess::uci(legal);
+        let ply = self.route.moves.len();
+        if !self.free && self.line.moves.get(ply) != Some(&movement) {
+            self.departure = Some(ply);
+            self.free = true;
+        }
+        self.route.moves.push(movement);
+        self.timing.push(timing);
+        if let Some(evidence) = model {
+            self.model_moves.push(ModelMove { ply, evidence });
+        }
+        self.free |= self.route.moves.len() >= self.line.moves.len();
+        self.revision += 1;
+        (self.result, self.draw_claim) = chess::spar_outcome(&self.route)?;
+        if self.result.is_some() {
+            self.finished_at = Some(chrono::Utc::now().timestamp());
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Command {
+    dataset: String,
+    request: String,
+    #[serde(flatten)]
+    action: Action,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Action {
+    SaveLine {
+        line: Line,
+    },
+    Start {
+        line: String,
+        color: String,
+        line_revision: i64,
+    },
+    Move {
+        game: String,
+        revision: i64,
+        movement: String,
+        #[serde(default)]
+        timing: Value,
+    },
+    Opponent {
+        game: String,
+        revision: i64,
+    },
+    Finish {
+        game: String,
+        revision: i64,
+        resign: bool,
+    },
+    ClaimDraw {
+        game: String,
+        revision: i64,
+    },
+    DeleteLine {
+        line: String,
+        revision: i64,
+    },
+}
+fn timing(value: Value) -> Value {
+    if value.get("status").and_then(Value::as_str) == Some("active") {
+        if let Some(ms) = value
+            .get("ms")
+            .and_then(Value::as_u64)
+            .filter(|ms| *ms <= 3_600_000)
+        {
+            return json!({"status":"active","ms":ms});
+        }
+    }
+    json!({"status": if value.get("status").and_then(Value::as_str)==Some("interrupted") {"interrupted"} else {"unknown"}})
+}
+fn game(db: &Connection, id: &str) -> Result<Game> {
+    let payload: String =
+        db.query_row("SELECT payload FROM spar_games WHERE id=?1", [id], |r| {
+            r.get(0)
+        })?;
+    Ok(serde_json::from_str(&payload)?)
+}
+fn line(db: &Connection, id: &str) -> Result<Line> {
+    let payload: String =
+        db.query_row("SELECT payload FROM spar_lines WHERE id=?1", [id], |r| {
+            r.get(0)
+        })?;
+    Ok(serde_json::from_str(&payload)?)
+}
+fn addressed(db: &Connection, id: &str, revision: i64) -> Result<Game> {
+    let game = game(db, id)?;
+    ensure!(
+        game.revision == revision && game.result.is_none(),
+        "Stale or ended game"
+    );
+    Ok(game)
+}
+fn persist(db: &Connection, game: &Game) -> Result<()> {
+    db.execute("INSERT INTO spar_games VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload", (&game.id, game.revision, serde_json::to_string(game)?))?;
+    Ok(())
+}
+fn receipt(db: &Connection, command: &Command) -> Result<Option<Value>> {
+    let row: Option<(String, String)> = db
+        .query_row(
+            "SELECT command,response FROM spar_receipts WHERE request=?1",
+            [&command.request],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(saved, response)| {
+        ensure!(
+            saved == serde_json::to_string(command)?,
+            "Conflicting request"
+        );
+        Ok(serde_json::from_str(&response)?)
+    })
+    .transpose()
+}
+fn validate(db: &Connection, command: &Command) -> Result<()> {
+    ensure!(db::dataset(db)? == command.dataset, "Stale dataset");
+    ensure!(
+        !command.request.is_empty() && command.request.len() <= 128,
+        "Invalid request"
+    );
+    Ok(())
+}
+fn sample(probabilities: &BTreeMap<String, f64>, legal: &[String], draw: f64) -> Result<String> {
+    ensure!(
+        draw >= 0.
+            && draw < 1.
+            && probabilities.len() == legal.len()
+            && legal.iter().all(|m| probabilities
+                .get(m)
+                .is_some_and(|p| (0.0..=1.0).contains(p)))
+            && (probabilities.values().sum::<f64>() - 1.).abs() < 1e-8,
+        "Invalid distribution"
+    );
+    let mut threshold = draw * probabilities.values().sum::<f64>();
+    for (movement, p) in probabilities {
+        if threshold < *p {
+            return Ok(movement.clone());
+        }
+        threshold -= p;
+    }
+    anyhow::bail!("Invalid distribution")
+}
+fn apply(db: &mut Connection, command: Command, selected: Option<ModelChoice>) -> Result<Value> {
+    writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
+        validate(tx, &command)?;
+        if let Some(saved) = receipt(tx, &command)? {
+            return Ok(saved);
+        }
+        let mut response = match &command.action {
+            Action::SaveLine { line } => {
+                ensure!(
+                    matches!(line.color.as_str(), "white" | "black")
+                        && !line.name.trim().is_empty()
+                        && line.name.len() <= 128
+                        && !line.id.is_empty()
+                        && line.id.len() <= 128
+                        && line.repertoire.len() <= 128
+                        && (1..=64).contains(&line.moves.len()),
+                    "Invalid named line"
+                );
+                crate::catalog::existing_repertoire(tx, &line.repertoire, &line.color)?;
+                let prior: Option<String> = tx
+                    .query_row(
+                        "SELECT payload FROM spar_lines WHERE id=?1",
+                        [&line.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let expected = prior
+                    .map(|payload| serde_json::from_str::<Line>(&payload))
+                    .transpose()?
+                    .map_or(0, |prior| prior.revision);
+                ensure!(expected == line.revision, "Stale named line");
+                let mut line = line.clone();
+                let route = Route {
+                    fen: chess::fen(&chess::position("")?),
+                    moves: line.moves.clone(),
+                };
+                line.moves.clear();
+                chess::visit_route(&route, |_, board, movement| {
+                    ensure!(!board.is_game_over(), "Named line extends a finished game");
+                    line.moves.push(chess::uci(movement));
+                    Ok(())
+                })?;
+                line.revision += 1;
+                line.repertoire_basis = crate::opening_book::revision(tx).ok();
+                tx.execute("INSERT INTO spar_lines VALUES (?1,?2,?3) ON CONFLICT(id) DO UPDATE SET color=excluded.color,payload=excluded.payload", (&line.id,&line.color,serde_json::to_string(&line)?))?;
+                json!(line)
+            }
+            Action::Start {
+                line: id,
+                color,
+                line_revision,
+            } => {
+                let line = line(tx, id)?;
+                ensure!(
+                    line.color == *color && line.revision == *line_revision,
+                    "Named line changed; choose it again"
+                );
+                let repertoire_basis = line.repertoire_basis;
+                let mut game = Game {
+                    id: command.request.clone(),
+                    revision: 0,
+                    line,
+                    route: Route {
+                        fen: chess::fen(&chess::position("")?),
+                        moves: vec![],
+                    },
+                    departure: None,
+                    free: false,
+                    result: None,
+                    started_at: chrono::Utc::now().timestamp(),
+                    finished_at: None,
+                    timing: vec![],
+                    model_moves: vec![],
+                    draw_claim: false,
+                    repertoire_basis,
+                };
+                if !game.learner_turn()? {
+                    game.append(game.line.moves[0].clone(), Value::Null, None)?;
+                }
+                persist(tx, &game)?;
+                json!(game)
+            }
+            Action::Move {
+                game: id,
+                revision,
+                movement,
+                timing: observation,
+            } => {
+                let mut game = addressed(tx, id, *revision)?;
+                ensure!(game.learner_turn()?, "Opponent turn");
+                game.append(movement.clone(), timing(observation.clone()), None)?;
+                persist(tx, &game)?;
+                json!(game)
+            }
+            Action::Opponent { game: id, revision } => {
+                let mut game = addressed(tx, id, *revision)?;
+                ensure!(!game.learner_turn()?, "Learner turn");
+                let (movement, evidence) = if game.free {
+                    let choice =
+                        selected.ok_or_else(|| anyhow::anyhow!("Maia unavailable; retry"))?;
+                    (choice.movement, Some(choice.evidence))
+                } else {
+                    (game.line.moves[game.route.moves.len()].clone(), None)
+                };
+                game.append(movement, Value::Null, evidence)?;
+                persist(tx, &game)?;
+                json!(game)
+            }
+            Action::DeleteLine { line: id, revision } => {
+                ensure!(line(tx, id)?.revision == *revision, "Stale named line");
+                tx.execute("DELETE FROM spar_lines WHERE id=?1", [id])?;
+                json!({"deleted":id})
+            }
+            Action::ClaimDraw { game: id, revision } => {
+                let mut game = addressed(tx, id, *revision)?;
+                ensure!(
+                    game.learner_turn()? && game.draw_claim,
+                    "No draw claim available"
+                );
+                game.result = Some("Draw claimed".into());
+                game.finished_at = Some(chrono::Utc::now().timestamp());
+                game.revision += 1;
+                persist(tx, &game)?;
+                json!(game)
+            }
+            Action::Finish {
+                game: id,
+                revision,
+                resign,
+            } => {
+                let mut game = addressed(tx, id, *revision)?;
+                game.result = Some(
+                    if *resign {
+                        "Resigned"
+                    } else {
+                        "Ended early (unfinished)"
+                    }
+                    .into(),
+                );
+                game.finished_at = Some(chrono::Utc::now().timestamp());
+                game.revision += 1;
+                persist(tx, &game)?;
+                json!(game)
+            }
+        };
+        response["request"] = json!(command.request);
+        response["dataset"] = json!(command.dataset);
+        tx.execute(
+            "INSERT INTO spar_receipts VALUES (?1,?2,?3)",
+            (
+                &command.request,
+                serde_json::to_string(&command)?,
+                serde_json::to_string(&response)?,
+            ),
+        )?;
+        Ok(response)
+    })
+}
+#[derive(Deserialize)]
+pub(crate) struct Browse {
+    dataset: String,
+    color: String,
+    #[serde(default)]
+    game: Option<String>,
+    #[serde(default)]
+    line_after: String,
+    #[serde(default)]
+    game_after: String,
+}
+fn browse(db: &Connection, query: Browse) -> Result<Value> {
+    ensure!(db::dataset(db)? == query.dataset, "Stale dataset");
+    ensure!(
+        matches!(query.color.as_str(), "white" | "black")
+            && query.line_after.len() <= 128
+            && query.game_after.len() <= 128
+            && query.game.as_ref().is_none_or(|id| id.len() <= 128),
+        "Invalid Spar address"
+    );
+    if let Some(id) = query.game {
+        return Ok(json!(game(db, &id)?));
+    }
+    let mut lines =
+        db.prepare("SELECT payload FROM spar_lines WHERE color=?1 AND id>?2 ORDER BY id LIMIT 51")?;
+    let lines = lines
+        .query_map((&query.color, &query.line_after), |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let lines = lines
+        .iter()
+        .map(|s| serde_json::from_str::<Line>(s))
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let mut games = db.prepare("SELECT id,json_extract(payload,'$.line.name'),json_extract(payload,'$.result') FROM spar_games WHERE id>?1 ORDER BY id LIMIT 51")?;
+    let games = games.query_map([&query.game_after],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"result":r.get::<_,Option<String>>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!({"lines":lines,"games":games}))
+}
+
+pub(crate) async fn read(path: PathBuf, query: Browse) -> crate::ViewResult {
+    crate::optional_read::read(crate::optional_read::Reader::Spar, path, move |db| {
+        browse(db, query)
+    })
+    .await
+    .map(crate::json_view::json_view)
+    .map_err(crate::ApiError)
+}
+pub(crate) async fn command(
+    path: PathBuf,
+    writer: writer::Writer,
+    command: Command,
+) -> crate::ApiResult {
+    let mut selected = None;
+    if let Action::Opponent { game: id, revision } = &command.action {
+        let query = command.clone();
+        let id = id.clone();
+        let revision = *revision;
+        let prepared = crate::optional_read::read_value(
+            crate::optional_read::Reader::Spar,
+            path,
+            move |db, _| {
+                validate(db, &query)?;
+                if let Some(saved) = receipt(db, &query)? {
+                    return Ok((Some(saved), None));
+                }
+                let game = game(db, &id)?;
+                if game.revision != revision || game.result.is_some() || game.learner_turn()? {
+                    return Ok((
+                        Some(json!({"kind":"rejected","error":"Stale opponent turn"})),
+                        None,
+                    ));
+                }
+                Ok((None, game.free.then_some(game.route)))
+            },
+        )
+        .await
+        .map_err(crate::ApiError)?;
+        if let (Some(saved), _) = prepared {
+            return Ok(axum::Json(saved));
+        }
+        if let (_, Some(route)) = prepared {
+            let legal =
+                chess::legal(&chess::board_at(&route, route.moves.len()).map_err(crate::ApiError)?);
+            if let Ok(opening_maia::View::Ready { probabilities }) = opening_maia::read(route).await
+            {
+                let draw = rand::random::<f64>();
+                let movement = sample(&probabilities, &legal, draw).map_err(crate::ApiError)?;
+                let evidence = ModelEvidence {
+                    profile: opening_maia::profile_identity(),
+                    distribution: blake3::hash(
+                        &serde_json::to_vec(&probabilities)
+                            .map_err(|e| crate::ApiError(e.into()))?,
+                    )
+                    .to_hex()
+                    .to_string(),
+                    draw: draw.to_string(),
+                    probability: probabilities[&movement].to_string(),
+                };
+                selected = Some(ModelChoice { movement, evidence });
+            } else {
+                return Ok(axum::Json(json!({"kind":"opponent_unavailable"})));
+            }
+        }
+    }
+    Ok(axum::Json(
+        writer
+            .foreground(move |db| apply(db, command, selected))
+            .await
+            .or_else(|error| {
+                if error.is::<writer::BeforeCommitRollback>() {
+                    Ok(json!({"kind":"rejected","error":error.root_cause().to_string()}))
+                } else {
+                    Err(error)
+                }
+            })
+            .map_err(crate::ApiError)?,
+    ))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ReportRequest {
+    dataset: String,
+    game: String,
+}
+fn report(db: &Connection, input: &ReportRequest, stopped: &dyn Fn() -> bool) -> Result<Value> {
+    ensure!(db::dataset(db)? == input.dataset, "Stale dataset");
+    let game = game(db, &input.game)?;
+    ensure!(game.result.is_some(), "Game still active");
+    if let Some(saved) = db
+        .query_row(
+            "SELECT payload FROM spar_reports WHERE game=?1 AND revision=?2",
+            (&game.id, game.revision),
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(serde_json::from_str(&saved)?);
+    }
+    let same_basis = game.repertoire_basis.is_some()
+        && game.repertoire_basis == crate::opening_book::revision(db).ok();
+    let mut learner = json!({"status":"unknown"});
+    let mut opponent = json!({"status":"unknown"});
+    let mut missed = Vec::new();
+    let mut learner_observed = false;
+    let mut opponent_observed = false;
+    let mut learner_complete = same_basis;
+    let mut opponent_complete = same_basis;
+    let mut tactic_complete = true;
+    chess::visit_route(&game.route, |ply, board, movement| {
+        if stopped() || ply >= 128 {
+            learner_complete = false;
+            opponent_complete = false;
+            tactic_complete = false;
+            return Ok(());
+        }
+        let played = chess::uci(movement);
+        let own = chess::color_name(board.turn()) == game.line.color;
+        let position = chess::position_id(board);
+        if same_basis && own && learner.get("ply").is_none() {
+            learner_observed = true;
+            match crate::catalog::spar_comparison_reply_at(
+                db,
+                &position,
+                &game.line.repertoire,
+                &game.line.color,
+            ) {
+                Ok(crate::scanner::AuthoredReply::Expected { uci, version })
+                    if chess::parse_move(board, &uci).is_ok() =>
+                {
+                    if uci != played {
+                        learner = json!({"status":"departure","ply":ply,"played":played,"version":version,"earlier_unknown":!learner_complete});
+                    }
+                }
+                _ => learner_complete = false,
+            }
+        }
+        if same_basis && !own && opponent.get("ply").is_none() && opponent_complete {
+            opponent_observed = true;
+            match crate::opening_browser::spar_prefix_membership(
+                db,
+                &game.line.repertoire,
+                &game.line.color,
+                &game.route,
+                ply,
+            ) {
+                Ok(Some(false)) => {
+                    opponent = json!({"status":"no_saved_continuation","ply":ply,"played":played});
+                }
+                Ok(Some(true)) => {}
+                _ => opponent_complete = false,
+            }
+        }
+        if own {
+            let evidence = crate::spar_analysis::check(db, &game.id, ply, board, &played)?;
+            if evidence.missed() {
+                missed.push(json!(evidence));
+            }
+        }
+        Ok(())
+    })?;
+    if learner_observed && learner_complete && learner.get("ply").is_none() {
+        learner = json!({"status":"no_departure"});
+    }
+    if opponent_observed && opponent_complete && opponent.get("ply").is_none() {
+        opponent = json!({"status":"no_departure"});
+    }
+    Ok(
+        json!({"game":game.id,"revision":game.revision,"repertoire_basis":game.repertoire_basis,
+        "learner":learner,"opponent":opponent,"tactics":{"status":if tactic_complete {"complete"} else {"partial"}, "algorithm":crate::spar_analysis::algorithm(),"missed":missed},
+        "other_tactics":"skipped"}),
+    )
+}
+pub(crate) async fn prepare_report(
+    path: PathBuf,
+    writer: writer::Writer,
+    input: ReportRequest,
+) -> crate::ApiResult {
+    let dataset = input.dataset.clone();
+    let result = crate::optional_read::read_value(
+        crate::optional_read::Reader::SparReport,
+        path,
+        move |db, stopped| db::Database::with_read_snapshot(db, |tx| report(tx, &input, stopped)),
+    )
+    .await
+    .map_err(crate::ApiError)?;
+    let saved = result;
+    let result = writer
+        .submit(true, move |db| {
+            writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
+                ensure!(db::dataset(tx)? == dataset, "Stale dataset");
+                let current = game(tx, saved["game"].as_str().unwrap_or_default())?;
+                ensure!(
+                    current.result.is_some()
+                        && Some(current.revision) == saved["revision"].as_i64(),
+                    "Stale report"
+                );
+                tx.execute(
+                    "INSERT OR IGNORE INTO spar_reports VALUES (?1,?2,?3)",
+                    (
+                        saved["game"].as_str().unwrap_or_default(),
+                        saved["revision"].as_i64().unwrap_or_default(),
+                        serde_json::to_string(&saved)?,
+                    ),
+                )?;
+                let persisted: String = tx.query_row(
+                    "SELECT payload FROM spar_reports WHERE game=?1",
+                    [saved["game"].as_str().unwrap_or_default()],
+                    |row| row.get(0),
+                )?;
+                Ok(serde_json::from_str::<Value>(&persisted)?)
+            })
+        })
+        .map_err(crate::ApiError)?
+        .wait()
+        .await
+        .map_err(crate::ApiError)?;
+    Ok(axum::Json(result))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct EvidenceRequest {
+    dataset: String,
+    game: String,
+    ply: usize,
+}
+
+pub(crate) async fn prepare_evidence(
+    path: PathBuf,
+    writer: writer::Writer,
+    input: EvidenceRequest,
+) -> crate::ApiResult {
+    let dataset = input.dataset.clone();
+    let id = input.game.clone();
+    let evidence = crate::optional_read::read_value(
+        crate::optional_read::Reader::SparReport,
+        path,
+        move |db, _| {
+            ensure!(db::dataset(db)? == input.dataset, "Stale dataset");
+            let game = game(db, &input.game)?;
+            let played = game
+                .route
+                .moves
+                .get(input.ply)
+                .ok_or_else(|| anyhow::anyhow!("No committed move"))?;
+            let board = chess::board_at(&game.route, input.ply)?;
+            ensure!(
+                chess::color_name(board.turn()) == game.line.color,
+                "No learner move"
+            );
+            crate::spar_analysis::check(db, &game.id, input.ply, &board, played)
+        },
+    )
+    .await
+    .map_err(crate::ApiError)?;
+    writer
+        .submit(true, move |db| {
+            writer::bounded_transaction(db, Instant::now() + Duration::from_millis(250), |tx| {
+                ensure!(db::dataset(tx)? == dataset, "Stale dataset");
+                let committed = game(tx, &id)?;
+                ensure!(
+                    committed.route.moves.get(evidence.ply) == Some(&evidence.played),
+                    "Stale evidence"
+                );
+                let board = chess::board_at(&committed.route, evidence.ply)?;
+                ensure!(
+                    chess::position_id(&board) == evidence.position,
+                    "Stale position"
+                );
+                crate::spar_analysis::publish(tx, &id, &evidence)
+            })
+        })
+        .map_err(crate::ApiError)?
+        .wait()
+        .await
+        .map_err(crate::ApiError)?;
+    Ok(axum::Json(json!({"kind":"complete"})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn command(dataset: &str, request: &str, action: Action) -> Command {
+        Command {
+            dataset: dataset.into(),
+            request: request.into(),
+            action,
+        }
+    }
+    fn test_choice(movement: &str) -> ModelChoice {
+        ModelChoice {
+            movement: movement.into(),
+            evidence: ModelEvidence {
+                profile: "fixture".into(),
+                distribution: "fixture".into(),
+                draw: "0".into(),
+                probability: "1".into(),
+            },
+        }
+    }
+    #[test]
+    fn persisted_game_retries_and_ignores_unrelated_repertoire() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("spar.sqlite");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        db.execute("INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES('book','black','Book')",[])?;
+        let line = Line {
+            id: "line".into(),
+            name: "King pawn".into(),
+            repertoire: "book".into(),
+            color: "black".into(),
+            moves: vec!["e2e4".into(), "e7e5".into(), "g1f3".into()],
+            revision: 0,
+            repertoire_basis: None,
+        };
+        let mut illegal = line.clone();
+        illegal.moves[0] = "e2e5".into();
+        assert!(
+            apply(
+                &mut db,
+                command(&dataset, "bad", Action::SaveLine { line: illegal }),
+                None
+            )
+            .is_err()
+        );
+        apply(
+            &mut db,
+            command(&dataset, "save", Action::SaveLine { line: line.clone() }),
+            None,
+        )?;
+        let start = command(
+            &dataset,
+            "game",
+            Action::Start {
+                line: line.id.clone(),
+                color: "black".into(),
+                line_revision: 1,
+            },
+        );
+        db.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| {
+            use rusqlite::hooks::{AuthAction, Authorization};
+            match ctx.action {
+                AuthAction::Read { table_name, .. }
+                    if !matches!(
+                        table_name,
+                        "metadata" | "spar_lines" | "spar_games" | "spar_receipts"
+                    ) =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }
+        }));
+        let started = apply(&mut db, start.clone(), None)?;
+        db.authorizer(
+            None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+        );
+        assert_eq!(started["route"]["moves"], json!(["e2e4"]));
+        let illegal = command(
+            &dataset,
+            "illegal-move",
+            Action::Move {
+                game: "game".into(),
+                revision: 1,
+                movement: "c7c4".into(),
+                timing: Value::Null,
+            },
+        );
+        assert!(apply(&mut db, illegal, None).is_err());
+        let stale = command(
+            &dataset,
+            "stale-move",
+            Action::Move {
+                game: "game".into(),
+                revision: 0,
+                movement: "c7c5".into(),
+                timing: Value::Null,
+            },
+        );
+        assert!(apply(&mut db, stale, None).is_err());
+        assert_eq!(game(&db, "game")?.revision, 1);
+        let mut edited = line.clone();
+        edited.revision = 1;
+        edited.name = "Changed".into();
+        apply(
+            &mut db,
+            command(&dataset, "edit", Action::SaveLine { line: edited }),
+            None,
+        )?;
+        let move_command = command(
+            &dataset,
+            "move",
+            Action::Move {
+                game: "game".into(),
+                revision: 1,
+                movement: "c7c5".into(),
+                timing: json!({"ms":"bad"}),
+            },
+        );
+        let accepted = apply(&mut db, move_command.clone(), None)?;
+        assert_eq!(accepted["departure"], 1);
+        assert_eq!(accepted["free"], true);
+        assert_eq!(accepted["timing"][1]["status"], "unknown");
+        assert_eq!(accepted["line"]["name"], "King pawn");
+        let invalid = command(
+            &dataset,
+            "invalid",
+            Action::Move {
+                game: "game".into(),
+                revision: 2,
+                movement: "e2e5".into(),
+                timing: Value::Null,
+            },
+        );
+        assert!(apply(&mut db, invalid, None).is_err());
+        assert_eq!(game(&db, "game")?.revision, 2);
+        drop(db);
+        let mut db = db::Database::open(&path)?;
+        assert_eq!(apply(&mut db, move_command, None)?, accepted);
+        assert_eq!(apply(&mut db, start, None)?, started);
+        let opponent = command(
+            &dataset,
+            "opponent",
+            Action::Opponent {
+                game: "game".into(),
+                revision: 2,
+            },
+        );
+        assert!(apply(&mut db, opponent.clone(), None).is_err());
+        assert_eq!(game(&db, "game")?.revision, 2);
+        let legal = chess::legal(&game(&db, "game")?.board()?);
+        let distribution: BTreeMap<_, _> = legal
+            .iter()
+            .map(|m| (m.clone(), if m == "g1f3" { 1. } else { 0. }))
+            .collect();
+        let first = sample(&distribution, &legal, 0.5)?;
+        db.execute(
+            "UPDATE repertoire_choices SET example_line='Renamed book' WHERE repertoire_id='book'",
+            [],
+        )?;
+        assert_eq!(sample(&distribution, &legal, 0.5)?, first);
+        // The actual free-play apply must not read Openings, Study, Learning or Queue.
+        db.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| {
+            use rusqlite::hooks::{AuthAction, Authorization};
+            match context.action {
+                AuthAction::Read { table_name, .. }
+                    if !matches!(table_name, "spar_games" | "spar_receipts" | "metadata") =>
+                {
+                    Authorization::Deny
+                }
+                AuthAction::Insert { table_name }
+                | AuthAction::Update { table_name, .. }
+                | AuthAction::Delete { table_name }
+                    if !matches!(table_name, "spar_games" | "spar_receipts") =>
+                {
+                    Authorization::Deny
+                }
+                _ => Authorization::Allow,
+            }
+        }));
+        let response = apply(&mut db, opponent.clone(), Some(test_choice(&first)))?;
+        assert_eq!(response["route"]["moves"], json!(["e2e4", "c7c5", "g1f3"]));
+        assert_eq!(
+            apply(&mut db, opponent, Some(test_choice("b1c3")))?,
+            response
+        );
+        db.authorizer(
+            None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+        );
+        let finished = apply(
+            &mut db,
+            command(
+                &dataset,
+                "finish",
+                Action::Finish {
+                    game: "game".into(),
+                    revision: 3,
+                    resign: false,
+                },
+            ),
+            None,
+        )?;
+        assert_eq!(finished["result"], "Ended early (unfinished)");
+        let late = command(
+            &dataset,
+            "late-model",
+            Action::Opponent {
+                game: "game".into(),
+                revision: 2,
+            },
+        );
+        assert!(apply(&mut db, late, Some(test_choice("b1c3"))).is_err());
+        assert_eq!(game(&db, "game")?.revision, 4);
+        Ok(())
+    }
+    async fn mounted_study(origin: &str) -> Result<Value> {
+        let mut child = tokio::process::Command::new("node");
+        child
+            .arg("ui/spar-study-qualification.mjs")
+            .env("TEMPO_SPAR_TEST_ORIGIN", origin)
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(12), child.output()).await??;
+        ensure!(
+            output.status.success(),
+            "Mounted Study failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    }
+    fn study_effects(path: &std::path::Path) -> Result<Value> {
+        let db = db::Database::read(path)?;
+        let effects: String = db.query_row(
+            "SELECT json_object('attempts',(SELECT json_group_array(json_array(card_id,submission,result)) FROM attempts),
+            'learning',(SELECT json_group_array(json_array(card_id,stability,difficulty,due_at-last_at)) FROM learning),
+            'issued',(SELECT count(*) FROM queue_issued),'prepared',(SELECT count(*) FROM prepared_queue))",
+            [],|r|r.get(0))?;
+        Ok(serde_json::from_str(&effects)?)
+    }
+    #[tokio::test]
+    async fn routed_spar_game_and_study_are_independent() -> Result<()> {
+        let _study = crate::db::interactive::study::CURRENT_STUDY_TEST
+            .lock()
+            .await;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profile.sqlite");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        let opening = crate::catalog::save_opening(
+            &db,
+            &crate::catalog::OpeningInput {
+                name: "Fool's mate".into(),
+                color: "white".into(),
+                route: Route {
+                    fen: String::new(),
+                    moves: ["f2f3", "e7e5", "g2g4", "d8h4"].map(String::from).to_vec(),
+                },
+                start_at: 0,
+            },
+            None,
+        )?;
+        let repertoire = crate::catalog::repertoires_for_color(&db, "white", "")?
+            .pop()
+            .unwrap();
+        let fen = chess::fen(&chess::position("")?);
+        db.execute("INSERT INTO cards(id,kind,title,color,fen,position_id,answers) VALUES('tactic','tactic','Tactic','white',?1,'tactic','[\"e2e4\"]')",[fen])?;
+        db.execute("UPDATE new_opening_settings SET opening_limit=0", [])?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        let _ = opening;
+        let baseline_path = dir.path().join("baseline.sqlite");
+        {
+            let mut copy = Connection::open(&baseline_path)?;
+            rusqlite::backup::Backup::new(&db, &mut copy)?.run_to_completion(
+                128,
+                Duration::from_millis(1),
+                None,
+            )?;
+        }
+        let baseline_writer = writer::Writer::start(db::Database::open(&baseline_path)?, None)?;
+        let baseline_app = std::sync::Arc::new(crate::application::Runtime::new(
+            baseline_path.clone(),
+            baseline_writer,
+            None,
+        ));
+        let baseline_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let baseline_addr = baseline_listener.local_addr()?;
+        let baseline_server = tokio::spawn(std::future::IntoFuture::into_future(axum::serve(
+            baseline_listener,
+            crate::router(dir.path(), baseline_addr.port(), baseline_app),
+        )));
+        let baseline_command = mounted_study(&format!("http://{baseline_addr}")).await;
+        baseline_server.abort();
+        let baseline_command = baseline_command?;
+        let baseline_effects = study_effects(&baseline_path)?;
+        let writer = writer::Writer::start(db, None)?;
+        let app = std::sync::Arc::new(crate::application::Runtime::new(
+            path.clone(),
+            writer.clone(),
+            None,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(std::future::IntoFuture::into_future(axum::serve(
+            listener,
+            crate::router(dir.path(), addr.port(), app),
+        )));
+        let result: Result<()> = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+            let endpoint = format!("http://{addr}/api");
+            let counts = || -> Result<(i64,i64,i64,i64)> {
+                let db = db::Database::read(&path)?;
+                Ok(db.query_row("SELECT (SELECT count(*) FROM attempts),(SELECT count(*) FROM learning),(SELECT count(*) FROM prepared_queue),(SELECT count(*) FROM queue_issued)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?)
+            };
+            let baseline = counts()?;
+            let mut body = json!({"dataset":dataset,"request":"line-save","kind":"save_line","line":{
+                "id":"line","name":"Fool's mate","color":"white","repertoire":repertoire.id,"moves":["f2f3","e7e5","g2g4","d8h4"]}});
+            let post = |body: Value| client.post(format!("{endpoint}/spar")).json(&body).send();
+            let line: Value = post(body.clone()).await?.error_for_status()?.json().await?;
+            assert_eq!(line["revision"],1);
+            let white: Value=client.get(format!("{endpoint}/spar")).query(&[("dataset",dataset.as_str()),("color","white")]).send().await?.error_for_status()?.json().await?;
+            let black: Value=client.get(format!("{endpoint}/spar")).query(&[("dataset",dataset.as_str()),("color","black")]).send().await?.error_for_status()?.json().await?;
+            assert_eq!(white["lines"].as_array().unwrap().len(),1);
+            assert!(black["lines"].as_array().unwrap().is_empty());
+            let wrong: Value=post(json!({"dataset":dataset,"request":"wrong-side","kind":"start","line":"line","color":"black","line_revision":1})).await?.error_for_status()?.json().await?;
+            assert_eq!(wrong["kind"],"rejected");
+            body = json!({"dataset":dataset,"request":"game-start","kind":"start","line":"line","color":"white","line_revision":1});
+            let start: Value = post(body).await?.error_for_status()?.json().await?;
+            assert_eq!(start["route"]["moves"],json!([]));
+            let move_body = |request:&str,kind:&str,revision:i64,movement:Option<&str>| json!({"dataset":dataset,"request":request,"kind":kind,"game":"game-start","revision":revision,"movement":movement});
+            for (index, movement) in ["f2f3","e7e5","g2g4","d8h4"].iter().enumerate() {
+                let body = move_body(&format!("move-{index}"), if index%2==0 {"move"} else {"opponent"},index as i64,Some(movement));
+                let accepted: Value = post(body.clone()).await?.error_for_status()?.json().await?;
+                assert_eq!(accepted["revision"],index+1);
+                assert_eq!(post(body).await?.error_for_status()?.json::<Value>().await?,accepted);
+                if index==3 { assert_eq!(accepted["result"],"black wins by checkmate"); }
+            }
+            let evidence: Value = client.post(format!("{endpoint}/spar/evidence")).json(&json!({"dataset":dataset,"game":"game-start","ply":0})).send().await?.error_for_status()?.json().await?;
+            assert_eq!(evidence["kind"],"complete");
+            let report: Value = client.post(format!("{endpoint}/spar/report")).json(&json!({"dataset":dataset,"game":"game-start"})).send().await?.error_for_status()?.json().await?;
+            assert_eq!(report["tactics"]["status"],"complete");
+            let busy = crate::opening_maia::test_hold().await;
+            let other = post(json!({"dataset":dataset,"request":"free-game","kind":"start","line":"line","color":"white","line_revision":1})).await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(other["revision"],0);
+            let moved = post(json!({"dataset":dataset,"request":"deviate","kind":"move","game":"free-game","revision":0,"movement":"e2e4"})).await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(moved["free"],true);
+            let retry = json!({"dataset":dataset,"request":"maia-wait","kind":"opponent","game":"free-game","revision":1});
+            assert_eq!(post(retry).await?.error_for_status()?.json::<Value>().await?["kind"],"opponent_unavailable");
+            let resumed: Value = client.get(format!("{endpoint}/spar")).query(&[("dataset",dataset.as_str()),("color","white"),("game","free-game")]).send().await?.error_for_status()?.json().await?;
+            assert_eq!(resumed["revision"],1);
+            let ended = post(json!({"dataset":dataset,"request":"finish-free","kind":"finish","game":"free-game","revision":1,"resign":false})).await?.error_for_status()?.json::<Value>().await?;
+            assert_eq!(ended["result"],"Ended early (unfinished)");
+            let review: Value = client.post(format!("{endpoint}/spar/report")).json(&json!({"dataset":dataset,"game":"free-game"})).send().await?.error_for_status()?.json().await?;
+            assert_eq!(review["learner"]["status"],"departure","{review}");
+            assert_eq!(review["opponent"]["status"],"unknown");
+            post(json!({"dataset":dataset,"request":"race-game","kind":"start","line":"line","color":"white","line_revision":1})).await?.error_for_status()?;
+            let one=post(json!({"dataset":dataset,"request":"race-one","kind":"move","game":"race-game","revision":0,"movement":"e2e4"}));
+            let two=post(json!({"dataset":dataset,"request":"race-two","kind":"move","game":"race-game","revision":0,"movement":"d2d4"}));
+            let (one,two)=tokio::join!(one,two);
+            let one=one?.error_for_status()?.json::<Value>().await?;
+            let two=two?.error_for_status()?.json::<Value>().await?;
+            assert_eq!([&one,&two].iter().filter(|v|v["revision"]==1).count(),1);
+            assert_eq!([&one,&two].iter().filter(|v|v["kind"]=="rejected").count(),1);
+            assert_eq!(counts()?,baseline,"Spar changed Study state");
+            let spar_slot = crate::optional_read::Reader::Spar.slot().acquire().await?;
+            let report_slot = crate::optional_read::Reader::SparReport.slot().acquire().await?;
+            writer.foreground(|db| {
+                db.flush_prepared_statement_cache();
+                db.authorizer(Some(|ctx:rusqlite::hooks::AuthContext<'_>|{
+                    use rusqlite::hooks::{AuthAction,Authorization};
+                    match ctx.action {
+                        AuthAction::Read{table_name,..}|AuthAction::Insert{table_name}|AuthAction::Update{table_name,..}|AuthAction::Delete{table_name}
+                            if table_name.starts_with("spar_") => Authorization::Deny,
+                        _ => Authorization::Allow,
+                    }
+                }));
+                Ok(())
+            }).await?;
+            let observed = mounted_study(&format!("http://{addr}")).await?;
+            assert_eq!(observed,baseline_command);
+            assert_eq!(study_effects(&path)?,baseline_effects);
+            drop((spar_slot,report_slot,busy));
+            Ok(())
+        }.await;
+        server.abort();
+        result
+    }
+    #[test]
+    fn report_marks_changed_repertoire_basis_unknown() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = db::Database::init(&dir.path().join("spar-basis.sqlite"))?;
+        let dataset = db::dataset(&db)?;
+        let authored = crate::catalog::OpeningInput {
+            name: "King pawn".into(),
+            color: "white".into(),
+            route: Route {
+                fen: String::new(),
+                moves: vec!["e2e4".into()],
+            },
+            start_at: 0,
+        };
+        crate::catalog::save_opening(&db, &authored, None)?;
+        let rep = crate::catalog::repertoires_for_color(&db, "white", "")?
+            .pop()
+            .unwrap();
+        let line = Line {
+            id: "line".into(),
+            color: "white".into(),
+            name: "King pawn".into(),
+            repertoire: rep.id.clone(),
+            moves: vec!["e2e4".into()],
+            revision: 0,
+            repertoire_basis: None,
+        };
+        apply(
+            &mut db,
+            command(&dataset, "line-save", Action::SaveLine { line }),
+            None,
+        )?;
+        apply(
+            &mut db,
+            command(
+                &dataset,
+                "game",
+                Action::Start {
+                    line: "line".into(),
+                    color: "white".into(),
+                    line_revision: 1,
+                },
+            ),
+            None,
+        )?;
+        apply(
+            &mut db,
+            command(
+                &dataset,
+                "move",
+                Action::Move {
+                    game: "game".into(),
+                    revision: 0,
+                    movement: "d2d4".into(),
+                    timing: Value::Null,
+                },
+            ),
+            None,
+        )?;
+        apply(
+            &mut db,
+            command(
+                &dataset,
+                "finish",
+                Action::Finish {
+                    game: "game".into(),
+                    revision: 1,
+                    resign: false,
+                },
+            ),
+            None,
+        )?;
+        let request = ReportRequest {
+            dataset: dataset.clone(),
+            game: "game".into(),
+        };
+        assert_eq!(
+            report(&db, &request, &|| false)?["learner"]["status"],
+            "departure"
+        );
+        let changed = crate::catalog::OpeningInput {
+            name: "Queen pawn".into(),
+            color: "white".into(),
+            route: Route {
+                fen: String::new(),
+                moves: vec!["d2d4".into()],
+            },
+            start_at: 0,
+        };
+        crate::catalog::save_opening(&db, &changed, None)?;
+        assert_eq!(
+            report(&db, &request, &|| false)?["learner"]["status"],
+            "unknown"
+        );
+        Ok(())
+    }
+    #[test]
+    fn weighted_choice_and_draw_rules() -> Result<()> {
+        let legal = vec!["a".into(), "b".into()];
+        let p = BTreeMap::from([("a".into(), 0.9), ("b".into(), 0.1)]);
+        assert_eq!(
+            sample(
+                &BTreeMap::from([("a".into(), 0.1), ("b".into(), 0.9)]),
+                &legal,
+                0.8
+            )?,
+            "b"
+        );
+        assert_eq!(sample(&p, &legal, 0.8)?, "a");
+        assert_eq!(sample(&p, &legal, 0.95)?, "b");
+        assert!(sample(&BTreeMap::from([("a".into(), 1.)]), &legal, 0.5).is_err());
+        let mut route = Route {
+            fen: chess::fen(&chess::position("")?),
+            moves: vec![],
+        };
+        for _ in 0..2 {
+            route
+                .moves
+                .extend(["g1f3", "g8f6", "f3g1", "f6g8"].map(String::from));
+        }
+        assert_eq!(chess::spar_outcome(&route)?, (None, true));
+        Ok(())
+    }
+    #[tokio::test]
+    #[ignore = "Requires the installed verified native Maia model"]
+    async fn native_maia_commits_and_replays_one_legal_opponent_move() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("native-spar.sqlite");
+        let mut db = db::Database::init(&path)?;
+        let dataset = db::dataset(&db)?;
+        db.execute("INSERT INTO repertoire_choices(repertoire_id,color,example_line) VALUES('book','white','Book')",[])?;
+        let line = Line {
+            id: "line".into(),
+            name: "King pawn".into(),
+            color: "white".into(),
+            repertoire: "book".into(),
+            moves: vec!["e2e4".into()],
+            revision: 0,
+            repertoire_basis: None,
+        };
+        apply(
+            &mut db,
+            command(&dataset, "save", Action::SaveLine { line }),
+            None,
+        )?;
+        apply(
+            &mut db,
+            command(
+                &dataset,
+                "game",
+                Action::Start {
+                    line: "line".into(),
+                    color: "white".into(),
+                    line_revision: 1,
+                },
+            ),
+            None,
+        )?;
+        apply(
+            &mut db,
+            command(
+                &dataset,
+                "move",
+                Action::Move {
+                    game: "game".into(),
+                    revision: 0,
+                    movement: "e2e4".into(),
+                    timing: Value::Null,
+                },
+            ),
+            None,
+        )?;
+        let writer = writer::Writer::start(db, None)?;
+        let intent = command(
+            &dataset,
+            "opponent",
+            Action::Opponent {
+                game: "game".into(),
+                revision: 1,
+            },
+        );
+        let started = Instant::now();
+        let accepted = super::command(path.clone(), writer.clone(), intent.clone())
+            .await
+            .map_err(|e| e.0)?
+            .0;
+        println!(
+            "Native Spar opponent command: {:.3} seconds, result={}",
+            started.elapsed().as_secs_f64(),
+            accepted["kind"]
+        );
+        assert_eq!(accepted["revision"], 2, "{accepted}");
+        let current = game(&db::Database::read(&path)?, "game")?;
+        assert_eq!(current.route.moves.len(), 2);
+        assert_eq!(current.model_moves.len(), 1);
+        assert_eq!(current.model_moves[0].ply, 1);
+        assert_eq!(
+            super::command(path, writer, intent)
+                .await
+                .map_err(|e| e.0)?
+                .0,
+            accepted
+        );
+        Ok(())
+    }
+    #[test]
+    fn migration_preserves_existing_profile() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("spar-predecessor.sqlite");
+        let db = db::Database::init(&path)?;
+        db.execute_batch("DROP TABLE spar_ply_evidence; DROP TABLE spar_reports; DROP TABLE spar_receipts; DROP TABLE spar_games; DROP TABLE spar_lines; PRAGMA user_version=104;")?;
+        let dataset = db::dataset(&db)?;
+        drop(db);
+        db::Database::migrate_games(&path)?;
+        let db = db::Database::open(&path)?;
+        assert_eq!(db::dataset(&db)?, dataset);
+        assert_eq!(db::Database::version(&db)?, 105);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM spar_games", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
+}

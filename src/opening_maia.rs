@@ -114,3 +114,12 @@ async fn evaluate(route: crate::chess::Route, moves: &[String], deadline: Instan
     activity.finish(outcome);
     Ok(view)
 }
+
+pub(crate) fn profile_identity() -> String {
+    crate::chess::id(&[crate::maia_model::CONTRACT, crate::maia_model::WORKER, include_str!("../tools/opening_maia.py")])
+}
+
+#[cfg(test)]
+pub(crate) async fn test_hold() -> tokio::sync::SemaphorePermit<'static> {
+    SLOT.acquire().await.expect("Maia admission")
+}

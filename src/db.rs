@@ -37,7 +37,8 @@ const OPENING_ROUTE_MISS_SCHEMA: i32 = 100;
 const STOCKFISH_CACHE_SCHEMA: i32 = 101;
 const STOCKFISH_SIDECAR_SCHEMA: i32 = 102;
 const OPENING_RETRY_SPACING_SCHEMA: i32 = 103;
-pub(crate) const SCHEMA: i32 = 104;
+const DAILY_QUEUE_PREFERENCES_SCHEMA: i32 = 104;
+pub(crate) const SCHEMA: i32 = 105;
 const DAILY_QUEUE_PREFERENCES: &str = include_str!("daily_queue_preferences.sql");
 const OPENING_RETRY_SPACING: &str = include_str!("opening_retry_spacing.sql");
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
@@ -794,8 +795,11 @@ impl Database {
         if version == STOCKFISH_CACHE_SCHEMA {
             db.execute_batch(include_str!("stockfish_cache.sql"))?;
         }
-        if version >= SCHEMA {
+        if version >= DAILY_QUEUE_PREFERENCES_SCHEMA {
             db.execute_batch(DAILY_QUEUE_PREFERENCES)?;
+        }
+        if version >= SCHEMA {
+            db.execute_batch(include_str!("spar.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -827,6 +831,12 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
+        if previous == DAILY_QUEUE_PREFERENCES_SCHEMA {
+            tx.execute_batch(include_str!("spar.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return crate::game_tactic_reconcile::finish(&mut db);
+        }
         if matches!(previous, OPENING_ROUTE_MISS_SCHEMA | STOCKFISH_CACHE_SCHEMA | STOCKFISH_SIDECAR_SCHEMA | OPENING_RETRY_SPACING_SCHEMA) {
             ensure!(Self::current_game_layout(&tx)?
                     && Self::has_legacy_stockfish_cache(&tx)? == (previous == STOCKFISH_CACHE_SCHEMA),
@@ -838,6 +848,7 @@ impl Database {
                 tx.execute_batch(OPENING_RETRY_SPACING)?;
             }
             tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
+            tx.execute_batch(include_str!("spar.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -877,6 +888,7 @@ impl Database {
         crate::opening_line::migrate_current_first_ply(&tx)?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
+        tx.execute_batch(include_str!("spar.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         crate::game_tactic_reconcile::finish(&mut db)

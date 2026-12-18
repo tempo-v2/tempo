@@ -107,9 +107,11 @@ pub enum Reader {
     GamePuzzleCollection,
     GamePuzzleArchive,
     OpeningPatterns,
+    Spar,
+    SparReport,
 }
 
-const LANES: usize = Reader::OpeningPatterns as usize + 1;
+const LANES: usize = Reader::SparReport as usize + 1;
 static SLOTS: [Semaphore; LANES] = [const { Semaphore::const_new(1) }; LANES];
 static DELIVERIES: [Semaphore; LANES] = [const { Semaphore::const_new(2) }; LANES];
 static WAITING_ROUTES: [Semaphore; LANES] = [const { Semaphore::const_new(1) }; LANES];
@@ -222,7 +224,7 @@ impl Reader {
             | OpeningBrowserAnchor
             | MarkedCards
             | TacticForEdit
-            | OpeningPatterns => &INTERACTIVE_READS,
+            | OpeningPatterns | Spar => &INTERACTIVE_READS,
             _ => &OPTIONAL_READS,
         }
     }

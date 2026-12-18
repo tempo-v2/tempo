@@ -696,3 +696,15 @@ mod tests {
         Ok(())
     }
 }
+
+/// Whether a played opponent move follows a published standard-start prefix.
+pub(crate) fn spar_prefix_membership(
+    db: &Connection, repertoire: &str, color: &str, route: &chess::Route, ply: usize,
+) -> Result<Option<bool>> {
+    let book = Address { id: repertoire.into(), color: color.into() };
+    book.validate()?;
+    if !has_path(db, &book, &route.fen, &path_key(&route.moves[..ply])?)? {
+        return Ok(None);
+    }
+    Ok(Some(has_path(db, &book, &route.fen, &path_key(&route.moves[..=ply])?)?))
+}

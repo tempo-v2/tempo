@@ -262,6 +262,11 @@ macro_rules! store_capability {
     };
 }
 
+owned_operation!(SparEvidence { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_evidence, (input: crate::spar::EvidenceRequest) -> ApiResult);
+owned_operation!(SparReport { database: PathBuf, writer: writer::Writer }, crate::spar::prepare_report, (input: crate::spar::ReportRequest) -> ApiResult);
+owned_operation!(SparRead { database: PathBuf }, crate::spar::read, (query: crate::spar::Browse) -> ViewResult);
+owned_operation!(SparCommand { database: PathBuf, writer: writer::Writer }, crate::spar::command, (command: crate::spar::Command) -> ApiResult);
+
 store_capability!(OpeningForEdit, Query<crate::opening_edit::Locate, crate::opening_edit::Located>, queries::opening_for_edit, database);
 
 impl OpeningForEdit {
