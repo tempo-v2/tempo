@@ -1716,3 +1716,54 @@ test("Lichess import resumes the explored cursor, rejects diverging lead-ins, an
   assert.match(submitted.pgn, /\(2\.\.\. d6 3\. d4\)/);
   assert.match(submitted.pgn, /\(2\.\.\. e6 3\. d4\)/);
 });
+
+test("a confirmed save skips a later rank that the addressed owner identifies as stale", async t => {
+  let saved = false;
+  let saves = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => {
+      if (fixture.gaps.length === 2) {
+        fixture.gaps.push({ ...fixture.gaps[1], position: "third",
+          route: { ...fixture.gaps[1].route, moves: ["c2c4", "e7e5"] } });
+        fixture.total = 3;
+      }
+      return Response.json(fixture);
+    },
+    inspect: index => index === 1 && saved ? Response.json({
+      status: "stale", dataset: "profile", generation: "current", ordinal: 1,
+      position: "queen", color: "white", disclosure_basis: "private-basis",
+    }) : undefined,
+    preview: () => Response.json(previewResult),
+    save: () => {
+      saved = true;
+      saves++;
+      return Response.json({ ...saveReceipt, lines: ["main", "variation"] });
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.until(() => screen.document.body.textContent.includes("Gap 3 of 3"), "third gap");
+  assert.deepEqual(screen.inspected.slice(0, 3), [0, 1, 2]);
+  assert.equal(saves, 1);
+  assert.equal(screen.journal.has(priorityStorage + ".save"), false);
+  await screen.click(/^Back to list$/);
+  assert.equal(screen.button(/^d4 d5$/), undefined);
+});
+
+test("an obsolete addressed stale response cannot advance another selected gap", async t => {
+  const previous = deferred();
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    inspect: index => index === 0 ? previous.response : undefined,
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.until(() => screen.inspected.includes(0), "first inspection");
+  await screen.click(/^Skip$/);
+  await screen.until(() => screen.document.body.textContent.includes("Gap 2 of 2"), "second gap");
+  await act(async () => previous.resolve({
+    status: "stale", dataset: "profile", generation: "current", ordinal: 0,
+    position: "sicilian", color: "white", disclosure_basis: "private-basis",
+  }));
+  assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+});

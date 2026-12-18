@@ -85,6 +85,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
   const markAdvance = useRef(null);
   const latest = useRef(null);
   const rankedPage = useRef(null);
+  const staleRanks = useRef(null);
   const mounted = useRef(false);
   const preview = useRef(null);
   const append = useRef(null);
@@ -243,7 +244,9 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
 
   function visibleRow(snapshot, index, settled = closed) {
     const row = snapshot.gaps[index - (snapshot.offset ?? 0)];
-    return row && !row.withheld && !settledRow(snapshot.generation, index, settled);
+    const stale = staleRanks.current;
+    return row && !row.withheld && !settledRow(snapshot.generation, index, settled) &&
+      !(stale?.generation === snapshot.generation && stale.disclosure_basis === snapshot.disclosure_basis && stale.ordinals.has(index));
   }
 
   function open(snapshot, index, settled = closed) {
@@ -306,6 +309,33 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
       return;
     }
     returnToList();
+  }
+
+  function skipStale(current) {
+    const snapshot = rankedPage.current ?? latest.current;
+    if (!mounted.current || document.hidden || activeBoard.current !== current ||
+        snapshot?.generation !== current.snapshot.generation ||
+        snapshot.disclosure_basis !== current.snapshot.disclosure_basis ||
+        latest.current?.generation !== snapshot.generation ||
+        latest.current.disclosure_basis !== snapshot.disclosure_basis) return;
+    const command = stored(storage + ".save");
+    if (command && draftAddress(command).report === snapshot.generation &&
+        draftAddress(command).gap === current.index) return;
+    if (staleRanks.current?.generation !== snapshot.generation ||
+        staleRanks.current.disclosure_basis !== snapshot.disclosure_basis) {
+      staleRanks.current = { generation: snapshot.generation, disclosure_basis: snapshot.disclosure_basis, ordinals: new Set() };
+    }
+    staleRanks.current.ordinals.add(current.index);
+    const end = Math.min((snapshot.offset ?? 0) + snapshot.gaps.length, current.index + 1 + pageSize);
+    for (let index = current.index + 1; index < end; index++) {
+      if (visibleRow(snapshot, index)) {
+        open(snapshot, index);
+        return;
+      }
+    }
+    returnToList();
+    setMessage("The selected gap is no longer current. Refreshing priorities.");
+    setRefresh(value => value + 1);
   }
 
   async function more(snapshot = view, offset = snapshot?.gaps?.length) {
@@ -548,7 +578,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
         dataset={dataset} active={active} boardCheck={boardCheck} boardRead={boardRead}
         owner={owner} target={selectedTarget} targets={markTargets}
         onSettings={onSettings} onConfirm={confirm} onMark={mark} markRefresh={outsideRefresh}
-        onExternal={() => { external.current = true; }} draftCache={draftCache.current} onWithheld={invalidate} onBoardEdit={cancelMarkAdvance} saveDisabled={saveDisabled} markDisabled={markDisabled} />
+        onExternal={() => { external.current = true; }} draftCache={draftCache.current} onWithheld={invalidate} onStale={skipStale} onBoardEdit={cancelMarkAdvance} saveDisabled={saveDisabled} markDisabled={markDisabled} />
     </div> : <>
       <p>Gaps across all repertoires, highest priority first. A saved reply in any repertoire for the same side covers that position.</p>
       <button type="button" onClick={() => {
@@ -595,7 +625,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
 }
 
 function AddressedBoard({ dataset, active, boardCheck, boardRead, owner, target, targets, onSettings, onConfirm, onMark, markRefresh,
-  onWithheld, onBoardEdit, saveDisabled, markDisabled, draftCache, onExternal }) {
+  onWithheld, onStale, onBoardEdit, saveDisabled, markDisabled, draftCache, onExternal }) {
   const [result, setResult] = useState(null);
   const book = target?.base ?? targets[0]?.base;
   useEffect(() => visibleRead(async signal => {
@@ -607,7 +637,14 @@ function AddressedBoard({ dataset, active, boardCheck, boardRead, owner, target,
       if (signal.aborted) return;
       if (page.status === "withheld" || page.disclosure_basis !== active.snapshot.disclosure_basis) onWithheld();
       else if (page.position !== active.row.position || page.color !== active.row.color) setResult({ error: "The selected position changed." });
-      else setResult(page);
+      else if (page.status === "stale") {
+        if (page.dataset !== dataset || page.generation !== active.snapshot.generation || page.ordinal !== active.index) {
+          setResult({ error: "The selected gap changed." });
+        } else {
+          setResult(page);
+          onStale(active);
+        }
+      } else setResult(page);
     } catch (error) {
       if (!signal.aborted) setResult({ error: error.message });
     } finally {
@@ -615,6 +652,7 @@ function AddressedBoard({ dataset, active, boardCheck, boardRead, owner, target,
     }
   }, undefined, { refreshOnReturn: true }), [dataset, active, boardCheck]);
   if (result?.error) return <p role="alert">{result.error}</p>;
+  if (result?.status === "stale") return <p role="status">This gap is no longer current.</p>;
   if (result?.status !== "ready") return <p role="status">Opening the gap…</p>;
   return <PriorityAnalysis key={JSON.stringify([dataset, active.snapshot.generation, active.snapshot.disclosure_basis, active.index])} route={result.route} color={result.color} dataset={dataset}
     book={book} owner={owner} saveDisabled={saveDisabled} markDisabled={markDisabled}
