@@ -2142,6 +2142,16 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       name.dispatchEvent(new window.Event("input", { bubbles: true }));
     });
     await click("Import PGN branches");
+    const earlierParked = JSON.stringify({ source: "browser", dataset: "A", continuationId: "earlier-unsaved-draft",
+      fen: gameRoute.fen, moves: gameRoute.moves, start_at: 2, color: "white", destination: "new" });
+    session.set(parkedA, earlierParked);
+    const deliveriesBeforeBlockedLibrarySave = deliveries.length;
+    await submit("Save opening");
+    assert.equal(deliveries.length, deliveriesBeforeBlockedLibrarySave, "ordinary library cannot replace an earlier parked draft");
+    assert.equal(session.get(parkedA), earlierParked);
+    assert.equal(local.has(journalKey), false);
+    assert.match(document.body.textContent, /Resume or discard the retained opening continuation/);
+    session.delete(parkedA);
     saveOpeningReply = command => {
       const retained = JSON.parse(local.get(journalKey));
       assert.equal(retained.source, "library");

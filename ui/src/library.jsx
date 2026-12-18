@@ -229,7 +229,7 @@ function decodeOpeningPreview(body) {
   return route;
 }
 
-export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuationDraft, onDiscardContinuation, onBackToBoard, onAuthor,
+export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuationDraft, onDiscardContinuation, onBackToBoard, onAuthor, readParkedDraft,
   continuationSettlement, onContinuationSaveSettled, onBrowserReplacementSettled, onStudyOpening, initialRepertoire, onContinueReply }) {
   const { notify, dismiss } = useNotifications();
   const renameToast = useRef(null);
@@ -680,6 +680,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         if (anchorRequest.signal.aborted || !originActive()) return;
         if (request.start_at >= request.route.moves.length) throw new Error("Play your reply before saving the continuation.");
         if (saveDataset) {
+          if (!continuation && readParkedDraft?.(saveDataset)) {
+            throw new Error("Resume or discard the retained opening continuation before starting another save.");
+          }
           const checkpoint = saveCheckpoint();
           await retainContinuation(checkpoint);
           savePrepared = true;

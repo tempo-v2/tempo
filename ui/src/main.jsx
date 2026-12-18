@@ -406,7 +406,7 @@ function App({ privateAccess }) {
       {page === "Openings" && openingTab==="Library" && <Openings key={libraryMount} sounds={sounds} onAuthor={authorSavedAnalysis} beginCreate={createOpening} fromGame={draft}
         onStudyOpening={chooseOpeningStudy} initialRepertoire={openingStudyBook}
         onContinueReply={start => { openBoard(); setAnalysisStart(start); }}
-        onContinuationDraft={parkDraft}
+        onContinuationDraft={parkDraft} readParkedDraft={readParkedDraft}
         onDiscardContinuation={expected => updateParkedContinuation(expected, () => null)}
         onBackToBoard={draft?.source === "browser" ? backToBoard : undefined}
         onBrowserReplacementSettled={browserReplacementSettled}
