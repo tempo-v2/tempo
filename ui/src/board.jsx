@@ -162,7 +162,7 @@ export function useBoardPlayback(view, { pauseMs, overlay, blocked, canStage = t
 
 export function ChessBoard({ game, legal = [], orientation, identity, onMove, onRejectedMove, lastMove, shapes,
   drawnShapes, onDrawingChange, locked = false, retainMoveOnLock = false, animationDurationMs, badges, threatNumbers,
-  boardKey, flipIdentity = identity, onFlip, onToggleThreat, timeline, shortcutScope, shortcutsBlocked = false }) {
+  boardKey, flipIdentity = identity, onFlip, onToggleThreat, timeline, shortcutScope, shortcutsBlocked = false, maxBoardSize = 570 }) {
   const pieceGlideMs = useContext(PieceGlideContext);
   const [promotion, setPromotion] = useState(null);
   const [flippedBoard, setFlippedBoard] = useState(null);
@@ -253,7 +253,7 @@ export function ChessBoard({ game, legal = [], orientation, identity, onMove, on
           ref.current?.clearInput();
       } : undefined}
       mode="legal" readOnly={!onMove} locked={locked || Boolean(choices)}
-      retainMoveOnLock={Boolean(choices) || retainMoveOnLock} coordinates="edges" maxSize={570}
+      retainMoveOnLock={Boolean(choices) || retainMoveOnLock} coordinates="edges" maxSize={maxBoardSize}
       destinations={destinations}
       onRejectedMove={onRejectedMove}
       onMove={onMove ? ({ from, to, positionIdentity }) => {

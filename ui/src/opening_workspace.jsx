@@ -32,7 +32,7 @@ export function useWorkspaceAnalysis({ game, route, book, dataset, active = true
 
 export function WorkspaceBoard({ identity, game, orientation, history, ply, seek, onMove, onRejectedMove,
   analysis, departure, children, flipped: flip, onFlip, focusTimeline, moveLabelText = "Line moves",
-  threatActive, threatScope }) {
+  threatActive, threatScope, maxBoardSize }) {
   const [localFlip, setFlipped] = useState(false);
   const flipped = flip ?? localFlip;
   const flipBoard = onFlip ?? (() => setFlipped(value => !value));
@@ -47,7 +47,7 @@ export function WorkspaceBoard({ identity, game, orientation, history, ply, seek
     identity={identity} legal={onMove ? [...analysis.data.legal.keys()] : []} shapes={analysis.arrows}
     onMove={onMove} onRejectedMove={onRejectedMove} lastMove={last && [last.from, last.to]}
     onFlip={flipBoard} shortcutScope={shortcutScope} timeline={{ seek, ply, end: history.length }}
-    threatScope={threatScope} threatActive={threatActive}>
+    threatScope={threatScope} threatActive={threatActive} maxBoardSize={maxBoardSize}>
     <div className="controls opening-workspace-controls" data-board-shortcuts={shortcutScope}>
       <MoveSteps ply={ply} end={history.length} seek={seek} />
       <button type="button" onClick={flipBoard} title="Flip board (F)" aria-keyshortcuts="F">Flip board</button>

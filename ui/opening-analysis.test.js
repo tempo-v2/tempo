@@ -68,8 +68,8 @@ test("mounted Masters results remain available before profile confirmation and w
     const panel = document.querySelector(".opening-analysis");
     assert.match(panel.textContent, /Checking Stockfish/);
     assert.equal(panel.querySelector(".analysis-move-row"), null);
-    assert.equal(panel.querySelector("h2").nextElementSibling.textContent.trim(), "Stockfish | Maia | Distance");
-    assert.equal(panel.querySelectorAll(".analysis-legend").length, 1);
+    assert.equal(panel.querySelector(".analysis-candidate-header"), null, "no empty candidate heading");
+    assert.ok(panel.querySelector(".analysis-status"));
     await act(async () => releaseMasters(Response.json({ moves: [{ uci: "e2e4", white: 9, draws: 5, black: 2 }] })));
     await act(async () => root.render(createElement(Analysis, { ...props, dataset: "A" })));
     await settleSources();
@@ -259,11 +259,16 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     assertScoped(game);
     await frame();
     const panel = document.querySelector(".opening-analysis");
-    assert.equal(panel.querySelector(".analysis-legend").textContent.trim(), "Stockfish | Maia | Distance");
+    const header = panel.querySelector(".analysis-candidate-header");
+    assert.equal(header.dataset.primarySort, "stockfish");
+    assert.deepEqual([...header.children].map(cell => cell.textContent),
+      ["Move", "Stockfish ▾", "Δ", "Maia", "Distance", "Lichess rated", "Masters"]);
     assert.equal(panel.querySelector('input[type="checkbox"]'), null);
     assert.doesNotMatch(panel.textContent, /Engine line|Depth 20/);
-    assert.equal(button("d4").querySelector(".analysis-metrics").textContent, "+0.20 (−0.20) | 10.0%");
-    assert.equal(button("Nf3").querySelector(".analysis-metrics").textContent, "+0.20 (−0.20) | 55.0% | 43");
+    const metrics = san => [".analysis-eval-value", ".analysis-loss", ".analysis-maia-value", ".analysis-distance-value"]
+      .map(selector => button(san).querySelector(selector).textContent.replace(/^[^:]+: /, ""));
+    assert.deepEqual(metrics("d4"), ["+0.20", "−0.20", "10.0%", "—"]);
+    assert.deepEqual(metrics("Nf3"), ["+0.20", "−0.20", "55.0%", "43"]);
     assert.deepEqual([...button("d4").querySelectorAll(".analysis-result-label")].map(node => node.textContent),
       ["200 games (50.0%)", "16 games (16.0%)"]);
     assert.equal(button("e4").querySelector(".analysis-result"), null);
@@ -312,10 +317,10 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     game.move("e4");
     assertScoped(game);
     const e5Row = button("e5");
-    assert.equal(e5Row.querySelector('[title="Repertoire distance"]').textContent, "43", "rated mismatch leaves the verified Similar result visible");
+    assert.equal(e5Row.querySelector('[title="Repertoire distance"]').textContent.replace(/^Distance: /, ""), "43", "rated mismatch leaves the verified Similar result visible");
     assert.deepEqual(arrows(), [], "a stale source cannot leave arrows on the next position");
     await selectArrows("stockfish");
-    assert.match(button("c5").textContent, /\+0.20 \(−0.60\)/);
+    assert.deepEqual(metrics("c5").slice(0, 2), ["+0.20", "−0.60"]);
     const blackArrows = arrows();
     assert.equal(blackArrows.length, 3);
     assert.ok(blackArrows[0].width > blackArrows[1].width, "use the engine's side-to-move order");
@@ -362,7 +367,7 @@ test("mounted opening analysis retires only the scoped source that rejects the b
     assert.deepEqual([engine.length, similar.length, rated.length, maia.length, masters.length], requestsBeforeExit,
       "leaving analysis does not issue source reads");
     await click("Analyze position");
-    assert.ok(document.querySelector(".opening-analysis .analysis-metrics"));
+    assert.ok(document.querySelector(".opening-analysis .analysis-eval-value"));
     assert.equal(engine.length, requestsBeforeExit[0] + 1);
     assert.ok(savedBoards.every(saved => !Object.hasOwn(saved, "sources")));
 
@@ -526,7 +531,11 @@ test("mounted move analysis publishes incremental depth, sorts by practice turn,
     return Response.json({ kind: "unavailable" });
   });
   const game = new Chess();
-  const props = { game, route: { fen: game.fen(), moves: [] }, book: { id: "book", color: "white" }, next: [], onMove() {} };
+  const chosenMoves = [];
+  const highlights = [];
+  const props = { game, route: { fen: game.fen(), moves: [] }, book: { id: "book", color: "white" }, next: [],
+    onMove: move => chosenMoves.push(move), onHighlight: move => highlights.push(move),
+    gapMode: true, selectedMove: "e2e4" };
   const send = (depth, moves) => controller.enqueue(new TextEncoder().encode(JSON.stringify({
     status: "evaluated", depth, lines: moves.map(([first_move, white]) => ({ first_move, score: { kind: "centipawns", white } })),
   }) + "\n"));
@@ -538,11 +547,34 @@ test("mounted move analysis publishes incremental depth, sorts by practice turn,
     await act(async () => send(8, [["e2e4", 50], ["d2d4", 10]]));
     assert.deepEqual(rows(), ["e4", "d4"]);
     assert.match(document.body.textContent, /depth 8\/20.*Analyzing/);
+    const candidate = san => document.querySelector(`[data-san="${san}"]`);
+    const pointer = (type, san) => candidate(san).dispatchEvent(new window.Event(type, { bubbles: true }));
+    const click = san => {
+      const event = new window.Event("click", { bubbles: true });
+      Object.defineProperty(event, "detail", { value: 1 });
+      candidate(san).dispatchEvent(event);
+    };
+    await act(async () => pointer("pointerdown", "e4"));
     await act(async () => send(10, [["d2d4", 60], ["e2e4", 20]]));
     assert.deepEqual(rows(), ["d4", "e4"]);
+    assert.equal(candidate("e4").getAttribute("aria-pressed"), "true");
+    await act(async () => click("d4"));
+    assert.deepEqual(chosenMoves, [], "moving a different candidate under the pointer cannot change selection");
+    await act(async () => { pointer("pointerdown", "d4"); click("d4"); });
+    assert.deepEqual(chosenMoves, ["d2d4"]);
+    await act(async () => pointer("focusin", "e4"));
+    assert.equal(highlights.at(-1), "e2e4");
+    await act(async () => pointer("pointerover", "d4"));
+    assert.equal(highlights.at(-1), "d2d4");
+    await act(async () => pointer("pointerout", "d4"));
+    assert.equal(highlights.at(-1), "e2e4", "leaving a hovered row restores the focused move");
+    await act(async () => candidate("e4").click());
+    assert.equal(highlights.at(-1), "e2e4", "confirming a row selection retains focus highlighting");
+    assert.equal(document.querySelector(".analysis-candidate-header").dataset.primarySort, "stockfish");
     await act(async () => root.render(createElement(Analysis, { ...props, book: null, practiceColor: "black" })));
     await act(async () => send(12, [["e2e4", 70], ["d2d4", 30]]));
     assert.deepEqual(rows(), ["d4", "e4"]);
+    assert.equal(document.querySelector(".analysis-candidate-header").dataset.primarySort, "maia");
     assert.match(document.body.textContent, /depth 12\/20/);
     const whiteExplorer = document.querySelector(".analysis-actions a").getAttribute("href");
     assert.equal(new URL(whiteExplorer).searchParams.get("color"), "white");
