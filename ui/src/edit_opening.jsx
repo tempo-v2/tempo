@@ -309,20 +309,26 @@ function importedExploration(line, source, ply) {
 
 export function EditOpening({ line, initialPly = null, initialMovement, saveLabel = "Save changes",
   sounds, onCancel, onReload, onSaved, onAttempt, onTerminalRejection, onDetachedAcceptance,
-  cancelLabel = "Cancel", allowComparison = true, authorized = true, onAuthor, analysisDraft }) {
+  cancelLabel = "Cancel", allowComparison = true, authorized = true, onAuthor, analysisDraft,
+  draftRetention, witnessKey, onExternal }) {
   const desktop = useDesktopBoard();
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
   const [seed] = useState(() => importedExploration(line, analysisDraft, initialPly));
-  const [cursor, setCursor] = useState(seed.exploration?.moves.length ?? (initialMovement ? initialPly + 1 : initialPly));
-  const [exploration, setExploration] = useState(seed.exploration);
-  const [importEpoch, setImportEpoch] = useState(0);
-  const [savedView, setSavedView] = useState(false);
-  const [toolsOpen, setToolsOpen] = useState(!initialMovement);
+  // An unmounted gap comparison can retain local work, but only the freshly
+  // read identical addressed line can hydrate it. Its authorization is never cached.
+  const [retention] = useState(() => draftRetention?.current?.key === witnessKey && draftRetention.current
+    ? draftRetention.current : { key: witnessKey, pgn: { current: null } });
+  const [cursor, setCursor] = useState(retention.cursor ?? seed.exploration?.moves.length ?? (initialMovement ? initialPly + 1 : initialPly));
+  const [exploration, setExploration] = useState(retention.exploration ?? seed.exploration);
+  const [importEpoch, setImportEpoch] = useState(retention.importEpoch ?? 0);
+  const [savedView, setSavedView] = useState(retention.savedView ?? false);
+  const [toolsOpen, setToolsOpen] = useState(retention.toolsOpen ?? !initialMovement);
   const [comparingEdit, setComparingEdit] = useState(false);
   const [impact, setImpact] = useState(null);
   const [checkingImpact, setCheckingImpact] = useState(false);
   const impactRead = useRef(null);
   const [draft, setDraft] = useState(() => {
+    if (retention.text !== undefined) return parseMoves(line, retention.text, initialPly);
     if (!initialMovement) return parseMoves(line, previous.join(" "), initialPly);
     const preview = position({ fen: line.route.fen, moves: [...line.route.moves.slice(0, initialPly), initialMovement] });
     return parseMoves(line, notation(preview), initialPly);
@@ -334,6 +340,11 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   const [failure, setFailure] = useState("");
   const [authorError, setAuthorError] = useState(seed.error);
   const [statusError, setStatusError] = useState("");
+  useLayoutEffect(() => {
+    if (!draftRetention || !witnessKey) return;
+    Object.assign(retention, { cursor, exploration, importEpoch, savedView, toolsOpen, text: draft.text });
+    draftRetention.current = retention;
+  }, [draftRetention, witnessKey, retention, cursor, exploration, importEpoch, savedView, toolsOpen, draft.text]);
   const editRecovery = usePendingLineEdit(line.dataset);
   const recoveryUnavailable = editRecovery.kind === "unavailable";
   const cleanupBlockingSave = ["cleanup", "settling"].includes(editRecovery.kind);
@@ -529,6 +540,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     if (canStage && alternative) change(notation(position(viewingRoute, basePly + 1)));
   }
   const pgnImport = useWorkspacePgnImport({ route, color: line.color,
+    retainedDraft: retention.pgn, onExternal,
     active: authorized && toolsOpen && !comparingEdit,
     scope: [line.dataset, line.repertoire_id, line.color, line.id, line.revision, importEpoch, toolsOpen],
     onImport: (branch, others) => stageImport(branch, others, ply),
@@ -618,7 +630,8 @@ export function renderComparisonEditor(target, handlers) {
 }
 
 function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
-  saveLabel, cancelLabel, allowComparison, authorized: parentAuthorized = true, onAuthor, analysisDraft }) {
+  saveLabel, cancelLabel, allowComparison, authorized: parentAuthorized = true, onAuthor, analysisDraft,
+  draftRetention, onExternal }) {
   const [state, setState] = useState(null);
   const [witness, setWitness] = useState(null);
   const [load, setLoad] = useState(0);
@@ -670,7 +683,8 @@ function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
   return <>
     {witness && <EditOpening key={witness.key} authorized={authorized} line={witness.line}
       initialPly={witness.line.ply} saveLabel={saveLabel} cancelLabel={cancelLabel}
-      sounds={sounds} onCancel={onCancel} onReload={onReload} onSaved={onSaved} allowComparison={allowComparison} onAuthor={onAuthor} analysisDraft={analysisDraft} />}
+      sounds={sounds} onCancel={onCancel} onReload={onReload} onSaved={onSaved} allowComparison={allowComparison} onAuthor={onAuthor} analysisDraft={analysisDraft}
+      draftRetention={draftRetention} witnessKey={witness.key} onExternal={onExternal} />}
     {parentAuthorized && !authorized && <section aria-label="Edit repertoire line"><h1>Edit line</h1>
       <p role={state ? "alert" : "status"}>{message}</p>
       {state?.kind === "failed" && (state.code === "card_answer_hidden" && state.activity && state.authorization
