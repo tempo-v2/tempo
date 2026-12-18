@@ -930,6 +930,8 @@ pub struct Save {
     draft: Draft,
     dataset: Option<String>,
     command: String,
+    #[serde(default)]
+    atomic: bool,
 }
 
 static BATCH_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
@@ -971,6 +973,7 @@ pub async fn save(
             }
             let mut disclosure = Disclosure::new(withheld(snapshot)?);
             let edit = build_save(snapshot, input.draft, stopped, Some(&mut disclosure))?;
+            ensure!(!input.atomic || !edit.batched, catalog::OverBudget);
             Ok(Ok((edit, Some(disclosure))))
         },
     )
@@ -1364,8 +1367,18 @@ mod tests {
             let writer = writer::Writer::start(db, None)?;
             let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
             let deliver = || save(path.clone(), writer.clone(), slots.clone(), Save {
-                draft: draft.clone(), dataset: Some(dataset.clone()), command: command.clone(),
+                draft: draft.clone(), dataset: Some(dataset.clone()), command: command.clone(), atomic: false,
             }, crate::study_disclosure::withheld_opening_positions);
+            if batched {
+                let refused = save(path.clone(), writer.clone(), slots.clone(), Save {
+                    draft: draft.clone(), dataset: Some(dataset.clone()), command: command.clone(), atomic: true,
+                }, crate::study_disclosure::withheld_opening_positions).await;
+                assert!(matches!(refused, Err(error) if error.0.is::<catalog::OverBudget>()));
+                let current = Database::read(&path)?;
+                assert_eq!(coverage::revision(&current, &repertoire)?, before);
+                assert!(receipt(&current, &command)?.is_none());
+                assert!(!has_checkpoint(&current, &command)?);
+            }
             let protected = chess::Route {
                 fen: chess::fen(&chess::board_at(&route, 2)?),
                 moves: vec![route.moves[2].clone()],
