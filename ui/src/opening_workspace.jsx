@@ -77,7 +77,7 @@ export function AnalysisPgn({ route, color, value, onChange, disabled, open, onO
   const shown = open ?? localShown;
   const reveal = () => { show(true); onOpen?.(); };
   return <div className="analysis-pgn">
-    <LichessAnalysis route={route} color={color} opening onOpen={() => { reveal(); onExternal?.(); }} />
+    <LichessAnalysis route={route} color={color} opening fromCurrentPosition onOpen={() => { reveal(); onExternal?.(); }} />
     {!shown && <button type="button" onClick={reveal}>Paste PGN</button>}
     {shown && <label>Paste PGN from Lichess <textarea value={value ?? ""} disabled={disabled}
       onInput={event => onChange(event.target.value)} /></label>}

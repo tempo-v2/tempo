@@ -464,7 +464,7 @@ test("long Lichess export opens the current setup position and retains the compl
     for (const move of moves) displayed.move(move);
     let opened = false;
     await act(async () => root.render(createElement(LichessAnalysis, {
-      route: { fen, moves }, color: "black", opening: true, onOpen: () => { opened = true; },
+      route: { fen, moves }, color: "black", opening: true, fromCurrentPosition: true, onOpen: () => { opened = true; },
     })));
     const [link, download] = document.querySelectorAll("a");
     assert.equal(link.textContent, "Analyze current position on Lichess");

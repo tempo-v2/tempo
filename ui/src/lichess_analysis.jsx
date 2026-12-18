@@ -8,7 +8,7 @@ export function lichessPgnUrl(pgn, color) {
   return `${analysis}/pgn/${encodeURIComponent(pgn.replaceAll("+", ""))}?color=${color}`;
 }
 
-export function LichessAnalysis({ route, color, opening = false, onOpen }) {
+export function LichessAnalysis({ route, color, opening = false, fromCurrentPosition = false, onOpen }) {
   const game = position(route);
   const pgn = game.pgn();
   const url = lichessPgnUrl(pgn, color);
@@ -18,8 +18,8 @@ export function LichessAnalysis({ route, color, opening = false, onOpen }) {
       target="_blank" rel="noopener noreferrer">Analyze on Lichess</a>;
   }
   return <>
-    <a className="lichess-analysis-link" href={`${analysis}/standard/${encodeURIComponent(game.fen())}?color=${color}`}
-      onClick={onOpen} target="_blank" rel="noopener noreferrer">Analyze current position on Lichess</a>
+    <a className="lichess-analysis-link" href={`${analysis}/standard/${encodeURIComponent(fromCurrentPosition ? game.fen() : route.fen)}?color=${color}`}
+      onClick={onOpen} target="_blank" rel="noopener noreferrer">Analyze {fromCurrentPosition ? "current" : "starting"} position on Lichess</a>
     <a className="lichess-analysis-link" href={`data:application/x-chess-pgn,${encodeURIComponent(pgn)}`}
       download={opening ? "tempo-opening.pgn" : "tempo-puzzle.pgn"}>Download full {opening ? "opening" : "puzzle"} PGN</a>
   </>;
