@@ -484,6 +484,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   const gameRoute = { fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
     moves: ["e2e4", "e7e5", "g1f3", "g8f6"] };
   const deliveries = [];
+  let branchPgn = null;
+  let releaseBranchPgn;
   const similar = [];
   const repertoireReads = [];
   const feedbackRequests = [];
@@ -728,6 +730,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       case "/api/openings/pgn": {
         const input = JSON.parse(request.body);
         assert.equal(input.variations, true);
+        if (branchPgn === "hold") return new Promise(resolve => { releaseBranchPgn = resolve; });
+        if (branchPgn) return Response.json(branchPgn);
         return Response.json({ main: { fen: gameRoute.fen, moves: ["e2e4", "e7e5", "g1f3"] },
           variations: [{ fen: gameRoute.fen, moves: ["e2e4", "c7c5", "g1f3"] }] });
       }
@@ -1048,6 +1052,11 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.match(document.body.textContent, /New line from game/);
     assert.equal(button("Save opening").disabled, true, "no repertoire has been selected");
     assert.equal(engineRequests.length, beforeEngine + 2, "opening the draft makes no engine request");
+    await click("2. Nf3");
+    assert.equal(button("Build a line with Stockfish"), undefined, "Stockfish cannot build before the draft starting position");
+    assert.match(document.body.textContent, /Return to the starting position/);
+    assert.equal(engineRequests.length, beforeEngine + 2);
+    await click("2… Nf6");
     await click("Build a line with Stockfish");
     await click("Preview Stockfish continuation");
     assert.deepEqual(engineRequests.slice(beforeEngine + 2), expectedPositions);
@@ -2078,6 +2087,44 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.deepEqual(deliveries.at(-1).variations, [{ fen: gameRoute.fen, moves: ["e2e4", "e7e5", "g1f3"] }]);
     assert.equal(deliveries.at(-1).destination.repertoire_id, "saved");
     assert.equal(local.has(journalKey), false, "accepted branch command settles its exact journal");
+
+    acceptedStartMode = false;
+    await openLibrary();
+    await click("Browse moves");
+    await click("A saved line 0");
+    await click("e5");
+    await click("Branch here");
+    await click("Analyze position");
+    await click("Paste PGN");
+    await act(async () => {
+      const input = document.querySelector(".analysis-pgn textarea");
+      input.value = "1. e4 e5 2. Nf3 (2. Bc4)";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    branchPgn = "hold";
+    await click("Import PGN branches");
+    assert.ok(releaseBranchPgn);
+    await click("1. e4");
+    assert.match(document.body.textContent, /Return to the starting position/);
+    assert.equal(document.querySelector(".analysis-pgn"), null, "PGN authoring cannot open before Branch here's fixed floor");
+    const validBranchPgn = { main: { fen: gameRoute.fen, moves: ["e2e4", "e7e5", "g1f3"] },
+      variations: [{ fen: gameRoute.fen, moves: ["e2e4", "e7e5", "f1c4"] }] };
+    await act(async () => releaseBranchPgn(Response.json(validBranchPgn)));
+    assert.match(document.body.textContent, /0 continuation plies/, "late import from the old cursor cannot replace the branch");
+    branchPgn = validBranchPgn;
+    await click("1… e5");
+    if (button("Paste PGN")) await click("Paste PGN");
+    await act(async () => {
+      const input = document.querySelector(".analysis-pgn textarea");
+      input.value = "1. e4 e5 2. Nf3 (2. Bc4)";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    assert.match(document.body.textContent, /2 branches will be saved/);
+    await submit("Add line");
+    assert.equal(deliveries.at(-1).start_at, 2);
+    assert.deepEqual(deliveries.at(-1).route, validBranchPgn.main);
+    assert.deepEqual(deliveries.at(-1).variations, validBranchPgn.variations);
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());
