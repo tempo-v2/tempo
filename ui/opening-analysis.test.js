@@ -623,11 +623,27 @@ test("mounted move analysis publishes incremental depth, sorts by practice turn,
     assert.equal(chosenMoves.length, 5, "another release cannot bypass an earlier mouse guard");
     await act(async () => {
       pointer("pointerdown", "e4", 3);
+      pointer("pointerdown", "d4", 4);
+      pointer("pointerup", "d4", 3);
+      pointer("pointerup", "d4", 4);
+      click("d4");
+      click("d4");
+    });
+    assert.equal(chosenMoves.length, 5,
+      "anonymous clicks after overlapping releases cannot borrow either contact's intent");
+    await act(async () => {
+      pointer("pointerdown", "d4", 3);
+      pointer("pointerup", "d4", 3);
+      click("d4");
+    });
+    assert.equal(chosenMoves.length, 6, "a new single-contact gesture restores the legacy click path");
+    await act(async () => {
+      pointer("pointerdown", "e4", 3);
       pointer("pointerup", "d4", 3);
       candidate("e4").click();
       click("d4", 3);
     });
-    assert.deepEqual(chosenMoves, ["d2d4", "e2e4", "d2d4", "e2e4", "d2d4", "e2e4"],
+    assert.deepEqual(chosenMoves, ["d2d4", "e2e4", "d2d4", "e2e4", "d2d4", "d2d4", "e2e4"],
       "keyboard activation succeeds without consuming the pending pointer guard");
     await act(async () => pointer("focusin", "e4"));
     assert.equal(highlights.at(-1), "e2e4");

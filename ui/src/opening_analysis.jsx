@@ -315,12 +315,18 @@ export function OpeningAnalysis({ data, book, side, practiceColor, next, dataset
                 if (event.detail > 0) {
                   const pointerId = event.nativeEvent.pointerId;
                   const releases = [...releasedIntents.current.values()];
-                  const intent = pointerId === undefined ? releases.at(-1)
-                    : releases.find(contact => contact.pointerId === pointerId);
-                  if (intent) {
-                    releasedIntents.current.delete(intent.pointerType);
-                    if (intent.fen !== fen || intent.uci !== uci) return;
+                  // A legacy MouseEvent cannot identify overlapping releases.
+                  // Discard the ambiguous gestures; further pointer clicks need
+                  // a matching release before they can select a candidate.
+                  if (pointerId === undefined && releases.length > 1) {
+                    releasedIntents.current.clear();
+                    return;
                   }
+                  const intent = pointerId === undefined ? releases[0]
+                    : releases.find(contact => contact.pointerId === pointerId);
+                  if (!intent) return;
+                  releasedIntents.current.delete(intent.pointerType);
+                  if (intent.fen !== fen || intent.uci !== uci) return;
                 }
                 if (!gapMode) {
                   activeHighlight.current = { hover: null, focus: null };
