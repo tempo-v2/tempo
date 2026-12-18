@@ -19,6 +19,9 @@ const pairKey = ({ address }) => address.positions.join("/");
 const replyNames = pair => pair.replies.map(reply => reply.san).join(" and ");
 const canCompare = pair => pair.replies.every(reply => reply.cross_san);
 const selectedMove = (pair, i) => pair.replies[i].san;
+const validTarget = target => typeof target?.card === "string" && Boolean(target.card) &&
+  typeof target.version === "string" && Boolean(target.version);
+const sameTarget = (first, second) => validTarget(first) && validTarget(second) && first.card === second.card && first.version === second.version;
 
 function pendingSave(dataset) {
   const value = localStorage.getItem(journal + dataset);
@@ -136,16 +139,18 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
     const request = new AbortController();
     authoring.current = request;
     setAuthoringError("");
-    const reply = pair.replies[index];
     try {
-      const result = await api("openings/consistency/reply", { dataset, repertoire, color, fen: reply.fen }, timed(request.signal, 1500), { requireJson: true });
+      const result = await api(endpoint + "routes", pair.address, timed(request.signal, 3000), { requireJson: true });
       if (request.signal.aborted || document.hidden || authoring.current !== request) return;
-      if (result.kind !== "saved" || !result.target?.card || !result.target.version) {
-        throw new Error(result.kind === "withheld" ? "This reply is hidden during your active Study exercise." : "The saved reply could not be verified. Scan again.");
+      if (!Array.isArray(result.targets) || result.targets.length !== 2 || !result.targets.every(validTarget)) {
+        throw new Error("The saved pair could not be verified. Scan again.");
       }
-      onAuthor({ ...result.target, dataset }, draft);
+      onAuthor({ ...result.targets[index], dataset }, draft, index);
     } catch (error) {
-      if (!request.signal.aborted) setAuthoringError(error.message);
+      if (!request.signal.aborted) {
+        setAuthoringError(error.message);
+        if (["repertoire_reply_withheld", "stale_repertoire_review"].includes(error.code)) onDisclosureLost();
+      }
     } finally { if (authoring.current === request) authoring.current = null; }
   }
 
@@ -169,7 +174,7 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
   }
 
   useLayoutEffect(() => {
-    if (!authorized) { setPreview(null); setPreviewError(""); setAuthoringError(""); }
+    if (!authorized) { reviewing.current?.abort(); authoring.current?.abort(); setPreview(null); setPreviewError(""); setAuthoringError(""); }
   }, [authorized]);
   const visibleRoutes = verifiedRoutes ?? routes;
   const preferred = recommendation(evidence);
@@ -323,7 +328,8 @@ export function RepertoireConsistency({ renderEditor } = {}) {
       try {
         const routes = await api(endpoint + "routes", current.address, timed(request.signal, 3000), { requireJson: true });
         if (request.signal.aborted || document.hidden) return;
-        if (!Array.isArray(routes.lines) || routes.lines.length !== 2) throw new Error("Saved pair authorization is unavailable.");
+        if (!Array.isArray(routes.lines) || routes.lines.length !== 2 || !Array.isArray(routes.targets) ||
+            routes.targets.length !== 2 || !routes.targets.every(validTarget)) throw new Error("Saved pair authorization is unavailable.");
         setReport(prior => prior && { ...prior, pairs: [current], matches: 1, positions: 2, next: null });
         setVerified({ pair: current, routes });
       } catch (failure) {
@@ -430,11 +436,24 @@ export function RepertoireConsistency({ renderEditor } = {}) {
     }
   }
 
-  if (authorEditor && authorEditor.target.dataset === dataset && renderEditor) return renderEditor(authorEditor.target, {
-    analysisDraft: authorEditor.draft, authorized: authorized,
-    onCancel: () => setAuthorEditor(null),
-    onSaved: () => clearReport(),
-  });
+  if (authorEditor && authorEditor.target.dataset === dataset && renderEditor) {
+    const targetChanged = verified?.pair === current && !sameTarget(verified.routes.targets[authorEditor.index], authorEditor.target);
+    const editorAuthorized = authorized && !targetChanged;
+    return <>{renderEditor(authorEditor.target, {
+      analysisDraft: authorEditor.draft, authorized: editorAuthorized,
+      onCancel: () => setAuthorEditor(null),
+      onSaved: () => clearReport(),
+    })}
+      {!editorAuthorized && !document.hidden && <section aria-label="Recheck comparison editor">
+        <p role={contextError || verificationError || targetChanged ? "alert" : "status"}>
+          {contextError || verificationError || (targetChanged ? "The saved reply changed. Return to comparison to reopen it." : "Rechecking saved position disclosure…")}
+        </p>
+        {contextError && <button onClick={() => setContextAttempt(count => count + 1)}>Retry context</button>}
+        {verificationError && <button onClick={() => retryVerification(count => count + 1)}>Retry saved pair</button>}
+        <button onClick={() => setAuthorEditor(null)}>Back to comparison</button>
+      </section>}
+    </>;
+  }
 
   return <section aria-label="Review similar positions">
     <h1>Review similar positions</h1>
@@ -492,7 +511,7 @@ export function RepertoireConsistency({ renderEditor } = {}) {
           onDisclosureLost={() => { setVerified(null); setResuming(true); }}
           analyzing={analyzing} analyze={() => compare([current])} save={save}
           saveDisabled={saving || Boolean(pending)}
-          onAuthor={renderEditor && ((target, draft) => { if (activeDataset.current === target.dataset) setAuthorEditor({ target, draft }); })}
+          onAuthor={renderEditor && ((target, draft, index) => { if (activeDataset.current === target.dataset) setAuthorEditor({ target, draft, index }); })}
           keepBoth={() => setKept(previous => [...previous, pairKey(current)])} />
       </div> : authorized && kept.length > 0 && <p role="status">You kept both replies for every displayed pair.</p>}
     </>}

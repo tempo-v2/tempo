@@ -14,7 +14,6 @@ async function mount(t, entry) {
     stdin: { resolveDir: fileURLToPath(new URL(".", import.meta.url)), contents: entry }, bundle: true,
     platform: "node", format: "cjs", external: ["react", "react-dom"], write: false });
   const module = { exports: {} };
-  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   t.after(installBoardGeometry(window));
   window.matchMedia = () => ({ matches: true });
@@ -29,6 +28,7 @@ async function mount(t, entry) {
     sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } };
   const before = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
   const root = createRoot(document.querySelector("main"));
   t.after(async () => {
     await act(async () => root.unmount());
@@ -125,8 +125,8 @@ test("Repertoire consistency opens a fresh addressed editor for the selected pos
     if (path === "/api/context") return reply({ dataset: "profile" });
     if (path.startsWith("/api/openings/repertoires")) return reply([other]);
     if (path === "/api/openings/consistency/scan") return reply({ positions: 2, matches: 1, pairs: [pair] });
-    if (path === "/api/openings/consistency/routes") return reply({ lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], limited: false });
-    if (path === "/api/openings/consistency/reply") return reply({ kind: "saved", target: rightTarget, first_move: "g1f3" });
+    if (path === "/api/openings/consistency/routes") return reply({ lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], targets: [leftTarget, rightTarget], limited: false });
+    if (path === "/api/openings/consistency/reply") assert.fail("A standalone comparison must use its exact pair address");
     if (path === "/api/openings/pgn") return reply({ main: { fen: otherFen, moves: ["g1f3", "b8c6"] }, variations: [{ fen: otherFen, moves: ["g1f3", "d7d6"] }] });
     return reply({ status: "unavailable" });
   });
@@ -143,8 +143,8 @@ test("Repertoire consistency opens a fresh addressed editor for the selected pos
   await screen.paste("2. Nf3 Nc6 (2... d6)", article);
   await screen.click("Import PGN branches", article);
   await screen.click("Edit reply with draft branches", article);
-  assert.deepEqual(calls.filter(call => call.path === "/api/openings/consistency/reply").map(call => call.body),
-    [{ dataset: "profile", repertoire: "other", color: "white", fen: otherFen }]);
+  assert.deepEqual(calls.filter(call => call.path === "/api/openings/consistency/routes").map(call => call.body), [address, address]);
+  assert.equal(calls.some(call => call.path === "/api/openings/consistency/reply"), false);
   assert.deepEqual(handoff, { target: { ...rightTarget, dataset: "profile" }, draft: { fen: otherFen, moves: ["g1f3", "b8c6"],
     variations: [["g1f3", "d7d6"]], dataset: "profile", repertoire: "other", color: "white" } });
 });
@@ -197,7 +197,7 @@ for (const outcome of ["authorized", "withheld", "unavailable", "context-unavail
   const address = { basis: { selection: { dataset: "profile", repertoire: "other", color: "white" }, replies: 1, lines: 1 }, positions: ["left", "right"] };
   const pair = { address, distance: 1, replies: [{ fen, san: "Bc4", cross_san: "Nf3" }, { fen: otherFen, san: "Nf3", cross_san: "Bc4" }] };
   const secondPair = { ...pair, address: { ...address, positions: ["left2", "right2"] }, replies: [{ ...pair.replies[0], san: "Qh5" }, pair.replies[1]] };
-  const routes = { lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], limited: false };
+  const routes = { lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], targets: [leftTarget, rightTarget], limited: false };
   let returning = false;
   let contextResponse;
   let verification;
@@ -454,4 +454,111 @@ test("Browse local analysis retains only its explicitly exported nested comparis
   const field = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] textarea'), "restored local comparison paste");
   await screen.click("Import PGN branches", field.closest('section[aria-label="Compare positions"]'));
   assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "2. Nf3 Nc6");
+});
+
+test("Repertoire consistency refuses authoring when the displayed pair revision is stale", async t => {
+  const screen = await mount(t, 'import React from "react"; import { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; import { Notifications } from "./src/notifications.jsx"; export function Review(props) { return React.createElement(Notifications, null, React.createElement(RepertoireConsistency, props)); }');
+  const address = { basis: { selection: { dataset: "profile", repertoire: "other", color: "white" }, replies: 1, lines: 1 }, positions: ["left", "right"] };
+  const pair = { address, distance: 1, replies: [{ fen, san: "Bc4", cross_san: "Nf3" }, { fen: otherFen, san: "Nf3", cross_san: "Bc4" }] };
+  let routes = 0;
+  let handedOff;
+  let unversioned = 0;
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/context") return reply({ dataset: "profile" });
+    if (path.startsWith("/api/openings/repertoires")) return reply([other]);
+    if (path === "/api/openings/consistency/scan") return reply({ positions: 2, matches: 1, pairs: [pair] });
+    if (path === "/api/openings/consistency/routes") {
+      assert.deepEqual(JSON.parse(request.body), address);
+      if (++routes === 1) return reply({ lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], targets: [leftTarget, rightTarget], limited: false });
+      return Response.json({ code: "stale_repertoire_review", error: "Saved pair changed." }, { status: 409 });
+    }
+    if (path === "/api/openings/consistency/reply") { unversioned++; return reply({ kind: "saved", target: { ...rightTarget, version: "newer" } }); }
+    if (path === "/api/openings/pgn") return reply({ main: { fen: otherFen, moves: ["g1f3", "d7d6"] }, variations: [] });
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Review", { renderEditor: target => { handedOff = target; return createElement("p", null, "Unsafe editor"); } });
+  const option = await screen.until(() => screen.document.querySelector('#repertoire-review-choice option[value="other/white"]'), "repertoire choice");
+  await act(async () => { option.selected = true; option.closest("select").dispatchEvent(new screen.window.Event("change", { bubbles: true })); });
+  await screen.click("Scan repertoire");
+  const article = await screen.until(() => screen.document.querySelectorAll('.repertoire-review-boards article')[1], "saved position");
+  await screen.click("Analyze position", article);
+  await screen.click("Paste PGN", article);
+  await screen.paste("2. Nf3 d6", article);
+  await screen.click("Import PGN branches", article);
+  await screen.click("Edit reply with draft branches", article);
+  assert.equal(handedOff, undefined, "a stale pair cannot open a new reply version");
+  assert.equal(unversioned, 0);
+  await screen.until(() => screen.button("Retry saved pair"), "stale pair refusal");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3/);
+  assert.ok(routes >= 2);
+});
+
+for (const failure of ["context", "pair"]) test(`Standalone consistency editor retains its draft through ${failure} failure and retry`, async t => {
+  const screen = await mount(t, `import React from "react"; import { RepertoireConsistency } from "./src/repertoire_consistency.jsx";
+    import { Notifications } from "./src/notifications.jsx"; import { renderComparisonEditor } from "./src/edit_opening.jsx";
+    export function Review() { return React.createElement(Notifications, null, React.createElement(RepertoireConsistency, {
+      renderEditor: (target, handlers) => renderComparisonEditor(target, { ...handlers, sounds: { cancel() {}, play() {} }, onAuthor() {} }) })); }`);
+  const address = { basis: { selection: { dataset: "profile", repertoire: "other", color: "white" }, replies: 1, lines: 1 }, positions: ["left", "right"] };
+  const pair = { address, distance: 1, replies: [{ fen, san: "Bc4", cross_san: "Nf3" }, { fen: otherFen, san: "Nf3", cross_san: "Bc4" }] };
+  const routes = { lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], targets: [leftTarget, rightTarget], limited: false };
+  const line = { kind: "editable", dataset: "profile", id: "right-line", name: "Right line", ply: 2, start_at: 0,
+    repertoire_id: other.id, color: "white", revision: 3, route: { fen: new Chess().fen(), moves: ["e2e4", "c7c5", "g1f3", "b8c6"] } };
+  let returning = false;
+  let failureRemaining = true;
+  let editorReads = 0;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    const url = new URL(path, "https://tempo.test");
+    const body = request?.body && JSON.parse(request.body);
+    calls.push({ path: url.pathname, body });
+    if (url.pathname === "/api/context") {
+      if (returning && failure === "context" && failureRemaining) { failureRemaining = false; return Response.json({ error: "Profile check unavailable" }, { status: 503 }); }
+      return reply({ dataset: "profile" });
+    }
+    if (url.pathname === "/api/openings/repertoires") return reply([other]);
+    if (url.pathname === "/api/openings/consistency/scan") return reply({ positions: 2, matches: 1, pairs: [pair] });
+    if (url.pathname === "/api/openings/consistency/routes") {
+      assert.deepEqual(body, address);
+      if (returning && failure === "pair" && failureRemaining) { failureRemaining = false; return Response.json({ error: "Pair check unavailable" }, { status: 503 }); }
+      return reply(routes);
+    }
+    if (url.pathname === "/api/openings/edit") {
+      assert.equal(url.searchParams.get("card"), rightTarget.card);
+      assert.equal(url.searchParams.get("version"), rightTarget.version);
+      editorReads++;
+      return reply(line);
+    }
+    if (url.pathname === "/api/openings/pgn") return reply({ main: { fen: otherFen, moves: ["g1f3", "d7d6"] }, variations: [] });
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Review");
+  const option = await screen.until(() => screen.document.querySelector('#repertoire-review-choice option[value="other/white"]'), "repertoire choice");
+  await act(async () => { option.selected = true; option.closest("select").dispatchEvent(new screen.window.Event("change", { bubbles: true })); });
+  await screen.click("Scan repertoire");
+  const article = await screen.until(() => screen.document.querySelectorAll('.repertoire-review-boards article')[1], "saved position");
+  await screen.click("Analyze position", article);
+  await screen.click("Paste PGN", article);
+  await screen.paste("2. Nf3 d6", article);
+  await screen.click("Import PGN branches", article);
+  await screen.click("Edit reply with draft branches", article);
+  const editor = await screen.until(() => screen.document.querySelector('section[aria-label="Edit repertoire line"]'), "addressed editor");
+  await screen.click("Analyze on Lichess", editor);
+  const field = await screen.until(() => editor.querySelector('.analysis-pgn textarea'), "editor paste");
+  await act(async () => { field.value = "3. d4"; field.dispatchEvent(new screen.window.Event("input", { bubbles: true })); });
+  returning = true;
+  await screen.visibility(true);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  const before = editorReads;
+  await screen.visibility(false);
+  const retry = failure === "context" ? "Retry context" : "Retry saved pair";
+  await screen.until(() => screen.button(retry), "parent retry control");
+  assert.ok(screen.button("Back to comparison"));
+  assert.equal(screen.document.querySelector("textarea"), null);
+  assert.equal(editorReads, before, "parent authorization gates the addressed editor read");
+  await screen.click(retry);
+  const restored = await screen.until(() => screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn textarea'), "restored editor paste");
+  await screen.click("Import PGN branches", restored.closest('section[aria-label="Edit repertoire line"]'));
+  assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "3. d4");
+  assert.equal(editorReads, before + 1);
 });
