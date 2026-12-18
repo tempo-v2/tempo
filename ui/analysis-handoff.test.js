@@ -155,8 +155,10 @@ for (const changedProfile of [false, true]) test(`Browse export conceals the sav
   let dataset = "profile";
   let context;
   const requests = [];
+  const imports = [];
   t.mock.method(globalThis, "fetch", (path, request) => {
     const body = request?.body && JSON.parse(request.body);
+    if (path === "/api/openings/pgn") { imports.push(body); return reply({ status: "unavailable" }); }
     if (path === "/api/context") return new Promise(resolve => { context = resolve; });
     if (path === "/api/openings/browse") {
       requests.push(body);
@@ -171,6 +173,12 @@ for (const changedProfile of [false, true]) test(`Browse export conceals the sav
   await screen.click("Saved example");
   assert.ok(screen.button("2… Nc6"));
   assert.equal(screen.document.querySelectorAll("a.lichess-analysis-link").length, 1, "one Lichess handoff for the displayed position");
+  await screen.click("Paste PGN");
+  await act(async () => {
+    const field = screen.document.querySelector(".analysis-pgn textarea");
+    field.value = "3. Bc4";
+    field.dispatchEvent(new screen.window.Event("input", { bubbles: true }));
+  });
   await screen.click("Analyze on Lichess");
   await screen.visibility(true);
   assert.equal(screen.button("2… Nc6"), undefined, "saved tape must not remain disclosed while hidden");
@@ -189,6 +197,8 @@ for (const changedProfile of [false, true]) test(`Browse export conceals the sav
   } else {
     await screen.until(() => screen.button("2… Nc6"), "restored authorized saved tape");
     assert.ok(screen.document.querySelector("textarea"), "the same Lichess handoff opens a paste field on return");
+    await screen.click("Import PGN branches");
+    assert.deepEqual(imports, [{ pgn: "3. Bc4", variations: true }], "the existing paste draft survives matching return");
   }
 });
 
@@ -561,4 +571,38 @@ for (const failure of ["context", "pair"]) test(`Standalone consistency editor r
   await screen.click("Import PGN branches", restored.closest('section[aria-label="Edit repertoire line"]'));
   assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "3. d4");
   assert.equal(editorReads, before + 1);
+});
+
+
+for (const covered of [false, true]) test(`Browse hands off all imported leaves from their shared lead-in when the main is ${covered ? "covered" : "divergent"}`, async t => {
+  const screen = await mount(t, 'export { OpeningBrowser } from "./src/opening_browser.jsx";');
+  const main = ["e2e4", "e7e5", "g1f3", covered ? "b8c6" : "d7d6", covered ? "f1c4" : "d2d4"];
+  const sibling = ["e2e4", "c7c5", "g1f3"];
+  const saved = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"];
+  screen.storage.set("tempo-opening-browser", JSON.stringify({ dataset: "profile", game: ["e2e4"], gamePly: 1, selected: origin }));
+  let handoff;
+  t.mock.method(globalThis, "fetch", (path, request) => {
+    const body = request?.body && JSON.parse(request.body);
+    if (path === "/api/context") return reply({ dataset: "profile" });
+    if (path === "/api/openings/browse") {
+      const matched = body.moves.findIndex((move, index) => saved[index] !== move);
+      return reply({ kind: "page", disclosure_basis: "basis", replies_withheld: false,
+        books: [{ repertoire: origin, matched: matched < 0 ? body.moves.length : matched, next: [], lines: [] }] });
+    }
+    if (path === "/api/openings/pgn") return reply({ main: { fen: "", moves: main }, variations: [{ fen: "", moves: sibling }] });
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} }, onDraft: draft => { handoff = draft; } });
+  await screen.click("Edit repertoire at this position");
+  await screen.click("Paste PGN");
+  await screen.paste("1. e4 e5 (1... c5 2. Nf3) 2. Nf3");
+  await screen.click("Import PGN branches");
+  await screen.until(() => screen.button("Add branches to repertoire"), "complete authoring action");
+  await screen.click("1. e4");
+  await screen.until(() => screen.button("Add branches to repertoire") && !screen.button("Add branches to repertoire").disabled, "authorized source at rewound cursor");
+  await screen.click("Add branches to repertoire");
+  assert.deepEqual(handoff.moves, main);
+  assert.deepEqual(handoff.variations, [sibling]);
+  assert.equal(handoff.start_at, 1);
+  assert.deepEqual(handoff.destination, origin);
 });

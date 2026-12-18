@@ -589,6 +589,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   async function effectiveStart(signal) {
     if (!browserDataset || !saveDestination) return browserDataset && destination === "new" ? 0 : draft.start_at;
     if (retainedDestination && choiceKey(retainedDestination) === choiceKey(saveDestination)) return draft.start_at;
+    // A different destination has no verified common authored lead-in. Publish
+    // every branch from the shared root and let the writer check its replies.
+    if (draft.variations?.length) return 0;
     const reply = await disposableAttempt("openings/browse/anchor", {
       dataset: browserDataset, moves: draft.moves, book: { id: saveDestination.id, color: saveDestination.color },
     }, signal);

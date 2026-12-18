@@ -175,6 +175,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const [parkedTape, setParkedTape] = useState(null);
   const [parkedLocalComparison, setParkedLocalComparison] = useState(null);
   const externalTape = useRef(null);
+  const primaryPgn = useRef(null);
   const [activeDataset, setActiveDataset] = useState(null);
   const [comparingEdit, setComparingEdit] = useState(false);
   const [notation, setNotation] = useState("");
@@ -192,6 +193,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     setActiveDataset(dataset);
     // Every local session edit replaces fresh, including a reset back to the starting position.
     if (activeDataset || (session === fresh && !notation)) {
+      if (activeDataset) primaryPgn.current = null;
       const restored = restore(dataset);
       setSession(restored);
       setNotation("");
@@ -243,12 +245,14 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   if (parkedLocalComparison && (contextError || session !== parkedLocalComparison.session ||
       (dataset && dataset !== parkedLocalComparison.dataset))) setParkedLocalComparison(null);
   const parkedGame = useMemo(() => parkedTape ? position({ fen: rootFen, moves: parkedTape.queryMoves }) : null, [parkedTape]);
-  if (parkedTape && ((dataset && dataset !== parkedTape.dataset) || session !== parkedTape.origin || notation || pendingStart || contextError)) {
+  if (parkedTape && ((dataset && dataset !== parkedTape.dataset) || session !== parkedTape.origin || notation || pendingStart)) {
+    primaryPgn.current = null;
     setParkedTape(null);
   }
   const { current: bookResult, retry, setExtra, busy } = useBook(dataset,
     pendingStart?.route.moves ?? resumeTape?.queryMoves ?? queryMoves,
     pendingStart?.book ?? resumeTape?.origin.selected ?? selected, resumeTape ?? handoff?.request, () => {
+      primaryPgn.current = null;
       setParkedTape(null);
       setSession(prior => usesSavedTape(prior.analysis) ? { ...prior, analysis: null } : prior);
     });
@@ -257,8 +261,11 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     if (!bookResult.error && bookResult.replies_withheld === false && matchingBook &&
         bookResult.disclosure_basis === resumeTape.analysis.disclosureBasis) {
       setSession({ ...session, analysis: { ...resumeTape.analysis, pasteOpen: resumeTape.primary || resumeTape.analysis.pasteOpen } });
+      setParkedTape(null);
+    } else if (!bookResult.error) {
+      primaryPgn.current = null;
+      setParkedTape(null);
     }
-    setParkedTape(null);
   }
   // Pending reply content never becomes board input or ordinary catalog evidence.
   const current = pendingStart || resumeTape ? null : bookResult;
@@ -280,6 +287,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     const currentBasis = current?.disclosure_basis;
     if (!dataset || current?.error || replyWithheld ||
         (currentBasis && analysis.disclosureBasis && currentBasis !== analysis.disclosureBasis)) {
+      if (replyWithheld || (currentBasis && analysis.disclosureBasis && currentBasis !== analysis.disclosureBasis)) primaryPgn.current = null;
       setSession({ ...session, analysis: null });
     } else if (currentBasis && !analysis.disclosureBasis) {
       setSession({ ...session, analysis: { ...analysis, disclosureBasis: currentBasis } });
@@ -303,6 +311,13 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const learnerDeparture = departureMove?.color === selected?.color[0] && Boolean(departureMove);
   const missedMove = learnerDeparture && chosen.next.length > 0;
   const continuationStart = departed ? matched + Number(history[matched].color !== selected.color[0]) : 0;
+  const completeBranches = analysis?.variations?.length ? mergeAnalysisBranches([], [analysis.moves, ...analysis.variations]) : null;
+  const commonStart = completeBranches ? completeBranches[0].findIndex((move, index) =>
+    completeBranches.some(branch => branch[index] !== move)) : -1;
+  const branchStart = completeBranches ? Math.min(analysis.authorStart ?? 0, commonStart < 0 ? completeBranches[0].length : commonStart) : continuationStart;
+  const branchColor = selected?.color ?? "white";
+  const branchesReady = Boolean(completeBranches?.length > 1 && completeBranches.every(branch =>
+    branch.length > branchStart + Number((branchStart % 2 ? "black" : "white") !== branchColor)));
   const possibleReplacement = Boolean(departed && chosen?.next.length &&
     history[matched]?.color === selected?.color[0]);
   const canAddPlayedLine = dataset && departureMove && !current.error && !resumableDraft && continuationStart < entered.length;
@@ -317,6 +332,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         const origin = { ...session, analysis: null };
         if (exported?.session === session && exported.dataset === dataset && session.analysis.disclosureBasis) {
           setParkedTape({ dataset, origin, analysis: session.analysis, queryMoves, primary: exported.primary });
+        } else {
+          primaryPgn.current = null;
         }
         setSession(origin);
       } else if (session.analysis && exported?.session === session && exported.dataset === dataset && !exported.primary) {
@@ -358,7 +375,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     setSession(prior => {
       if (!prior.analysis) return { ...prior, game: moves, gamePly: moves.length };
       const [selected, ...variations] = mergeAnalysisBranches(prior.analysis.drafted ? [prior.analysis.moves, ...(prior.analysis.variations ?? [])] : [], [moves]);
-      return { ...prior, analysis: { ...prior.analysis, moves: selected, variations, ply: moves.length, drafted: true } };
+      return { ...prior, analysis: { ...prior.analysis, moves: selected, variations, ply: moves.length, drafted: true, authorStart: Math.min(prior.analysis.authorStart ?? ply, ply) } };
     });
   }
 
@@ -366,7 +383,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     setSession(prior => {
       if (!prior.analysis) return prior;
       const [selected, ...alternatives] = mergeAnalysisBranches(prior.analysis.drafted ? [prior.analysis.moves, ...(prior.analysis.variations ?? [])] : [], [moves, ...variations]);
-      return { ...prior, analysis: { ...prior.analysis, moves: selected, variations: alternatives, ply: selected.length, drafted: true } };
+      return { ...prior, analysis: { ...prior.analysis, moves: selected, variations: alternatives, ply: selected.length, drafted: true, authorStart: Math.min(prior.analysis.authorStart ?? ply, ply) } };
     });
   }
 
@@ -402,10 +419,17 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   }
 
   function draft(moves) {
-    if (!enteredRoute || !dataset || replyWithheld || resumableDraft || matched === moves.length ||
-        continuationStart >= moves.length) return;
+    if (!enteredRoute || !dataset || replyWithheld || resumableDraft || (selected && (!current || current.error))) return;
+    if (completeBranches?.length > 1) {
+      if (!branchesReady) return;
+      const [main, ...variations] = completeBranches;
+      onDraft({ fen: rootFen, moves: main, variations, start_at: branchStart, color: selected?.color,
+        destination: selected, dataset, source: "browser", continuationId: crypto.randomUUID() });
+      return;
+    }
+    if (matched === moves.length || continuationStart >= moves.length) return;
     onDraft({ fen: rootFen, moves, start_at: continuationStart, color: selected?.color, possibleReplacement,
-      destination: selected, ...(analysis?.variations?.length ? { variations: analysis.variations } : {}), dataset, source: "browser", continuationId: crypto.randomUUID() });
+      destination: selected, dataset, source: "browser", continuationId: crypto.randomUUID() });
   }
 
   const next = !replyWithheld && matched === shown.length ? chosen.next : [];
@@ -423,8 +447,9 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const matchingBooks = replyWithheld ? [] : groups.filter(group => group.matched === shown.length);
   const canReviewReply = enteredRoute && selected && game.turn() === selected.color[0] && next.length > 0;
   const choosingReply = replacementPrompt?.route === route && replacementPrompt?.book === selected;
-  const noNewMove = replyWithheld || !dataset || !shown.length || (selected && (!current || current.error ||
-    matched === shown.length || continuationStart >= shown.length));
+  const noNewMove = replyWithheld || !dataset || (completeBranches?.length > 1
+    ? !branchesReady || Boolean(selected && (!current || current.error))
+    : !shown.length || Boolean(selected && (!current || current.error || matched === shown.length || continuationStart >= shown.length)));
   const matchingGroups = groups.filter(item => item.matched === entered.length);
   const priorGroups = groups.filter(item => item.matched !== null)
     .sort((a, b) => b.matched - a.matched);
@@ -438,8 +463,8 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           flipped={flipped} onFlip={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
-        {analysis && <WorkspacePgnImport route={route} color={orientation} scope={[dataset, selected?.id, selected?.color]}
-          initialOpen={Boolean(analysis.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
+        {analysis && <WorkspacePgnImport route={route} color={orientation} scope={[dataset ?? activeDataset, selected?.id, selected?.color, analysis.sourceLine, analysis.savedReply, analysis.disclosureBasis]}
+          active={Boolean(dataset && dataset === activeDataset && !document.hidden)} retainedDraft={primaryPgn} initialOpen={Boolean(analysis.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
           onImport={importContinuation} onChoose={importContinuation} />}
         <form onSubmit={enterNotation} className="controls">
           <label>Move notation <input ref={notationInput} value={notation} placeholder="e4 or Nf3" maxLength={12}
@@ -450,7 +475,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
         {notationError && <p role="alert">{notationError}</p>}
         <div className="controls">
           {analysis
-            ? <button type="button" onClick={() => setSession(prior => ({ ...prior, analysis: null }))}>Back to game</button>
+            ? <button type="button" onClick={() => { primaryPgn.current = null; setSession(prior => ({ ...prior, analysis: null })); }}>Back to game</button>
             : <button type="button" disabled={!entered.length} onClick={() =>
               setSession(prior => ({ ...prior, game: [], gamePly: 0 }))}>Start over</button>}
         </div>
@@ -461,6 +486,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           onClick={() => onDraft(resumableDraft)}>Resume line draft</button>}
         {continuationError && <p role="status">The retained opening continuation could not be checked.</p>}
         {contextError && <p role="alert">{contextError}{" "}<button type="button" onClick={retryContext}>Retry profile</button></p>}
+        {resumeTape && bookResult?.error && <p role="alert">Saved analysis authorization is unavailable.{" "}<button type="button" onClick={retry}>Retry saved analysis</button></p>}
         {handoff?.state === "unavailable" && <p role="status">The saved reply is unavailable in this profile.</p>}
         {checkingHandoff && <p role="status">{bookResult?.replies_withheld
           ? "The saved reply is hidden during your active Study exercise."
@@ -540,7 +566,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
               notationInput.current?.focus();
             }}>{next.length === 1 ? `Replace ${savedMoves} and its variations` : "Replace a saved reply"}</button>}
             {enteredRoute && (!selected || departed || !noNewMove) && <button className="primary" type="button" disabled={noNewMove || Boolean(resumableDraft)}
-              onClick={() => draft(shown)}>{replacementLabel || "Add to repertoire"}</button>}
+              onClick={() => draft(shown)}>{completeBranches?.length > 1 ? "Add branches to repertoire" : replacementLabel || "Add to repertoire"}</button>}
           </div>
           {choosingReply && canReviewReply && <p role="status">Choose the new reply from Move analysis, or play it on the board. You can review the affected variations before saving.</p>}
           {chosen && !replyWithheld && !current.error && <div aria-label="Coverage at this position">
