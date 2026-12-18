@@ -1053,7 +1053,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(button("Save opening").disabled, true, "no repertoire has been selected");
     assert.equal(engineRequests.length, beforeEngine + 2, "opening the draft makes no engine request");
     await click("2. Nf3");
-    assert.equal(button("Build a line with Stockfish"), undefined, "Stockfish cannot build before the draft starting position");
+    assert.equal(Boolean(button("Build a line with Stockfish")), false, "Stockfish cannot build before the draft starting position");
     assert.match(document.body.textContent, /Return to the starting position/);
     assert.equal(engineRequests.length, beforeEngine + 2);
     await click("2… Nf6");
@@ -2187,6 +2187,29 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.deepEqual(deliveries.at(-1), libraryCommand);
     assert.equal(local.has(journalKey), false);
     assert.equal(document.querySelector("h1").textContent, "Openings", "ordinary accepted authoring stays in the repertoire library");
+
+    await click("Browse moves");
+    await click("Add a line");
+    if (button("Analyze position")) await click("Analyze position");
+    if (button("Paste PGN")) await click("Paste PGN");
+    await act(async () => {
+      const input = document.querySelector(".analysis-pgn textarea");
+      input.value = "1. e4 e5 2. Nf3 (2. Bc4)";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    saveOpeningReply = () => Response.json({ code: "invalid_opening_save", error: "Correct the proposed line." }, { status: 400 });
+    await submit("Add line");
+    const rejectedLibraryCommand = deliveries.at(-1);
+    assert.equal(rejectedLibraryCommand.destination.repertoire_id, "saved");
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null, "typed rejection releases only the exact command");
+    assert.match(document.body.textContent, /Correct the proposed line/);
+    saveOpeningReply = undefined;
+    await submit("Add line");
+    assert.notEqual(deliveries.at(-1).request, rejectedLibraryCommand.request);
+    assert.equal(local.has(journalKey), false);
+
+    await openLibrary();
     await click("Create a line");
     await playA3();
     saveOpeningReply = undefined;
