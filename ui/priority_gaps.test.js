@@ -15,7 +15,7 @@ function deferred() {
 }
 
 async function mountPriorityGaps(t, {
-  start, list, refreshPriorities, inspect, preview, save, exclusions, scopedRequest, analysis = {},
+  start, list, refreshPriorities, inspect, preview, save, exclusions, scopedRequest, analysis = {}, onComparisonAuthor,
 }) {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
@@ -23,6 +23,7 @@ async function mountPriorityGaps(t, {
     stdin: { resolveDir: dir, contents: `
       export { OpeningGaps } from "./src/priority_gaps.jsx";
       export { Notifications } from "./src/notifications.jsx";
+      export { renderComparisonEditor } from "./src/edit_opening.jsx";
     ` },
     format: "cjs", external: ["react", "react-dom"], write: false,
   });
@@ -49,7 +50,8 @@ async function mountPriorityGaps(t, {
   const root = createRoot(document.querySelector("main"));
   const denial = { current: null };
   const render = () => root.render(createElement(module.exports.Notifications, null,
-    createElement(module.exports.OpeningGaps, { start, onDurableDenial: denial })));
+    createElement(module.exports.OpeningGaps, { start, onDurableDenial: denial,
+      renderEditor: onComparisonAuthor ? (target, handlers) => module.exports.renderComparisonEditor(target, { ...handlers, sounds: { cancel() {}, play() {} }, onAuthor: onComparisonAuthor }) : undefined })));
   const fen = new Chess().fen();
   const gap = (position, moves, destinations) => ({
     position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4,
@@ -1836,4 +1838,124 @@ test("Priority Confirm waits for a fresh ranked page and opens its highest gap a
   assert.match(screen.document.body.textContent, /Gap 1 of 2/);
   assert.deepEqual(screen.inspected, [0]);
   assert.equal(screen.journal.has(priorityStorage + ".save"), false);
+});
+
+for (const mode of ["priority", "scan"]) for (const withheld of [false, true]) test(`Nested ${mode} gap comparison reauthorizes its Lichess draft (${withheld ? "withheld" : "authorized"})`, async t => {
+  const fen = new Chess().fen();
+  const game = new Chess(); game.move("e4"); game.move("e5");
+  const similarFen = game.fen();
+  const gapGame = new Chess(); gapGame.move("e4"); gapGame.move("c5");
+  const origin = { id: "b", color: "white", example_line: "My White book" };
+  const comparison = { id: "comparison", color: "white", example_line: "Open Game" };
+  const target = { card: "b".repeat(64), version: "opening:1:similar" };
+  const line = { kind: "editable", dataset: "profile", id: "comparison-line", name: "Open Game line", ply: 2, start_at: 0,
+    repertoire_id: comparison.id, color: "white", revision: 3, route: { fen, moves: ["e2e4", "e7e5", "g1f3", "b8c6"] } };
+  const report = { id: "scan-report", dataset: "profile", disclosure_basis: "scan-basis", scan: { repertoire: "b", color: "white", through: 10, route: { fen, moves: [] } },
+    model: "Maia", total: 1, gaps: [{ fen: gapGame.fen(), moves: ["e2e4", "c7c5"], probability: 0.5 }], authored: 0, unresolved: 0, ended: 0, conflict: 0 };
+  const ranked = { status: "ranked", nearby: [{ target, first_move: "g1f3", san: "Nf3", distance: 3,
+    example: { fen: similarFen, position_id: "similar-position" } }] };
+  const parent = deferred();
+  const nearby = deferred();
+  const freshEditor = deferred();
+  let editReads = 0;
+  let returning = false;
+  let parentReads = 0;
+  let nestedReads = 0;
+  let fixture;
+  const handoffs = [];
+  const imported = [];
+  const screen = await mountPriorityGaps(t, {
+    onComparisonAuthor: route => handoffs.push(route),
+    list: incoming => { fixture = incoming; if (returning) { parentReads++; return parent.response.then(response => response.clone()); } return Response.json(incoming); },
+    scopedRequest: (url, body) => {
+      if (url.pathname === "/api/openings/repertoires") return Response.json([origin, comparison]);
+      if (url.pathname === "/api/openings/repertoires/b/white") return Response.json(origin);
+      if (url.pathname === "/api/coverage/variants/b/white") return Response.json({ dataset: "profile", variants: [] });
+      if (url.pathname === "/api/coverage/scan-report/gaps") {
+        if (returning) { parentReads++; return parent.response.then(response => response.clone()); }
+        return Response.json(report);
+      }
+      if (url.pathname === "/api/coverage/scan-report/studied") return Response.json({ id: report.id, studied: 0 });
+      if (url.pathname === "/api/openings/similar-moves" && body?.nearby) {
+        if (body.repertoire_id !== comparison.id) return Response.json({ status: "ranked", nearby: [] });
+        if (returning) { nestedReads++; return nearby.response.then(response => response.clone()); }
+        return Response.json(ranked);
+      }
+      if (url.pathname === "/api/openings/consistency/reply") return Response.json({ kind: "empty" });
+      if (url.pathname === "/api/openings/pgn") {
+        imported.push(body);
+        if (imported.length > 1) {
+          const endpoint = new Chess(similarFen); endpoint.move("Nf3"); endpoint.move("d6");
+          return Response.json({ main: { fen: endpoint.fen(), moves: ["d2d4"] }, variations: [] });
+        }
+        return Response.json({ main: { fen: similarFen, moves: ["g1f3", "d7d6"] }, variations: [{ fen: similarFen, moves: ["g1f3", "b8c6"] }] });
+      }
+      if (url.pathname === "/api/openings/edit") {
+        assert.equal(url.searchParams.get("card"), target.card);
+        assert.equal(url.searchParams.get("dataset"), "profile");
+        return ++editReads === 1 ? Response.json(line) : freshEditor.response.then(response => response.clone());
+      }
+    },
+  });
+  if (mode === "scan") {
+    screen.journal.set(scopedStorage, JSON.stringify({ book: "b/white", report: report.id, index: 0 }));
+    await screen.click(/^Scan a repertoire$/);
+  } else {
+    await screen.click(/^e4 c5$/);
+    await screen.chooseOwner("b");
+  }
+  await screen.click(/^Similar positions$/);
+  const option = await screen.until(() => screen.document.querySelector('.opening-nearby option[value="comparison/white"]'), "nested repertoire choice");
+  await act(async () => { option.selected = true; option.closest("select").dispatchEvent(new screen.document.defaultView.Event("change", { bubbles: true })); });
+  await screen.click(/^Nf3 · Distance 3$/);
+  const article = await screen.until(() => screen.document.querySelectorAll('section[aria-label="Compare positions"] article')[1], "similar position");
+  const nestedButton = (region, label) => [...region.querySelectorAll("button, a")].find(node => node.textContent.trim() === label);
+  await act(async () => nestedButton(article, "Analyze position").click());
+  await act(async () => nestedButton(article, "Analyze on Lichess").click());
+  await act(async () => {
+    const field = article.querySelector("textarea"); field.value = "2. Nf3 d6 (2... Nc6)";
+    field.dispatchEvent(new screen.document.defaultView.Event("input", { bubbles: true }));
+  });
+  returning = true;
+  await screen.visibility(true);
+  assert.equal(screen.document.querySelector('section[aria-label="Compare positions"]'), null);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await screen.visibility(false);
+  await screen.until(() => parentReads > 0, "fresh parent gap authorization");
+  assert.equal(nestedReads, 0);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => parent.resolve(mode === "priority" ? fixture : report));
+  await screen.until(() => nestedReads > 0, "fresh addressed comparison authorization");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => nearby.resolve(withheld ? { status: "withheld" } : ranked));
+  if (withheld) {
+    await screen.until(() => screen.document.body.textContent.includes("hidden during your active Study"), "nested withheld state");
+    assert.equal(screen.document.querySelector('section[aria-label="Compare positions"]'), null);
+    assert.equal(screen.document.querySelector("textarea"), null);
+    return;
+  }
+  const restored = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] textarea'), "restored nested PGN");
+  await act(async () => nestedButton(restored.closest("article"), "Import PGN branches").click());
+  assert.deepEqual(imported, [{ pgn: "2. Nf3 d6 (2... Nc6)", variations: true }]);
+  await screen.click(/^Edit reply with draft branches$/);
+  await screen.click(/^Add imported branches to repertoire$/);
+  assert.deepEqual(handoffs, [{ fen, moves: ["e2e4", "e7e5", "g1f3", "d7d6"], variations: [["e2e4", "e7e5", "g1f3", "b8c6"]],
+    start_at: 2, dataset: "profile", color: "white", destination: { id: comparison.id, color: "white", example_line: line.name } }]);
+
+  const editorLink = await screen.until(() => screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn a'), "addressed editor Lichess link");
+  await act(async () => editorLink.click());
+  await act(async () => {
+    const field = screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn textarea');
+    field.value = "3. d4";
+    field.dispatchEvent(new screen.document.defaultView.Event("input", { bubbles: true }));
+  });
+  await screen.visibility(true);
+  assert.equal(screen.document.querySelector('section[aria-label="Edit repertoire line"]'), null);
+  await screen.visibility(false);
+  await screen.until(() => editReads > 1, "fresh addressed editor witness");
+  assert.equal(screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn textarea'), null);
+  await act(async () => freshEditor.resolve(line));
+  const editorPaste = await screen.until(() => screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn textarea'), "restored editor paste");
+  await act(async () => nestedButton(editorPaste.closest('section[aria-label="Edit repertoire line"]'), "Import PGN branches").click());
+  assert.equal(imported.at(-1).pgn, "3. d4");
 });

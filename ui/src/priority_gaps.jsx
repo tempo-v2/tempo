@@ -10,7 +10,7 @@ const endpoint = "coverage/priority";
 const pageSize = 30;
 const pct = value => value == null ? "Unavailable" : (value * 100).toLocaleString(undefined, { maximumFractionDigits: 1 }) + "%";
 
-export function OpeningGaps({ start, onSettings, onDurableDenial }) {
+export function OpeningGaps({ start, onSettings, onDurableDenial, renderEditor }) {
   const [navigation, setNavigation] = useState({ mode: null, visit: 0 });
   const [scanMark, setScanMark] = useState(null);
   const [context, setContext] = useState(null);
@@ -43,17 +43,17 @@ export function OpeningGaps({ start, onSettings, onDurableDenial }) {
       <button type="button" aria-pressed={!scoped && !scanMark && !outsideStart} onClick={() => selectMode("priority")}>Priority gaps</button>
       <button type="button" aria-pressed={scoped || Boolean(scanMark)} onClick={() => selectMode("scoped")}>Scan a repertoire</button>
     </nav>
-    {scoped && <Gaps key={visit} start={scanStart} suspended={!showScan} onSettings={onSettings}
+    {scoped && <Gaps key={visit} start={scanStart} suspended={!showScan} onSettings={onSettings} renderEditor={renderEditor}
       onDurableDenial={onDurableDenial} onOutside={setScanMark} />}
     {!showScan && (dataset
-      ? <PriorityGaps key={JSON.stringify([dataset, visit, Boolean(scanMark)])} dataset={dataset} onSettings={onSettings}
+      ? <PriorityGaps key={JSON.stringify([dataset, visit, Boolean(scanMark)])} dataset={dataset} onSettings={onSettings} renderEditor={renderEditor}
         onDurableDenial={onDurableDenial} outsideStart={outsideStart} returnToScan={Boolean(scanMark)}
         onCloseOutside={scanMark ? () => setScanMark(null) : outsideStart ? () => selectMode("priority") : null} />
       : <p role={context?.error ? "alert" : "status"}>{context?.error ?? "Reading Tempo profile…"}</p>)}
   </section>;
 }
 
-function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, returnToScan, onCloseOutside }) {
+function PriorityGaps({ dataset, onSettings, onDurableDenial, renderEditor, outsideStart, returnToScan, onCloseOutside }) {
   const [view, setView] = useState(null);
   const [active, setActive] = useState(null);
   const [owner, setOwner] = useState("");
@@ -587,7 +587,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
       <AddressedBoard key={JSON.stringify([active.snapshot.generation, active.index])}
         dataset={dataset} active={active} boardCheck={boardCheck} boardRead={boardRead}
         owner={owner} target={selectedTarget} targets={markTargets}
-        onSettings={onSettings} onConfirm={confirm} onMark={mark} markRefresh={outsideRefresh}
+        onSettings={onSettings} renderEditor={renderEditor} onConfirm={confirm} onMark={mark} markRefresh={outsideRefresh}
         onExternal={() => { external.current = true; }} draftCache={draftCache.current} onWithheld={invalidate} onStale={skipStale} onBoardEdit={cancelMarkAdvance} saveDisabled={saveDisabled} markDisabled={markDisabled} />
     </div> : <>
       <p>Gaps across all repertoires, highest priority first. A saved reply in any repertoire for the same side covers that position.</p>
@@ -635,7 +635,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
 }
 
 function AddressedBoard({ dataset, active, boardCheck, boardRead, owner, target, targets, onSettings, onConfirm, onMark, markRefresh,
-  onWithheld, onStale, onBoardEdit, saveDisabled, markDisabled, draftCache, onExternal }) {
+  onWithheld, onStale, onBoardEdit, saveDisabled, markDisabled, draftCache, onExternal, renderEditor }) {
   const [result, setResult] = useState(null);
   const book = target?.base ?? targets[0]?.base;
   useEffect(() => visibleRead(async signal => {
@@ -667,7 +667,7 @@ function AddressedBoard({ dataset, active, boardCheck, boardRead, owner, target,
   return <PriorityAnalysis key={JSON.stringify([dataset, active.snapshot.generation, active.snapshot.disclosure_basis, active.index])} route={result.route} color={result.color} dataset={dataset}
     book={book} owner={owner} saveDisabled={saveDisabled} markDisabled={markDisabled}
     draftCache={draftCache} draftKey={JSON.stringify([dataset, active.snapshot.generation, active.snapshot.disclosure_basis, active.index])} onExternal={onExternal}
-    onSettings={onSettings} onConfirm={onConfirm} onMark={onMark} markRefresh={markRefresh}
+    onSettings={onSettings} renderEditor={renderEditor} onConfirm={onConfirm} onMark={onMark} markRefresh={markRefresh}
     onWithheld={onWithheld} onBoardEdit={onBoardEdit} />;
 }
 

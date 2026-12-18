@@ -401,6 +401,7 @@ function App({ privateAccess }) {
         renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
       {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onReplay={openGame} onDraft={addOpening} />}
       {page === "Openings" && openingTab==="Gaps" && <OpeningGaps start={coverageStart}
+        renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })}
         onSettings={openExplorerSettings} onDurableDenial={onCoverageSaveDenied} />}
       {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
       {page === "Openings" && openingTab==="Library" && <Openings key={libraryMount} sounds={sounds} onAuthor={authorSavedAnalysis} beginCreate={createOpening} fromGame={draft}

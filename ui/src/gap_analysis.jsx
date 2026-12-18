@@ -16,9 +16,12 @@ const reasons = {
 
 export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveDisabled, markDisabled,
   onSettings, onConfirm, onMark, markRefresh, onWithheld, onBoardEdit = () => {}, allRepertoires = false,
-  pastedPgn, onPastedPgn, actions, draftCache, draftKey, onExternal }) {
+  pastedPgn, onPastedPgn, actions, draftCache, draftKey, onExternal, renderEditor }) {
   const root = route.moves.length;
   const retained = draftCache?.get(draftKey);
+  const comparisonDraft = useRef(retained?.comparisonDraft ?? { current: null });
+  const [editing, setEditing] = useState(Boolean(comparisonDraft.current.current?.nearby?.editor));
+  saveDisabled = saveDisabled || editing;
   const [moves, setMoves] = useState(retained?.moves ?? route.moves);
   const [ply, seek] = useState(retained?.ply ?? root);
   const [branches, setBranches] = useState(retained?.branches ?? []);
@@ -32,13 +35,13 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
   useLayoutEffect(() => {
     if (!draftCache || !draftKey) return;
     draftCache.clear();
-    draftCache.set(draftKey, { moves, ply, pgn, imported, pasteOpen, branches, pasteAnchor });
+    draftCache.set(draftKey, { moves, ply, pgn, imported, pasteOpen, branches, pasteAnchor, comparisonDraft: comparisonDraft.current });
   }, [draftCache, draftKey, moves, ply, pgn, imported, pasteOpen, branches, pasteAnchor]);
   const history = useMemo(() => position({ fen: route.fen, moves }).history({ verbose: true }), [route.fen, moves]);
   const shown = useMemo(() => ({ fen: route.fen, moves: moves.slice(0, ply) }), [route.fen, moves, ply]);
   const game = useMemo(() => position(shown), [shown]);
   const analysis = useWorkspaceAnalysis({ game, route: shown, book: book ? { id: book, color } : null,
-    dataset, allRepertoires, allRatedMoves: true });
+    dataset, active: !editing, allRepertoires, allRatedMoves: true });
   const withheld = analysis.data.sources.similar.value.kind === "withheld";
   useEffect(() => { if (withheld) onWithheld(); }, [withheld]);
   const importRequest = useRef(null);
@@ -130,12 +133,12 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
   const confirmLabel = single && !pgn.trim() ? `Confirm ${single} and next` : "Confirm and next";
   if (withheld) return null;
   return <AnalysisWorkspace className="priority-analysis-workspace" label="Review gap"
-    board={<WorkspaceBoard identity={"gap-analysis"} game={game} orientation={color} history={history} maxBoardSize={1200}
-      threatScope={JSON.stringify([dataset, book, route.fen, route.moves])} ply={ply}
-      seek={next => { onBoardEdit(); seek(next); }} onMove={ply < root || pgn.trim() ? undefined : select} analysis={analysis} />}
+    board={<div inert={editing || undefined}><WorkspaceBoard identity={"gap-analysis"} game={game} orientation={color} history={history} maxBoardSize={1200}
+      threatScope={JSON.stringify([dataset, book, route.fen, route.moves])} threatActive={!editing} ply={ply}
+      seek={next => { onBoardEdit(); seek(next); }} onMove={ply < root || pgn.trim() ? undefined : select} analysis={analysis} /></div>}
     tools={<WorkspaceTools game={game} analysis={analysis} practiceColor={color} dataset={dataset}
-      book={book ? { id: book, color } : null} onMove={select} onSettings={onSettings} comparison={!allRepertoires} selectedMove={selected} gapMode={Boolean(selected)} />}>
-    <div className="priority-gap-actions">
+      book={book ? { id: book, color } : null} onMove={select} onSettings={onSettings} renderEditor={renderEditor} onEditing={setEditing} retainedComparison={comparisonDraft.current} onExternal={onExternal} selectedMove={selected} gapMode={Boolean(selected)} />}>
+    <div className="priority-gap-actions" inert={editing || undefined}>
       <div className="priority-gap-reply" role="status">
         {extended ? <strong>{moves.length - root} added plies · {history.slice(root).map(moveLabel).join(" ")}</strong> :
           selected ? <strong>Suggested reply: {analysis.data.legal.get(selected)?.san}</strong> : <span>Choose a reply at the gap position.</span>}

@@ -226,10 +226,17 @@ function useVariantDraft({ dataset, receipt, save }) {
   return { input: value?.dataset === dataset ? value : null, update, read, submit, settleAccepted };
 }
 
-export function Gaps({ start, onDurableDenial, onOutside, suspended, onSettings }) {
+export function Gaps({ start, onDurableDenial, onOutside, suspended, onSettings, renderEditor }) {
   const onVariantSaved = useRef(null);
   const analysisDrafts = useRef(new Map());
+  const comparisonOnlyDrafts = useRef(new Map());
+  const analysisDataset = useRef(null);
   const variantSave = useVariantSave(receipt => onVariantSaved.current?.(receipt));
+  if (variantSave.dataset && analysisDataset.current !== variantSave.dataset) {
+    analysisDrafts.current.clear();
+    comparisonOnlyDrafts.current.clear();
+    analysisDataset.current = variantSave.dataset;
+  }
   const gapDraft = useVariantDraft(variantSave);
   const overrideDraft = useVariantDraft(variantSave);
   if (suspended) return null;
@@ -239,13 +246,13 @@ export function Gaps({ start, onDurableDenial, onOutside, suspended, onSettings 
       : <p role="status">Loading Coverage for the current profile…</p>}
   </section>;
   return <DatasetGaps key={variantSave.dataset} variantSave={variantSave} onVariantSaved={onVariantSaved}
-    onDurableDenial={onDurableDenial} onOutside={onOutside} onSettings={onSettings}
-    gapDraft={gapDraft} overrideDraft={overrideDraft} analysisDrafts={analysisDrafts.current}
+    onDurableDenial={onDurableDenial} onOutside={onOutside} onSettings={onSettings} renderEditor={renderEditor}
+    gapDraft={gapDraft} overrideDraft={overrideDraft} analysisDrafts={analysisDrafts.current} comparisonOnlyDrafts={comparisonOnlyDrafts.current}
     start={start?.dataset === variantSave.dataset ? start : null} />;
 }
 
 function DatasetGaps({
-  variantSave, onVariantSaved, onDurableDenial, onOutside, start, gapDraft, overrideDraft, onSettings, analysisDrafts,
+  variantSave, onVariantSaved, onDurableDenial, onOutside, start, gapDraft, overrideDraft, onSettings, analysisDrafts, comparisonOnlyDrafts, renderEditor,
 }) {
   const dataset = variantSave.dataset;
   const storage = storageFor(dataset);
@@ -1202,7 +1209,7 @@ function DatasetGaps({
             route={{ fen: report.scan.route.fen, moves: [...report.scan.route.moves, ...gap.moves] }}
             draftCache={analysisDrafts} draftKey={JSON.stringify([dataset, report.id, disclosureBasis, gapIndex])}
             color={report.scan.color} dataset={dataset} book={report.scan.repertoire} owner={report.scan.variant}
-            actions={markAction} saveDisabled={blocked || variantSaveBlocked} onSettings={onSettings}
+            actions={markAction} saveDisabled={blocked || variantSaveBlocked} onSettings={onSettings} renderEditor={renderEditor}
             pastedPgn={gapInput?.pgn ?? ""}
             onPastedPgn={pgn => gapDraft.update({ dataset, address: gapAddress, pgn })}
             onWithheld={() => withholdVariantReport(gapAddress, withheldReportMessage)}
@@ -1233,8 +1240,9 @@ function DatasetGaps({
               });
             }} />
           : <><GapAnalysisWorkspace key={currentEvidence} route={{ fen: report.scan.route.fen, moves: [...report.scan.route.moves, ...gap.moves] }}
+            draftCache={comparisonOnlyDrafts} draftKey={JSON.stringify([dataset, report.id, disclosureBasis, gapIndex])}
             color={report.scan.color} dataset={dataset} book={report.scan.repertoire} saveDisabled
-            onSettings={onSettings} onWithheld={() => withholdVariantReport(gapAddress, withheldReportMessage)} />
+            onSettings={onSettings} renderEditor={renderEditor} onWithheld={() => withholdVariantReport(gapAddress, withheldReportMessage)} />
             <p role="status">Select this variant to edit the gap.</p></>}
         {selectedId === report.scan.variant && book?.id === report.scan.repertoire && book?.color === report.scan.color &&
           <details><summary>Preview or resolve variant changes</summary>
@@ -1250,7 +1258,7 @@ function DatasetGaps({
           route={{ fen: report.scan.route.fen, moves: [...report.scan.route.moves, ...gap.moves] }}
           draftCache={analysisDrafts} draftKey={JSON.stringify([dataset, report.id, disclosureBasis, gapIndex])}
           color={report.scan.color} dataset={dataset} book={report.scan.repertoire} owner={report.scan.repertoire}
-          actions={markAction} saveDisabled={blocked || hasReplacements} onSettings={onSettings}
+          actions={markAction} saveDisabled={blocked || hasReplacements} onSettings={onSettings} renderEditor={renderEditor}
           pastedPgn={draft.pgn ?? ""} onPastedPgn={pgn => { clearPreview(); update({ pgn, stagedReply: null }); }}
           onWithheld={() => withholdReport(report.id, withheldReportMessage, disclosureBasis)}
           onConfirm={pgn => {
