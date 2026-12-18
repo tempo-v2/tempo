@@ -19,6 +19,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   const restoreGeometry = installBoardGeometry(window);
   const journal = new Map();
   const saved = [];
+  const authoringHandoffs = [];
   const calls = [];
   let withholdPreview = true;
   let holdStockfish = false;
@@ -82,6 +83,9 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
           heldOpenings.delete(card);
           return held ?? Response.json(card === current.card ? left : right);
         }
+      case "/api/openings/pgn":
+        assert.equal(input.variations, true);
+        return Response.json({ main: { fen: firstFen, moves: ["b4c3"] }, variations: [{ fen: firstFen, moves: ["d7d5"] }] });
       case "/api/openings/engine-moves":
         if (holdStockfish) await new Promise(resolve => heldStockfish.push(resolve));
         return new Response(JSON.stringify({ status: "evaluated", depth: 20, lines: [
@@ -139,7 +143,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   try {
     await act(async () => root.render(createElement(StudyOpeningEditor, {
       target: { dataset, ...current }, sounds: { cancel() {}, play() {} },
-      onCancel: () => {}, onPendingSave: () => {},
+      onCancel: () => {}, onPendingSave: () => {}, onAuthor: route => authoringHandoffs.push(route),
       onSaved: () => assert.fail("Saving the other line must not complete the original Study edit"),
     })));
     await settle();
@@ -175,6 +179,22 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await act(async () => key(history, "x"));
     await settle();
 
+    await click("Paste PGN");
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "8... Bxc3 (8... d5)";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    await click("View imported branch 2");
+    assert.match(document.body.textContent, /2 imported branches/);
+    await click("Add imported branches to repertoire");
+    assert.deepEqual(authoringHandoffs, [{ fen: left.route.fen, moves: [...left.route.moves.slice(0, 15), "d7d5"],
+      variations: [[...left.route.moves.slice(0, 15), "b4c3"]], start_at: 15, dataset, color: "black",
+      destination: { id: book, color: "black", example_line: left.name } }]);
+    assert.equal(saved.length, 0, "branch handoff is not a Study edit command");
+    await click("Discard imported branches and return to line");
+    await settle();
     await click("d5");
     assert.equal(saved.length, 0);
     assert.equal(button("Preview reply replacement"), undefined, "an exploratory move has not staged a save");

@@ -722,6 +722,12 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       }
       case "/api/games": return Response.json([], { headers: { "x-tempo-archive-basis": "basis" } });
       case "/api/games/jobs": return Response.json([]);
+      case "/api/openings/pgn": {
+        const input = JSON.parse(request.body);
+        assert.equal(input.variations, true);
+        return Response.json({ main: { fen: gameRoute.fen, moves: ["e2e4", "e7e5", "g1f3"] },
+          variations: [{ fen: gameRoute.fen, moves: ["e2e4", "c7c5", "g1f3"] }] });
+      }
       case "/api/openings": {
         const command = JSON.parse(request.body);
         deliveries.push(command);
@@ -1910,6 +1916,26 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(nameField().value, "My analysis");
     await submit("Add line");
     assert.equal(deliveries.at(-1).name, "My analysis");
+    await openLibrary();
+    await click("Browse moves");
+    await click("A saved line 0");
+    await click("Analyze position");
+    await click("Paste PGN");
+    await act(async () => {
+      const input = document.querySelector(".analysis-pgn textarea");
+      input.value = "1. e4 e5 (1... c5 2. Nf3) 2. Nf3";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    await click("View imported branch 2");
+    await click("Add analysis line to repertoire");
+    assert.match(document.body.textContent, /2 branches will be saved/);
+    assert.match(document.body.textContent, /Add this line to A repertoire/);
+    await submit("Add line");
+    assert.deepEqual(deliveries.at(-1).route, { fen: gameRoute.fen, moves: ["e2e4", "c7c5", "g1f3"] });
+    assert.deepEqual(deliveries.at(-1).variations, [{ fen: gameRoute.fen, moves: ["e2e4", "e7e5", "g1f3"] }]);
+    assert.equal(deliveries.at(-1).destination.repertoire_id, "saved");
+    assert.equal(local.has(journalKey), false, "accepted branch command settles its exact journal");
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());

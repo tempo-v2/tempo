@@ -227,7 +227,7 @@ function decodeOpeningPreview(body) {
   return route;
 }
 
-export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuationDraft, onDiscardContinuation, onBackToBoard,
+export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuationDraft, onDiscardContinuation, onBackToBoard, onAuthor,
   continuationSettlement, onContinuationSaveSettled, onBrowserReplacementSettled, onStudyOpening, initialRepertoire, onContinueReply }) {
   const { notify, dismiss } = useNotifications();
   const renameToast = useRef(null);
@@ -853,7 +853,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     if (!desktop) replayHeading.current?.focus();
   }, [desktop, opening, ply]);
   if (opening && analysisPly !== null) return <AnalyzeLine key={opening.id}
-    line={opening} startPly={analysisPly} sounds={sounds} backLabel="Back to saved line" authored
+    line={opening} startPly={analysisPly} sounds={sounds} backLabel="Back to saved line" authored onAuthor={onAuthor}
     onBack={() => {
       setAnalysisPly(null);
       if (analysisLineChanged) setOpening(null);
@@ -863,7 +863,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       refreshSavedRepertoire(updated.repertoire, updated.dataset);
       setSavedRevision(value => value + 1);
     }} />;
-  if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
+  if (editing) return <EditOpening line={editing} sounds={sounds} onAuthor={onAuthor} onCancel={() => setEditing(null)}
     initialPly={editing.initialMovement ? editing.ply : null} initialMovement={editing.initialMovement}
     saveLabel={editing.initialMovement ? "Confirm reply replacement" : undefined}
     onTerminalRejection={editing.initialMovement ? rejectBrowserReplacement : undefined}
@@ -1200,10 +1200,19 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             {showDraftAnalysis && <><WorkspaceTools game={game} analysis={draftAnalysis} book={saveDestination}
               dataset={dataset} practiceColor={color} onMove={appendMove} comparison={false} />
               <WorkspacePgnImport route={shownDraft} color={color}
+                scope={JSON.stringify([dataset, continuationId, destination === "new" ? "new" : saveDestination?.id, color, draft.start_at])}
                 onImport={(moves, variations) => editDraft({ ...draft, moves, variations })}
                 onChoose={(moves, variations) => editDraft({ ...draft, moves, variations })} />
-              {draft.variations?.length > 0 && <p>{draft.variations.length + 1} branches will be saved to the repertoire.</p>}</>}
+              </>}
           </>}
+          {drafting && draft.variations?.length > 0 && <section aria-label="Draft branches">
+            <p>{draft.variations.length + 1} branches will be saved to the repertoire.</p>
+            {draft.variations.map((moves, index) => <button key={index} type="button" disabled={busy || holdDraft || !canUseDraftProfile}
+              onClick={() => editDraft({ ...draft, moves, variations: [draft.moves, ...draft.variations.filter((_, i) => i !== index)] })}>
+              View alternative {index + 1}</button>)}
+            <button type="button" disabled={busy || holdDraft || !canUseDraftProfile} onClick={() =>
+              editDraft({ ...draft, moves: draft.variations[0], variations: draft.variations.slice(1) })}>Remove displayed branch from draft</button>
+          </section>}
           {drafting && <form onSubmit={save}>
             <label>Repertoire<select required disabled={busy || holdDraft || !canUseDraftProfile}
               value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
