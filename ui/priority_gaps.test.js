@@ -242,15 +242,32 @@ test("choosing a different save destination preserves the authorized board", asy
   const screen = await mountPriorityGaps(t, { list: fixture => Response.json(fixture) });
   await screen.click(/^e4 c5$/);
   await screen.waitFor(/^Confirm Nf3 and next$/);
+  assert.ok(screen.document.querySelector(".priority-gap-review > .priority-gap-toolbar"));
+  assert.ok(screen.document.querySelector(".priority-gap-review .priority-analysis-workspace"));
+  assert.equal(screen.document.querySelector("h2"), null, "active review has no redundant heading");
+  assert.equal(screen.button(/^Previous gap$/)?.disabled, true);
+  assert.equal(screen.document.querySelector(".priority-gap-destination select").getAttribute("aria-label"), "Save to repertoire");
   await screen.chooseOwner("b");
   assert.match(screen.document.body.textContent, /Gap 1 of 2/);
   assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, false);
   assert.deepEqual(screen.inspected, [0]);
+  await act(async () => screen.document.querySelector('[data-san="Nf3"]').click());
+  assert.match(screen.document.body.textContent, /Selected reply: Nf3/);
+  await act(async () => screen.document.querySelector('button[aria-label="Previous move"]').click());
+  await screen.waitFor(/^Return to gap$/);
+  assert.equal(screen.button(/^Confirm and next$/)?.disabled, true);
+  await screen.click(/^Return to gap$/);
+  assert.equal(screen.button(/^Return to gap$/), undefined);
+  assert.match(screen.document.body.textContent, /Selected reply: Nf3/);
+  assert.equal(screen.document.querySelector('[data-san="Nf3"]').getAttribute("aria-pressed"), "true");
+  assert.deepEqual(screen.inspected, [0], "timeline navigation never opens a new gap");
   await screen.click(/^Skip$/);
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
   assert.deepEqual(screen.inspected, [0, 1]);
   await screen.click(/^Back to list$/);
   assert.ok(screen.button(/^e4 c5$/));
+  assert.equal(screen.document.querySelector(".priority-gap-review"), null);
+  assert.equal(screen.document.querySelector("h2")?.textContent, "Priority gaps");
 });
 
 test("an exact save receipt advances across a page while the routine first-page poll is in flight", async t => {

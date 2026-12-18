@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { analysisRead, useAnalysisSource } from "./analysis_source.js";
 import { explorerLink, gameTotal, mastersResults, positionGameTotal } from "./opening_explorer.js";
 
@@ -84,16 +84,22 @@ export function score(value) {
 
 function GameResults({ label, counts, total }) {
   const games = gameTotal(counts);
-  if (!games) return null;
+  if (!games) return <span className="analysis-source-cell">
+    <span className="analysis-source-label" aria-hidden="true">{label}</span>
+    <span className="analysis-missing"><span className="analysis-result-accessible">{label}: </span>—</span>
+  </span>;
   const share = total > 0 && total >= games ? ` (${(100 * games / total).toFixed(1)}%)` : "";
   const outcomes = ["white", "draws", "black"].map(kind => 100 * counts[kind] / games);
   const description = outcomes.map(value => value.toFixed(1) + "%").join(" / ");
-  return <span className="analysis-result">
+  return <span className="analysis-source-cell">
+    <span className="analysis-source-label" aria-hidden="true">{label}</span>
+    <span className="analysis-result">
     <span className="analysis-result-count"><span className="analysis-result-accessible">{label}: </span><span className="analysis-result-label">{games.toLocaleString()} games{share}</span></span>
     <span className="analysis-result-bar" title={`White / Draw / Black: ${description}`}>
       {outcomes.map((value, index) => <span key={index} aria-hidden="true" className={["white", "draw", "black"][index]}
         style={{ flexBasis: value + "%" }}><span>{value.toFixed(1)}%</span></span>)}
       <span className="analysis-result-accessible">White / Draw / Black: {description}</span>
+    </span>
     </span>
   </span>;
 }
@@ -112,7 +118,7 @@ function SourceStatus({ source, state, onSettings }) {
     case "loading": return <li role="status">Checking {label}…</li>;
     case "ready": return source === "stockfish" && Number.isInteger(value.depth)
       ? <li role="status">Stockfish depth {value.depth}/20{value.pending ? " · Analyzing…" : value.incomplete ? " · Analysis interrupted" : ""}{value.incomplete && <>{" "}<button type="button" onClick={retry}>Retry Stockfish</button></>}</li>
-      : null;
+      : <li role="status">{source === "similar" && value.moves?.length ? "Similar positions available" : label + " ready"}</li>;
     case "terminal": return null;
     case "dataset_changed": return <li role="status">The Tempo profile changed for {label}. Reopen Tempo to use this source.</li>;
     case "withheld": return <li>Saved replies are hidden during your active Study exercise.</li>;
@@ -178,11 +184,66 @@ function nearbyRecommendation(stock, matches, next, side) {
 
 export function OpeningAnalysis({ data, book, side, practiceColor, next, dataset, onMove, onSettings, game, selectedMove, gapMode = false, onHighlight, highlightedMove }) {
   const [showAll, setShowAll] = useState(false);
+  const candidateList = useRef(null);
+  const pointerIntents = useRef(new Map());
+  const releasedIntents = useRef(new Map());
+  useEffect(() => {
+    // Release/cancel can occur outside a row. Keep active contacts and
+    // at most one released primary contact per pointer type until its click
+    // or the next press of that type.
+    function pressed(event) {
+      if (!candidateList.current?.contains(event.target)) pointerIntents.current.delete(event.pointerId);
+      if (event.isPrimary !== false) releasedIntents.current.delete(event.pointerType);
+    }
+    function released(event) {
+      const intent = pointerIntents.current.get(event.pointerId);
+      pointerIntents.current.delete(event.pointerId);
+      if (!intent) return;
+      releasedIntents.current.delete(intent.pointerType);
+      if (candidateList.current?.contains(event.target)) releasedIntents.current.set(intent.pointerType, intent);
+    }
+    function cancelled(event) {
+      pointerIntents.current.delete(event.pointerId);
+      const intent = releasedIntents.current.get(event.pointerType);
+      if (intent?.pointerId === event.pointerId) releasedIntents.current.delete(event.pointerType);
+    }
+    function clear() {
+      pointerIntents.current.clear();
+      releasedIntents.current.clear();
+    }
+    window.addEventListener("blur", clear);
+    document.addEventListener("pointerdown", pressed, true);
+    document.addEventListener("pointerup", released, true);
+    document.addEventListener("pointercancel", cancelled, true);
+    return () => {
+      document.removeEventListener("pointerdown", pressed, true);
+      document.removeEventListener("pointerup", released, true);
+      document.removeEventListener("pointercancel", cancelled, true);
+      window.removeEventListener("blur", clear);
+      clear();
+    };
+  }, []);
+  const activeHighlight = useRef({ hover: null, focus: null });
   const fen = game?.fen();
-  useEffect(() => () => onHighlight?.(null), [fen, onHighlight]);
+  useEffect(() => () => {
+    activeHighlight.current = { hover: null, focus: null };
+    onHighlight?.(null);
+  }, [fen, onHighlight]);
+  function highlight(kind, move, entering) {
+    const current = activeHighlight.current;
+    const other = kind === "hover" ? "focus" : "hover";
+    if (entering) {
+      current[kind] = move;
+      onHighlight?.(move);
+    } else if (current[kind] === move) {
+      current[kind] = null;
+      onHighlight?.(current[other]);
+    }
+  }
   const { legal, sources } = data;
   const { stockfish: stock, similar: matches, maia: human, lichess: community, masters } = sources;
   const color = practiceColor ?? book?.color;
+  const primarySort = !color || color === side ? "stockfish" : "maia";
   const evaluations = new Map(stock.value.moves?.map(move => [move.first_move, move]));
   const distances = new Map(matches.value.moves?.map(move => [move.first_move, move.distance]));
   const rated = new Map(community.value.moves?.map(move => [move.uci, move]));
@@ -203,47 +264,98 @@ export function OpeningAnalysis({ data, book, side, practiceColor, next, dataset
     const probability = uci => Number.isFinite(probabilities[uci]) ? probabilities[uci] : -Infinity;
     const byEngine = engineRank(a) - engineRank(b);
     const byMaia = probability(b) - probability(a);
-    return !color || color === side ? (byEngine || byMaia) : (byMaia || byEngine);
+    return primarySort === "stockfish" ? (byEngine || byMaia) : (byMaia || byEngine);
   });
-  useEffect(() => { if (highlightedMove && !rows.includes(highlightedMove)) onHighlight?.(null); }, [highlightedMove, rows, onHighlight]);
+  useEffect(() => {
+    const current = activeHighlight.current;
+    if (current.hover && !rows.includes(current.hover)) current.hover = null;
+    if (current.focus && !rows.includes(current.focus)) current.focus = null;
+    if (highlightedMove && !rows.includes(highlightedMove)) onHighlight?.(current.hover ?? current.focus);
+  }, [highlightedMove, rows, onHighlight]);
   return <section aria-label="Move analysis" className="opening-analysis">
-    <h2>Move analysis</h2>
-    <p className="analysis-legend" title="White’s evaluation (loss versus the best move for the side to move)">
-      Stockfish | Maia | Distance
-    </p>
     {!book && <p>Choose a repertoire to see similar moves.</p>}
     {!dataset && <p role="status">Lichess rated is available after Tempo verifies the profile.</p>}
-    <ul className="analysis-status">{Object.entries(sources).map(([source, state]) =>
-      source !== "masters" && <SourceStatus key={source} source={source} state={state} onSettings={onSettings} />)}</ul>
+    <ul className="analysis-status" aria-label="Analysis sources">{Object.entries(sources).map(([source, state]) =>
+      <SourceStatus key={source} source={source} state={state} onSettings={onSettings} />)}</ul>
     {legal.has(recommendation) && <p><strong>Suggested move · {legal.get(recommendation).san}</strong>{" "}
       Closest saved match among Stockfish’s top five moves within 0.30 of its best score or preserving its best mate.</p>}
-    {rows.length > 0 && <div className="analysis-moves" role="list" aria-label="Move candidates">
-      {rows.map(uci => {
-        const evaluation = evaluations.get(uci)?.score;
-        const loss = scoreLoss(evaluation, stock.value.moves?.[0]?.score, side);
-        const metrics = [
-          evaluation && <span key="stockfish" title="Stockfish evaluation for White">{score(evaluation)}{loss !== null &&
-            <span className="analysis-loss" title="Loss versus best move for side to move"> ({loss})</span>}</span>,
-          Number.isFinite(probabilities[uci]) && <span key="maia" title="Maia move probability">{(100 * probabilities[uci]).toFixed(1)}%</span>,
-          distances.has(uci) && <span key="distance" title="Repertoire distance">{distances.get(uci)}</span>,
-        ].filter(Boolean);
-        const san = legal.get(uci).san;
-        return <div className="analysis-move" role="listitem" key={uci}>
-          <button type="button" className="analysis-move-row" data-san={san}
-            aria-pressed={gapMode ? selectedMove === uci : undefined}
-            onClick={() => { onHighlight?.(null); onMove(uci); }}
-            onPointerEnter={() => onHighlight?.(uci)} onPointerLeave={() => onHighlight?.(null)}
-            onFocus={() => onHighlight?.(uci)} onBlur={() => onHighlight?.(null)}>
-            <span className="analysis-move-summary">
-              <strong>{san}{next.includes(uci) && <small> · In book</small>}</strong>
-              {metrics.length > 0 && <span className="analysis-metrics">{metrics.map((metric, index) =>
-                <React.Fragment key={metric.key}>{index > 0 && <span aria-hidden="true"> | </span>}{metric}</React.Fragment>)}</span>}
-            </span>
-            <GameResults label="Lichess rated" counts={rated.get(uci)} total={ratedTotal} />
-            <GameResults label="Masters" counts={master.get(uci)} total={masters.value.total} />
-          </button>
-        </div>;
-      })}
+    {rows.length > 0 && <div className="analysis-table">
+      <div className="analysis-candidate-header" aria-hidden="true" data-primary-sort={primarySort}>
+        <span>Move</span>
+        <span title="White’s evaluation; best for the side to move sorts first">Stockfish{primarySort === "stockfish" && " ▾"}</span>
+        <span title="Loss relative to the best move for the side to move">Δ</span>
+        <span title="Maia move probability, highest first on the opponent’s turn">Maia{primarySort === "maia" && " ▾"}</span>
+        <span title="Repertoire distance">Distance</span>
+        <span className="analysis-source-header">Lichess rated</span>
+        <span className="analysis-source-header">Masters</span>
+      </div>
+      <span className="analysis-result-accessible">
+        Sorted by {primarySort === "stockfish" ? "Stockfish ranking for the side to move" : "Maia probability, highest first"}.
+      </span>
+      <div ref={candidateList} className="analysis-moves" role="list" aria-label="Move candidates">
+        {rows.map(uci => {
+          const evaluation = evaluations.get(uci)?.score;
+          const loss = scoreLoss(evaluation, stock.value.moves?.[0]?.score, side);
+          const san = legal.get(uci).san;
+          return <div className="analysis-move" role="listitem" key={uci}>
+            <button type="button" className="analysis-move-row" data-san={san}
+              aria-pressed={gapMode ? selectedMove === uci : undefined}
+              onPointerDown={event => {
+                if (event.isPrimary !== false) {
+                  pointerIntents.current.set(event.pointerId, {
+                    fen, uci, pointerId: event.pointerId, pointerType: event.pointerType,
+                  });
+                } else {
+                  pointerIntents.current.delete(event.pointerId);
+                }
+              }}
+              onClick={event => {
+                // A streaming update may move a different row under the pointer.
+                // Keyboard and assistive-technology activation do not require a pointer.
+                if (event.detail > 0) {
+                  const pointerId = event.nativeEvent.pointerId;
+                  const releases = [...releasedIntents.current.values()];
+                  // A legacy MouseEvent cannot identify overlapping releases.
+                  // Discard the ambiguous gestures; further pointer clicks need
+                  // a matching release before they can select a candidate.
+                  if (pointerId === undefined && releases.length > 1) {
+                    releasedIntents.current.clear();
+                    return;
+                  }
+                  const intent = pointerId === undefined ? releases[0]
+                    : releases.find(contact => contact.pointerId === pointerId);
+                  if (!intent) return;
+                  releasedIntents.current.delete(intent.pointerType);
+                  if (intent.fen !== fen || intent.uci !== uci) return;
+                }
+                if (!gapMode) {
+                  activeHighlight.current = { hover: null, focus: null };
+                  onHighlight?.(null);
+                }
+                onMove(uci);
+              }}
+              onPointerEnter={() => highlight("hover", uci, true)} onPointerLeave={() => highlight("hover", uci, false)}
+              onFocus={() => highlight("focus", uci, true)} onBlur={() => highlight("focus", uci, false)}>
+              <strong className="analysis-san">{san}{next.includes(uci) && <small>In book</small>}</strong>
+              <span className="analysis-eval-value" title={evaluation ? score(evaluation) : "Stockfish unavailable"}>
+                <span className="analysis-result-accessible">Stockfish: {evaluation?.kind === "mate" && score(evaluation)}</span>
+                {evaluation?.kind === "mate" ? <span aria-hidden="true">{(evaluation.winner === "white" ? "+" : "−") + "M" + evaluation.moves}</span> : score(evaluation)}
+              </span>
+              <span className="analysis-loss" title="Loss versus best move for side to move">
+                <span className="analysis-result-accessible">Evaluation loss: </span>{loss ?? "—"}
+              </span>
+              <span className="analysis-maia-value" title="Maia move probability">
+                <span className="analysis-result-accessible">Maia: </span>{Number.isFinite(probabilities[uci]) ? (100 * probabilities[uci]).toFixed(1) + "%" : "—"}
+              </span>
+              <span className="analysis-distance-value" title="Repertoire distance">
+                <span className="analysis-result-accessible">Distance: </span>{distances.get(uci) ?? "—"}
+              </span>
+              <GameResults label="Lichess rated" counts={rated.get(uci)} total={ratedTotal} />
+              <GameResults label="Masters" counts={master.get(uci)} total={masters.value.total} />
+            </button>
+          </div>;
+        })}
+      </div>
     </div>}
     <div className="analysis-actions">
       {game && <a href={explorerLink(fen, book?.color ?? side)} target="_blank" rel="noreferrer">Open game examples in Lichess Explorer</a>}

@@ -47,8 +47,8 @@ export function OpeningGaps({ start, onSettings, onDurableDenial }) {
       }
     }, undefined, { refreshOnReturn: true });
   }, [scoped, scanMark]);
-  return <section>
-    <nav aria-label="Coverage views" className="opening-browser-actions">
+  return <section className="coverage-workspace">
+    <nav aria-label="Coverage views" className="opening-browser-actions coverage-views">
       <button type="button" aria-pressed={!scoped && !scanMark && !outsideStart} onClick={() => selectMode("priority")}>Priority gaps</button>
       <button type="button" aria-pressed={scoped || Boolean(scanMark)} onClick={() => selectMode("scoped")}>Scan a repertoire</button>
     </nav>
@@ -496,7 +496,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
   const saveDisabled = saveBusy || appending || Boolean(pending);
   const markDisabled = markBusy || Boolean(pendingMark);
   return <>
-    <h2>Priority gaps</h2>
+    {(!active || outside) && <h2>Priority gaps</h2>}
     {error && <p role="alert">{error}</p>}
     {markError && <p role="alert">{markError}</p>}
     {message && <p role="status">{message}</p>}
@@ -512,26 +512,28 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
       onCancelMark={() => setMarkStart(null)}
       onMark={(mark, revision) => deliverMark({ ...mark, dataset, revision, command: crypto.randomUUID(), excluded: true })}
       onRestore={(mark, revision) => deliverMark({ ...mark, dataset, revision, command: crypto.randomUUID(), excluded: false })} />
-      : active ? <>
-      <nav aria-label="Gap navigation" className="opening-browser-actions">
+      : active ? <div className="priority-gap-review">
+      <nav aria-label="Gap navigation" className="priority-gap-toolbar">
         <button type="button" disabled={saveBusy || appending} onClick={returnToList}>Back to list</button>
         <button type="button" disabled={!rankedBoard || saveBusy || appending || active.index === 0} onClick={() => next(active, -1)}>Previous gap</button>
+        <span className="priority-gap-progress">{rankedBoard
+          ? `Gap ${(active.index + 1).toLocaleString()} of ${view.total.toLocaleString()}` : `Gap ${(active.index + 1).toLocaleString()}`}</span>
         <button type="button" disabled={!rankedBoard || saveBusy || appending} onClick={() => next(active)}>Skip</button>
+        {currentTargets.length > 0 && <label className="priority-gap-destination">Save to:
+          <select aria-label="Save to repertoire" value={owner} title={selectedTarget?.name}
+            disabled={saveDisabled} onChange={event => { cancelMarkAdvance(); setOwner(event.target.value); }}>
+            {!owner && <option value="">Choose repertoire</option>}
+            {currentTargets.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+          </select>
+        </label>}
       </nav>
-      {rankedBoard && <p>Gap {active.index + 1} of {view.total}</p>}
-      {currentTargets.length > 0 && <label>Save to repertoire <select value={owner} disabled={saveDisabled}
-        onChange={event => { cancelMarkAdvance(); setOwner(event.target.value); }}>
-        {!owner && <option value="">Choose repertoire</option>}
-        {currentTargets.map(item => <option key={item.id} value={item.id}>
-          {item.name}</option>)}
-      </select></label>}
       {!currentTargets.length && <p>{markTargets.length ? "No repertoire can receive this route. Restore an outside move or choose another gap." : "Create a repertoire for " + active.row.color + " to save a reply."}</p>}
       <AddressedBoard key={JSON.stringify([active.snapshot.generation, active.index])}
         dataset={dataset} active={active} boardCheck={boardCheck} boardRead={boardRead}
         owner={owner} target={selectedTarget} targets={markTargets}
         onSettings={onSettings} onConfirm={confirm} onMark={mark} markRefresh={outsideRefresh}
         onWithheld={invalidate} onBoardEdit={cancelMarkAdvance} saveDisabled={saveDisabled} markDisabled={markDisabled} />
-    </> : <>
+    </div> : <>
       <p>Gaps across all repertoires, highest priority first. A saved reply in any repertoire for the same side covers that position.</p>
       <button type="button" onClick={() => {
         invalidate();
@@ -624,21 +626,33 @@ function PriorityAnalysis({ route, color, dataset, book, owner, saveDisabled, ma
   const markPly = arrival ? ply - 1 : ply;
   const forMark = arrival?.lan ?? chosen ?? (atGap ? selected : history[ply]?.lan);
   const markLabel = arrival ? moveLabel(arrival) : analysis.data.legal.get(forMark)?.san;
+  const san = analysis.data.legal.get(selected)?.san ?? selected;
+  function viewPly(nextPly) { onBoardEdit(); seek(nextPly); }
   if (withheld) return null;
-  return <div className="split">
-    <WorkspaceBoard identity={game.fen()} game={game} orientation={color} history={history}
+  return <div className="priority-analysis-workspace">
+    <WorkspaceBoard identity={game.fen()} game={game} orientation={color} history={history} maxBoardSize={1200}
       threatScope={JSON.stringify([dataset, book, route.fen, route.moves])}
-      ply={ply} seek={nextPly => { onBoardEdit(); seek(nextPly); }} onMove={select} analysis={analysis}>
+      ply={ply} seek={viewPly} onMove={select} analysis={analysis}>
       <LichessAnalysis route={route} color={color} opening />
     </WorkspaceBoard>
-    <div>
-      <p role="status">{atGap ? chosen ? "Reply selected." : reasons[recommendation.kind] : "Return to the gap to choose a reply."}</p>
-      <button type="button" disabled={!owner || !selected || saveDisabled} onClick={() => onConfirm(route, selected)}>
-        {selected ? "Confirm " + (analysis.data.legal.get(selected)?.san ?? selected) + " and next" : "Confirm and next"}
-      </button>
-      <OutsideMove key={JSON.stringify([markPly, forMark, owner])}
-        dataset={dataset} label={markLabel} disabled={markDisabled} refresh={markRefresh} onMark={onMark}
-        start={{ route: { fen: route.fen, moves: route.moves.slice(0, markPly) }, color, movement: forMark, target: owner || null }} />
+    <div className="priority-gap-panel">
+      <div className="priority-gap-actions">
+        <div className="priority-gap-reply" role="status">
+          {atGap ? <>
+            {selected && <strong>{chosen ? "Selected reply: " : "Suggested reply: "}{san}</strong>}
+            {!chosen && <span>{reasons[recommendation.kind]}</span>}
+          </> : <span>Choose a reply at the gap position.</span>}
+        </div>
+        <div className="priority-gap-buttons">
+          {!atGap && <button type="button" className="primary" onClick={() => viewPly(route.moves.length)}>Return to gap</button>}
+          <button type="button" className={atGap ? "primary" : undefined} disabled={!owner || !selected || saveDisabled} onClick={() => onConfirm(route, selected)}>
+            {selected ? "Confirm " + san + " and next" : "Confirm and next"}
+          </button>
+          <OutsideMove key={JSON.stringify([markPly, forMark, owner])}
+            dataset={dataset} label={markLabel} disabled={markDisabled} refresh={markRefresh} onMark={onMark}
+            start={{ route: { fen: route.fen, moves: route.moves.slice(0, markPly) }, color, movement: forMark, target: owner || null }} />
+        </div>
+      </div>
       <WorkspaceTools game={game} analysis={analysis} practiceColor={color}
         dataset={dataset} book={book ? { id: book, color } : null} onMove={select}
         onSettings={onSettings} comparison={false} selectedMove={selected} gapMode />
