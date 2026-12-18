@@ -590,7 +590,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         if (replacementCase === "malformed-body") return Response.json({ code: "stale_opening_edit" }, { status: 409 });
         if (replacementCase === "malformed-status") return Response.json({ code: "stale_opening_edit", error: "Invalid proxy reply." }, { status: 502 });
         if (replacementCase === "accepted") {
-          return Response.json({ id: "changed-reply", repertoire: { id: "saved", color: "white" }, requeued: 0, revision: 4 });
+          return Response.json({ id: "changed-reply", repertoire: { id: "saved", color: "white" }, requeued: 0, revision: command.revision + 1 });
         }
         if (replacementCase === "wrong-scope-direct" || replacementCase === "wrong-color-direct") {
           const repertoire = replacementCase === "wrong-color-direct" ? { id: "saved", color: "black" } : { id: "foreign", color: "white" };
@@ -2121,9 +2121,65 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     });
     await click("Import PGN branches");
     assert.match(document.body.textContent, /2 branches will be saved/);
+    const deeperBranch = { fen: gameRoute.fen, moves: [...validBranchPgn.main.moves, "d7d6"] };
+    branchPgn = { main: deeperBranch, variations: [] };
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      const input = document.querySelector(".analysis-pgn textarea");
+      input.value = "1. e4 e5 2. Nf3 d6";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    assert.match(document.body.textContent, /2 branches will be saved/, "a deeper import retains the earlier sibling");
+    await click("1… e5");
+    browseHandoff = true;
+    await click("Similar positions");
+    await waitForHandoff(() => button("Nc3 · Distance 2"), "ordinary draft comparison");
+    await click("Nc3 · Distance 2");
+    await click("Edit similar reply");
+    await waitForHandoff(() => document.querySelector(".opening-nearby .analysis-pgn a"), "draft comparison editor");
+    await act(async () => document.querySelector(".opening-nearby .analysis-pgn a").click());
+    await act(async () => {
+      const input = document.querySelector(".opening-nearby .analysis-pgn textarea");
+      input.value = "3. Nc3 d6 (3. c3 d6)";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    holdContext = true;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    const nestedBeforeDraftReturn = nestedSavedLineReads;
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector(".opening-nearby textarea"), null);
+    assert.equal(nestedSavedLineReads, nestedBeforeDraftReturn, "nested draft editor waits for outer profile");
+    await act(async () => confirmContext());
+    holdContext = false;
+    await waitForHandoff(() => document.querySelector(".opening-nearby .analysis-pgn textarea"), "draft comparison editor reauthorization");
+    const restoredDraftPaste = document.querySelector(".opening-nearby .analysis-pgn textarea");
+    assert.equal(restoredDraftPaste.value || restoredDraftPaste.defaultValue, "3. Nc3 d6 (3. c3 d6)");
+    assert.equal(nestedSavedLineReads, nestedBeforeDraftReturn + 1);
+    branchPgn = { main: { fen: gameRoute.fen, moves: [...sicilianEntry, "b1c3", "d7d6"] },
+      variations: [{ fen: gameRoute.fen, moves: [...sicilianEntry, "c2c3", "d7d6"] }] };
+    await click("Import PGN branches");
+    await click("Add imported branches to repertoire");
+    assert.match(document.body.textContent, /Save or discard this line draft/);
+    assert.match(document.body.textContent, /2 branches will be saved/);
+    await click("Discard imported branches and return to line");
+    await click("Show all legal moves");
+    await click("c3");
+    await click("Use c3 in this edit");
+    replacementCase = "accepted";
+    const comparisonEditsBefore = replacementRequests.length;
+    await click("Preview reply replacement");
+    await click("Save and return to comparison");
+    assert.equal(replacementRequests.length, comparisonEditsBefore + 1);
+    assert.equal(replacementRequests.at(-1).line_id, "similar-sicilian");
+    assert.match(document.body.textContent, /2 branches will be saved/);
+    browseHandoff = false;
+    branchPgn = validBranchPgn;
     await submit("Add line");
-    assert.equal(deliveries.at(-1).start_at, 2);
-    assert.deepEqual(deliveries.at(-1).route, validBranchPgn.main);
+    assert.equal(deliveries.at(-1).start_at, 2, document.body.textContent);
+    assert.deepEqual(deliveries.at(-1).route, deeperBranch);
     assert.deepEqual(deliveries.at(-1).variations, validBranchPgn.variations);
     assert.match(deliveries.at(-1).request, /^[a-f0-9-]{36}$/);
     assert.equal(deliveries.at(-1).dataset, "A");

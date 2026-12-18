@@ -1,8 +1,9 @@
 import { useBoardDetails } from "./exercise_layout.jsx";
 import {
-  AnalyzeLine, EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection,
+  AnalyzeLine, EditOpening, renderComparisonEditor, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection,
   useLineEditStatus, usePendingLineEdit,
 } from "./edit_opening.jsx";
+import { mergeAnalysisBranches } from "./analysis_pgn.js";
 import { StockfishContinuation } from "./stockfish_continuation.jsx";
 import { useWorkspaceAnalysis, WorkspaceBoard, WorkspaceTools, useWorkspacePgnImport } from "./opening_workspace.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
@@ -384,16 +385,20 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const [draftCursor, setDraftCursor] = useState(null);
   const draftPly = Math.min(draftCursor ?? draft.moves.length, draft.moves.length);
   const shownDraft = { fen: draft.fen, moves: draft.moves.slice(0, draftPly) };
-  const game = drafting ? position(shownDraft) : null;
+  const draftGame = useMemo(() => position(shownDraft), [draft.fen, draft.moves, draftPly]);
+  const game = drafting ? draftGame : null;
   const draftHistory = drafting ? position(draft).history({ verbose: true }) : [];
-  const inactiveBoard = useMemo(() => new Chess(), []);
   const [showDraftAnalysis, setShowDraftAnalysis] = useState(false);
-  const canExtendDraft = draftPly >= draft.start_at && !busy && !holdDraft;
-  const optionalDraftEnabled = drafting && canUseDraftProfile && canExtendDraft;
+  const [draftComparing, setDraftComparing] = useState(false);
+  useLayoutEffect(() => {
+    if (!creating || draftPaused || selectedLine || !showDraftAnalysis) setDraftComparing(false);
+  }, [creating, draftPaused, selectedLine, showDraftAnalysis]);
+  const optionalDraftEnabled = drafting && canUseDraftProfile && draftPly >= draft.start_at && !busy && !holdDraft;
+  const canExtendDraft = draftPly >= draft.start_at && !busy && !holdDraft && !draftComparing;
   const draftToolAddress = useMemo(() => ({
-    enabled: optionalDraftEnabled,
+    enabled: optionalDraftEnabled && !draftComparing,
     key: JSON.stringify([dataset, continuationId, destination, color, draft.start_at, draft.fen, draft.moves.slice(0, draftPly)]),
-  }), [optionalDraftEnabled, dataset, continuationId, destination, color, draft, draftPly, showDraftAnalysis]);
+  }), [optionalDraftEnabled, draftComparing, dataset, continuationId, destination, color, draft, draftPly, showDraftAnalysis]);
   const currentDraftTool = useRef(draftToolAddress);
   useLayoutEffect(() => { currentDraftTool.current = draftToolAddress; }, [draftToolAddress]);
 
@@ -401,14 +406,16 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     if (!mounted.current || document.hidden || !draftToolAddress.enabled || currentDraftTool.current !== draftToolAddress) return;
     if ([moves, ...(variations ?? [])].some(branch => branch.length < draft.start_at ||
         draft.moves.slice(0, draft.start_at).some((move, index) => branch[index] !== move))) return;
-    editDraft({ ...draft, moves, ...(variations ? { variations } : {}) });
+    const [selected, ...alternatives] = mergeAnalysisBranches(
+      [draft.moves, ...(draft.variations ?? [])], [moves, ...(variations ?? [])]);
+    if (selected) editDraft({ ...draft, moves: selected, variations: alternatives });
   }
 
-  const draftAnalysis = useWorkspaceAnalysis({ game: game ?? inactiveBoard, route: shownDraft,
-    book: saveDestination, dataset, active: optionalDraftEnabled && showDraftAnalysis });
+  const draftAnalysis = useWorkspaceAnalysis({ game: draftGame, route: shownDraft,
+    book: saveDestination, dataset, active: optionalDraftEnabled && showDraftAnalysis && !draftComparing });
 
   const pgnImport = useWorkspacePgnImport({ route: shownDraft, color,
-    active: optionalDraftEnabled && showDraftAnalysis,
+    active: optionalDraftEnabled && showDraftAnalysis && !draftComparing,
     scope: [dataset, continuationId, destination === "new" ? "new" : saveDestination?.id,
       saveDestination?.color, color, draft.start_at, draftBranch?.line, creating, draftPaused, showDraftAnalysis, catalogChanged],
     onImport: useAnalyzedDraft, onChoose: useAnalyzedDraft });
@@ -641,7 +648,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
 
   async function save(event) {
     event.preventDefault();
-    if (busy || saveSuperseded || !destination || !canUseDraftProfile || (saveDestination && !canUseLibrary) ||
+    if (draftComparing || busy || saveSuperseded || !destination || !canUseDraftProfile || (saveDestination && !canUseLibrary) ||
       (browserDataset && replacementEntry)) return;
     const originActive = captureDraftPresentation();
     cancelSource();
@@ -889,7 +896,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     catch (failure) { message += " " + failure.message; }
     if (mounted.current) setDraftError(message);
   }
-  const checkingEdit = useLineEditStatus(editing || analysisPly !== null ? null : pendingEdit, {
+  const checkingEdit = useLineEditStatus(editing || draftComparing || analysisPly !== null ? null : pendingEdit, {
     onSaved: finishRecoveredEdit, onRejected: (problem, entry) => {
       if (replacementEntry?.command.request === entry.command.request) return showReplacementRejection(problem, entry);
       if (mounted.current) setLineEditError(problem.message);
@@ -1279,7 +1286,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       onClick={() => onContinueReply(confirmedReply)}>Continue from the saved reply</button>}
     {draftProfileChanged && <p role="alert">This draft belongs to another Tempo profile.</p>}
     <div className={hasBoard ? "split openings-layout" + (opening ? " opening-replay" : "") : undefined}>
-      <div className="openings-board" hidden={!hasBoard}>
+      <div className="openings-board" hidden={!hasBoard} inert={draftComparing || undefined}>
         {opening ? <>{!desktop && <>
           <button onClick={() => {
             focusSaved.current = true;
@@ -1320,18 +1327,30 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         {showGameDraft && <h2 className="opening-draft-heading" tabIndex={-1} ref={draftHeading}>{uncoveredReply ? `New line after ${uncoveredReply}` : "New line from game"}</h2>}
         <div className="openings-controls" hidden={!hasBoard}>
           <div ref={setControlsTarget} />
-          {drafting && draftControls}
+          {drafting && <div inert={draftComparing || undefined}>{draftControls}</div>}
           {drafting && draftPly < draft.start_at && <p role="status">Return to the starting position to continue editing this line.</p>}
           {(showGameDraft || drafting && replacementSaved) && Boolean(dataset) && optionalDraftEnabled && !showDraftAnalysis &&
             <StockfishContinuation key={draftToolAddress.key} board={game} onUseLine={moves => useAnalyzedDraft([...shownDraft.moves, ...moves])} />}
-          {drafting && canUseDraftProfile && !busy && !holdDraft && <>
-            <button type="button" aria-expanded={showDraftAnalysis} onClick={() => setShowDraftAnalysis(value => !value)}>{showDraftAnalysis ? "Hide analysis" : "Analyze position"}</button>
-            {showDraftAnalysis && optionalDraftEnabled && <><WorkspaceTools game={game} analysis={draftAnalysis} book={saveDestination}
-              dataset={dataset} practiceColor={color} onMove={appendMove} comparison={false} />
-              {pgnImport}
-              </>}
-          </>}
-          {drafting && draft.variations?.length > 0 && <section aria-label="Draft branches">
+          {drafting && canUseDraftProfile && !busy && !holdDraft && !draftComparing &&
+            <button type="button" aria-expanded={showDraftAnalysis} onClick={() => setShowDraftAnalysis(value => !value)}>{showDraftAnalysis ? "Hide analysis" : "Analyze position"}</button>}
+          {creating && !draftPaused && !selectedLine && showDraftAnalysis && <WorkspaceTools
+            game={draftGame} analysis={draftAnalysis} book={saveDestination} visible={optionalDraftEnabled}
+            dataset={dataset} practiceColor={color} onMove={appendMove}
+            comparison={Boolean(saveDestination && dataset && !catalogChanged)}
+            onEditing={setDraftComparing} onEdited={updated => {
+              refreshSavedRepertoire(updated.repertoire, updated.dataset ?? dataset);
+              setSavedRevision(value => value + 1);
+            }}
+            renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds,
+              onAuthor: onAuthor && (route => {
+                if (continuation || draft.moves.length || draft.variations?.length || name || startingText) {
+                  throw new Error("Save or discard this line draft before adding analysis branches from another position.");
+                }
+                onAuthor(route);
+              }),
+            })} />}
+          {pgnImport}
+          {drafting && draft.variations?.length > 0 && <section aria-label="Draft branches" inert={draftComparing || undefined}>
             <p>{draft.variations.length + 1} branches will be saved to the repertoire.</p>
             {draft.variations.map((moves, index) => <button key={index} type="button" disabled={busy || holdDraft || !canUseDraftProfile}
               onClick={() => editDraft({ ...draft, moves, variations: [draft.moves, ...draft.variations.filter((_, i) => i !== index)] })}>
@@ -1339,7 +1358,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             <button type="button" disabled={busy || holdDraft || !canUseDraftProfile} onClick={() =>
               editDraft({ ...draft, moves: draft.variations[0], variations: draft.variations.slice(1) })}>Remove displayed branch from draft</button>
           </section>}
-          {drafting && <form onSubmit={save}>
+          {drafting && <form onSubmit={save} inert={draftComparing || undefined}>
             <label>Repertoire<select required disabled={busy || holdDraft || !canUseDraftProfile}
               value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
               if (!canUseDraftProfile) return;
@@ -1393,7 +1412,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             {canShowDestination && !browserDataset && replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
 
             {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}
-            {!browserDataset && !holdDraft && <details><summary>Start from PGN or FEN</summary>
+            {!browserDataset && !holdDraft && !draftComparing && <details><summary>Start from PGN or FEN</summary>
               <textarea aria-label="Opening PGN or FEN" value={startingText} onChange={(e) => changeStartingText(e.target.value)} />
               <label>Upload opening PGN<input type="file" accept=".pgn,text/plain" onChange={readStartingFile} /></label>
               <button disabled={!startingText.trim()} onClick={() => chooseStart()}>Load position</button>
@@ -1402,7 +1421,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             {draftError && <p className="error" role="alert">{draftError}</p>}
           </>}
         </div>
-        {savedLines}
+        <div inert={draftComparing || undefined}>{savedLines}</div>
         {canUseLibrary && lineEditError && <p className="error" role="alert">{lineEditError}</p>}
       </div>
     </div>
