@@ -426,9 +426,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     const played = play(board, move);
     sounds.play(moveCue(played, board));
     if (draft.moves[draftPly] === move) { setDraftCursor(draftPly + 1); return; }
-    const variations = draftPly < draft.moves.length ? [...(draft.variations ?? []), draft.moves] : draft.variations;
-    setDraftCursor(null);
-    editDraft({ ...draft, moves: [...shownDraft.moves, move], ...(variations?.length ? { variations } : {}) });
+    const [selected, ...alternatives] = mergeAnalysisBranches(
+      [draft.moves, ...(draft.variations ?? [])], [[...shownDraft.moves, move]]);
+    editDraft({ ...draft, moves: selected, variations: alternatives });
+    setDraftCursor(draftPly + 1);
   }
 
   function cancelSource() {

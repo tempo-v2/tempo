@@ -2132,6 +2132,26 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Import PGN branches");
     assert.match(document.body.textContent, /2 branches will be saved/, "a deeper import retains the earlier sibling");
     await click("1… e5");
+    const draftBoard = () => document.querySelector(".openings-board [aria-label='Interactive chessboard']");
+    const showDraftPosition = async moves => {
+      const expected = new Chess(gameRoute.fen);
+      for (const move of moves) expected.move(move);
+      await waitForHandoff(() => document.querySelector(".openings-board .board-display").dataset.fen === expected.fen(), "manual draft board position");
+      await act(() => new Promise(resolve => setTimeout(resolve, 5)));
+    };
+    await showDraftPosition(validBranchPgn.main.moves.slice(0, 2));
+    await act(async () => playBoardMove(window, draftBoard(), "f1c4"));
+    await showDraftPosition(validBranchPgn.variations[0].moves);
+    assert.match(document.body.textContent, /2 branches will be saved/, "manually selecting an existing sibling cannot duplicate it");
+    await click("1… e5");
+    await showDraftPosition(validBranchPgn.main.moves.slice(0, 2));
+    await act(async () => playBoardMove(window, draftBoard(), "g1f3"));
+    await showDraftPosition(validBranchPgn.main.moves);
+    assert.match(document.body.textContent, /2 branches will be saved/, "a clicked prefix keeps the existing complete leaf");
+    await act(async () => playBoardMove(window, draftBoard(), "d7d6"));
+    await showDraftPosition(deeperBranch.moves);
+    assert.match(document.body.textContent, /2 branches will be saved/, "completing the selected leaf cannot retain its prefix as another variation");
+    await click("1… e5");
     browseHandoff = true;
     await click("Similar positions");
     await waitForHandoff(() => button("Nc3 · Distance 2"), "ordinary draft comparison");
