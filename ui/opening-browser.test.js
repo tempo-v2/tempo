@@ -1208,6 +1208,13 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Add a line");
     await playA3();
     assert.match(document.body.textContent, /1 continuation plies/);
+    await click("Analyze position");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "1. a3 e5 2. e4";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
     const exactRenameKey = "tempo-repertoire-rename:A";
     const exactRename = JSON.stringify({ id: "saved", color: "white", command: {
       dataset: "A", request: "f".repeat(32), revision: 1, name: "Pending private book name",
@@ -1226,6 +1233,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.doesNotMatch(document.body.textContent, /A repertoire|A saved line 0|Pending private book name/,
       "pending profile verification cannot present the old Library catalog");
     assert.equal(savedLineReads.length, readsBeforeRecheck, "unverified context cannot refresh a stale catalog address");
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "the draft paste is concealed while the profile is unverified");
     assert.match(document.body.textContent, /1 continuation plies/, "the locally entered draft move remains");
     await act(async () => confirmContext(Response.json({ error: "Library profile unavailable." }, { status: 502 })));
     assert.match(document.body.textContent, /Library profile unavailable/);
@@ -1236,6 +1244,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await act(async () => confirmContext());
     holdContext = false;
     assert.match(document.body.textContent, /A saved line 0/, "same-profile verification refreshes the authorized lines");
+    assert.equal(document.querySelector(".analysis-pgn textarea").value, "1. a3 e5 2. e4", "matching Library authorization restores the Lichess draft");
     assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null, basis: "" });
     assert.match(document.body.textContent, /Pending private book name/);
     assert.match(document.body.textContent, /1 continuation plies/, "the locally entered draft move remains");
@@ -1312,6 +1321,14 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await openLibrary();
     await click("Browse moves");
     assert.match(document.body.textContent, /A repertoire/);
+    await click("Add a line");
+    await click("Analyze position");
+    await click("Paste PGN");
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "1. e4";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
     holdContext = true;
     libraryHidden = true;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
@@ -1322,6 +1339,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     holdContext = false;
     assert.match(document.body.textContent, /Tempo profile changed/);
     assert.doesNotMatch(document.body.textContent, /[AB] repertoire|[AB] saved line 0/);
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "a different profile cannot restore a paste from the previous profile");
 
     dataset = "A";
     foreignSavedLinePage = true;

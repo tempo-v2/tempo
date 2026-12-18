@@ -4,7 +4,7 @@ import {
   useLineEditStatus, usePendingLineEdit,
 } from "./edit_opening.jsx";
 import { StockfishContinuation } from "./stockfish_continuation.jsx";
-import { useWorkspaceAnalysis, WorkspaceBoard, WorkspaceTools, WorkspacePgnImport } from "./opening_workspace.jsx";
+import { useWorkspaceAnalysis, WorkspaceBoard, WorkspaceTools, useWorkspacePgnImport } from "./opening_workspace.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Study } from "./study.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
@@ -375,6 +375,13 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const [showDraftAnalysis, setShowDraftAnalysis] = useState(false);
   const draftAnalysis = useWorkspaceAnalysis({ game: game ?? inactiveBoard, route: shownDraft,
     book: saveDestination, dataset, active: drafting && showDraftAnalysis && canUseDraftProfile && !busy && !holdDraft });
+
+  const pgnImport = useWorkspacePgnImport({ route: shownDraft, color,
+    active: drafting && showDraftAnalysis && canUseDraftProfile && !busy && !holdDraft,
+    scope: [dataset, continuationId, destination === "new" ? "new" : saveDestination?.id,
+      saveDestination?.color, color, draft.start_at, draftBranch?.line, creating, draftPaused, showDraftAnalysis, catalogChanged],
+    onImport: (moves, variations) => editDraft({ ...draft, moves, variations }),
+    onChoose: (moves, variations) => editDraft({ ...draft, moves, variations }) });
 
   function appendMove(move) {
     if (busy || holdDraft || draftPly < draft.start_at) return;
@@ -1199,10 +1206,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             <button type="button" aria-expanded={showDraftAnalysis} onClick={() => setShowDraftAnalysis(value => !value)}>{showDraftAnalysis ? "Hide analysis" : "Analyze position"}</button>
             {showDraftAnalysis && <><WorkspaceTools game={game} analysis={draftAnalysis} book={saveDestination}
               dataset={dataset} practiceColor={color} onMove={appendMove} comparison={false} />
-              <WorkspacePgnImport route={shownDraft} color={color}
-                scope={JSON.stringify([dataset, continuationId, destination === "new" ? "new" : saveDestination?.id, color, draft.start_at])}
-                onImport={(moves, variations) => editDraft({ ...draft, moves, variations })}
-                onChoose={(moves, variations) => editDraft({ ...draft, moves, variations })} />
+              {pgnImport}
               </>}
           </>}
           {drafting && draft.variations?.length > 0 && <section aria-label="Draft branches">

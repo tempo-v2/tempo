@@ -90,14 +90,21 @@ function pgnRouteIdentity(route) {
   return JSON.stringify([route.fen, route.moves]);
 }
 
-export function WorkspacePgnImport({ route, color, scope, onChoose, onImport }) {
+export function WorkspacePgnImport(props) {
+  return useWorkspacePgnImport(props);
+}
+
+// The authoring owner can retain this disposable draft while it rechecks
+// disclosure. Inactive imports expose no controls and admit no callbacks.
+export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport, active = true, initialOpen = false, onExternal }) {
+  const [shown, setShown] = useState(initialOpen);
   const [pgn, setPgn] = useState("");
   const [branches, setBranches] = useState([]);
   const [error, setError] = useState("");
   const request = useRef(null);
   const routeKey = pgnRouteIdentity(route);
   const scopeKey = JSON.stringify([color, scope]);
-  const current = useRef({ routeKey, scopeKey, route, onChoose, onImport });
+  const current = useRef({ routeKey, scopeKey, route, onChoose, onImport, active });
   const anchor = useRef(route);
   const expectedRoute = useRef(null);
 
@@ -108,7 +115,8 @@ export function WorkspacePgnImport({ route, color, scope, onChoose, onImport }) 
 
   useLayoutEffect(() => {
     const previous = current.current;
-    current.current = { routeKey, scopeKey, route, onChoose, onImport };
+    current.current = { routeKey, scopeKey, route, onChoose, onImport, active };
+    if (!active) cancel();
     if (previous.scopeKey === scopeKey && previous.routeKey === routeKey) return;
     cancel();
     // An accepted import or branch choice intentionally moves the board. Its
@@ -118,6 +126,7 @@ export function WorkspacePgnImport({ route, color, scope, onChoose, onImport }) 
     expectedRoute.current = null;
     if (previous.scopeKey === scopeKey && expected === routeKey) return;
     anchor.current = route;
+    if (previous.scopeKey !== scopeKey) setShown(false);
     setPgn("");
     setBranches([]);
     setError("");
@@ -135,21 +144,21 @@ export function WorkspacePgnImport({ route, color, scope, onChoose, onImport }) 
   }, []);
 
   function deliver(callback, branch, siblings, origin) {
-    if (!callback) return;
+    if (!callback || !current.current.active || document.hidden) return;
     const destination = pgnRouteIdentity({ fen: origin.fen, moves: branch });
     expectedRoute.current = destination === current.current.routeKey ? null : destination;
     callback(branch, siblings);
   }
 
   async function read() {
-    if (document.hidden) return;
+    if (document.hidden || !current.current.active) return;
     cancel();
     const controller = new AbortController();
     request.current = controller;
     const origin = anchor.current;
     const identity = current.current;
     const stillCurrent = () => request.current === controller && !controller.signal.aborted &&
-      !document.hidden && current.current.scopeKey === identity.scopeKey &&
+      !document.hidden && current.current.active && current.current.scopeKey === identity.scopeKey &&
       current.current.routeKey === identity.routeKey && anchor.current === origin;
     try {
       const parsed = await disposableAttempt("openings/pgn", { pgn, variations: true }, controller.signal, AUTHORING_ATTEMPT_MS);
@@ -166,6 +175,8 @@ export function WorkspacePgnImport({ route, color, scope, onChoose, onImport }) 
   }
 
   function open() {
+    if (!current.current.active || document.hidden) return;
+    setShown(true);
     cancel();
     expectedRoute.current = null;
     if (pgnRouteIdentity(anchor.current) !== routeKey) setPgn("");
@@ -174,9 +185,10 @@ export function WorkspacePgnImport({ route, color, scope, onChoose, onImport }) 
     setError("");
   }
 
-  return <><AnalysisPgn route={route} color={color} value={pgn} onChange={value => {
+  if (!active) return null;
+  return <><AnalysisPgn route={route} color={color} value={pgn} open={shown} onChange={value => {
     cancel(); setPgn(value); setBranches([]); setError("");
-  }} onOpen={open} />
+  }} onOpen={open} onExternal={onExternal} />
     {pgn.trim() && <button type="button" onClick={read}>Import PGN branches</button>}
     {error && <p role="alert">{error}</p>}
     {branches.map((branch, index) => <button type="button" key={index} onClick={() =>

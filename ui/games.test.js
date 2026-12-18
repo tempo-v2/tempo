@@ -69,6 +69,7 @@ test("mounted Games keeps archive browsing independent of Runner job status", as
       networkDeliveries += 1;
       const request = new URL(path, "http://tempo.test");
       switch (request.pathname) {
+        case "/api/context": return Response.json({ dataset: "profile" });
         case "/api/games/jobs":
           jobDeliveries += 1;
           return jobsReads < jobReplies.length
@@ -186,8 +187,13 @@ test("mounted Games requests a new replay threat independently of its automatic 
   const repertoire = { id: "white-repertoire", color: "white", example_line: "Open Game" };
   const threats = [];
   const stockfish = [];
+  const handoffs = [];
+  let activeDataset = "archive";
   t.mock.method(globalThis, "fetch", async (path, options) => {
     switch (new URL(path, "http://tempo.test").pathname) {
+      case "/api/context": return Response.json({ dataset: activeDataset });
+      case "/api/openings/pgn":
+        return Response.json({ main: { fen: "", moves: ["e2e4", "c7c5", "g1f3"] }, variations: [{ fen: "", moves: ["e2e4", "e7e5", "f1c4"] }] });
       case "/api/games": return Response.json([game], { headers: { "x-tempo-archive-basis": "replay" } });
       case "/api/games/jobs": return Response.json([]);
       case "/api/games/archive/reviewed-game": return Response.json(game);
@@ -215,7 +221,7 @@ test("mounted Games requests a new replay threat independently of its automatic 
       assert.ok(button(label), label);
       await act(async () => button(label).click());
     }
-    await act(async () => root.render(createElement(Games, { sounds: { cancel() {}, play() {} } })));
+    await act(async () => root.render(createElement(Games, { sounds: { cancel() {}, play() {} }, addOpening: route => handoffs.push(route) })));
     await click("Learner vs Opponent");
     await act(async () => pressBoardKey(window, document.querySelector(".board-display"), "x"));
     await advance(140);
@@ -244,6 +250,38 @@ test("mounted Games requests a new replay threat independently of its automatic 
     await advance(140);
     assert.equal(stockfish.length, 3, "only the current position receives the next analysis request");
     assert.equal(stockfish[2].body.fen, new Chess().move("e4").after);
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      document.hidden = true;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null);
+    await act(async () => {
+      document.hidden = false;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.ok(document.querySelector(".analysis-pgn textarea"), "same-profile analysis restores its paste field");
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "1. e4 c5 (1... e5 2. Bc4) 2. Nf3";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    await click("Add analysis line to repertoire");
+    assert.equal(handoffs[0].start_at, 1, "the rewound PGN anchor owns the handoff");
+    assert.deepEqual(handoffs[0].variations, [["e2e4", "e7e5", "f1c4"]]);
+    await act(async () => {
+      document.hidden = true;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    activeDataset = "different";
+    await act(async () => {
+      document.hidden = false;
+      document.dispatchEvent(new window.Event("visibilitychange"));
+    });
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null);
+    assert.equal(button("Add analysis line to repertoire"), undefined);
+    assert.match(document.body.textContent, /Tempo profile changed/);
   } finally {
     await act(async () => { root.unmount(); });
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;

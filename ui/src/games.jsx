@@ -52,6 +52,34 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const [workspace, setWorkspace] = useState(null);
   const [game, setGame] = useState(null);
   const viewingAnalysis = Boolean(workspace && workspace.game === game);
+  const [analysisContext, setAnalysisContext] = useState(null);
+  const [analysisRetry, setAnalysisRetry] = useState(0);
+  useLayoutEffect(() => {
+    if (!viewingAnalysis) return;
+    const hide = () => { if (document.hidden) setAnalysisContext(null); };
+    document.addEventListener("visibilitychange", hide);
+    return () => document.removeEventListener("visibilitychange", hide);
+  }, [viewingAnalysis]);
+  useEffect(() => {
+    if (!viewingAnalysis) return;
+    return visibleRead(async signal => {
+      try {
+        const next = await readViewWithRetry("context", signal);
+        if (signal.aborted || document.hidden) return;
+        if (!next?.dataset) throw new Error("Could not identify the game analysis profile.");
+        if (next.dataset !== workspace.game.dataset) {
+          setWorkspace(null);
+          clearReplay();
+          setContext(null);
+          setError("The Tempo profile changed. Open the game again.");
+          return;
+        }
+        setAnalysisContext({ workspace, dataset: next.dataset });
+      } catch (error) {
+        if (!signal.aborted && !document.hidden) setAnalysisContext({ workspace, error: error.message });
+      }
+    }, 5000, { refreshOnReturn: true });
+  }, [workspace, viewingAnalysis, analysisRetry]);
   const [noteAddress, setNoteAddress] = useState(null);
   const { desktop, ref: details } = useBoardDetails(game?.id);
   const [controlsTarget, setControlsTarget] = useState(null);
@@ -394,14 +422,28 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   function openAnalysis(at, route) {
     cancelReplay.current?.();
     importBeforeAnalysis.current = importDetails.current?.open ?? null;
+    setAnalysisContext(null);
     setWorkspace({ game, ply: at, line: {
       dataset: game.dataset, id: game.id, color: game.learner_color, route,
       repertoire_id: repertoire?.id,
     } });
   }
-  if (viewingAnalysis && visibleGame) return <AnalyzeLine
-    line={workspace.line} startPly={workspace.ply} sounds={sounds} backLabel="Back to game"
-    onBack={() => setWorkspace(null)} onAuthor={route => addOpening({ ...route, start_at: workspace.ply, source: "game", dataset: game.dataset, color: game.learner_color, destination: repertoire })} />;
+  if (viewingAnalysis && visibleGame) {
+    const authorized = !document.hidden && analysisContext?.workspace === workspace &&
+      analysisContext.dataset === game.dataset;
+    return <><AnalyzeLine authorized={authorized}
+      line={workspace.line} startPly={workspace.ply} sounds={sounds} backLabel="Back to game"
+      onBack={() => setWorkspace(null)} onAuthor={route => {
+        if (!authorized || document.hidden) return;
+        addOpening({ ...route, source: "game", dataset: game.dataset, color: game.learner_color, destination: repertoire });
+      }} />
+      {!authorized && <section aria-label="Game analysis">
+        <p role={analysisContext?.error ? "alert" : "status"}>{analysisContext?.error ?? "Checking the game analysis profile…"}</p>
+        {analysisContext?.error && <button onClick={() => { setAnalysisContext(null); setAnalysisRetry(value => value + 1); }}>Retry profile check</button>}
+        <button onClick={() => { clearReplay(); setWorkspace(null); }}>Back to games</button>
+      </section>}
+    </>;
+  }
   return <section aria-label="Games">
     <div className="page-heading">
       <h1>Games</h1>

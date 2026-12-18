@@ -141,6 +141,32 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   }
 
   try {
+    const source = { fen: secondFen, moves: ["b4c3"], variations: [["d7d5"]],
+      dataset, repertoire: book, color: "black" };
+    const handlers = { sounds: { cancel() {}, play() {} }, onCancel() {},
+      onAuthor: route => authoringHandoffs.push(route), analysisDraft: source };
+    await act(async () => root.render(module.exports.renderComparisonEditor({ dataset, ...similar }, handlers)));
+    await settle();
+    assert.ok(button("Add imported branches to repertoire") && !button("Add imported branches to repertoire").disabled, document.body.textContent);
+    await click("Add imported branches to repertoire");
+    assert.deepEqual(authoringHandoffs.at(-1), {
+      fen: right.route.fen, moves: [...right.route.moves.slice(0, 15), "b4c3"],
+      variations: [[...right.route.moves.slice(0, 15), "d7d5"]], start_at: 15, dataset, color: "black",
+      destination: { id: book, color: "black", example_line: right.name },
+    });
+    await act(async () => root.render(null));
+    await act(async () => root.render(module.exports.renderComparisonEditor({ dataset, ...similar }, {
+      ...handlers, analysisDraft: { ...source, dataset: "other-profile" },
+    })));
+    await settle();
+    assert.equal(button("Add imported branches to repertoire"), undefined);
+    assert.match(document.body.textContent, /comparison position no longer matches/);
+    assert.equal(saved.length, 0, "seeding an addressed editor never mutates the repertoire");
+    await act(async () => root.render(null));
+    calls.length = 0;
+    authoringHandoffs.length = 0;
+
+
     await act(async () => root.render(createElement(StudyOpeningEditor, {
       target: { dataset, ...current }, sounds: { cancel() {}, play() {} },
       onCancel: () => {}, onPendingSave: () => {}, onAuthor: route => authoringHandoffs.push(route),
@@ -179,12 +205,24 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await act(async () => key(history, "x"));
     await settle();
 
-    await click("Paste PGN");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await setHidden(true);
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null);
+    const reauthorization = holdOpening(current.card);
+    await setHidden(false);
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "the paste field needs current disclosure");
+    await act(async () => reauthorization(Response.json(left)));
+    await settle();
+    assert.ok(document.querySelector(".analysis-pgn textarea"), "the Lichess paste box returns after matching reauthorization");
     await act(async () => {
       const textarea = document.querySelector(".analysis-pgn textarea");
       textarea.value = "8... Bxc3 (8... d5)";
       textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
     });
+    await setHidden(true);
+    await setHidden(false);
+    await settle();
+    assert.equal(document.querySelector(".analysis-pgn textarea").value, "8... Bxc3 (8... d5)");
     await click("Import PGN branches");
     await click("View imported branch 2");
     assert.match(document.body.textContent, /2 imported branches/);
@@ -365,6 +403,8 @@ test("Workspace PGN preview fences old positions, destination changes and reopen
     assert.equal(deliveries[1].signal.aborted, true);
     await settle(1);
     assert.equal(imports.length, 0);
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "a changed destination never inherits the old paste");
+    await click("Paste PGN");
 
     await paste(); await click("Import PGN branches");
     await click("Analyze on Lichess");
