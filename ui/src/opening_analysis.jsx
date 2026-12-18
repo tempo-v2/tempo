@@ -184,7 +184,45 @@ function nearbyRecommendation(stock, matches, next, side) {
 
 export function OpeningAnalysis({ data, book, side, practiceColor, next, dataset, onMove, onSettings, game, selectedMove, gapMode = false, onHighlight, highlightedMove }) {
   const [showAll, setShowAll] = useState(false);
-  const pointerIntent = useRef(null);
+  const candidateList = useRef(null);
+  const pointerIntents = useRef(new Map());
+  const releasedIntents = useRef(new Map());
+  useEffect(() => {
+    // Release/cancel can occur outside a row. Keep active contacts and
+    // at most one released primary contact per pointer type until its click
+    // or the next press of that type.
+    function pressed(event) {
+      if (!candidateList.current?.contains(event.target)) pointerIntents.current.delete(event.pointerId);
+      if (event.isPrimary !== false) releasedIntents.current.delete(event.pointerType);
+    }
+    function released(event) {
+      const intent = pointerIntents.current.get(event.pointerId);
+      pointerIntents.current.delete(event.pointerId);
+      if (!intent) return;
+      releasedIntents.current.delete(intent.pointerType);
+      if (candidateList.current?.contains(event.target)) releasedIntents.current.set(intent.pointerType, intent);
+    }
+    function cancelled(event) {
+      pointerIntents.current.delete(event.pointerId);
+      const intent = releasedIntents.current.get(event.pointerType);
+      if (intent?.pointerId === event.pointerId) releasedIntents.current.delete(event.pointerType);
+    }
+    function clear() {
+      pointerIntents.current.clear();
+      releasedIntents.current.clear();
+    }
+    window.addEventListener("blur", clear);
+    document.addEventListener("pointerdown", pressed, true);
+    document.addEventListener("pointerup", released, true);
+    document.addEventListener("pointercancel", cancelled, true);
+    return () => {
+      document.removeEventListener("pointerdown", pressed, true);
+      document.removeEventListener("pointerup", released, true);
+      document.removeEventListener("pointercancel", cancelled, true);
+      window.removeEventListener("blur", clear);
+      clear();
+    };
+  }, []);
   const activeHighlight = useRef({ hover: null, focus: null });
   const fen = game?.fen();
   useEffect(() => () => {
@@ -254,7 +292,7 @@ export function OpeningAnalysis({ data, book, side, practiceColor, next, dataset
       <span className="analysis-result-accessible">
         Sorted by {primarySort === "stockfish" ? "Stockfish ranking for the side to move" : "Maia probability, highest first"}.
       </span>
-      <div className="analysis-moves" role="list" aria-label="Move candidates">
+      <div ref={candidateList} className="analysis-moves" role="list" aria-label="Move candidates">
         {rows.map(uci => {
           const evaluation = evaluations.get(uci)?.score;
           const loss = scoreLoss(evaluation, stock.value.moves?.[0]?.score, side);
@@ -262,14 +300,28 @@ export function OpeningAnalysis({ data, book, side, practiceColor, next, dataset
           return <div className="analysis-move" role="listitem" key={uci}>
             <button type="button" className="analysis-move-row" data-san={san}
               aria-pressed={gapMode ? selectedMove === uci : undefined}
-              onPointerDown={() => { pointerIntent.current = { fen, uci }; }}
-              onPointerCancel={() => { pointerIntent.current = null; }}
+              onPointerDown={event => {
+                if (event.isPrimary !== false) {
+                  pointerIntents.current.set(event.pointerId, {
+                    fen, uci, pointerId: event.pointerId, pointerType: event.pointerType,
+                  });
+                } else {
+                  pointerIntents.current.delete(event.pointerId);
+                }
+              }}
               onClick={event => {
-                const intent = pointerIntent.current;
-                pointerIntent.current = null;
                 // A streaming update may move a different row under the pointer.
                 // Keyboard and assistive-technology activation do not require a pointer.
-                if (event.detail > 0 && intent && (intent.fen !== fen || intent.uci !== uci)) return;
+                if (event.detail > 0) {
+                  const pointerId = event.nativeEvent.pointerId;
+                  const releases = [...releasedIntents.current.values()];
+                  const intent = pointerId === undefined ? releases.at(-1)
+                    : releases.find(contact => contact.pointerId === pointerId);
+                  if (intent) {
+                    releasedIntents.current.delete(intent.pointerType);
+                    if (intent.fen !== fen || intent.uci !== uci) return;
+                  }
+                }
                 if (!gapMode) {
                   activeHighlight.current = { hover: null, focus: null };
                   onHighlight?.(null);

@@ -548,20 +548,87 @@ test("mounted move analysis publishes incremental depth, sorts by practice turn,
     assert.deepEqual(rows(), ["e4", "d4"]);
     assert.match(document.body.textContent, /depth 8\/20.*Analyzing/);
     const candidate = san => document.querySelector(`[data-san="${san}"]`);
-    const pointer = (type, san) => candidate(san).dispatchEvent(new window.Event(type, { bubbles: true }));
-    const click = san => {
+    const pointer = (type, san, pointerId = 1, isPrimary = true, pointerType = pointerId === 4 ? "pen" : pointerId === 3 ? "mouse" : "touch") => {
+      const event = new window.Event(type, { bubbles: true });
+      Object.defineProperties(event, {
+        pointerId: { value: pointerId },
+        isPrimary: { value: isPrimary },
+        pointerType: { value: pointerType },
+      });
+      candidate(san).dispatchEvent(event);
+    };
+    const click = (san, pointerId) => {
       const event = new window.Event("click", { bubbles: true });
       Object.defineProperty(event, "detail", { value: 1 });
+      if (pointerId !== undefined) Object.defineProperty(event, "pointerId", { value: pointerId });
       candidate(san).dispatchEvent(event);
     };
     await act(async () => pointer("pointerdown", "e4"));
     await act(async () => send(10, [["d2d4", 60], ["e2e4", 20]]));
     assert.deepEqual(rows(), ["d4", "e4"]);
     assert.equal(candidate("e4").getAttribute("aria-pressed"), "true");
-    await act(async () => click("d4"));
+    await act(async () => { pointer("pointerup", "d4"); click("d4"); });
     assert.deepEqual(chosenMoves, [], "moving a different candidate under the pointer cannot change selection");
-    await act(async () => { pointer("pointerdown", "d4"); click("d4"); });
+    await act(async () => { pointer("pointerdown", "d4"); pointer("pointerup", "d4"); click("d4"); });
     assert.deepEqual(chosenMoves, ["d2d4"]);
+    await act(async () => {
+      pointer("pointerdown", "e4");
+      pointer("pointerdown", "d4", 2, false);
+      pointer("pointerup", "e4");
+      click("e4");
+    });
+    assert.deepEqual(chosenMoves, ["d2d4", "e2e4"], "a second touch cannot replace primary selection");
+    await act(async () => {
+      pointer("pointerdown", "e4");
+      pointer("pointerdown", "d4", 2, false);
+      pointer("pointercancel", "d4", 2, false);
+      pointer("pointerup", "d4");
+      click("d4");
+    });
+    assert.deepEqual(chosenMoves, ["d2d4", "e2e4"], "cancelling another touch cannot bypass the primary guard");
+    await act(async () => {
+      pointer("pointerdown", "e4");
+      pointer("pointercancel", "e4");
+      pointer("pointerdown", "d4");
+      pointer("pointerup", "d4");
+      click("d4");
+    });
+    assert.deepEqual(chosenMoves, ["d2d4", "e2e4", "d2d4"], "primary cancellation allows the next selection");
+    await act(async () => {
+      pointer("pointerdown", "e4", 3);
+      pointer("pointerdown", "d4", 4);
+      pointer("pointerup", "e4", 3);
+      pointer("pointerup", "d4", 4);
+      click("e4", 3);
+      click("d4", 4);
+    });
+    assert.deepEqual(chosenMoves, ["d2d4", "e2e4", "d2d4", "e2e4", "d2d4"],
+      "each primary mouse or pen contact keeps its own selection");
+    await act(async () => {
+      pointer("pointerdown", "e4", 3);
+      pointer("pointerdown", "d4", 4);
+      pointer("pointercancel", "d4", 4);
+      pointer("pointerup", "d4", 3);
+      click("d4", 3);
+    });
+    assert.equal(chosenMoves.length, 5, "cancelling the pen cannot bypass the mouse guard");
+    await act(async () => {
+      pointer("pointerdown", "e4", 3);
+      pointer("pointerdown", "d4", 4);
+      pointer("pointerup", "d4", 3);
+      pointer("pointerup", "d4", 4);
+      click("d4", 3);
+      pointer("pointercancel", "d4", 4);
+    });
+    assert.equal(chosenMoves.length, 5, "another release cannot bypass an earlier mouse guard");
+    await act(async () => {
+      pointer("pointerdown", "e4", 3);
+      pointer("pointerup", "d4", 3);
+      candidate("e4").click();
+      click("d4", 3);
+    });
+    assert.deepEqual(chosenMoves, ["d2d4", "e2e4", "d2d4", "e2e4", "d2d4", "e2e4"],
+      "keyboard activation succeeds without consuming the pending pointer guard");
     await act(async () => pointer("focusin", "e4"));
     assert.equal(highlights.at(-1), "e2e4");
     await act(async () => pointer("pointerover", "d4"));
