@@ -683,7 +683,7 @@ export function StudyOpeningEditor({ target, onPendingSave, ...props }) {
 }
 
 
-export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdited, authored = false, onAuthor, authorized = true }) {
+export function AnalyzeLine({ line, playedRoute, startPly, sounds, backLabel, onBack, onEdited, authored = false, onAuthor, onAuthorComparison = onAuthor, authorized = true }) {
   const [moves, setMoves] = useState(line.route.moves);
   const [variations, setVariations] = useState([]);
   const [authorStart, setAuthorStart] = useState(null);
@@ -737,11 +737,12 @@ export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdite
         {authorError && <p role="alert">{authorError}</p>}
       </div>} tools={<WorkspaceTools visible={authorized} game={game} analysis={analysis} book={book} practiceColor={line.color} dataset={line.dataset}
         next={next} onMove={explore}
-        playedMove={!authored && route.moves.every((move, index) => move === line.route.moves[index]) ? line.route.moves[ply] : undefined}
+        playedMove={playedRoute && playedRoute.fen === route.fen && route.moves.every((move, index) => move === playedRoute.moves[index])
+          ? playedRoute.moves[ply] : undefined}
         onEditing={setEditing} onEdited={updated => {
           if (authored && updated.repertoire?.id === line.repertoire_id) setStale(true);
           onEdited?.(updated);
         }}
-        renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor })} />} />
+        renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: onAuthorComparison })} />} />
   </section>;
 }

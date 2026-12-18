@@ -269,6 +269,8 @@ test("mounted Games requests a new replay threat independently of its automatic 
     await click("Import PGN branches");
     await click("Add analysis line to repertoire");
     assert.equal(handoffs[0].start_at, 1, "the rewound PGN anchor owns the handoff");
+    assert.deepEqual(handoffs[0].destination, repertoire, "ordinary game authoring keeps its selected repertoire");
+    assert.equal(handoffs[0].color, game.learner_color);
     assert.deepEqual(handoffs[0].variations, [["e2e4", "e7e5", "f1c4"]]);
     await act(async () => {
       document.hidden = true;
@@ -653,6 +655,148 @@ test("mounted Games keeps a retained empty missed-tactics page scoped to the lis
     assert.doesNotMatch(page.textContent, /No confirmed misses/);
   } finally {
     await act(async () => root.unmount());
+    delete globalThis.document;
+    delete globalThis.window;
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  }
+});
+
+test("mounted Games labels only the immutable played move when analyzing a missed-tactic variation", async t => {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
+  window.matchMedia = () => ({ matches: true });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  globalThis.requestAnimationFrame = callback => setTimeout(callback, 0);
+  globalThis.cancelAnimationFrame = clearTimeout;
+  const root = createRoot(document.querySelector("main"));
+  const game = { id: "pin-game", white: "Learner", black: "Opponent", learner_color: "white", dataset: "profile",
+    route: { fen: "4k3/8/8/4n3/8/8/8/R6K w - - 0 1", moves: ["a1a2", "e8f7"] } };
+  const finding = { ...game, ply: 0, played: "a1a2", movement: "a1e1", motif: "Pin", continuation: ["a1e1", "e8f7", "e1e5"] };
+  t.mock.method(globalThis, "fetch", async path => {
+    switch (new URL(path, "http://tempo.test").pathname) {
+      case "/api/context": return Response.json({ dataset: game.dataset });
+      case "/api/games": return Response.json([], { headers: { "x-tempo-archive-basis": "fixture" } });
+      case "/api/games/jobs": return Response.json([]);
+      case "/api/games/tactic-scan-status": return Response.json({ dataset: game.dataset, recovery: "done", scan: "scanned" });
+      case "/api/games/missed-tactics": return Response.json({ dataset: game.dataset, rows: [finding], more: false });
+      case "/api/games/archive/pin-game": return Response.json(game);
+      default: return Response.json({ status: "unavailable" });
+    }
+  });
+  const button = label => [...document.querySelectorAll("button")].find(element => (element.getAttribute("aria-label") ?? element.textContent).includes(label));
+  const click = async label => {
+    assert.ok(button(label), "Missing button " + label + ": " + document.body.textContent);
+    await act(async () => button(label).click());
+  };
+  const annotations = () => [...document.querySelectorAll(".analysis-move-row")].filter(row => row.querySelector("small")?.textContent === "Played").map(row => row.dataset.san);
+  try {
+    const Games = await gamesComponent();
+    await act(async () => root.render(createElement(Games, { sounds: { cancel() {}, play() {} } })));
+    await click("Missed tactics");
+    await click("Pin · Learner vs Opponent");
+    await click("Show tactic · Re1");
+    await click("Analyze position");
+    assert.ok(document.querySelector('[aria-label="Move analysis"]'));
+    assert.deepEqual(annotations(), [], "The hypothetical reply Kf7 was never played after Re1");
+    await click("First position");
+    assert.deepEqual(annotations(), ["Ra2"], "The original game move remains annotated at the shared prefix");
+    await click("Next move");
+    assert.deepEqual(annotations(), [], "Stepping back into the detector branch must not annotate its continuation");
+    await click("Back to game");
+    await click("Played continuation · Ra2");
+    await click("Analyze position");
+    assert.deepEqual(annotations(), ["Kf7"], "The same reply is annotated on the original game history");
+  } finally {
+    await act(async () => root.unmount());
+    delete globalThis.document;
+    delete globalThis.window;
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  }
+});
+
+test("mounted Games preserves the addressed comparison repertoire when authoring imported branches", async t => {
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
+  window.matchMedia = () => ({ matches: true });
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  globalThis.requestAnimationFrame = callback => setTimeout(callback, 0);
+  globalThis.cancelAnimationFrame = clearTimeout;
+  const storage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: () => null, setItem() {}, removeItem() {} } });
+  const root = createRoot(document.querySelector("main"));
+  const game = { id: "reviewed-game", white: "Learner", black: "Opponent", learner_color: "white", dataset: "profile",
+    route: { fen: "", moves: ["e2e4", "e7e5", "g1f3"] } };
+  const first = { id: "original-book", color: "white", example_line: "Open Game" };
+  const second = { id: "comparison-book", color: "white", example_line: "Sicilian" };
+  const current = { card: "a".repeat(64), version: "opening:1:origin" };
+  const similar = { card: "b".repeat(64), version: "opening:1:similar" };
+  const other = new Chess(); other.move("e4"); other.move("c5");
+  const otherFen = other.fen();
+  const line = { kind: "editable", dataset: game.dataset, id: "comparison-line", name: "Sicilian line", ply: 2, start_at: 0,
+    repertoire_id: second.id, color: "white", revision: 3, route: { fen: new Chess().fen(), moves: ["e2e4", "c7c5", "g1f3", "d7d6"] } };
+  const handoffs = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    const address = new URL(path, "http://tempo.test");
+    const body = request?.body && JSON.parse(request.body);
+    switch (address.pathname) {
+      case "/api/context": return Response.json({ dataset: game.dataset });
+      case "/api/games": return Response.json([game], { headers: { "x-tempo-archive-basis": "fixture" } });
+      case "/api/games/jobs": return Response.json([]);
+      case "/api/games/archive/reviewed-game": return Response.json(game);
+      case "/api/games/archive/reviewed-game/repertoires": return Response.json({ game: game.id, learner_color: "white", choices: [first], more: false });
+      case "/api/games/archive/reviewed-game/opening-review/original-book": return Response.json({ game: game.id, repertoire: first.id,
+        basis: "a".repeat(64), outcome: "departure", color: "white", ply: 2, move_number: 2, played: "Nf3", prepared: ["Bc4"] });
+      case "/api/openings/repertoires": return Response.json([first, second]);
+      case "/api/openings/similar-moves": return Response.json({ status: "ranked", moves: [], nearby: body?.nearby && body.repertoire_id === second.id ? [{
+        target: similar, first_move: "g1f3", san: "Nf3", distance: 3, example: { fen: otherFen, position_id: "similar-position" },
+      }] : [] });
+      case "/api/openings/consistency/reply":
+        assert.equal(body.repertoire, first.id);
+        return Response.json({ kind: "saved", first_move: "f1c4", target: current });
+      case "/api/openings/pgn": return Response.json({ main: { fen: otherFen, moves: ["g1f3", "b8c6"] }, variations: [{ fen: otherFen, moves: ["g1f3", "e7e6"] }] });
+      case "/api/openings/edit":
+        assert.equal(address.searchParams.get("dataset"), game.dataset);
+        assert.equal(address.searchParams.get("card"), similar.card);
+        return Response.json(line);
+      default: return Response.json({ status: "unavailable" });
+    }
+  });
+  const until = async (check, label) => {
+    for (let tries = 0; tries < 150; tries++) {
+      const result = check();
+      if (result) return result;
+      await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+    }
+    assert.fail(`Missing ${label}: ${document.body.textContent}`);
+  };
+  const button = (label, parent = document) => [...parent.querySelectorAll("button")].find(element => element.textContent.trim() === label);
+  const click = async (label, parent = document) => {
+    const target = await until(() => button(label, parent), label);
+    await act(async () => target.click());
+  };
+  try {
+    const Games = await gamesComponent();
+    await act(async () => root.render(createElement(Games, { sounds: { cancel() {}, play() {} }, addOpening: route => handoffs.push(route) })));
+    await click("Learner vs Opponent");
+    await click("Analyze your move with Stockfish");
+    await click("Similar positions");
+    const option = await until(() => document.querySelector('option[value="comparison-book/white"]'), "comparison repertoire choice");
+    await act(async () => { option.selected = true; option.closest("select").dispatchEvent(new window.Event("change", { bubbles: true })); });
+    await click("Nf3 · Distance 3");
+    const article = await until(() => document.querySelectorAll('section[aria-label="Compare positions"] article')[1], "similar saved position");
+    await click("Analyze position", article);
+    await click("Paste PGN", article);
+    await act(async () => { const field = article.querySelector("textarea"); field.value = "2. Nf3 Nc6 (2... e6)";
+      field.dispatchEvent(new window.Event("input", { bubbles: true })); });
+    await click("Import PGN branches", article);
+    await click("Edit reply with draft branches", article);
+    await click("Add imported branches to repertoire");
+    assert.deepEqual(handoffs, [{ fen: line.route.fen, moves: ["e2e4", "c7c5", "g1f3", "b8c6"],
+      variations: [["e2e4", "c7c5", "g1f3", "e7e6"]], start_at: 2, dataset: game.dataset, color: "white",
+      destination: { id: second.id, color: "white", example_line: line.name }, source: "game" }]);
+  } finally {
+    await act(async () => root.unmount());
+    if (storage) Object.defineProperty(globalThis, "localStorage", storage); else delete globalThis.localStorage;
     delete globalThis.document;
     delete globalThis.window;
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;

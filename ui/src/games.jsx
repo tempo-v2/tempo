@@ -432,10 +432,13 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     const authorized = !document.hidden && analysisContext?.workspace === workspace &&
       analysisContext.dataset === game.dataset;
     return <><AnalyzeLine authorized={authorized}
-      line={workspace.line} startPly={workspace.ply} sounds={sounds} backLabel="Back to game"
+      line={workspace.line} playedRoute={workspace.game.route} startPly={workspace.ply} sounds={sounds} backLabel="Back to game"
       onBack={() => setWorkspace(null)} onAuthor={route => {
         if (!authorized || document.hidden) return;
         addOpening({ ...route, source: "game", dataset: game.dataset, color: game.learner_color, destination: repertoire });
+      }} onAuthorComparison={route => {
+        if (!authorized || document.hidden || route.dataset !== game.dataset) return;
+        addOpening({ ...route, source: "game" });
       }} />
       {!authorized && <section aria-label="Game analysis">
         <p role={analysisContext?.error ? "alert" : "status"}>{analysisContext?.error ?? "Checking the game analysis profile…"}</p>
