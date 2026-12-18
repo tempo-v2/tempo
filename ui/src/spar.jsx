@@ -102,9 +102,13 @@ export function Spar() {
     return () => document.removeEventListener("visibilitychange", hide);
   }, [game?.id, game?.revision, canMove]);
 
-  function adopt(next, allowNew = false) {
+  function adopt(next, allowNew = false, recovered = false) {
     if (!mounted.current) return;
-    if (!allowNew && view.current.game !== next.id) return;
+    if (!allowNew && (view.current.game !== next.id || view.current.revision > next.revision)) return;
+    if (recovered) {
+      resumed.current = !next.result && position(next.route).turn() === next.line.color[0]
+        ? {id:next.id,revision:next.revision} : null;
+    }
     setGame(prior => allowNew || (prior?.id === next.id && prior.revision <= next.revision) ? next : prior);
     if (allowNew) { setPly(null); setRecoveryGame(null); }
   }
@@ -131,7 +135,7 @@ export function Spar() {
         if (!mounted.current) return;
         setPending(null);
         if (command.game) {
-          try { adopt(await latest(command.game), true); }
+          try { adopt(await latest(command.game), true, true); }
           catch { closeForRecovery(command.game, "Command rejected. Refresh the saved game to continue."); return; }
         } else { setSelected(""); void refresh(); }
         setError(result.error);
@@ -149,7 +153,7 @@ export function Spar() {
         // Exact retries may return an earlier revision. Reconcile separately
         // from the already confirmed command before offering another move.
         if (retry) {
-          try { adopt(await latest(result.id),true); }
+          try { adopt(await latest(result.id),true,true); }
           catch { closeForRecovery(result.id, "Command accepted. Refresh the saved game to continue."); }
         } else adopt(result,true);
       }
@@ -189,7 +193,7 @@ export function Spar() {
         setError(e.message);
         // A delivery timeout may follow an accepted move. Fetch the current
         // revision before any retry can be admitted.
-        try { adopt(await latest(id, abort.signal)); }
+        try { adopt(await latest(id, abort.signal),false,true); }
         catch {
           if (!abort.signal.aborted && view.current.game === id && view.current.revision === revision) {
             closeForRecovery(id, "Maia outcome unknown. Refresh the saved game to continue.");
@@ -225,10 +229,8 @@ export function Spar() {
       setError("");
       const next = await latest(id, abort.signal);
       if (abort.signal.aborted) return;
-      resumed.current = !next.result && position(next.route).turn() === next.line.color[0]
-        ? {id:next.id,revision:next.revision} : null;
       attemptedOpponent.current = null;
-      adopt(next, true);
+      adopt(next, true, true);
     } catch (e) {
       if (!abort.signal.aborted) setError(e.message);
     }
