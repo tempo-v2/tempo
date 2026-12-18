@@ -283,6 +283,8 @@ case "${1:-develop}" in
     check_boundary preview_tests::explorer_setup_requires_the_registered_database_file
     check_boundary opening_reply_job::tests::fresh_replacements_require_preview_and_retained_predecessor_requests_resume
     check_boundary repertoire_consistency::tests::nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books
+    check_boundary repertoire_consistency::tests::scan_reads_only_authored_scope_and_versions
+    check_boundary repertoire_consistency::tests::scan_and_addressed_pair_routes_withhold_blind_study_answer
     check_boundary repertoire_consistency::tests::save_and_replay_survive_busy_optional_projections
     check_boundary preview_tests::similar_moves_checks_dataset_before_reading_the_repertoire
     check_boundary db::interactive::opening_authoring::tests::browser_save_receipt_does_not_restore_a_retired_line

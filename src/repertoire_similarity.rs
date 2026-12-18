@@ -192,6 +192,7 @@ pub fn scan_snapshot(
 pub fn close_pairs(
     input: RepertoireIr,
     after: Option<PairCursor>,
+    withheld: &[String],
     stopped: &dyn Fn() -> bool,
 ) -> Result<SimilarPairs, Error> {
     let mut positions = BTreeMap::new();
@@ -202,6 +203,7 @@ pub fn close_pairs(
         let PositionIr(board) =
             PositionIr::parse(&reply.fen).map_err(|_| Error::InvalidSnapshot)?;
         let position = chess::position_id(&board);
+        if withheld.contains(&position) { continue; }
         if positions
             .insert(position, (reply, Fingerprint::of(&board)))
             .is_some()

@@ -50,6 +50,40 @@ async fn save_and_replay_survive_busy_optional_projections() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn scan_and_addressed_pair_routes_withhold_blind_study_answer() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let database = folder.path().join("review-disclosure.sqlite");
+    let mut db = Database::init(&database)?;
+    let repertoire = opening(&db, "First", "1. Nf3 Nc6 2. e4 e5 *", None)?;
+    opening(&db, "Second", "1. Nf3 Nf6 2. d4 e5 3. dxe5 *", Some(&repertoire))?;
+    let input = request(&db, repertoire.clone())?;
+    let report = scan_repertoire(&mut db, input, &|| false)?;
+    let pair = report.pairs.into_iter().find(|pair| pair.replies.iter().any(|reply| reply.san == "e4")
+        && pair.replies.iter().any(|reply| reply.san == "d4")).context("comparison fixture")?;
+    let replies = load_pair(&db, &pair.address)?;
+    assert!(routes(database.clone(), pair.address.clone()).await.is_ok());
+    let protected_route = chess::Route { fen: replies[0].fen.clone(), moves: vec![replies[0].movement.clone()] };
+    let tx = db.transaction()?;
+    let puzzle = catalog::apply_authored_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+        name: "Blind comparison fixture", route: &protected_route, answers: &protected_route.moves, source: None,
+    })?, None)?;
+    crate::tactic_capture::bind_solution(&tx, &puzzle)?;
+    crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+    tx.commit()?;
+    let protected = &pair.address.positions[0];
+    let withheld = crate::study_disclosure::withheld_opening_positions(&db)?;
+    assert!(withheld.contains(protected));
+    let input = request(&db, repertoire)?;
+    let filtered = scan_repertoire(&mut db, input, &|| false)?;
+    assert!(filtered.pairs.iter().all(|pair| !pair.address.positions.contains(protected)));
+    let result = routes(database.clone(), pair.address.clone()).await;
+    assert!(matches!(result, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Withheld))));
+    let result = analyze(database, None, pair.address).await;
+    assert!(matches!(result, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Withheld))));
+    Ok(())
+}
+
 #[test]
 fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
     let folder = tempfile::tempdir()?;
@@ -63,6 +97,14 @@ fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
         AuthAction::Read {
             table_name: "metadata",
             column_name: "dataset",
+        }
+        | AuthAction::Read {
+            table_name: "opening_session_current",
+            column_name: "",
+        }
+        | AuthAction::Read {
+            table_name: "study",
+            column_name: "active",
         }
         | AuthAction::Read {
             table_name: "repertoire_choices",
