@@ -191,3 +191,137 @@ for (const changedProfile of [false, true]) test(`Browse export conceals the sav
     assert.ok(screen.document.querySelector("textarea"), "the same Lichess handoff opens a paste field on return");
   }
 });
+
+for (const outcome of ["authorized", "withheld", "unavailable", "context-unavailable", "different-profile"]) test(`Consistency review conceals its report during Lichess return and ${outcome}`, async t => {
+  const screen = await mount(t, 'import React from "react"; import { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; import { Notifications } from "./src/notifications.jsx"; export function Review() { return React.createElement(Notifications, null, React.createElement(RepertoireConsistency)); }');
+  const address = { basis: { selection: { dataset: "profile", repertoire: "other", color: "white" }, replies: 1, lines: 1 }, positions: ["left", "right"] };
+  const pair = { address, distance: 1, replies: [{ fen, san: "Bc4", cross_san: "Nf3" }, { fen: otherFen, san: "Nf3", cross_san: "Bc4" }] };
+  const secondPair = { ...pair, address: { ...address, positions: ["left2", "right2"] }, replies: [{ ...pair.replies[0], san: "Qh5" }, pair.replies[1]] };
+  const routes = { lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], limited: false };
+  let returning = false;
+  let contextResponse;
+  let verification;
+  let initialRoutes = 0;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (path, request) => {
+    const body = request?.body && JSON.parse(request.body);
+    calls.push({ path, body });
+    if (path === "/api/context") return returning ? new Promise(resolve => { contextResponse = resolve; }) : reply({ dataset: "profile" });
+    if (path.startsWith("/api/openings/repertoires")) return reply([other]);
+    if (path === "/api/openings/consistency/scan") return reply({ positions: 4, matches: 2, pairs: [pair, secondPair] });
+    if (path === "/api/openings/consistency/routes") {
+      if (returning) return new Promise(resolve => { verification = resolve; });
+      initialRoutes++;
+      return reply(routes);
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Review");
+  const option = await screen.until(() => screen.document.querySelector('#repertoire-review-choice option[value="other/white"]'), "repertoire choice");
+  await act(async () => { option.selected = true; option.closest("select").dispatchEvent(new screen.window.Event("change", { bubbles: true })); });
+  await screen.click("Scan repertoire");
+  const article = await screen.until(() => screen.document.querySelectorAll('.repertoire-review-boards article')[1], "selected pair");
+  await screen.click("Analyze position", article);
+  await screen.click("Analyze on Lichess", article);
+  await screen.paste("2. Nf3 Nc6", article);
+  await screen.until(() => initialRoutes > 0, "initial addressed routes");
+  assert.match(screen.document.body.textContent, /Qh5/);
+  returning = true;
+  await screen.visibility(true);
+  assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3|Qh5/);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  const before = calls.length;
+  await screen.visibility(false);
+  await screen.until(() => contextResponse, "fresh profile");
+  assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3|Qh5/);
+  assert.equal(calls.slice(before).filter(call => call.path === "/api/openings/consistency/routes").length, 0);
+  await act(async () => contextResponse(outcome === "context-unavailable" ? Response.json({ error: "context unavailable" }, { status: 409 }) : reply({ dataset: outcome === "different-profile" ? "different" : "profile" })));
+  if (outcome === "context-unavailable") {
+    await screen.until(() => screen.button("Retry context"), "context retry");
+    assert.equal(verification, undefined);
+    assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3|Qh5/);
+    return;
+  }
+  if (outcome === "different-profile") {
+    await screen.until(() => !screen.document.body.textContent.includes("Rechecking saved position disclosure"), "old report retired");
+    assert.equal(verification, undefined);
+    assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3|Qh5/);
+    return;
+  }
+  await screen.until(() => verification, "fresh addressed pair");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  assert.equal(calls.slice(before).filter(call => /engine-moves|consistency\/engine/.test(call.path)).length, 0);
+  assert.equal(calls.filter(call => call.path === "/api/openings/consistency/scan").length, 1);
+  assert.deepEqual(calls.filter(call => call.path === "/api/openings/consistency/routes").at(-1).body, address);
+  const failure = outcome === "withheld" ? "repertoire_reply_withheld" : "unavailable";
+  await act(async () => verification(outcome === "authorized" ? reply(routes) : Response.json({ code: failure, message: failure }, { status: 409 })));
+  if (outcome === "authorized") {
+    const field = await screen.until(() => screen.document.querySelector("textarea"), "restored paste field");
+    assert.ok(screen.button("Import PGN branches"), `Retained text: ${field.value} / ${field.textContent}`);
+    await screen.click("Import PGN branches");
+    assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "2. Nf3 Nc6");
+    assert.match(screen.document.body.textContent, /Saved reply Nf3/);
+    assert.doesNotMatch(screen.document.body.textContent, /Qh5/);
+  } else {
+    await screen.until(() => screen.button("Retry saved pair"), "explicit retry");
+    assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3|Qh5/);
+    assert.equal(screen.document.querySelector("textarea"), null);
+  }
+  assert.equal(calls.slice(before).filter(call => /stockfish|consistency\/engine/.test(call.path)).length, 0);
+});
+
+for (const withheld of [false, true]) test(`Nearby comparison Lichess return ${withheld ? "conceals withheld" : "restores authorized"} branch draft`, async t => {
+  const screen = await mount(t, `
+    import React from "react"; import { Chess } from "chess.js";
+    import { WorkspaceTools, useWorkspaceAnalysis } from "./src/opening_workspace.jsx";
+    export function Nearby({ visible }) {
+      const game = React.useMemo(() => new Chess(${JSON.stringify(fen)}), []);
+      const route = { fen: game.fen(), moves: [] };
+      const book = ${JSON.stringify(origin)};
+      const analysis = useWorkspaceAnalysis({ game, route, book, active: visible, dataset: "profile" });
+      return React.createElement(WorkspaceTools, { visible, game, analysis, book, dataset: "profile", practiceColor: "white", onMove: () => {} });
+    }`);
+  let returning = false;
+  let request;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (path, options) => {
+    const body = options?.body && JSON.parse(options.body);
+    calls.push({ path, body });
+    if (path.startsWith("/api/openings/repertoires")) return reply([origin]);
+    if (path === "/api/openings/similar-moves" && body.nearby) {
+      const ranked = { status: "ranked", current: leftTarget, coverage: { first_move: "f1c4" }, nearby: [{ first_move: "g1f3", san: "Nf3", distance: 3,
+        target: rightTarget, example: { fen: otherFen, position_id: "other-position" } }] };
+      if (!returning) return reply(ranked);
+      return new Promise(resolve => { request = () => resolve(reply(withheld ? { status: "withheld" } : ranked)); });
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Nearby", { visible: true });
+  await screen.click("Similar positions");
+  await screen.click("Nf3 · Distance 3");
+  const article = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] article'), "current position");
+  await screen.click("Analyze position", article);
+  await screen.click("Analyze on Lichess", article);
+  await screen.paste("2. Nf3 Nc6", article);
+  returning = true;
+  await screen.visibility(true);
+  await screen.render("Nearby", { visible: false });
+  assert.equal(screen.document.querySelector("textarea"), null);
+  assert.doesNotMatch(screen.document.body.textContent, /Current position|Similar saved position/);
+  await screen.visibility(false);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await screen.render("Nearby", { visible: true });
+  await screen.until(() => request, "fresh similar positions lookup");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => request());
+  if (withheld) {
+    await screen.until(() => screen.document.body.textContent.includes("hidden during your active Study"), "withheld disclosure");
+    assert.equal(screen.document.querySelector("textarea"), null);
+    assert.doesNotMatch(screen.document.body.textContent, /Current position|Similar saved position/);
+  } else {
+    const field = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] textarea'), "restored analysis paste");
+    assert.ok(screen.button("Import PGN branches"), `Retained text: ${field.value} / ${field.textContent}`);
+    await screen.click("Import PGN branches");
+    assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "2. Nf3 Nc6");
+  }
+});
