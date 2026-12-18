@@ -132,26 +132,7 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
   return <AnalysisWorkspace className="priority-analysis-workspace" label="Review gap"
     board={<WorkspaceBoard identity={"gap-analysis"} game={game} orientation={color} history={history} maxBoardSize={1200}
       threatScope={JSON.stringify([dataset, book, route.fen, route.moves])} ply={ply}
-      seek={next => { onBoardEdit(); seek(next); }} onMove={ply < root || pgn.trim() ? undefined : select} analysis={analysis}>
-      <AnalysisPgn route={shown} color={color} value={pgn} open={pasteOpen || Boolean(pgn)} onExternal={onExternal} onOpen={openPaste} onChange={value => { cancelImport(); editPgn(value); setImported(null); setImportError(""); }} disabled={saveDisabled} />
-      {pgn.trim() && <button type="button" onClick={importPgn} disabled={saveDisabled || importing}>Import PGN branches</button>}
-      {importError && <p role="alert">{importError}</p>}
-      {!pgn.trim() && branches.length > 1 && <label>Draft branches ({branches.length})
-        <select value={branches.indexOf(moves)} onChange={event => { const branch = branches[Number(event.target.value)]; setMoves(branch); seek(branch.length); }}>
-          {branches.map((branch, index) => <option key={index} value={index}>Branch {index + 1} · {branch.length - root} plies</option>)}
-        </select><button type="button" disabled={saveDisabled} onClick={() => {
-          const remaining = branches.filter(branch => branch !== moves);
-          setBranches(remaining); setMoves(remaining[0]); seek(remaining[0].length);
-        }}>Remove selected branch</button></label>}
-      {imported?.pgn === pgn && imported?.branches && <label>Draft branches ({imported.branches.length}) · PGN validated
-        <select value={imported.branches.indexOf(moves)} onChange={event => { const branch = imported.branches[Number(event.target.value)]; setMoves(branch); seek(branch.length); }}>
-          {imported.branches.map((branch, index) => <option key={index} value={index}>Branch {index + 1} · {branch.length - root} plies</option>)}
-        </select>{imported.branches.length > 1 && <button type="button" disabled={saveDisabled} onClick={() => {
-          const remaining = imported.branches.filter(branch => branch !== moves);
-          const text = analysisBranchesPgn(route.fen, remaining);
-          editPgn(text); setPasteAnchor(route); setImported({ pgn: text, branches: remaining }); setBranches(remaining); setMoves(remaining[0]); seek(remaining[0].length);
-        }}>Remove selected draft branch</button>}</label>}
-    </WorkspaceBoard>}
+      seek={next => { onBoardEdit(); seek(next); }} onMove={ply < root || pgn.trim() ? undefined : select} analysis={analysis} />}
     tools={<WorkspaceTools game={game} analysis={analysis} practiceColor={color} dataset={dataset}
       book={book ? { id: book, color } : null} onMove={select} onSettings={onSettings} comparison={!allRepertoires} selectedMove={selected} gapMode={Boolean(selected)} />}>
     <div className="priority-gap-actions">
@@ -171,6 +152,24 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
           start={{ route: { fen: route.fen, moves: moves.slice(0, markPly) }, color, movement: forMark, target: owner || null }} />}
         {actions}
       </div>
+      <AnalysisPgn route={shown} color={color} value={pgn} open={pasteOpen || Boolean(pgn)} onExternal={onExternal} onOpen={openPaste} onChange={value => { cancelImport(); editPgn(value); setImported(null); setImportError(""); }} disabled={saveDisabled} />
+      {pgn.trim() && <button type="button" onClick={importPgn} disabled={saveDisabled || importing}>Import PGN branches</button>}
+      {importError && <p role="alert">{importError}</p>}
+      {!pgn.trim() && branches.length > 1 && <label>Draft branches ({branches.length})
+        <select value={branches.indexOf(moves)} onChange={event => { const branch = branches[Number(event.target.value)]; setMoves(branch); seek(branch.length); }}>
+          {branches.map((branch, index) => <option key={index} value={index}>Branch {index + 1} · {branch.length - root} plies</option>)}
+        </select><button type="button" disabled={saveDisabled} onClick={() => {
+          const remaining = branches.filter(branch => branch !== moves);
+          setBranches(remaining); setMoves(remaining[0]); seek(remaining[0].length);
+        }}>Remove selected branch</button></label>}
+      {imported?.pgn === pgn && imported?.branches && <label>Draft branches ({imported.branches.length}) · PGN validated
+        <select value={imported.branches.indexOf(moves)} onChange={event => { const branch = imported.branches[Number(event.target.value)]; setMoves(branch); seek(branch.length); }}>
+          {imported.branches.map((branch, index) => <option key={index} value={index}>Branch {index + 1} · {branch.length - root} plies</option>)}
+        </select>{imported.branches.length > 1 && <button type="button" disabled={saveDisabled} onClick={() => {
+          const remaining = imported.branches.filter(branch => branch !== moves);
+          const text = analysisBranchesPgn(route.fen, remaining);
+          editPgn(text); setPasteAnchor(route); setImported({ pgn: text, branches: remaining }); setBranches(remaining); setMoves(remaining[0]); seek(remaining[0].length);
+        }}>Remove selected draft branch</button>}</label>}
     </div>
   </AnalysisWorkspace>;
 }
