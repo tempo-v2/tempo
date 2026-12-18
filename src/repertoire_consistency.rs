@@ -360,6 +360,7 @@ fn comparison(
     board: &Chess,
     moves: &[String; 2],
     analysis: wire::ReplyComparison,
+    positions: &mut Vec<String>,
 ) -> Result<Option<(String, BoardEvidence)>> {
     let wire::ReplyComparison::Evaluated {
         engine,
@@ -382,7 +383,7 @@ fn comparison(
     ensure!(valid_score(best.score), Rejected::Invalid);
     let best_move = chess::parse_move(board, &best.first_move)?;
     let best_san = SanPlus::from_move(board.clone(), best_move).to_string();
-    let line = |movement: &String| {
+    let mut line = |movement: &String| {
         let root = lines
             .iter()
             .find(|root| &root.first_move == movement)
@@ -403,6 +404,7 @@ fn comparison(
         };
         let position = chess::position_id(&chess::board_at(&route, prefix.len())?);
         let variation = gap_pgn::line_text(&route, &position, last)?;
+        disclosed_route_positions(&chess::Route { fen: route.fen, moves: root.variation.clone() }, positions, &|| false)?;
         Ok(Line {
             score: root.score,
             variation,
@@ -520,12 +522,15 @@ pub(crate) async fn compare_addressed(
         let tx = db.transaction()?;
         initial(&tx)
     }).await.map_err(ApiError)?;
-    let evidence = compare_pair(engine.as_ref(), replies, deadline)
+    let mut disclosed_positions = Vec::new();
+    let evidence = compare_pair(engine.as_ref(), replies, deadline, &mut disclosed_positions)
         .await
         .map_err(ApiError)?;
+    if !matches!(evidence, Evidence::Compared { .. }) { disclosed_positions.clear(); }
     read_for_analysis(database, deadline, move |db, _| {
         let tx = db.transaction()?;
-        load(&tx).map(|_| ())
+        load(&tx)?;
+        check_positions(&disclosed_positions, &crate::study_disclosure::withheld_opening_positions(&tx)?)
     }).await.map_err(ApiError)?;
     Ok(Json(evidence).into_response())
 }
@@ -552,6 +557,7 @@ async fn compare_pair(
     engine: Option<&opening_engine::Endpoint>,
     replies: [catalog::AuthoredReplyPosition; 2],
     deadline: tokio::time::Instant,
+    disclosed_positions: &mut Vec<String>,
 ) -> Result<Evidence> {
     let boards = [
         chess::position(&replies[0].fen)?,
@@ -577,7 +583,7 @@ async fn compare_pair(
         if matches!(reply, wire::ReplyComparison::Busy) {
             return Ok(Evidence::Busy);
         }
-        match comparison(&boards[i], &moves, reply) {
+        match comparison(&boards[i], &moves, reply, disclosed_positions) {
             Ok(Some(board)) => comparisons.push(board),
             _ => return Ok(Evidence::Unavailable),
         }

@@ -84,6 +84,73 @@ async fn scan_and_addressed_pair_routes_withhold_blind_study_answer() -> Result<
     Ok(())
 }
 
+#[tokio::test]
+async fn engine_comparison_withholds_a_protected_downstream_variation() -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let folder = tempfile::Builder::new().prefix("tc").tempdir_in("/tmp")?;
+    let database = folder.path().join("review.sqlite");
+    let mut db = Database::init(&database)?;
+    let repertoire = opening(&db, "First", "1. Nf3 Nc6 2. e4 e5 *", None)?;
+    opening(&db, "Second", "1. Nf3 Nf6 2. d4 e5 3. dxe5 *", Some(&repertoire))?;
+    let input = request(&db, repertoire)?;
+    let pair = scan_repertoire(&mut db, input, &|| false)?.pairs.into_iter()
+        .find(|pair| pair.replies.iter().any(|reply| reply.san == "e4") && pair.replies.iter().any(|reply| reply.san == "d4"))
+        .context("comparison fixture")?;
+    let replies = load_pair(&db, &pair.address)?;
+    fn variation(fen: &str, movement: &str) -> Result<Vec<String>> {
+        let mut board = chess::position(fen)?;
+        let first = chess::parse_move(&board, movement)?;
+        board.play_unchecked(first);
+        let second = board.legal_moves().into_iter().next().context("opponent reply")?;
+        board.play_unchecked(second);
+        let third = board.legal_moves().into_iter().next().context("solver reply")?;
+        Ok(vec![movement.into(), chess::uci(second), chess::uci(third)])
+    }
+    let first_variation = variation(&replies[0].fen, &replies[0].movement)?;
+    let pre_move = chess::board_at(&chess::Route { fen: replies[0].fen.clone(), moves: first_variation[..2].to_vec() }, 2)?;
+    assert!(!pair.address.positions.contains(&chess::position_id(&pre_move)));
+    let protected_route = chess::Route { fen: chess::fen(&pre_move), moves: vec![first_variation[2].clone()] };
+    let socket = wire::engine_path(&database);
+    let parent = socket.parent().context("fixture socket parent")?;
+    std::fs::create_dir(parent)?;
+    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    let owner = std::fs::metadata(&database)?.uid();
+    let listener = tokio::net::UnixListener::bind(socket)?;
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut text = String::new();
+            BufReader::new(&mut stream).read_line(&mut text).await.unwrap();
+            let request: wire::EngineRequest = serde_json::from_str(&text).unwrap();
+            let wire::EngineMode::CompareReplies { moves } = request.mode else { panic!("unexpected engine mode") };
+            let score = wire::Score::Centipawns { white: 0 };
+            let lines = moves.iter().map(|movement| wire::ReplyLine {
+                first_move: movement.clone(), score, variation: variation(&request.fen, movement).unwrap(),
+            }).collect();
+            wire::send(&mut stream, &wire::ReplyComparison::Evaluated {
+                engine: "fixture".into(), depth: wire::REPLY_COMPARISON_DEPTH,
+                best: wire::Root { first_move: moves[0].clone(), score }, lines,
+            }).await.unwrap();
+        }
+    });
+    let endpoint = opening_engine::Endpoint::new(&database, owner);
+    let response = analyze(database.clone(), Some(endpoint.clone()), pair.address.clone()).await.map_err(|error| error.0)?;
+    let payload: Value = serde_json::from_slice(&axum::body::to_bytes(response.into_body(), 64 * 1024).await?)?;
+    assert_eq!(payload["status"], "compared");
+    let tx = db.transaction()?;
+    let puzzle = catalog::apply_authored_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
+        name: "Blind downstream fixture", route: &protected_route, answers: &protected_route.moves, source: None,
+    })?, None)?;
+    crate::tactic_capture::bind_solution(&tx, &puzzle)?;
+    crate::study_store::issue(&tx, Some((&puzzle.id, "tactic")))?;
+    tx.commit()?;
+    assert!(load_pair(&db, &pair.address).is_ok(), "roots stay authorized");
+    let result = analyze(database, Some(endpoint), pair.address).await;
+    server.abort();
+    assert!(matches!(result, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Withheld))));
+    Ok(())
+}
+
 #[test]
 fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
     let folder = tempfile::tempdir()?;
