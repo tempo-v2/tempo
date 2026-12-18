@@ -86,32 +86,101 @@ export function AnalysisPgn({ route, color, value, onChange, disabled, open, onO
 
 // Analysis-only consumers may inspect all imported branches and explicitly
 // choose a route for their existing addressed line editor.
-export function WorkspacePgnImport({ route, color, onChoose, onImport }) {
+function pgnRouteIdentity(route) {
+  return JSON.stringify([route.fen, route.moves]);
+}
+
+export function WorkspacePgnImport({ route, color, scope, onChoose, onImport }) {
   const [pgn, setPgn] = useState("");
   const [branches, setBranches] = useState([]);
   const [error, setError] = useState("");
   const request = useRef(null);
+  const routeKey = pgnRouteIdentity(route);
+  const scopeKey = JSON.stringify([color, scope]);
+  const current = useRef({ routeKey, scopeKey, route, onChoose, onImport });
   const anchor = useRef(route);
-  useLayoutEffect(() => () => request.current?.abort(), []);
-  async function read() {
+  const expectedRoute = useRef(null);
+
+  function cancel() {
     request.current?.abort();
+    request.current = null;
+  }
+
+  useLayoutEffect(() => {
+    const previous = current.current;
+    current.current = { routeKey, scopeKey, route, onChoose, onImport };
+    if (previous.scopeKey === scopeKey && previous.routeKey === routeKey) return;
+    cancel();
+    // An accepted import or branch choice intentionally moves the board. Its
+    // sibling branches still belong to the original import. Any other route
+    // or destination change retires the old draft and its controls.
+    const expected = expectedRoute.current;
+    expectedRoute.current = null;
+    if (previous.scopeKey === scopeKey && expected === routeKey) return;
+    anchor.current = route;
+    setPgn("");
+    setBranches([]);
+    setError("");
+  });
+
+  useLayoutEffect(() => {
+    function visibilityChanged() {
+      if (document.hidden) cancel();
+    }
+    document.addEventListener("visibilitychange", visibilityChanged);
+    return () => {
+      document.removeEventListener("visibilitychange", visibilityChanged);
+      cancel();
+    };
+  }, []);
+
+  function deliver(callback, branch, siblings, origin) {
+    if (!callback) return;
+    const destination = pgnRouteIdentity({ fen: origin.fen, moves: branch });
+    expectedRoute.current = destination === current.current.routeKey ? null : destination;
+    callback(branch, siblings);
+  }
+
+  async function read() {
+    if (document.hidden) return;
+    cancel();
     const controller = new AbortController();
     request.current = controller;
+    const origin = anchor.current;
+    const identity = current.current;
+    const stillCurrent = () => request.current === controller && !controller.signal.aborted &&
+      !document.hidden && current.current.scopeKey === identity.scopeKey &&
+      current.current.routeKey === identity.routeKey && anchor.current === origin;
     try {
       const parsed = await disposableAttempt("openings/pgn", { pgn, variations: true }, controller.signal, AUTHORING_ATTEMPT_MS);
-      if (!controller.signal.aborted) {
-        const imported = analysisPgnRoutes(parsed, anchor.current);
-        setBranches(imported); setError(""); onImport?.(imported[0], imported.slice(1));
-      }
-    } catch (failure) { if (!controller.signal.aborted) setError(failure.message); }
-    finally { if (request.current === controller) request.current = null; }
+      if (!stillCurrent()) return;
+      const imported = analysisPgnRoutes(parsed, origin);
+      setBranches(imported);
+      setError("");
+      deliver(current.current.onImport, imported[0], imported.slice(1), origin);
+    } catch (failure) {
+      if (stillCurrent()) setError(failure.message);
+    } finally {
+      if (request.current === controller) request.current = null;
+    }
   }
+
+  function open() {
+    cancel();
+    expectedRoute.current = null;
+    if (pgnRouteIdentity(anchor.current) !== routeKey) setPgn("");
+    anchor.current = route;
+    setBranches([]);
+    setError("");
+  }
+
   return <><AnalysisPgn route={route} color={color} value={pgn} onChange={value => {
-    request.current?.abort(); setPgn(value); setBranches([]);
-  }} onOpen={() => { anchor.current = route; }} />
+    cancel(); setPgn(value); setBranches([]); setError("");
+  }} onOpen={open} />
     {pgn.trim() && <button type="button" onClick={read}>Import PGN branches</button>}
     {error && <p role="alert">{error}</p>}
-    {branches.map((branch, index) => <button type="button" key={index} onClick={() => onChoose(branch, branches.filter(item => item !== branch))}>View imported branch {index + 1}</button>)}
+    {branches.map((branch, index) => <button type="button" key={index} onClick={() =>
+      deliver(current.current.onChoose, branch, branches.filter(item => item !== branch), anchor.current)}>View imported branch {index + 1}</button>)}
   </>;
 }
 
@@ -127,7 +196,7 @@ export function PositionAnalysis({ fen, color, dataset, book, identity, active, 
     <button type="button" onClick={onOpen}>Analyze position</button></>;
   return <AnalysisWorkspace board={<WorkspaceBoard identity={identity} game={game} orientation={color}
     history={history} ply={ply} seek={seek} analysis={analysis} onMove={select}>
-    <WorkspacePgnImport route={route} color={color} onChoose={branch => { setMoves(branch); seek(branch.length); }} />
+    <WorkspacePgnImport route={route} color={color} scope={[dataset, book?.id, identity]} onChoose={branch => { setMoves(branch); seek(branch.length); }} />
   </WorkspaceBoard>} tools={<WorkspaceTools game={game} analysis={analysis} book={book} dataset={dataset}
     practiceColor={color} comparison={false} onMove={select} />}>
     <button type="button" onClick={onOpen}>Close analysis</button>

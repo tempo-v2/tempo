@@ -281,3 +281,100 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     }
   }
 });
+
+test("Workspace PGN preview fences old positions, destination changes and reopened handoffs while preserving current branch selection", async t => {
+  const dir = fileURLToPath(new URL(".", import.meta.url));
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: dir, entryPoints: ["src/opening_workspace.jsx"], bundle: true, platform: "node",
+    format: "cjs", external: ["react", "react-dom"], write: false,
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { WorkspacePgnImport } = module.exports;
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const globals = { window, document, HTMLElement: window.HTMLElement, Event: window.Event, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  Object.assign(globalThis, globals);
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+  const root = createRoot(document.querySelector("main"));
+  const fen = new Chess().fen();
+  const original = { fen, moves: ["e2e4"] };
+  const changed = { fen, moves: ["d2d4"] };
+  const main = { fen, moves: ["e2e4", "e7e5"] };
+  const alternative = { fen, moves: ["e2e4", "c7c5"] };
+  const parsed = { main, variations: [alternative] };
+  const deliveries = [];
+  const imports = [];
+  const selections = [];
+  t.mock.method(globalThis, "fetch", (path, request) => {
+    assert.equal(path, "/api/openings/pgn");
+    const delivery = Promise.withResolvers();
+    deliveries.push({ ...delivery, signal: request.signal, input: JSON.parse(request.body) });
+    return delivery.promise;
+  });
+  const mount = (route, scope, tag) => act(async () => root.render(createElement(WorkspacePgnImport, {
+    route, scope, color: "white", onImport: (...args) => imports.push([tag, ...args]),
+    onChoose: (...args) => selections.push([tag, ...args]),
+  })));
+  const click = label => act(async () => {
+    const button = [...document.querySelectorAll("button, a")].find(item => item.textContent.trim() === label);
+    assert.ok(button, label);
+    button.click();
+  });
+  const paste = () => act(async () => {
+    const field = document.querySelector("textarea");
+    field.value = "1. e4 e5 (1... c5)";
+    field.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  const settle = index => act(async () => deliveries[index].resolve(Response.json(parsed)));
+  const visible = () => [...document.querySelectorAll("button")].some(item => item.textContent.includes("View imported branch"));
+  try {
+    await mount(original, ["dataset", "a"], "old");
+    await click("Paste PGN"); await paste(); await click("Import PGN branches");
+    assert.deepEqual(deliveries[0].input, { pgn: "1. e4 e5 (1... c5)", variations: true });
+    await mount(changed, ["dataset", "a"], "newer");
+    assert.equal(deliveries[0].signal.aborted, true);
+    await settle(0);
+    assert.equal(imports.length, 0);
+    assert.equal(visible(), false);
+
+    await mount(original, ["dataset", "a"], "revisited");
+    await paste(); await click("Import PGN branches");
+    await mount(original, ["dataset", "b"], "changed destination");
+    assert.equal(deliveries[1].signal.aborted, true);
+    await settle(1);
+    assert.equal(imports.length, 0);
+
+    await paste(); await click("Import PGN branches");
+    await click("Analyze on Lichess");
+    assert.equal(deliveries[2].signal.aborted, true);
+    await settle(2);
+    assert.equal(imports.length, 0);
+    await click("Import PGN branches");
+    hidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(deliveries[3].signal.aborted, true);
+    await settle(3);
+    hidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    await click("Import PGN branches");
+    await mount(original, ["dataset", "b"], "current callback");
+    await settle(4);
+    assert.deepEqual(imports, [["current callback", main.moves, [alternative.moves]]]);
+    await mount(main, ["dataset", "b"], "after import");
+    assert.equal(visible(), true, "the accepted import retains sibling branch controls");
+    await click("View imported branch 2");
+    assert.deepEqual(selections, [["after import", alternative.moves, [main.moves]]]);
+    await mount(alternative, ["dataset", "b"], "after choice");
+    assert.equal(visible(), true);
+    await mount({ fen, moves: [...alternative.moves, "g1f3"] }, ["dataset", "b"], "new edit");
+    assert.equal(visible(), false, "manual edits retire stale imported branch controls");
+  } finally {
+    await act(async () => root.unmount());
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});

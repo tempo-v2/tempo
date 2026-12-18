@@ -394,7 +394,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           flipped={flipped} onFlip={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
-        {analysis && <WorkspacePgnImport route={route} color={orientation}
+        {analysis && <WorkspacePgnImport route={route} color={orientation} scope={[dataset, selected?.id, selected?.color]}
           onImport={(moves, variations) => setSession(prior => ({ ...prior, analysis: { ...prior.analysis, moves, variations, ply: moves.length } }))}
           onChoose={(moves, variations) => setSession(prior => ({ ...prior, analysis: { ...prior.analysis, moves, variations, ply: moves.length } }))} />}
         <form onSubmit={enterNotation} className="controls">
