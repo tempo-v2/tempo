@@ -196,7 +196,7 @@ export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport,
   </>;
 }
 
-export function PositionAnalysis({ fen, color, dataset, book, identity, active, authorized = true, onOpen, onAuthor }) {
+export function PositionAnalysis({ fen, color, dataset, book, identity, active, authorized = true, onOpen, onAuthor, onExternal }) {
   const [moves, setMoves] = useState([]);
   const [variations, setVariations] = useState([]);
   const [ply, seek] = useState(0);
@@ -218,7 +218,7 @@ export function PositionAnalysis({ fen, color, dataset, book, identity, active, 
     selectBranch(existing ?? next, [], next.length);
   };
   const pgnImport = useWorkspacePgnImport({ route, color, scope: [dataset, book?.id, identity],
-    active: active && authorized, onImport: selectBranch, onChoose: selectBranch });
+    active: active && authorized, onImport: selectBranch, onChoose: selectBranch, onExternal });
   if (!authorized) return null;
   if (!active) return <><AnalysisBoard game={new Chess(fen)} orientation={color} identity={identity} locked />
     <button type="button" onClick={onOpen}>Analyze position</button></>;
@@ -236,7 +236,7 @@ export function PositionAnalysis({ fen, color, dataset, book, identity, active, 
 }
 
 export function WorkspaceTools({ game, analysis, next = [], dataset, book, practiceColor,
-  onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true, selectedMove, playedMove, gapMode }) {
+  onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true, selectedMove, playedMove, gapMode, onExternal }) {
   const [compare, setCompare] = useState(false);
   const [pageVisible, setPageVisible] = useState(() => !document.hidden);
   useLayoutEffect(() => {
@@ -266,7 +266,7 @@ export function WorkspaceTools({ game, analysis, next = [], dataset, book, pract
         Similar positions
       </button>}
       {compare && <NearbyPositions key={scope}
-        visible={visible} dataset={dataset} game={game} book={book} renderEditor={renderEditor} onEdited={onEdited} onEditing={editState} />}
+        visible={visible} dataset={dataset} game={game} book={book} renderEditor={renderEditor} onEdited={onEdited} onEditing={editState} onExternal={onExternal} />}
     </>}
   </div>;
 }
@@ -277,7 +277,7 @@ function findNearby(dataset, fen, book, signal) {
   }, 1500, signal).then(reply => ({ ...reply, kind: reply.status }));
 }
 
-function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited, onEditing }) {
+function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited, onEditing, onExternal }) {
   const turn = game.turn() === "w" ? "white" : "black";
   const color = book?.color ?? turn;
   const relevant = color === turn;
@@ -350,7 +350,7 @@ function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited,
           <button type="button" onClick={source.retry}>Retry current reply</button></p>}
     </>}
     {!editor && comparison && <ComparePositions key={comparisonKey} dataset={dataset} fen={fen} color={color} books={comparison.books}
-      authorized={Boolean(ready)} current={comparison.current} movement={comparison.movement} result={comparison.example} onEdit={onEdit} />}
+      authorized={Boolean(ready)} current={comparison.current} movement={comparison.movement} result={comparison.example} onEdit={onEdit} onExternal={onExternal} />}
   </section>;
 }
 
@@ -392,7 +392,7 @@ function SavedMoveList({ dataset, target }) {
   </details>;
 }
 
-function ComparePositions({ dataset, fen, color, current, movement, result, onEdit, books, authorized }) {
+function ComparePositions({ dataset, fen, color, current, movement, result, onEdit, books, authorized, onExternal }) {
   const [check, setCheck] = useState(false);
   const [activePosition, setActivePosition] = useState(null);
   const other = result.example.fen;
@@ -418,7 +418,7 @@ function ComparePositions({ dataset, fen, color, current, movement, result, onEd
         const alternative = sanAt(board, moves[1 - i]);
         return <article key={i}>
           {authorized && <h4>{i === 0 ? "Current position" : "Similar saved position"}</h4>}
-          <PositionAnalysis fen={board} color={color} dataset={dataset} book={books[i]} identity={board} authorized={authorized}
+          <PositionAnalysis fen={board} color={color} dataset={dataset} book={books[i]} identity={board} authorized={authorized} onExternal={onExternal}
             onAuthor={onEdit && targets[i] ? draft => onEdit(targets[i], draft) : undefined}
             active={activePosition === i} onOpen={() => setActivePosition(activePosition === i ? null : i)} />
           {authorized && <><dl>

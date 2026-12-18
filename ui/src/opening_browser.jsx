@@ -172,6 +172,7 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
 function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, start, onStarted, renderEditor }) {
   const [session, setSession] = useState(fresh);
   const [parkedTape, setParkedTape] = useState(null);
+  const [parkedLocalComparison, setParkedLocalComparison] = useState(null);
   const externalTape = useRef(null);
   const [activeDataset, setActiveDataset] = useState(null);
   const [comparingEdit, setComparingEdit] = useState(false);
@@ -238,6 +239,9 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   // book read reauthorizes the exported position against its disclosure basis.
   const resumeTape = parkedTape && dataset === parkedTape.dataset && activeDataset === dataset &&
     session === parkedTape.origin && !notation && !pendingStart ? parkedTape : null;
+  if (parkedLocalComparison && (contextError || session !== parkedLocalComparison.session ||
+      (dataset && dataset !== parkedLocalComparison.dataset))) setParkedLocalComparison(null);
+  const parkedGame = useMemo(() => parkedTape ? position({ fen: rootFen, moves: parkedTape.queryMoves }) : null, [parkedTape]);
   if (parkedTape && ((dataset && dataset !== parkedTape.dataset) || session !== parkedTape.origin || notation || pendingStart || contextError)) {
     setParkedTape(null);
   }
@@ -251,7 +255,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     const matchingBook = bookResult.books?.some(item => item.repertoire.id === selected?.id && item.repertoire.color === selected?.color);
     if (!bookResult.error && bookResult.replies_withheld === false && matchingBook &&
         bookResult.disclosure_basis === resumeTape.analysis.disclosureBasis) {
-      setSession({ ...session, analysis: { ...resumeTape.analysis, pasteOpen: true } });
+      setSession({ ...session, analysis: { ...resumeTape.analysis, pasteOpen: resumeTape.primary || resumeTape.analysis.pasteOpen } });
     }
     setParkedTape(null);
   }
@@ -307,12 +311,15 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
       if (!document.hidden) return;
       const exported = externalTape.current;
       externalTape.current = null;
+      setParkedLocalComparison(null);
       if (usesSavedTape(session.analysis)) {
         const origin = { ...session, analysis: null };
         if (exported?.session === session && exported.dataset === dataset && session.analysis.disclosureBasis) {
-          setParkedTape({ dataset, origin, analysis: session.analysis, queryMoves });
+          setParkedTape({ dataset, origin, analysis: session.analysis, queryMoves, primary: exported.primary });
         }
         setSession(origin);
+      } else if (session.analysis && exported?.session === session && exported.dataset === dataset && !exported.primary) {
+        setParkedLocalComparison({ dataset, session });
       }
     };
     document.addEventListener("visibilitychange", hide);
@@ -421,7 +428,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
         {analysis && <WorkspacePgnImport route={route} color={orientation} scope={[dataset, selected?.id, selected?.color]}
-          initialOpen={Boolean(analysis.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session }; }}
+          initialOpen={Boolean(analysis.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
           onImport={(moves, variations) => setSession(prior => ({ ...prior, analysis: { ...prior.analysis, moves, variations, ply: moves.length } }))}
           onChoose={(moves, variations) => setSession(prior => ({ ...prior, analysis: { ...prior.analysis, moves, variations, ply: moves.length } }))} />}
         <form onSubmit={enterNotation} className="controls">
@@ -541,7 +548,10 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           {selected && departed && noNewMove && !analysis.lastGameMove && <p>Play your reply to add this continuation.</p>}
         </>}
         </div>
-        {analysis && <WorkspaceTools game={game} analysis={workspace} book={selected} dataset={dataset}
+        {(analysis || parkedTape) && <WorkspaceTools game={parkedGame ?? game} analysis={workspace}
+          book={parkedTape?.origin.selected ?? selected} dataset={parkedTape?.dataset ?? dataset ?? parkedLocalComparison?.dataset}
+          visible={Boolean(analysis && (!parkedLocalComparison || (dataset && dataset === activeDataset)))}
+          onExternal={() => { externalTape.current = { dataset, session, primary: false }; }}
           next={next} onMove={enter} onSettings={onSettings}
           onEditing={setComparingEdit} onEdited={retry}
           renderEditor={renderEditor} />}

@@ -325,3 +325,133 @@ for (const withheld of [false, true]) test(`Nearby comparison Lichess return ${w
     assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "2. Nf3 Nc6");
   }
 });
+
+for (const outcome of ["authorized", "book-withheld", "basis-changed", "comparison-withheld", "different-profile"]) test(`Browse saved-tape nested Lichess handoff ${outcome}`, async t => {
+  const screen = await mount(t, 'export { OpeningBrowser } from "./src/opening_browser.jsx";');
+  screen.storage.set("tempo-opening-browser", JSON.stringify({ dataset: "profile", game: ["e2e4", "e7e5"], gamePly: 2, selected: origin }));
+  const book = { kind: "page", disclosure_basis: "basis", replies_withheld: false, books: [{ repertoire: origin, matched: 2, next: [],
+    lines: [{ id: "saved", name: "Saved example", moves: ["e2e4", "e7e5", "g1f3", "b8c6"] }] }] };
+  const ranked = { status: "ranked", current: leftTarget, coverage: { first_move: "f1c4" }, nearby: [{ first_move: "g1f3", san: "Nf3", distance: 3,
+    target: rightTarget, example: { fen: otherFen, position_id: "other-position" } }] };
+  let returning = false;
+  let contextResponse;
+  let verifyBook;
+  let verifyNearby;
+  let bookVerified = false;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (path, request) => {
+    const body = request?.body && JSON.parse(request.body);
+    calls.push({ path, body });
+    if (path === "/api/context") return returning ? new Promise(resolve => { contextResponse = resolve; }) : reply({ dataset: "profile" });
+    if (path.startsWith("/api/openings/repertoires")) return reply([origin]);
+    if (path === "/api/openings/browse") {
+      if (body.dataset !== "profile") return reply({ ...book, books: [] });
+      if (!returning || bookVerified) return reply(book);
+      return new Promise(resolve => { verifyBook = () => {
+        bookVerified = true;
+        resolve(reply(outcome === "book-withheld" ? { ...book, replies_withheld: true, books: [] } : outcome === "basis-changed" ? { ...book, disclosure_basis: "new-basis" } : book));
+      }; });
+    }
+    if (path === "/api/openings/similar-moves" && body.nearby) {
+      if (!returning) return reply(ranked);
+      return new Promise(resolve => { verifyNearby = () => resolve(reply(outcome === "comparison-withheld" ? { status: "withheld" } : ranked)); });
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} } });
+  await screen.click("Saved example");
+  await screen.click("Similar positions");
+  await screen.click("Nf3 · Distance 3");
+  const article = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] article'), "nested comparison position");
+  await screen.click("Analyze position", article);
+  await screen.click("Analyze on Lichess", article);
+  await screen.paste("2. Nf3 Nc6", article);
+  returning = true;
+  await screen.visibility(true);
+  assert.equal(screen.document.querySelector('section[aria-label="Compare positions"]'), null);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  assert.equal(screen.button("2… Nc6"), undefined);
+  assert.equal(JSON.parse(screen.storage.get("tempo-opening-browser")).analysis, null);
+  const before = calls.length;
+  await screen.visibility(false);
+  await screen.until(() => contextResponse, "fresh context");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => contextResponse(reply({ dataset: outcome === "different-profile" ? "different" : "profile" })));
+  if (outcome === "different-profile") {
+    await screen.until(() => calls.slice(before).find(call => call.path === "/api/openings/browse" && call.body.dataset === "different"), "different profile lookup");
+    assert.equal(verifyBook, undefined);
+    assert.equal(verifyNearby, undefined);
+    assert.equal(screen.document.querySelector("textarea"), null);
+    return;
+  }
+  await screen.until(() => verifyBook, "fresh saved tape authorization");
+  assert.equal(calls.slice(before).some(call => call.path === "/api/openings/similar-moves" && call.body.nearby), false);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => verifyBook());
+  if (["book-withheld", "basis-changed"].includes(outcome)) {
+    await screen.until(() => calls.slice(before).filter(call => call.path === "/api/openings/browse").length > 1, "ordinary local book lookup after withheld tape");
+    assert.equal(verifyNearby, undefined);
+    assert.equal(screen.document.querySelector("textarea"), null);
+    assert.equal(screen.button("2… Nc6"), undefined);
+    return;
+  }
+  await screen.until(() => verifyNearby, "fresh nested comparison authorization");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => verifyNearby());
+  if (outcome === "comparison-withheld") {
+    await screen.until(() => screen.document.body.textContent.includes("hidden during your active Study"), "withheld comparison");
+    assert.equal(screen.document.querySelector('section[aria-label="Compare positions"]'), null);
+    assert.equal(screen.document.querySelector("textarea"), null);
+  } else {
+    const comparison = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] textarea'), "restored nested PGN");
+    assert.ok(comparison);
+    assert.equal(screen.document.querySelectorAll("textarea").length, 1, "nested export restores only its own paste field");
+    await screen.click("Import PGN branches", comparison.closest('section[aria-label="Compare positions"]'));
+    assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "2. Nf3 Nc6");
+  }
+});
+
+test("Browse local analysis retains only its explicitly exported nested comparison through context refresh", async t => {
+  const screen = await mount(t, 'export { OpeningBrowser } from "./src/opening_browser.jsx";');
+  screen.storage.set("tempo-opening-browser", JSON.stringify({ dataset: "profile", game: ["e2e4", "e7e5"], gamePly: 2, selected: origin }));
+  let returning = false;
+  let contextResponse;
+  let verifyNearby;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (path, request) => {
+    const body = request?.body && JSON.parse(request.body);
+    calls.push({ path, body });
+    if (path === "/api/context") return returning ? new Promise(resolve => { contextResponse = resolve; }) : reply({ dataset: "profile" });
+    if (path.startsWith("/api/openings/repertoires")) return reply([origin]);
+    if (path === "/api/openings/browse") return reply({ kind: "page", disclosure_basis: "basis", replies_withheld: false,
+      books: [{ repertoire: origin, matched: 2, next: [], lines: [] }] });
+    if (path === "/api/openings/similar-moves" && body.nearby) {
+      const ranked = { status: "ranked", current: leftTarget, coverage: { first_move: "f1c4" }, nearby: [{ first_move: "g1f3", san: "Nf3", distance: 3,
+        target: rightTarget, example: { fen: otherFen, position_id: "other-position" } }] };
+      if (!returning) return reply(ranked);
+      return new Promise(resolve => { verifyNearby = () => resolve(reply(ranked)); });
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} } });
+  await screen.click("Edit repertoire at this position");
+  await screen.click("Similar positions");
+  await screen.click("Nf3 · Distance 3");
+  const article = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] article'), "nested comparison position");
+  await screen.click("Analyze position", article);
+  await screen.click("Analyze on Lichess", article);
+  await screen.paste("2. Nf3 Nc6", article);
+  returning = true;
+  await screen.visibility(true);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await screen.visibility(false);
+  await screen.until(() => contextResponse, "fresh context");
+  assert.equal(verifyNearby, undefined);
+  await act(async () => contextResponse(reply({ dataset: "profile" })));
+  await screen.until(() => verifyNearby, "fresh local comparison authorization");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => verifyNearby());
+  const field = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] textarea'), "restored local comparison paste");
+  await screen.click("Import PGN branches", field.closest('section[aria-label="Compare positions"]'));
+  assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "2. Nf3 Nc6");
+});
