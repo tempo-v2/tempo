@@ -10,7 +10,7 @@ import { StudyOpeningEditor, renderComparisonEditor } from "./edit_opening.jsx";
 import { MarkedCards } from "./marked_cards.jsx";
 import { DeleteOpeningCard, PersonalTacticEditor } from "./card_editors.jsx";
 import { OpeningBrowser } from "./opening_browser.jsx";
-import { isContinuationDraft } from "./opening_continuation.js";
+import { isContinuationDraft, readContinuation } from "./opening_continuation.js";
 import { Openings, Tactics } from "./library.jsx";
 import { Games } from "./games.jsx";
 import { Settings } from "./settings.jsx";
@@ -183,6 +183,7 @@ function App({ privateAccess }) {
   const [game, setGame] = useState(null);
   const [createOpening, setCreateOpening] = useState(false);
   const [draft, setDraft] = useState(null);
+  const [libraryMount, setLibraryMount] = useState(0);
   const [continuationSettlement, setContinuationSettlement] = useState(null);
   const parkedDrafts = useRef(new Map());
   const openingView = useRef({ page, openingTab, draft });
@@ -193,9 +194,11 @@ function App({ privateAccess }) {
   }
   function parkDraft(value) {
     const current = openingView.current;
-    if (current.page === "Openings" && current.openingTab === "Library" && sameContinuation(current.draft, value)) {
+    const adoptLibraryDraft = value.source === "library" && !isContinuationDraft(current.draft);
+    if (current.page === "Openings" && current.openingTab === "Library" &&
+        (sameContinuation(current.draft, value) || adoptLibraryDraft)) {
       openingView.current = { ...current, draft: value };
-      setDraft(draft => sameContinuation(draft, value) ? value : draft);
+      setDraft(draft => sameContinuation(draft, value) || adoptLibraryDraft && !isContinuationDraft(draft) ? value : draft);
     }
     parkedDrafts.current.set(value.dataset, value);
     sessionStorage.setItem(openingDraftFor(value.dataset), JSON.stringify(value));
@@ -235,7 +238,7 @@ function App({ privateAccess }) {
       saveRequest: expected.saveRequest, accepted, error });
     updateParkedContinuation(expected, current => accepted ? null : { ...current, saveRequest: null });
     if (currentEditor && accepted) {
-      if (expected.source === "game") setCreateOpening(false);
+      if (expected.source === "game" || expected.source === "library") setCreateOpening(false);
       if (expected.source === "browser" && originActive) openBoard();
     }
   }
@@ -263,6 +266,13 @@ function App({ privateAccess }) {
     try { parkDraft(route); } catch { /* The editor can still open. */ }
     setDraft({ ...route, resumed: true });
     setOpeningTab("Library");
+  }
+  function authorSavedAnalysis(route) {
+    if (readParkedDraft(route.dataset) || readContinuation(route.dataset)) throw new Error("Resume or discard the existing repertoire draft before adding these branches.");
+    openContinuation({ ...route, source: "browser", continuationId: crypto.randomUUID() });
+    setLibraryMount(value => value + 1);
+    setOpeningEdit(null);
+    setPage("Openings");
   }
   function openExplorerSettings() {
     setOpeningSettings(true);
@@ -355,7 +365,7 @@ function App({ privateAccess }) {
           </div>
         </section>)}
       {page === "Drill" && <Drill overlayOpen={Boolean(captureOpener)} playbackDelayMs={openingPlayback.delay} />}
-      {page === "Study" && openingEdit?.kind === "opening" && <StudyOpeningEditor target={openingEdit} sounds={sounds}
+      {page === "Study" && openingEdit?.kind === "opening" && <StudyOpeningEditor target={openingEdit} sounds={sounds} onAuthor={authorSavedAnalysis}
         onCancel={() => setOpeningEdit(null)}
         onPendingSave={() => { setOpeningEdit(null); setMarked(null); setOpeningTab("Library"); setPage("Openings"); }}
         onSaved={line => {
@@ -388,15 +398,16 @@ function App({ privateAccess }) {
         start={analysisStart} onStarted={() => setAnalysisStart(null)}
         readParkedDraft={readParkedDraft} onStudyOpening={chooseOpeningStudy}
         onCoverage={start => { setCoverageStart(start); setOpeningTab("Gaps"); }}
-        renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds })} />}
+        renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
       {page === "Openings" && openingTab==="Opening Patterns" && <OpeningPatterns onReplay={openGame} onDraft={addOpening} />}
       {page === "Openings" && openingTab==="Gaps" && <OpeningGaps start={coverageStart}
+        renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })}
         onSettings={openExplorerSettings} onDurableDenial={onCoverageSaveDenied} />}
-      {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency/>}
-      {page === "Openings" && openingTab==="Library" && <Openings sounds={sounds} beginCreate={createOpening} fromGame={draft}
+      {page === "Openings" && openingTab==="Review similar positions" && <RepertoireConsistency renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: authorSavedAnalysis })} />}
+      {page === "Openings" && openingTab==="Library" && <Openings key={libraryMount} sounds={sounds} onAuthor={authorSavedAnalysis} beginCreate={createOpening} fromGame={draft}
         onStudyOpening={chooseOpeningStudy} initialRepertoire={openingStudyBook}
         onContinueReply={start => { openBoard(); setAnalysisStart(start); }}
-        onContinuationDraft={isContinuationDraft(draft) ? parkDraft : undefined}
+        onContinuationDraft={parkDraft} readParkedDraft={readParkedDraft}
         onDiscardContinuation={expected => updateParkedContinuation(expected, () => null)}
         onBackToBoard={draft?.source === "browser" ? backToBoard : undefined}
         onBrowserReplacementSettled={browserReplacementSettled}

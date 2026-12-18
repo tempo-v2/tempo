@@ -382,13 +382,6 @@ pub(crate) async fn reserve_explicit(endpoint: Option<&Endpoint>, deadline: Inst
     Ok(ExplicitTurn { endpoint, _admission: admission, _reservation: reservation })
 }
 
-pub async fn evaluate(
-    endpoint: Option<&Endpoint>,
-    request: wire::EngineRequest,
-) -> wire::EngineReply {
-    evaluate_before(endpoint, request, Instant::now() + Duration::from_secs(5)).await
-}
-
 async fn evaluate_before(
     endpoint: Option<&Endpoint>,
     request: wire::EngineRequest,

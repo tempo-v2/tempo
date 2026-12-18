@@ -180,10 +180,18 @@ fn scan_repertoire(
             Ok(after.cursor)
         })
         .transpose()?;
+    let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+    if let Some(cursor) = &cursor {
+        check_positions(&cursor.positions, &withheld)?;
+    }
     let input =
         similarity::scan_snapshot(&tx, &basis.selection.repertoire, &basis.selection.color)?;
     tx.commit()?;
-    let result = similarity::close_pairs(input, cursor, stopped)?;
+    let result = similarity::close_pairs(input, cursor, &withheld, stopped)?;
+    // The scan is disposable. A new protected position cannot authorize the
+    // projection of a snapshot that was captured before the exercise began.
+    ensure!(crate::opening_disclosure::basis(&withheld) == crate::opening_disclosure::basis(
+        &crate::study_disclosure::withheld_opening_positions(db)?), Rejected::Withheld);
     let mut pairs = Vec::with_capacity(result.pairs.len());
     for pair in result.pairs {
         ensure!(!stopped(), optional_read::Unavailable);
@@ -220,9 +228,24 @@ fn describe(reply: &similarity::SimilarReply, other: &similarity::SimilarReply) 
     })
 }
 
+fn check_positions(positions: &[String], withheld: &[String]) -> Result<()> {
+    ensure!(!positions.iter().any(|position| withheld.contains(position)), Rejected::Withheld);
+    Ok(())
+}
+
+fn disclosed_route_positions(route: &chess::Route, positions: &mut Vec<String>, stopped: &dyn Fn() -> bool) -> Result<()> {
+    chess::visit_route(route, |_, board, _| {
+        ensure!(!stopped(), optional_read::Unavailable);
+        positions.push(chess::position_id(board));
+        Ok(())
+    })?;
+    Ok(())
+}
+
 fn load_pair(db: &Connection, address: &Address) -> Result<[catalog::AuthoredReplyPosition; 2]> {
     valid_address(address)?;
     address.basis.check(db)?;
+    check_positions(&address.positions, &crate::study_disclosure::withheld_opening_positions(db)?)?;
     let selection = &address.basis.selection;
     let load = |position: &str| {
         catalog::authored_reply_position(db, &selection.repertoire, &selection.color, position)?
@@ -241,6 +264,7 @@ fn load_pair(db: &Connection, address: &Address) -> Result<[catalog::AuthoredRep
 struct Routes {
     lines: [Option<String>; 2],
     limited: bool,
+    targets: [catalog::OpeningReplyTarget; 2],
 }
 
 pub async fn routes(database: PathBuf, address: Address) -> ViewResult {
@@ -270,6 +294,12 @@ pub async fn routes(database: PathBuf, address: Address) -> ViewResult {
                 wanted,
                 &check,
             )?;
+            let withheld = crate::study_disclosure::withheld_opening_positions(&tx)?;
+            for route in contexts.routes.values() {
+                let mut positions = Vec::new();
+                disclosed_route_positions(route, &mut positions, stopped)?;
+                check_positions(&positions, &withheld)?;
+            }
             let line = |i: usize| {
                 contexts
                     .routes
@@ -279,9 +309,13 @@ pub async fn routes(database: PathBuf, address: Address) -> ViewResult {
                     })
                     .transpose()
             };
+            let target = |i: usize| catalog::opening_comparison_target(
+                &tx, (&selection.repertoire, &selection.color), &address.positions[i], Some(&replies[i].version),
+            )?.ok_or_else(|| anyhow::Error::from(Rejected::Stale));
             Ok(Routes {
                 lines: [line(0)?, line(1)?],
                 limited: contexts.limited,
+                targets: [target(0)?, target(1)?],
             })
         },
         optional_read::encode,
@@ -331,6 +365,7 @@ fn comparison(
     board: &Chess,
     moves: &[String; 2],
     analysis: wire::ReplyComparison,
+    positions: &mut Vec<String>,
 ) -> Result<Option<(String, BoardEvidence)>> {
     let wire::ReplyComparison::Evaluated {
         engine,
@@ -353,7 +388,7 @@ fn comparison(
     ensure!(valid_score(best.score), Rejected::Invalid);
     let best_move = chess::parse_move(board, &best.first_move)?;
     let best_san = SanPlus::from_move(board.clone(), best_move).to_string();
-    let line = |movement: &String| {
+    let mut line = |movement: &String| {
         let root = lines
             .iter()
             .find(|root| &root.first_move == movement)
@@ -374,6 +409,7 @@ fn comparison(
         };
         let position = chess::position_id(&chess::board_at(&route, prefix.len())?);
         let variation = gap_pgn::line_text(&route, &position, last)?;
+        disclosed_route_positions(&chess::Route { fen: route.fen, moves: root.variation.clone() }, positions, &|| false)?;
         Ok(Line {
             score: root.score,
             variation,
@@ -491,12 +527,15 @@ pub(crate) async fn compare_addressed(
         let tx = db.transaction()?;
         initial(&tx)
     }).await.map_err(ApiError)?;
-    let evidence = compare_pair(engine.as_ref(), replies, deadline)
+    let mut disclosed_positions = Vec::new();
+    let evidence = compare_pair(engine.as_ref(), replies, deadline, &mut disclosed_positions)
         .await
         .map_err(ApiError)?;
+    if !matches!(evidence, Evidence::Compared { .. }) { disclosed_positions.clear(); }
     read_for_analysis(database, deadline, move |db, _| {
         let tx = db.transaction()?;
-        load(&tx).map(|_| ())
+        load(&tx)?;
+        check_positions(&disclosed_positions, &crate::study_disclosure::withheld_opening_positions(&tx)?)
     }).await.map_err(ApiError)?;
     Ok(Json(evidence).into_response())
 }
@@ -523,6 +562,7 @@ async fn compare_pair(
     engine: Option<&opening_engine::Endpoint>,
     replies: [catalog::AuthoredReplyPosition; 2],
     deadline: tokio::time::Instant,
+    disclosed_positions: &mut Vec<String>,
 ) -> Result<Evidence> {
     let boards = [
         chess::position(&replies[0].fen)?,
@@ -548,7 +588,7 @@ async fn compare_pair(
         if matches!(reply, wire::ReplyComparison::Busy) {
             return Ok(Evidence::Busy);
         }
-        match comparison(&boards[i], &moves, reply) {
+        match comparison(&boards[i], &moves, reply, disclosed_positions) {
             Ok(Some(board)) => comparisons.push(board),
             _ => return Ok(Evidence::Unavailable),
         }
@@ -595,7 +635,7 @@ impl Edit {
         &self,
         tx: &Connection,
         stopped: &dyn Fn() -> bool,
-    ) -> Result<opening_replacement::Replacement> {
+    ) -> Result<(opening_replacement::Replacement, Vec<String>)> {
         let replies = load_pair(tx, &self.address)?;
         let source = &replies[self.keep];
         let change = 1 - self.keep;
@@ -609,7 +649,7 @@ impl Edit {
             ensure!(!stopped(), optional_read::Unavailable);
             Ok(())
         };
-        opening_replacement::plan_reply(
+        let replacement = opening_replacement::plan_reply(
             tx,
             &selection.repertoire,
             &selection.color,
@@ -620,7 +660,16 @@ impl Edit {
                 version: &source.version,
             },
             &check,
-        )
+        )?;
+        let mut positions = self.address.positions.to_vec();
+        for line in &replacement.impact {
+            disclosed_route_positions(&line.before_route, &mut positions, stopped)?;
+            if let Some(route) = &line.after_route {
+                disclosed_route_positions(route, &mut positions, stopped)?;
+            }
+        }
+        check_positions(&positions, &crate::study_disclosure::withheld_opening_positions(tx)?)?;
+        Ok((replacement, positions))
     }
 }
 
@@ -631,7 +680,7 @@ pub async fn preview(database: PathBuf, edit: Edit) -> ViewResult {
         Instant::now() + READ_TIME, READ_STEPS,
         move |db, stopped| {
             let tx = db.transaction()?;
-            let replacement = edit.prepare(&tx, stopped)?;
+            let (replacement, _) = edit.prepare(&tx, stopped)?;
             let over_budget = !opening_authoring::replacement_fits(&tx, &replacement, catalog::ONLINE_WRITE_LIMIT)?;
             Ok(json!({ "command": command, "edit": edit, "impact": replacement.impact, "over_budget": over_budget }))
         }, optional_read::encode
@@ -664,7 +713,7 @@ pub async fn save(database: PathBuf, writer: writer::Writer, input: Confirm) -> 
                 if let Some(receipt) = opening_replacement::receipt(&tx, &on_disk)? {
                     return Ok(Err(receipt));
                 }
-                let replacement = edit.prepare(&tx, stopped)?;
+                let (replacement, disclosed_positions) = edit.prepare(&tx, stopped)?;
                 ensure!(
                     opening_authoring::replacement_fits(
                         &tx,
@@ -673,7 +722,7 @@ pub async fn save(database: PathBuf, writer: writer::Writer, input: Confirm) -> 
                     )?,
                     opening_replacement::OverBudget
                 );
-                Ok(Ok(replacement))
+                Ok(Ok((replacement, disclosed_positions)))
             }
         },
         |prepared, _, _| Ok(prepared),
@@ -681,8 +730,8 @@ pub async fn save(database: PathBuf, writer: writer::Writer, input: Confirm) -> 
     .await
     .map_err(ApiError)?;
     match prepared {
-        Ok(replacement) => writer
-            .foreground(move |db| commit(db, &edit, &input.command, replacement))
+        Ok((replacement, disclosed_positions)) => writer
+            .foreground(move |db| commit(db, &edit, &input.command, replacement, &disclosed_positions))
             .await
             .map(Json)
             .map_err(ApiError),
@@ -700,6 +749,7 @@ fn commit(
     edit: &Edit,
     command: &str,
     replacement: opening_replacement::Replacement,
+    disclosed_positions: &[String],
 ) -> Result<Value> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     edit.address.basis.selection.validate(&tx)?;
@@ -707,6 +757,7 @@ fn commit(
         return Ok(receipt);
     }
     edit.address.basis.check(&tx)?;
+    check_positions(disclosed_positions, &crate::study_disclosure::withheld_opening_positions(&tx)?)?;
     let before = tx.total_changes();
     let lines = opening_authoring::apply_replacement(
         &tx,

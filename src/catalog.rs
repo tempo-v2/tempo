@@ -1792,7 +1792,7 @@ fn restore_reply_metadata(db: &Connection, card: &str, title: &str, context: &st
     Ok(())
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum OpeningDestination {
     New,

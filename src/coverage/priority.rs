@@ -632,6 +632,21 @@ pub(crate) async fn inspect(
                 return Ok(json!({"status":"withheld"}));
             }
             let route = gap.route.ok_or(catalog::Stale)?;
+            let captured = gap.authority.ok_or(catalog::Stale)?;
+            ensure!(gap.combined, catalog::Stale);
+            if captured != AuthoringBasis::capture(&tx)? {
+                if let Err(error) = combined::revalidate(
+                    &tx, &gap.color, &route, &gap.position, &gap.variant_witnesses, stopped,
+                ) {
+                    ensure!(!stopped(), optional_read::Unavailable);
+                    if !error.is::<catalog::Stale>() {
+                        return Err(error);
+                    }
+                    return Ok(json!({"status":"stale","color":gap.color,"position":gap.position,
+                        "disclosure_basis":crate::opening_disclosure::basis(&protected),
+                        "dataset":address.dataset,"generation":address.generation,"ordinal":address.ordinal}));
+                }
+            }
             Ok(
                 json!({"status":"ready","route":route,"color":gap.color,"position":gap.position,
             "disclosure_basis":crate::opening_disclosure::basis(&protected),
@@ -1002,7 +1017,30 @@ mod tests {
                     let lead = format!("1. e4 {first} 2. {second_move} {second}");
                     let route = chess::parse_gap_pgn(&lead)?.main;
                     stage_gap(&db, generation, &route)?;
-                    let pgn = format!("{lead} 3. g3");
+                    let pgn = if ordinal == 0 {
+                        format!("{lead} 3. g3 h6 (3... Nf6 4. Bg2) 4. Bg2")
+                    } else { format!("{lead} 3. g3") };
+                    let mut followups = Vec::new();
+                    if ordinal == 0 {
+                        for (index, reply) in ["h6", "Nf6"].into_iter().enumerate() {
+                            let followup = chess::parse_gap_pgn(&format!("{lead} 3. g3 {reply}"))?.main;
+                            let position = chess::position_id(&chess::board_at(&followup, followup.moves.len())?);
+                            let mut row = published_gap(&db, generation, 0)?;
+                            row.position = position.clone();
+                            row.route = Some(followup);
+                            db.execute("INSERT INTO priority_gap_row VALUES(?1,?2,?3)",
+                                (generation, index + 1, serde_json::to_string(&row)?))?;
+                            followups.push(position);
+                        }
+                        db.execute("UPDATE priority_gap_stage SET next_ordinal=3 WHERE generation=?1", [generation])?;
+                    }
+                    let inspect_address = |index: usize| client.get(format!("http://127.0.0.1:{port}/api/coverage/priority/gap"))
+                        .query(&[("dataset", dataset.clone()), ("generation", generation.to_owned()), ("ordinal", index.to_string())])
+                        .send();
+                    for index in 1..=followups.len() {
+                        let result: Value = inspect_address(index).await?.error_for_status()?.json().await?;
+                        assert_eq!(result["status"], "ready");
+                    }
                     let draft = if linked {
                         json!({"address":{"kind":"priority","report":generation,"gap":0,"variant":target},"pgn":pgn})
                     } else {
@@ -1016,12 +1054,25 @@ mod tests {
                     if linked {
                         assert_eq!(preview["destination"], "variant");
                     } else {
-                        assert_eq!(preview["new_replies"], 1);
+                        assert_eq!(preview["new_replies"], if ordinal == 0 { 3 } else { 1 });
                     }
                     let save = json!({"dataset":dataset,"command":preview["command"],"draft":draft});
                     if ordinal == 0 {
                         let receipt: Value = post(save_endpoint, save.clone()).await?.error_for_status()?.json().await?;
                         assert_eq!(receipt["command"], save["command"]);
+                        for (index, position) in followups.iter().enumerate() {
+                            if linked {
+                                assert!(crate::opening_variants::has_local_coverage_address(&db, variant, position)?);
+                            } else {
+                                let reply = catalog::current_opening_reply(&db, &base, position)?.unwrap();
+                                assert_eq!(serde_json::from_str::<Value>(&reply.answers)?, json!(["f1g2"]));
+                            }
+                            let result: Value = inspect_address(index + 1).await?.error_for_status()?.json().await?;
+                            assert_eq!(result["status"], "stale");
+                            assert_eq!(result["position"], *position);
+                            assert_eq!(result["ordinal"], index + 1);
+                            assert!(result.get("route").is_none());
+                        }
                         accepted = Some((save.clone(), receipt));
                     }
                     if ordinal <= 1 {

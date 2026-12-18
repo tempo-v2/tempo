@@ -130,6 +130,7 @@ command!(
 
 pub(crate) struct OpeningSave {
     pub(crate) plan: catalog::OpeningPlan,
+    pub(crate) variations: Vec<catalog::OpeningPlan>,
     pub(crate) positions: Vec<String>,
     pub(crate) dataset: Option<String>,
     pub(crate) identity: Option<super::opening_authoring::SaveIdentity>,
@@ -170,6 +171,7 @@ command!(
         super::opening_authoring::apply_in_destination(
             db,
             &input.plan,
+            &input.variations,
             input.destination.as_ref(),
             input.source.as_deref(),
             input.dataset.as_deref(),

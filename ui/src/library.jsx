@@ -1,10 +1,11 @@
 import { useBoardDetails } from "./exercise_layout.jsx";
 import {
-  AnalyzeLine, EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection,
+  AnalyzeLine, EditOpening, renderComparisonEditor, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection,
   useLineEditStatus, usePendingLineEdit,
 } from "./edit_opening.jsx";
-import { PositionEngineReview } from "./position_engine_review.jsx";
-import { SimilarMoves } from "./similar_moves.jsx";
+import { mergeAnalysisBranches } from "./analysis_pgn.js";
+import { StockfishContinuation } from "./stockfish_continuation.jsx";
+import { useWorkspaceAnalysis, WorkspaceBoard, WorkspaceTools, useWorkspacePgnImport } from "./opening_workspace.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Study } from "./study.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
@@ -13,7 +14,7 @@ import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo
 import { Chess } from "chess.js";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
-import { AnalysisBoard, Replay, play, position } from "./board.jsx";
+import { Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { isContinuationDraft, retainContinuation, settleLineSave, settleReplacement, startLineSave } from "./opening_continuation.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
@@ -23,7 +24,7 @@ import {
 
 const repertoireLinesPath = (book, dataset) => repertoirePath(book) + "/lines?" + new URLSearchParams({ dataset });
 
-const emptyList = { rows: [], error: null, busy: false, more: false, disclosureChange: null };
+const emptyList = { rows: [], error: null, busy: false, more: false, disclosureChange: null, disclosureBasis: null };
 
 function useList(endpoint, dataset) {
   const [list, setList] = useState(() => ({ ...emptyList, session: { endpoint, dataset } }));
@@ -89,13 +90,15 @@ function useList(endpoint, dataset) {
         tail = page.at(-1)?.id;
         update(({ rows }) => ({
           disclosureChange,
+          disclosureBasis: basis,
           rows: appendPage ? [...rows, ...page] : page,
           more: page.length === 100,
           error: null,
         }));
       } catch (failure) {
         if (!active || current.signal.aborted) return;
-        const error = { message: failure.message, append: appendPage, code: failure.code };
+        const error = { message: failure.message, append: appendPage, code: failure.code,
+          retryable: !["stale_dataset", "opening_answer_withheld"].includes(failure.code) };
         if (error.code === "stale_dataset") {
           retired = true;
           update(() => ({ ...emptyList, error }));
@@ -135,8 +138,8 @@ function useList(endpoint, dataset) {
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
   }, [session]);
-  const { rows, busy, more, error, disclosureChange } = list;
-  return { rows, busy, more, error, disclosureChange, load, refresh };
+  const { rows, busy, more, error, disclosureChange, disclosureBasis } = list;
+  return { rows, busy, more, error, disclosureChange, disclosureBasis, load, refresh };
 }
 
 export function More({ list }) {
@@ -227,7 +230,7 @@ function decodeOpeningPreview(body) {
   return route;
 }
 
-export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuationDraft, onDiscardContinuation, onBackToBoard,
+export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuationDraft, onDiscardContinuation, onBackToBoard, onAuthor, readParkedDraft,
   continuationSettlement, onContinuationSaveSettled, onBrowserReplacementSettled, onStudyOpening, initialRepertoire, onContinueReply }) {
   const { notify, dismiss } = useNotifications();
   const renameToast = useRef(null);
@@ -240,8 +243,12 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       dismiss(renameToast.current);
     };
   }, [dismiss]);
-  const [selectedRepertoire, setSelectedRepertoire] = useState(() => initialRepertoire
-    ? { ...initialRepertoire, key: repertoireKey(initialRepertoire) } : null);
+  const [selectedRepertoire, setSelectedRepertoire] = useState(() => {
+    const branch = fromGame?.source === "library" && fromGame.draftBranch;
+    const book = branch ? { id: branch.repertoire, color: branch.color, dataset: branch.dataset,
+      example_line: fromGame.destination?.example_line ?? "Repertoire" } : initialRepertoire;
+    return book ? { ...book, key: repertoireKey(book) } : null;
+  });
   const [rename, setRename] = useState(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [renameError, setRenameError] = useState("");
@@ -249,13 +256,15 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const [nameRefresh, setNameRefresh] = useState(null);
   const [draft, setDraft] = useState(() => fromGame ? {
     fen: fromGame.fen, moves: fromGame.moves, start_at: fromGame.start_at,
+    ...(fromGame.variations?.length ? { variations: fromGame.variations } : {}),
   } : initial);
-  const [draftBranch, setDraftBranch] = useState(null);
+  const [draftBranch, setDraftBranch] = useState(fromGame?.source === "library" ? fromGame.draftBranch ?? null : null);
   const [continuation, setContinuation] = useState(() => isContinuationDraft(fromGame) ? {
     source: fromGame.source, dataset: fromGame.dataset, id: fromGame.continuationId,
     uncoveredReply: fromGame.uncoveredReply,
   } : null);
   const gameDraft = continuation?.source === "game";
+  const libraryDraft = continuation?.source === "library";
   const uncoveredReply = continuation?.uncoveredReply;
   const continuationDataset = continuation?.dataset;
   const continuationId = continuation?.id;
@@ -266,6 +275,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const [selectedEdit, setEditing] = useState(null);
   const [confirmedReply, setConfirmedReply] = useState(null);
   const [selectedLine, setOpening] = useState(null);
+  const [savedAnalysisProof, setSavedAnalysisProof] = useState(null);
+  const [savedAnalysisCheck, setSavedAnalysisCheck] = useState(null);
   const [dataset, setDataset] = useState(null);
   const [contextVerified, setContextVerified] = useState(false);
   const [libraryProfileChanged, setLibraryProfileChanged] = useState(false);
@@ -282,8 +293,13 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     if (catalogChanged) setLibraryProfileChanged(true);
   }, [catalogChanged]);
   const canUseLibrary = Boolean(catalogDataset) && !catalogChanged;
-  const editing = canUseLibrary ? selectedEdit : null;
-  const opening = canUseLibrary ? selectedLine : null;
+  const activeSavedAnalysis = selectedEdit && !selectedEdit.initialMovement
+    ? selectedEdit : analysisPly !== null ? selectedLine : null;
+  const retainedAnalysis = activeSavedAnalysis && savedAnalysisProof?.line === activeSavedAnalysis;
+  const savedAnalysisAuthorized = Boolean(!document.hidden && canUseLibrary && (!retainedAnalysis ||
+    savedAnalysisCheck?.line === activeSavedAnalysis && savedAnalysisCheck.ready));
+  const editing = canUseLibrary || retainedAnalysis && selectedEdit === activeSavedAnalysis ? selectedEdit : null;
+  const opening = canUseLibrary || retainedAnalysis && selectedLine === activeSavedAnalysis ? selectedLine : null;
   const draftProfileChanged = Boolean(draftDataset &&
     (dataset && !matchingDraftDataset || catalogChanged));
   const canUseDraftProfile = contextVerified && matchingDraftDataset && !catalogChanged &&
@@ -327,6 +343,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     setSaveRequest(null);
     if (continuationSettlement.accepted) {
       setContinuation(null);
+      setDraftDataset(null);
       setCreating(false);
       setDraftPaused(false);
     } else {
@@ -365,22 +382,54 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     const origin = draftPresentation.current;
     return () => mounted.current && draftPresentation.current === origin;
   }
-  const game = drafting ? position(draft) : null;
-  const legal = game?.moves({ verbose: true }).map(({ from, to, promotion }) => from + to + (promotion ?? ""));
+  const [draftCursor, setDraftCursor] = useState(null);
+  const draftPly = Math.min(draftCursor ?? draft.moves.length, draft.moves.length);
+  const shownDraft = { fen: draft.fen, moves: draft.moves.slice(0, draftPly) };
+  const draftGame = useMemo(() => position(shownDraft), [draft.fen, draft.moves, draftPly]);
+  const game = drafting ? draftGame : null;
+  const draftHistory = drafting ? position(draft).history({ verbose: true }) : [];
+  const [showDraftAnalysis, setShowDraftAnalysis] = useState(false);
+  const [draftComparing, setDraftComparing] = useState(false);
+  useLayoutEffect(() => {
+    if (!creating || draftPaused || selectedLine || !showDraftAnalysis) setDraftComparing(false);
+  }, [creating, draftPaused, selectedLine, showDraftAnalysis]);
+  const optionalDraftEnabled = drafting && canUseDraftProfile && draftPly >= draft.start_at && !busy && !holdDraft;
+  const canExtendDraft = draftPly >= draft.start_at && !busy && !holdDraft && !draftComparing;
+  const draftToolAddress = useMemo(() => ({
+    enabled: optionalDraftEnabled && !draftComparing,
+    key: JSON.stringify([dataset, continuationId, destination, color, draft.start_at, draft.fen, draft.moves.slice(0, draftPly)]),
+  }), [optionalDraftEnabled, draftComparing, dataset, continuationId, destination, color, draft, draftPly, showDraftAnalysis]);
+  const currentDraftTool = useRef(draftToolAddress);
+  useLayoutEffect(() => { currentDraftTool.current = draftToolAddress; }, [draftToolAddress]);
 
-  function appendMove(move) {
-    if (continuation && (busy || holdDraft)) return;
-    const board = position(draft);
-    const played = play(board, move);
-    sounds.play(moveCue(played, board));
-    editDraft({ ...draft, moves: [...draft.moves, move] });
+  function useAnalyzedDraft(moves, variations = draft.variations) {
+    if (!mounted.current || document.hidden || !draftToolAddress.enabled || currentDraftTool.current !== draftToolAddress) return;
+    if ([moves, ...(variations ?? [])].some(branch => branch.length < draft.start_at ||
+        draft.moves.slice(0, draft.start_at).some((move, index) => branch[index] !== move))) return;
+    const [selected, ...alternatives] = mergeAnalysisBranches(
+      [draft.moves, ...(draft.variations ?? [])], [moves, ...(variations ?? [])]);
+    if (selected) editDraft({ ...draft, moves: selected, variations: alternatives });
   }
 
-  function appendContinuation(moves) {
-    if (busy || holdDraft) return;
-    const board = position(draft);
-    for (const move of moves) play(board, move);
-    resetDraft({ ...draft, moves: [...draft.moves, ...moves] });
+  const draftAnalysis = useWorkspaceAnalysis({ game: draftGame, route: shownDraft,
+    book: saveDestination, dataset, active: optionalDraftEnabled && showDraftAnalysis && !draftComparing });
+
+  const pgnImport = useWorkspacePgnImport({ route: shownDraft, color,
+    active: optionalDraftEnabled && showDraftAnalysis && !draftComparing,
+    scope: [dataset, continuationId, destination === "new" ? "new" : saveDestination?.id,
+      saveDestination?.color, color, draft.start_at, draftBranch?.line, creating, draftPaused, showDraftAnalysis, catalogChanged],
+    onImport: useAnalyzedDraft, onChoose: useAnalyzedDraft });
+
+  function appendMove(move) {
+    if (!canExtendDraft) return;
+    const board = position(shownDraft);
+    const played = play(board, move);
+    sounds.play(moveCue(played, board));
+    if (draft.moves[draftPly] === move) { setDraftCursor(draftPly + 1); return; }
+    const [selected, ...alternatives] = mergeAnalysisBranches(
+      [draft.moves, ...(draft.variations ?? [])], [[...shownDraft.moves, move]]);
+    editDraft({ ...draft, moves: selected, variations: alternatives });
+    setDraftCursor(draftPly + 1);
   }
 
   function cancelSource() {
@@ -388,20 +437,20 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     sourceRequest.current = null;
     setCheckingReplacement(false);
   }
-  const concealSavedView = useEffectEvent(scope => {
+  const concealSavedView = useEffectEvent((scope, preserveAnalysis = false) => {
     if (!scope && renameToast.current) {
       dismiss(renameToast.current);
       renameToast.current = null;
     }
     const inScope = line => line && (!scope ||
       line.repertoire_id === scope.id && line.color === scope.color && line.dataset === scope.dataset);
-    if (inScope(selectedLine)) {
+    if (inScope(selectedLine) && !(preserveAnalysis && retainedAnalysis && selectedLine === activeSavedAnalysis)) {
       setOpening(null);
       setAnalysisPly(null);
       setAnalysisLineChanged(false);
       setPly(0);
     }
-    if (inScope(selectedEdit)) setEditing(null);
+    if (inScope(selectedEdit) && !(preserveAnalysis && retainedAnalysis && selectedEdit === activeSavedAnalysis)) setEditing(null);
     if (!scope || (confirmedReply?.book.id === scope.id && confirmedReply.book.color === scope.color)) {
       setConfirmedReply(null);
     }
@@ -412,13 +461,22 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     }
   });
   useLayoutEffect(() => {
-    if (!canUseLibrary) concealSavedView();
+    if (!canUseLibrary) concealSavedView(undefined, !catalogChanged);
     else if (list.disclosureChange || list.error?.code === "opening_answer_withheld") {
-      concealSavedView(selectedRepertoire);
+      const retryAnalysis = retainedAnalysis && list.error?.retryable;
+      if (retryAnalysis) {
+        setSavedAnalysisCheck({ line: activeSavedAnalysis, error: list.error.message });
+      }
+      concealSavedView(selectedRepertoire, retryAnalysis);
     }
-  }, [canUseLibrary, list.disclosureChange, list.error?.code, selectedRepertoire]);
+  }, [canUseLibrary, catalogChanged, list.disclosureChange, list.error, selectedRepertoire, retainedAnalysis, activeSavedAnalysis]);
   useEffect(() => {
-    const hide = () => { if (document.hidden) setContextVerified(false); };
+    const hide = () => {
+      if (document.hidden) {
+        setSavedAnalysisCheck(null);
+        setContextVerified(false);
+      }
+    };
     document.addEventListener("visibilitychange", hide);
     return () => {
       document.removeEventListener("visibilitychange", hide);
@@ -441,6 +499,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   }
 
   function editDraft(next) {
+    setDraftCursor(null);
     cancelSource();
     setReplyConflict(null);
     setReplacementPreview(null);
@@ -450,6 +509,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     setCreating(true);
     setDraftPaused(false);
     setContinuation(null);
+    setDraftDataset(null);
     setStartingText("");
     const branching = branchAt !== undefined;
     setDraftBranch(branching ? { line: source.id, dataset: source.dataset,
@@ -509,8 +569,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     }
   }
   function continuationDraft(overrides = {}) {
-    return { ...draft, name, color, destination, source: continuation.source, dataset: continuationDataset,
-      ...(gameDraft ? { uncoveredReply } : {}),
+    return { ...draft, name, color, destination, source: continuation?.source, dataset: continuationDataset,
+      ...(gameDraft ? { uncoveredReply } : {}), ...(draftBranch ? { draftBranch } : {}),
       continuationId, replacementEntry, replacementSaved, saveRequest, retainedDestination,
       possibleReplacement: fromGame?.possibleReplacement, ...overrides };
   }
@@ -523,13 +583,16 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     }
   });
   useEffect(() => {
-    if (drafting && !saveSuperseded && (browserDataset || gameDraft && parkGameEdits && !holdDraft)) parkContinuationDraft();
+    if (drafting && !saveSuperseded && (browserDataset || (libraryDraft || gameDraft && parkGameEdits) && !holdDraft)) parkContinuationDraft();
   }, [draft, name, color, destination, replacementEntry, replacementSaved, saveRequest, drafting,
-    saveSuperseded, browserDataset, gameDraft, parkGameEdits, holdDraft]);
+    saveSuperseded, browserDataset, gameDraft, libraryDraft, parkGameEdits, holdDraft]);
 
   async function effectiveStart(signal) {
     if (!browserDataset || !saveDestination) return browserDataset && destination === "new" ? 0 : draft.start_at;
     if (retainedDestination && choiceKey(retainedDestination) === choiceKey(saveDestination)) return draft.start_at;
+    // A different destination has no verified common authored lead-in. Publish
+    // every branch from the shared root and let the writer check its replies.
+    if (draft.variations?.length) return 0;
     const reply = await disposableAttempt("openings/browse/anchor", {
       dataset: browserDataset, moves: draft.moves, book: { id: saveDestination.id, color: saveDestination.color },
     }, signal);
@@ -589,7 +652,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
 
   async function save(event) {
     event.preventDefault();
-    if (busy || saveSuperseded || !destination || !canUseDraftProfile || (saveDestination && !canUseLibrary) ||
+    if (draftComparing || busy || saveSuperseded || !destination || !canUseDraftProfile || (saveDestination && !canUseLibrary) ||
       (browserDataset && replacementEntry)) return;
     const originActive = captureDraftPresentation();
     cancelSource();
@@ -599,12 +662,19 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
 
     setBusy(true);
     setOfflineDraft(null);
+    const saveDataset = continuationDataset ?? (draft.variations?.length ? dataset : null);
+    const saveSource = continuation?.source ?? "library";
+    const saveId = continuationId ?? (saveDataset ? crypto.randomUUID() : null);
     const request = saveRequest ?? {
       name: displayedName, color: saveDestination?.color ?? color, route: { fen: draft.fen, moves: draft.moves }, start_at: draft.start_at,
-      ...(draftDataset || saveDestination ? { dataset: draftDataset ?? dataset } : {}),
-      ...(continuationDataset ? { request: crypto.randomUUID() } : {}),
+      ...(draft.variations?.length ? { variations: draft.variations.map(moves => ({ fen: draft.fen, moves })) } : {}),
+      ...(saveDataset || draftDataset || saveDestination ? { dataset: saveDataset ?? draftDataset ?? dataset } : {}),
+      ...(saveDataset ? { request: crypto.randomUUID() } : {}),
       destination: destination === "new" ? { kind: "new" } : { kind: "existing", repertoire_id: saveDestination.id },
     };
+    const saveCheckpoint = () => continuationDraft({
+      source: saveSource, dataset: saveDataset, continuationId: saveId, saveRequest: request,
+    });
     let result;
     let savePrepared = Boolean(saveRequest);
     try {
@@ -620,23 +690,30 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         }
         if (anchorRequest.signal.aborted || !originActive()) return;
         if (request.start_at >= request.route.moves.length) throw new Error("Play your reply before saving the continuation.");
-        if (continuationDataset) {
-          const checkpoint = continuationDraft({ saveRequest: request });
+        if (saveDataset) {
+          if (!continuation && readParkedDraft?.(saveDataset)) {
+            throw new Error("Resume or discard the retained opening continuation before starting another save.");
+          }
+          const checkpoint = saveCheckpoint();
           await retainContinuation(checkpoint);
           savePrepared = true;
           if (!originActive()) return;
+          if (!continuation) {
+            setContinuation({ source: saveSource, dataset: saveDataset, id: saveId });
+            setDraftDataset(saveDataset);
+          }
           setSaveRequest(request);
           try { onContinuationDraft(checkpoint); } catch { /* The durable request is already retained. */ }
         }
       }
       const deliver = () => commandAttempt("openings", request, AUTHORING_ATTEMPT_MS);
-      if (continuationDataset) {
-        const delivery = await startLineSave(continuationId, request, () => originActive() ? deliver() : undefined);
+      if (saveDataset) {
+        const delivery = await startLineSave(saveId, request, () => originActive() ? deliver() : undefined);
         if (!delivery) {
           if (originActive()) {
             setSaveSuperseded(true);
             setDraftError("This save is no longer pending. Open Browse to check for a retained draft.");
-            try { onDiscardContinuation(continuationDraft({ saveRequest: request })); }
+            try { onDiscardContinuation(saveCheckpoint()); }
             catch { /* This editor cannot send the stale request. */ }
           }
           return;
@@ -644,13 +721,13 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         if (!delivery.response) return;
         result = await delivery.response;
       } else result = await deliver();
-      if (continuationDataset && !isContinuationSaveReceipt(result, request)) {
+      if (saveDataset && !isContinuationSaveReceipt(result, request)) {
         throw new Error("The save confirmation was incomplete. Retry this save.");
       }
-      if (continuationDataset) {
+      if (saveDataset) {
         try {
-          await settleLineSave(continuationDataset, continuationId, request.request, true);
-          onContinuationSaveSettled(continuationDraft({ saveRequest: request }), { accepted: true, originActive: originActive() });
+          await settleLineSave(saveDataset, saveId, request.request, true);
+          onContinuationSaveSettled(saveCheckpoint(), { accepted: true, originActive: originActive() });
         } catch {
           if (mounted.current) notify("Line saved. The retained continuation could not be cleared.");
           return;
@@ -662,18 +739,18 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         return;
       }
       const rejected = savePrepared && isContinuationSaveRejection(error);
-      if (continuationDataset && rejected) {
+      if (saveDataset && rejected) {
         try {
-          await settleLineSave(continuationDataset, continuationId, request.request, false);
+          await settleLineSave(saveDataset, saveId, request.request, false);
         } catch {
           if (mounted.current) setDraftError("Could not settle this saved request in the browser. Retry the exact save.");
           return;
         }
-        try { onContinuationSaveSettled(continuationDraft({ saveRequest: request }), { accepted: false, error: error.message }); }
+        try { onContinuationSaveSettled(saveCheckpoint(), { accepted: false, error: error.message }); }
         catch { if (mounted.current) notify("Save rejected. The parked continuation could not be updated."); }
       }
       if (!originActive()) return;
-      setDraftError(gameDraft && savePrepared && !rejected
+      setDraftError(saveDataset && savePrepared && !rejected
         ? "The save could not be confirmed. Retry the same save."
         : error.message);
       if (typeof error.replies?.saved === "string" && typeof error.replies?.proposed === "string") {
@@ -682,7 +759,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       if (browserDataset && rejected && saveDestination && error.code === "opening_reply_conflict" && error.replies) {
         void previewRejectedReplacement(request.start_at, originActive);
       }
-      if (error.code === "content_over_budget" && (!continuationDataset || rejected)) setOfflineDraft(request);
+      if (error.code === "content_over_budget" && (!saveDataset || rejected)) setOfflineDraft(request);
       return;
     } finally { if (mounted.current) setBusy(false); }
     if (!originActive()) return;
@@ -693,7 +770,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       setDraftPaused(false);
     }
     setSavedRevision(revision => revision + 1);
-    if (!continuationDataset) onSaved();
+    if (!saveDataset) onSaved();
     if (request.destination.kind === "new") loadRepertoires();
     refreshSavedRepertoire(result?.repertoire, request.dataset ?? dataset);
   }
@@ -722,6 +799,42 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       if (!signal.aborted) setContextFailure(failure.message);
     }
   }, undefined, { refreshOnReturn: true }), [contextAttempt]);
+  useEffect(() => {
+    if (!canUseLibrary || !retainedAnalysis || savedAnalysisCheck || document.hidden) return;
+    const { line, after, basis } = savedAnalysisProof;
+    function admit(rows) {
+      const found = Array.isArray(rows) && !rows.some(row => row.dataset !== line.dataset) &&
+        rows.find(row => row.id === line.id && row.dataset === line.dataset &&
+          row.repertoire_id === line.repertoire_id && row.color === line.color && row.revision === line.revision &&
+          row.start_at === line.start_at && row.route?.fen === line.route.fen &&
+          JSON.stringify(row.route.moves) === JSON.stringify(line.route.moves));
+      setSavedAnalysisCheck(found ? { line, ready: true } : { line, error: "The saved line changed or is unavailable. Return to saved lines to reopen it." });
+    }
+    // A just-refreshed first page already provides the addressed authority.
+    // For a retained later page use its existing cursor and disclosure basis.
+    if (scopedRepertoire?.id === line.repertoire_id && scopedRepertoire.color === line.color) {
+      if (!list.disclosureBasis || list.error || list.busy) return;
+      if (!after || list.disclosureBasis !== basis) {
+        admit(after ? null : list.rows);
+        return;
+      }
+    }
+    const query = new URLSearchParams({ disclosure_basis: after ? basis : "" });
+    if (after) query.set("after", after);
+    return visibleRead(async signal => {
+      try {
+        const page = await readViewWithRetry(repertoireLinesPath({ id: line.repertoire_id, color: line.color }, line.dataset)
+          + "&" + query, signal);
+        if (signal.aborted || document.hidden) return;
+        admit(page?.kind === "page" && page.disclosure_basis && (!after || page.disclosure_basis === basis) ? page.rows : null);
+      } catch (failure) {
+        if (!signal.aborted && !document.hidden) {
+          if (failure.code === "stale_dataset") setLibraryProfileChanged(true);
+          setSavedAnalysisCheck({ line, error: failure.message });
+        }
+      }
+    });
+  }, [canUseLibrary, retainedAnalysis, savedAnalysisProof, savedAnalysisCheck, scopedRepertoire, list.disclosureBasis, list.rows, list.error, list.busy]);
   useEffect(() => {
     if (!nameRefresh || !canUseLibrary) return;
     const { entry, view } = nameRefresh;
@@ -787,7 +900,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     catch (failure) { message += " " + failure.message; }
     if (mounted.current) setDraftError(message);
   }
-  const checkingEdit = useLineEditStatus(editing || analysisPly !== null ? null : pendingEdit, {
+  const checkingEdit = useLineEditStatus(editing || draftComparing || analysisPly !== null ? null : pendingEdit, {
     onSaved: finishRecoveredEdit, onRejected: (problem, entry) => {
       if (replacementEntry?.command.request === entry.command.request) return showReplacementRejection(problem, entry);
       if (mounted.current) setLineEditError(problem.message);
@@ -825,7 +938,17 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       repertoire_id: saveDestination.id, initialMovement: preview.proposed });
   }
 
+  function retainSavedAnalysis(line) {
+    const index = list.rows.findIndex(row => row.id === line.id);
+    const pageStart = index >= 0 ? Math.floor(index / 100) * 100 : 0;
+    const after = pageStart ? list.rows[pageStart - 1].id : "";
+    setSavedAnalysisProof({ line, after, basis: list.disclosureBasis ?? "" });
+    setSavedAnalysisCheck({ line, ready: true });
+  }
+
   function openEditor(line) {
+    if (!canUseLibrary) return;
+    retainSavedAnalysis(line);
     setConfirmedReply(null);
     cancelSource();
     setEditing(line);
@@ -846,8 +969,18 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     focusReplay.current = false;
     if (!desktop) replayHeading.current?.focus();
   }, [desktop, opening, ply]);
-  if (opening && analysisPly !== null) return <AnalyzeLine key={opening.id}
-    line={opening} startPly={analysisPly} sounds={sounds} backLabel="Back to saved line" authored
+  function savedAnalysisStatus() {
+    if (savedAnalysisAuthorized) return null;
+    const message = contextFailure || savedAnalysisCheck?.error;
+    return <section aria-label="Saved line authorization">
+      <p role={message ? "alert" : "status"}>{message || "Checking the saved line…"}</p>
+      {contextFailure && <button onClick={() => setContextAttempt(value => value + 1)}>Retry profile check</button>}
+      {!contextFailure && savedAnalysisCheck?.error && <button onClick={() => { list.load(); setSavedAnalysisCheck(null); }}>Retry saved line</button>}
+      <button onClick={() => { setEditing(null); setOpening(null); setAnalysisPly(null); }}>Back to saved lines</button>
+    </section>;
+  }
+  if (opening && analysisPly !== null) return <><AnalyzeLine key={opening.id} authorized={savedAnalysisAuthorized}
+    line={opening} startPly={analysisPly} sounds={sounds} backLabel="Back to saved line" authored onAuthor={onAuthor}
     onBack={() => {
       setAnalysisPly(null);
       if (analysisLineChanged) setOpening(null);
@@ -856,8 +989,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       if (updated.repertoire?.id === opening.repertoire_id) setAnalysisLineChanged(true);
       refreshSavedRepertoire(updated.repertoire, updated.dataset);
       setSavedRevision(value => value + 1);
-    }} />;
-  if (editing) return <EditOpening line={editing} sounds={sounds} onCancel={() => setEditing(null)}
+    }} />{savedAnalysisStatus()}</>;
+  if (editing) return <><EditOpening authorized={savedAnalysisAuthorized} line={editing} sounds={sounds} onAuthor={onAuthor} onCancel={() => setEditing(null)}
     initialPly={editing.initialMovement ? editing.ply : null} initialMovement={editing.initialMovement}
     saveLabel={editing.initialMovement ? "Confirm reply replacement" : undefined}
     onTerminalRejection={editing.initialMovement ? rejectBrowserReplacement : undefined}
@@ -897,7 +1030,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       refreshSavedRepertoire(updated.repertoire, entry.command.dataset);
       setSavedRevision(revision => revision + 1);
       onSaved();
-    }} />;
+    }} />{savedAnalysisStatus()}</>;
   const hasBoard = Boolean(opening || drafting);
   const showGameDraft = gameDraft && drafting;
   function browseRepertoire(entry) {
@@ -1086,6 +1219,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
 
       resetDraft(initial);
       setContinuation(null);
+      setDraftDataset(null);
       setStartingText("");
       setName("");
       setDraftError("");
@@ -1101,7 +1235,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   }
 
   async function detachGameDraft(signal) {
-    if (!gameDraft) return true;
+    if (!gameDraft && !libraryDraft) return true;
     const originActive = captureDraftPresentation();
     try {
       await settleLineSave(continuationDataset, continuationId, null, true);
@@ -1128,6 +1262,17 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     (replacementPreview || fromGame?.possibleReplacement && saveDestination && !replacementSaved);
   return <section aria-label="Openings"><h1>{browserDataset ? "Save analysis line" : "Openings"}</h1>
     {browserDataset && <button type="button" disabled={busy || holdDraft} onClick={onBackToBoard}>Back to analysis</button>}
+    {libraryDraft && !savedBranchVisible && canUseDraftProfile && <section aria-label="Retained library draft">
+      <p role="status">The saved starting position must be available before displaying this draft.</p>
+      {saveRequest ? <button type="button" disabled={busy || saveSuperseded} onClick={save}>Retry save</button>
+        : <button type="button" disabled={busy} onClick={async () => {
+          if (!await detachGameDraft()) return;
+          setDraftBranch(null);
+          setDraftDataset(null);
+          setCreating(false);
+        }}>Discard line draft</button>}
+      {draftError && <p role="alert">{draftError}</p>}
+    </section>}
     {reviewReply && <section aria-label="Replace saved reply">
       <h2>Replace the saved reply</h2>
       <p>Review which variations will change, then confirm the replacement.</p>
@@ -1145,7 +1290,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       onClick={() => onContinueReply(confirmedReply)}>Continue from the saved reply</button>}
     {draftProfileChanged && <p role="alert">This draft belongs to another Tempo profile.</p>}
     <div className={hasBoard ? "split openings-layout" + (opening ? " opening-replay" : "") : undefined}>
-      <div className="openings-board" hidden={!hasBoard}>
+      <div className="openings-board" hidden={!hasBoard} inert={draftComparing || undefined}>
         {opening ? <>{!desktop && <>
           <button onClick={() => {
             focusSaved.current = true;
@@ -1160,7 +1305,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             <div className="controls">
               {onStudyOpening && <button disabled={!canUseLibrary} onClick={() => studyLine(opening)}>Study line</button>}
               <button className="primary" disabled={lineEditBlocked} onClick={() => openEditor(opening)}>Edit line</button>
-              <button type="button" onClick={() => setAnalysisPly(ply)}>Analyze position</button>
+              <button type="button" onClick={() => { retainSavedAnalysis(opening); setAnalysisPly(ply); }}>Analyze position</button>
               {creating ? <button onClick={() => {
                 setOpening(null);
                 setDraftPaused(false);
@@ -1170,11 +1315,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
               </>}
             </div>
           </Replay>
-        </> : drafting && <AnalysisBoard game={game} legal={legal} orientation={color} identity="opening-editor"
-          threatScope={continuationId ?? "draft"}
-          onRejectedMove={() => sounds.play("illegal")}
-          locked={Boolean(continuation && (busy || holdDraft))}
-          onMove={appendMove} />}
+        </> : drafting && <WorkspaceBoard game={game} orientation={color} identity="opening-editor"
+          threatScope={continuationId ?? "draft"} analysis={draftAnalysis} history={draftHistory}
+          ply={draftPly} seek={setDraftCursor} onRejectedMove={() => sounds.play("illegal")}
+          onMove={canExtendDraft ? appendMove : undefined} />}
       </div>
       <div className="openings-details" ref={details} tabIndex={desktop && hasBoard ? 0 : undefined}
         role="region" aria-label="Opening details">
@@ -1187,10 +1331,38 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         {showGameDraft && <h2 className="opening-draft-heading" tabIndex={-1} ref={draftHeading}>{uncoveredReply ? `New line after ${uncoveredReply}` : "New line from game"}</h2>}
         <div className="openings-controls" hidden={!hasBoard}>
           <div ref={setControlsTarget} />
-          {drafting && draftControls}
-          {(showGameDraft || drafting && replacementSaved) && Boolean(dataset) && canUseDraftProfile && !busy && !holdDraft && <PositionEngineReview key={JSON.stringify([dataset, draft.fen, draft.moves])}
-            board={game} onUse={appendMove} onUseLine={appendContinuation} />}
-          {drafting && <form onSubmit={save}>
+          {drafting && <div inert={draftComparing || undefined}>{draftControls}</div>}
+          {drafting && draftPly < draft.start_at && <p role="status">Return to the starting position to continue editing this line.</p>}
+          {(showGameDraft || drafting && replacementSaved) && Boolean(dataset) && optionalDraftEnabled && !showDraftAnalysis &&
+            <StockfishContinuation key={draftToolAddress.key} board={game} onUseLine={moves => useAnalyzedDraft([...shownDraft.moves, ...moves])} />}
+          {drafting && canUseDraftProfile && !busy && !holdDraft && !draftComparing &&
+            <button type="button" aria-expanded={showDraftAnalysis} onClick={() => setShowDraftAnalysis(value => !value)}>{showDraftAnalysis ? "Hide analysis" : "Analyze position"}</button>}
+          {creating && !draftPaused && !selectedLine && showDraftAnalysis && <WorkspaceTools
+            game={draftGame} analysis={draftAnalysis} book={saveDestination} visible={optionalDraftEnabled}
+            dataset={dataset} practiceColor={color} onMove={appendMove}
+            comparison={Boolean(saveDestination && dataset && !catalogChanged)}
+            onEditing={setDraftComparing} onEdited={updated => {
+              refreshSavedRepertoire(updated.repertoire, updated.dataset ?? dataset);
+              setSavedRevision(value => value + 1);
+            }}
+            renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds,
+              onAuthor: onAuthor && (route => {
+                if (continuation || draft.moves.length || draft.variations?.length || name || startingText) {
+                  throw new Error("Save or discard this line draft before adding analysis branches from another position.");
+                }
+                onAuthor(route);
+              }),
+            })} />}
+          {pgnImport}
+          {drafting && draft.variations?.length > 0 && <section aria-label="Draft branches" inert={draftComparing || undefined}>
+            <p>{draft.variations.length + 1} branches will be saved to the repertoire.</p>
+            {draft.variations.map((moves, index) => <button key={index} type="button" disabled={busy || holdDraft || !canUseDraftProfile}
+              onClick={() => editDraft({ ...draft, moves, variations: [draft.moves, ...draft.variations.filter((_, i) => i !== index)] })}>
+              View alternative {index + 1}</button>)}
+            <button type="button" disabled={busy || holdDraft || !canUseDraftProfile} onClick={() =>
+              editDraft({ ...draft, moves: draft.variations[0], variations: draft.variations.slice(1) })}>Remove displayed branch from draft</button>
+          </section>}
+          {drafting && <form onSubmit={save} inert={draftComparing || undefined}>
             <label>Repertoire<select required disabled={busy || holdDraft || !canUseDraftProfile}
               value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
               if (!canUseDraftProfile) return;
@@ -1211,10 +1383,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
               onClick={() => loadRepertoires(repertoireFailure?.append ?? true)}>
               {repertoireFailure ? "Retry loading repertoires" : "Load more repertoires"}
             </button>}
-            {canShowDestination && saveDestination && !busy && !holdDraft && <SimilarMoves
-              key={JSON.stringify([dataset, draft, saveDestination.id, saveDestination.color, savedRevision])}
-              dataset={canUseDraftProfile ? dataset : null}
-              game={game} repertoire={saveDestination} onUse={appendMove} />}
             <label>{saveDestination ? "Line name (required)" : "Opening name (required)"}
               <input required maxLength={lineNameLimit} disabled={busy || holdDraft} value={displayedName} onInput={(e) => setName(e.target.value)} />
             </label>
@@ -1248,7 +1416,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             {canShowDestination && !browserDataset && replyConflict && <p>Saved reply <strong>{replyConflict.saved}</strong> · Proposed reply <strong>{replyConflict.proposed}</strong></p>}
 
             {offlineDraft && <button onClick={() => downloadOpeningDraft(offlineDraft)}>Download for offline import</button>}
-            {!browserDataset && !holdDraft && <details><summary>Start from PGN or FEN</summary>
+            {!browserDataset && !holdDraft && !draftComparing && <details><summary>Start from PGN or FEN</summary>
               <textarea aria-label="Opening PGN or FEN" value={startingText} onChange={(e) => changeStartingText(e.target.value)} />
               <label>Upload opening PGN<input type="file" accept=".pgn,text/plain" onChange={readStartingFile} /></label>
               <button disabled={!startingText.trim()} onClick={() => chooseStart()}>Load position</button>
@@ -1257,7 +1425,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             {draftError && <p className="error" role="alert">{draftError}</p>}
           </>}
         </div>
-        {savedLines}
+        <div inert={draftComparing || undefined}>{savedLines}</div>
         {canUseLibrary && lineEditError && <p className="error" role="alert">{lineEditError}</p>}
       </div>
     </div>

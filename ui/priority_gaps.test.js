@@ -15,7 +15,7 @@ function deferred() {
 }
 
 async function mountPriorityGaps(t, {
-  start, list, refreshPriorities, inspect, preview, save, exclusions, scopedRequest, analysis = {},
+  start, list, refreshPriorities, inspect, preview, save, exclusions, scopedRequest, analysis = {}, onComparisonAuthor,
 }) {
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const { outputFiles: [bundle] } = await build({
@@ -23,6 +23,7 @@ async function mountPriorityGaps(t, {
     stdin: { resolveDir: dir, contents: `
       export { OpeningGaps } from "./src/priority_gaps.jsx";
       export { Notifications } from "./src/notifications.jsx";
+      export { renderComparisonEditor } from "./src/edit_opening.jsx";
     ` },
     format: "cjs", external: ["react", "react-dom"], write: false,
   });
@@ -49,7 +50,8 @@ async function mountPriorityGaps(t, {
   const root = createRoot(document.querySelector("main"));
   const denial = { current: null };
   const render = () => root.render(createElement(module.exports.Notifications, null,
-    createElement(module.exports.OpeningGaps, { start, onDurableDenial: denial })));
+    createElement(module.exports.OpeningGaps, { start, onDurableDenial: denial,
+      renderEditor: onComparisonAuthor ? (target, handlers) => module.exports.renderComparisonEditor(target, { ...handlers, sounds: { cancel() {}, play() {} }, onAuthor: onComparisonAuthor }) : undefined })));
   const fen = new Chess().fen();
   const gap = (position, moves, destinations) => ({
     position, color: "white", maia: 0.1, encounters: 2, reached_anchor: 4,
@@ -252,14 +254,11 @@ test("choosing a different save destination preserves the authorized board", asy
   assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, false);
   assert.deepEqual(screen.inspected, [0]);
   await act(async () => screen.document.querySelector('[data-san="Nf3"]').click());
-  assert.match(screen.document.body.textContent, /Selected reply: Nf3/);
-  await act(async () => screen.document.querySelector('button[aria-label="Previous move"]').click());
+  assert.match(screen.document.body.textContent, /1 added plies.*Nf3/);
   await screen.waitFor(/^Return to gap$/);
-  assert.equal(screen.button(/^Confirm and next$/)?.disabled, true);
   await screen.click(/^Return to gap$/);
   assert.equal(screen.button(/^Return to gap$/), undefined);
-  assert.match(screen.document.body.textContent, /Selected reply: Nf3/);
-  assert.equal(screen.document.querySelector('[data-san="Nf3"]').getAttribute("aria-pressed"), "true");
+  assert.equal(screen.button(/^Confirm Nf3 and next$/).disabled, false);
   assert.deepEqual(screen.inspected, [0], "timeline navigation never opens a new gap");
   await screen.click(/^Skip$/);
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
@@ -463,16 +462,18 @@ for (const changed of ["generation", "disclosure"]) {
     await screen.reopen();
     await screen.click(/^Retry same save$/);
     assert.equal(screen.button(/^Retry same save$/), undefined);
-    assert.deepEqual(screen.inspected, []);
-    if (changed === "generation") assert.ok(screen.button(/^e4 c5$/));
-    else {
+    if (changed === "generation") {
+      await screen.until(() => screen.document.body.textContent.includes("Gap 1 of 2"), "highest fresh rank");
+      assert.deepEqual(screen.inspected, [0]);
+    } else {
+      assert.deepEqual(screen.inspected, []);
       assert.equal(screen.button(/^e4 c5$/), undefined);
       assert.match(screen.document.body.textContent, /Hidden during Study/);
     }
   });
 }
 
-for (const code of ["stale_gap", "opening_reply_conflict"]) {
+for (const code of ["stale_gap", "opening_reply_conflict", "content_over_budget"]) {
   test(`save rejection ${code} leaves the gap and its destinations open`, async t => {
     const previews = [];
     const saves = [];
@@ -747,7 +748,7 @@ test("a held coverage change and a reply save recover their exact receipts indep
   assert.equal(previews.length, 1);
   assert.equal(previews[0].priority_repertoire, "b");
   assert.match(previews[0].pgn, /e4 c5 2. Nf3/);
-  assert.deepEqual(JSON.parse(saveAttempts[0]), { dataset: "profile", draft: previews[0], command: saveReceipt.command });
+  assert.deepEqual(JSON.parse(saveAttempts[0]), { dataset: "profile", draft: previews[0], command: saveReceipt.command, atomic: true });
 
   await act(async () => marking.resolve({ error: "Coverage response lost" }, { status: 503 }));
   assert.equal((await screen.waitFor(/^Retry coverage change$/)).disabled, false, "a held reply save must leave the exact coverage retry available");
@@ -856,7 +857,7 @@ test("a linked scan keeps its draft and exact save through the mark form while s
     gaps: [{ fen: board.fen(), moves: ["e2e4", "e7e5"], probability: 0.5 }],
   };
   const address = { kind: "gap", report: report.id, gap: 0 };
-  const pgn = "1. e4 e5 2. Bc4";
+  const pgn = "1. e4 1... e5 2. Bc4 *";
   const receipt = { address, command: "linked-save", dataset: report.dataset, draft: "draft-digest", destination: "variant" };
   const save = deferred();
   const scanReads = [];
@@ -882,6 +883,10 @@ test("a linked scan keeps its draft and exact save through the mark form while s
         scanReads.push(url.pathname);
         return Response.json(reads[url.pathname]);
       }
+      if (url.pathname === "/api/openings/pgn") {
+        assert.equal(body.variations, true);
+        return Response.json({ main: { ...route, moves: ["e2e4", "e7e5", "f1c4"] }, variations: [] });
+      }
       if (url.pathname === "/api/coverage/variants/preview") {
         assert.deepEqual(body, { address, pgn, dataset: report.dataset });
         return Response.json(receipt);
@@ -901,6 +906,7 @@ test("a linked scan keeps its draft and exact save through the mark form while s
   const back = /^Back to repertoire scan$/;
   const scanTab = /^Scan a repertoire$/;
   await screen.click(scanTab);
+  await screen.click(/^Paste PGN$/);
   const initial = editorText(await screen.until(editor, "linked gap editor"));
   await act(async () => {
     editor().value = pgn;
@@ -929,8 +935,9 @@ test("a linked scan keeps its draft and exact save through the mark form while s
   await screen.click(scanTab);
   assert.equal(editorText(await screen.until(editor, "linked gap editor after selecting the active scan tab")), pgn);
 
-  await screen.click(/^Preview$/);
-  await screen.click(/^Save to Linked repertoire$/);
+  await screen.click(/^Import PGN branches$/);
+  await screen.until(() => screen.button(/^Confirm and next$/) && !screen.button(/^Confirm and next$/).disabled, "validated imported branches");
+  await screen.click(/^Confirm and next$/);
   assert.deepEqual(saves, [{ draft: { address, pgn }, command: receipt.command, dataset: report.dataset }]);
   const saveKey = "tempo-lean-variant-save-v1:profile";
   const command = screen.journal.get(saveKey);
@@ -943,7 +950,8 @@ test("a linked scan keeps its draft and exact save through the mark form while s
   assert.deepEqual(JSON.parse(screen.journal.get(saveKey + ".accepted")), receipt);
   assert.equal(scanReads.length, readsBeforeReceipt, "an accepted save must not reopen the scan while marking");
   await screen.click(back);
-  assert.equal(editorText(await screen.until(editor, "linked gap editor after acceptance")), initial);
+  assert.equal(screen.journal.has(saveKey), false);
+  if (editor()) assert.equal(editorText(editor()), initial);
   assert.equal(screen.button(/^Scan repertoire$/).disabled, false, "the exact receipt clears the submitted draft");
 });
 
@@ -1030,7 +1038,7 @@ for (const withheld of [false, true]) {
       await screen.click(/^Confirm Nf3 and next$/);
       assert.equal(stages.length, 1);
       assert.equal(stages[0].priority_repertoire, "a");
-      assert.deepEqual(saves, [{ dataset: "profile", draft: stages[0], command: saveReceipt.command }]);
+      assert.deepEqual(saves, [{ dataset: "profile", draft: stages[0], command: saveReceipt.command, atomic: true }]);
       assert.equal(screen.journal.has(priorityStorage + ".save"), false);
     }
   });
@@ -1599,4 +1607,362 @@ test("Outside moves can restore at capacity and then mark with the released spac
   ]);
   assert.equal(new Set(writes.map(body => body.command)).size, 3);
   assert.equal(screen.journal.has(markJournal), false);
+});
+
+test("Lichess round trip imports and confirms every continuation branch in one addressed save", async t => {
+  const fen = new Chess().fen();
+  const main = { fen, moves: ["e2e4", "c7c5", "g1f3", "d7d6", "d2d4"] };
+  const variation = { fen, moves: ["e2e4", "c7c5", "g1f3", "b8c6", "d2d4"] };
+  let submitted;
+  let saves = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    scopedRequest: (url, body) => {
+      if (url.pathname === "/api/openings/pgn") {
+        assert.equal(body.variations, true);
+        return Response.json({ main, variations: [variation] });
+      }
+    },
+    preview: body => { submitted = body; return Response.json({ ...previewResult, new_replies: 3 }); },
+    save: () => { saves++; return Response.json(saveReceipt); },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await act(async () => screen.document.querySelector(".lichess-analysis-link").click());
+  await screen.visibility(true);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await screen.visibility(false);
+  const textarea = await screen.until(() => screen.document.querySelector("textarea"), "restored PGN paste field");
+  await act(async () => {
+    textarea.value = "1. e4 c5 2. Nf3 d6 (2... Nc6 3. d4) 3. d4 *";
+    textarea.dispatchEvent(new screen.document.defaultView.Event("input", { bubbles: true }));
+  });
+  await screen.click(/^Import PGN branches$/);
+  await screen.until(() => screen.document.body.textContent.includes("Draft branches (2)"), "both imported branches");
+  await screen.click(/^Show all legal moves$/);
+  for (const san of ["Nf6", "Nc3"]) {
+    const row = await screen.until(() => screen.document.querySelector(`.analysis-move-row[data-san="${san}"]`), san);
+    await act(async () => row.click());
+  }
+  assert.match(screen.document.body.textContent, /5 added plies/);
+  await screen.click(/^Confirm and next$/);
+  await screen.until(() => saves === 1, "one durable save");
+  assert.equal(submitted.priority_repertoire, "b");
+  assert.match(submitted.pgn, /d6/);
+  assert.match(submitted.pgn, /\(2\.\.\. Nc6 3\. d4\)/);
+  assert.match(submitted.pgn, /3\.\.\. Nf6 4\. Nc3/);
+});
+
+test("Lichess import resumes the explored cursor, rejects diverging lead-ins, and preserves existing sibling branches", async t => {
+  const board = new Chess();
+  const fen = board.fen();
+  for (const move of ["e4", "c5", "Nf3"]) board.move(move);
+  const endpoint = board.fen();
+  const setup = { main: { fen: endpoint, moves: ["d7d6", "d2d4"] }, variations: [{ fen: endpoint, moves: ["e7e6", "d2d4"] }] };
+  const diverging = { main: { fen, moves: ["e2e4", "c7c5", "d2d4", "c5d4", "d1d4"] }, variations: [] };
+  const held = deferred();
+  let heldSignal;
+  let reads = 0;
+  let submitted;
+  let saves = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    scopedRequest: (url, body, signal) => {
+      if (url.pathname !== "/api/openings/pgn") return;
+      assert.equal(body.variations, true);
+      reads++;
+      if (reads === 1) return Response.json(diverging);
+      if (reads === 2) { heldSignal = signal; return held.response; }
+      return Response.json(setup);
+    },
+    preview: body => { submitted = body; return Response.json({ ...previewResult, new_replies: 3 }); },
+    save: () => { saves++; return Response.json(saveReceipt); },
+  });
+  const move = async san => {
+    let row = screen.document.querySelector(`[data-san="${san}"]`);
+    if (!row) {
+      const show = screen.button(/^Show all legal moves$/);
+      if (show) await act(async () => show.click());
+      row = await screen.until(() => screen.document.querySelector(`[data-san="${san}"]`), san);
+    }
+    await act(async () => row.click());
+  };
+  const previous = () => act(async () => screen.document.querySelector('button[aria-label="Previous move"]').click());
+  const paste = async text => {
+    const textarea = await screen.until(() => screen.document.querySelector("textarea"), "PGN paste field");
+    await act(async () => {
+      textarea.value = text;
+      textarea.dispatchEvent(new screen.document.defaultView.Event("input", { bubbles: true }));
+    });
+  };
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await move("Nf3");
+  await move("Nc6");
+  await previous();
+  // The cursor is now after 2.Nf3, but Nc6 remains a distinct explicit draft.
+  await act(async () => screen.document.querySelector(".lichess-analysis-link").click());
+  await screen.visibility(true);
+  await screen.visibility(false);
+  await paste("1. e4 c5 2. d4 cxd4 3. Qxd4 *");
+  await screen.click(/^Import PGN branches$/);
+  await screen.until(() => screen.document.body.textContent.includes("Every PGN branch must continue the original analysis position"), "divergent export rejected");
+  assert.equal(screen.button(/^Confirm and next$/).disabled, true);
+  assert.equal(saves, 0);
+
+  await paste(`[SetUp "1"]\n[FEN "${endpoint}"]\n\n2... d6 (2... e6 3. d4) 3. d4 *`);
+  await screen.click(/^Import PGN branches$/);
+  await screen.until(() => heldSignal, "pending PGN preview");
+  await previous();
+  assert.equal(heldSignal.aborted, true, "cursor edit aborts an obsolete import delivery");
+  await act(async () => held.resolve(setup));
+  assert.equal(screen.button(/^Confirm and next$/).disabled, true);
+  await screen.click(/^Import PGN branches$/);
+  await screen.until(() => screen.document.body.textContent.includes("Draft branches (3)"), "existing sibling and both imported continuations");
+  await screen.click(/^Confirm and next$/);
+  await screen.until(() => saves === 1, "one durable save of all branches");
+  assert.equal(submitted.priority_repertoire, "b");
+  assert.match(submitted.pgn, /1\. e4 1\.\.\. c5 2\. Nf3/);
+  assert.match(submitted.pgn, /Nc6/);
+  assert.match(submitted.pgn, /\(2\.\.\. d6 3\. d4\)/);
+  assert.match(submitted.pgn, /\(2\.\.\. e6 3\. d4\)/);
+});
+
+test("a confirmed save skips a later rank that the addressed owner identifies as stale", async t => {
+  let saved = false;
+  let saves = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => {
+      if (fixture.gaps.length === 2) {
+        fixture.gaps.push({ ...fixture.gaps[1], position: "third",
+          route: { ...fixture.gaps[1].route, moves: ["c2c4", "e7e5"] } });
+        fixture.total = 3;
+      }
+      return Response.json(fixture);
+    },
+    inspect: index => index === 1 && saved ? Response.json({
+      status: "stale", dataset: "profile", generation: "current", ordinal: 1,
+      position: "queen", color: "white", disclosure_basis: "private-basis",
+    }) : undefined,
+    preview: () => Response.json(previewResult),
+    save: () => {
+      saved = true;
+      saves++;
+      return Response.json({ ...saveReceipt, lines: ["main", "variation"] });
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.until(() => screen.document.body.textContent.includes("Gap 3 of 3"), "third gap");
+  assert.deepEqual(screen.inspected.slice(0, 3), [0, 1, 2]);
+  assert.equal(saves, 1);
+  assert.equal(screen.journal.has(priorityStorage + ".save"), false);
+  await screen.click(/^Back to list$/);
+  assert.equal(screen.button(/^d4 d5$/), undefined);
+});
+
+test("an obsolete addressed stale response cannot advance another selected gap", async t => {
+  const previous = deferred();
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    inspect: index => index === 0 ? previous.response : undefined,
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.until(() => screen.inspected.includes(0), "first inspection");
+  await screen.click(/^Skip$/);
+  await screen.until(() => screen.document.body.textContent.includes("Gap 2 of 2"), "second gap");
+  await act(async () => previous.resolve({
+    status: "stale", dataset: "profile", generation: "current", ordinal: 0,
+    position: "sicilian", color: "white", disclosure_basis: "private-basis",
+  }));
+  assert.match(screen.document.body.textContent, /Gap 2 of 2/);
+});
+
+
+test("priority confirmation reports conflicting learner branches even when there are no new replies", async t => {
+  let saves = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    preview: () => Response.json({ command: "conflicted", new_replies: 0, conflicts: [
+      {number: 2, proposed: [{reply: "Nf3"}, {reply: "d4"}]} ] }),
+    save: () => { saves++; return Response.json(saveReceipt); },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.until(() => screen.document.body.textContent.includes("proposed Nf3, d4"), "explicit learner conflict");
+  assert.match(screen.document.body.textContent, /Resolve the reply/);
+  assert.equal(saves, 0);
+});
+
+test("Priority Confirm waits for a fresh ranked page and opens its highest gap after a reordered generation", async t => {
+  const fresh = deferred();
+  let delivered = false;
+  let freshReads = 0;
+  let replacement;
+  const freshInspections = [];
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => {
+      if (fixture.gaps.length === 2) {
+        fixture.gaps.push({ ...fixture.gaps[1], position: "third", route: { ...fixture.gaps[1].route, moves: ["c2c4", "e7e5"] } });
+        fixture.total = 3;
+      }
+      if (!delivered) return Response.json(fixture);
+      if (++freshReads === 1) return Response.json({ ...fixture, stale: true, refreshing: true });
+      replacement = { ...fixture, generation: "replacement", total: 2, gaps: [fixture.gaps[2], fixture.gaps[1]] };
+      return fresh.response;
+    },
+    scopedRequest: url => {
+      if (url.pathname === "/api/coverage/priority/gap" && url.searchParams.get("generation") === "replacement") {
+        const ordinal = Number(url.searchParams.get("ordinal"));
+        const row = replacement.gaps[ordinal];
+        freshInspections.push(row.position);
+        return Response.json({ status: "ready", dataset: "profile", generation: "replacement", ordinal,
+          position: row.position, color: row.color, route: row.route, disclosure_basis: replacement.disclosure_basis });
+      }
+    },
+    preview: () => Response.json(previewResult),
+    save: request => {
+      assert.equal(JSON.parse(request.body).atomic, true);
+      delivered = true;
+      return Response.json(saveReceipt);
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.until(() => freshReads > 0, "stale page request after receipt");
+  assert.deepEqual(screen.inspected, [0], "old second rank cannot open while the fresh page is pending");
+  assert.deepEqual(freshInspections, []);
+  assert.match(screen.document.body.textContent, /Refreshing priorities after your save/);
+  assert.equal(screen.button(/^Skip$/).disabled, true);
+  await screen.until(() => freshReads > 1, "fresh page after stale rankings");
+  assert.deepEqual(screen.inspected, [0], "stale refreshing rankings cannot advance the receipt");
+  await act(async () => fresh.resolve(replacement));
+  await screen.until(() => freshInspections.length > 0, "new generation addressed gap");
+  assert.deepEqual(freshInspections, ["third"]);
+  assert.match(screen.document.body.textContent, /Gap 1 of 2/);
+  assert.deepEqual(screen.inspected, [0]);
+  assert.equal(screen.journal.has(priorityStorage + ".save"), false);
+});
+
+for (const mode of ["priority", "scan"]) for (const withheld of [false, true]) test(`Nested ${mode} gap comparison reauthorizes its Lichess draft (${withheld ? "withheld" : "authorized"})`, async t => {
+  const fen = new Chess().fen();
+  const game = new Chess(); game.move("e4"); game.move("e5");
+  const similarFen = game.fen();
+  const gapGame = new Chess(); gapGame.move("e4"); gapGame.move("c5");
+  const origin = { id: "b", color: "white", example_line: "My White book" };
+  const comparison = { id: "comparison", color: "white", example_line: "Open Game" };
+  const target = { card: "b".repeat(64), version: "opening:1:similar" };
+  const line = { kind: "editable", dataset: "profile", id: "comparison-line", name: "Open Game line", ply: 2, start_at: 0,
+    repertoire_id: comparison.id, color: "white", revision: 3, route: { fen, moves: ["e2e4", "e7e5", "g1f3", "b8c6"] } };
+  const report = { id: "scan-report", dataset: "profile", disclosure_basis: "scan-basis", scan: { repertoire: "b", color: "white", through: 10, route: { fen, moves: [] } },
+    model: "Maia", total: 1, gaps: [{ fen: gapGame.fen(), moves: ["e2e4", "c7c5"], probability: 0.5 }], authored: 0, unresolved: 0, ended: 0, conflict: 0 };
+  const ranked = { status: "ranked", nearby: [{ target, first_move: "g1f3", san: "Nf3", distance: 3,
+    example: { fen: similarFen, position_id: "similar-position" } }] };
+  const parent = deferred();
+  const nearby = deferred();
+  const freshEditor = deferred();
+  let editReads = 0;
+  let returning = false;
+  let parentReads = 0;
+  let nestedReads = 0;
+  let fixture;
+  const handoffs = [];
+  const imported = [];
+  const screen = await mountPriorityGaps(t, {
+    onComparisonAuthor: route => handoffs.push(route),
+    list: incoming => { fixture = incoming; if (returning) { parentReads++; return parent.response.then(response => response.clone()); } return Response.json(incoming); },
+    scopedRequest: (url, body) => {
+      if (url.pathname === "/api/openings/repertoires") return Response.json([origin, comparison]);
+      if (url.pathname === "/api/openings/repertoires/b/white") return Response.json(origin);
+      if (url.pathname === "/api/coverage/variants/b/white") return Response.json({ dataset: "profile", variants: [] });
+      if (url.pathname === "/api/coverage/scan-report/gaps") {
+        if (returning) { parentReads++; return parent.response.then(response => response.clone()); }
+        return Response.json(report);
+      }
+      if (url.pathname === "/api/coverage/scan-report/studied") return Response.json({ id: report.id, studied: 0 });
+      if (url.pathname === "/api/openings/similar-moves" && body?.nearby) {
+        if (body.repertoire_id !== comparison.id) return Response.json({ status: "ranked", nearby: [] });
+        if (returning) { nestedReads++; return nearby.response.then(response => response.clone()); }
+        return Response.json(ranked);
+      }
+      if (url.pathname === "/api/openings/consistency/reply") return Response.json({ kind: "empty" });
+      if (url.pathname === "/api/openings/pgn") {
+        imported.push(body);
+        if (imported.length > 1) {
+          const endpoint = new Chess(similarFen); endpoint.move("Nf3"); endpoint.move("d6");
+          return Response.json({ main: { fen: endpoint.fen(), moves: ["d2d4"] }, variations: [] });
+        }
+        return Response.json({ main: { fen: similarFen, moves: ["g1f3", "d7d6"] }, variations: [{ fen: similarFen, moves: ["g1f3", "b8c6"] }] });
+      }
+      if (url.pathname === "/api/openings/edit") {
+        assert.equal(url.searchParams.get("card"), target.card);
+        assert.equal(url.searchParams.get("dataset"), "profile");
+        return ++editReads === 1 ? Response.json(line) : freshEditor.response.then(response => response.clone());
+      }
+    },
+  });
+  if (mode === "scan") {
+    screen.journal.set(scopedStorage, JSON.stringify({ book: "b/white", report: report.id, index: 0 }));
+    await screen.click(/^Scan a repertoire$/);
+  } else {
+    await screen.click(/^e4 c5$/);
+    await screen.chooseOwner("b");
+  }
+  await screen.click(/^Similar positions$/);
+  const option = await screen.until(() => screen.document.querySelector('.opening-nearby option[value="comparison/white"]'), "nested repertoire choice");
+  await act(async () => { option.selected = true; option.closest("select").dispatchEvent(new screen.document.defaultView.Event("change", { bubbles: true })); });
+  await screen.click(/^Nf3 · Distance 3$/);
+  const article = await screen.until(() => screen.document.querySelectorAll('section[aria-label="Compare positions"] article')[1], "similar position");
+  const nestedButton = (region, label) => [...region.querySelectorAll("button, a")].find(node => node.textContent.trim() === label);
+  await act(async () => nestedButton(article, "Analyze position").click());
+  await act(async () => nestedButton(article, "Analyze on Lichess").click());
+  await act(async () => {
+    const field = article.querySelector("textarea"); field.value = "2. Nf3 d6 (2... Nc6)";
+    field.dispatchEvent(new screen.document.defaultView.Event("input", { bubbles: true }));
+  });
+  returning = true;
+  await screen.visibility(true);
+  assert.equal(screen.document.querySelector('section[aria-label="Compare positions"]'), null);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await screen.visibility(false);
+  await screen.until(() => parentReads > 0, "fresh parent gap authorization");
+  assert.equal(nestedReads, 0);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => parent.resolve(mode === "priority" ? fixture : report));
+  await screen.until(() => nestedReads > 0, "fresh addressed comparison authorization");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => nearby.resolve(withheld ? { status: "withheld" } : ranked));
+  if (withheld) {
+    await screen.until(() => screen.document.body.textContent.includes("hidden during your active Study"), "nested withheld state");
+    assert.equal(screen.document.querySelector('section[aria-label="Compare positions"]'), null);
+    assert.equal(screen.document.querySelector("textarea"), null);
+    return;
+  }
+  const restored = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] textarea'), "restored nested PGN");
+  await act(async () => nestedButton(restored.closest("article"), "Import PGN branches").click());
+  assert.deepEqual(imported, [{ pgn: "2. Nf3 d6 (2... Nc6)", variations: true }]);
+  await screen.click(/^Edit reply with draft branches$/);
+  await screen.click(/^Add imported branches to repertoire$/);
+  assert.deepEqual(handoffs, [{ fen, moves: ["e2e4", "e7e5", "g1f3", "d7d6"], variations: [["e2e4", "e7e5", "g1f3", "b8c6"]],
+    start_at: 2, dataset: "profile", color: "white", destination: { id: comparison.id, color: "white", example_line: line.name } }]);
+
+  const editorLink = await screen.until(() => screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn a'), "addressed editor Lichess link");
+  await act(async () => editorLink.click());
+  await act(async () => {
+    const field = screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn textarea');
+    field.value = "3. d4";
+    field.dispatchEvent(new screen.document.defaultView.Event("input", { bubbles: true }));
+  });
+  await screen.visibility(true);
+  assert.equal(screen.document.querySelector('section[aria-label="Edit repertoire line"]'), null);
+  await screen.visibility(false);
+  await screen.until(() => editReads > 1, "fresh addressed editor witness");
+  assert.equal(screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn textarea'), null);
+  await act(async () => freshEditor.resolve(line));
+  const editorPaste = await screen.until(() => screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn textarea'), "restored editor paste");
+  await act(async () => nestedButton(editorPaste.closest('section[aria-label="Edit repertoire line"]'), "Import PGN branches").click());
+  assert.equal(imported.at(-1).pgn, "3. d4");
 });

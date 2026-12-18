@@ -1,0 +1,608 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { Chess } from "chess.js";
+import { build } from "esbuild";
+import { parseHTML } from "linkedom";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
+import { installBoardGeometry } from "./board-fixture.js";
+
+async function mount(t, entry) {
+  const { outputFiles: [bundle] } = await build({ absWorkingDir: fileURLToPath(new URL(".", import.meta.url)),
+    stdin: { resolveDir: fileURLToPath(new URL(".", import.meta.url)), contents: entry }, bundle: true,
+    platform: "node", format: "cjs", external: ["react", "react-dom"], write: false });
+  const module = { exports: {} };
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  t.after(installBoardGeometry(window));
+  window.matchMedia = () => ({ matches: true });
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+  const storage = new Map();
+  const localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  const globals = { window, document, HTMLElement: window.HTMLElement, Event: window.Event, IS_REACT_ACT_ENVIRONMENT: true,
+    requestAnimationFrame: callback => setTimeout(callback, 0), cancelAnimationFrame: clearTimeout,
+    getComputedStyle: () => ({ getPropertyValue: () => "", display: "block" }),
+    ResizeObserver: class { observe() {} disconnect() {} }, localStorage,
+    sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) } };
+  const before = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  for (const [key, value] of Object.entries(globals)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const root = createRoot(document.querySelector("main"));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    for (const [key, descriptor] of Object.entries(before)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  });
+  const until = async (check, description) => {
+    for (let tries = 0; tries < 150; tries++) {
+      const value = check();
+      if (value) return value;
+      await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
+    }
+    assert.fail(`Missing ${description}: ${document.body.textContent}`);
+  };
+  const button = (label, container = document) => [...container.querySelectorAll("button, a")].find(node => node.textContent.trim() === label);
+  const click = async (label, container = document) => {
+    const node = await until(() => button(label, container), label);
+    await act(async () => node.click());
+  };
+  const paste = async (text, container = document) => {
+    const textarea = await until(() => container.querySelector("textarea"), "paste field");
+    await act(async () => { textarea.value = text; textarea.dispatchEvent(new window.Event("input", { bubbles: true })); });
+  };
+  return { document, window, storage, until, button, click, paste,
+    render: (name, props = {}) => act(async () => root.render(createElement(module.exports[name], props))),
+    visibility: value => act(async () => { hidden = value; document.dispatchEvent(new window.Event("visibilitychange")); }) };
+}
+const opening = new Chess();
+for (const move of ["e4", "e5"]) opening.move(move);
+const fen = opening.fen();
+const compared = new Chess();
+for (const move of ["e4", "c5"]) compared.move(move);
+const otherFen = compared.fen();
+const origin = { id: "origin", color: "white", example_line: "Origin" };
+const other = { id: "other", color: "white", example_line: "Other" };
+const leftTarget = { card: "left", version: "v1" };
+const rightTarget = { card: "right", version: "v2" };
+const reply = value => Response.json(value);
+
+test("Nearby comparison hands the complete branch draft to the exact origin repertoire editor", async t => {
+  const screen = await mount(t, `
+    import React from "react";
+    import { Chess } from "chess.js";
+    import { WorkspaceTools, useWorkspaceAnalysis } from "./src/opening_workspace.jsx";
+    export function Nearby({ onEdit }) {
+      const game = React.useMemo(() => new Chess(${JSON.stringify(fen)}), []);
+      const route = { fen: game.fen(), moves: [] };
+      const book = ${JSON.stringify(origin)};
+      const analysis = useWorkspaceAnalysis({ game, route, book, dataset: "profile" });
+      return React.createElement(WorkspaceTools, { game, analysis, book, dataset: "profile", practiceColor: "white", onMove: () => {},
+        renderEditor: (target, handlers) => { onEdit(target, handlers.analysisDraft); return React.createElement("p", null, "Addressed editor"); } });
+    }`);
+
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    const body = request?.body && JSON.parse(request.body);
+    calls.push({ path, body });
+    if (path.startsWith("/api/openings/repertoires")) return reply([origin, other]);
+    if (path === "/api/openings/similar-moves" && body.nearby) return reply({ status: "ranked", nearby: [{ first_move: "g1f3", san: "Nf3", distance: 3,
+      target: rightTarget, example: { fen: otherFen, position_id: "other-position" } }] });
+    if (path === "/api/openings/consistency/reply") {
+      assert.equal(body.repertoire, "origin");
+      return reply({ kind: "saved", first_move: "f1c4", target: leftTarget });
+    }
+    if (path === "/api/openings/pgn") return reply({ main: { fen, moves: ["g1f3", "b8c6"] }, variations: [{ fen, moves: ["g1f3", "g8f6"] }] });
+    return reply({ status: "unavailable" });
+  });
+  let draft;
+  await screen.render("Nearby", { onEdit: (target, analysisDraft) => { draft = { target, analysisDraft }; } });
+  await screen.click("Similar positions");
+  const select = await screen.until(() => [...screen.document.querySelectorAll("select")].find(node => node.querySelector('option[value="other/white"]')), "other book");
+  await act(async () => { select.querySelector('option[value="other/white"]').selected = true; select.dispatchEvent(new screen.window.Event("change", { bubbles: true })); });
+  await screen.click("Nf3 · Distance 3");
+  const article = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] article'), "current position");
+  await screen.click("Analyze position", article);
+  await screen.click("Paste PGN", article);
+  await screen.paste("2. Nf3 Nc6 (2... Nf6)", article);
+  await screen.click("Import PGN branches", article);
+  await screen.click("Edit reply with draft branches", article);
+  assert.deepEqual(draft, { target: { ...leftTarget, dataset: "profile" }, analysisDraft: { fen, moves: ["g1f3", "b8c6"],
+    variations: [["g1f3", "g8f6"]], dataset: "profile", repertoire: "origin", color: "white" } });
+  assert.ok(calls.some(call => call.path === "/api/openings/similar-moves" && !call.body.nearby && call.body.repertoire_id === "origin"));
+});
+
+test("Repertoire consistency opens a fresh addressed editor for the selected position and complete imported draft", async t => {
+  const screen = await mount(t, 'import React from "react"; import { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; import { Notifications } from "./src/notifications.jsx"; export function Review(props) { return React.createElement(Notifications, null, React.createElement(RepertoireConsistency, props)); }');
+  const calls = [];
+  const address = { basis: { selection: { dataset: "profile", repertoire: "other", color: "white" }, replies: 1, lines: 1 }, positions: ["left", "right"] };
+  const pair = { address, distance: 1, replies: [{ fen, san: "Bc4", cross_san: "Nf3" }, { fen: otherFen, san: "Nf3", cross_san: "Bc4" }] };
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    const body = request?.body && JSON.parse(request.body);
+    calls.push({ path, body });
+    if (path === "/api/context") return reply({ dataset: "profile" });
+    if (path.startsWith("/api/openings/repertoires")) return reply([other]);
+    if (path === "/api/openings/consistency/scan") return reply({ positions: 2, matches: 1, pairs: [pair] });
+    if (path === "/api/openings/consistency/routes") return reply({ lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], targets: [leftTarget, rightTarget], limited: false });
+    if (path === "/api/openings/consistency/reply") assert.fail("A standalone comparison must use its exact pair address");
+    if (path === "/api/openings/pgn") return reply({ main: { fen: otherFen, moves: ["g1f3", "b8c6"] }, variations: [{ fen: otherFen, moves: ["g1f3", "d7d6"] }] });
+    return reply({ status: "unavailable" });
+  });
+  let handoff;
+  await screen.render("Review", { renderEditor: (target, handlers) => {
+    handoff = { target, draft: handlers.analysisDraft }; return createElement("p", null, "Addressed editor");
+  }});
+  const select = await screen.until(() => screen.document.querySelector('#repertoire-review-choice option[value="other/white"]'), "repertoire choice");
+  await act(async () => { select.selected = true; select.closest("select").dispatchEvent(new screen.window.Event("change", { bubbles: true })); });
+  await screen.click("Scan repertoire");
+  const article = await screen.until(() => screen.document.querySelectorAll('.repertoire-review-boards article')[1], "second exact position");
+  await screen.click("Analyze position", article);
+  await screen.click("Paste PGN", article);
+  await screen.paste("2. Nf3 Nc6 (2... d6)", article);
+  await screen.click("Import PGN branches", article);
+  await screen.click("Edit reply with draft branches", article);
+  assert.deepEqual(calls.filter(call => call.path === "/api/openings/consistency/routes").map(call => call.body), [address, address]);
+  assert.equal(calls.some(call => call.path === "/api/openings/consistency/reply"), false);
+  assert.deepEqual(handoff, { target: { ...rightTarget, dataset: "profile" }, draft: { fen: otherFen, moves: ["g1f3", "b8c6"],
+    variations: [["g1f3", "d7d6"]], dataset: "profile", repertoire: "other", color: "white" } });
+});
+
+for (const changedProfile of [false, true]) test(`Browse export conceals the saved tape and ${changedProfile ? "rejects a changed profile" : "restores the freshly authorized cursor"}`, async t => {
+  const screen = await mount(t, 'export { OpeningBrowser } from "./src/opening_browser.jsx";');
+  screen.storage.set("tempo-opening-browser", JSON.stringify({ dataset: "profile", game: ["e2e4", "e7e5"], gamePly: 2, selected: origin }));
+  let dataset = "profile";
+  let context;
+  const requests = [];
+  const imports = [];
+  t.mock.method(globalThis, "fetch", (path, request) => {
+    const body = request?.body && JSON.parse(request.body);
+    if (path === "/api/openings/pgn") { imports.push(body); return reply({ status: "unavailable" }); }
+    if (path === "/api/context") return new Promise(resolve => { context = resolve; });
+    if (path === "/api/openings/browse") {
+      requests.push(body);
+      return reply({ kind: "page", disclosure_basis: "basis", replies_withheld: false,
+        books: body.dataset === "profile" ? [{ repertoire: origin, matched: 2, next: [], lines: [{ id: "saved", name: "Saved example", moves: ["e2e4", "e7e5", "g1f3", "b8c6"] }] }] : [] });
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} } });
+  await screen.until(() => context, "initial context");
+  await act(async () => context(reply({ dataset })));
+  await screen.click("Saved example");
+  assert.ok(screen.button("2… Nc6"));
+  assert.equal(screen.document.querySelectorAll("a.lichess-analysis-link").length, 1, "one Lichess handoff for the displayed position");
+  await screen.click("Paste PGN");
+  await act(async () => {
+    const field = screen.document.querySelector(".analysis-pgn textarea");
+    field.value = "3. Bc4";
+    field.dispatchEvent(new screen.window.Event("input", { bubbles: true }));
+  });
+  await screen.click("Analyze on Lichess");
+  await screen.visibility(true);
+  assert.equal(screen.button("2… Nc6"), undefined, "saved tape must not remain disclosed while hidden");
+  assert.equal(JSON.parse(screen.storage.get("tempo-opening-browser")).analysis, null, "saved tape cannot enter persistent browser storage");
+  const count = requests.length;
+  context = null;
+  await screen.visibility(false);
+  await screen.until(() => context, "fresh context");
+  assert.equal(screen.button("2… Nc6"), undefined);
+  if (changedProfile) dataset = "different";
+  await act(async () => context(reply({ dataset })));
+  await screen.until(() => requests.length > count, "fresh book request");
+  if (changedProfile) {
+    assert.equal(screen.button("2… Nc6"), undefined);
+    assert.ok(requests.slice(count).every(request => request.dataset === "different" && !request.moves.includes("b8c6")));
+  } else {
+    await screen.until(() => screen.button("2… Nc6"), "restored authorized saved tape");
+    assert.ok(screen.document.querySelector("textarea"), "the same Lichess handoff opens a paste field on return");
+    await screen.click("Import PGN branches");
+    assert.deepEqual(imports, [{ pgn: "3. Bc4", variations: true }], "the existing paste draft survives matching return");
+  }
+});
+
+for (const outcome of ["authorized", "withheld", "unavailable", "context-unavailable", "different-profile"]) test(`Consistency review conceals its report during Lichess return and ${outcome}`, async t => {
+  const screen = await mount(t, 'import React from "react"; import { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; import { Notifications } from "./src/notifications.jsx"; export function Review() { return React.createElement(Notifications, null, React.createElement(RepertoireConsistency)); }');
+  const address = { basis: { selection: { dataset: "profile", repertoire: "other", color: "white" }, replies: 1, lines: 1 }, positions: ["left", "right"] };
+  const pair = { address, distance: 1, replies: [{ fen, san: "Bc4", cross_san: "Nf3" }, { fen: otherFen, san: "Nf3", cross_san: "Bc4" }] };
+  const secondPair = { ...pair, address: { ...address, positions: ["left2", "right2"] }, replies: [{ ...pair.replies[0], san: "Qh5" }, pair.replies[1]] };
+  const routes = { lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], targets: [leftTarget, rightTarget], limited: false };
+  let returning = false;
+  let contextResponse;
+  let verification;
+  let initialRoutes = 0;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (path, request) => {
+    const body = request?.body && JSON.parse(request.body);
+    calls.push({ path, body });
+    if (path === "/api/context") return returning ? new Promise(resolve => { contextResponse = resolve; }) : reply({ dataset: "profile" });
+    if (path.startsWith("/api/openings/repertoires")) return reply([other]);
+    if (path === "/api/openings/consistency/scan") return reply({ positions: 4, matches: 2, pairs: [pair, secondPair] });
+    if (path === "/api/openings/consistency/routes") {
+      if (returning) return new Promise(resolve => { verification = resolve; });
+      initialRoutes++;
+      return reply(routes);
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Review");
+  const option = await screen.until(() => screen.document.querySelector('#repertoire-review-choice option[value="other/white"]'), "repertoire choice");
+  await act(async () => { option.selected = true; option.closest("select").dispatchEvent(new screen.window.Event("change", { bubbles: true })); });
+  await screen.click("Scan repertoire");
+  const article = await screen.until(() => screen.document.querySelectorAll('.repertoire-review-boards article')[1], "selected pair");
+  await screen.click("Analyze position", article);
+  await screen.click("Analyze on Lichess", article);
+  await screen.paste("2. Nf3 Nc6", article);
+  await screen.until(() => initialRoutes > 0, "initial addressed routes");
+  assert.match(screen.document.body.textContent, /Qh5/);
+  returning = true;
+  await screen.visibility(true);
+  assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3|Qh5/);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  const before = calls.length;
+  await screen.visibility(false);
+  await screen.until(() => contextResponse, "fresh profile");
+  assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3|Qh5/);
+  assert.equal(calls.slice(before).filter(call => call.path === "/api/openings/consistency/routes").length, 0);
+  await act(async () => contextResponse(outcome === "context-unavailable" ? Response.json({ error: "context unavailable" }, { status: 409 }) : reply({ dataset: outcome === "different-profile" ? "different" : "profile" })));
+  if (outcome === "context-unavailable") {
+    await screen.until(() => screen.button("Retry context"), "context retry");
+    assert.equal(verification, undefined);
+    assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3|Qh5/);
+    return;
+  }
+  if (outcome === "different-profile") {
+    await screen.until(() => !screen.document.body.textContent.includes("Rechecking saved position disclosure"), "old report retired");
+    assert.equal(verification, undefined);
+    assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3|Qh5/);
+    return;
+  }
+  await screen.until(() => verification, "fresh addressed pair");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  assert.equal(calls.slice(before).filter(call => /engine-moves|consistency\/engine/.test(call.path)).length, 0);
+  assert.equal(calls.filter(call => call.path === "/api/openings/consistency/scan").length, 1);
+  assert.deepEqual(calls.filter(call => call.path === "/api/openings/consistency/routes").at(-1).body, address);
+  const failure = outcome === "withheld" ? "repertoire_reply_withheld" : "unavailable";
+  await act(async () => verification(outcome === "authorized" ? reply(routes) : Response.json({ code: failure, message: failure }, { status: 409 })));
+  if (outcome === "authorized") {
+    const field = await screen.until(() => screen.document.querySelector("textarea"), "restored paste field");
+    assert.ok(screen.button("Import PGN branches"), `Retained text: ${field.value} / ${field.textContent}`);
+    await screen.click("Import PGN branches");
+    assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "2. Nf3 Nc6");
+    assert.match(screen.document.body.textContent, /Saved reply Nf3/);
+    assert.doesNotMatch(screen.document.body.textContent, /Qh5/);
+  } else {
+    await screen.until(() => screen.button("Retry saved pair"), "explicit retry");
+    assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3|Qh5/);
+    assert.equal(screen.document.querySelector("textarea"), null);
+  }
+  assert.equal(calls.slice(before).filter(call => /stockfish|consistency\/engine/.test(call.path)).length, 0);
+});
+
+for (const withheld of [false, true]) test(`Nearby comparison Lichess return ${withheld ? "conceals withheld" : "restores authorized"} branch draft`, async t => {
+  const screen = await mount(t, `
+    import React from "react"; import { Chess } from "chess.js";
+    import { WorkspaceTools, useWorkspaceAnalysis } from "./src/opening_workspace.jsx";
+    export function Nearby({ visible }) {
+      const game = React.useMemo(() => new Chess(${JSON.stringify(fen)}), []);
+      const route = { fen: game.fen(), moves: [] };
+      const book = ${JSON.stringify(origin)};
+      const analysis = useWorkspaceAnalysis({ game, route, book, active: visible, dataset: "profile" });
+      return React.createElement(WorkspaceTools, { visible, game, analysis, book, dataset: "profile", practiceColor: "white", onMove: () => {} });
+    }`);
+  let returning = false;
+  let request;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (path, options) => {
+    const body = options?.body && JSON.parse(options.body);
+    calls.push({ path, body });
+    if (path.startsWith("/api/openings/repertoires")) return reply([origin]);
+    if (path === "/api/openings/similar-moves" && body.nearby) {
+      const ranked = { status: "ranked", current: leftTarget, coverage: { first_move: "f1c4" }, nearby: [{ first_move: "g1f3", san: "Nf3", distance: 3,
+        target: rightTarget, example: { fen: otherFen, position_id: "other-position" } }] };
+      if (!returning) return reply(ranked);
+      return new Promise(resolve => { request = () => resolve(reply(withheld ? { status: "withheld" } : ranked)); });
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Nearby", { visible: true });
+  await screen.click("Similar positions");
+  await screen.click("Nf3 · Distance 3");
+  const article = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] article'), "current position");
+  await screen.click("Analyze position", article);
+  await screen.click("Analyze on Lichess", article);
+  await screen.paste("2. Nf3 Nc6", article);
+  returning = true;
+  await screen.visibility(true);
+  await screen.render("Nearby", { visible: false });
+  assert.equal(screen.document.querySelector("textarea"), null);
+  assert.doesNotMatch(screen.document.body.textContent, /Current position|Similar saved position/);
+  await screen.visibility(false);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await screen.render("Nearby", { visible: true });
+  await screen.until(() => request, "fresh similar positions lookup");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => request());
+  if (withheld) {
+    await screen.until(() => screen.document.body.textContent.includes("hidden during your active Study"), "withheld disclosure");
+    assert.equal(screen.document.querySelector("textarea"), null);
+    assert.doesNotMatch(screen.document.body.textContent, /Current position|Similar saved position/);
+  } else {
+    const field = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] textarea'), "restored analysis paste");
+    assert.ok(screen.button("Import PGN branches"), `Retained text: ${field.value} / ${field.textContent}`);
+    await screen.click("Import PGN branches");
+    assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "2. Nf3 Nc6");
+  }
+});
+
+for (const outcome of ["authorized", "book-withheld", "basis-changed", "comparison-withheld", "different-profile"]) test(`Browse saved-tape nested Lichess handoff ${outcome}`, async t => {
+  const screen = await mount(t, 'export { OpeningBrowser } from "./src/opening_browser.jsx";');
+  screen.storage.set("tempo-opening-browser", JSON.stringify({ dataset: "profile", game: ["e2e4", "e7e5"], gamePly: 2, selected: origin }));
+  const book = { kind: "page", disclosure_basis: "basis", replies_withheld: false, books: [{ repertoire: origin, matched: 2, next: [],
+    lines: [{ id: "saved", name: "Saved example", moves: ["e2e4", "e7e5", "g1f3", "b8c6"] }] }] };
+  const ranked = { status: "ranked", current: leftTarget, coverage: { first_move: "f1c4" }, nearby: [{ first_move: "g1f3", san: "Nf3", distance: 3,
+    target: rightTarget, example: { fen: otherFen, position_id: "other-position" } }] };
+  let returning = false;
+  let contextResponse;
+  let verifyBook;
+  let verifyNearby;
+  let bookVerified = false;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (path, request) => {
+    const body = request?.body && JSON.parse(request.body);
+    calls.push({ path, body });
+    if (path === "/api/context") return returning ? new Promise(resolve => { contextResponse = resolve; }) : reply({ dataset: "profile" });
+    if (path.startsWith("/api/openings/repertoires")) return reply([origin]);
+    if (path === "/api/openings/browse") {
+      if (body.dataset !== "profile") return reply({ ...book, books: [] });
+      if (!returning || bookVerified) return reply(book);
+      return new Promise(resolve => { verifyBook = () => {
+        bookVerified = true;
+        resolve(reply(outcome === "book-withheld" ? { ...book, replies_withheld: true, books: [] } : outcome === "basis-changed" ? { ...book, disclosure_basis: "new-basis" } : book));
+      }; });
+    }
+    if (path === "/api/openings/similar-moves" && body.nearby) {
+      if (!returning) return reply(ranked);
+      return new Promise(resolve => { verifyNearby = () => resolve(reply(outcome === "comparison-withheld" ? { status: "withheld" } : ranked)); });
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} } });
+  await screen.click("Saved example");
+  await screen.click("Similar positions");
+  await screen.click("Nf3 · Distance 3");
+  const article = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] article'), "nested comparison position");
+  await screen.click("Analyze position", article);
+  await screen.click("Analyze on Lichess", article);
+  await screen.paste("2. Nf3 Nc6", article);
+  returning = true;
+  await screen.visibility(true);
+  assert.equal(screen.document.querySelector('section[aria-label="Compare positions"]'), null);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  assert.equal(screen.button("2… Nc6"), undefined);
+  assert.equal(JSON.parse(screen.storage.get("tempo-opening-browser")).analysis, null);
+  const before = calls.length;
+  await screen.visibility(false);
+  await screen.until(() => contextResponse, "fresh context");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => contextResponse(reply({ dataset: outcome === "different-profile" ? "different" : "profile" })));
+  if (outcome === "different-profile") {
+    await screen.until(() => calls.slice(before).find(call => call.path === "/api/openings/browse" && call.body.dataset === "different"), "different profile lookup");
+    assert.equal(verifyBook, undefined);
+    assert.equal(verifyNearby, undefined);
+    assert.equal(screen.document.querySelector("textarea"), null);
+    return;
+  }
+  await screen.until(() => verifyBook, "fresh saved tape authorization");
+  assert.equal(calls.slice(before).some(call => call.path === "/api/openings/similar-moves" && call.body.nearby), false);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => verifyBook());
+  if (["book-withheld", "basis-changed"].includes(outcome)) {
+    await screen.until(() => calls.slice(before).filter(call => call.path === "/api/openings/browse").length > 1, "ordinary local book lookup after withheld tape");
+    assert.equal(verifyNearby, undefined);
+    assert.equal(screen.document.querySelector("textarea"), null);
+    assert.equal(screen.button("2… Nc6"), undefined);
+    return;
+  }
+  await screen.until(() => verifyNearby, "fresh nested comparison authorization");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => verifyNearby());
+  if (outcome === "comparison-withheld") {
+    await screen.until(() => screen.document.body.textContent.includes("hidden during your active Study"), "withheld comparison");
+    assert.equal(screen.document.querySelector('section[aria-label="Compare positions"]'), null);
+    assert.equal(screen.document.querySelector("textarea"), null);
+  } else {
+    const comparison = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] textarea'), "restored nested PGN");
+    assert.ok(comparison);
+    assert.equal(screen.document.querySelectorAll("textarea").length, 1, "nested export restores only its own paste field");
+    await screen.click("Import PGN branches", comparison.closest('section[aria-label="Compare positions"]'));
+    assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "2. Nf3 Nc6");
+  }
+});
+
+test("Browse local analysis retains only its explicitly exported nested comparison through context refresh", async t => {
+  const screen = await mount(t, 'export { OpeningBrowser } from "./src/opening_browser.jsx";');
+  screen.storage.set("tempo-opening-browser", JSON.stringify({ dataset: "profile", game: ["e2e4", "e7e5"], gamePly: 2, selected: origin }));
+  let returning = false;
+  let contextResponse;
+  let verifyNearby;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", (path, request) => {
+    const body = request?.body && JSON.parse(request.body);
+    calls.push({ path, body });
+    if (path === "/api/context") return returning ? new Promise(resolve => { contextResponse = resolve; }) : reply({ dataset: "profile" });
+    if (path.startsWith("/api/openings/repertoires")) return reply([origin]);
+    if (path === "/api/openings/browse") return reply({ kind: "page", disclosure_basis: "basis", replies_withheld: false,
+      books: [{ repertoire: origin, matched: 2, next: [], lines: [] }] });
+    if (path === "/api/openings/similar-moves" && body.nearby) {
+      const ranked = { status: "ranked", current: leftTarget, coverage: { first_move: "f1c4" }, nearby: [{ first_move: "g1f3", san: "Nf3", distance: 3,
+        target: rightTarget, example: { fen: otherFen, position_id: "other-position" } }] };
+      if (!returning) return reply(ranked);
+      return new Promise(resolve => { verifyNearby = () => resolve(reply(ranked)); });
+    }
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} } });
+  await screen.click("Edit repertoire at this position");
+  await screen.click("Similar positions");
+  await screen.click("Nf3 · Distance 3");
+  const article = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] article'), "nested comparison position");
+  await screen.click("Analyze position", article);
+  await screen.click("Analyze on Lichess", article);
+  await screen.paste("2. Nf3 Nc6", article);
+  returning = true;
+  await screen.visibility(true);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await screen.visibility(false);
+  await screen.until(() => contextResponse, "fresh context");
+  assert.equal(verifyNearby, undefined);
+  await act(async () => contextResponse(reply({ dataset: "profile" })));
+  await screen.until(() => verifyNearby, "fresh local comparison authorization");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await act(async () => verifyNearby());
+  const field = await screen.until(() => screen.document.querySelector('section[aria-label="Compare positions"] textarea'), "restored local comparison paste");
+  await screen.click("Import PGN branches", field.closest('section[aria-label="Compare positions"]'));
+  assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "2. Nf3 Nc6");
+});
+
+test("Repertoire consistency refuses authoring when the displayed pair revision is stale", async t => {
+  const screen = await mount(t, 'import React from "react"; import { RepertoireConsistency } from "./src/repertoire_consistency.jsx"; import { Notifications } from "./src/notifications.jsx"; export function Review(props) { return React.createElement(Notifications, null, React.createElement(RepertoireConsistency, props)); }');
+  const address = { basis: { selection: { dataset: "profile", repertoire: "other", color: "white" }, replies: 1, lines: 1 }, positions: ["left", "right"] };
+  const pair = { address, distance: 1, replies: [{ fen, san: "Bc4", cross_san: "Nf3" }, { fen: otherFen, san: "Nf3", cross_san: "Bc4" }] };
+  let routes = 0;
+  let handedOff;
+  let unversioned = 0;
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/context") return reply({ dataset: "profile" });
+    if (path.startsWith("/api/openings/repertoires")) return reply([other]);
+    if (path === "/api/openings/consistency/scan") return reply({ positions: 2, matches: 1, pairs: [pair] });
+    if (path === "/api/openings/consistency/routes") {
+      assert.deepEqual(JSON.parse(request.body), address);
+      if (++routes === 1) return reply({ lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], targets: [leftTarget, rightTarget], limited: false });
+      return Response.json({ code: "stale_repertoire_review", error: "Saved pair changed." }, { status: 409 });
+    }
+    if (path === "/api/openings/consistency/reply") { unversioned++; return reply({ kind: "saved", target: { ...rightTarget, version: "newer" } }); }
+    if (path === "/api/openings/pgn") return reply({ main: { fen: otherFen, moves: ["g1f3", "d7d6"] }, variations: [] });
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Review", { renderEditor: target => { handedOff = target; return createElement("p", null, "Unsafe editor"); } });
+  const option = await screen.until(() => screen.document.querySelector('#repertoire-review-choice option[value="other/white"]'), "repertoire choice");
+  await act(async () => { option.selected = true; option.closest("select").dispatchEvent(new screen.window.Event("change", { bubbles: true })); });
+  await screen.click("Scan repertoire");
+  const article = await screen.until(() => screen.document.querySelectorAll('.repertoire-review-boards article')[1], "saved position");
+  await screen.click("Analyze position", article);
+  await screen.click("Paste PGN", article);
+  await screen.paste("2. Nf3 d6", article);
+  await screen.click("Import PGN branches", article);
+  await screen.click("Edit reply with draft branches", article);
+  assert.equal(handedOff, undefined, "a stale pair cannot open a new reply version");
+  assert.equal(unversioned, 0);
+  await screen.until(() => screen.button("Retry saved pair"), "stale pair refusal");
+  assert.equal(screen.document.querySelector("textarea"), null);
+  assert.doesNotMatch(screen.document.body.textContent, /Bc4|Nf3/);
+  assert.ok(routes >= 2);
+});
+
+for (const failure of ["context", "pair"]) test(`Standalone consistency editor retains its draft through ${failure} failure and retry`, async t => {
+  const screen = await mount(t, `import React from "react"; import { RepertoireConsistency } from "./src/repertoire_consistency.jsx";
+    import { Notifications } from "./src/notifications.jsx"; import { renderComparisonEditor } from "./src/edit_opening.jsx";
+    export function Review() { return React.createElement(Notifications, null, React.createElement(RepertoireConsistency, {
+      renderEditor: (target, handlers) => renderComparisonEditor(target, { ...handlers, sounds: { cancel() {}, play() {} }, onAuthor() {} }) })); }`);
+  const address = { basis: { selection: { dataset: "profile", repertoire: "other", color: "white" }, replies: 1, lines: 1 }, positions: ["left", "right"] };
+  const pair = { address, distance: 1, replies: [{ fen, san: "Bc4", cross_san: "Nf3" }, { fen: otherFen, san: "Nf3", cross_san: "Bc4" }] };
+  const routes = { lines: ["1. e4 e5 2. Bc4", "1. e4 c5 2. Nf3"], targets: [leftTarget, rightTarget], limited: false };
+  const line = { kind: "editable", dataset: "profile", id: "right-line", name: "Right line", ply: 2, start_at: 0,
+    repertoire_id: other.id, color: "white", revision: 3, route: { fen: new Chess().fen(), moves: ["e2e4", "c7c5", "g1f3", "b8c6"] } };
+  let returning = false;
+  let failureRemaining = true;
+  let editorReads = 0;
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    const url = new URL(path, "https://tempo.test");
+    const body = request?.body && JSON.parse(request.body);
+    calls.push({ path: url.pathname, body });
+    if (url.pathname === "/api/context") {
+      if (returning && failure === "context" && failureRemaining) { failureRemaining = false; return Response.json({ error: "Profile check unavailable" }, { status: 503 }); }
+      return reply({ dataset: "profile" });
+    }
+    if (url.pathname === "/api/openings/repertoires") return reply([other]);
+    if (url.pathname === "/api/openings/consistency/scan") return reply({ positions: 2, matches: 1, pairs: [pair] });
+    if (url.pathname === "/api/openings/consistency/routes") {
+      assert.deepEqual(body, address);
+      if (returning && failure === "pair" && failureRemaining) { failureRemaining = false; return Response.json({ error: "Pair check unavailable" }, { status: 503 }); }
+      return reply(routes);
+    }
+    if (url.pathname === "/api/openings/edit") {
+      assert.equal(url.searchParams.get("card"), rightTarget.card);
+      assert.equal(url.searchParams.get("version"), rightTarget.version);
+      editorReads++;
+      return reply(line);
+    }
+    if (url.pathname === "/api/openings/pgn") return reply({ main: { fen: otherFen, moves: ["g1f3", "d7d6"] }, variations: [] });
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("Review");
+  const option = await screen.until(() => screen.document.querySelector('#repertoire-review-choice option[value="other/white"]'), "repertoire choice");
+  await act(async () => { option.selected = true; option.closest("select").dispatchEvent(new screen.window.Event("change", { bubbles: true })); });
+  await screen.click("Scan repertoire");
+  const article = await screen.until(() => screen.document.querySelectorAll('.repertoire-review-boards article')[1], "saved position");
+  await screen.click("Analyze position", article);
+  await screen.click("Paste PGN", article);
+  await screen.paste("2. Nf3 d6", article);
+  await screen.click("Import PGN branches", article);
+  await screen.click("Edit reply with draft branches", article);
+  const editor = await screen.until(() => screen.document.querySelector('section[aria-label="Edit repertoire line"]'), "addressed editor");
+  await screen.click("Analyze on Lichess", editor);
+  const field = await screen.until(() => editor.querySelector('.analysis-pgn textarea'), "editor paste");
+  await act(async () => { field.value = "3. d4"; field.dispatchEvent(new screen.window.Event("input", { bubbles: true })); });
+  returning = true;
+  await screen.visibility(true);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  const before = editorReads;
+  await screen.visibility(false);
+  const retry = failure === "context" ? "Retry context" : "Retry saved pair";
+  await screen.until(() => screen.button(retry), "parent retry control");
+  assert.ok(screen.button("Back to comparison"));
+  assert.equal(screen.document.querySelector("textarea"), null);
+  assert.equal(editorReads, before, "parent authorization gates the addressed editor read");
+  await screen.click(retry);
+  const restored = await screen.until(() => screen.document.querySelector('section[aria-label="Edit repertoire line"] .analysis-pgn textarea'), "restored editor paste");
+  await screen.click("Import PGN branches", restored.closest('section[aria-label="Edit repertoire line"]'));
+  assert.equal(calls.findLast(call => call.path === "/api/openings/pgn").body.pgn, "3. d4");
+  assert.equal(editorReads, before + 1);
+});
+
+
+for (const covered of [false, true]) test(`Browse hands off all imported leaves from their shared lead-in when the main is ${covered ? "covered" : "divergent"}`, async t => {
+  const screen = await mount(t, 'export { OpeningBrowser } from "./src/opening_browser.jsx";');
+  const main = ["e2e4", "e7e5", "g1f3", covered ? "b8c6" : "d7d6", covered ? "f1c4" : "d2d4"];
+  const sibling = ["e2e4", "c7c5", "g1f3"];
+  const saved = ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"];
+  screen.storage.set("tempo-opening-browser", JSON.stringify({ dataset: "profile", game: ["e2e4"], gamePly: 1, selected: origin }));
+  let handoff;
+  t.mock.method(globalThis, "fetch", (path, request) => {
+    const body = request?.body && JSON.parse(request.body);
+    if (path === "/api/context") return reply({ dataset: "profile" });
+    if (path === "/api/openings/browse") {
+      const matched = body.moves.findIndex((move, index) => saved[index] !== move);
+      return reply({ kind: "page", disclosure_basis: "basis", replies_withheld: false,
+        books: [{ repertoire: origin, matched: matched < 0 ? body.moves.length : matched, next: [], lines: [] }] });
+    }
+    if (path === "/api/openings/pgn") return reply({ main: { fen: "", moves: main }, variations: [{ fen: "", moves: sibling }] });
+    return reply({ status: "unavailable" });
+  });
+  await screen.render("OpeningBrowser", { sounds: { cancel() {}, play() {} }, onDraft: draft => { handoff = draft; } });
+  await screen.click("Edit repertoire at this position");
+  await screen.click("Paste PGN");
+  await screen.paste("1. e4 e5 (1... c5 2. Nf3) 2. Nf3");
+  await screen.click("Import PGN branches");
+  await screen.until(() => screen.button("Add branches to repertoire"), "complete authoring action");
+  await screen.click("1. e4");
+  await screen.until(() => screen.button("Add branches to repertoire") && !screen.button("Add branches to repertoire").disabled, "authorized source at rewound cursor");
+  await screen.click("Add branches to repertoire");
+  assert.deepEqual(handoff.moves, main);
+  assert.deepEqual(handoff.variations, [sibling]);
+  assert.equal(handoff.start_at, 1);
+  assert.deepEqual(handoff.destination, origin);
+});

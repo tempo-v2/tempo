@@ -283,9 +283,18 @@ case "${1:-develop}" in
     check_boundary preview_tests::explorer_setup_requires_the_registered_database_file
     check_boundary opening_reply_job::tests::fresh_replacements_require_preview_and_retained_predecessor_requests_resume
     check_boundary repertoire_consistency::tests::nearby_replies_resolve_snapshot_addresses_and_skip_unrelated_books
+    check_boundary repertoire_consistency::tests::scan_reads_only_authored_scope_and_versions
+    check_boundary repertoire_consistency::tests::scan_and_addressed_pair_routes_withhold_blind_study_answer
+    check_boundary repertoire_consistency::tests::engine_comparison_withholds_a_protected_downstream_variation
+    check_boundary repertoire_consistency::tests::pair_routes_return_exact_targets_and_refuse_a_changed_pair_basis
     check_boundary repertoire_consistency::tests::save_and_replay_survive_busy_optional_projections
     check_boundary preview_tests::similar_moves_checks_dataset_before_reading_the_repertoire
     check_boundary db::interactive::opening_authoring::tests::browser_save_receipt_does_not_restore_a_retired_line
+    check_boundary db::interactive::opening_authoring::tests::browser_save_commits_all_branches_to_one_repertoire_or_rolls_back
+    check_boundary preview_tests::ordinary_multi_branch_save_requires_exact_identity_and_replays
+    check_boundary variant_authoring::tests::multi_branch_variant_write_rejects_before_exceeding_the_transaction_budget
+    check_boundary variant_authoring::tests::multi_branch_override_rejects_a_conflicting_shared_tail
+    check_boundary gap_edit::tests::fresh_unanchored_gap_rejects_a_branch_that_misses_the_gap
     check_boundary preview_tests::browser_opening_save_rejects_invalid_input_and_recovers_accepted_receipts
     check_boundary opening_variants::tests::linked_variant_keeps_shared_replies_and_cuts_only_the_replaced_branch
     check_boundary opening_variants::tests::reaches_shared_coverage_by_transposition
@@ -568,7 +577,7 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js
+    time npm --prefix ui test -- board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
     check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes

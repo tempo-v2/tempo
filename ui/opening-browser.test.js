@@ -14,14 +14,14 @@ import { installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixt
 const caroMoves = ["e2e4", "c7c6", "d2d4", "d7d5", "e4d5", "c6d5", "g1f3", "b8c6", "c2c4", "g8f6", "b1c3"];
 const caroSan = ["1. e4", "1… c6", "2. d4", "2… d5", "3. exd5", "3… cxd5", "4. Nf3", "4… Nc6", "5. c4", "5… Nf6", "6. Nc3"];
 
-test("mounted Similar Moves requests its threat during the ordinary engine delivery", async t => {
+test("mounted shared position workspace requests its threat during ordinary engine delivery", async t => {
   const { outputFiles: [bundle] } = await build({
-    absWorkingDir: fileURLToPath(new URL(".", import.meta.url)), entryPoints: ["src/similar_moves.jsx"],
+    absWorkingDir: fileURLToPath(new URL(".", import.meta.url)), entryPoints: ["src/opening_workspace.jsx"],
     bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], write: false,
   });
   const module = { exports: {} };
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
-  const { SimilarMoves } = module.exports;
+  const { PositionAnalysis } = module.exports;
   const { window, document } = parseHTML("<html><body><main></main></body></html>");
   t.after(installBoardGeometry(window));
   window.matchMedia = () => ({ matches: true });
@@ -42,26 +42,27 @@ test("mounted Similar Moves requests its threat during the ordinary engine deliv
   const engine = Promise.withResolvers();
   const requests = [];
   t.mock.method(globalThis, "fetch", async (path, request) => {
-    const input = JSON.parse(request.body);
+    const input = request?.body ? JSON.parse(request.body) : null;
     requests.push({ path, input });
     if (path === "/api/openings/similar-moves") return Response.json({
       status: "ranked", coverage: { kind: "gap" }, moves: [{ first_move: "g1f3", san: "Nf3", distance: 2 }],
     });
     if (path === "/api/openings/engine-moves") return engine.promise;
-    assert.equal(path, "/api/analysis/threat");
+    if (path !== "/api/analysis/threat") return Response.json({ status: "unavailable" });
     const count = requests.filter(request => request.path === "/api/analysis/threat").length;
     return Response.json({ status: count === 1 ? "busy" : "unavailable" });
   });
   const threatRequests = () => requests.filter(request => request.path === "/api/analysis/threat").map(request => request.input);
   const waitForDebounce = () => act(() => new Promise(resolve => setTimeout(resolve, 150)));
   try {
-    await act(async () => root.render(createElement(SimilarMoves, {
-      dataset: "profile", game, repertoire: { id: "italian", color: "white" }, onUse: assert.fail,
+    await act(async () => root.render(createElement(PositionAnalysis, {
+      dataset: "profile", fen, color: "white", book: { id: "italian", color: "white" }, active: true, onOpen: assert.fail,
     })));
-    await act(async () => document.querySelector("button").click());
+    await waitForDebounce();
     const board = document.querySelector(".board-display");
     assert.equal(board.dataset.fen, fen);
-    assert.deepEqual(requests.map(request => request.path), ["/api/openings/similar-moves", "/api/openings/engine-moves"]);
+    assert.equal(requests.filter(request => request.path === "/api/openings/similar-moves").length, 1);
+    assert.equal(requests.filter(request => request.path === "/api/openings/engine-moves").length, 1);
     await act(async () => pressBoardKey(window, board, "x"));
     assert.equal(document.querySelector("[data-threat-toggle]").getAttribute("aria-pressed"), "true");
     await waitForDebounce();
@@ -483,6 +484,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   const gameRoute = { fen: "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
     moves: ["e2e4", "e7e5", "g1f3", "g8f6"] };
   const deliveries = [];
+  let branchPgn = null;
+  let releaseBranchPgn;
   const similar = [];
   const repertoireReads = [];
   const feedbackRequests = [];
@@ -498,6 +501,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let foreignSavedLinePage = false;
   let withheldSavedLinePage = false;
   let savedLineBasis = "first disclosure";
+  let savedLineRevision = 3;
+  let nestedSavedLineReads = 0;
   let changedSavedLinePage = false;
   let unavailableSavedLinePage = false;
   let libraryHidden = false;
@@ -573,6 +578,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         return Response.json({ kind: "ready", basis: "a".repeat(64), affected: [] });
       case "/api/openings/edit": {
         if (browseHandoff && url.searchParams.get("card") === nearbySicilian.card) {
+          nestedSavedLineReads++;
           return Response.json({ kind: "editable", dataset, id: "similar-sicilian", repertoire_id: "saved", color: "white",
             name: "Similar Sicilian edit", ply: 4, start_at: 0, revision: 1,
             route: { fen: gameRoute.fen, moves: [...sicilianEntry, "b1c3"] } });
@@ -584,7 +590,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         if (replacementCase === "malformed-body") return Response.json({ code: "stale_opening_edit" }, { status: 409 });
         if (replacementCase === "malformed-status") return Response.json({ code: "stale_opening_edit", error: "Invalid proxy reply." }, { status: 502 });
         if (replacementCase === "accepted") {
-          return Response.json({ id: "changed-reply", repertoire: { id: "saved", color: "white" }, requeued: 0, revision: 4 });
+          return Response.json({ id: "changed-reply", repertoire: { id: "saved", color: "white" }, requeued: 0, revision: command.revision + 1 });
         }
         if (replacementCase === "wrong-scope-direct" || replacementCase === "wrong-color-direct") {
           const repertoire = replacementCase === "wrong-color-direct" ? { id: "saved", color: "black" } : { id: "foreign", color: "white" };
@@ -630,7 +636,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         const rows = Array.from({ length: 100 }, (_, offset) => {
           const number = start + offset;
           return { dataset, id: `line-${number}`, name: `${dataset} saved line ${number}`,
-            repertoire_id: "saved", color: "white", start_at: 0, revision: 3,
+            repertoire_id: "saved", color: "white", start_at: 0, revision: savedLineRevision,
             route: acceptedStartMode ? { fen: gameRoute.fen, moves: [...sicilianEntry, "b1c3"] } : gameRoute };
         });
         return Response.json({ kind: "page", disclosure_basis: savedLineBasis, rows });
@@ -721,6 +727,14 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       }
       case "/api/games": return Response.json([], { headers: { "x-tempo-archive-basis": "basis" } });
       case "/api/games/jobs": return Response.json([]);
+      case "/api/openings/pgn": {
+        const input = JSON.parse(request.body);
+        assert.equal(input.variations, true);
+        if (branchPgn === "hold") return new Promise(resolve => { releaseBranchPgn = resolve; });
+        if (branchPgn) return Response.json(branchPgn);
+        return Response.json({ main: { fen: gameRoute.fen, moves: ["e2e4", "e7e5", "g1f3"] },
+          variations: [{ fen: gameRoute.fen, moves: ["e2e4", "c7c5", "g1f3"] }] });
+      }
       case "/api/openings": {
         const command = JSON.parse(request.body);
         deliveries.push(command);
@@ -796,9 +810,10 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       select.dispatchEvent(new window.Event("change", { bubbles: true }));
     });
     await selectDestination("saved/white");
-    await click("Find similar moves");
+    await click("Analyze position");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 160)));
     assert.deepEqual(similar, [{ dataset: "B", fen: "rnbqkbnr/pppppppp/8/8/8/P7/1PPPPPPP/RNBQKBNR b KQkq - 0 1",
-      repertoire_id: "saved", color: "white" }]);
+      repertoire_id: "saved", color: "white", other_positions: true }]);
     assert.match(document.body.textContent, /profile changed/);
     await selectDestination("new");
     const openingName = bForm.querySelector("input");
@@ -1009,16 +1024,18 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Review uncovered reply");
     assert.equal(engineRequests.length, beforeEngine, "replay and its opening report make no engine request");
     await click("Analyze your move with Stockfish");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 160)));
     assert.match(document.body.textContent, /Stockfish is unavailable/);
     const address = new Chess(gameRoute.fen);
     for (const move of gameRoute.moves) address.move(move);
-    assert.deepEqual(engineRequests.at(-1), { fen: address.fen(), scored: true });
+    assert.deepEqual(engineRequests.at(-1), { fen: address.fen(), move_analysis: true });
     engineUnavailable = false;
-    await click("Analyze 3.a3 with Stockfish");
-    const scoredMoves = [...document.querySelectorAll('table[aria-label="Stockfish move results"] tbody tr')]
-      .map(row => [...row.querySelectorAll("th, td")].map(cell => cell.textContent));
-    assert.deepEqual(scoredMoves[0], ["Nxe5", "+1.18", "Best move"]);
-    assert.deepEqual(scoredMoves.at(-1), ["a3", "-0.24", "Played"]);
+    await click("Retry Stockfish");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 160)));
+    const scoredMoves = [...document.querySelectorAll('.analysis-move-row')];
+    assert.equal(scoredMoves[0].dataset.san, "Nxe5");
+    assert.match(scoredMoves[0].textContent, /1\.18/);
+    assert.match(scoredMoves.find(row => row.dataset.san === "a3").textContent, /Played.*-0\.24/);
 
     const path = new Chess(address.fen());
     const expectedPositions = suggestedLine.map(move => {
@@ -1028,12 +1045,18 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     });
 
     chooseGameRepertoire = false;
+    await click("Back to game");
     await openPatternEvidence();
     await click("Replay game");
     await click("Add line from board position");
     assert.match(document.body.textContent, /New line from game/);
     assert.equal(button("Save opening").disabled, true, "no repertoire has been selected");
     assert.equal(engineRequests.length, beforeEngine + 2, "opening the draft makes no engine request");
+    await click("2. Nf3");
+    assert.equal(Boolean(button("Build a line with Stockfish")), false, "Stockfish cannot build before the draft starting position");
+    assert.match(document.body.textContent, /Return to the starting position/);
+    assert.equal(engineRequests.length, beforeEngine + 2);
+    await click("2… Nf6");
     await click("Build a line with Stockfish");
     await click("Preview Stockfish continuation");
     assert.deepEqual(engineRequests.slice(beforeEngine + 2), expectedPositions);
@@ -1129,14 +1152,16 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(button("Undo").disabled, false);
     await click("Undo");
     engineUnavailable = true;
-    await click("Suggest moves with Stockfish");
+    await click("Analyze position");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 160)));
     assert.match(document.body.textContent, /Stockfish is unavailable/);
     await playA3();
     assert.equal(button("Add line").disabled, false, "engine failure leaves hand-played moves saveable");
     await click("Undo");
     engineUnavailable = false;
-    await click("Suggest moves with Stockfish");
-    await click("Play Nxe5");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 160)));
+    if (button("Retry Stockfish")) { await click("Retry Stockfish"); await act(async () => new Promise(resolve => setTimeout(resolve, 160))); }
+    await act(async () => document.querySelector('[data-san="Nxe5"]').click());
     await click("Browse");
     await click("Resume line draft");
     saveOpeningReply = undefined;
@@ -1195,6 +1220,13 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Add a line");
     await playA3();
     assert.match(document.body.textContent, /1 continuation plies/);
+    await click("Analyze position");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "1. a3 e5 2. e4";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
     const exactRenameKey = "tempo-repertoire-rename:A";
     const exactRename = JSON.stringify({ id: "saved", color: "white", command: {
       dataset: "A", request: "f".repeat(32), revision: 1, name: "Pending private book name",
@@ -1213,6 +1245,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.doesNotMatch(document.body.textContent, /A repertoire|A saved line 0|Pending private book name/,
       "pending profile verification cannot present the old Library catalog");
     assert.equal(savedLineReads.length, readsBeforeRecheck, "unverified context cannot refresh a stale catalog address");
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "the draft paste is concealed while the profile is unverified");
     assert.match(document.body.textContent, /1 continuation plies/, "the locally entered draft move remains");
     await act(async () => confirmContext(Response.json({ error: "Library profile unavailable." }, { status: 502 })));
     assert.match(document.body.textContent, /Library profile unavailable/);
@@ -1223,6 +1256,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await act(async () => confirmContext());
     holdContext = false;
     assert.match(document.body.textContent, /A saved line 0/, "same-profile verification refreshes the authorized lines");
+    assert.equal(document.querySelector(".analysis-pgn textarea").value, "1. a3 e5 2. e4", "matching Library authorization restores the Lichess draft");
     assert.deepEqual(savedLineReads.at(-1), { expected: "A", after: null, basis: "" });
     assert.match(document.body.textContent, /Pending private book name/);
     assert.match(document.body.textContent, /1 continuation plies/, "the locally entered draft move remains");
@@ -1277,6 +1311,109 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("A saved line 0");
     await click("Analyze position");
     assert.ok(button("Back to saved line"), "the authorized saved line is mounted in analysis");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "1. e4 c5 2. Nf3";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    holdContext = true;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null);
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "saved analysis must wait for profile and exact line disclosure");
+    unavailableSavedLinePage = true;
+    await act(async () => confirmContext());
+    holdContext = false;
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "temporary authorization failure conceals the retained draft");
+    assert.match(document.body.textContent, /Saved lines are temporarily unavailable/);
+    unavailableSavedLinePage = false;
+    await click("Retry saved line");
+    assert.equal(document.querySelector(".analysis-pgn textarea").value || document.querySelector(".analysis-pgn textarea").defaultValue, "1. e4 c5 2. Nf3",
+      "the same authorized saved analysis resumes its Lichess paste");
+    browseHandoff = true;
+    await click("Similar positions");
+    await waitForHandoff(() => button("Nc3 · Distance 2"), "saved-line comparison");
+    await click("Nc3 · Distance 2");
+    await click("Edit similar reply");
+    await waitForHandoff(() => document.querySelector(".opening-nearby .analysis-pgn a"), "nested saved-line editor");
+    await act(async () => document.querySelector(".opening-nearby .analysis-pgn a").click());
+    await act(async () => {
+      const textarea = document.querySelector(".opening-nearby .analysis-pgn textarea");
+      textarea.value = "3. Nc3 d6";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    holdContext = true;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    const nestedBeforeReturn = nestedSavedLineReads;
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector("textarea"), null, "the pending outer scope conceals both saved line and nested editor");
+    assert.equal(nestedSavedLineReads, nestedBeforeReturn, "the nested editor cannot reauthorize while its outer context is unresolved");
+    await act(async () => confirmContext());
+    holdContext = false;
+    await waitForHandoff(() => document.querySelector(".opening-nearby .analysis-pgn textarea"), "nested saved-line reauthorization");
+    const nestedPaste = document.querySelector(".opening-nearby .analysis-pgn textarea");
+    assert.equal(nestedPaste.value || nestedPaste.defaultValue, "3. Nc3 d6");
+    assert.equal(nestedSavedLineReads, nestedBeforeReturn + 1);
+    await click("Back to comparison");
+    browseHandoff = false;
+    await click("Back to saved line");
+    await click("Edit line");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "1. e4 e5 2. Nf3";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector("textarea"), null, "saved edit is undisclosed while hidden");
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector(".analysis-pgn textarea").value || document.querySelector(".analysis-pgn textarea").defaultValue, "1. e4 e5 2. Nf3",
+      "the same authorized saved edit resumes its Lichess paste");
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    savedLineRevision++;
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector("textarea"), null, "revision change cannot disclose retained edit");
+    assert.match(document.body.textContent, /saved line changed or is unavailable/);
+    await click("Back to saved lines");
+    savedLineRevision--;
+    await click("Load more");
+    for (let page = 0; page < 5; page++) {
+      await act(async () => document.querySelector('nav[aria-label="Saved repertoire lines pages"] button:last-child').click());
+    }
+    await click("A saved line 100");
+    await click("Analyze position");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    const laterReadStart = savedLineReads.length;
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.ok(document.querySelector(".analysis-pgn textarea"), "later-page analysis is restored from its exact bounded page");
+    assert.deepEqual(savedLineReads.slice(laterReadStart), [
+      { expected: "A", after: null, basis: "" },
+      { expected: "A", after: "line-99", basis: savedLineBasis },
+    ]);
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    const priorBasis = savedLineBasis;
+    savedLineBasis = "changed during later page";
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "changed later-page disclosure refuses retained analysis");
+    await click("Back to saved lines");
+    savedLineBasis = priorBasis;
+    await click("A saved line 0");
+    await click("Analyze position");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
     libraryHidden = true;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
     assert.equal(button("Back to saved line"), undefined, "the selected saved analysis is concealed on hide");
@@ -1298,7 +1435,33 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     dataset = "A";
     await openLibrary();
     await click("Browse moves");
+    await click("A saved line 0");
+    await click("Analyze position");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    holdContext = true;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    dataset = "B";
+    await act(async () => confirmContext());
+    holdContext = false;
+    assert.match(document.body.textContent, /Tempo profile changed/);
+    assert.equal(document.querySelector(".analysis-pgn"), null, "a retained saved analysis cannot cross profiles");
+    assert.equal(button("Back to saved line"), undefined);
+
+    dataset = "A";
+    await openLibrary();
+    await click("Browse moves");
     assert.match(document.body.textContent, /A repertoire/);
+    await click("Add a line");
+    await click("Analyze position");
+    await click("Paste PGN");
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "1. e4";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
     holdContext = true;
     libraryHidden = true;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
@@ -1309,6 +1472,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     holdContext = false;
     assert.match(document.body.textContent, /Tempo profile changed/);
     assert.doesNotMatch(document.body.textContent, /[AB] repertoire|[AB] saved line 0/);
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "a different profile cannot restore a paste from the previous profile");
 
     dataset = "A";
     foreignSavedLinePage = true;
@@ -1903,6 +2067,241 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(nameField().value, "My analysis");
     await submit("Add line");
     assert.equal(deliveries.at(-1).name, "My analysis");
+    await openLibrary();
+    await click("Browse moves");
+    await click("A saved line 0");
+    await click("Analyze position");
+    await click("Paste PGN");
+    await act(async () => {
+      const input = document.querySelector(".analysis-pgn textarea");
+      input.value = "1. e4 e5 (1... c5 2. Nf3) 2. Nf3";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    await click("View imported branch 2");
+    await click("Add analysis line to repertoire");
+    assert.match(document.body.textContent, /2 branches will be saved/);
+    assert.match(document.body.textContent, /Add this line to A repertoire/);
+    await submit("Add line");
+    assert.deepEqual(deliveries.at(-1).route, { fen: gameRoute.fen, moves: ["e2e4", "c7c5", "g1f3"] });
+    assert.deepEqual(deliveries.at(-1).variations, [{ fen: gameRoute.fen, moves: ["e2e4", "e7e5", "g1f3"] }]);
+    assert.equal(deliveries.at(-1).destination.repertoire_id, "saved");
+    assert.equal(local.has(journalKey), false, "accepted branch command settles its exact journal");
+
+    acceptedStartMode = false;
+    await openLibrary();
+    await click("Browse moves");
+    await click("A saved line 0");
+    await click("e5");
+    await click("Branch here");
+    await click("Analyze position");
+    await click("Paste PGN");
+    await act(async () => {
+      const input = document.querySelector(".analysis-pgn textarea");
+      input.value = "1. e4 e5 2. Nf3 (2. Bc4)";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    branchPgn = "hold";
+    await click("Import PGN branches");
+    assert.ok(releaseBranchPgn);
+    await click("1. e4");
+    assert.match(document.body.textContent, /Return to the starting position/);
+    assert.equal(document.querySelector(".analysis-pgn"), null, "PGN authoring cannot open before Branch here's fixed floor");
+    const validBranchPgn = { main: { fen: gameRoute.fen, moves: ["e2e4", "e7e5", "g1f3"] },
+      variations: [{ fen: gameRoute.fen, moves: ["e2e4", "e7e5", "f1c4"] }] };
+    await act(async () => releaseBranchPgn(Response.json(validBranchPgn)));
+    assert.match(document.body.textContent, /0 continuation plies/, "late import from the old cursor cannot replace the branch");
+    branchPgn = validBranchPgn;
+    await click("1… e5");
+    if (button("Paste PGN")) await click("Paste PGN");
+    await act(async () => {
+      const input = document.querySelector(".analysis-pgn textarea");
+      input.value = "1. e4 e5 2. Nf3 (2. Bc4)";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    assert.match(document.body.textContent, /2 branches will be saved/);
+    const deeperBranch = { fen: gameRoute.fen, moves: [...validBranchPgn.main.moves, "d7d6"] };
+    branchPgn = { main: deeperBranch, variations: [] };
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      const input = document.querySelector(".analysis-pgn textarea");
+      input.value = "1. e4 e5 2. Nf3 d6";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    assert.match(document.body.textContent, /2 branches will be saved/, "a deeper import retains the earlier sibling");
+    await click("1… e5");
+    const draftBoard = () => document.querySelector(".openings-board [aria-label='Interactive chessboard']");
+    const showDraftPosition = async moves => {
+      const expected = new Chess(gameRoute.fen);
+      for (const move of moves) expected.move(move);
+      await waitForHandoff(() => document.querySelector(".openings-board .board-display").dataset.fen === expected.fen(), "manual draft board position");
+      await act(() => new Promise(resolve => setTimeout(resolve, 5)));
+    };
+    await showDraftPosition(validBranchPgn.main.moves.slice(0, 2));
+    await act(async () => playBoardMove(window, draftBoard(), "f1c4"));
+    await showDraftPosition(validBranchPgn.variations[0].moves);
+    assert.match(document.body.textContent, /2 branches will be saved/, "manually selecting an existing sibling cannot duplicate it");
+    await click("1… e5");
+    await showDraftPosition(validBranchPgn.main.moves.slice(0, 2));
+    await act(async () => playBoardMove(window, draftBoard(), "g1f3"));
+    await showDraftPosition(validBranchPgn.main.moves);
+    assert.match(document.body.textContent, /2 branches will be saved/, "a clicked prefix keeps the existing complete leaf");
+    await act(async () => playBoardMove(window, draftBoard(), "d7d6"));
+    await showDraftPosition(deeperBranch.moves);
+    assert.match(document.body.textContent, /2 branches will be saved/, "completing the selected leaf cannot retain its prefix as another variation");
+    await click("1… e5");
+    browseHandoff = true;
+    await click("Similar positions");
+    await waitForHandoff(() => button("Nc3 · Distance 2"), "ordinary draft comparison");
+    await click("Nc3 · Distance 2");
+    await click("Edit similar reply");
+    await waitForHandoff(() => document.querySelector(".opening-nearby .analysis-pgn a"), "draft comparison editor");
+    await act(async () => document.querySelector(".opening-nearby .analysis-pgn a").click());
+    await act(async () => {
+      const input = document.querySelector(".opening-nearby .analysis-pgn textarea");
+      input.value = "3. Nc3 d6 (3. c3 d6)";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    holdContext = true;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    const nestedBeforeDraftReturn = nestedSavedLineReads;
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector(".opening-nearby textarea"), null);
+    assert.equal(nestedSavedLineReads, nestedBeforeDraftReturn, "nested draft editor waits for outer profile");
+    await act(async () => confirmContext());
+    holdContext = false;
+    await waitForHandoff(() => document.querySelector(".opening-nearby .analysis-pgn textarea"), "draft comparison editor reauthorization");
+    const restoredDraftPaste = document.querySelector(".opening-nearby .analysis-pgn textarea");
+    assert.equal(restoredDraftPaste.value || restoredDraftPaste.defaultValue, "3. Nc3 d6 (3. c3 d6)");
+    assert.equal(nestedSavedLineReads, nestedBeforeDraftReturn + 1);
+    branchPgn = { main: { fen: gameRoute.fen, moves: [...sicilianEntry, "b1c3", "d7d6"] },
+      variations: [{ fen: gameRoute.fen, moves: [...sicilianEntry, "c2c3", "d7d6"] }] };
+    await click("Import PGN branches");
+    await click("Add imported branches to repertoire");
+    assert.match(document.body.textContent, /Save or discard this line draft/);
+    assert.match(document.body.textContent, /2 branches will be saved/);
+    await click("Discard imported branches and return to line");
+    await click("Show all legal moves");
+    await click("c3");
+    await click("Use c3 in this edit");
+    replacementCase = "accepted";
+    const comparisonEditsBefore = replacementRequests.length;
+    await click("Preview reply replacement");
+    await click("Save and return to comparison");
+    assert.equal(replacementRequests.length, comparisonEditsBefore + 1);
+    assert.equal(replacementRequests.at(-1).line_id, "similar-sicilian");
+    assert.match(document.body.textContent, /2 branches will be saved/);
+    browseHandoff = false;
+    branchPgn = validBranchPgn;
+    await submit("Add line");
+    assert.equal(deliveries.at(-1).start_at, 2, document.body.textContent);
+    assert.deepEqual(deliveries.at(-1).route, deeperBranch);
+    assert.deepEqual(deliveries.at(-1).variations, validBranchPgn.variations);
+    assert.match(deliveries.at(-1).request, /^[a-f0-9-]{36}$/);
+    assert.equal(deliveries.at(-1).dataset, "A");
+    assert.equal(local.has(journalKey), false, "the ordinary Branch here save settles its exact command");
+
+    await openLibrary();
+    await click("Create a line");
+    await click("Analyze position");
+    if (button("Paste PGN")) await click("Paste PGN");
+    await act(async () => {
+      const input = document.querySelector(".analysis-pgn textarea");
+      input.value = "1. e4 e5 2. Nf3 (2. Bc4)";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+      const name = button("Save opening").closest("form").querySelector("input");
+      name.value = "New imported branches";
+      name.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    const earlierParked = JSON.stringify({ source: "browser", dataset: "A", continuationId: "earlier-unsaved-draft",
+      fen: gameRoute.fen, moves: gameRoute.moves, start_at: 2, color: "white", destination: "new" });
+    session.set(parkedA, earlierParked);
+    const deliveriesBeforeBlockedLibrarySave = deliveries.length;
+    await submit("Save opening");
+    assert.equal(deliveries.length, deliveriesBeforeBlockedLibrarySave, "ordinary library cannot replace an earlier parked draft");
+    assert.equal(session.get(parkedA), earlierParked);
+    assert.equal(local.has(journalKey), false);
+    assert.match(document.body.textContent, /Resume or discard the retained opening continuation/);
+    session.delete(parkedA);
+    saveOpeningReply = command => {
+      const retained = JSON.parse(local.get(journalKey));
+      assert.equal(retained.source, "library");
+      assert.equal(retained.dataset, "A");
+      assert.deepEqual(retained.saveRequest, command, "persist all branches before the ordinary New save");
+      assert.equal(continuationLockHeld, true);
+      throw new TypeError("Reply lost");
+    };
+    await submit("Save opening");
+    const libraryCommand = deliveries.at(-1);
+    const libraryJournal = local.get(journalKey);
+    assert.equal(libraryCommand.dataset, "A");
+    assert.match(libraryCommand.request, /^[a-f0-9-]{36}$/);
+    assert.deepEqual(libraryCommand.destination, { kind: "new" });
+    assert.deepEqual(libraryCommand.route, validBranchPgn.main);
+    assert.deepEqual(libraryCommand.variations, validBranchPgn.variations);
+    assert.equal(button("Discard line draft").disabled, true);
+    assert.match(document.body.textContent, /Retry the same save/);
+
+    dataset = "B";
+    saveOpeningReply = command => {
+      assert.deepEqual(command, libraryCommand);
+      return Response.json({ code: "other_opening_dataset", error: "Wrong Tempo profile." }, { status: 409 });
+    };
+    await submit("Retry save");
+    assert.equal(local.get(journalKey), libraryJournal, "a wrong-profile rejection cannot retire the exact request");
+    assert.match(document.body.textContent, /Return to the original Tempo profile/);
+    await act(async () => root.unmount());
+    await mount();
+    assert.equal(button("Resume line draft"), undefined, "a different profile cannot resume a library save");
+    assert.equal(local.get(journalKey), libraryJournal);
+
+    dataset = "A";
+    await act(async () => root.unmount());
+    await mount();
+    await click("Resume line draft");
+    assert.match(document.body.textContent, /2 branches will be saved/);
+    saveOpeningReply = command => {
+      assert.deepEqual(command, libraryCommand);
+      return Response.json({ id: "accepted-library-opening", repertoire: { id: "new-book", color: command.color } });
+    };
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), libraryCommand);
+    assert.equal(local.has(journalKey), false);
+    assert.equal(document.querySelector("h1").textContent, "Openings", "ordinary accepted authoring stays in the repertoire library");
+
+    await click("Browse moves");
+    await click("Add a line");
+    if (button("Analyze position")) await click("Analyze position");
+    if (button("Paste PGN")) await click("Paste PGN");
+    await act(async () => {
+      const input = document.querySelector(".analysis-pgn textarea");
+      input.value = "1. e4 e5 2. Nf3 (2. Bc4)";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    saveOpeningReply = () => Response.json({ code: "invalid_opening_save", error: "Correct the proposed line." }, { status: 400 });
+    await submit("Add line");
+    const rejectedLibraryCommand = deliveries.at(-1);
+    assert.equal(rejectedLibraryCommand.destination.repertoire_id, "saved");
+    assert.equal(JSON.parse(local.get(journalKey)).saveRequest, null, "typed rejection releases only the exact command");
+    assert.match(document.body.textContent, /Correct the proposed line/);
+    saveOpeningReply = undefined;
+    await submit("Add line");
+    assert.notEqual(deliveries.at(-1).request, rejectedLibraryCommand.request);
+    assert.equal(local.has(journalKey), false);
+
+    await openLibrary();
+    await click("Create a line");
+    await playA3();
+    saveOpeningReply = undefined;
+    await submit("Save opening");
+    assert.equal(deliveries.at(-1).request, undefined, "fresh single-route New saves retain their legacy contract");
+    assert.equal(deliveries.at(-1).dataset, undefined);
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());

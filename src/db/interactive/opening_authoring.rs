@@ -142,6 +142,13 @@ impl SaveIdentity {
         })
     }
 
+    pub(crate) fn with_variations(mut self, variations: &[crate::chess::Route]) -> Result<Self> {
+        if !variations.is_empty() {
+            self.fingerprint = crate::chess::id(&["opening-browser-save-branches-v1", &self.fingerprint, &serde_json::to_string(variations)?]);
+        }
+        Ok(self)
+    }
+
     pub(crate) fn replay(&self, db: &Connection) -> Result<Option<SavedOpening>> {
         ensure!(db::dataset(db)? == self.dataset, Rejected::OtherDataset);
         let Some(result) = opening_replacement::receipt(db, &self.key)? else {
@@ -161,6 +168,7 @@ impl SaveIdentity {
 pub(crate) fn apply_in_destination(
     db: &mut Connection,
     plan: &OpeningPlan,
+    variations: &[OpeningPlan],
     destination: Option<&OpeningDestination>,
     source: Option<&str>,
     dataset: Option<&str>,
@@ -199,7 +207,12 @@ pub(crate) fn apply_in_destination(
         (Some(_), Some(_)) => anyhow::bail!("Choose one opening destination."),
     };
     let budget = online_positions.map(|_| ONLINE_WRITE_LIMIT - usize::from(identity.is_some()));
+    let before = tx.total_changes();
     let result = apply_line(&tx, plan, repertoire.as_deref(), budget)?;
+    for branch in variations {
+        let remaining = budget.map(|limit| limit.saturating_sub((tx.total_changes() - before) as usize));
+        apply_line(&tx, branch, Some(&result.repertoire.id), remaining)?;
+    }
     if let Some(identity) = identity {
         let reply = serde_json::json!({ "fingerprint": identity.fingerprint, "result": result });
         opening_replacement::record_receipt(&tx, &identity.key, &reply)?;
@@ -615,6 +628,7 @@ mod tests {
             apply_in_destination(
                 &mut db,
                 &plan,
+                &[],
                 Some(&destination),
                 None,
                 Some(&dataset),
@@ -630,6 +644,7 @@ mod tests {
         let accepted = apply_in_destination(
             &mut db,
             &plan,
+            &[],
             Some(&destination),
             None,
             Some(&dataset),
@@ -641,6 +656,7 @@ mod tests {
         let replayed = apply_in_destination(
             &mut db,
             &plan,
+            &[],
             Some(&destination),
             None,
             Some(&dataset),
@@ -655,7 +671,7 @@ mod tests {
         // The predecessor path has no receipt. Exercise it on the same
         // archived line to witness the restore the browser retry must avoid.
         let legacy =
-            apply_in_destination(&mut db, &plan, Some(&destination), None, None, None, Some(&[]))?;
+            apply_in_destination(&mut db, &plan, &[], Some(&destination), None, None, None, Some(&[]))?;
         assert_eq!(legacy.id, accepted.id);
         let lines: i64 =
             db.query_row("SELECT count(*) FROM authored_openings", [], |r| r.get(0))?;
@@ -663,6 +679,36 @@ mod tests {
         input.name = "Changed request".into();
         let changed = SaveIdentity::new(&dataset, request, &input, Some(&destination), None)?;
         assert!(changed.replay(&db).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn browser_save_commits_all_branches_to_one_repertoire_or_rolls_back() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut db = crate::db::Database::init(&directory.path().join("branches.sqlite3"))?;
+        let dataset = crate::db::dataset(&db)?;
+        let make_input = |pgn: &str| -> Result<catalog::OpeningInput> {
+            Ok(catalog::OpeningInput { name: "Imported line".into(), color: "white".into(),
+                route: crate::chess::parse_gap_pgn(pgn)?.main, start_at: 0 })
+        };
+        let main = make_input("1. e4 e5 2. Nf3")?;
+        let branch = make_input("1. e4 c5 2. Nf3")?;
+        let conflicting = make_input("1. e4 e5 2. Bc4")?;
+        let destination = OpeningDestination::New;
+        let plan = catalog::prepare_opening(&main)?;
+        let extra = catalog::prepare_opening(&branch)?;
+        let bad = catalog::prepare_opening(&conflicting)?;
+        let request = "88077437-550b-4477-a0db-fb2019850cd2";
+        let wrong = SaveIdentity::new(&dataset, request, &main, Some(&destination), None)?.with_variations(&[conflicting.route])?;
+        assert!(apply_in_destination(&mut db, &plan, &[bad], Some(&destination), None, Some(&dataset), Some(&wrong), Some(&[])).is_err());
+        assert_eq!(db.query_row("SELECT count(*) FROM authored_openings", [], |row| row.get::<_, i64>(0))?, 0);
+        let identity = SaveIdentity::new(&dataset, request, &main, Some(&destination), None)?.with_variations(&[branch.route])?;
+        let accepted = apply_in_destination(&mut db, &plan, &[extra], Some(&destination), None, Some(&dataset), Some(&identity), Some(&[]))?;
+        assert_eq!(db.query_row("SELECT count(*) FROM authored_openings WHERE repertoire_id=?1", [&accepted.repertoire.id], |row| row.get::<_, i64>(0))?, 2);
+        let before = db.total_changes();
+        assert_eq!(identity.replay(&db)?.expect("receipt").id, accepted.id);
+        assert_eq!(db.total_changes(), before);
+        assert!(wrong.replay(&db).is_err());
         Ok(())
     }
 
@@ -774,6 +820,7 @@ mod tests {
                 dataset: None,
                 identity: None,
                 plan,
+                variations: Vec::new(),
                 positions: Vec::new(),
                 destination: Some(OpeningDestination::Existing {
                     repertoire_id: repertoire.clone(),

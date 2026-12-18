@@ -78,13 +78,6 @@ pub(super) async fn start_coverage(
     app.call(scan).await
 }
 
-pub(super) async fn review_gap(
-    State(app): State<application::ReviewGap>,
-    Json(address): Json<crate::coverage::review::Address>,
-) -> Result<Json<crate::coverage::review::Reply>, ApiError> {
-    app.call(address).await
-}
-
 pub(super) async fn preview_gap_edit(
     State(app): State<application::PreviewGapEdit>,
     Json(input): Json<crate::gap_edit::Preview>,

@@ -1,10 +1,12 @@
-import React, { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { AnalysisBoard, MoveSteps, position } from "./board.jsx";
+import { AnalysisBoard, MoveSteps, position, play } from "./board.jsx";
 import { OpeningAnalysis, useOpeningAnalysis, score } from "./opening_analysis.jsx";
 import { analysisRead, useAnalysisSource } from "./analysis_source.js";
 import { MoveArrowControl, moveArrows } from "./opening_arrows.jsx";
-import { readViewWithRetry } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, disposableAttempt, readViewWithRetry } from "./api.js";
+import { analysisPgnRoutes } from "./analysis_pgn.js";
+import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 
 export function moveLabel(move) {
@@ -64,11 +66,198 @@ export function WorkspaceBoard({ identity, game, orientation, history, ply, seek
   </AnalysisBoard>;
 }
 
+export function AnalysisWorkspace({ board, tools, children, className = "", label }) {
+  return <div className={"analysis-workspace " + className} aria-label={label}>
+    {board}<div className="analysis-workspace-panel">{children}{tools}</div>
+  </div>;
+}
+
+export function AnalysisPgn({ route, color, value, onChange, disabled, open, onOpen, onExternal }) {
+  const [localShown, show] = useState(Boolean(value));
+  const shown = open ?? localShown;
+  const reveal = () => { show(true); onOpen?.(); };
+  return <div className="analysis-pgn">
+    <LichessAnalysis route={route} color={color} opening fromCurrentPosition onOpen={() => { reveal(); onExternal?.(); }} />
+    {!shown && <button type="button" onClick={reveal}>Paste PGN</button>}
+    {shown && <label>Paste PGN from Lichess <textarea value={value ?? ""} disabled={disabled}
+      onInput={event => onChange(event.target.value)} /></label>}
+  </div>;
+}
+
+// Analysis-only consumers may inspect all imported branches and explicitly
+// choose a route for their existing addressed line editor.
+function pgnRouteIdentity(route) {
+  return JSON.stringify([route.fen, route.moves]);
+}
+
+export function WorkspacePgnImport(props) {
+  return useWorkspacePgnImport(props);
+}
+
+// The authoring owner can retain this disposable draft while it rechecks
+// disclosure. Inactive imports expose no controls and admit no callbacks.
+export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport, active = true, initialOpen = false, onExternal, retainedDraft }) {
+  const routeKey = pgnRouteIdentity(route);
+  const scopeKey = JSON.stringify([color, scope]);
+  const saved = retainedDraft?.current?.routeKey === routeKey && retainedDraft.current.scopeKey === scopeKey
+    ? retainedDraft.current : null;
+  const [shown, setShown] = useState(saved?.shown ?? initialOpen);
+  const [pgn, setPgn] = useState(saved?.pgn ?? "");
+  const [branches, setBranches] = useState(saved?.branches ?? []);
+  const [error, setError] = useState(saved?.error ?? "");
+  const request = useRef(null);
+  const current = useRef({ routeKey, scopeKey, route, onChoose, onImport, active });
+  const anchor = useRef(saved?.anchor ?? route);
+  const expectedRoute = useRef(saved?.expectedRoute ?? null);
+
+  function cancel() {
+    request.current?.abort();
+    request.current = null;
+  }
+
+  useLayoutEffect(() => {
+    const previous = current.current;
+    current.current = { routeKey, scopeKey, route, onChoose, onImport, active };
+    if (!active) cancel();
+    if (previous.scopeKey === scopeKey && previous.routeKey === routeKey) return;
+    cancel();
+    // An accepted import or branch choice intentionally moves the board. Its
+    // sibling branches still belong to the original import. Any other route
+    // or destination change retires the old draft and its controls.
+    const expected = expectedRoute.current;
+    expectedRoute.current = null;
+    if (previous.scopeKey === scopeKey && expected === routeKey) return;
+    anchor.current = route;
+    if (previous.scopeKey !== scopeKey) setShown(false);
+    setPgn("");
+    setBranches([]);
+    setError("");
+  });
+
+  useLayoutEffect(() => {
+    if (retainedDraft) retainedDraft.current = { routeKey, scopeKey, shown, pgn, branches, error, anchor: anchor.current, expectedRoute: expectedRoute.current };
+  });
+
+  useLayoutEffect(() => {
+    function visibilityChanged() {
+      if (document.hidden) cancel();
+    }
+    document.addEventListener("visibilitychange", visibilityChanged);
+    return () => {
+      document.removeEventListener("visibilitychange", visibilityChanged);
+      cancel();
+    };
+  }, []);
+
+  function deliver(callback, branch, siblings, origin) {
+    if (!callback || !current.current.active || document.hidden) return;
+    const destination = pgnRouteIdentity({ fen: origin.fen, moves: branch });
+    expectedRoute.current = destination === current.current.routeKey ? null : destination;
+    callback(branch, siblings);
+  }
+
+  async function read() {
+    if (document.hidden || !current.current.active) return;
+    cancel();
+    const controller = new AbortController();
+    request.current = controller;
+    const origin = anchor.current;
+    const identity = current.current;
+    const stillCurrent = () => request.current === controller && !controller.signal.aborted &&
+      !document.hidden && current.current.active && current.current.scopeKey === identity.scopeKey &&
+      current.current.routeKey === identity.routeKey && anchor.current === origin;
+    try {
+      const parsed = await disposableAttempt("openings/pgn", { pgn, variations: true }, controller.signal, AUTHORING_ATTEMPT_MS);
+      if (!stillCurrent()) return;
+      const imported = analysisPgnRoutes(parsed, origin);
+      setBranches(imported);
+      setError("");
+      deliver(current.current.onImport, imported[0], imported.slice(1), origin);
+    } catch (failure) {
+      if (stillCurrent()) setError(failure.message);
+    } finally {
+      if (request.current === controller) request.current = null;
+    }
+  }
+
+  function open() {
+    if (!current.current.active || document.hidden) return;
+    setShown(true);
+    cancel();
+    expectedRoute.current = null;
+    if (pgnRouteIdentity(anchor.current) !== routeKey) setPgn("");
+    anchor.current = route;
+    setBranches([]);
+    setError("");
+  }
+
+  if (!active) return null;
+  return <><AnalysisPgn route={route} color={color} value={pgn} open={shown} onChange={value => {
+    cancel(); setPgn(value); setBranches([]); setError("");
+  }} onOpen={open} onExternal={onExternal} />
+    {pgn.trim() && <button type="button" onClick={read}>Import PGN branches</button>}
+    {error && <p role="alert">{error}</p>}
+    {branches.map((branch, index) => <button type="button" key={index} onClick={() =>
+      deliver(current.current.onChoose, branch, branches.filter(item => item !== branch), anchor.current)}>View imported branch {index + 1}</button>)}
+  </>;
+}
+
+export function PositionAnalysis({ fen, color, dataset, book, identity, active, authorized = true, onOpen, onAuthor, onExternal, retainedDraft }) {
+  const [moves, setMoves] = useState(retainedDraft?.moves ?? []);
+  const [variations, setVariations] = useState(retainedDraft?.variations ?? []);
+  const [ply, seek] = useState(retainedDraft?.ply ?? 0);
+  useLayoutEffect(() => { if (retainedDraft) Object.assign(retainedDraft, { moves, variations, ply }); }, [retainedDraft, moves, variations, ply]);
+  const route = useMemo(() => ({ fen, moves: moves.slice(0, ply) }), [fen, moves, ply]);
+  const game = useMemo(() => position(route), [route]);
+  const history = useMemo(() => position({ fen, moves }).history({ verbose: true }), [fen, moves]);
+  const analysis = useWorkspaceAnalysis({ game, route, book, dataset, active: active && authorized });
+  function selectBranch(branch, imported = [], cursor = branch.length) {
+    const combined = [...new Map([moves, ...variations, ...imported, branch]
+      .filter(line => line.length).map(line => [line.join(" "), line])).values()];
+    setVariations(combined.filter(line => line.join(" ") !== branch.join(" ") &&
+      !combined.some(other => other.length > line.length && line.every((move, index) => other[index] === move))));
+    setMoves(branch);
+    seek(cursor);
+  }
+  const select = move => {
+    const next = [...route.moves, move];
+    const existing = [moves, ...variations].find(branch => next.every((uci, index) => branch[index] === uci));
+    selectBranch(existing ?? next, [], next.length);
+  };
+  const pgnImport = useWorkspacePgnImport({ route, color, scope: [dataset, book?.id, identity],
+    active: active && authorized, onImport: selectBranch, onChoose: selectBranch, onExternal, retainedDraft: retainedDraft?.pgn });
+  if (!authorized) return null;
+  if (!active) return <><AnalysisBoard game={new Chess(fen)} orientation={color} identity={identity} locked />
+    <button type="button" onClick={onOpen}>Analyze position</button></>;
+  return <AnalysisWorkspace board={<WorkspaceBoard identity={identity} game={game} orientation={color}
+    history={history} ply={ply} seek={seek} analysis={analysis} onMove={select}>
+    {pgnImport}
+    {variations.length > 0 && <p>{variations.length + 1} draft branches</p>}
+  </WorkspaceBoard>} tools={<WorkspaceTools game={game} analysis={analysis} book={book} dataset={dataset}
+    practiceColor={color} comparison={false} onMove={select} />}>
+    {onAuthor && moves.length > 0 && <button type="button" onClick={() => {
+      if (!document.hidden) onAuthor({ fen, moves, variations, dataset, repertoire: book.id, color });
+    }}>Edit reply with draft branches</button>}
+    <button type="button" onClick={onOpen}>Close analysis</button>
+  </AnalysisWorkspace>;
+}
+
 export function WorkspaceTools({ game, analysis, next = [], dataset, book, practiceColor,
-  onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true, selectedMove, gapMode }) {
-  const [compare, setCompare] = useState(false);
-  const [editorScope, setEditorScope] = useState(null);
+  onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true, selectedMove, playedMove, gapMode, onExternal, retainedComparison }) {
   const scope = comparison && dataset ? JSON.stringify([dataset, book?.id, book?.color ?? game.turn()]) : null;
+  const draftKey = JSON.stringify([scope, game.fen()]);
+  if (retainedComparison && retainedComparison.current?.key !== draftKey) retainedComparison.current = { key: draftKey, nearby: {} };
+  const draft = retainedComparison?.current;
+  const [compare, setCompare] = useState(draft?.open ?? false);
+  useLayoutEffect(() => { if (draft) draft.open = compare; }, [draft, compare]);
+  const [pageVisible, setPageVisible] = useState(() => !document.hidden);
+  useLayoutEffect(() => {
+    const change = () => setPageVisible(!document.hidden);
+    document.addEventListener("visibilitychange", change);
+    return () => document.removeEventListener("visibilitychange", change);
+  }, []);
+  visible = visible && pageVisible;
+  const [editorScope, setEditorScope] = useState(draft?.nearby.editor ? scope : null);
   const editing = editorScope !== null && editorScope === scope;
   function editState(value) {
     setEditorScope(value ? scope : null);
@@ -79,17 +268,16 @@ export function WorkspaceTools({ game, analysis, next = [], dataset, book, pract
     setEditorScope(null);
     onEditing?.(false);
   }, [editorScope, editing, onEditing]);
-  if (!visible && !editing) return null;
   return <div>
     {visible && !editing && <OpeningAnalysis data={analysis.data} book={book} practiceColor={practiceColor} side={analysis.side} game={game} dataset={dataset}
       next={next} onMove={onMove} onSettings={onSettings}
-      selectedMove={selectedMove} gapMode={gapMode} onHighlight={analysis.onHighlight} highlightedMove={analysis.highlightedMove} />}
+      selectedMove={selectedMove} playedMove={playedMove} gapMode={gapMode} onHighlight={analysis.onHighlight} highlightedMove={analysis.highlightedMove} />}
     {comparison && dataset && <>
       {visible && !editing && <button type="button" aria-expanded={compare} onClick={() => setCompare(value => !value)}>
         Similar positions
       </button>}
-      {compare && (visible || editing) && <NearbyPositions key={scope}
-        visible={visible} dataset={dataset} game={game} book={book} renderEditor={renderEditor} onEdited={onEdited} onEditing={editState} />}
+      {compare && <NearbyPositions key={draft ? draftKey : scope}
+        visible={visible} dataset={dataset} game={game} book={book} renderEditor={renderEditor} onEdited={onEdited} onEditing={editState} onExternal={onExternal} retainedDraft={draft?.nearby} />}
     </>}
   </div>;
 }
@@ -100,18 +288,19 @@ function findNearby(dataset, fen, book, signal) {
   }, 1500, signal).then(reply => ({ ...reply, kind: reply.status }));
 }
 
-function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited, onEditing }) {
+function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited, onEditing, onExternal, retainedDraft }) {
   const turn = game.turn() === "w" ? "white" : "black";
   const color = book?.color ?? turn;
   const relevant = color === turn;
-  const [selected, select] = useState(null);
-  const [pinned, pin] = useState(null);
-  const [editor, openEditor] = useState(null);
+  const [selected, select] = useState(retainedDraft?.selected ?? null);
+  const [pinned, pin] = useState(retainedDraft?.pinned ?? null);
+  const [editor, openEditor] = useState(retainedDraft?.editor ?? null);
+  useLayoutEffect(() => { if (retainedDraft) Object.assign(retainedDraft, { selected, pinned, editor }); }, [retainedDraft, selected, pinned, editor]);
   const [revision, refresh] = useState(0);
   const pages = useRepertoirePages(revision, visible && relevant && !editor, color, dataset);
   const origin = book?.color === color ? book : null;
   const choices = [...new Map([origin, ...pages.rows].filter(Boolean).map(entry => [repertoireKey(entry), entry])).values()];
-  const repertoire = choices.find(entry => repertoireKey(entry) === selected) ?? origin ?? choices[0];
+  const repertoire = choices.find(entry => repertoireKey(entry) === selected) ?? (selected && retainedDraft && !pages.loaded ? null : origin ?? choices[0]);
   const fen = game.fen();
   const scope = JSON.stringify([dataset, fen, repertoire?.id, color]);
   const nearby = useAnalysisSource(JSON.stringify([scope, revision]), visible && relevant && Boolean(repertoire) && !editor, signal => findNearby(dataset, fen, repertoire, signal));
@@ -123,23 +312,37 @@ function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited,
     ? nearby.value.nearby?.find(item => item.example.position_id === pinned.position) : null;
   const current = distinctBook ? source.value.target : nearby.value.current;
   const movement = distinctBook ? source.value.first_move : nearby.value.coverage?.first_move;
-  const onEdit = renderEditor && (target => {
-    openEditor({ ...target, dataset });
+  const retained = useRef(null);
+  const ready = visible && example && (!distinctBook || ["saved", "empty"].includes(source.value.kind));
+  if (ready) retained.current = { scope, example, current, movement, books: [distinctBook ? origin : repertoire, repertoire] };
+  if (retained.current && (retained.current.scope !== scope || retained.current.example.example.position_id !== pinned?.position ||
+      ["withheld", "dataset_changed"].includes(nearby.value.kind) || ["withheld", "dataset_changed"].includes(source.value.kind) ||
+      (nearby.value.kind === "ranked" && !example))) retained.current = null;
+  const comparison = retained.current;
+  const comparisonKey = comparison && JSON.stringify([scope, comparison.example.example.fen, comparison.example.target, comparison.current]);
+  if (retainedDraft && (["withheld", "dataset_changed"].includes(nearby.value.kind) || ["withheld", "dataset_changed"].includes(source.value.kind) ||
+      (nearby.value.kind === "ranked" && pinned && !example))) {
+    retainedDraft.comparison = null;
+  }
+  if (retainedDraft && comparisonKey && retainedDraft.comparison?.key !== comparisonKey) {
+    retainedDraft.comparison = { key: comparisonKey, positions: [{ pgn: {} }, { pgn: {} }] };
+  }
+  const onEdit = renderEditor && ((target, analysisDraft) => {
+    openEditor({ target: { ...target, dataset }, analysisDraft, draftRetention: retainedDraft ? { current: null } : undefined });
     onEditing(true);
   });
   function closeEditor() {
     openEditor(null);
     onEditing(false);
   }
-  if (!visible && !editor) return null;
-  return <section aria-label={visible ? "Similar positions" : undefined} className="opening-nearby">
-    {editor ? renderEditor(editor, {
-      authorized: visible,
+  return <section aria-label={visible ? "Similar positions" : undefined} className={visible || editor ? "opening-nearby" : undefined}>
+    {editor ? renderEditor(editor.target, {
+      analysisDraft: editor.analysisDraft, authorized: visible, draftRetention: editor.draftRetention, onExternal,
       onCancel: closeEditor,
       onSaved: updated => { closeEditor(); refresh(value => value + 1); onEdited?.(updated); },
-    }) : !relevant ? <p>Step to your repertoire’s turn to compare saved replies.</p> : <>
-      {choices.length > 0 && <label>Compare with repertoire <select value={repertoireKey(repertoire)}
-        onChange={event => { select(event.target.value); pin(null); }}>
+    }) : !visible ? null : !relevant ? <p>Step to your repertoire’s turn to compare saved replies.</p> : <>
+      {choices.length > 0 && <label>Compare with repertoire <select value={repertoire ? repertoireKey(repertoire) : selected ?? ""}
+        onChange={event => { if (retainedDraft) retainedDraft.comparison = null; select(event.target.value); pin(null); }}>
         {choices.map(entry => <option key={repertoireKey(entry)} value={repertoireKey(entry)}>
           {entry.example_line ?? entry.id}
         </option>)}
@@ -164,9 +367,9 @@ function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited,
       {example && distinctBook && ["unavailable", "dataset_changed"].includes(source.value.kind) &&
         <p role="status">The current saved reply is unavailable.{" "}
           <button type="button" onClick={source.retry}>Retry current reply</button></p>}
-      {example && <ComparePositions key={scope + example.target.card} dataset={dataset} fen={fen} color={color}
-        current={current} movement={movement} result={example} onEdit={onEdit} />}
     </>}
+    {!editor && comparison && <ComparePositions key={comparisonKey} dataset={dataset} fen={fen} color={color} books={comparison.books}
+      authorized={Boolean(ready)} current={comparison.current} movement={comparison.movement} result={comparison.example} onEdit={onEdit} onExternal={onExternal} retainedDraft={retainedDraft?.comparison} />}
   </section>;
 }
 
@@ -208,15 +411,17 @@ function SavedMoveList({ dataset, target }) {
   </details>;
 }
 
-function ComparePositions({ dataset, fen, color, current, movement, result, onEdit }) {
+function ComparePositions({ dataset, fen, color, current, movement, result, onEdit, books, authorized, onExternal, retainedDraft }) {
   const [check, setCheck] = useState(false);
+  const [activePosition, setActivePosition] = useState(retainedDraft?.activePosition ?? null);
+  useLayoutEffect(() => { if (retainedDraft) retainedDraft.activePosition = activePosition; }, [retainedDraft, activePosition]);
   const other = result.example.fen;
   const targets = [current, result.target];
   const moves = [movement, result.first_move];
   const positions = [fen, other];
   const canCheck = Boolean(current && movement && movement !== result.first_move &&
     positions.every(board => moves.every(move => sanAt(board, move))));
-  const engine = useAnalysisSource(JSON.stringify([dataset, targets]), check && canCheck, signal =>
+  const engine = useAnalysisSource(JSON.stringify([dataset, targets]), authorized && check && canCheck, signal =>
     analysisRead("openings/consistency/compare", { dataset, targets }, 9500, signal)
       .then(reply => ({ ...reply, kind: reply.status }))
       .catch(error => {
@@ -224,17 +429,19 @@ function ComparePositions({ dataset, fen, color, current, movement, result, onEd
         throw error;
       }));
   const differences = positionDifferences(fen, other);
-  return <section aria-label="Compare positions">
-    {differences && <p>{differences}</p>}
+  return <section aria-label={authorized ? "Compare positions" : undefined}>
+    {authorized && differences && <p>{differences}</p>}
     <div className="repertoire-review-boards">
       {positions.map((board, i) => {
         const evidence = engine.value.boards?.[i];
         const saved = sanAt(board, moves[i]);
         const alternative = sanAt(board, moves[1 - i]);
         return <article key={i}>
-          <h4>{i === 0 ? "Current position" : "Similar saved position"}</h4>
-          <AnalysisBoard game={new Chess(board)} orientation={color} identity={board} locked />
-          <dl>
+          {authorized && <h4>{i === 0 ? "Current position" : "Similar saved position"}</h4>}
+          <PositionAnalysis fen={board} color={color} dataset={dataset} book={books[i]} identity={board} authorized={authorized} onExternal={onExternal} retainedDraft={retainedDraft?.positions[i]}
+            onAuthor={onEdit && targets[i] ? draft => onEdit(targets[i], draft) : undefined}
+            active={activePosition === i} onOpen={() => setActivePosition(activePosition === i ? null : i)} />
+          {authorized && <><dl>
             <dt>Saved reply</dt><dd>{saved ?? "Unavailable"}</dd>
             {moves[1 - i] && <><dt>Other reply here</dt><dd>{alternative ?? "Illegal in this position"}</dd></>}
             {evidence && <>
@@ -246,11 +453,11 @@ function ComparePositions({ dataset, fen, color, current, movement, result, onEd
           {targets[i] && <SavedMoveList key={targets[i].card + targets[i].version} dataset={dataset} target={targets[i]} />}
           {onEdit && targets[i] && <button type="button" onClick={() => onEdit(targets[i])}>
             Edit {i === 0 ? "current" : "similar"} reply
-          </button>}
+          </button>}</>}
         </article>;
       })}
     </div>
-    {canCheck && <button type="button" disabled={engine.value.kind === "loading"}
+    {authorized && <>{canCheck && <button type="button" disabled={engine.value.kind === "loading"}
       onClick={() => check ? engine.retry() : setCheck(true)}>
       {engine.value.kind === "loading" ? "Checking both positions…" : "Check both with Stockfish"}
     </button>}
@@ -262,6 +469,6 @@ function ComparePositions({ dataset, fen, color, current, movement, result, onEd
       {engine.value.assessment?.kind === "each_favors_own" && " Each position favors its current reply."}
       {engine.value.assessment?.kind === "prefer" &&
         " Consider " + sanAt(positions[engine.value.assessment.keep], moves[engine.value.assessment.keep]) + " in both."}
-    </p>}
+    </p>}</>}
   </section>;
 }

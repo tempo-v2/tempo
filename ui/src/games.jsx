@@ -11,7 +11,6 @@ import { emptyArchive, observeGameArchive } from "./game_archive.js";
 import { decodeGameJobs } from "./game_job_status.js";
 import { ForkReview, forkLabel } from "./fork_review.jsx";
 import { MissedTactics } from "./missed_tactics.jsx";
-import { PositionEngineReview } from "./position_engine_review.jsx";
 import { PositionNote } from "./position_note.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 
@@ -53,6 +52,34 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const [workspace, setWorkspace] = useState(null);
   const [game, setGame] = useState(null);
   const viewingAnalysis = Boolean(workspace && workspace.game === game);
+  const [analysisContext, setAnalysisContext] = useState(null);
+  const [analysisRetry, setAnalysisRetry] = useState(0);
+  useLayoutEffect(() => {
+    if (!viewingAnalysis) return;
+    const hide = () => { if (document.hidden) setAnalysisContext(null); };
+    document.addEventListener("visibilitychange", hide);
+    return () => document.removeEventListener("visibilitychange", hide);
+  }, [viewingAnalysis]);
+  useEffect(() => {
+    if (!viewingAnalysis) return;
+    return visibleRead(async signal => {
+      try {
+        const next = await readViewWithRetry("context", signal);
+        if (signal.aborted || document.hidden) return;
+        if (!next?.dataset) throw new Error("Could not identify the game analysis profile.");
+        if (next.dataset !== workspace.game.dataset) {
+          setWorkspace(null);
+          clearReplay();
+          setContext(null);
+          setError("The Tempo profile changed. Open the game again.");
+          return;
+        }
+        setAnalysisContext({ workspace, dataset: next.dataset });
+      } catch (error) {
+        if (!signal.aborted && !document.hidden) setAnalysisContext({ workspace, error: error.message });
+      }
+    }, 5000, { refreshOnReturn: true });
+  }, [workspace, viewingAnalysis, analysisRetry]);
   const [noteAddress, setNoteAddress] = useState(null);
   const { desktop, ref: details } = useBoardDetails(game?.id);
   const [controlsTarget, setControlsTarget] = useState(null);
@@ -76,9 +103,8 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   const [example, setExample] = useState(null);
   const visibleGame = game && (mode === "games" ? !example : dataset && example?.dataset === dataset);
   const [{ ply, variation }, setReplayPosition] = useState({ ply: 0, variation: null });
-  const [analysisIntent, setAnalysisIntent] = useState(null);
+
   const setPly = (ply) => {
-    setAnalysisIntent(null);
     setReplayPosition(current => ({ ...current, ply }));
   };
   const [repertoireChoice, setRepertoireChoice] = useState(null);
@@ -125,7 +151,6 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
   }, []);
   const [replayFailure, setReplayFailure] = useState(null);
   function openReplay(selection) {
-    setAnalysisIntent(null);
     cancelReplay.current?.();
     setReplayFailure(null);
     cancelReplay.current = visibleRead(async (signal) => {
@@ -225,16 +250,14 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     if (mode !== "games") clearReplay();
   }, [dataset]);
   function reviewPosition(target) {
-    setAnalysisIntent(null);
     setReplayPosition({ ply: target, variation: null });
     if (!desktop) boardHeading.current?.scrollIntoView({ block: "nearest" });
   }
   function analyzeMove(target) {
     reviewPosition(target);
-    setAnalysisIntent({ game, ply: target });
+    openAnalysis(target, game.route);
   }
   function showVariation(kind, ply, movement, continuation) {
-    setAnalysisIntent(null);
     setReplayPosition({ ply: ply + 1, variation: { kind, ply, movement, continuation } });
     if (!desktop) boardHeading.current?.scrollIntoView({ block: "nearest" });
   }
@@ -361,7 +384,6 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     event.target.value = "";
   }
   function clearReplay() {
-    setAnalysisIntent(null);
     setNoteAddress(null);
     cancelReplay.current?.();
     setReplayFailure(null);
@@ -397,12 +419,34 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
     const board = position(game.route, example.ply);
     return example.continuation.map(movement => play(board, movement).san).join(" ");
   }, [example, game]);
-  const showEngineReview = visibleGame && !example && !variation && ply < game.route.moves.length;
-  const requestedAnalysis = showEngineReview && analysisIntent?.game === game && analysisIntent.ply === ply
-    ? analysisIntent : null;
-  if (viewingAnalysis && visibleGame) return <AnalyzeLine
-    line={workspace.line} startPly={workspace.ply} sounds={sounds} backLabel="Back to game"
-    onBack={() => setWorkspace(null)} />;
+  function openAnalysis(at, route) {
+    cancelReplay.current?.();
+    importBeforeAnalysis.current = importDetails.current?.open ?? null;
+    setAnalysisContext(null);
+    setWorkspace({ game, ply: at, line: {
+      dataset: game.dataset, id: game.id, color: game.learner_color, route,
+      repertoire_id: repertoire?.id,
+    } });
+  }
+  if (viewingAnalysis && visibleGame) {
+    const authorized = !document.hidden && analysisContext?.workspace === workspace &&
+      analysisContext.dataset === game.dataset;
+    return <><AnalyzeLine authorized={authorized}
+      line={workspace.line} playedRoute={workspace.game.route} startPly={workspace.ply} sounds={sounds} backLabel="Back to game"
+      onBack={() => setWorkspace(null)} onAuthor={route => {
+        if (!authorized || document.hidden) return;
+        addOpening({ ...route, source: "game", dataset: game.dataset, color: game.learner_color, destination: repertoire });
+      }} onAuthorComparison={route => {
+        if (!authorized || document.hidden || route.dataset !== game.dataset) return;
+        addOpening({ ...route, source: "game" });
+      }} />
+      {!authorized && <section aria-label="Game analysis">
+        <p role={analysisContext?.error ? "alert" : "status"}>{analysisContext?.error ?? "Checking the game analysis profile…"}</p>
+        {analysisContext?.error && <button onClick={() => { setAnalysisContext(null); setAnalysisRetry(value => value + 1); }}>Retry profile check</button>}
+        <button onClick={() => { clearReplay(); setWorkspace(null); }}>Back to games</button>
+      </section>}
+    </>;
+  }
   return <section aria-label="Games">
     <div className="page-heading">
       <h1>Games</h1>
@@ -415,10 +459,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
         {!desktop && <h2 ref={boardHeading}>{game.white} vs {game.black}</h2>}
         <Replay sounds={sounds} route={reviewRoute} color={game.learner_color} ply={ply} onPly={setPly}
           threatScope={JSON.stringify([game.dataset, game.id])}
-          controlsTarget={controlsTarget} renderPositionControls={board => showEngineReview &&
-            <PositionEngineReview key={JSON.stringify([game.dataset, game.id, ply, board.fen()])}
-              board={board} played={game.route.moves[ply]} intent={requestedAnalysis}
-              onIntentSettled={settled => setAnalysisIntent(current => current === settled ? null : current)} />}>
+          controlsTarget={controlsTarget}>
           <div className="controls">
             <button disabled={Boolean(variation)} onClick={() => draftOpening(ply)}>Add line from board position</button>
             {notePly < game.route.moves.length && <button type="button"
@@ -427,14 +468,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
             </button>}
             {game.source_url && <a href={game.source_url} target="_blank" rel="noreferrer">Original game</a>}
           </div>
-          <button type="button" onClick={() => {
-            cancelReplay.current?.();
-            importBeforeAnalysis.current = importDetails.current?.open ?? null;
-            setWorkspace({ game, ply, line: {
-              dataset: game.dataset, id: game.id, color: game.learner_color, route: reviewRoute,
-              repertoire_id: repertoire?.id,
-            } });
-          }}>Analyze position</button>
+          <button type="button" onClick={() => openAnalysis(ply, reviewRoute)}>Analyze position</button>
         </Replay>
       </>}</div>
       <div ref={details} tabIndex={desktop ? 0 : undefined} role="region" aria-label="Game details">
@@ -510,8 +544,7 @@ export function Games({ jump, addOpening, settings, sounds, openBoard, onOpening
                   className={game?.id === row.id ? "selected" : undefined} onClick={() => {
                     cancelReplay.current?.();
                     setReplayFailure(null);
-                    setAnalysisIntent(null);
-                    setGame(row);
+                                    setGame(row);
                     setExample(null);
                     setReplayPosition({ ply: 0, variation: null });
                     if (!desktop) window.scrollTo(0, 0);

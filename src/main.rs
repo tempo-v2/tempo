@@ -664,12 +664,16 @@ struct SaveOpening {
     request: Option<String>,
     #[serde(flatten)]
     opening: catalog::OpeningInput,
+    #[serde(default)]
+    variations: Vec<chess::Route>,
     source_opening: Option<String>,
     destination: Option<catalog::OpeningDestination>,
 }
 
 impl SaveOpening {
     fn identity(&self) -> Result<Option<db::interactive::opening_authoring::SaveIdentity>> {
+        ensure!(self.variations.is_empty() || (self.request.is_some() && self.dataset.as_ref().is_some_and(|dataset| !dataset.is_empty())),
+            db::interactive::opening_authoring::InvalidSave("A multi-branch save requires its exact request and dataset identity.".into()));
         self.request
             .as_deref()
             .map(|request| {
@@ -679,10 +683,26 @@ impl SaveOpening {
                     &self.opening,
                     self.destination.as_ref(),
                     self.source_opening.as_deref(),
-                )
+                )?.with_variations(&self.variations)
             })
             .transpose()
     }
+    fn prepare(&self, stopped: &dyn Fn() -> bool) -> Result<(catalog::OpeningPlan, Vec<catalog::OpeningPlan>, Vec<String>)> {
+        let (plan, mut positions) = catalog::prepare_opening_save_until(&self.opening, stopped)?;
+        let mut variations = Vec::new();
+        ensure!(self.variations.len() <= 1024, "Too many imported branches.");
+        for route in &self.variations {
+            ensure!(!stopped(), "Opening preparation expired.");
+            ensure!(route.fen == self.opening.route.fen && route.moves.get(..self.opening.start_at) == self.opening.route.moves.get(..self.opening.start_at),
+                "Every branch must share the selected opening lead-in.");
+            let branch = catalog::OpeningInput { name: self.opening.name.clone(), color: self.opening.color.clone(), route: route.clone(), start_at: self.opening.start_at };
+            let (prepared, trace) = catalog::prepare_opening_save_until(&branch, stopped)?;
+            positions.extend(trace);
+            variations.push(prepared);
+        }
+        Ok((plan, variations, positions))
+    }
+
 }
 
 #[derive(Default, Deserialize)]
@@ -803,6 +823,8 @@ async fn save_opening(
 #[derive(Deserialize)]
 struct PgnInput {
     pgn: String,
+    #[serde(default)]
+    variations: bool,
 }
 
 static OPENING_PREVIEW: Semaphore = Semaphore::const_new(1);
@@ -830,11 +852,13 @@ async fn preview_opening(request: Request) -> Response {
         };
         ensure!(input.pgn.len() <= uploads::MAX_PGN, "PGN exceeds 64 MiB");
         ensure!(!input.pgn.trim().is_empty(), "enter a PGN");
-        let route = chess::preview_pgn(PreviewInput {
-            bytes: input.pgn.as_bytes(),
-            deadline,
-            cancelled: Some(cancelled),
-        })?;
+        let reader = PreviewInput { bytes: input.pgn.as_bytes(), deadline, cancelled: Some(cancelled) };
+        if input.variations {
+            ensure!(input.pgn.len() <= 128 * 1024, "Paste PGN up to 128 KiB.");
+            let parsed = chess::read_gap_pgn(reader)?;
+            return Ok(Json(json!({"main": parsed.main, "variations": parsed.variations})).into_response());
+        }
+        let route = chess::preview_pgn(reader)?;
         Ok(Json(route).into_response())
     })
     .await;
@@ -2453,7 +2477,6 @@ fn browser_routes(app: &App) -> Router<App> {
             "/api/coverage/{id}/studied",
             get(http_analysis::coverage_studied),
         )
-        .route("/api/coverage/gaps/review", post(http_analysis::review_gap))
         .route(
             "/api/coverage/{id}/apply",
             post(http_analysis::apply_coverage),
@@ -2798,10 +2821,11 @@ async fn main() -> Result<()> {
                 "opening" => {
                     let request: SaveOpening = serde_json::from_reader(input)?;
                     let identity = request.identity()?;
-                    let plan = catalog::prepare_opening(&request.opening)?;
+                    let (plan, variations, _) = request.prepare(&|| false)?;
                     db::interactive::opening_authoring::apply_in_destination(
                         &mut database,
                         &plan,
+                        &variations,
                         request.destination.as_ref(),
                         request.source_opening.as_deref(),
                         request.dataset.as_deref(),
@@ -4103,6 +4127,50 @@ mod preview_tests {
             Ok(())
         }.await;
         server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn ordinary_multi_branch_save_requires_exact_identity_and_replays() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let database = directory.path().join("opening-branch-save.sqlite3");
+        let db = Database::init(&database)?;
+        let dataset = db::dataset(&db)?;
+        let writer = writer::Writer::start(db, None)?;
+        let app = Arc::new(Runtime::new(database.clone(), writer.clone(), None));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(axum::serve(listener, router(directory.path(), port, app)).into_future());
+        let result = async {
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(5)).build()?;
+            let url = format!("http://127.0.0.1:{port}/api/openings");
+            let mut command = json!({"name":"Branch fixture","color":"white","dataset":dataset,
+                "route":{"fen":chess::fen(&chess::position("")?),"moves":["e2e4","c7c5","g1f3"]},"start_at":0,
+                "variations":[{"fen":chess::fen(&chess::position("")?),"moves":["e2e4","e7e5","g1f3"]}],
+                "destination":{"kind":"new"}});
+            let post = |body: &Value| client.post(&url).json(body).send();
+            let response = post(&command).await?;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.json::<Value>().await?["code"], "invalid_opening_save");
+            command["request"] = json!("eace5c18-d44c-40e1-a871-41c9478497e0");
+            let mut absent_dataset = command.clone();
+            absent_dataset.as_object_mut().unwrap().remove("dataset");
+            assert_eq!(post(&absent_dataset).await?.status(), StatusCode::BAD_REQUEST);
+            let db = Database::read(&database)?;
+            assert_eq!(db.query_row("SELECT count(*) FROM openings", [], |row| row.get::<_, usize>(0))?, 0);
+            drop(db);
+            let accepted: Value = post(&command).await?.error_for_status()?.json().await?;
+            let book = accepted["repertoire"]["id"].as_str().context("saved repertoire")?;
+            let db = Database::read(&database)?;
+            assert_eq!(db.query_row("SELECT count(*) FROM openings WHERE repertoire_id=?1", [book], |row| row.get::<_, usize>(0))?, 2);
+            let identity = serde_json::from_value::<SaveOpening>(command.clone())?.identity()?.context("receipt identity")?;
+            assert!(identity.replay(&db)?.is_some());
+            drop(db);
+            assert_eq!(post(&command).await?.error_for_status()?.json::<Value>().await?, accepted);
+            Ok::<_, anyhow::Error>(())
+        }.await;
+        server.abort();
+        writer.close();
         result
     }
 

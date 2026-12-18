@@ -1,3 +1,4 @@
+import { mergeAnalysisBranches } from "./analysis_pgn.js";
 import { authorizeCardEditor } from "./study_card_actions.js";
 import { ReplacementImpact } from "./replacement_impact.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -6,7 +7,7 @@ import { api, commandAttempt, readView, readViewWithRetry, visibleRead } from ".
 import { play, position } from "./board.jsx";
 import { useDesktopBoard } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
-import { WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis } from "./opening_workspace.jsx";
+import { AnalysisWorkspace, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis, useWorkspacePgnImport } from "./opening_workspace.jsx";
 import { readOpeningJournal, retryOpeningCleanup, settleOpeningJournal, useOpeningJournal } from "./opening_journal.js";
 
 function moveLabels(game) {
@@ -262,20 +263,72 @@ export function useLineEditStatus(entry, { onSaved, onDetachedSaved, onRejected,
   return Boolean(command);
 }
 
+function analysisContinuation(line, startAt, moves, variations = []) {
+  if (!line.dataset || !line.repertoire_id || startAt < line.start_at ||
+      [moves, ...variations].some(branch => branch.length <= startAt ||
+        moves.slice(0, startAt).some((move, index) => branch[index] !== move))) {
+    throw new Error("Return to the shared starting position before saving these branches.");
+  }
+  return { fen: line.route.fen, moves, variations, start_at: startAt, dataset: line.dataset,
+    color: line.color, destination: { id: line.repertoire_id, color: line.color,
+      example_line: line.repertoire_example ?? line.name } };
+}
+
+function analysisGameContinuation(line, startAt, moves, variations) {
+  if (!Number.isSafeInteger(startAt) || startAt < 0 ||
+      [moves, ...variations].some(branch => branch.length <= startAt ||
+        moves.slice(0, startAt).some((move, index) => branch[index] !== move))) {
+    throw new Error("Return to the shared starting position before saving these branches.");
+  }
+  return { fen: line.route.fen, moves, variations, start_at: startAt };
+}
+
+function importedExploration(line, source, ply) {
+  if (!source) return { exploration: null, error: "" };
+  try {
+    const prefix = line.route.moves.slice(0, ply);
+    const canonical = fen => position({ fen, moves: [] }).fen().split(" ").slice(0, 4).join(" ");
+    if (!Number.isSafeInteger(ply) || ply < line.start_at || ply > line.route.moves.length ||
+        source.dataset !== line.dataset || source.repertoire !== line.repertoire_id ||
+        source.color !== line.color || canonical(source.fen) !== canonical(position(line.route, ply).fen())) {
+      throw new Error("The comparison position no longer matches the saved line. Return to comparison and import again.");
+    }
+    const branches = [source.moves, ...(source.variations ?? [])].map(suffix => {
+      if (!Array.isArray(suffix) || !suffix.length || prefix.length + suffix.length > 1024) {
+        throw new Error("The imported comparison branch is incomplete or too long.");
+      }
+      const moves = [...prefix, ...suffix];
+      position({ fen: line.route.fen, moves });
+      return moves;
+    });
+    return { exploration: { base: ply, moves: branches[0], variations: branches.slice(1), imported: true }, error: "" };
+  } catch (problem) {
+    return { exploration: null, error: problem.message };
+  }
+}
+
 export function EditOpening({ line, initialPly = null, initialMovement, saveLabel = "Save changes",
   sounds, onCancel, onReload, onSaved, onAttempt, onTerminalRejection, onDetachedAcceptance,
-  cancelLabel = "Cancel", allowComparison = true, authorized = true }) {
+  cancelLabel = "Cancel", allowComparison = true, authorized = true, onAuthor, analysisDraft,
+  draftRetention, witnessKey, onExternal }) {
   const desktop = useDesktopBoard();
   const previous = useMemo(() => moveLabels(position(line.route)), [line]);
-  const [cursor, setCursor] = useState(initialMovement ? initialPly + 1 : initialPly);
-  const [exploration, setExploration] = useState(null);
-  const [savedView, setSavedView] = useState(false);
-  const [toolsOpen, setToolsOpen] = useState(!initialMovement);
+  const [seed] = useState(() => importedExploration(line, analysisDraft, initialPly));
+  // An unmounted gap comparison can retain local work, but only the freshly
+  // read identical addressed line can hydrate it. Its authorization is never cached.
+  const [retention] = useState(() => draftRetention?.current && draftRetention.current.key === witnessKey
+    ? draftRetention.current : { key: witnessKey, pgn: { current: null } });
+  const [cursor, setCursor] = useState(Object.hasOwn(retention, "cursor") ? retention.cursor : seed.exploration?.moves.length ?? (initialMovement ? initialPly + 1 : initialPly));
+  const [exploration, setExploration] = useState(Object.hasOwn(retention, "exploration") ? retention.exploration : seed.exploration);
+  const [importEpoch, setImportEpoch] = useState(retention.importEpoch ?? 0);
+  const [savedView, setSavedView] = useState(retention.savedView ?? false);
+  const [toolsOpen, setToolsOpen] = useState(retention.toolsOpen ?? !initialMovement);
   const [comparingEdit, setComparingEdit] = useState(false);
   const [impact, setImpact] = useState(null);
   const [checkingImpact, setCheckingImpact] = useState(false);
   const impactRead = useRef(null);
   const [draft, setDraft] = useState(() => {
+    if (retention.text !== undefined) return parseMoves(line, retention.text, initialPly);
     if (!initialMovement) return parseMoves(line, previous.join(" "), initialPly);
     const preview = position({ fen: line.route.fen, moves: [...line.route.moves.slice(0, initialPly), initialMovement] });
     return parseMoves(line, notation(preview), initialPly);
@@ -285,7 +338,13 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   const [saving, setSaving] = useState(false);
   const [stale, setStale] = useState(false);
   const [failure, setFailure] = useState("");
+  const [authorError, setAuthorError] = useState(seed.error);
   const [statusError, setStatusError] = useState("");
+  useLayoutEffect(() => {
+    if (!draftRetention || !witnessKey) return;
+    Object.assign(retention, { cursor, exploration, importEpoch, savedView, toolsOpen, text: draft.text });
+    draftRetention.current = retention;
+  }, [draftRetention, witnessKey, retention, cursor, exploration, importEpoch, savedView, toolsOpen, draft.text]);
   const editRecovery = usePendingLineEdit(line.dataset);
   const recoveryUnavailable = editRecovery.kind === "unavailable";
   const cleanupBlockingSave = ["cleanup", "settling"].includes(editRecovery.kind);
@@ -311,6 +370,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   const issue = error || (invalidPrefix ? "Keep the moves leading to this line’s starting position." : "") ||
     (focused && moves.length < initialPly ? "Keep the moves leading to this position." : "");
   const changed = JSON.stringify(moves) !== JSON.stringify(line.route.moves);
+  const stagedEdit = focused ? Boolean(replacement) || text !== previous.join(" ") : changed;
   const canSave = replacement || (!focused && changed && moves.length > line.start_at);
   const difference = moves.findIndex((move, index) => line.route.moves[index] !== move);
   const firstChanged = difference < 0 ? moves.length : difference;
@@ -454,32 +514,60 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     const move = play(next, uci);
     sounds.play(moveCue(move, next));
     const base = exploration && ply >= exploration.base ? exploration.base : ply;
-    setExploration({ base, moves: [...route.moves, move.lan] });
+    const incoming = [...route.moves, move.lan];
+    const [branch, ...others] = mergeAnalysisBranches(exploration ? [exploration.moves, ...(exploration.variations ?? [])] : [], [incoming]);
+    setExploration({ ...exploration, base, moves: branch, variations: others });
     setCursor(ply + 1);
   }
   function returnToLine() {
+    if (exploration.imported) setImportEpoch(value => value + 1);
     setExploration(null);
     setCursor(exploration.base);
+  }
+  function stageImport(branch, others, base) {
+    setAuthorError("");
+    const [selected, ...variations] = mergeAnalysisBranches(exploration ? [exploration.moves, ...(exploration.variations ?? [])] : [], [branch, ...others]);
+    setExploration({ base: Math.min(exploration?.base ?? base, base), moves: selected, variations, imported: true });
+    setCursor(selected.length);
+  }
+  function handoff() {
+    if (!authorized || document.hidden || locked || stagedEdit || !exploration || !onAuthor) return;
+    try {
+      onAuthor(analysisContinuation(line, exploration.base, exploration.moves, exploration.variations));
+    } catch (problem) { setAuthorError(problem.message); }
   }
   function stageMove() {
     if (canStage && alternative) change(notation(position(viewingRoute, basePly + 1)));
   }
+  const pgnImport = useWorkspacePgnImport({ route, color: line.color,
+    retainedDraft: retention.pgn, onExternal,
+    active: authorized && toolsOpen && !comparingEdit,
+    scope: [line.dataset, line.repertoire_id, line.color, line.id, line.revision, importEpoch, toolsOpen],
+    onImport: (branch, others) => stageImport(branch, others, ply),
+    onChoose: (branch, others) => stageImport(branch, others, exploration?.imported ? exploration.base : ply) });
   return <section className="opening-line-editor" aria-label={authorized ? "Edit repertoire line" : undefined}>
     {authorized && <><h1>Edit line</h1>{!desktop && <h2>{line.name}</h2>}</>}
-    <div className="split opening-editor-split">{authorized && <div inert={comparingEdit || undefined}>
+    <div className="split analysis-workspace opening-editor-split">{authorized && <div inert={comparingEdit || undefined}>
       <WorkspaceBoard game={board} focusTimeline orientation={line.color} identity={line.id} analysis={analysis}
         threatActive={!comparingEdit}
         history={history} ply={ply} seek={setCursor}
         onRejectedMove={() => sounds.play("illegal")} onMove={comparingEdit || ply >= 1024 ? undefined : explore} />
+      {pgnImport}
+      {exploration?.imported && <><p>{1 + exploration.variations.length} imported branches are available for repertoire authoring.</p>
+        {onAuthor && <button type="button" disabled={locked || stagedEdit || comparingEdit || recoveryUnavailable || cleanupBlockingSave || Boolean(pendingCommand)}
+          onClick={handoff}>Add imported branches to repertoire</button>}
+        {stagedEdit && <p>Save or undo the staged line edit before adding these branches.</p>}
+        </>}
+      {authorError && <p role="alert">{authorError}</p>}
     </div>}<div tabIndex={authorized && desktop ? 0 : undefined} role={authorized ? "region" : undefined}
       aria-label={authorized ? "Line details" : undefined}>
       {authorized && (exploration || replacement) && <div className="controls opening-stage-actions" inert={comparingEdit || undefined}>
-          {exploration && <button type="button" onClick={returnToLine}>Back to line</button>}
+          {exploration && <button type="button" onClick={returnToLine}>{exploration.imported ? "Discard imported branches and return to line" : "Back to line"}</button>}
           {replacement && !exploration && <button type="button" onClick={() => {
             setSavedView(!savedView);
             setCursor(savedView ? replacement.ply + 1 : replacement.ply);
           }}>{savedView ? "View staged reply" : "View saved line"}</button>}
-          {canStage && alternative && <button className="primary" type="button" onClick={stageMove}>Use {alternative.san} in this edit</button>}
+          {canStage && alternative && !exploration?.imported && <button className="primary" type="button" onClick={stageMove}>Use {alternative.san} in this edit</button>}
       </div>}
       {authorized && <div inert={comparingEdit || undefined}>
       {desktop && <h2>{line.name}</h2>}
@@ -527,7 +615,7 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
             setImpact(null);
           }
         }}
-        onEditing={setComparingEdit} renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds })} />}
+        onEditing={setComparingEdit} renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor })} />}
     </div></div></section>;
 }
 
@@ -542,7 +630,8 @@ export function renderComparisonEditor(target, handlers) {
 }
 
 function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
-  saveLabel, cancelLabel, allowComparison, authorized: parentAuthorized = true }) {
+  saveLabel, cancelLabel, allowComparison, authorized: parentAuthorized = true, onAuthor, analysisDraft,
+  draftRetention, onExternal }) {
   const [state, setState] = useState(null);
   const [witness, setWitness] = useState(null);
   const [load, setLoad] = useState(0);
@@ -557,21 +646,27 @@ function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
     setState({ kind: "failed", message: error.message, code: error.code,
       activity: error.activity, authorization: error.authorization });
   }
-  useEffect(() => visibleRead(async signal => {
-    try {
-      const line = await readViewWithRetry("openings/edit?" + query, signal);
-      if (signal.aborted || document.hidden) return;
-      if (line?.kind === "editable" && line.dataset === dataset) {
-        const key = JSON.stringify([line.dataset, line.id, line.revision, line.ply, line.route]);
-        setWitness(previous => previous?.key === key ? previous : { key, line });
-        setState({ kind: "editable" });
-      } else {
-        setState({ kind: "unavailable" });
+  useLayoutEffect(() => {
+    if (!parentAuthorized) setState(null);
+  }, [parentAuthorized]);
+  useEffect(() => {
+    if (!parentAuthorized) return;
+    return visibleRead(async signal => {
+      try {
+        const line = await readViewWithRetry("openings/edit?" + query, signal);
+        if (signal.aborted || document.hidden) return;
+        if (line?.kind === "editable" && line.dataset === dataset) {
+          const key = JSON.stringify([line.dataset, line.id, line.revision, line.ply, line.route]);
+          setWitness(previous => previous?.key === key ? previous : { key, line });
+          setState({ kind: "editable" });
+        } else {
+          setState({ kind: "unavailable" });
+        }
+      } catch (error) {
+        if (!signal.aborted && !document.hidden) failed(error);
       }
-    } catch (error) {
-      if (!signal.aborted && !document.hidden) failed(error);
-    }
-  }, undefined, { refreshOnReturn: true }), [query, dataset, load]);
+    }, undefined, { refreshOnReturn: true });
+  }, [query, dataset, load, parentAuthorized]);
   async function unlock() {
     setState(null);
     try {
@@ -588,7 +683,8 @@ function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
   return <>
     {witness && <EditOpening key={witness.key} authorized={authorized} line={witness.line}
       initialPly={witness.line.ply} saveLabel={saveLabel} cancelLabel={cancelLabel}
-      sounds={sounds} onCancel={onCancel} onReload={onReload} onSaved={onSaved} allowComparison={allowComparison} />}
+      sounds={sounds} onCancel={onCancel} onReload={onReload} onSaved={onSaved} allowComparison={allowComparison} onAuthor={onAuthor} analysisDraft={analysisDraft}
+      draftRetention={draftRetention} witnessKey={witness.key} onExternal={onExternal} />}
     {parentAuthorized && !authorized && <section aria-label="Edit repertoire line"><h1>Edit line</h1>
       <p role={state ? "alert" : "status"}>{message}</p>
       {state?.kind === "failed" && (state.code === "card_answer_hidden" && state.activity && state.authorization
@@ -605,8 +701,11 @@ export function StudyOpeningEditor({ target, onPendingSave, ...props }) {
 }
 
 
-export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdited, authored = false }) {
+export function AnalyzeLine({ line, playedRoute, startPly, sounds, backLabel, onBack, onEdited, authored = false, onAuthor, onAuthorComparison = onAuthor, authorized = true }) {
   const [moves, setMoves] = useState(line.route.moves);
+  const [variations, setVariations] = useState([]);
+  const [authorStart, setAuthorStart] = useState(null);
+  const [authorError, setAuthorError] = useState("");
   const [ply, setPly] = useState(startPly);
   const [editing, setEditing] = useState(false);
   const [stale, setStale] = useState(false);
@@ -614,7 +713,7 @@ export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdite
   const route = useMemo(() => ({ fen: line.route.fen, moves: moves.slice(0, ply) }), [line.route.fen, moves, ply]);
   const game = useMemo(() => position(route), [route]);
   const book = line.repertoire_id ? { id: line.repertoire_id, color: line.color, example_line: line.repertoire_example ?? line.name } : null;
-  const analysis = useWorkspaceAnalysis({ game, route, book, dataset: line.dataset, active: !editing });
+  const analysis = useWorkspaceAnalysis({ game, route, book, dataset: line.dataset, active: authorized && !editing });
   const next = authored && !stale && line.route.moves[ply] && route.moves.every((move, i) => move === line.route.moves[i])
     ? [line.route.moves[ply]] : [];
   function explore(uci) {
@@ -622,32 +721,52 @@ export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdite
     const copy = position(route);
     const move = play(copy, uci);
     sounds.play(moveCue(move, copy));
-    setMoves([...route.moves, move.lan]);
+    const [selected, ...others] = mergeAnalysisBranches(authorStart === null ? [] : [moves, ...variations], [[...route.moves, move.lan]]);
+    setAuthorStart(previous => Math.min(previous ?? ply, ply));
+    setMoves(selected);
+    setVariations(others);
     setPly(ply + 1);
   }
-  return <section aria-label="Opening analysis">
-    <h1>Analyze position</h1>
+  const effectiveStart = authorStart ?? startPly;
+  function importContinuation(branch, others) {
+    const [selected, ...alternatives] = mergeAnalysisBranches(authorStart === null ? [] : [moves, ...variations], [branch, ...others]);
+    setAuthorStart(previous => Math.min(previous ?? ply, ply));
+    setMoves(selected); setVariations(alternatives); setPly(selected.length);
+  }
+  const pgnImport = useWorkspacePgnImport({ route, color: line.color, active: authorized && !editing,
+    scope: [line.dataset, line.repertoire_id, line.color, line.id, line.revision],
+    onImport: importContinuation, onChoose: importContinuation });
+  return <section aria-label={authorized ? "Opening analysis" : undefined}>
+    {authorized && <><h1>Analyze position</h1>
     {stale && <p role="status">The saved line changed. This board still shows the line you opened.</p>}
     <div className="controls" inert={editing || undefined}>
       <button type="button" onClick={onBack}>{backLabel}</button>
       <button type="button" disabled={moves === line.route.moves} onClick={() => {
         setMoves(line.route.moves);
+        setVariations([]);
+        setAuthorStart(null);
         setPly(startPly);
       }}>Back to original line</button>
-    </div>
-    <div className="split">
-      <div inert={editing || undefined}>
+    </div></>}
+    <AnalysisWorkspace board={authorized && <div inert={editing || undefined}>
         <WorkspaceBoard game={game} focusTimeline orientation={line.color} identity={line.id} history={history} ply={ply} seek={setPly}
           threatActive={!editing}
           onMove={ply < 1024 ? explore : undefined} onRejectedMove={() => sounds.play("illegal")} analysis={analysis} />
-      </div>
-      <WorkspaceTools game={game} analysis={analysis} book={book} practiceColor={line.color} dataset={line.dataset}
+        {pgnImport}
+        {onAuthor && moves.length > effectiveStart && <button type="button" disabled={stale || editing} onClick={() => {
+          if (document.hidden) return;
+          try { onAuthor(authored ? analysisContinuation(line, effectiveStart, moves, variations) : analysisGameContinuation(line, effectiveStart, moves, variations)); }
+          catch (problem) { setAuthorError(problem.message); }
+        }}>Add analysis line to repertoire</button>}
+        {authorError && <p role="alert">{authorError}</p>}
+      </div>} tools={<WorkspaceTools visible={authorized} game={game} analysis={analysis} book={book} practiceColor={line.color} dataset={line.dataset}
         next={next} onMove={explore}
+        playedMove={playedRoute && playedRoute.fen === route.fen && route.moves.every((move, index) => move === playedRoute.moves[index])
+          ? playedRoute.moves[ply] : undefined}
         onEditing={setEditing} onEdited={updated => {
           if (authored && updated.repertoire?.id === line.repertoire_id) setStale(true);
           onEdited?.(updated);
         }}
-        renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds })} />
-    </div>
+        renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds, onAuthor: onAuthorComparison })} />} />
   </section>;
 }

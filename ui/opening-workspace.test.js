@@ -19,6 +19,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   const restoreGeometry = installBoardGeometry(window);
   const journal = new Map();
   const saved = [];
+  const authoringHandoffs = [];
   const calls = [];
   let withholdPreview = true;
   let holdStockfish = false;
@@ -49,6 +50,14 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   const [firstMoves, secondMoves] = [first, second].map(game => game.history({ verbose: true }));
   const firstFen = firstMoves[15].before;
   const secondFen = secondMoves[15].before;
+  const extendedBoard = new Chess(firstFen);
+  extendedBoard.move("d5");
+  const extensionFen = extendedBoard.fen();
+  const extension = [extendedBoard.moves({ verbose: true })[0]];
+  extendedBoard.move(extension[0].lan);
+  extension.push(extendedBoard.moves({ verbose: true })[0]);
+  const extensionMoves = extension.map(move => move.lan);
+  const extensionPgn = `9. ${extension[0].san} ${extension[1].san}`;
   const dataset = "profile";
   const book = "black-italian";
   const current = { card: "a".repeat(64), version: "opening:1:current" };
@@ -82,6 +91,10 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
           heldOpenings.delete(card);
           return held ?? Response.json(card === current.card ? left : right);
         }
+      case "/api/openings/pgn":
+        assert.equal(input.variations, true);
+        if (input.pgn === extensionPgn) return Response.json({ main: { fen: extensionFen, moves: extensionMoves }, variations: [] });
+        return Response.json({ main: { fen: firstFen, moves: ["b4c3"] }, variations: [{ fen: firstFen, moves: ["d7d5"] }] });
       case "/api/openings/engine-moves":
         if (holdStockfish) await new Promise(resolve => heldStockfish.push(resolve));
         return new Response(JSON.stringify({ status: "evaluated", depth: 20, lines: [
@@ -137,9 +150,35 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   }
 
   try {
+    const source = { fen: secondFen, moves: ["b4c3"], variations: [["d7d5"]],
+      dataset, repertoire: book, color: "black" };
+    const handlers = { sounds: { cancel() {}, play() {} }, onCancel() {},
+      onAuthor: route => authoringHandoffs.push(route), analysisDraft: source };
+    await act(async () => root.render(module.exports.renderComparisonEditor({ dataset, ...similar }, handlers)));
+    await settle();
+    assert.ok(button("Add imported branches to repertoire") && !button("Add imported branches to repertoire").disabled, document.body.textContent);
+    await click("Add imported branches to repertoire");
+    assert.deepEqual(authoringHandoffs.at(-1), {
+      fen: right.route.fen, moves: [...right.route.moves.slice(0, 15), "b4c3"],
+      variations: [[...right.route.moves.slice(0, 15), "d7d5"]], start_at: 15, dataset, color: "black",
+      destination: { id: book, color: "black", example_line: right.name },
+    });
+    await act(async () => root.render(null));
+    await act(async () => root.render(module.exports.renderComparisonEditor({ dataset, ...similar }, {
+      ...handlers, analysisDraft: { ...source, dataset: "other-profile" },
+    })));
+    await settle();
+    assert.equal(button("Add imported branches to repertoire"), undefined);
+    assert.match(document.body.textContent, /comparison position no longer matches/);
+    assert.equal(saved.length, 0, "seeding an addressed editor never mutates the repertoire");
+    await act(async () => root.render(null));
+    calls.length = 0;
+    authoringHandoffs.length = 0;
+
+
     await act(async () => root.render(createElement(StudyOpeningEditor, {
       target: { dataset, ...current }, sounds: { cancel() {}, play() {} },
-      onCancel: () => {}, onPendingSave: () => {},
+      onCancel: () => {}, onPendingSave: () => {}, onAuthor: route => authoringHandoffs.push(route),
       onSaved: () => assert.fail("Saving the other line must not complete the original Study edit"),
     })));
     await settle();
@@ -175,6 +214,42 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await act(async () => key(history, "x"));
     await settle();
 
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await setHidden(true);
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null);
+    const reauthorization = holdOpening(current.card);
+    await setHidden(false);
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "the paste field needs current disclosure");
+    await act(async () => reauthorization(Response.json(left)));
+    await settle();
+    assert.ok(document.querySelector(".analysis-pgn textarea"), "the Lichess paste box returns after matching reauthorization");
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "8... Bxc3 (8... d5)";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await setHidden(true);
+    await setHidden(false);
+    await settle();
+    assert.equal(document.querySelector(".analysis-pgn textarea").value, "8... Bxc3 (8... d5)");
+    await click("Import PGN branches");
+    await click("View imported branch 2");
+    assert.match(document.body.textContent, /2 imported branches/);
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = extensionPgn;
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    assert.match(document.body.textContent, /2 imported branches/, "the second import retains the earlier alternative");
+    await click("Add imported branches to repertoire");
+    assert.deepEqual(authoringHandoffs, [{ fen: left.route.fen, moves: [...left.route.moves.slice(0, 15), "d7d5", ...extensionMoves],
+      variations: [[...left.route.moves.slice(0, 15), "b4c3"]], start_at: 15, dataset, color: "black",
+      destination: { id: book, color: "black", example_line: left.name } }]);
+    assert.equal(saved.length, 0, "branch handoff is not a Study edit command");
+    await click("Discard imported branches and return to line");
+    await settle();
     await click("d5");
     assert.equal(saved.length, 0);
     assert.equal(button("Preview reply replacement"), undefined, "an exploratory move has not staged a save");
@@ -275,6 +350,156 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
       root.unmount();
       for (const release of heldStockfish) release();
     });
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});
+
+test("Workspace PGN preview fences old positions, destination changes and reopened handoffs while preserving current branch selection", async t => {
+  const dir = fileURLToPath(new URL(".", import.meta.url));
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: dir, entryPoints: ["src/opening_workspace.jsx"], bundle: true, platform: "node",
+    format: "cjs", external: ["react", "react-dom"], write: false,
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { WorkspacePgnImport } = module.exports;
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const globals = { window, document, HTMLElement: window.HTMLElement, Event: window.Event, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = Object.fromEntries(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  Object.assign(globalThis, globals);
+  let hidden = false;
+  Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+  const root = createRoot(document.querySelector("main"));
+  const fen = new Chess().fen();
+  const original = { fen: "", moves: ["e2e4"] };
+  const changed = { fen: "", moves: ["d2d4"] };
+  const main = { fen, moves: ["e2e4", "e7e5"] };
+  const alternative = { fen, moves: ["e2e4", "c7c5"] };
+  const parsed = { main, variations: [alternative] };
+  const deliveries = [];
+  const imports = [];
+  const selections = [];
+  t.mock.method(globalThis, "fetch", (path, request) => {
+    assert.equal(path, "/api/openings/pgn");
+    const delivery = Promise.withResolvers();
+    deliveries.push({ ...delivery, signal: request.signal, input: JSON.parse(request.body) });
+    return delivery.promise;
+  });
+  const mount = (route, scope, tag) => act(async () => root.render(createElement(WorkspacePgnImport, {
+    route, scope, color: "white", onImport: (...args) => imports.push([tag, ...args]),
+    onChoose: (...args) => selections.push([tag, ...args]),
+  })));
+  const click = label => act(async () => {
+    const button = [...document.querySelectorAll("button, a")].find(item => item.textContent.trim() === label);
+    assert.ok(button, label);
+    button.click();
+  });
+  const paste = () => act(async () => {
+    const field = document.querySelector("textarea");
+    field.value = "1. e4 e5 (1... c5)";
+    field.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  const settle = index => act(async () => deliveries[index].resolve(Response.json(parsed)));
+  const visible = () => [...document.querySelectorAll("button")].some(item => item.textContent.includes("View imported branch"));
+  try {
+    await mount(original, ["dataset", "a"], "old");
+    await click("Paste PGN"); await paste(); await click("Import PGN branches");
+    assert.deepEqual(deliveries[0].input, { pgn: "1. e4 e5 (1... c5)", variations: true });
+    await mount(changed, ["dataset", "a"], "newer");
+    assert.equal(deliveries[0].signal.aborted, true);
+    await settle(0);
+    assert.equal(imports.length, 0);
+    assert.equal(visible(), false);
+
+    await mount(original, ["dataset", "a"], "revisited");
+    await paste(); await click("Import PGN branches");
+    await mount(original, ["dataset", "b"], "changed destination");
+    assert.equal(deliveries[1].signal.aborted, true);
+    await settle(1);
+    assert.equal(imports.length, 0);
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "a changed destination never inherits the old paste");
+    await click("Paste PGN");
+
+    await paste(); await click("Import PGN branches");
+    await click("Analyze on Lichess");
+    assert.equal(deliveries[2].signal.aborted, true);
+    await settle(2);
+    assert.equal(imports.length, 0);
+    await click("Import PGN branches");
+    hidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(deliveries[3].signal.aborted, true);
+    await settle(3);
+    hidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    await click("Import PGN branches");
+    await mount(original, ["dataset", "b"], "current callback");
+    await settle(4);
+    assert.deepEqual(imports, [["current callback", main.moves, [alternative.moves]]]);
+    await mount({ ...main, fen: "" }, ["dataset", "b"], "after import");
+    assert.equal(visible(), true, "the accepted import retains sibling branch controls");
+    await click("View imported branch 2");
+    assert.deepEqual(selections, [["after import", alternative.moves, [main.moves]]]);
+    await mount({ ...alternative, fen: "" }, ["dataset", "b"], "after choice");
+    assert.equal(visible(), true);
+    await mount({ fen: "", moves: [...alternative.moves, "g1f3"] }, ["dataset", "b"], "new edit");
+    assert.equal(visible(), false, "manual edits retire stale imported branch controls");
+  } finally {
+    await act(async () => root.unmount());
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});
+
+test("long Lichess export opens the current setup position and retains the complete download and import anchor", async t => {
+  const dir = fileURLToPath(new URL(".", import.meta.url));
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: dir, stdin: { resolveDir: dir, contents: `
+      export { LichessAnalysis } from "./src/lichess_analysis.jsx";
+      export { analysisPgnRoutes } from "./src/analysis_pgn.js";
+    ` }, bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], write: false,
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { LichessAnalysis, analysisPgnRoutes } = module.exports;
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const previous = Object.fromEntries(["document", "window", "IS_REACT_ACT_ENVIRONMENT"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  try {
+    const game = new Chess();
+    game.move("e4");
+    game.move("e5");
+    const fen = game.fen();
+    const moves = [...Array.from({ length: 240 }, () => ["g1f3", "g8f6", "f3g1", "f6g8"]).flat(), "g1f3"];
+    const displayed = new Chess(fen);
+    for (const move of moves) displayed.move(move);
+    let opened = false;
+    await act(async () => root.render(createElement(LichessAnalysis, {
+      route: { fen, moves }, color: "black", opening: true, fromCurrentPosition: true, onOpen: () => { opened = true; },
+    })));
+    const [link, download] = document.querySelectorAll("a");
+    assert.equal(link.textContent, "Analyze current position on Lichess");
+    assert.equal(decodeURIComponent(new URL(link.getAttribute("href")).pathname.split("/standard/")[1]), displayed.fen());
+    assert.equal(new URL(link.getAttribute("href")).searchParams.get("color"), "black");
+    assert.notEqual(displayed.fen(), fen);
+    assert.equal(download.getAttribute("download"), "tempo-opening.pgn");
+    const replay = new Chess();
+    replay.loadPgn(decodeURIComponent(download.getAttribute("href").split(",")[1]));
+    assert.equal(replay.fen(), displayed.fen());
+    assert.deepEqual(replay.history({ verbose: true }).map(move => move.lan), moves);
+    await act(async () => link.click());
+    assert.ok(opened);
+    assert.deepEqual(analysisPgnRoutes({ main: { fen: displayed.fen(), moves: ["b8c6"] },
+      variations: [{ fen: displayed.fen(), moves: ["g8f6"] }] }, { fen, moves }),
+      [[...moves, "b8c6"], [...moves, "g8f6"]]);
+  } finally {
+    await act(async () => root.unmount());
     for (const [key, descriptor] of Object.entries(previous)) {
       if (descriptor) Object.defineProperty(globalThis, key, descriptor);
       else delete globalThis[key];

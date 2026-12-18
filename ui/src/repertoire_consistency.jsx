@@ -1,8 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Chess } from "chess.js";
 import { api, commandAttempt, readView, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
-import { AnalysisBoard } from "./board.jsx";
+import { PositionAnalysis } from "./opening_workspace.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { ReplacementImpact } from "./replacement_impact.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
@@ -20,6 +19,9 @@ const pairKey = ({ address }) => address.positions.join("/");
 const replyNames = pair => pair.replies.map(reply => reply.san).join(" and ");
 const canCompare = pair => pair.replies.every(reply => reply.cross_san);
 const selectedMove = (pair, i) => pair.replies[i].san;
+const validTarget = target => typeof target?.card === "string" && Boolean(target.card) &&
+  typeof target.version === "string" && Boolean(target.version);
+const sameTarget = (first, second) => validTarget(first) && validTarget(second) && first.card === second.card && first.version === second.version;
 
 function pendingSave(dataset) {
   const value = localStorage.getItem(journal + dataset);
@@ -89,8 +91,9 @@ function PositionEvaluations({ board, reply, color, index }) {
   </>;
 }
 
-function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDisabled }) {
-  const color = pair.address.basis.selection.color;
+function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDisabled, onAuthor, authorized, verifiedRoutes, onDisclosureLost }) {
+  const { color, dataset, repertoire } = pair.address.basis.selection;
+  const [activePosition, setActivePosition] = useState(null);
   const [routes, setRoutes] = useState(null);
   const [routesError, setRoutesError] = useState("");
   const [routeAttempt, setRouteAttempt] = useState(0);
@@ -98,28 +101,58 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
   const [previewError, setPreviewError] = useState("");
   const [previewing, setPreviewing] = useState(false);
   const reviewing = useRef(null);
+  const authoring = useRef(null);
+  const [authoringError, setAuthoringError] = useState("");
   const activeKey = pairKey(pair);
 
-  useEffect(() => visibleRead(async signal => {
-    setRoutesError("");
-    try {
-      const result = await api(endpoint + "routes", pair.address, timed(signal, 3000), { requireJson: true });
-      setRoutes(result);
-    } catch (error) {
-      if (!signal.aborted) setRoutesError(error.message);
-    }
-  }), [pair, routeAttempt]);
+  useEffect(() => {
+    if (!authorized || verifiedRoutes) return;
+    return visibleRead(async signal => {
+      setRoutesError("");
+      try {
+        const result = await api(endpoint + "routes", pair.address, timed(signal, 3000), { requireJson: true });
+        if (!signal.aborted) setRoutes(result);
+      } catch (error) {
+        if (!signal.aborted) {
+          setRoutesError(error.message);
+          if (["repertoire_reply_withheld", "stale_repertoire_review"].includes(error.code)) onDisclosureLost();
+        }
+      }
+    });
+  }, [pair, routeAttempt, authorized, verifiedRoutes]);
 
   useEffect(() => {
     function visibilityChanged() {
-      if (document.hidden) reviewing.current?.abort();
+      if (document.hidden) { reviewing.current?.abort(); authoring.current?.abort(); }
     }
     document.addEventListener("visibilitychange", visibilityChanged);
     return () => {
       reviewing.current?.abort();
+      authoring.current?.abort();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, []);
+  }, [pair]);
+
+  async function authorPosition(index, draft) {
+    if (!onAuthor || document.hidden || saveDisabled) return;
+    authoring.current?.abort();
+    const request = new AbortController();
+    authoring.current = request;
+    setAuthoringError("");
+    try {
+      const result = await api(endpoint + "routes", pair.address, timed(request.signal, 3000), { requireJson: true });
+      if (request.signal.aborted || document.hidden || authoring.current !== request) return;
+      if (!Array.isArray(result.targets) || result.targets.length !== 2 || !result.targets.every(validTarget)) {
+        throw new Error("The saved pair could not be verified. Scan again.");
+      }
+      onAuthor({ ...result.targets[index], dataset }, draft, index);
+    } catch (error) {
+      if (!request.signal.aborted) {
+        setAuthoringError(error.message);
+        if (["repertoire_reply_withheld", "stale_repertoire_review"].includes(error.code)) onDisclosureLost();
+      }
+    } finally { if (authoring.current === request) authoring.current = null; }
+  }
 
   async function previewMove(keep) {
     if (reviewing.current || document.hidden) return;
@@ -140,28 +173,35 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
     }
   }
 
+  useLayoutEffect(() => {
+    if (!authorized) { reviewing.current?.abort(); authoring.current?.abort(); setPreview(null); setPreviewError(""); setAuthoringError(""); }
+  }, [authorized]);
+  const visibleRoutes = verifiedRoutes ?? routes;
   const preferred = recommendation(evidence);
-  return <section className="repertoire-review-pair" aria-label="Selected position pair">
-    <h3>{assessmentLabel(pair, evidence)}</h3>
+  return <section className={authorized ? "repertoire-review-pair" : undefined} aria-label={authorized ? "Selected position pair" : undefined}>
+    {authorized && <h3>{assessmentLabel(pair, evidence)}</h3>}
     <div className="repertoire-review-boards">
       {pair.replies.map((reply, index) => {
         const board = evidence?.boards?.[index];
         return <article key={pair.address.positions[index]}>
-          <h4>Position {index + 1} · Saved reply {reply.san}</h4>
-          <AnalysisBoard game={new Chess(reply.fen)} orientation={color}
-            identity={activeKey + "/" + index} locked />
-          <p>{routes?.lines[index] ?? (routes?.limited ? "Saved route search limit reached"
-            : routes || routesError ? "Saved route unavailable" : "Loading saved route…")}</p>
+          {authorized && <h4>Position {index + 1} · Saved reply {reply.san}</h4>}
+          <PositionAnalysis fen={reply.fen} color={color} dataset={dataset} book={{ id: repertoire, color }}
+            identity={activeKey + "/" + index} active={activePosition === index} authorized={authorized}
+            onAuthor={onAuthor && !saveDisabled ? draft => authorPosition(index, draft) : undefined}
+            onOpen={() => setActivePosition(activePosition === index ? null : index)} />
+          {authorized && <><p>{visibleRoutes?.lines[index] ?? (visibleRoutes?.limited ? "Saved route search limit reached"
+            : visibleRoutes || routesError ? "Saved route unavailable" : "Loading saved route…")}</p>
           {board ? <>
             <PositionEvaluations board={board} reply={reply} color={color} index={index} />
             <small>Stockfish depth {evidence.depth} · Scores from {color === "white" ? "White" : "Black"}’s side</small>
             <details><summary>Engine lines</summary>
               <p>{board.saved.variation}</p><p>{board.alternative.variation}</p>
             </details>
-          </> : reply.cross_san && <p>Other reply here · {reply.cross_san}</p>}
+          </> : reply.cross_san && <p>Other reply here · {reply.cross_san}</p>}</>}
         </article>;
       })}
     </div>
+    {authorized && <>{authoringError && <p role="alert">{authoringError}</p>}
     {routesError && <p className="error" role="alert">{routesError}{" "}
       <button onClick={() => setRouteAttempt(value => value + 1)}>Retry saved routes</button>
     </p>}
@@ -186,18 +226,24 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
       <button className="primary" disabled={preview.over_budget || saveDisabled}
         onClick={() => save({ command: preview.command, edit: preview.edit })}>Confirm and save</button>{" "}
       <button disabled={saveDisabled} onClick={() => setPreview(null)}>Cancel preview</button>
-    </section>}
+    </section>}</>}
   </section>;
 }
 
-export function RepertoireConsistency() {
+export function RepertoireConsistency({ renderEditor } = {}) {
   const { notify } = useNotifications();
   const repertoires = useRepertoirePages();
   const [dataset, setDataset] = useState("");
   const [contextAttempt, setContextAttempt] = useState(0);
   const [contextError, setContextError] = useState("");
+  const [contextFresh, setContextFresh] = useState(false);
+  const [resuming, setResuming] = useState(false);
+  const [verified, setVerified] = useState(null);
+  const [verificationError, setVerificationError] = useState("");
+  const [verificationAttempt, retryVerification] = useState(0);
   const [selection, setSelection] = useState("");
   const [report, setReport] = useState(null);
+  const [authorEditor, setAuthorEditor] = useState(null);
   const [selected, setSelected] = useState("");
   const [pairSort, setPairSort] = useState(null);
   const [kept, setKept] = useState([]);
@@ -218,14 +264,18 @@ export function RepertoireConsistency() {
 
   useEffect(() => visibleRead(async signal => {
     setContextError("");
+    setContextFresh(false);
     try {
       const context = await readView("context", signal);
       if (!context?.dataset) throw new Error("Repertoire review context is unavailable.");
+      if (signal.aborted) return;
+      if (activeDataset.current && activeDataset.current !== context.dataset) { clearReport(); setSelection(""); }
       setDataset(context.dataset);
+      setContextFresh(true);
     } catch (failure) {
       if (!signal.aborted) setContextError(failure.message);
     }
-  }), [contextAttempt]);
+  }, undefined, { refreshOnReturn: true }), [contextAttempt]);
 
   useEffect(() => {
     function refresh() {
@@ -251,7 +301,7 @@ export function RepertoireConsistency() {
       engineRequest.current?.abort();
     }
     function visibilityChanged() {
-      if (document.hidden) cancelReads();
+      if (document.hidden) { cancelReads(); setContextFresh(false); setResuming(true); setVerified(null); setVerificationError(""); }
     }
     document.addEventListener("visibilitychange", visibilityChanged);
     return () => {
@@ -263,10 +313,35 @@ export function RepertoireConsistency() {
   const repertoire = repertoires.rows.find(entry => repertoireKey(entry) === selection);
   const pairs = (report?.pairs ?? []).filter(pair => !kept.includes(pairKey(pair))).sort((a, b) =>
     priority(evidence[pairKey(b)]) - priority(evidence[pairKey(a)]) || a.distance - b.distance);
-  const current = pairs.find(pair => pairKey(pair) === selected) ?? pairs[0];
+  const currentCandidate = pairs.find(pair => pairKey(pair) === selected) ?? pairs[0];
+  const current = currentCandidate?.address.basis.selection.dataset === dataset ? currentCandidate : null;
   const unchecked = pairs.filter(pair => canCompare(pair) && evidence[pairKey(pair)]?.status !== "compared");
+  const authorized = contextFresh && !document.hidden && (!resuming || verified?.pair === current);
+  useEffect(() => {
+    if (!resuming || !contextFresh || document.hidden) return;
+    if (!current) { clearReport(); return; }
+    const request = new AbortController();
+    const cancel = () => { if (document.hidden) request.abort(); };
+    document.addEventListener("visibilitychange", cancel);
+    setVerificationError("");
+    void (async () => {
+      try {
+        const routes = await api(endpoint + "routes", current.address, timed(request.signal, 3000), { requireJson: true });
+        if (request.signal.aborted || document.hidden) return;
+        if (!Array.isArray(routes.lines) || routes.lines.length !== 2 || !Array.isArray(routes.targets) ||
+            routes.targets.length !== 2 || !routes.targets.every(validTarget)) throw new Error("Saved pair authorization is unavailable.");
+        setReport(prior => prior && { ...prior, pairs: [current], matches: 1, positions: 2, next: null });
+        setVerified({ pair: current, routes });
+      } catch (failure) {
+        if (!request.signal.aborted) setVerificationError(failure.message);
+      }
+    })();
+    return () => { request.abort(); document.removeEventListener("visibilitychange", cancel); };
+  }, [resuming, contextFresh, current, verificationAttempt]);
 
   function clearReport() {
+    setResuming(false); setVerified(null); setVerificationError("");
+    setAuthorEditor(null);
     engineRequest.current?.abort();
     setReport(null);
     setSelected("");
@@ -286,6 +361,7 @@ export function RepertoireConsistency() {
       const result = await api(endpoint + "scan",
         { selection: { dataset, repertoire: repertoire.id, color: repertoire.color }, after },
         timed(request.signal, 3000), { requireJson: true });
+      if (request.signal.aborted || document.hidden) return;
       setReport(result);
       setSelected(result.pairs[0] ? pairKey(result.pairs[0]) : "");
     } catch (failure) {
@@ -309,6 +385,7 @@ export function RepertoireConsistency() {
       for (const pair of batch) {
         request.signal.throwIfAborted();
         const result = await api(endpoint + "engine", pair.address, timed(request.signal, 10500), { requireJson: true });
+        if (request.signal.aborted || document.hidden) return;
         setEvidence(previous => ({ ...previous, [pairKey(pair)]: result }));
         if (result.status === "busy" || result.status === "unavailable") break;
       }
@@ -359,6 +436,25 @@ export function RepertoireConsistency() {
     }
   }
 
+  if (authorEditor && authorEditor.target.dataset === dataset && renderEditor) {
+    const targetChanged = verified?.pair === current && !sameTarget(verified.routes.targets[authorEditor.index], authorEditor.target);
+    const editorAuthorized = authorized && !targetChanged;
+    return <>{renderEditor(authorEditor.target, {
+      analysisDraft: authorEditor.draft, authorized: editorAuthorized,
+      onCancel: () => setAuthorEditor(null),
+      onSaved: () => clearReport(),
+    })}
+      {!editorAuthorized && !document.hidden && <section aria-label="Recheck comparison editor">
+        <p role={contextError || verificationError || targetChanged ? "alert" : "status"}>
+          {contextError || verificationError || (targetChanged ? "The saved reply changed. Return to comparison to reopen it." : "Rechecking saved position disclosure…")}
+        </p>
+        {contextError && <button onClick={() => setContextAttempt(count => count + 1)}>Retry context</button>}
+        {verificationError && <button onClick={() => retryVerification(count => count + 1)}>Retry saved pair</button>}
+        <button onClick={() => setAuthorEditor(null)}>Back to comparison</button>
+      </section>}
+    </>;
+  }
+
   return <section aria-label="Review similar positions">
     <h1>Review similar positions</h1>
     <p>Find similar positions where you saved different replies. Use Stockfish to check whether either reply works in both positions.</p>
@@ -371,7 +467,7 @@ export function RepertoireConsistency() {
           {entry.color === "white" ? "White" : "Black"} · {entry.example_line}
         </option>)}
       </select>
-      <button className="primary" disabled={!dataset || !repertoire || scanning || saving || Boolean(pending)}
+      <button className="primary" disabled={!contextFresh || !dataset || !repertoire || scanning || saving || Boolean(pending)}
         onClick={() => scan()}>{scanning ? "Scanning…" : "Scan repertoire"}</button>
       {repertoires.more && <button disabled={repertoires.busy} onClick={() => repertoires.load(true)}>More repertoires</button>}
     </div>
@@ -385,8 +481,11 @@ export function RepertoireConsistency() {
     {pending && <p role="status">{saving ? "Saving repertoire change…" : "A repertoire save is awaiting confirmation. "}
       {!saving && <button onClick={() => save(pending)}>Retry the same save</button>}
     </p>}
+    {report && !authorized && <p role="status">{verificationError || "Rechecking saved position disclosure…"}{" "}
+      {verificationError && <button onClick={() => retryVerification(count => count + 1)}>Retry saved pair</button>}
+    </p>}
     {report && <>
-      <div className="repertoire-review-actions">
+      {authorized && !resuming && <div className="repertoire-review-actions">
         <p>{report.matches === 0 ? `No similar positions with different replies across ${report.positions} saved positions.`
           : `${report.matches} ${report.matches === 1 ? "pair uses" : "pairs use"} different replies across ${report.positions} saved positions.`}
         </p>
@@ -395,9 +494,9 @@ export function RepertoireConsistency() {
         {unchecked.length > 0 && <button disabled={analyzing} onClick={() => compare(unchecked.slice(0, engineBatch))}>
           {analyzing ? "Checking with Stockfish…" : `Check ${Math.min(engineBatch, unchecked.length)} ${Math.min(engineBatch, unchecked.length) === 1 ? "pair" : "pairs"} with Stockfish`}
         </button>}
-      </div>
+      </div>}
       {current ? <div className="repertoire-review-layout">
-        <TempoDataTable label="Position pairs" rows={pairs} rowKey={pairKey}
+        {authorized && !resuming && <TempoDataTable label="Position pairs" rows={pairs} rowKey={pairKey}
           maxRows={24} sortBy={pairSort} onSortChange={setPairSort}
           columnOrder={["replies", "distance", "assessment"]} columns={{
             replies: { label: "Replies",
@@ -406,12 +505,15 @@ export function RepertoireConsistency() {
                 onClick={() => setSelected(pairKey(pair))}>{replyNames(pair)}</button> },
             distance: { label: "Distance", compare: (a, b) => a.distance - b.distance, render: pair => pair.distance },
             assessment: { label: "Assessment", render: pair => assessmentLabel(pair, evidence[pairKey(pair)]) },
-          }} />
+          }} />}
         <ReviewPair key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
+          authorized={authorized} verifiedRoutes={verified?.pair === current ? verified.routes : null}
+          onDisclosureLost={() => { setVerified(null); setResuming(true); }}
           analyzing={analyzing} analyze={() => compare([current])} save={save}
           saveDisabled={saving || Boolean(pending)}
+          onAuthor={renderEditor && ((target, draft, index) => { if (activeDataset.current === target.dataset) setAuthorEditor({ target, draft, index }); })}
           keepBoth={() => setKept(previous => [...previous, pairKey(current)])} />
-      </div> : kept.length > 0 && <p role="status">You kept both replies for every displayed pair.</p>}
+      </div> : authorized && kept.length > 0 && <p role="status">You kept both replies for every displayed pair.</p>}
     </>}
   </section>;
 }
