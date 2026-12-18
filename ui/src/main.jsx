@@ -194,9 +194,11 @@ function App({ privateAccess }) {
   }
   function parkDraft(value) {
     const current = openingView.current;
-    if (current.page === "Openings" && current.openingTab === "Library" && sameContinuation(current.draft, value)) {
+    const adoptLibraryDraft = value.source === "library" && !isContinuationDraft(current.draft);
+    if (current.page === "Openings" && current.openingTab === "Library" &&
+        (sameContinuation(current.draft, value) || adoptLibraryDraft)) {
       openingView.current = { ...current, draft: value };
-      setDraft(draft => sameContinuation(draft, value) ? value : draft);
+      setDraft(draft => sameContinuation(draft, value) || adoptLibraryDraft && !isContinuationDraft(draft) ? value : draft);
     }
     parkedDrafts.current.set(value.dataset, value);
     sessionStorage.setItem(openingDraftFor(value.dataset), JSON.stringify(value));
@@ -236,7 +238,7 @@ function App({ privateAccess }) {
       saveRequest: expected.saveRequest, accepted, error });
     updateParkedContinuation(expected, current => accepted ? null : { ...current, saveRequest: null });
     if (currentEditor && accepted) {
-      if (expected.source === "game") setCreateOpening(false);
+      if (expected.source === "game" || expected.source === "library") setCreateOpening(false);
       if (expected.source === "browser" && originActive) openBoard();
     }
   }
@@ -404,7 +406,7 @@ function App({ privateAccess }) {
       {page === "Openings" && openingTab==="Library" && <Openings key={libraryMount} sounds={sounds} onAuthor={authorSavedAnalysis} beginCreate={createOpening} fromGame={draft}
         onStudyOpening={chooseOpeningStudy} initialRepertoire={openingStudyBook}
         onContinueReply={start => { openBoard(); setAnalysisStart(start); }}
-        onContinuationDraft={isContinuationDraft(draft) ? parkDraft : undefined}
+        onContinuationDraft={parkDraft}
         onDiscardContinuation={expected => updateParkedContinuation(expected, () => null)}
         onBackToBoard={draft?.source === "browser" ? backToBoard : undefined}
         onBrowserReplacementSettled={browserReplacementSettled}

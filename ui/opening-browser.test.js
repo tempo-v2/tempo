@@ -2125,6 +2125,74 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(deliveries.at(-1).start_at, 2);
     assert.deepEqual(deliveries.at(-1).route, validBranchPgn.main);
     assert.deepEqual(deliveries.at(-1).variations, validBranchPgn.variations);
+    assert.match(deliveries.at(-1).request, /^[a-f0-9-]{36}$/);
+    assert.equal(deliveries.at(-1).dataset, "A");
+    assert.equal(local.has(journalKey), false, "the ordinary Branch here save settles its exact command");
+
+    await openLibrary();
+    await click("Create a line");
+    await click("Analyze position");
+    if (button("Paste PGN")) await click("Paste PGN");
+    await act(async () => {
+      const input = document.querySelector(".analysis-pgn textarea");
+      input.value = "1. e4 e5 2. Nf3 (2. Bc4)";
+      input.dispatchEvent(new window.Event("input", { bubbles: true }));
+      const name = button("Save opening").closest("form").querySelector("input");
+      name.value = "New imported branches";
+      name.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    saveOpeningReply = command => {
+      const retained = JSON.parse(local.get(journalKey));
+      assert.equal(retained.source, "library");
+      assert.equal(retained.dataset, "A");
+      assert.deepEqual(retained.saveRequest, command, "persist all branches before the ordinary New save");
+      assert.equal(continuationLockHeld, true);
+      throw new TypeError("Reply lost");
+    };
+    await submit("Save opening");
+    const libraryCommand = deliveries.at(-1);
+    const libraryJournal = local.get(journalKey);
+    assert.equal(libraryCommand.dataset, "A");
+    assert.match(libraryCommand.request, /^[a-f0-9-]{36}$/);
+    assert.deepEqual(libraryCommand.destination, { kind: "new" });
+    assert.deepEqual(libraryCommand.route, validBranchPgn.main);
+    assert.deepEqual(libraryCommand.variations, validBranchPgn.variations);
+    assert.equal(button("Discard line draft").disabled, true);
+    assert.match(document.body.textContent, /Retry the same save/);
+
+    dataset = "B";
+    saveOpeningReply = command => {
+      assert.deepEqual(command, libraryCommand);
+      return Response.json({ code: "other_opening_dataset", error: "Wrong Tempo profile." }, { status: 409 });
+    };
+    await submit("Retry save");
+    assert.equal(local.get(journalKey), libraryJournal, "a wrong-profile rejection cannot retire the exact request");
+    assert.match(document.body.textContent, /Return to the original Tempo profile/);
+    await act(async () => root.unmount());
+    await mount();
+    assert.equal(button("Resume line draft"), undefined, "a different profile cannot resume a library save");
+    assert.equal(local.get(journalKey), libraryJournal);
+
+    dataset = "A";
+    await act(async () => root.unmount());
+    await mount();
+    await click("Resume line draft");
+    assert.match(document.body.textContent, /2 branches will be saved/);
+    saveOpeningReply = command => {
+      assert.deepEqual(command, libraryCommand);
+      return Response.json({ id: "accepted-library-opening", repertoire: { id: "new-book", color: command.color } });
+    };
+    await submit("Retry save");
+    assert.deepEqual(deliveries.at(-1), libraryCommand);
+    assert.equal(local.has(journalKey), false);
+    assert.equal(document.querySelector("h1").textContent, "Openings", "ordinary accepted authoring stays in the repertoire library");
+    await click("Create a line");
+    await playA3();
+    saveOpeningReply = undefined;
+    await submit("Save opening");
+    assert.equal(deliveries.at(-1).request, undefined, "fresh single-route New saves retain their legacy contract");
+    assert.equal(deliveries.at(-1).dataset, undefined);
     assert.deepEqual(unexpected, []);
   } finally {
     if (root) await act(async () => root.unmount());

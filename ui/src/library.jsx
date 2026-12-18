@@ -242,8 +242,12 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       dismiss(renameToast.current);
     };
   }, [dismiss]);
-  const [selectedRepertoire, setSelectedRepertoire] = useState(() => initialRepertoire
-    ? { ...initialRepertoire, key: repertoireKey(initialRepertoire) } : null);
+  const [selectedRepertoire, setSelectedRepertoire] = useState(() => {
+    const branch = fromGame?.source === "library" && fromGame.draftBranch;
+    const book = branch ? { id: branch.repertoire, color: branch.color, dataset: branch.dataset,
+      example_line: fromGame.destination?.example_line ?? "Repertoire" } : initialRepertoire;
+    return book ? { ...book, key: repertoireKey(book) } : null;
+  });
   const [rename, setRename] = useState(null);
   const [renameBusy, setRenameBusy] = useState(false);
   const [renameError, setRenameError] = useState("");
@@ -253,12 +257,13 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     fen: fromGame.fen, moves: fromGame.moves, start_at: fromGame.start_at,
     ...(fromGame.variations?.length ? { variations: fromGame.variations } : {}),
   } : initial);
-  const [draftBranch, setDraftBranch] = useState(null);
+  const [draftBranch, setDraftBranch] = useState(fromGame?.source === "library" ? fromGame.draftBranch ?? null : null);
   const [continuation, setContinuation] = useState(() => isContinuationDraft(fromGame) ? {
     source: fromGame.source, dataset: fromGame.dataset, id: fromGame.continuationId,
     uncoveredReply: fromGame.uncoveredReply,
   } : null);
   const gameDraft = continuation?.source === "game";
+  const libraryDraft = continuation?.source === "library";
   const uncoveredReply = continuation?.uncoveredReply;
   const continuationDataset = continuation?.dataset;
   const continuationId = continuation?.id;
@@ -337,6 +342,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     setSaveRequest(null);
     if (continuationSettlement.accepted) {
       setContinuation(null);
+      setDraftDataset(null);
       setCreating(false);
       setDraftPaused(false);
     } else {
@@ -495,6 +501,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     setCreating(true);
     setDraftPaused(false);
     setContinuation(null);
+    setDraftDataset(null);
     setStartingText("");
     const branching = branchAt !== undefined;
     setDraftBranch(branching ? { line: source.id, dataset: source.dataset,
@@ -554,8 +561,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     }
   }
   function continuationDraft(overrides = {}) {
-    return { ...draft, name, color, destination, source: continuation.source, dataset: continuationDataset,
-      ...(gameDraft ? { uncoveredReply } : {}),
+    return { ...draft, name, color, destination, source: continuation?.source, dataset: continuationDataset,
+      ...(gameDraft ? { uncoveredReply } : {}), ...(draftBranch ? { draftBranch } : {}),
       continuationId, replacementEntry, replacementSaved, saveRequest, retainedDestination,
       possibleReplacement: fromGame?.possibleReplacement, ...overrides };
   }
@@ -568,9 +575,9 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     }
   });
   useEffect(() => {
-    if (drafting && !saveSuperseded && (browserDataset || gameDraft && parkGameEdits && !holdDraft)) parkContinuationDraft();
+    if (drafting && !saveSuperseded && (browserDataset || (libraryDraft || gameDraft && parkGameEdits) && !holdDraft)) parkContinuationDraft();
   }, [draft, name, color, destination, replacementEntry, replacementSaved, saveRequest, drafting,
-    saveSuperseded, browserDataset, gameDraft, parkGameEdits, holdDraft]);
+    saveSuperseded, browserDataset, gameDraft, libraryDraft, parkGameEdits, holdDraft]);
 
   async function effectiveStart(signal) {
     if (!browserDataset || !saveDestination) return browserDataset && destination === "new" ? 0 : draft.start_at;
@@ -644,13 +651,19 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
 
     setBusy(true);
     setOfflineDraft(null);
+    const saveDataset = continuationDataset ?? (draft.variations?.length ? dataset : null);
+    const saveSource = continuation?.source ?? "library";
+    const saveId = continuationId ?? (saveDataset ? crypto.randomUUID() : null);
     const request = saveRequest ?? {
       name: displayedName, color: saveDestination?.color ?? color, route: { fen: draft.fen, moves: draft.moves }, start_at: draft.start_at,
       ...(draft.variations?.length ? { variations: draft.variations.map(moves => ({ fen: draft.fen, moves })) } : {}),
-      ...(draftDataset || saveDestination ? { dataset: draftDataset ?? dataset } : {}),
-      ...(continuationDataset ? { request: crypto.randomUUID() } : {}),
+      ...(saveDataset || draftDataset || saveDestination ? { dataset: saveDataset ?? draftDataset ?? dataset } : {}),
+      ...(saveDataset ? { request: crypto.randomUUID() } : {}),
       destination: destination === "new" ? { kind: "new" } : { kind: "existing", repertoire_id: saveDestination.id },
     };
+    const saveCheckpoint = () => continuationDraft({
+      source: saveSource, dataset: saveDataset, continuationId: saveId, saveRequest: request,
+    });
     let result;
     let savePrepared = Boolean(saveRequest);
     try {
@@ -666,23 +679,27 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         }
         if (anchorRequest.signal.aborted || !originActive()) return;
         if (request.start_at >= request.route.moves.length) throw new Error("Play your reply before saving the continuation.");
-        if (continuationDataset) {
-          const checkpoint = continuationDraft({ saveRequest: request });
+        if (saveDataset) {
+          const checkpoint = saveCheckpoint();
           await retainContinuation(checkpoint);
           savePrepared = true;
           if (!originActive()) return;
+          if (!continuation) {
+            setContinuation({ source: saveSource, dataset: saveDataset, id: saveId });
+            setDraftDataset(saveDataset);
+          }
           setSaveRequest(request);
           try { onContinuationDraft(checkpoint); } catch { /* The durable request is already retained. */ }
         }
       }
       const deliver = () => commandAttempt("openings", request, AUTHORING_ATTEMPT_MS);
-      if (continuationDataset) {
-        const delivery = await startLineSave(continuationId, request, () => originActive() ? deliver() : undefined);
+      if (saveDataset) {
+        const delivery = await startLineSave(saveId, request, () => originActive() ? deliver() : undefined);
         if (!delivery) {
           if (originActive()) {
             setSaveSuperseded(true);
             setDraftError("This save is no longer pending. Open Browse to check for a retained draft.");
-            try { onDiscardContinuation(continuationDraft({ saveRequest: request })); }
+            try { onDiscardContinuation(saveCheckpoint()); }
             catch { /* This editor cannot send the stale request. */ }
           }
           return;
@@ -690,13 +707,13 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         if (!delivery.response) return;
         result = await delivery.response;
       } else result = await deliver();
-      if (continuationDataset && !isContinuationSaveReceipt(result, request)) {
+      if (saveDataset && !isContinuationSaveReceipt(result, request)) {
         throw new Error("The save confirmation was incomplete. Retry this save.");
       }
-      if (continuationDataset) {
+      if (saveDataset) {
         try {
-          await settleLineSave(continuationDataset, continuationId, request.request, true);
-          onContinuationSaveSettled(continuationDraft({ saveRequest: request }), { accepted: true, originActive: originActive() });
+          await settleLineSave(saveDataset, saveId, request.request, true);
+          onContinuationSaveSettled(saveCheckpoint(), { accepted: true, originActive: originActive() });
         } catch {
           if (mounted.current) notify("Line saved. The retained continuation could not be cleared.");
           return;
@@ -708,18 +725,18 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         return;
       }
       const rejected = savePrepared && isContinuationSaveRejection(error);
-      if (continuationDataset && rejected) {
+      if (saveDataset && rejected) {
         try {
-          await settleLineSave(continuationDataset, continuationId, request.request, false);
+          await settleLineSave(saveDataset, saveId, request.request, false);
         } catch {
           if (mounted.current) setDraftError("Could not settle this saved request in the browser. Retry the exact save.");
           return;
         }
-        try { onContinuationSaveSettled(continuationDraft({ saveRequest: request }), { accepted: false, error: error.message }); }
+        try { onContinuationSaveSettled(saveCheckpoint(), { accepted: false, error: error.message }); }
         catch { if (mounted.current) notify("Save rejected. The parked continuation could not be updated."); }
       }
       if (!originActive()) return;
-      setDraftError(gameDraft && savePrepared && !rejected
+      setDraftError(saveDataset && savePrepared && !rejected
         ? "The save could not be confirmed. Retry the same save."
         : error.message);
       if (typeof error.replies?.saved === "string" && typeof error.replies?.proposed === "string") {
@@ -728,7 +745,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       if (browserDataset && rejected && saveDestination && error.code === "opening_reply_conflict" && error.replies) {
         void previewRejectedReplacement(request.start_at, originActive);
       }
-      if (error.code === "content_over_budget" && (!continuationDataset || rejected)) setOfflineDraft(request);
+      if (error.code === "content_over_budget" && (!saveDataset || rejected)) setOfflineDraft(request);
       return;
     } finally { if (mounted.current) setBusy(false); }
     if (!originActive()) return;
@@ -739,7 +756,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       setDraftPaused(false);
     }
     setSavedRevision(revision => revision + 1);
-    if (!continuationDataset) onSaved();
+    if (!saveDataset) onSaved();
     if (request.destination.kind === "new") loadRepertoires();
     refreshSavedRepertoire(result?.repertoire, request.dataset ?? dataset);
   }
@@ -1188,6 +1205,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
 
       resetDraft(initial);
       setContinuation(null);
+      setDraftDataset(null);
       setStartingText("");
       setName("");
       setDraftError("");
@@ -1203,7 +1221,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   }
 
   async function detachGameDraft(signal) {
-    if (!gameDraft) return true;
+    if (!gameDraft && !libraryDraft) return true;
     const originActive = captureDraftPresentation();
     try {
       await settleLineSave(continuationDataset, continuationId, null, true);
@@ -1230,6 +1248,17 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     (replacementPreview || fromGame?.possibleReplacement && saveDestination && !replacementSaved);
   return <section aria-label="Openings"><h1>{browserDataset ? "Save analysis line" : "Openings"}</h1>
     {browserDataset && <button type="button" disabled={busy || holdDraft} onClick={onBackToBoard}>Back to analysis</button>}
+    {libraryDraft && !savedBranchVisible && canUseDraftProfile && <section aria-label="Retained library draft">
+      <p role="status">The saved starting position must be available before displaying this draft.</p>
+      {saveRequest ? <button type="button" disabled={busy || saveSuperseded} onClick={save}>Retry save</button>
+        : <button type="button" disabled={busy} onClick={async () => {
+          if (!await detachGameDraft()) return;
+          setDraftBranch(null);
+          setDraftDataset(null);
+          setCreating(false);
+        }}>Discard line draft</button>}
+      {draftError && <p role="alert">{draftError}</p>}
+    </section>}
     {reviewReply && <section aria-label="Replace saved reply">
       <h2>Replace the saved reply</h2>
       <p>Review which variations will change, then confirm the replacement.</p>

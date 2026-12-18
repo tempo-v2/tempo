@@ -8,7 +8,7 @@ export function readContinuation(dataset) {
 }
 
 export function isContinuationDraft(draft) {
-  return draft?.source === "browser" || draft?.source === "game";
+  return draft?.source === "browser" || draft?.source === "game" || draft?.source === "library";
 }
 
 export function decodeContinuation(raw, dataset) {
@@ -26,7 +26,7 @@ export function decodeContinuation(raw, dataset) {
 export function resumeContinuation(retained, parked) {
   if (!retained) return parked;
   if (retained.saveRequest || retained.replacementEntry || !parked ||
-    parked.dataset !== retained.dataset || parked.continuationId !== retained.continuationId) return retained;
+    parked.dataset !== retained.dataset || parked.source !== retained.source || parked.continuationId !== retained.continuationId) return retained;
   return { ...parked, saveRequest: null, replacementEntry: null, replacementSaved: retained.replacementSaved };
 }
 
@@ -53,7 +53,7 @@ async function update(dataset, project) {
 
 export function retainContinuation(draft) {
   return update(draft.dataset, current => {
-    if (current && (current.continuationId !== draft.continuationId ||
+    if (current && (current.continuationId !== draft.continuationId || current.source !== draft.source ||
       (current.replacementEntry && JSON.stringify(current.replacementEntry.command) !== JSON.stringify(draft.replacementEntry?.command)) ||
       (current.saveRequest && JSON.stringify(current.saveRequest) !== JSON.stringify(draft.saveRequest)))) {
       throw new Error("Resume the retained opening continuation before starting another save.");
