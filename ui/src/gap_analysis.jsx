@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AUTHORING_ATTEMPT_MS, disposableAttempt } from "./api.js";
 import { analysisPgnRoutes, analysisBranchesPgn } from "./analysis_pgn.js";
 import { play, position } from "./board.jsx";
@@ -26,33 +26,14 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
   const [localPgn, setLocalPgn] = useState(retained?.pgn ?? "");
   const [imported, setImported] = useState(retained?.imported ?? null);
   const [importError, setImportError] = useState("");
+  const [pasteAnchor, setPasteAnchor] = useState(retained?.pasteAnchor ?? route);
   const pgn = pastedPgn ?? localPgn;
   const editPgn = onPastedPgn ?? setLocalPgn;
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!draftCache || !draftKey) return;
     draftCache.clear();
-    draftCache.set(draftKey, { moves, ply, pgn, imported, pasteOpen, branches });
-  }, [draftCache, draftKey, moves, ply, pgn, imported, pasteOpen, branches]);
-  const importRequest = useRef(null);
-  const [importing, setImporting] = useState(false);
-  useEffect(() => () => importRequest.current?.abort(), []);
-  async function importPgn() {
-    importRequest.current?.abort();
-    const controller = new AbortController();
-    importRequest.current = controller;
-    setImporting(true);
-    try {
-      const parsed = await disposableAttempt("openings/pgn", { pgn, variations: true }, controller.signal, AUTHORING_ATTEMPT_MS);
-      if (controller.signal.aborted) return;
-      const branches = analysisPgnRoutes(parsed, route);
-      setImported({ pgn, branches });
-      setBranches(branches);
-      setMoves(branches[0]);
-      seek(branches[0].length);
-      setImportError("");
-    } catch (error) { if (!controller.signal.aborted) setImportError(error.message); }
-    finally { if (importRequest.current === controller) { importRequest.current = null; setImporting(false); } }
-  }
+    draftCache.set(draftKey, { moves, ply, pgn, imported, pasteOpen, branches, pasteAnchor });
+  }, [draftCache, draftKey, moves, ply, pgn, imported, pasteOpen, branches, pasteAnchor]);
   const history = useMemo(() => position({ fen: route.fen, moves }).history({ verbose: true }), [route.fen, moves]);
   const shown = useMemo(() => ({ fen: route.fen, moves: moves.slice(0, ply) }), [route.fen, moves, ply]);
   const game = useMemo(() => position(shown), [shown]);
@@ -60,6 +41,65 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
     dataset, allRepertoires, allRatedMoves: true });
   const withheld = analysis.data.sources.similar.value.kind === "withheld";
   useEffect(() => { if (withheld) onWithheld(); }, [withheld]);
+  const importRequest = useRef(null);
+  const [importing, setImporting] = useState(false);
+  const importScope = JSON.stringify([dataset, book, owner, draftKey, route, shown, pasteAnchor, pgn, saveDisabled, withheld]);
+  const committedScope = useRef(importScope);
+  function cancelImport() {
+    importRequest.current?.abort();
+    importRequest.current = null;
+    setImporting(false);
+  }
+  useLayoutEffect(() => {
+    if (committedScope.current === importScope) return;
+    committedScope.current = importScope;
+    cancelImport();
+  }, [importScope]);
+  useEffect(() => {
+    function hide() { if (document.hidden) cancelImport(); }
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      document.removeEventListener("visibilitychange", hide);
+      importRequest.current?.abort();
+      importRequest.current = null;
+    };
+  }, []);
+  function openPaste() {
+    cancelImport();
+    setImportError("");
+    setPasteAnchor(shown);
+    setPasteOpen(true);
+  }
+  async function importPgn() {
+    if (document.hidden || saveDisabled || withheld) return;
+    cancelImport();
+    const controller = new AbortController();
+    importRequest.current = controller;
+    const origin = pasteAnchor;
+    const stillCurrent = () => importRequest.current === controller && !controller.signal.aborted &&
+      !document.hidden && committedScope.current === importScope;
+    setImporting(true);
+    try {
+      const parsed = await disposableAttempt("openings/pgn", { pgn, variations: true }, controller.signal, AUTHORING_ATTEMPT_MS);
+      if (!stillCurrent()) return;
+      const incoming = analysisPgnRoutes(parsed, origin);
+      if (incoming.some(branch => branch.length <= root || !route.moves.every((move, index) => branch[index] === move))) {
+        throw new Error("Every PGN branch must extend the original gap lead-in.");
+      }
+      // A longer continuation subsumes the same shorter prefix. Keep every
+      // distinct existing branch and every valid imported alternative.
+      const combined = [...new Map([...branches, ...incoming].map(branch => [branch.join(" "), branch])).values()];
+      const merged = combined.filter(branch => !combined.some(other => other.length > branch.length &&
+        branch.every((move, index) => other[index] === move)));
+      const selectedBranch = merged.find(branch => incoming[0].every((move, index) => branch[index] === move));
+      setImported({ pgn, branches: merged });
+      setBranches(merged);
+      setMoves(selectedBranch);
+      seek(selectedBranch.length);
+      setImportError("");
+    } catch (error) { if (stillCurrent()) setImportError(error.message); }
+    finally { if (importRequest.current === controller) { importRequest.current = null; setImporting(false); } }
+  }
   const atGap = ply === root;
   const extended = branches.length > 0 || moves.length > root;
   const recommendation = atGap && !extended ? recommendGapMove(analysis.data, color) : null;
@@ -93,7 +133,7 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
     board={<WorkspaceBoard identity={"gap-analysis"} game={game} orientation={color} history={history} maxBoardSize={1200}
       threatScope={JSON.stringify([dataset, book, route.fen, route.moves])} ply={ply}
       seek={next => { onBoardEdit(); seek(next); }} onMove={ply < root || pgn.trim() ? undefined : select} analysis={analysis}>
-      <AnalysisPgn route={shown} color={color} value={pgn} open={pasteOpen || Boolean(pgn)} onExternal={onExternal} onOpen={() => setPasteOpen(true)} onChange={value => { importRequest.current?.abort(); editPgn(value); setImported(null); setImportError(""); }} disabled={saveDisabled} />
+      <AnalysisPgn route={shown} color={color} value={pgn} open={pasteOpen || Boolean(pgn)} onExternal={onExternal} onOpen={openPaste} onChange={value => { cancelImport(); editPgn(value); setImported(null); setImportError(""); }} disabled={saveDisabled} />
       {pgn.trim() && <button type="button" onClick={importPgn} disabled={saveDisabled || importing}>Import PGN branches</button>}
       {importError && <p role="alert">{importError}</p>}
       {!pgn.trim() && branches.length > 1 && <label>Draft branches ({branches.length})
@@ -103,14 +143,14 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
           const remaining = branches.filter(branch => branch !== moves);
           setBranches(remaining); setMoves(remaining[0]); seek(remaining[0].length);
         }}>Remove selected branch</button></label>}
-      {imported?.pgn === pgn && imported?.branches && <label>Imported branches ({imported.branches.length})
+      {imported?.pgn === pgn && imported?.branches && <label>Draft branches ({imported.branches.length}) · PGN validated
         <select value={imported.branches.indexOf(moves)} onChange={event => { const branch = imported.branches[Number(event.target.value)]; setMoves(branch); seek(branch.length); }}>
           {imported.branches.map((branch, index) => <option key={index} value={index}>Branch {index + 1} · {branch.length - root} plies</option>)}
         </select>{imported.branches.length > 1 && <button type="button" disabled={saveDisabled} onClick={() => {
           const remaining = imported.branches.filter(branch => branch !== moves);
           const text = analysisBranchesPgn(route.fen, remaining);
-          editPgn(text); setImported({ pgn: text, branches: remaining }); setBranches(remaining); setMoves(remaining[0]); seek(remaining[0].length);
-        }}>Remove selected imported branch</button>}</label>}
+          editPgn(text); setPasteAnchor(route); setImported({ pgn: text, branches: remaining }); setBranches(remaining); setMoves(remaining[0]); seek(remaining[0].length);
+        }}>Remove selected draft branch</button>}</label>}
     </WorkspaceBoard>}
     tools={<WorkspaceTools game={game} analysis={analysis} practiceColor={color} dataset={dataset}
       book={book ? { id: book, color } : null} onMove={select} onSettings={onSettings} comparison={!allRepertoires} selectedMove={selected} gapMode={Boolean(selected)} />}>
@@ -124,7 +164,7 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
       </div>
       <div className="priority-gap-buttons">
         {!atGap && <button type="button" onClick={() => seek(root)}>Return to gap</button>}
-        {extended && <button type="button" disabled={saveDisabled} onClick={() => { setBranches([]); setMoves(route.moves); seek(root); setImported(null); editPgn(""); }}>Clear continuation</button>}
+        {extended && <button type="button" disabled={saveDisabled} onClick={() => { cancelImport(); setBranches([]); setMoves(route.moves); seek(root); setPasteAnchor(route); setImported(null); editPgn(""); setImportError(""); }}>Clear continuation</button>}
         <button type="button" className="primary" disabled={!owner || !complete || saveDisabled} onClick={confirm}>{confirmLabel}</button>
         {onMark && <OutsideMove key={JSON.stringify([markPly, forMark, owner])} dataset={dataset} label={markLabel}
           disabled={markDisabled} refresh={markRefresh} onMark={onMark}

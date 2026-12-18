@@ -1634,10 +1634,85 @@ test("Lichess round trip imports and confirms every continuation branch in one a
     textarea.dispatchEvent(new screen.document.defaultView.Event("input", { bubbles: true }));
   });
   await screen.click(/^Import PGN branches$/);
-  await screen.until(() => screen.document.body.textContent.includes("Imported branches (2)"), "both imported branches");
+  await screen.until(() => screen.document.body.textContent.includes("Draft branches (2)"), "both imported branches");
   await screen.click(/^Confirm and next$/);
   await screen.until(() => saves === 1, "one durable save");
   assert.equal(submitted.priority_repertoire, "b");
   assert.match(submitted.pgn, /d6/);
   assert.match(submitted.pgn, /\(2\.\.\. Nc6 3\. d4\)/);
+});
+
+test("Lichess import resumes the explored cursor, rejects diverging lead-ins, and preserves existing sibling branches", async t => {
+  const board = new Chess();
+  const fen = board.fen();
+  for (const move of ["e4", "c5", "Nf3"]) board.move(move);
+  const endpoint = board.fen();
+  const setup = { main: { fen: endpoint, moves: ["d7d6", "d2d4"] }, variations: [{ fen: endpoint, moves: ["e7e6", "d2d4"] }] };
+  const diverging = { main: { fen, moves: ["e2e4", "c7c5", "d2d4", "c5d4", "d1d4"] }, variations: [] };
+  const held = deferred();
+  let heldSignal;
+  let reads = 0;
+  let submitted;
+  let saves = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    scopedRequest: (url, body, signal) => {
+      if (url.pathname !== "/api/openings/pgn") return;
+      assert.equal(body.variations, true);
+      reads++;
+      if (reads === 1) return Response.json(diverging);
+      if (reads === 2) { heldSignal = signal; return held.response; }
+      return Response.json(setup);
+    },
+    preview: body => { submitted = body; return Response.json({ ...previewResult, new_replies: 3 }); },
+    save: () => { saves++; return Response.json(saveReceipt); },
+  });
+  const move = async san => {
+    let row = screen.document.querySelector(`[data-san="${san}"]`);
+    if (!row) {
+      const show = screen.button(/^Show all legal moves$/);
+      if (show) await act(async () => show.click());
+      row = await screen.until(() => screen.document.querySelector(`[data-san="${san}"]`), san);
+    }
+    await act(async () => row.click());
+  };
+  const previous = () => act(async () => screen.document.querySelector('button[aria-label="Previous move"]').click());
+  const paste = async text => {
+    const textarea = await screen.until(() => screen.document.querySelector("textarea"), "PGN paste field");
+    await act(async () => {
+      textarea.value = text;
+      textarea.dispatchEvent(new screen.document.defaultView.Event("input", { bubbles: true }));
+    });
+  };
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await move("Nf3");
+  await move("Nc6");
+  await previous();
+  // The cursor is now after 2.Nf3, but Nc6 remains a distinct explicit draft.
+  await act(async () => screen.document.querySelector(".lichess-analysis-link").click());
+  await screen.visibility(true);
+  await screen.visibility(false);
+  await paste("1. e4 c5 2. d4 cxd4 3. Qxd4 *");
+  await screen.click(/^Import PGN branches$/);
+  await screen.until(() => screen.document.body.textContent.includes("Every PGN branch must continue the original analysis position"), "divergent export rejected");
+  assert.equal(screen.button(/^Confirm and next$/).disabled, true);
+  assert.equal(saves, 0);
+
+  await paste(`[SetUp "1"]\n[FEN "${endpoint}"]\n\n2... d6 (2... e6 3. d4) 3. d4 *`);
+  await screen.click(/^Import PGN branches$/);
+  await screen.until(() => heldSignal, "pending PGN preview");
+  await previous();
+  assert.equal(heldSignal.aborted, true, "cursor edit aborts an obsolete import delivery");
+  await act(async () => held.resolve(setup));
+  assert.equal(screen.button(/^Confirm and next$/).disabled, true);
+  await screen.click(/^Import PGN branches$/);
+  await screen.until(() => screen.document.body.textContent.includes("Draft branches (3)"), "existing sibling and both imported continuations");
+  await screen.click(/^Confirm and next$/);
+  await screen.until(() => saves === 1, "one durable save of all branches");
+  assert.equal(submitted.priority_repertoire, "b");
+  assert.match(submitted.pgn, /1\. e4 1\.\.\. c5 2\. Nf3/);
+  assert.match(submitted.pgn, /Nc6/);
+  assert.match(submitted.pgn, /\(2\.\.\. d6 3\. d4\)/);
+  assert.match(submitted.pgn, /\(2\.\.\. e6 3\. d4\)/);
 });
