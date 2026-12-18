@@ -3,7 +3,7 @@ use crate::{
     ApiError, catalog, chess,
     db::interactive::opening_authoring,
     opening_variants::{
-        self, Basis, DatasetChanged, Line, PLY_LIMIT, Scope, UnownedScope, basis, insert_line,
+        self, Basis, DatasetChanged, Line, PLY_LIMIT, Scope, UnownedScope, basis, insert_line_bounded,
         prepare_lines, resolve,
     },
     optional_read::{self, Reader, Unavailable},
@@ -662,16 +662,19 @@ fn commit_save(
         catalog::Stale
     );
     let before = tx.total_changes();
+    // Reserve the command receipt and share one budget across every branch.
+    let remaining = || catalog::ONLINE_WRITE_LIMIT.saturating_sub(1 + (tx.total_changes() - before) as usize);
     match edit.mutation {
         Mutation::WriteBase(plans) => {
             for plan in plans {
-                opening_authoring::apply_opening(&tx, &plan, Some(&edit.base), true)?;
+                opening_authoring::apply_line(&tx, &plan, Some(&edit.base), Some(remaining()))?;
             }
         }
         Mutation::WriteVariant(lines) => {
-            for line in lines { insert_line(&tx, &edit.variant, &line)?; }
+            for line in lines { insert_line_bounded(&tx, &edit.variant, &line, remaining())?; }
         }
         Mutation::ArchiveVariant(lines) => {
+            ensure!(lines.len() + 3 <= remaining(), catalog::OverBudget);
             opening_variants::archive_lines(&tx, &edit.variant, &lines)?
         }
     }
@@ -794,6 +797,55 @@ mod tests {
         crate::coverage::backfill_views(db)
     }
 
+    #[test]
+    fn multi_branch_variant_write_rejects_before_exceeding_the_transaction_budget() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut db = Database::init(&root.path().join("variant-budget.sqlite"))?;
+        let route = chess::parse_gap_pgn("1. e4 e5 2. Nf3")?.main;
+        let base = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Fixture".into(), color: "white".into(), start_at: 0, route: route.clone(),
+        }, None)?;
+        let variant = "budget-fixture";
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES(?1,?2,'white','Fixture')", (variant, &base))?;
+        let override_route = chess::parse_gap_pgn("1. d4")?.main;
+        let position = chess::board_at(&override_route, 1)?;
+        let mut lines = Vec::new();
+        for opponent in position.legal_moves() {
+            let mut next = position.clone();
+            let opponent_uci = chess::uci(opponent);
+            next.play_unchecked(opponent);
+            let reply = chess::parse_move(&next, "g1f3")?;
+            next.play_unchecked(reply);
+            for continuation in next.legal_moves().into_iter().take(2) {
+                let mut final_board = next.clone();
+                let continuation_uci = chess::uci(continuation);
+                final_board.play_unchecked(continuation);
+                let final_reply = final_board.legal_moves().into_iter().next().context("Fixture reply")?;
+                lines.push(Line { route: chess::Route { fen: route.fen.clone(),
+                    moves: vec!["d2d4".into(), opponent_uci.clone(), "g1f3".into(), continuation_uci, chess::uci(final_reply)] },
+                    start_at: 0, replaces: true });
+            }
+        }
+        let (lines, _) = prepare_lines(&db, &base, "white", variant, lines, true, &|| false)?;
+        assert!(lines.len() * 5 > catalog::ONLINE_WRITE_LIMIT);
+        let dataset = crate::db::dataset(&db)?;
+        let initial_basis = basis(&db, &base, "white", variant)?;
+        let before = db.total_changes();
+        let result = commit_save(&mut db, Edit {
+            dataset, base: base.clone(), color: "white".into(), variant: variant.into(),
+            basis: initial_basis.clone(), mutation: Mutation::WriteVariant(lines),
+            command: "over-budget".into(), destination: "variant".into(), comparison: None,
+            variant_name: "Fixture".into(), shared_reentry: false, addressed_positions: BTreeSet::new(), priority: None,
+        }, "fixture-draft", Address::Gap { report: "fixture".into(), gap: 0 });
+        assert!(result.is_err_and(|error| error.is::<catalog::OverBudget>()));
+        assert!(db.total_changes() - before < catalog::ONLINE_WRITE_LIMIT as u64,
+            "rolled-back writes count against the physical transaction budget");
+        assert_eq!(basis(&db, &base, "white", variant)?, initial_basis);
+        assert_eq!(db.query_row("SELECT count(*) FROM opening_variant_line WHERE variant=?1", [variant], |row| row.get::<_, usize>(0))?, 0);
+        assert!(crate::opening_replacement::receipt(&db, "over-budget")?.is_none());
+        Ok(())
+    }
+
     #[tokio::test]
     async fn variant_removal_protects_the_saved_lead_in_at_preview_and_write_claim() -> Result<()> {
         let root = tempfile::tempdir()?;
@@ -818,7 +870,7 @@ mod tests {
             let (line, _) = opening_variants::prepare_line(&db, &base, "white", variant, Line {
                 start_at: 4, route: candidate.clone(), replaces: true,
             }, &|| false)?;
-            insert_line(&db, variant, &line)?;
+            opening_variants::insert_line(&db, variant, &line)?;
         }
         let preferred = |candidate: &chess::Route| -> Result<Value> {
             let target = chess::position_id(&chess::board_at(candidate, 4)?);

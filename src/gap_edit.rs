@@ -243,7 +243,10 @@ fn build_with_disclosure(
             }
             None => first_anchor(&route, &target)?,
         };
-        let Some(start_at) = anchor else { continue };
+        let Some(start_at) = anchor else {
+            if disclosure.is_none() && has_checkpoint(c, &command)? { continue; }
+            anyhow::bail!("Every imported branch must reach this gap and supply a reply.");
+        };
         if !included.insert((route.fen.clone(), route.moves.clone())) {
             continue;
         }
@@ -1392,6 +1395,28 @@ mod tests {
             assert!(!has_checkpoint(&db, &command)?);
             writer.close();
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_unanchored_gap_rejects_a_branch_that_misses_the_gap() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let db = Database::init(&directory.path().join("gap-branches.sqlite"))?;
+        let route = chess::parse_gap_pgn("1. e4 c5 2. Nf3")?.main;
+        let repertoire = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Fixture".into(), color: "white".into(), start_at: 0, route: route.clone(),
+        }, None)?;
+        let lead = chess::Route { fen: route.fen, moves: route.moves[..2].to_vec() };
+        let fen = chess::fen(&chess::board_at(&lead, 2)?);
+        let scan = json!({"repertoire":repertoire,"color":"white","route":lead,"through":2});
+        let forecast = json!({"model":"maia3-5m-1500-history-v1","gaps":[{"fen":fen,"moves":[],"probability":1.0}],"reach":{},"paths":[],"ended":0.0,"conflict":0.0,"unresolved":0.0});
+        db.execute("INSERT INTO coverage_report VALUES('scan',?1,?2,?3,?4)",
+            (&repertoire, coverage::revision(&db, &repertoire)?, scan.to_string(), forecast.to_string()))?;
+        coverage::backfill_views(&db)?;
+        let draft = Draft { report: "scan".into(), gap: 0, pgn: "1. e4 c5 (1... e5 2. Nf3) 2. Nf3".into(), anchor: None, priority_repertoire: None };
+        assert!(build(&db, draft.clone()).is_err_and(|error| error.to_string().contains("Every imported branch must reach this gap")));
+        let accepted = Draft { pgn: "1. e4 c5 2. Nf3".into(), ..draft };
+        assert_eq!(build(&db, accepted)?.plans.len(), 1);
         Ok(())
     }
 

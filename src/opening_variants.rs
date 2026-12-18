@@ -786,7 +786,12 @@ pub(crate) fn prepare_lines(
     Ok((incoming, shared_reentry))
 }
 
+#[cfg(test)]
 pub fn insert_line(db: &Connection, variant: &str, line: &Line) -> Result<()> {
+    insert_line_bounded(db, variant, line, catalog::ONLINE_WRITE_LIMIT)
+}
+
+pub(crate) fn insert_line_bounded(db: &Connection, variant: &str, line: &Line, budget: usize) -> Result<()> {
     let color: String = db.query_row("SELECT color FROM opening_variant WHERE id=?1", [variant], |row| row.get(0))?;
     let positions = local_reply_addresses(line, &color)?;
     let encoded = serde_json::to_string(&line.route)?;
@@ -796,6 +801,22 @@ pub fn insert_line(db: &Connection, variant: &str, line: &Line) -> Result<()> {
         &line.start_at.to_string(),
         &line.replaces.to_string(),
     ]);
+    let archived: Option<bool> = db.query_row(
+        "SELECT archived FROM opening_variant_line WHERE variant=?1 AND id=?2",
+        (variant, &id), |row| row.get(0),
+    ).optional()?;
+    if archived == Some(false) { return Ok(()); }
+    // Insertion/restoration, variant revision, coverage revision and Study branch basis.
+    let mut writes = 4;
+    if archived.is_none() {
+        writes += positions.len();
+    } else {
+        let mut exists = db.prepare_cached("SELECT 1 FROM opening_variant_position WHERE variant=?1 AND position=?2 AND line=?3")?;
+        for position in &positions {
+            if !exists.exists((variant, position, &id))? { writes += 1; }
+        }
+    }
+    ensure!(writes <= budget, catalog::OverBudget);
     if db.execute(
         "INSERT INTO opening_variant_line(variant,id,route,start_at,replaces) VALUES (?1,?2,?3,?4,?5)
          ON CONFLICT(variant,id) DO UPDATE SET archived=0 WHERE archived=1",
