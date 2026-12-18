@@ -439,76 +439,36 @@ test("a replacement retains exactly its original continuation across tabs", asyn
   }
 });
 
-test("game and opening draft ask Stockfish only for the explicitly chosen position", async t => {
-  const { PositionEngineReview } = await analysisModule("position_engine_review");
+test("Stockfish continuation waits for explicit preview, then delivers only the chosen line", async t => {
+  const { StockfishContinuation } = await analysisModule("stockfish_continuation");
   const { document, window } = parseHTML("<html><body><main></main></body></html>");
   Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
   const root = createRoot(document.querySelector("main"));
-  const opening = new Chess();
-  for (const move of ["e4", "e5", "Nf3", "Nc6", "Bc4", "Nf6", "Ng5", "Nd4"]) opening.move(move);
-  const later = new Chess(opening.fen());
-  later.move("Nxf7");
-  const calls = [];
-  let mode = "busy";
+  const board = new Chess();
+  const requests = [];
+  const used = [];
   t.mock.method(globalThis, "fetch", async (path, request) => {
     assert.equal(path, "/api/openings/engine-moves");
     const body = JSON.parse(request.body);
-    assert.equal(body.scored, true);
-    calls.push({ body, signal: request.signal });
-    if (mode === "busy") return Response.json({ status: "busy" });
-    if (mode === "pending") return new Promise((_resolve, reject) => {
-      request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
-    });
-    const board = new Chess(body.fen);
-    const roots = board.moves({ verbose: true }).map(move => move.lan);
-    const ranked = ["g5f7", ...roots.filter(move => move !== "g5f7")];
-    return Response.json({ status: "evaluated", depth: 8, lines: ranked.map((first_move, index) => ({
-      first_move, score: { kind: "centipawns", white: index === 0 ? 411 : 4 },
-    })) });
+    requests.push(body);
+    return Response.json({ status: "ranked", first_moves: [new Chess(body.fen).moves({ verbose: true })[0].lan] });
   });
-  const used = [];
-  const mount = props => act(async () => root.render(createElement(PositionEngineReview, props)));
   const click = label => act(async () => {
-    const button = [...document.querySelectorAll("button")].find(node => (node.textContent.trim() === label || node.dataset.san === label));
-    assert.ok(button, label);
-    button.click();
+    const button = [...document.querySelectorAll("button")].find(node => node.textContent.trim() === label);
+    assert.ok(button, label); button.click();
   });
-  const text = () => document.body.textContent;
   try {
-    await mount({ key: "game-opening", board: opening, played: "c2c3" });
-    assert.equal(calls.length, 0);
-    await click("Analyze 5.c3 with Stockfish");
-    assert.match(text(), /Stockfish is busy/);
-    assert.equal(calls[0].body.fen, opening.fen());
-
-    mode = "ready";
-    await click("Analyze 5.c3 with Stockfish");
-    const results = document.querySelector('table[aria-label="Stockfish move results"]');
-    assert.deepEqual([...results.querySelectorAll("tbody tr")].map(row =>
-      [...row.querySelectorAll("th, td")].map(cell => cell.textContent)),
-    [["Nxf7", "+4.11", "Best move"], ["Ne6", "+0.04", ""], ["Nxh7", "+0.04", ""], ["c3", "+0.04", "Played"]]);
-
-    await mount({ key: "draft-opening", board: opening, onUse: move => used.push(move) });
-    assert.equal(calls.length, 2);
+    await act(async () => root.render(createElement(StockfishContinuation, { board, onUseLine: moves => used.push(moves) })));
+    assert.equal(requests.length, 0);
+    await click("Build a line with Stockfish");
+    assert.equal(requests.length, 0);
+    await click("Preview Stockfish continuation");
+    assert.equal(requests[0].fen, board.fen());
     assert.equal(used.length, 0);
-    await click("Suggest moves with Stockfish");
-    await click("Play Nxf7");
-    assert.deepEqual(used, ["g5f7"]);
-
-    mode = "pending";
-    await mount({ key: "new-game-position", board: later, played: "d8e7" });
-    await click("Analyze 5...Qe7 with Stockfish");
-    assert.equal(calls[3].body.fen, later.fen());
-    await mount({ key: "returned-position", board: opening, played: "c2c3" });
-    assert.equal(calls[3].signal.aborted, true);
-    assert.equal(calls.length, 4);
-    assert.doesNotMatch(text(), /Best move|Checking Stockfish/);
-  } finally {
-    await act(async () => root.unmount());
-    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
-    delete globalThis.document;
-    delete globalThis.window;
-  }
+    await click("Use this continuation");
+    assert.equal(used.length, 1);
+    assert.equal(used[0].length, requests.length);
+  } finally { await act(async () => root.unmount()); }
 });
 
 test("mounted move analysis publishes incremental depth, sorts by practice turn, and bounds streamed frames", async t => {

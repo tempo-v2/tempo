@@ -286,6 +286,7 @@ case "${1:-develop}" in
     check_boundary repertoire_consistency::tests::save_and_replay_survive_busy_optional_projections
     check_boundary preview_tests::similar_moves_checks_dataset_before_reading_the_repertoire
     check_boundary db::interactive::opening_authoring::tests::browser_save_receipt_does_not_restore_a_retired_line
+    check_boundary db::interactive::opening_authoring::tests::browser_save_commits_all_branches_to_one_repertoire_or_rolls_back
     check_boundary preview_tests::browser_opening_save_rejects_invalid_input_and_recovers_accepted_receipts
     check_boundary opening_variants::tests::linked_variant_keeps_shared_replies_and_cuts_only_the_replaced_branch
     check_boundary opening_variants::tests::reaches_shared_coverage_by_transposition

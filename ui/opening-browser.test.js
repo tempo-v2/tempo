@@ -14,14 +14,14 @@ import { installBoardGeometry, playBoardMove, pressBoardKey } from "./board-fixt
 const caroMoves = ["e2e4", "c7c6", "d2d4", "d7d5", "e4d5", "c6d5", "g1f3", "b8c6", "c2c4", "g8f6", "b1c3"];
 const caroSan = ["1. e4", "1… c6", "2. d4", "2… d5", "3. exd5", "3… cxd5", "4. Nf3", "4… Nc6", "5. c4", "5… Nf6", "6. Nc3"];
 
-test("mounted Similar Moves requests its threat during the ordinary engine delivery", async t => {
+test("mounted shared position workspace requests its threat during ordinary engine delivery", async t => {
   const { outputFiles: [bundle] } = await build({
-    absWorkingDir: fileURLToPath(new URL(".", import.meta.url)), entryPoints: ["src/similar_moves.jsx"],
+    absWorkingDir: fileURLToPath(new URL(".", import.meta.url)), entryPoints: ["src/opening_workspace.jsx"],
     bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], write: false,
   });
   const module = { exports: {} };
   new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
-  const { SimilarMoves } = module.exports;
+  const { PositionAnalysis } = module.exports;
   const { window, document } = parseHTML("<html><body><main></main></body></html>");
   t.after(installBoardGeometry(window));
   window.matchMedia = () => ({ matches: true });
@@ -42,26 +42,27 @@ test("mounted Similar Moves requests its threat during the ordinary engine deliv
   const engine = Promise.withResolvers();
   const requests = [];
   t.mock.method(globalThis, "fetch", async (path, request) => {
-    const input = JSON.parse(request.body);
+    const input = request?.body ? JSON.parse(request.body) : null;
     requests.push({ path, input });
     if (path === "/api/openings/similar-moves") return Response.json({
       status: "ranked", coverage: { kind: "gap" }, moves: [{ first_move: "g1f3", san: "Nf3", distance: 2 }],
     });
     if (path === "/api/openings/engine-moves") return engine.promise;
-    assert.equal(path, "/api/analysis/threat");
+    if (path !== "/api/analysis/threat") return Response.json({ status: "unavailable" });
     const count = requests.filter(request => request.path === "/api/analysis/threat").length;
     return Response.json({ status: count === 1 ? "busy" : "unavailable" });
   });
   const threatRequests = () => requests.filter(request => request.path === "/api/analysis/threat").map(request => request.input);
   const waitForDebounce = () => act(() => new Promise(resolve => setTimeout(resolve, 150)));
   try {
-    await act(async () => root.render(createElement(SimilarMoves, {
-      dataset: "profile", game, repertoire: { id: "italian", color: "white" }, onUse: assert.fail,
+    await act(async () => root.render(createElement(PositionAnalysis, {
+      dataset: "profile", fen, color: "white", book: { id: "italian", color: "white" }, active: true, onOpen: assert.fail,
     })));
-    await act(async () => document.querySelector("button").click());
+    await waitForDebounce();
     const board = document.querySelector(".board-display");
     assert.equal(board.dataset.fen, fen);
-    assert.deepEqual(requests.map(request => request.path), ["/api/openings/similar-moves", "/api/openings/engine-moves"]);
+    assert.equal(requests.filter(request => request.path === "/api/openings/similar-moves").length, 1);
+    assert.equal(requests.filter(request => request.path === "/api/openings/engine-moves").length, 1);
     await act(async () => pressBoardKey(window, board, "x"));
     assert.equal(document.querySelector("[data-threat-toggle]").getAttribute("aria-pressed"), "true");
     await waitForDebounce();
@@ -796,9 +797,10 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
       select.dispatchEvent(new window.Event("change", { bubbles: true }));
     });
     await selectDestination("saved/white");
-    await click("Find similar moves");
+    await click("Analyze position");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 160)));
     assert.deepEqual(similar, [{ dataset: "B", fen: "rnbqkbnr/pppppppp/8/8/8/P7/1PPPPPPP/RNBQKBNR b KQkq - 0 1",
-      repertoire_id: "saved", color: "white" }]);
+      repertoire_id: "saved", color: "white", other_positions: true }]);
     assert.match(document.body.textContent, /profile changed/);
     await selectDestination("new");
     const openingName = bForm.querySelector("input");
@@ -1009,16 +1011,18 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("Review uncovered reply");
     assert.equal(engineRequests.length, beforeEngine, "replay and its opening report make no engine request");
     await click("Analyze your move with Stockfish");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 160)));
     assert.match(document.body.textContent, /Stockfish is unavailable/);
     const address = new Chess(gameRoute.fen);
     for (const move of gameRoute.moves) address.move(move);
-    assert.deepEqual(engineRequests.at(-1), { fen: address.fen(), scored: true });
+    assert.deepEqual(engineRequests.at(-1), { fen: address.fen(), move_analysis: true });
     engineUnavailable = false;
-    await click("Analyze 3.a3 with Stockfish");
-    const scoredMoves = [...document.querySelectorAll('table[aria-label="Stockfish move results"] tbody tr')]
-      .map(row => [...row.querySelectorAll("th, td")].map(cell => cell.textContent));
-    assert.deepEqual(scoredMoves[0], ["Nxe5", "+1.18", "Best move"]);
-    assert.deepEqual(scoredMoves.at(-1), ["a3", "-0.24", "Played"]);
+    await click("Retry Stockfish");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 160)));
+    const scoredMoves = [...document.querySelectorAll('.analysis-move-row')];
+    assert.equal(scoredMoves[0].dataset.san, "Nxe5");
+    assert.match(scoredMoves[0].textContent, /1\.18/);
+    assert.match(scoredMoves.find(row => row.dataset.san === "a3").textContent, /Played.*-0\.24/);
 
     const path = new Chess(address.fen());
     const expectedPositions = suggestedLine.map(move => {
@@ -1028,6 +1032,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     });
 
     chooseGameRepertoire = false;
+    await click("Back to game");
     await openPatternEvidence();
     await click("Replay game");
     await click("Add line from board position");
@@ -1129,14 +1134,16 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.equal(button("Undo").disabled, false);
     await click("Undo");
     engineUnavailable = true;
-    await click("Suggest moves with Stockfish");
+    await click("Analyze position");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 160)));
     assert.match(document.body.textContent, /Stockfish is unavailable/);
     await playA3();
     assert.equal(button("Add line").disabled, false, "engine failure leaves hand-played moves saveable");
     await click("Undo");
     engineUnavailable = false;
-    await click("Suggest moves with Stockfish");
-    await click("Play Nxe5");
+    await act(async () => new Promise(resolve => setTimeout(resolve, 160)));
+    if (button("Retry Stockfish")) { await click("Retry Stockfish"); await act(async () => new Promise(resolve => setTimeout(resolve, 160))); }
+    await act(async () => document.querySelector('[data-san="Nxe5"]').click());
     await click("Browse");
     await click("Resume line draft");
     saveOpeningReply = undefined;

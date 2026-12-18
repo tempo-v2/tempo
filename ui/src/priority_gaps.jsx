@@ -1,23 +1,14 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, readViewWithRetry, visibleRead } from "./api.js";
 import { Gaps } from "./gaps.jsx";
 import { acknowledgementKey, claimCommand, journalChanged, settleCommand, storageFor, stored } from "./gap_journal.js";
-import { play, position } from "./board.jsx";
-import { LichessAnalysis } from "./lichess_analysis.jsx";
-import { WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis } from "./opening_workspace.jsx";
-import { recommendGapMove } from "./gap_recommendation.js";
-import { exclusionEndpoint, OutsideMove, OutsideMoves } from "./coverage_exclusions.jsx";
+import { position } from "./board.jsx";
+import { GapAnalysisWorkspace } from "./gap_analysis.jsx";
+import { exclusionEndpoint, OutsideMoves } from "./coverage_exclusions.jsx";
 
 const endpoint = "coverage/priority";
 const pageSize = 30;
 const pct = value => value == null ? "Unavailable" : (value * 100).toLocaleString(undefined, { maximumFractionDigits: 1 }) + "%";
-const reasons = {
-  similar: "Closest saved position within 30 centipawns of Stockfish’s best.",
-  masters: "Most played move in Masters games.",
-  stockfish: "Stockfish’s best is in the top three by rated Lichess win percentage.",
-  loading: "Checking for a suggested reply…",
-  none: "No reply meets the recommendation rules. Choose a move to continue.",
-};
 
 export function OpeningGaps({ start, onSettings, onDurableDenial }) {
   const [navigation, setNavigation] = useState({ mode: null, visit: 0 });
@@ -52,7 +43,7 @@ export function OpeningGaps({ start, onSettings, onDurableDenial }) {
       <button type="button" aria-pressed={!scoped && !scanMark && !outsideStart} onClick={() => selectMode("priority")}>Priority gaps</button>
       <button type="button" aria-pressed={scoped || Boolean(scanMark)} onClick={() => selectMode("scoped")}>Scan a repertoire</button>
     </nav>
-    {scoped && <Gaps key={visit} start={scanStart} suspended={!showScan}
+    {scoped && <Gaps key={visit} start={scanStart} suspended={!showScan} onSettings={onSettings}
       onDurableDenial={onDurableDenial} onOutside={setScanMark} />}
     {!showScan && (dataset
       ? <PriorityGaps key={JSON.stringify([dataset, visit, Boolean(scanMark)])} dataset={dataset} onSettings={onSettings}
@@ -85,6 +76,11 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
   const markStorage = storage + ".marks";
   const [pendingMark, setPendingMark] = useState(() => stored(markStorage + ".save"));
   const activeBoard = useRef(null);
+  const resume = useRef(null);
+  const external = useRef(false);
+  const draftCache = useRef(new Map());
+  const currentOwner = useRef(owner);
+  currentOwner.current = owner;
   const boardRead = useRef(null);
   const markAdvance = useRef(null);
   const latest = useRef(null);
@@ -166,6 +162,8 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
   useEffect(() => {
     function hide() {
       if (!document.hidden) return;
+      if (external.current && activeBoard.current) resume.current = { board: activeBoard.current, owner: currentOwner.current };
+      external.current = false;
       invalidate();
       setError("");
       setMarkError("");
@@ -187,6 +185,23 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
     }
     latest.current = next;
     setView(next);
+    const retained = resume.current;
+    if (retained && next.gaps && !document.hidden) {
+      resume.current = null;
+      const { board, owner } = retained;
+      if (board.snapshot.generation === next.generation && board.snapshot.disclosure_basis === next.disclosure_basis) {
+        const restore = page => {
+          if (!page || document.hidden || activeBoard.current ||
+              latest.current?.generation !== board.snapshot.generation ||
+              latest.current?.disclosure_basis !== board.snapshot.disclosure_basis || !visibleRow(page, board.index)) return;
+          open(page, board.index);
+          const restored = activeBoard.current;
+          if (restored?.index === board.index && restored.owners.some(target => target.id === owner)) setOwner(owner);
+        };
+        if (board.index < next.gaps.length) restore(next);
+        else void more(next, Math.floor(board.index / pageSize) * pageSize).then(restore);
+      }
+    }
     return next;
   }
 
@@ -393,26 +408,27 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
     }
   }
 
-  function confirm(route, move) {
+  function confirm(pgn) {
     const current = active;
     if (!current || !owner || pending || settledRow(current.snapshot.generation, current.index)) return;
     void saveAction(async () => {
-      const board = position(route);
-      play(board, move);
       const report = current.snapshot.generation;
       const gap = current.index;
       const target = current.owners.find(item => item.id === owner);
       const variant = target?.variant;
-      const draft = variant ? { address: { kind: "priority", report, gap, variant: owner }, pgn: board.pgn() }
-        : { report, gap, pgn: board.pgn(), priority_repertoire: owner };
+      const draft = variant ? { address: { kind: "priority", report, gap, variant: owner }, pgn }
+        : { report, gap, pgn, priority_repertoire: owner };
       const request = new AbortController();
       preview.current = request;
       try {
         const result = await disposableAttempt(variant ? "coverage/variants/preview" : "coverage/preview",
           variant ? { ...draft, dataset } : draft, request.signal, AUTHORING_ATTEMPT_MS);
         if (request.signal.aborted) return null;
-        if (!result?.command || (!variant && (result.batched || result.new_replies !== 1 || result.conflicts?.length))) {
-          throw new Error("This position changed. Choose another gap or refresh the list.");
+        if (!result?.command || (!variant && (result.batched || !result.new_replies))) {
+          throw new Error("This continuation cannot be saved within the current gap. Check the line and try again.");
+        }
+        if (!variant && result.conflicts?.length) {
+          throw new Error(result.conflicts.map(conflict => `Move ${conflict.number}: saved ${conflict.saved?.reply ?? "unresolved"}; proposed ${conflict.proposed.map(reply => reply.reply).join(", ")}. Resolve the reply on the board or in the pasted PGN.`).join(" "));
         }
         return { dataset, draft, command: result.command };
       } finally {
@@ -532,7 +548,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
         dataset={dataset} active={active} boardCheck={boardCheck} boardRead={boardRead}
         owner={owner} target={selectedTarget} targets={markTargets}
         onSettings={onSettings} onConfirm={confirm} onMark={mark} markRefresh={outsideRefresh}
-        onWithheld={invalidate} onBoardEdit={cancelMarkAdvance} saveDisabled={saveDisabled} markDisabled={markDisabled} />
+        onExternal={() => { external.current = true; }} draftCache={draftCache.current} onWithheld={invalidate} onBoardEdit={cancelMarkAdvance} saveDisabled={saveDisabled} markDisabled={markDisabled} />
     </div> : <>
       <p>Gaps across all repertoires, highest priority first. A saved reply in any repertoire for the same side covers that position.</p>
       <button type="button" onClick={() => {
@@ -579,7 +595,7 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
 }
 
 function AddressedBoard({ dataset, active, boardCheck, boardRead, owner, target, targets, onSettings, onConfirm, onMark, markRefresh,
-  onWithheld, onBoardEdit, saveDisabled, markDisabled }) {
+  onWithheld, onBoardEdit, saveDisabled, markDisabled, draftCache, onExternal }) {
   const [result, setResult] = useState(null);
   const book = target?.base ?? targets[0]?.base;
   useEffect(() => visibleRead(async signal => {
@@ -600,62 +616,13 @@ function AddressedBoard({ dataset, active, boardCheck, boardRead, owner, target,
   }, undefined, { refreshOnReturn: true }), [dataset, active, boardCheck]);
   if (result?.error) return <p role="alert">{result.error}</p>;
   if (result?.status !== "ready") return <p role="status">Opening the gap…</p>;
-  return <PriorityAnalysis route={result.route} color={result.color} dataset={dataset}
+  return <PriorityAnalysis key={JSON.stringify([dataset, active.snapshot.generation, active.snapshot.disclosure_basis, active.index])} route={result.route} color={result.color} dataset={dataset}
     book={book} owner={owner} saveDisabled={saveDisabled} markDisabled={markDisabled}
+    draftCache={draftCache} draftKey={JSON.stringify([dataset, active.snapshot.generation, active.snapshot.disclosure_basis, active.index])} onExternal={onExternal}
     onSettings={onSettings} onConfirm={onConfirm} onMark={onMark} markRefresh={markRefresh}
     onWithheld={onWithheld} onBoardEdit={onBoardEdit} />;
 }
 
-function PriorityAnalysis({ route, color, dataset, book, owner, saveDisabled, markDisabled,
-  onSettings, onConfirm, onMark, markRefresh, onWithheld, onBoardEdit }) {
-  const [ply, seek] = useState(route.moves.length);
-  const [choice, choose] = useState(null);
-  const chosen = choice?.ply === ply ? choice.move : null;
-  const select = move => { onBoardEdit(); choose({ ply, move }); };
-
-  const history = useMemo(() => position(route).history({ verbose: true }), [route]);
-  const game = useMemo(() => position(route, ply), [route, ply]);
-  const analysis = useWorkspaceAnalysis({ game, route: { fen: route.fen, moves: route.moves.slice(0, ply) },
-    book: book ? { id: book, color } : null, dataset, allRepertoires: true, allRatedMoves: true });
-  const withheld = analysis.data.sources.similar.value.kind === "withheld";
-  useEffect(() => { if (withheld) onWithheld(); }, [withheld]);
-  const atGap = ply === route.moves.length;
-  const recommendation = recommendGapMove(analysis.data, color);
-  const selected = atGap ? chosen ?? recommendation.move : null;
-  const arrival = atGap && !chosen ? history[ply - 1] : null;
-  const markPly = arrival ? ply - 1 : ply;
-  const forMark = arrival?.lan ?? chosen ?? (atGap ? selected : history[ply]?.lan);
-  const markLabel = arrival ? moveLabel(arrival) : analysis.data.legal.get(forMark)?.san;
-  const san = analysis.data.legal.get(selected)?.san ?? selected;
-  function viewPly(nextPly) { onBoardEdit(); seek(nextPly); }
-  if (withheld) return null;
-  return <div className="priority-analysis-workspace">
-    <WorkspaceBoard identity={game.fen()} game={game} orientation={color} history={history} maxBoardSize={1200}
-      threatScope={JSON.stringify([dataset, book, route.fen, route.moves])}
-      ply={ply} seek={viewPly} onMove={select} analysis={analysis}>
-      <LichessAnalysis route={route} color={color} opening />
-    </WorkspaceBoard>
-    <div className="priority-gap-panel">
-      <div className="priority-gap-actions">
-        <div className="priority-gap-reply" role="status">
-          {atGap ? <>
-            {selected && <strong>{chosen ? "Selected reply: " : "Suggested reply: "}{san}</strong>}
-            {!chosen && <span>{reasons[recommendation.kind]}</span>}
-          </> : <span>Choose a reply at the gap position.</span>}
-        </div>
-        <div className="priority-gap-buttons">
-          {!atGap && <button type="button" className="primary" onClick={() => viewPly(route.moves.length)}>Return to gap</button>}
-          <button type="button" className={atGap ? "primary" : undefined} disabled={!owner || !selected || saveDisabled} onClick={() => onConfirm(route, selected)}>
-            {selected ? "Confirm " + san + " and next" : "Confirm and next"}
-          </button>
-          <OutsideMove key={JSON.stringify([markPly, forMark, owner])}
-            dataset={dataset} label={markLabel} disabled={markDisabled} refresh={markRefresh} onMark={onMark}
-            start={{ route: { fen: route.fen, moves: route.moves.slice(0, markPly) }, color, movement: forMark, target: owner || null }} />
-        </div>
-      </div>
-      <WorkspaceTools game={game} analysis={analysis} practiceColor={color}
-        dataset={dataset} book={book ? { id: book, color } : null} onMove={select}
-        onSettings={onSettings} comparison={false} selectedMove={selected} gapMode />
-    </div>
-  </div>;
+function PriorityAnalysis(props) {
+  return <GapAnalysisWorkspace {...props} allRepertoires />;
 }

@@ -214,7 +214,6 @@ pub fn backfill_views(db: &Connection) -> Result<()> {
 // Application supplies the withheld position facts from the same read snapshot.
 pub(crate) type WithheldPositions = fn(&Connection) -> Result<Vec<String>>;
 
-pub mod review;
 pub(crate) mod priority;
 pub(crate) mod exclusion;
 mod combined;

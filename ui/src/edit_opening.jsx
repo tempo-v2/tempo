@@ -6,7 +6,7 @@ import { api, commandAttempt, readView, readViewWithRetry, visibleRead } from ".
 import { play, position } from "./board.jsx";
 import { useDesktopBoard } from "./exercise_layout.jsx";
 import { moveCue } from "./sounds.js";
-import { WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis } from "./opening_workspace.jsx";
+import { AnalysisWorkspace, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis, WorkspacePgnImport } from "./opening_workspace.jsx";
 import { readOpeningJournal, retryOpeningCleanup, settleOpeningJournal, useOpeningJournal } from "./opening_journal.js";
 
 function moveLabels(game) {
@@ -466,11 +466,12 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   }
   return <section className="opening-line-editor" aria-label={authorized ? "Edit repertoire line" : undefined}>
     {authorized && <><h1>Edit line</h1>{!desktop && <h2>{line.name}</h2>}</>}
-    <div className="split opening-editor-split">{authorized && <div inert={comparingEdit || undefined}>
+    <div className="split analysis-workspace opening-editor-split">{authorized && <div inert={comparingEdit || undefined}>
       <WorkspaceBoard game={board} focusTimeline orientation={line.color} identity={line.id} analysis={analysis}
         threatActive={!comparingEdit}
         history={history} ply={ply} seek={setCursor}
         onRejectedMove={() => sounds.play("illegal")} onMove={comparingEdit || ply >= 1024 ? undefined : explore} />
+      {toolsOpen && <WorkspacePgnImport route={route} color={line.color} onChoose={branch => { setExploration({ base: ply, moves: branch }); setCursor(branch.length); }} />}
     </div>}<div tabIndex={authorized && desktop ? 0 : undefined} role={authorized ? "region" : undefined}
       aria-label={authorized ? "Line details" : undefined}>
       {authorized && (exploration || replacement) && <div className="controls opening-stage-actions" inert={comparingEdit || undefined}>
@@ -605,8 +606,9 @@ export function StudyOpeningEditor({ target, onPendingSave, ...props }) {
 }
 
 
-export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdited, authored = false }) {
+export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdited, authored = false, onAuthor }) {
   const [moves, setMoves] = useState(line.route.moves);
+  const [variations, setVariations] = useState([]);
   const [ply, setPly] = useState(startPly);
   const [editing, setEditing] = useState(false);
   const [stale, setStale] = useState(false);
@@ -632,22 +634,25 @@ export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdite
       <button type="button" onClick={onBack}>{backLabel}</button>
       <button type="button" disabled={moves === line.route.moves} onClick={() => {
         setMoves(line.route.moves);
+        setVariations([]);
         setPly(startPly);
       }}>Back to original line</button>
     </div>
-    <div className="split">
-      <div inert={editing || undefined}>
+    <AnalysisWorkspace board={<div inert={editing || undefined}>
         <WorkspaceBoard game={game} focusTimeline orientation={line.color} identity={line.id} history={history} ply={ply} seek={setPly}
           threatActive={!editing}
           onMove={ply < 1024 ? explore : undefined} onRejectedMove={() => sounds.play("illegal")} analysis={analysis} />
-      </div>
-      <WorkspaceTools game={game} analysis={analysis} book={book} practiceColor={line.color} dataset={line.dataset}
+        <WorkspacePgnImport route={route} color={line.color}
+          onImport={(branch, others) => { setMoves(branch); setVariations(others); setPly(branch.length); }}
+          onChoose={(branch, others) => { setMoves(branch); setVariations(others); setPly(branch.length); }} />
+        {onAuthor && moves.length > startPly && <button type="button" onClick={() => onAuthor({ fen: line.route.fen, moves, variations })}>Add analysis line to repertoire</button>}
+      </div>} tools={<WorkspaceTools game={game} analysis={analysis} book={book} practiceColor={line.color} dataset={line.dataset}
         next={next} onMove={explore}
+        playedMove={!authored && route.moves.every((move, index) => move === line.route.moves[index]) ? line.route.moves[ply] : undefined}
         onEditing={setEditing} onEdited={updated => {
           if (authored && updated.repertoire?.id === line.repertoire_id) setStale(true);
           onEdited?.(updated);
         }}
-        renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds })} />
-    </div>
+        renderEditor={(target, handlers) => renderComparisonEditor(target, { ...handlers, sounds })} />} />
   </section>;
 }

@@ -3,8 +3,8 @@ import {
   AnalyzeLine, EditOpening, checkLineEditRecovery, deliverLineEdit, retryLineEditCleanup, terminalLineEditRejection,
   useLineEditStatus, usePendingLineEdit,
 } from "./edit_opening.jsx";
-import { PositionEngineReview } from "./position_engine_review.jsx";
-import { SimilarMoves } from "./similar_moves.jsx";
+import { StockfishContinuation } from "./stockfish_continuation.jsx";
+import { useWorkspaceAnalysis, WorkspaceBoard, WorkspaceTools, WorkspacePgnImport } from "./opening_workspace.jsx";
 import { TempoDataTable } from "./tempo_data_table.jsx";
 import { Study } from "./study.jsx";
 import { TacticPacks } from "./tactic_packs.jsx";
@@ -13,7 +13,7 @@ import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo
 import { Chess } from "chess.js";
 import { AUTHORING_ATTEMPT_MS, commandAttempt, disposableAttempt, fileText, readView, readViewWithRetry, visibleRead } from "./api.js";
 import { useNotifications } from "./notifications.jsx";
-import { AnalysisBoard, Replay, play, position } from "./board.jsx";
+import { Replay, play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { isContinuationDraft, retainContinuation, settleLineSave, settleReplacement, startLineSave } from "./opening_continuation.js";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
@@ -249,6 +249,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const [nameRefresh, setNameRefresh] = useState(null);
   const [draft, setDraft] = useState(() => fromGame ? {
     fen: fromGame.fen, moves: fromGame.moves, start_at: fromGame.start_at,
+    ...(fromGame.variations?.length ? { variations: fromGame.variations } : {}),
   } : initial);
   const [draftBranch, setDraftBranch] = useState(null);
   const [continuation, setContinuation] = useState(() => isContinuationDraft(fromGame) ? {
@@ -365,22 +366,25 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     const origin = draftPresentation.current;
     return () => mounted.current && draftPresentation.current === origin;
   }
-  const game = drafting ? position(draft) : null;
-  const legal = game?.moves({ verbose: true }).map(({ from, to, promotion }) => from + to + (promotion ?? ""));
+  const [draftCursor, setDraftCursor] = useState(null);
+  const draftPly = Math.min(draftCursor ?? draft.moves.length, draft.moves.length);
+  const shownDraft = { fen: draft.fen, moves: draft.moves.slice(0, draftPly) };
+  const game = drafting ? position(shownDraft) : null;
+  const draftHistory = drafting ? position(draft).history({ verbose: true }) : [];
+  const inactiveBoard = useMemo(() => new Chess(), []);
+  const [showDraftAnalysis, setShowDraftAnalysis] = useState(false);
+  const draftAnalysis = useWorkspaceAnalysis({ game: game ?? inactiveBoard, route: shownDraft,
+    book: saveDestination, dataset, active: drafting && showDraftAnalysis && canUseDraftProfile && !busy && !holdDraft });
 
   function appendMove(move) {
-    if (continuation && (busy || holdDraft)) return;
-    const board = position(draft);
+    if (busy || holdDraft || draftPly < draft.start_at) return;
+    const board = position(shownDraft);
     const played = play(board, move);
     sounds.play(moveCue(played, board));
-    editDraft({ ...draft, moves: [...draft.moves, move] });
-  }
-
-  function appendContinuation(moves) {
-    if (busy || holdDraft) return;
-    const board = position(draft);
-    for (const move of moves) play(board, move);
-    resetDraft({ ...draft, moves: [...draft.moves, ...moves] });
+    if (draft.moves[draftPly] === move) { setDraftCursor(draftPly + 1); return; }
+    const variations = draftPly < draft.moves.length ? [...(draft.variations ?? []), draft.moves] : draft.variations;
+    setDraftCursor(null);
+    editDraft({ ...draft, moves: [...shownDraft.moves, move], ...(variations?.length ? { variations } : {}) });
   }
 
   function cancelSource() {
@@ -441,6 +445,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   }
 
   function editDraft(next) {
+    setDraftCursor(null);
     cancelSource();
     setReplyConflict(null);
     setReplacementPreview(null);
@@ -601,6 +606,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     setOfflineDraft(null);
     const request = saveRequest ?? {
       name: displayedName, color: saveDestination?.color ?? color, route: { fen: draft.fen, moves: draft.moves }, start_at: draft.start_at,
+      ...(draft.variations?.length ? { variations: draft.variations.map(moves => ({ fen: draft.fen, moves })) } : {}),
       ...(draftDataset || saveDestination ? { dataset: draftDataset ?? dataset } : {}),
       ...(continuationDataset ? { request: crypto.randomUUID() } : {}),
       destination: destination === "new" ? { kind: "new" } : { kind: "existing", repertoire_id: saveDestination.id },
@@ -1170,11 +1176,10 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
               </>}
             </div>
           </Replay>
-        </> : drafting && <AnalysisBoard game={game} legal={legal} orientation={color} identity="opening-editor"
-          threatScope={continuationId ?? "draft"}
-          onRejectedMove={() => sounds.play("illegal")}
-          locked={Boolean(continuation && (busy || holdDraft))}
-          onMove={appendMove} />}
+        </> : drafting && <WorkspaceBoard game={game} orientation={color} identity="opening-editor"
+          threatScope={continuationId ?? "draft"} analysis={draftAnalysis} history={draftHistory}
+          ply={draftPly} seek={setDraftCursor} onRejectedMove={() => sounds.play("illegal")}
+          onMove={busy || holdDraft || draftPly < draft.start_at ? undefined : appendMove} />}
       </div>
       <div className="openings-details" ref={details} tabIndex={desktop && hasBoard ? 0 : undefined}
         role="region" aria-label="Opening details">
@@ -1188,8 +1193,17 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
         <div className="openings-controls" hidden={!hasBoard}>
           <div ref={setControlsTarget} />
           {drafting && draftControls}
-          {(showGameDraft || drafting && replacementSaved) && Boolean(dataset) && canUseDraftProfile && !busy && !holdDraft && <PositionEngineReview key={JSON.stringify([dataset, draft.fen, draft.moves])}
-            board={game} onUse={appendMove} onUseLine={appendContinuation} />}
+          {(showGameDraft || drafting && replacementSaved) && Boolean(dataset) && canUseDraftProfile && !busy && !holdDraft && !showDraftAnalysis &&
+            <StockfishContinuation key={game.fen()} board={game} onUseLine={moves => editDraft({ ...draft, moves: [...shownDraft.moves, ...moves] })} />}
+          {drafting && canUseDraftProfile && !busy && !holdDraft && <>
+            <button type="button" aria-expanded={showDraftAnalysis} onClick={() => setShowDraftAnalysis(value => !value)}>{showDraftAnalysis ? "Hide analysis" : "Analyze position"}</button>
+            {showDraftAnalysis && <><WorkspaceTools game={game} analysis={draftAnalysis} book={saveDestination}
+              dataset={dataset} practiceColor={color} onMove={appendMove} comparison={false} />
+              <WorkspacePgnImport route={shownDraft} color={color}
+                onImport={(moves, variations) => editDraft({ ...draft, moves, variations })}
+                onChoose={(moves, variations) => editDraft({ ...draft, moves, variations })} />
+              {draft.variations?.length > 0 && <p>{draft.variations.length + 1} branches will be saved to the repertoire.</p>}</>}
+          </>}
           {drafting && <form onSubmit={save}>
             <label>Repertoire<select required disabled={busy || holdDraft || !canUseDraftProfile}
               value={saveDestination ? choiceKey(saveDestination) : destination ?? ""} onChange={(e) => {
@@ -1211,10 +1225,6 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
               onClick={() => loadRepertoires(repertoireFailure?.append ?? true)}>
               {repertoireFailure ? "Retry loading repertoires" : "Load more repertoires"}
             </button>}
-            {canShowDestination && saveDestination && !busy && !holdDraft && <SimilarMoves
-              key={JSON.stringify([dataset, draft, saveDestination.id, saveDestination.color, savedRevision])}
-              dataset={canUseDraftProfile ? dataset : null}
-              game={game} repertoire={saveDestination} onUse={appendMove} />}
             <label>{saveDestination ? "Line name (required)" : "Opening name (required)"}
               <input required maxLength={lineNameLimit} disabled={busy || holdDraft} value={displayedName} onInput={(e) => setName(e.target.value)} />
             </label>

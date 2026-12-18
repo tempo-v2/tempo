@@ -234,7 +234,10 @@ fn build_with_disclosure(
                         },
                     )?
                 {
-                    continue;
+                    // A previously accepted batch must reconstruct its original plans.
+                    // Fresh authoring rejects branches that would otherwise disappear.
+                    if disclosure.is_none() && has_checkpoint(c, &command)? { continue; }
+                    return Err(anyhow::anyhow!("Every imported branch must continue the recorded gap lead-in."));
                 }
                 Some(ply)
             }
@@ -246,6 +249,12 @@ fn build_with_disclosure(
         }
         if let Some(scope) = disclosure.as_deref_mut() {
             scope.route(&route, stopped)?;
+        }
+        if draft.priority_repertoire.is_some() {
+            chess::visit_route(&route, |_, board, movement| {
+                ensure!(!stopped(), writer::Unavailable);
+                coverage::priority::check_reply(c, &scan.color, &chess::position_id(board), &scan.repertoire, &chess::uci(movement))
+            })?;
         }
         let plan = catalog::prepare_opening_until(
             &catalog::OpeningInput {
@@ -266,11 +275,6 @@ fn build_with_disclosure(
             "The PGN must reach this gap and supply a reply."
         }
     );
-    if draft.priority_repertoire.is_some() {
-        ensure!(plans.len() == 1 && plans[0].cards.len() == 1, "Confirm one reply for this gap.");
-        let card = &plans[0].cards[0];
-        coverage::priority::check_reply(c, &scan.color, &card.position, &scan.repertoire, &first_reply(&card.answers)?)?;
-    }
     let mut responses = BTreeMap::<String, Vec<&catalog::OpeningCard>>::new();
     for card in plans.iter().flat_map(|plan| &plan.cards) {
         ensure!(!stopped(), writer::Unavailable);

@@ -8,17 +8,17 @@ export function lichessPgnUrl(pgn, color) {
   return `${analysis}/pgn/${encodeURIComponent(pgn.replaceAll("+", ""))}?color=${color}`;
 }
 
-export function LichessAnalysis({ route, color, opening = false }) {
+export function LichessAnalysis({ route, color, opening = false, onOpen }) {
   const pgn = position(route).pgn();
   const url = lichessPgnUrl(pgn, color);
   // Lichess clips long inline PGNs.
   if (url.length - `${analysis}/pgn/?color=${color}`.length <= 5000) {
-    return <a className="lichess-analysis-link" href={url}
+    return <a className="lichess-analysis-link" href={url} onClick={onOpen}
       target="_blank" rel="noopener noreferrer">Analyze on Lichess</a>;
   }
   return <>
     <a className="lichess-analysis-link" href={`${analysis}/standard/${encodeURIComponent(route.fen)}?color=${color}`}
-      target="_blank" rel="noopener noreferrer">Analyze starting position on Lichess</a>
+      onClick={onOpen} target="_blank" rel="noopener noreferrer">Analyze starting position on Lichess</a>
     <a className="lichess-analysis-link" href={`data:application/x-chess-pgn,${encodeURIComponent(pgn)}`}
       download={opening ? "tempo-opening.pgn" : "tempo-puzzle.pgn"}>Download full {opening ? "opening" : "puzzle"} PGN</a>
   </>;

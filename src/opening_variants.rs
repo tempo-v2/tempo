@@ -221,7 +221,7 @@ fn record_local_reply(
     if let Some(previous) = replies.get(&position) {
         ensure!(
             previous.movement == movement,
-            "The variant already has a different reply here."
+            "Variant reply conflict at {}: saved {}, proposed {}.", chess::fen(board), previous.movement, movement
         );
     } else {
         replies.insert(
@@ -738,6 +738,7 @@ pub fn archive_lines(db: &Connection, variant: &str, selected: &[String]) -> Res
     )?;
     Ok(())
 }
+#[cfg(test)]
 pub fn prepare_line(
     db: &Connection,
     base: &str,
@@ -746,27 +747,43 @@ pub fn prepare_line(
     line: Line,
     stopped: &dyn Fn() -> bool,
 ) -> Result<(Line, bool)> {
+    let (mut prepared, shared_reentry) = prepare_lines(db, base, color, variant, vec![line], false, stopped)?;
+    Ok((prepared.pop().expect("one prepared line"), shared_reentry))
+}
+
+pub(crate) fn prepare_lines(
+    db: &Connection,
+    base: &str,
+    color: &str,
+    variant: &str,
+    mut incoming: Vec<Line>,
+    require_inherited_tail: bool,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(Vec<Line>, bool)> {
     let mut current = lines(db, variant)?;
-    ensure!(
-        current.len() < LINE_LIMIT,
-        "Variant reaches its line limit."
-    );
-    current.push(line);
+    ensure!(current.len() + incoming.len() <= LINE_LIMIT, "Variant reaches its line limit.");
+    current.extend(incoming.iter().cloned());
     let anchors = explicit_replies(color, &current)?;
     let book = resolve_lines(db, base, color, &current, &anchors, stopped, None)?;
-    let mut line = current.pop().unwrap();
-    ensure!(
-        follows_replacement(&line, &anchors, &book.shared)?,
-        UnownedScope
-    );
-    let end = walk_local(color, &line, &book.shared, |_, _, _, _| Ok(()))?;
-    ensure!(
-        line.start_at < end,
-        "This continuation begins in the shared repertoire."
-    );
-    let shared_reentry = end < line.route.moves.len();
-    line.route.moves.truncate(end);
-    Ok((line, shared_reentry))
+    let mut shared_reentry = false;
+    for line in &mut incoming {
+        ensure!(follows_replacement(line, &anchors, &book.shared)?, UnownedScope);
+        let end = walk_local(color, line, &book.shared, |_, _, _, _| Ok(()))?;
+        ensure!(line.start_at < end, "This continuation begins in the shared repertoire.");
+        if require_inherited_tail && end < line.route.moves.len() {
+            chess::visit_route(&line.route, |ply, board, movement| {
+                if ply >= end && chess::color_name(board.turn()) == color {
+                    let position = chess::position_id(board);
+                    ensure!(book.replies.get(&position).is_some_and(|reply| reply.movement == chess::uci(movement)),
+                        "The continuation rejoins the shared repertoire and adds or changes a reply there. Review the shared tail in the base repertoire before saving.");
+                }
+                Ok(())
+            })?;
+        }
+        shared_reentry |= end < line.route.moves.len();
+        line.route.moves.truncate(end);
+    }
+    Ok((incoming, shared_reentry))
 }
 
 pub fn insert_line(db: &Connection, variant: &str, line: &Line) -> Result<()> {

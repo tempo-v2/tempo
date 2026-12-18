@@ -538,13 +538,16 @@ impl SaveOpeningOperation {
         } else {
             true
         };
-        let (plan, positions) = prepare_before(
+        let destination = input.destination.clone();
+        let source = input.source_opening.clone();
+        let dataset = input.dataset.clone();
+        let (plan, variations, positions) = prepare_before(
             &self.content_preparation,
             || ApiError(writer::Unavailable.into()),
             deadline,
             Some(self.shutdown.clone()),
             move |stopped| {
-                catalog::prepare_opening_save_until(&input.opening, &*stopped).map_err(|error| {
+                input.prepare(&*stopped).map_err(|error| {
                     if receipt_checked {
                         db::interactive::opening_authoring::InvalidSave(error.to_string()).into()
                     } else {
@@ -556,10 +559,11 @@ impl SaveOpeningOperation {
         .await?;
         let request = commands::OpeningSave {
             plan,
+            variations,
             positions,
-            destination: input.destination,
-            source: input.source_opening,
-            dataset: input.dataset,
+            destination,
+            source,
+            dataset,
             identity,
         };
         command_json(self.save.execute_before(request, deadline).await.map_err(ApiError)?)
@@ -2082,7 +2086,6 @@ impl StartCoverage {
     }
 }
 
-operation_state!(ReviewGap { database: PathBuf, opening_engine: Option<opening_engine::Endpoint> });
 owned_operation!(PriorityGaps { database: PathBuf }, priority_gaps, (page: crate::coverage::priority::Page) -> ViewResult);
 owned_operation!(InspectPriorityGap { database: PathBuf }, inspect_priority_gap, (address: crate::coverage::priority::Address) -> ViewResult);
 owned_operation!(RefreshPriorityGaps { database: PathBuf, writer: writer::Writer }, crate::coverage::priority::refresh, (dataset: String) -> ApiResult);
@@ -2168,11 +2171,6 @@ async fn inspect_priority_gap(database: PathBuf, address: crate::coverage::prior
     crate::coverage::priority::inspect(database, address, crate::study_disclosure::withheld_opening_positions).await
 }
 
-impl ReviewGap {
-    pub(super) async fn call(self, address: crate::coverage::review::Address) -> Result<Json<crate::coverage::review::Reply>, ApiError> {
-        crate::coverage::review::review(self.database, self.opening_engine, address, crate::study_disclosure::withheld_opening_positions).await
-    }
-}
 operation_state!(PreviewGapEdit { database: PathBuf, content_preparation: Arc<Semaphore>, shutdown: tokio::sync::watch::Sender<bool> });
 
 impl PreviewGapEdit {

@@ -573,7 +573,7 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
       case "/api/coverage/variants/preview":
         return Response.json({ ...pending.expected, command: "second-save", address: body.address, variant_name: "Ruy", removes: 1 });
       case "/api/coverage": return Response.json({ id: "base-report" });
-      case "/api/coverage/gaps/review": return Response.json({ report: body.report, gap: body.gap, status: "unavailable" });
+      case "/api/openings/similar-moves": return Response.json({ status: "unavailable" });
       default: assert.fail("unexpected request " + path);
     }
   });
@@ -596,6 +596,7 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
     await click("Preview");
     assert.equal(button("Save to Ruy").disabled, true, "only conflicting variant Save is blocked");
 
+    await click("Back to list");
     const repertoire = document.querySelector('option[value="french/white"]').closest("select");
     assert.equal(repertoire.disabled, false);
     await act(async () => {
@@ -606,8 +607,9 @@ test("an unresolved variant Save leaves mounted base Coverage navigation and rev
     assert.ok(requests.some(({ path, body }) => path === "/api/coverage" && body.repertoire === "french" && !body.variant && body.dataset === "A"));
     assert.match(document.querySelector("h3").textContent, /French/);
     await click("Work on next gap");
-    assert.ok(requests.some(({ path, body }) => path === "/api/coverage/gaps/review" && body.report === "base-report"));
-    assert.equal(button("Retry review").disabled, false);
+    await act(async () => new Promise(resolve => setTimeout(resolve, 160)));
+    assert.ok(requests.some(({ path, body }) => path === "/api/openings/similar-moves" && body.repertoire_id === "french"));
+    assert.equal(button("Retry Similar moves").disabled, false);
     assert.deepEqual(JSON.parse(values.get(pendingKey)), pending);
 
     const baseCommand = { command: "base-apply", report: "base-report", dataset: "A" };

@@ -227,30 +227,23 @@ test("mounted Games requests a new replay threat independently of its automatic 
     const reviewFen = position.fen();
     await click("Analyze your move with Stockfish");
     assert.equal(document.querySelector(".board-display").dataset.fen, reviewFen);
-    assert.deepEqual(stockfish.map(entry => entry.body), [{ fen: reviewFen, scored: true }]);
     await advance(140);
-    assert.deepEqual(threats, [{ fen: initialFen }, { fen: reviewFen }], "an active ordinary engine delivery cannot block a new position's threat");
-    await click("Analyze your move with Stockfish");
+    assert.deepEqual(stockfish.map(entry => entry.body), [{ fen: reviewFen, move_analysis: true }]);
+    await act(async () => pressBoardKey(window, document.querySelector(".board-display"), "x"));
     await advance(140);
-    assert.equal(stockfish.length, 1, "a repeated feedback action shares the active delivery");
-    assert.deepEqual(threats, [{ fen: initialFen }, { fen: reviewFen }], "repeated ordinary action cannot restart the threat");
+    assert.deepEqual(threats, [{ fen: initialFen }, { fen: reviewFen }], "ordinary analysis cannot block the explicit threat request");
     await act(async () => stockfish[0].resolve(Response.json({ status: "unavailable" })));
     await advance(140);
     assert.deepEqual(threats, [{ fen: initialFen }, { fen: reviewFen }], "an unavailable result cannot restart the threat");
-
     await click("First position");
     await advance(140);
-    await click("Analyze your move with Stockfish");
     assert.equal(stockfish.length, 2);
     await click("Next move");
     assert.equal(stockfish[1].signal.aborted, true);
-    position.move("Nf3");
-    const endFen = position.fen();
-    await advance(140);
-    assert.deepEqual(threats, [{ fen: initialFen }, { fen: reviewFen }, { fen: initialFen }, { fen: endFen }]);
     await act(async () => stockfish[1].resolve(Response.json({ status: "unavailable" })));
     await advance(140);
-    assert.equal(threats.length, 4, "settling an obsolete delivery cannot schedule more work");
+    assert.equal(stockfish.length, 3, "only the current position receives the next analysis request");
+    assert.equal(stockfish[2].body.fen, new Chess().move("e4").after);
   } finally {
     await act(async () => { root.unmount(); });
     delete globalThis.IS_REACT_ACT_ENVIRONMENT;

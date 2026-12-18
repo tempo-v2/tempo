@@ -1002,7 +1002,9 @@ mod tests {
                     let lead = format!("1. e4 {first} 2. {second_move} {second}");
                     let route = chess::parse_gap_pgn(&lead)?.main;
                     stage_gap(&db, generation, &route)?;
-                    let pgn = format!("{lead} 3. g3");
+                    let pgn = if ordinal == 0 {
+                        format!("{lead} 3. g3 h6 (3... Nf6 4. Bg2) 4. Bg2")
+                    } else { format!("{lead} 3. g3") };
                     let draft = if linked {
                         json!({"address":{"kind":"priority","report":generation,"gap":0,"variant":target},"pgn":pgn})
                     } else {
@@ -1016,7 +1018,7 @@ mod tests {
                     if linked {
                         assert_eq!(preview["destination"], "variant");
                     } else {
-                        assert_eq!(preview["new_replies"], 1);
+                        assert_eq!(preview["new_replies"], if ordinal == 0 { 3 } else { 1 });
                     }
                     let save = json!({"dataset":dataset,"command":preview["command"],"draft":draft});
                     if ordinal == 0 {

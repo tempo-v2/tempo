@@ -1,10 +1,12 @@
-import React, { useCallback, useId, useLayoutEffect, useRef, useState } from "react";
+import React, { useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Chess } from "chess.js";
-import { AnalysisBoard, MoveSteps, position } from "./board.jsx";
+import { AnalysisBoard, MoveSteps, position, play } from "./board.jsx";
 import { OpeningAnalysis, useOpeningAnalysis, score } from "./opening_analysis.jsx";
 import { analysisRead, useAnalysisSource } from "./analysis_source.js";
 import { MoveArrowControl, moveArrows } from "./opening_arrows.jsx";
-import { readViewWithRetry } from "./api.js";
+import { AUTHORING_ATTEMPT_MS, disposableAttempt, readViewWithRetry } from "./api.js";
+import { analysisPgnRoutes } from "./analysis_pgn.js";
+import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { repertoireKey, useRepertoirePages } from "./repertoire_pages.js";
 
 export function moveLabel(move) {
@@ -64,8 +66,76 @@ export function WorkspaceBoard({ identity, game, orientation, history, ply, seek
   </AnalysisBoard>;
 }
 
+export function AnalysisWorkspace({ board, tools, children, className = "", label }) {
+  return <div className={"analysis-workspace " + className} aria-label={label}>
+    {board}<div className="analysis-workspace-panel">{children}{tools}</div>
+  </div>;
+}
+
+export function AnalysisPgn({ route, color, value, onChange, disabled, open, onOpen, onExternal }) {
+  const [localShown, show] = useState(Boolean(value));
+  const shown = open ?? localShown;
+  const reveal = () => { show(true); onOpen?.(); };
+  return <div className="analysis-pgn">
+    <LichessAnalysis route={route} color={color} opening onOpen={() => { reveal(); onExternal?.(); }} />
+    {!shown && <button type="button" onClick={reveal}>Paste PGN</button>}
+    {shown && <label>Paste PGN from Lichess <textarea value={value ?? ""} disabled={disabled}
+      onInput={event => onChange(event.target.value)} /></label>}
+  </div>;
+}
+
+// Analysis-only consumers may inspect all imported branches and explicitly
+// choose a route for their existing addressed line editor.
+export function WorkspacePgnImport({ route, color, onChoose, onImport }) {
+  const [pgn, setPgn] = useState("");
+  const [branches, setBranches] = useState([]);
+  const [error, setError] = useState("");
+  const request = useRef(null);
+  const anchor = useRef(route);
+  useLayoutEffect(() => () => request.current?.abort(), []);
+  async function read() {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    try {
+      const parsed = await disposableAttempt("openings/pgn", { pgn, variations: true }, controller.signal, AUTHORING_ATTEMPT_MS);
+      if (!controller.signal.aborted) {
+        const imported = analysisPgnRoutes(parsed, anchor.current);
+        setBranches(imported); setError(""); onImport?.(imported[0], imported.slice(1));
+      }
+    } catch (failure) { if (!controller.signal.aborted) setError(failure.message); }
+    finally { if (request.current === controller) request.current = null; }
+  }
+  return <><AnalysisPgn route={route} color={color} value={pgn} onChange={value => {
+    request.current?.abort(); setPgn(value); setBranches([]);
+  }} onOpen={() => { anchor.current = route; }} />
+    {pgn.trim() && <button type="button" onClick={read}>Import PGN branches</button>}
+    {error && <p role="alert">{error}</p>}
+    {branches.map((branch, index) => <button type="button" key={index} onClick={() => onChoose(branch, branches.filter(item => item !== branch))}>View imported branch {index + 1}</button>)}
+  </>;
+}
+
+export function PositionAnalysis({ fen, color, dataset, book, identity, active, onOpen }) {
+  const [moves, setMoves] = useState([]);
+  const [ply, seek] = useState(0);
+  const route = useMemo(() => ({ fen, moves: moves.slice(0, ply) }), [fen, moves, ply]);
+  const game = useMemo(() => position(route), [route]);
+  const history = useMemo(() => position({ fen, moves }).history({ verbose: true }), [fen, moves]);
+  const analysis = useWorkspaceAnalysis({ game, route, book, dataset, active });
+  const select = move => { setMoves([...route.moves, move]); seek(ply + 1); };
+  if (!active) return <><AnalysisBoard game={new Chess(fen)} orientation={color} identity={identity} locked />
+    <button type="button" onClick={onOpen}>Analyze position</button></>;
+  return <AnalysisWorkspace board={<WorkspaceBoard identity={identity} game={game} orientation={color}
+    history={history} ply={ply} seek={seek} analysis={analysis} onMove={select}>
+    <WorkspacePgnImport route={route} color={color} onChoose={branch => { setMoves(branch); seek(branch.length); }} />
+  </WorkspaceBoard>} tools={<WorkspaceTools game={game} analysis={analysis} book={book} dataset={dataset}
+    practiceColor={color} comparison={false} onMove={select} />}>
+    <button type="button" onClick={onOpen}>Close analysis</button>
+  </AnalysisWorkspace>;
+}
+
 export function WorkspaceTools({ game, analysis, next = [], dataset, book, practiceColor,
-  onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true, selectedMove, gapMode }) {
+  onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true, selectedMove, playedMove, gapMode }) {
   const [compare, setCompare] = useState(false);
   const [editorScope, setEditorScope] = useState(null);
   const scope = comparison && dataset ? JSON.stringify([dataset, book?.id, book?.color ?? game.turn()]) : null;
@@ -83,7 +153,7 @@ export function WorkspaceTools({ game, analysis, next = [], dataset, book, pract
   return <div>
     {visible && !editing && <OpeningAnalysis data={analysis.data} book={book} practiceColor={practiceColor} side={analysis.side} game={game} dataset={dataset}
       next={next} onMove={onMove} onSettings={onSettings}
-      selectedMove={selectedMove} gapMode={gapMode} onHighlight={analysis.onHighlight} highlightedMove={analysis.highlightedMove} />}
+      selectedMove={selectedMove} playedMove={playedMove} gapMode={gapMode} onHighlight={analysis.onHighlight} highlightedMove={analysis.highlightedMove} />}
     {comparison && dataset && <>
       {visible && !editing && <button type="button" aria-expanded={compare} onClick={() => setCompare(value => !value)}>
         Similar positions
@@ -164,7 +234,7 @@ function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited,
       {example && distinctBook && ["unavailable", "dataset_changed"].includes(source.value.kind) &&
         <p role="status">The current saved reply is unavailable.{" "}
           <button type="button" onClick={source.retry}>Retry current reply</button></p>}
-      {example && <ComparePositions key={scope + example.target.card} dataset={dataset} fen={fen} color={color}
+      {example && <ComparePositions key={scope + example.target.card} dataset={dataset} fen={fen} color={color} book={repertoire}
         current={current} movement={movement} result={example} onEdit={onEdit} />}
     </>}
   </section>;
@@ -208,8 +278,9 @@ function SavedMoveList({ dataset, target }) {
   </details>;
 }
 
-function ComparePositions({ dataset, fen, color, current, movement, result, onEdit }) {
+function ComparePositions({ dataset, fen, color, current, movement, result, onEdit, book }) {
   const [check, setCheck] = useState(false);
+  const [activePosition, setActivePosition] = useState(null);
   const other = result.example.fen;
   const targets = [current, result.target];
   const moves = [movement, result.first_move];
@@ -233,7 +304,8 @@ function ComparePositions({ dataset, fen, color, current, movement, result, onEd
         const alternative = sanAt(board, moves[1 - i]);
         return <article key={i}>
           <h4>{i === 0 ? "Current position" : "Similar saved position"}</h4>
-          <AnalysisBoard game={new Chess(board)} orientation={color} identity={board} locked />
+          <PositionAnalysis fen={board} color={color} dataset={dataset} book={book} identity={board}
+            active={activePosition === i} onOpen={() => setActivePosition(activePosition === i ? null : i)} />
           <dl>
             <dt>Saved reply</dt><dd>{saved ?? "Unavailable"}</dd>
             {moves[1 - i] && <><dt>Other reply here</dt><dd>{alternative ?? "Illegal in this position"}</dd></>}

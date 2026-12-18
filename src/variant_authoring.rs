@@ -4,7 +4,7 @@ use crate::{
     db::interactive::opening_authoring,
     opening_variants::{
         self, Basis, DatasetChanged, Line, PLY_LIMIT, Scope, UnownedScope, basis, insert_line,
-        prepare_line, resolve,
+        prepare_lines, resolve,
     },
     optional_read::{self, Reader, Unavailable},
     study_disclosure::{OpeningAnswerWithheld, withheld_opening_positions},
@@ -103,8 +103,8 @@ struct Edit {
 }
 
 enum Mutation {
-    WriteVariant(Line),
-    WriteBase(catalog::OpeningPlan),
+    WriteVariant(Vec<Line>),
+    WriteBase(Vec<catalog::OpeningPlan>),
     ArchiveVariant(Vec<String>),
 }
 
@@ -219,16 +219,14 @@ fn prepare_edit(
         "Enter one continuation up to 16 KiB."
     );
     let game = chess::parse_gap_pgn(&draft.pgn)?;
-    ensure!(
-        game.variations.is_empty(),
-        "Save one continuation at a time."
-    );
-    let mut route = game.main;
+    let mut routes = vec![game.main];
+    routes.extend(game.variations);
+    let route = &routes[0];
     ensure!(
         route.moves.len() <= PLY_LIMIT,
         "Enter a legal continuation after the selected position."
     );
-    disclosure.route(&route, stopped)?;
+    disclosure.route(route, stopped)?;
     let mut priority = None;
     let (base, color, variant, start_at, replaces, base_lead) = match &draft.address {
         Address::Override {
@@ -279,10 +277,10 @@ fn prepare_edit(
             let lead = scan.route;
             disclosure.route(&lead, stopped)?;
             let start_at = lead.moves.len();
-            ensure!(route.moves.len() == start_at + 1
+            ensure!(route.moves.len() > start_at
                 && chess::fen(&chess::position(&route.fen)?) == chess::fen(&chess::position(&lead.fen)?)
                 && route.moves.get(..start_at) == Some(lead.moves.as_slice()),
-                "Confirm one reply after the recorded lead-in.");
+                "Continue the recorded gap lead-in.");
             let board = chess::board_at(&lead, start_at)?;
             let position = chess::position_id(&board);
             let reply = chess::uci(chess::parse_move(&board, &route.moves[start_at])?);
@@ -316,61 +314,68 @@ fn prepare_edit(
     } else {
         None
     };
-    let mut start_at = start_at;
-    let mut base_plan = None;
-    let destination;
-    if let Some((lead, expected_owner)) = base_lead {
-        let book = resolve(db, &base, &color, &variant, stopped)?;
-        if expected_owner.is_none() {
-            let target = chess::position_id(&chess::board_at(&lead, lead.moves.len())?);
-            ensure!(!book.replies.contains_key(&target) && !book.quarantined.contains(&target), catalog::Stale);
+    let prefix = chess::Route { fen: route.fen.clone(), moves: route.moves[..start_at].to_vec() };
+    let mut local = Vec::new();
+    let mut shared = Vec::new();
+    let mut proposed = BTreeMap::new();
+    let book = base_lead.as_ref().map(|_| resolve(db, &base, &color, &variant, stopped)).transpose()?;
+    for mut route in routes {
+        ensure!(!stopped(), "Variant preparation expired.");
+        ensure!(route.moves.len() > start_at && route.moves.len() <= PLY_LIMIT
+            && route.fen == prefix.fen && route.moves.get(..start_at) == Some(prefix.moves.as_slice()),
+            "Every imported branch must continue the recorded lead-in.");
+        disclosure.route(&route, stopped)?;
+        if priority.is_some() {
+            chess::visit_route(&route, |_, board, movement| {
+                ensure!(!stopped(), "Variant preparation expired.");
+                crate::coverage::priority::check_reply(db, &color, &chess::position_id(board), &variant, &chess::uci(movement))
+            })?;
         }
-        let (mut witness, variant_owned) = match book.scope(&lead, &color)? {
-            Scope::Shared(witness) if expected_owner != Some(true) => (witness, false),
-            Scope::Variant(witness) if expected_owner != Some(false) => (witness, true),
-            Scope::Unowned => return Err(UnownedScope.into()),
-            _ => return Err(catalog::Stale.into()),
-        };
-        let continuation = &route.moves[start_at..];
-        start_at = witness.moves.len();
-        witness.moves.extend_from_slice(continuation);
-        disclosure.route(&witness, stopped)?;
-        route = witness;
-        if !variant_owned {
+        let mut entry = start_at;
+        let mut owned = true;
+        if let Some((lead, expected_owner)) = &base_lead {
+            let book = book.as_ref().expect("resolved book");
+            if expected_owner.is_none() {
+                let target = chess::position_id(&chess::board_at(lead, lead.moves.len())?);
+                ensure!(!book.replies.contains_key(&target) && !book.quarantined.contains(&target), catalog::Stale);
+            }
+            let (mut witness, variant_owned) = match book.scope(lead, &color)? {
+                Scope::Shared(witness) if *expected_owner != Some(true) => (witness, false),
+                Scope::Variant(witness) if *expected_owner != Some(false) => (witness, true),
+                Scope::Unowned => return Err(UnownedScope.into()),
+                _ => return Err(catalog::Stale.into()),
+            };
+            entry = witness.moves.len();
+            witness.moves.extend_from_slice(&route.moves[start_at..]);
+            disclosure.route(&witness, stopped)?;
+            route = witness;
+            owned = variant_owned;
+        }
+        if owned {
+            local.push(Line { route, start_at: entry, replaces });
+        } else {
             let plan = catalog::prepare_opening(&catalog::OpeningInput {
-                name: "Gap continuation".into(),
-                color: color.clone(),
-                route: route.clone(),
-                start_at,
+                name: "Gap continuation".into(), color: color.clone(), route: route.clone(), start_at: entry,
             })?;
             for card in &plan.cards {
                 let existing = catalog::current_opening_reply(db, &base, &card.position)?;
-                ensure!(
-                    existing.is_none_or(|item| !item.quarantined && item.answers == card.answers),
-                    "This continuation changes a shared reply. Review that change in the base repertoire."
-                );
+                ensure!(existing.is_none_or(|item| !item.quarantined && item.answers == card.answers),
+                    "This continuation changes a shared reply. Review that change in the base repertoire.");
+                if let Some(prior) = proposed.insert(card.position.clone(), card.answers.clone()) {
+                    ensure!(prior == card.answers, "Imported branches propose conflicting learner replies. Resolve the PGN before saving.");
+                }
             }
-            book.require_shared_replies(&route, &color, start_at)?;
-            ensure!(
-                plan.cards.len() <= 16,
-                "Save up to 16 learner replies at a time."
-            );
-            base_plan = Some(plan);
+            book.as_ref().expect("shared book").require_shared_replies(&route, &color, entry)?;
+            shared.push(plan);
         }
-        destination = if variant_owned { "variant" } else { "base" }.to_owned();
-    } else {
-        destination = "variant".into();
     }
-    let line = Line {
-        route,
-        start_at,
-        replaces,
-    };
-    let (mutation, shared_reentry) = if let Some(plan) = base_plan {
-        (Mutation::WriteBase(plan), false)
+    let (mutation, shared_reentry, destination) = if local.is_empty() {
+        ensure!(proposed.len() <= 16, "Save up to 16 learner replies at a time.");
+        (Mutation::WriteBase(shared), false, "base".to_owned())
     } else {
-        let (line, shared_reentry) = prepare_line(db, &base, &color, &variant, line, stopped)?;
-        (Mutation::WriteVariant(line), shared_reentry)
+        ensure!(shared.is_empty(), "Review the shared and variant continuations separately.");
+        let (lines, shared_reentry) = prepare_lines(db, &base, &color, &variant, local, !replaces, stopped)?;
+        (Mutation::WriteVariant(lines), shared_reentry, "variant".to_owned())
     };
     let variant_name = opening_variants::name(db, &variant)?;
     let command = command(&dataset, draft, &basis)?;
@@ -658,10 +663,14 @@ fn commit_save(
     );
     let before = tx.total_changes();
     match edit.mutation {
-        Mutation::WriteBase(plan) => {
-            opening_authoring::apply_opening(&tx, &plan, Some(&edit.base), true)?;
+        Mutation::WriteBase(plans) => {
+            for plan in plans {
+                opening_authoring::apply_opening(&tx, &plan, Some(&edit.base), true)?;
+            }
         }
-        Mutation::WriteVariant(line) => insert_line(&tx, &edit.variant, &line)?,
+        Mutation::WriteVariant(lines) => {
+            for line in lines { insert_line(&tx, &edit.variant, &line)?; }
+        }
         Mutation::ArchiveVariant(lines) => {
             opening_variants::archive_lines(&tx, &edit.variant, &lines)?
         }
@@ -806,7 +815,7 @@ mod tests {
         let hidden = route("1. d4 d5 2. c4 e6 3. Nf3")?;
         let public = route("1. d4 Nf6 2. c4 g6 3. Nf3")?;
         for candidate in [&hidden, &public] {
-            let (line, _) = prepare_line(&db, &base, "white", variant, Line {
+            let (line, _) = opening_variants::prepare_line(&db, &base, "white", variant, Line {
                 start_at: 4, route: candidate.clone(), replaces: true,
             }, &|| false)?;
             insert_line(&db, variant, &line)?;

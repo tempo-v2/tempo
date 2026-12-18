@@ -4,7 +4,7 @@ import { api, disposableAttempt, readViewWithRetry, retryView, visibleRead } fro
 import { play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
 import { LichessAnalysis } from "./lichess_analysis.jsx";
-import { moveLabel, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis } from "./opening_workspace.jsx";
+import { moveLabel, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis, WorkspacePgnImport } from "./opening_workspace.jsx";
 import { repertoireKey } from "./repertoire_pages.js";
 import { decodeContinuation, readContinuation, resumeContinuation, subscribeContinuation } from "./opening_continuation.js";
 
@@ -361,7 +361,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     if (!enteredRoute || !dataset || replyWithheld || resumableDraft || matched === moves.length ||
         continuationStart >= moves.length) return;
     onDraft({ fen: rootFen, moves, start_at: continuationStart, color: selected?.color, possibleReplacement,
-      destination: selected, dataset, source: "browser", continuationId: crypto.randomUUID() });
+      destination: selected, ...(analysis?.variations?.length ? { variations: analysis.variations } : {}), dataset, source: "browser", continuationId: crypto.randomUUID() });
   }
 
   const next = !replyWithheld && matched === shown.length ? chosen.next : [];
@@ -386,7 +386,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     .sort((a, b) => b.matched - a.matched);
   return <section aria-label="Browse openings" className="opening-browser">
     <h1>Browse openings</h1>
-    <div className="split">
+    <div className="split analysis-workspace">
       <div inert={comparingEdit || undefined}>
         <WorkspaceBoard game={game} orientation={orientation} identity={analysis ? "opening-analysis" : "opening-game"}
           threatActive={!comparingEdit}
@@ -394,6 +394,9 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           flipped={flipped} onFlip={() => setSession(prior => ({ ...prior, flipped: !prior.flipped }))}
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
+        {analysis && <WorkspacePgnImport route={route} color={orientation}
+          onImport={(moves, variations) => setSession(prior => ({ ...prior, analysis: { ...prior.analysis, moves, variations, ply: moves.length } }))}
+          onChoose={(moves, variations) => setSession(prior => ({ ...prior, analysis: { ...prior.analysis, moves, variations, ply: moves.length } }))} />}
         <form onSubmit={enterNotation} className="controls">
           <label>Move notation <input ref={notationInput} value={notation} placeholder="e4 or Nf3" maxLength={12}
             aria-invalid={Boolean(notationError)} autoCapitalize="off" spellCheck={false}

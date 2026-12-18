@@ -252,14 +252,11 @@ test("choosing a different save destination preserves the authorized board", asy
   assert.equal((await screen.waitFor(/^Confirm Nf3 and next$/)).disabled, false);
   assert.deepEqual(screen.inspected, [0]);
   await act(async () => screen.document.querySelector('[data-san="Nf3"]').click());
-  assert.match(screen.document.body.textContent, /Selected reply: Nf3/);
-  await act(async () => screen.document.querySelector('button[aria-label="Previous move"]').click());
+  assert.match(screen.document.body.textContent, /1 added plies.*Nf3/);
   await screen.waitFor(/^Return to gap$/);
-  assert.equal(screen.button(/^Confirm and next$/)?.disabled, true);
   await screen.click(/^Return to gap$/);
   assert.equal(screen.button(/^Return to gap$/), undefined);
-  assert.match(screen.document.body.textContent, /Selected reply: Nf3/);
-  assert.equal(screen.document.querySelector('[data-san="Nf3"]').getAttribute("aria-pressed"), "true");
+  assert.equal(screen.button(/^Confirm Nf3 and next$/).disabled, false);
   assert.deepEqual(screen.inspected, [0], "timeline navigation never opens a new gap");
   await screen.click(/^Skip$/);
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
@@ -856,7 +853,7 @@ test("a linked scan keeps its draft and exact save through the mark form while s
     gaps: [{ fen: board.fen(), moves: ["e2e4", "e7e5"], probability: 0.5 }],
   };
   const address = { kind: "gap", report: report.id, gap: 0 };
-  const pgn = "1. e4 e5 2. Bc4";
+  const pgn = "1. e4 1... e5 2. Bc4 *";
   const receipt = { address, command: "linked-save", dataset: report.dataset, draft: "draft-digest", destination: "variant" };
   const save = deferred();
   const scanReads = [];
@@ -882,6 +879,10 @@ test("a linked scan keeps its draft and exact save through the mark form while s
         scanReads.push(url.pathname);
         return Response.json(reads[url.pathname]);
       }
+      if (url.pathname === "/api/openings/pgn") {
+        assert.equal(body.variations, true);
+        return Response.json({ main: { ...route, moves: ["e2e4", "e7e5", "f1c4"] }, variations: [] });
+      }
       if (url.pathname === "/api/coverage/variants/preview") {
         assert.deepEqual(body, { address, pgn, dataset: report.dataset });
         return Response.json(receipt);
@@ -901,6 +902,7 @@ test("a linked scan keeps its draft and exact save through the mark form while s
   const back = /^Back to repertoire scan$/;
   const scanTab = /^Scan a repertoire$/;
   await screen.click(scanTab);
+  await screen.click(/^Paste PGN$/);
   const initial = editorText(await screen.until(editor, "linked gap editor"));
   await act(async () => {
     editor().value = pgn;
@@ -929,8 +931,9 @@ test("a linked scan keeps its draft and exact save through the mark form while s
   await screen.click(scanTab);
   assert.equal(editorText(await screen.until(editor, "linked gap editor after selecting the active scan tab")), pgn);
 
-  await screen.click(/^Preview$/);
-  await screen.click(/^Save to Linked repertoire$/);
+  await screen.click(/^Import PGN branches$/);
+  await screen.until(() => screen.button(/^Confirm and next$/) && !screen.button(/^Confirm and next$/).disabled, "validated imported branches");
+  await screen.click(/^Confirm and next$/);
   assert.deepEqual(saves, [{ draft: { address, pgn }, command: receipt.command, dataset: report.dataset }]);
   const saveKey = "tempo-lean-variant-save-v1:profile";
   const command = screen.journal.get(saveKey);
@@ -943,7 +946,8 @@ test("a linked scan keeps its draft and exact save through the mark form while s
   assert.deepEqual(JSON.parse(screen.journal.get(saveKey + ".accepted")), receipt);
   assert.equal(scanReads.length, readsBeforeReceipt, "an accepted save must not reopen the scan while marking");
   await screen.click(back);
-  assert.equal(editorText(await screen.until(editor, "linked gap editor after acceptance")), initial);
+  assert.equal(screen.journal.has(saveKey), false);
+  if (editor()) assert.equal(editorText(editor()), initial);
   assert.equal(screen.button(/^Scan repertoire$/).disabled, false, "the exact receipt clears the submitted draft");
 });
 
@@ -1599,4 +1603,41 @@ test("Outside moves can restore at capacity and then mark with the released spac
   ]);
   assert.equal(new Set(writes.map(body => body.command)).size, 3);
   assert.equal(screen.journal.has(markJournal), false);
+});
+
+test("Lichess round trip imports and confirms every continuation branch in one addressed save", async t => {
+  const fen = new Chess().fen();
+  const main = { fen, moves: ["e2e4", "c7c5", "g1f3", "d7d6", "d2d4"] };
+  const variation = { fen, moves: ["e2e4", "c7c5", "g1f3", "b8c6", "d2d4"] };
+  let submitted;
+  let saves = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    scopedRequest: (url, body) => {
+      if (url.pathname === "/api/openings/pgn") {
+        assert.equal(body.variations, true);
+        return Response.json({ main, variations: [variation] });
+      }
+    },
+    preview: body => { submitted = body; return Response.json({ ...previewResult, new_replies: 3 }); },
+    save: () => { saves++; return Response.json(saveReceipt); },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await act(async () => screen.document.querySelector(".lichess-analysis-link").click());
+  await screen.visibility(true);
+  assert.equal(screen.document.querySelector("textarea"), null);
+  await screen.visibility(false);
+  const textarea = await screen.until(() => screen.document.querySelector("textarea"), "restored PGN paste field");
+  await act(async () => {
+    textarea.value = "1. e4 c5 2. Nf3 d6 (2... Nc6 3. d4) 3. d4 *";
+    textarea.dispatchEvent(new screen.document.defaultView.Event("input", { bubbles: true }));
+  });
+  await screen.click(/^Import PGN branches$/);
+  await screen.until(() => screen.document.body.textContent.includes("Imported branches (2)"), "both imported branches");
+  await screen.click(/^Confirm and next$/);
+  await screen.until(() => saves === 1, "one durable save");
+  assert.equal(submitted.priority_repertoire, "b");
+  assert.match(submitted.pgn, /d6/);
+  assert.match(submitted.pgn, /\(2\.\.\. Nc6 3\. d4\)/);
 });

@@ -182,7 +182,7 @@ function nearbyRecommendation(stock, matches, next, side) {
   return matches.moves?.find(move => acceptable.has(move.first_move))?.first_move ?? null;
 }
 
-export function OpeningAnalysis({ data, book, side, practiceColor, next, dataset, onMove, onSettings, game, selectedMove, gapMode = false, onHighlight, highlightedMove }) {
+export function OpeningAnalysis({ data, book, side, practiceColor, next, dataset, onMove, onSettings, game, selectedMove, playedMove, gapMode = false, onHighlight, highlightedMove }) {
   const [showAll, setShowAll] = useState(false);
   const candidateList = useRef(null);
   const pointerIntents = useRef(new Map());
@@ -253,7 +253,7 @@ export function OpeningAnalysis({ data, book, side, practiceColor, next, dataset
     ? null : nearbyRecommendation(stock.value, matches.value, next, side);
   const probabilities = human.value.probabilities ?? {};
   const likely = Object.entries(probabilities).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([uci]) => uci);
-  const suggested = [...new Set([...(selectedMove ? [selectedMove] : []), ...next, ...[...evaluations.keys()].slice(0, 5),
+  const suggested = [...new Set([...(selectedMove ? [selectedMove] : []), ...(playedMove ? [playedMove] : []), ...next, ...[...evaluations.keys()].slice(0, 5),
     ...likely, ...[...distances.keys()].slice(0, 5), ...[...rated.keys()].slice(0, 5),
     ...[...master.keys()].slice(0, 5)])].filter(uci => legal.has(uci));
   const ranks = new Map([...evaluations.keys()].map((uci, index) => [uci, index]));
@@ -336,7 +336,7 @@ export function OpeningAnalysis({ data, book, side, practiceColor, next, dataset
               }}
               onPointerEnter={() => highlight("hover", uci, true)} onPointerLeave={() => highlight("hover", uci, false)}
               onFocus={() => highlight("focus", uci, true)} onBlur={() => highlight("focus", uci, false)}>
-              <strong className="analysis-san">{san}{next.includes(uci) && <small>In book</small>}</strong>
+              <strong className="analysis-san">{san}{next.includes(uci) && <small>In book</small>}{uci === playedMove && <small>Played</small>}</strong>
               <span className="analysis-eval-value" title={evaluation ? score(evaluation) : "Stockfish unavailable"}>
                 <span className="analysis-result-accessible">Stockfish: {evaluation?.kind === "mate" && score(evaluation)}</span>
                 {evaluation?.kind === "mate" ? <span aria-hidden="true">{(evaluation.winner === "white" ? "+" : "−") + "M" + evaluation.moves}</span> : score(evaluation)}
