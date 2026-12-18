@@ -264,6 +264,7 @@ fn load_pair(db: &Connection, address: &Address) -> Result<[catalog::AuthoredRep
 struct Routes {
     lines: [Option<String>; 2],
     limited: bool,
+    targets: [catalog::OpeningReplyTarget; 2],
 }
 
 pub async fn routes(database: PathBuf, address: Address) -> ViewResult {
@@ -308,9 +309,13 @@ pub async fn routes(database: PathBuf, address: Address) -> ViewResult {
                     })
                     .transpose()
             };
+            let target = |i: usize| catalog::opening_comparison_target(
+                &tx, (&selection.repertoire, &selection.color), &address.positions[i], Some(&replies[i].version),
+            )?.ok_or_else(|| anyhow::Error::from(Rejected::Stale));
             Ok(Routes {
                 lines: [line(0)?, line(1)?],
                 limited: contexts.limited,
+                targets: [target(0)?, target(1)?],
             })
         },
         optional_read::encode,

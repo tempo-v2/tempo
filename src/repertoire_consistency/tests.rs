@@ -151,6 +151,32 @@ async fn engine_comparison_withholds_a_protected_downstream_variation() -> Resul
     Ok(())
 }
 
+#[tokio::test]
+async fn pair_routes_return_exact_targets_and_refuse_a_changed_pair_basis() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let database = folder.path().join("review-target-basis.sqlite");
+    let mut db = Database::init(&database)?;
+    let repertoire = opening(&db, "First", "1. Nf3 Nc6 2. e4 e5 *", None)?;
+    opening(&db, "Second", "1. Nf3 Nf6 2. d4 e5 3. dxe5 *", Some(&repertoire))?;
+    let input = request(&db, repertoire.clone())?;
+    let pair = scan_repertoire(&mut db, input, &|| false)?.pairs.into_iter()
+        .find(|pair| pair.replies.iter().any(|reply| reply.san == "e4") && pair.replies.iter().any(|reply| reply.san == "d4"))
+        .context("comparison fixture")?;
+    let reply = routes(database.clone(), pair.address.clone()).await.map_err(|e| e.0)?;
+    let payload: Value = serde_json::from_slice(&axum::body::to_bytes(reply.into_body(), 64 * 1024).await?)?;
+    let targets: [catalog::OpeningReplyTarget; 2] = serde_json::from_value(payload["targets"].clone())?;
+    let replies = load_pair(&db, &pair.address)?;
+    for (index, target) in targets.iter().enumerate() {
+        let addressed = catalog::opening_comparison_reply(&db, target)?.context("exact published target")?;
+        assert_eq!(addressed.version, replies[index].version);
+        assert_eq!(addressed.movement, replies[index].movement);
+    }
+    opening(&db, "Changed report basis", "1. Nf3 d5 2. g3", Some(&repertoire))?;
+    let denied = routes(database, pair.address).await;
+    assert!(matches!(denied, Err(error) if matches!(error.0.downcast_ref::<Rejected>(), Some(Rejected::Stale))));
+    Ok(())
+}
+
 #[test]
 fn scan_reads_only_authored_scope_and_versions() -> Result<()> {
     let folder = tempfile::tempdir()?;
