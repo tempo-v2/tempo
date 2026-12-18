@@ -319,8 +319,8 @@ test("Workspace PGN preview fences old positions, destination changes and reopen
   Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
   const root = createRoot(document.querySelector("main"));
   const fen = new Chess().fen();
-  const original = { fen, moves: ["e2e4"] };
-  const changed = { fen, moves: ["d2d4"] };
+  const original = { fen: "", moves: ["e2e4"] };
+  const changed = { fen: "", moves: ["d2d4"] };
   const main = { fen, moves: ["e2e4", "e7e5"] };
   const alternative = { fen, moves: ["e2e4", "c7c5"] };
   const parsed = { main, variations: [alternative] };
@@ -382,13 +382,13 @@ test("Workspace PGN preview fences old positions, destination changes and reopen
     await mount(original, ["dataset", "b"], "current callback");
     await settle(4);
     assert.deepEqual(imports, [["current callback", main.moves, [alternative.moves]]]);
-    await mount(main, ["dataset", "b"], "after import");
+    await mount({ ...main, fen: "" }, ["dataset", "b"], "after import");
     assert.equal(visible(), true, "the accepted import retains sibling branch controls");
     await click("View imported branch 2");
     assert.deepEqual(selections, [["after import", alternative.moves, [main.moves]]]);
-    await mount(alternative, ["dataset", "b"], "after choice");
+    await mount({ ...alternative, fen: "" }, ["dataset", "b"], "after choice");
     assert.equal(visible(), true);
-    await mount({ fen, moves: [...alternative.moves, "g1f3"] }, ["dataset", "b"], "new edit");
+    await mount({ fen: "", moves: [...alternative.moves, "g1f3"] }, ["dataset", "b"], "new edit");
     assert.equal(visible(), false, "manual edits retire stale imported branch controls");
   } finally {
     await act(async () => root.unmount());
