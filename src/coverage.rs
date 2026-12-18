@@ -928,7 +928,14 @@ mod tests {
                 let result = req.send().await?;
                 Ok((result.status(), result.json().await?))
             };
-            let inspect = |report: &str| json!({"report":report,"gap":0});
+            let inspect = async |fen: &str| -> Result<(StatusCode, Value)> {
+                let response = client.post(format!("http://127.0.0.1:{port}/api/openings/similar-moves"))
+                    .json(&json!({"dataset":dataset,"fen":fen,"repertoire_id":book,"color":"white"})).send().await?;
+                Ok((response.status(), response.json().await?))
+            };
+            let retired = client.post(format!("http://127.0.0.1:{port}/api/coverage/gaps/review"))
+                .json(&json!({"report":review,"gap":0})).send().await?;
+            assert_eq!(retired.status(), StatusCode::NOT_FOUND);
             let review_page = format!("{review}/gaps");
             let crossing_page = format!("{crosses}/gaps");
             let unrelated_page = format!("{unrelated}/gaps");
@@ -944,13 +951,13 @@ mod tests {
             assert_eq!(visible["gaps"][0]["probability"], 1.0);
             assert!(visible["gaps"][0].get("alternate_routes").is_none());
             assert!(request(&legacy_page, None).await?.1["gaps"].is_array());
-            assert_eq!(request("gaps/review", Some(inspect(&review))).await?.1["san"], "Nc3");
+            assert_eq!(inspect(&position).await?.1["coverage"]["first_move"], "b1c3");
             assert_eq!(request("preview", Some(draft.clone())).await?.1["conflicts"][0]["saved"]["movement"], "b1c3");
             assert!(request("correct", Some(correction.clone())).await?.1["pgn"].as_str().unwrap().contains("Nc3"));
 
             let mut fixture = Database::open(&path)?;
             let tx = fixture.transaction()?;
-            let tactic = chess::Route { fen: position, moves: vec!["b1c3".into()] };
+            let tactic = chess::Route { fen: position.clone(), moves: vec!["b1c3".into()] };
             let puzzle = catalog::apply_authored_tactic(&tx, &catalog::prepare_tactic(catalog::TacticInput {
                 name: "Blind fixture", route: &tactic, answers: &tactic.moves, source: None,
             })?, None)?;
@@ -974,11 +981,9 @@ mod tests {
             assert_ne!(opening["disclosure_basis"], protected_basis);
             assert_eq!(request(&review_page, None).await?.1["gaps"][0]["moves"], json!([]),
                 "stopping at the position never names its reply");
-            for report in [&review, &crosses] {
-                let (status, evidence) = request("gaps/review", Some(inspect(report))).await?;
-                assert_eq!(status, StatusCode::OK);
-                assert_eq!(evidence, json!({"report":report,"gap":0,"status":"withheld"}));
-            }
+            let (status, evidence) = inspect(&position).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(evidence, json!({"status":"withheld"}));
             let mut matching = draft.clone();
             matching["pgn"] = json!("1. e4 c5 2. Nf3 Nc6 3. Nc3");
             let blocked = request("preview", Some(draft.clone())).await?;
@@ -986,7 +991,9 @@ mod tests {
             assert_eq!(blocked.1["error"], crate::study_disclosure::OpeningAnswerWithheld.to_string());
             assert_eq!(request("preview", Some(matching)).await?, blocked);
             assert_eq!(request("correct", Some(correction)).await?, blocked);
-            assert_eq!(request("gaps/review", Some(inspect(&unrelated))).await?.1["san"], "d4");
+            let other = route("1. e4 c5 2. Nf3 d6")?;
+            let other_fen = chess::fen(&chess::board_at(&other, other.moves.len())?);
+            assert_eq!(inspect(&other_fen).await?.1["coverage"]["first_move"], "d2d4");
             let unaffected_page = request(&unrelated_page, None).await?.1;
             assert!(unaffected_page["gaps"].is_array());
             assert_eq!(unaffected_page["disclosure_basis"], protected_basis,
