@@ -14,6 +14,17 @@ export function analysisPgnRoutes(parsed, anchor) {
   return [...new Map(anchored.map(line => [line.join(" "), line])).values()];
 }
 
+// Keep every distinct leaf when an explored route is extended or another
+// import is anchored at the displayed position. The incoming selection stays first.
+export function mergeAnalysisBranches(previous, incoming) {
+  const routes = [...new Map([...incoming, ...previous].filter(line => line.length)
+    .map(line => [line.join(" "), line])).values()];
+  const prefix = (short, long) => short.every((move, index) => long[index] === move);
+  const leaves = routes.filter(line => !routes.some(other => other.length > line.length && prefix(line, other)));
+  const selected = leaves.find(line => prefix(incoming[0], line));
+  return selected ? [selected, ...leaves.filter(line => line !== selected)] : leaves;
+}
+
 export function analysisBranchesPgn(fen, branches) {
   const tree = new Map();
   for (const branch of branches) {

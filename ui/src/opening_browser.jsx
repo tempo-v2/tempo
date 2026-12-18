@@ -1,3 +1,4 @@
+import { mergeAnalysisBranches } from "./analysis_pgn.js";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Chess } from "chess.js";
 import { api, disposableAttempt, readViewWithRetry, retryView, visibleRead } from "./api.js";
@@ -354,9 +355,19 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
     const moves = [...shown, played.lan];
     setNotation("");
     setNotationError("");
-    setSession(prior => prior.analysis
-      ? { ...prior, analysis: { ...prior.analysis, moves, ply: moves.length } }
-      : { ...prior, game: moves, gamePly: moves.length });
+    setSession(prior => {
+      if (!prior.analysis) return { ...prior, game: moves, gamePly: moves.length };
+      const [selected, ...variations] = mergeAnalysisBranches(prior.analysis.drafted ? [prior.analysis.moves, ...(prior.analysis.variations ?? [])] : [], [moves]);
+      return { ...prior, analysis: { ...prior.analysis, moves: selected, variations, ply: moves.length, drafted: true } };
+    });
+  }
+
+  function importContinuation(moves, variations) {
+    setSession(prior => {
+      if (!prior.analysis) return prior;
+      const [selected, ...alternatives] = mergeAnalysisBranches(prior.analysis.drafted ? [prior.analysis.moves, ...(prior.analysis.variations ?? [])] : [], [moves, ...variations]);
+      return { ...prior, analysis: { ...prior.analysis, moves: selected, variations: alternatives, ply: selected.length, drafted: true } };
+    });
   }
 
   function enterNotation(event) {
@@ -429,8 +440,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
         {analysis && <WorkspacePgnImport route={route} color={orientation} scope={[dataset, selected?.id, selected?.color]}
           initialOpen={Boolean(analysis.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session, primary: true }; }}
-          onImport={(moves, variations) => setSession(prior => ({ ...prior, analysis: { ...prior.analysis, moves, variations, ply: moves.length } }))}
-          onChoose={(moves, variations) => setSession(prior => ({ ...prior, analysis: { ...prior.analysis, moves, variations, ply: moves.length } }))} />}
+          onImport={importContinuation} onChoose={importContinuation} />}
         <form onSubmit={enterNotation} className="controls">
           <label>Move notation <input ref={notationInput} value={notation} placeholder="e4 or Nf3" maxLength={12}
             aria-invalid={Boolean(notationError)} autoCapitalize="off" spellCheck={false}

@@ -1,3 +1,4 @@
+import { mergeAnalysisBranches } from "./analysis_pgn.js";
 import { authorizeCardEditor } from "./study_card_actions.js";
 import { ReplacementImpact } from "./replacement_impact.jsx";
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -502,7 +503,9 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
     const move = play(next, uci);
     sounds.play(moveCue(move, next));
     const base = exploration && ply >= exploration.base ? exploration.base : ply;
-    setExploration({ ...exploration, base, moves: [...route.moves, move.lan] });
+    const incoming = [...route.moves, move.lan];
+    const [branch, ...others] = mergeAnalysisBranches(exploration ? [exploration.moves, ...(exploration.variations ?? [])] : [], [incoming]);
+    setExploration({ ...exploration, base, moves: branch, variations: others });
     setCursor(ply + 1);
   }
   function returnToLine() {
@@ -512,8 +515,9 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   }
   function stageImport(branch, others, base) {
     setAuthorError("");
-    setExploration({ base, moves: branch, variations: others, imported: true });
-    setCursor(branch.length);
+    const [selected, ...variations] = mergeAnalysisBranches(exploration ? [exploration.moves, ...(exploration.variations ?? [])] : [], [branch, ...others]);
+    setExploration({ base: Math.min(exploration?.base ?? base, base), moves: selected, variations, imported: true });
+    setCursor(selected.length);
   }
   function handoff() {
     if (!authorized || document.hidden || locked || stagedEdit || !exploration || !onAuthor) return;
@@ -703,15 +707,21 @@ export function AnalyzeLine({ line, playedRoute, startPly, sounds, backLabel, on
     const copy = position(route);
     const move = play(copy, uci);
     sounds.play(moveCue(move, copy));
+    const [selected, ...others] = mergeAnalysisBranches(authorStart === null ? [] : [moves, ...variations], [[...route.moves, move.lan]]);
     setAuthorStart(previous => Math.min(previous ?? ply, ply));
-    setMoves([...route.moves, move.lan]);
+    setMoves(selected);
+    setVariations(others);
     setPly(ply + 1);
   }
   const effectiveStart = authorStart ?? startPly;
+  function importContinuation(branch, others) {
+    const [selected, ...alternatives] = mergeAnalysisBranches(authorStart === null ? [] : [moves, ...variations], [branch, ...others]);
+    setAuthorStart(previous => Math.min(previous ?? ply, ply));
+    setMoves(selected); setVariations(alternatives); setPly(selected.length);
+  }
   const pgnImport = useWorkspacePgnImport({ route, color: line.color, active: authorized && !editing,
     scope: [line.dataset, line.repertoire_id, line.color, line.id, line.revision],
-    onImport: (branch, others) => { setAuthorStart(previous => Math.min(previous ?? ply, ply)); setMoves(branch); setVariations(others); setPly(branch.length); },
-    onChoose: (branch, others) => { setMoves(branch); setVariations(others); setPly(branch.length); } });
+    onImport: importContinuation, onChoose: importContinuation });
   return <section aria-label={authorized ? "Opening analysis" : undefined}>
     {authorized && <><h1>Analyze position</h1>
     {stale && <p role="status">The saved line changed. This board still shows the line you opened.</p>}
