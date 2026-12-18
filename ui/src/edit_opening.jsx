@@ -316,10 +316,10 @@ export function EditOpening({ line, initialPly = null, initialMovement, saveLabe
   const [seed] = useState(() => importedExploration(line, analysisDraft, initialPly));
   // An unmounted gap comparison can retain local work, but only the freshly
   // read identical addressed line can hydrate it. Its authorization is never cached.
-  const [retention] = useState(() => draftRetention?.current?.key === witnessKey && draftRetention.current
+  const [retention] = useState(() => draftRetention?.current && draftRetention.current.key === witnessKey
     ? draftRetention.current : { key: witnessKey, pgn: { current: null } });
-  const [cursor, setCursor] = useState(retention.cursor ?? seed.exploration?.moves.length ?? (initialMovement ? initialPly + 1 : initialPly));
-  const [exploration, setExploration] = useState(retention.exploration ?? seed.exploration);
+  const [cursor, setCursor] = useState(Object.hasOwn(retention, "cursor") ? retention.cursor : seed.exploration?.moves.length ?? (initialMovement ? initialPly + 1 : initialPly));
+  const [exploration, setExploration] = useState(Object.hasOwn(retention, "exploration") ? retention.exploration : seed.exploration);
   const [importEpoch, setImportEpoch] = useState(retention.importEpoch ?? 0);
   const [savedView, setSavedView] = useState(retention.savedView ?? false);
   const [toolsOpen, setToolsOpen] = useState(retention.toolsOpen ?? !initialMovement);
