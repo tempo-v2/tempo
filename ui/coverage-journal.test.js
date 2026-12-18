@@ -1853,7 +1853,7 @@ for (const { variant, destination } of [
   });
 }
 
-for (const outcome of ["batch", "atomic", "recalculated-over-budget"]) test(`Coverage quick Confirm ${outcome}`, async t => {
+for (const outcome of ["batch", "atomic", "recalculated-over-budget", "import-extend"]) test(`Coverage quick Confirm ${outcome}`, async t => {
   const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0 })]]);
   const view = await coverageView(values);
   const { document, window, click, button } = view;
@@ -1865,6 +1865,10 @@ for (const outcome of ["batch", "atomic", "recalculated-over-budget"]) test(`Cov
   t.mock.method(globalThis, "fetch", async (path, request) => {
     if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition], 1));
     if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/openings/pgn" && outcome === "import-extend") return Response.json({
+      main: { fen: route.fen, moves: ["e2e4", "e7e5", "g1f3", "b8c6", "f1c4"] },
+      variations: [{ fen: route.fen, moves: ["e2e4", "e7e5", "g1f3", "d7d6", "f1c4"] }],
+    });
     if (path === "/api/coverage/preview") {
       previews.push(JSON.parse(request.body));
       return Response.json({ command: "preview", new_replies: outcome === "batch" ? 129 : 1, responses: [], conflicts: [], batched: outcome === "batch" });
@@ -1880,11 +1884,27 @@ for (const outcome of ["batch", "atomic", "recalculated-over-budget"]) test(`Cov
   try {
     await view.render();
     await settleAnalysis();
-    await click("Show all legal moves");
-    const candidate = document.querySelector('.analysis-move-row[data-san="Nf3"]');
-    assert.ok(candidate);
-    await act(async () => candidate.click());
-    await click("Confirm Nf3 and next");
+    if (outcome === "import-extend") {
+      await click("Paste PGN");
+      await act(async () => { const field = document.querySelector('.analysis-pgn textarea'); field.value = "1. e4 e5 2. Nf3 Nc6 (2... d6 3. Bc4) 3. Bc4"; field.dispatchEvent(new window.Event("input", { bubbles: true })); });
+      await click("Import PGN branches");
+      await click("Show all legal moves");
+      for (const san of ["Nf6", "d3"]) {
+        const candidate = document.querySelector(`.analysis-move-row[data-san="${san}"]`);
+        assert.ok(candidate, san);
+        await act(async () => candidate.click());
+      }
+      assert.match(document.body.textContent, /5 added plies/);
+      await click("Confirm and next");
+      assert.match(previews[0].pgn, /3\.\.\. Nf6 4\. d3/);
+      assert.match(previews[0].pgn, /\(2\.\.\. d6 3\. Bc4\)/);
+    } else {
+      await click("Show all legal moves");
+      const candidate = document.querySelector('.analysis-move-row[data-san="Nf3"]');
+      assert.ok(candidate);
+      await act(async () => candidate.click());
+      await click("Confirm Nf3 and next");
+    }
     assert.equal(previews.length, 1);
     if (outcome === "batch") {
       assert.equal(saves.length, 0);

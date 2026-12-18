@@ -1639,11 +1639,18 @@ test("Lichess round trip imports and confirms every continuation branch in one a
   });
   await screen.click(/^Import PGN branches$/);
   await screen.until(() => screen.document.body.textContent.includes("Draft branches (2)"), "both imported branches");
+  await screen.click(/^Show all legal moves$/);
+  for (const san of ["Nf6", "Nc3"]) {
+    const row = await screen.until(() => screen.document.querySelector(`.analysis-move-row[data-san="${san}"]`), san);
+    await act(async () => row.click());
+  }
+  assert.match(screen.document.body.textContent, /5 added plies/);
   await screen.click(/^Confirm and next$/);
   await screen.until(() => saves === 1, "one durable save");
   assert.equal(submitted.priority_repertoire, "b");
   assert.match(submitted.pgn, /d6/);
   assert.match(submitted.pgn, /\(2\.\.\. Nc6 3\. d4\)/);
+  assert.match(submitted.pgn, /3\.\.\. Nf6 4\. Nc3/);
 });
 
 test("Lichess import resumes the explored cursor, rejects diverging lead-ins, and preserves existing sibling branches", async t => {

@@ -1,6 +1,6 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AUTHORING_ATTEMPT_MS, disposableAttempt } from "./api.js";
-import { analysisPgnRoutes, analysisBranchesPgn } from "./analysis_pgn.js";
+import { analysisPgnRoutes, analysisBranchesPgn, mergeAnalysisBranches } from "./analysis_pgn.js";
 import { play, position } from "./board.jsx";
 import { AnalysisWorkspace, AnalysisPgn, WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis } from "./opening_workspace.jsx";
 import { recommendGapMove } from "./gap_recommendation.js";
@@ -111,14 +111,23 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
   const markPly = arrival ? ply - 1 : ply;
   const forMark = arrival?.lan ?? selected ?? history[ply]?.lan;
   const markLabel = arrival ? moveLabel(arrival) : analysis.data.legal.get(forMark)?.san;
+  const validated = Boolean(pgn.trim() && imported?.pgn === pgn);
+  const canExplore = !saveDisabled && !importing && (!pgn.trim() || validated);
   function select(move) {
-    if (ply < root || saveDisabled || pgn.trim()) return;
+    if (ply < root || !canExplore || !analysis.data.legal.has(move)) return;
     onBoardEdit();
     const next = [...shown.moves, move];
     const existing = branches.find(branch => next.every((uci, index) => branch[index] === uci));
     if (existing) { setMoves(existing); seek(ply + 1); return; }
-    setBranches(prior => [...prior.filter(branch => !branch.every((uci, index) => next[index] === uci)), next]);
-    setMoves(next);
+    const merged = mergeAnalysisBranches(branches, [next]);
+    setBranches(merged);
+    if (validated) {
+      const text = analysisBranchesPgn(route.fen, merged);
+      editPgn(text);
+      setPasteAnchor(route);
+      setImported({ pgn: text, branches: merged });
+    }
+    setMoves(merged[0]);
     seek(ply + 1);
   }
   function confirm() {
@@ -128,14 +137,14 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
     if (!extended && selected) play(board, selected);
     onConfirm(board.pgn());
   }
-  const complete = Boolean(pgn.trim() ? imported?.pgn === pgn : extended || selected);
+  const complete = !importing && Boolean(pgn.trim() ? validated : extended || selected);
   const single = extended && branches.length <= 1 && moves.length === root + 1 ? history[root]?.san : selected && analysis.data.legal.get(selected)?.san;
   const confirmLabel = single && !pgn.trim() ? `Confirm ${single} and next` : "Confirm and next";
   if (withheld) return null;
   return <AnalysisWorkspace className="priority-analysis-workspace" label="Review gap"
     board={<div inert={editing || undefined}><WorkspaceBoard identity={"gap-analysis"} game={game} orientation={color} history={history} maxBoardSize={1200}
       threatScope={JSON.stringify([dataset, book, route.fen, route.moves])} threatActive={!editing} ply={ply}
-      seek={next => { onBoardEdit(); seek(next); }} onMove={ply < root || pgn.trim() ? undefined : select} analysis={analysis} /></div>}
+      seek={next => { onBoardEdit(); seek(next); }} onMove={ply < root || !canExplore ? undefined : select} analysis={analysis} /></div>}
     tools={<WorkspaceTools game={game} analysis={analysis} practiceColor={color} dataset={dataset}
       book={book ? { id: book, color } : null} onMove={select} onSettings={onSettings} renderEditor={renderEditor} onEditing={setEditing} retainedComparison={comparisonDraft.current} onExternal={onExternal} selectedMove={selected} gapMode={Boolean(selected)} />}>
     <div className="priority-gap-actions" inert={editing || undefined}>
