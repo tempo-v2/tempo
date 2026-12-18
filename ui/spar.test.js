@@ -27,6 +27,11 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
   let remountCase = false;
   let heldMove = null;
   let heldFinish = null;
+  let recoveryCase = false;
+  let failLatest = false;
+  let lostMove = null;
+  let failOpponent = false;
+  const learnerTiming = [];
   let game = { id:"saved", revision:0, line:{ id:"line", name:"King pawn", color:"white" },
     route:{ fen:"",moves:[] }, free:false, departure:null, result:null };
   const globals = {
@@ -47,8 +52,29 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
       }
       if (url.pathname === "/api/spar/evidence") return Response.json({kind:"complete"});
       assert.equal(url.pathname,"/api/spar");
-      if (!body) return Response.json(url.searchParams.has("game") ? game : {lines:[],games:[{id:"saved",name:"King pawn",result:game.result}]});
+      if (!body) {
+        if (url.searchParams.has("game") && failLatest) throw new Error("Saved game unavailable");
+        return Response.json(url.searchParams.has("game") ? game : {lines:[],games:[{id:"saved",name:"King pawn",result:game.result}]});
+      }
       const receipt = value => Response.json({...value,request:body.request,dataset:"profile"});
+      if (recoveryCase && body.kind === "move") {
+        learnerTiming.push(body.timing.status);
+        if (body.revision === 0) {
+          if (lostMove) { assert.equal(body.request,lostMove); return receipt(game); }
+          lostMove=body.request;
+          game={...game,revision:1,route:{fen:"",moves:["e2e4"]}};
+          throw new Error("Lost accepted response");
+        }
+        assert.equal(body.revision,2);
+        failLatest=true;
+        return Response.json({kind:"rejected",error:"Stale revision"});
+      }
+      if (recoveryCase && body.kind === "opponent") {
+        assert.equal(body.revision,1);
+        if (failOpponent) { failLatest=true; throw new Error("Maia response lost"); }
+        game={...game,revision:2,route:{fen:"",moves:["e2e4","e7e5"]}};
+        return receipt(game);
+      }
       if (body.kind === "move") {
         assert.equal(body.revision,0);
         assert.equal(body.movement,"e2e4");
@@ -120,6 +146,40 @@ test("mounted Spar resumes a learner decision and finishes while Maia waits", as
     assert.equal(JSON.parse(storage.get("tempo-spar-command:profile")).request,heldFinish);
     await act(async()=>lateFinish.resolve());
     assert.equal(storage.size,0);
+    // An accepted retry settles the journal even when its addressed reload
+    // fails, but the obsolete board must not admit another command.
+    recoveryCase=true;
+    game={...game,revision:0,route:{fen:"",moves:[]},free:false,departure:null,result:null};
+    await act(async()=>root.render(createElement(mod.exports.Spar,{key:"recovery"})));
+    await click("King pawn · Resume");
+    await act(async()=>playBoardMove(window,document.querySelector('[aria-label="Interactive chessboard"]'),"e2e4"));
+    for(let n=0;n<20&&!button("Retry saved request");n++) await act(async()=>new Promise(resolve=>setTimeout(resolve,25)));
+    failLatest=true;
+    await click("Retry saved request");
+    assert.equal(storage.size,0);
+    assert.ok(document.body.textContent.includes("Command accepted"));
+    assert.ok(!document.querySelector('[aria-label="Interactive chessboard"]'), "Stale board must be closed until addressed recovery");
+    assert.equal(button("End early for review"),undefined);
+    failLatest=false;
+    await click("Refresh saved game");
+    for(let n=0;n<20&&!document.body.textContent.includes("Your move");n++) await act(async()=>new Promise(resolve=>setTimeout(resolve,25)));
+    assert.ok(document.body.textContent.includes("Your move"));
+    await act(async()=>playBoardMove(window,document.querySelector('[aria-label="Interactive chessboard"]'),"g1f3"));
+    for(let n=0;n<20&&!button("Refresh saved game");n++) await act(async()=>new Promise(resolve=>setTimeout(resolve,25)));
+    assert.equal(learnerTiming.at(-1),"active", "Fresh learner turn after opponent-wait resume must not be marked interrupted");
+    assert.ok(document.body.textContent.includes("Command rejected"));
+    assert.ok(!document.querySelector('[aria-label="Interactive chessboard"]'), "Stale board must be closed until addressed recovery");
+    assert.equal(storage.size,0);
+    // Unknown opponent delivery also requires an authoritative reload before
+    // another model choice or learner command can be sent.
+    game={...game,revision:1,route:{fen:"",moves:["e2e4"]}};
+    failOpponent=true;
+    failLatest=false;
+    await click("Refresh saved game");
+    for(let n=0;n<20&&!document.body.textContent.includes("Maia outcome unknown");n++) await act(async()=>new Promise(resolve=>setTimeout(resolve,25)));
+    assert.ok(document.body.textContent.includes("Maia outcome unknown"));
+    assert.ok(!document.querySelector('[aria-label="Interactive chessboard"]'), "Stale board must be closed until addressed recovery");
+    assert.equal(button("Retry Maia"),undefined);
   } finally {
     model.resolve(); report.resolve(); lateMove.resolve(); lateFinish.resolve();
     await act(async()=>root.unmount());

@@ -28,6 +28,7 @@ export function Spar() {
   const [game, setGame] = useState(null);
   const [ply, setPly] = useState(null);
   const [pending, setPending] = useState(null);
+  const [recoveryGame, setRecoveryGame] = useState(null);
   const [busy, setBusy] = useState(false);
   const [opponentBusy, setOpponentBusy] = useState(false);
   const [error, setError] = useState("");
@@ -43,11 +44,11 @@ export function Spar() {
   const evidenceDelivery = useRef(null);
   const resumeDelivery = useRef(null);
   const listDelivery = useRef(null);
-  const resumed = useRef(false);
+  const resumed = useRef(null);
   const inFlight = useRef(false);
   const mounted = useRef(true);
   const view = useRef(null);
-  view.current = { dataset, color, game: game?.id };
+  view.current = { dataset, color, game: game?.id, revision:game?.revision };
   const journal = dataset && "tempo-spar-command:" + dataset;
   const visibleLines = catalog.lines.filter(line=>line.color===color);
   const selectedLine = visibleLines.find(line=>line.id===selected);
@@ -93,8 +94,8 @@ export function Spar() {
   }, [journal]);
   useEffect(() => {
     if (canMove) {
-      timer.current = { started: performance.now(), interrupted: document.hidden || resumed.current };
-      resumed.current = false;
+      timer.current = { started: performance.now(), interrupted: document.hidden || (resumed.current?.id === game.id && resumed.current.revision === game.revision) };
+      resumed.current = null;
     } else timer.current = null;
     const hide = () => { if (timer.current && document.hidden) timer.current.interrupted = true; };
     document.addEventListener("visibilitychange", hide);
@@ -105,7 +106,11 @@ export function Spar() {
     if (!mounted.current) return;
     if (!allowNew && view.current.game !== next.id) return;
     setGame(prior => allowNew || (prior?.id === next.id && prior.revision <= next.revision) ? next : prior);
-    if (allowNew) setPly(null);
+    if (allowNew) { setPly(null); setRecoveryGame(null); }
+  }
+  function closeForRecovery(id, message) {
+    if (!mounted.current) return;
+    setGame(null); setPly(null); setRecoveryGame(id); setError(message);
   }
   async function latest(id, signal) {
     const next = await readView(query(dataset, color, { game:id }), signal);
@@ -125,8 +130,10 @@ export function Spar() {
         settleJournal(journal,command);
         if (!mounted.current) return;
         setPending(null);
-        if (command.game) adopt(await latest(command.game), true);
-        else { setSelected(""); void refresh(); }
+        if (command.game) {
+          try { adopt(await latest(command.game), true); }
+          catch { closeForRecovery(command.game, "Command rejected. Refresh the saved game to continue."); return; }
+        } else { setSelected(""); void refresh(); }
         setError(result.error);
         return;
       }
@@ -143,7 +150,7 @@ export function Spar() {
         // from the already confirmed command before offering another move.
         if (retry) {
           try { adopt(await latest(result.id),true); }
-          catch (e) { setError("Command accepted. Reopen the saved game to refresh its position."); }
+          catch { closeForRecovery(result.id, "Command accepted. Refresh the saved game to continue."); }
         } else adopt(result,true);
       }
       if (command.kind === "move" && !result.result && !document.hidden && !evidenceDelivery.current) {
@@ -175,15 +182,19 @@ export function Spar() {
         return;
       }
       if (result?.request !== command.request || result.dataset !== dataset || result.id !== id) {
-        if (result?.kind !== "rejected") throw new Error("Unknown Maia outcome");
-        adopt(await latest(id, abort.signal));
+        throw new Error(result?.kind === "rejected" ? result.error : "Unknown Maia outcome");
       } else adopt(result);
     } catch (e) {
       if (!abort.signal.aborted && view.current.game === id) {
         setError(e.message);
         // A delivery timeout may follow an accepted move. Fetch the current
         // revision before any retry can be admitted.
-        try { adopt(await latest(id, abort.signal)); } catch {}
+        try { adopt(await latest(id, abort.signal)); }
+        catch {
+          if (!abort.signal.aborted && view.current.game === id && view.current.revision === revision) {
+            closeForRecovery(id, "Maia outcome unknown. Refresh the saved game to continue.");
+          }
+        }
       }
     } finally {
       if (opponentDelivery.current === abort) {
@@ -214,7 +225,8 @@ export function Spar() {
       setError("");
       const next = await latest(id, abort.signal);
       if (abort.signal.aborted) return;
-      resumed.current = true;
+      resumed.current = !next.result && position(next.route).turn() === next.line.color[0]
+        ? {id:next.id,revision:next.revision} : null;
       attemptedOpponent.current = null;
       adopt(next, true);
     } catch (e) {
@@ -264,6 +276,7 @@ export function Spar() {
     <h1>Spar</h1>
     {error && <p role="alert">{error}</p>}
     {pending && !busy && <button onClick={() => send(pending,true)}>Retry saved request</button>}
+    {recoveryGame && !game && <button disabled={busy || Boolean(pending)} onClick={()=>resume(recoveryGame)}>Refresh saved game</button>}
     {!game && <>
       <label>Side <select disabled={busy || Boolean(pending)} value={color} onChange={e=>{setColor(e.target.value);setSelected("");setDraft(null);setLineAfter("");}}>
         <option value="white">White</option><option value="black">Black</option>
