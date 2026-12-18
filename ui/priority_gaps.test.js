@@ -1767,3 +1767,20 @@ test("an obsolete addressed stale response cannot advance another selected gap",
   }));
   assert.match(screen.document.body.textContent, /Gap 2 of 2/);
 });
+
+
+test("priority confirmation reports conflicting learner branches even when there are no new replies", async t => {
+  let saves = 0;
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => Response.json(fixture),
+    preview: () => Response.json({ command: "conflicted", new_replies: 0, conflicts: [
+      {number: 2, proposed: [{reply: "Nf3"}, {reply: "d4"}]} ] }),
+    save: () => { saves++; return Response.json(saveReceipt); },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.until(() => screen.document.body.textContent.includes("proposed Nf3, d4"), "explicit learner conflict");
+  assert.match(screen.document.body.textContent, /Resolve the reply/);
+  assert.equal(saves, 0);
+});

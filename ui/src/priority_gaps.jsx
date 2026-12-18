@@ -454,11 +454,11 @@ function PriorityGaps({ dataset, onSettings, onDurableDenial, outsideStart, retu
         const result = await disposableAttempt(variant ? "coverage/variants/preview" : "coverage/preview",
           variant ? { ...draft, dataset } : draft, request.signal, AUTHORING_ATTEMPT_MS);
         if (request.signal.aborted) return null;
+        if (!variant && result?.conflicts?.length) {
+          throw new Error(result.conflicts.map(conflict => `Move ${conflict.number}: saved ${conflict.saved?.reply ?? "unresolved"}; proposed ${conflict.proposed.map(reply => reply.reply).join(", ")}. Resolve the reply on the board or in the pasted PGN.`).join(" "));
+        }
         if (!result?.command || (!variant && (result.batched || !result.new_replies))) {
           throw new Error("This continuation cannot be saved within the current gap. Check the line and try again.");
-        }
-        if (!variant && result.conflicts?.length) {
-          throw new Error(result.conflicts.map(conflict => `Move ${conflict.number}: saved ${conflict.saved?.reply ?? "unresolved"}; proposed ${conflict.proposed.map(reply => reply.reply).join(", ")}. Resolve the reply on the board or in the pasted PGN.`).join(" "));
         }
         return { dataset, draft, command: result.command };
       } finally {
