@@ -1315,8 +1315,13 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     libraryHidden = false;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
     assert.equal(document.querySelector(".analysis-pgn textarea"), null, "saved analysis must wait for profile and exact line disclosure");
+    unavailableSavedLinePage = true;
     await act(async () => confirmContext());
     holdContext = false;
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "temporary authorization failure conceals the retained draft");
+    assert.match(document.body.textContent, /Saved lines are temporarily unavailable/);
+    unavailableSavedLinePage = false;
+    await click("Retry saved line");
     assert.equal(document.querySelector(".analysis-pgn textarea").value || document.querySelector(".analysis-pgn textarea").defaultValue, "1. e4 c5 2. Nf3",
       "the same authorized saved analysis resumes its Lichess paste");
     browseHandoff = true;

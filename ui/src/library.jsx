@@ -96,7 +96,8 @@ function useList(endpoint, dataset) {
         }));
       } catch (failure) {
         if (!active || current.signal.aborted) return;
-        const error = { message: failure.message, append: appendPage, code: failure.code };
+        const error = { message: failure.message, append: appendPage, code: failure.code,
+          retryable: !["stale_dataset", "opening_answer_withheld"].includes(failure.code) };
         if (error.code === "stale_dataset") {
           retired = true;
           update(() => ({ ...emptyList, error }));
@@ -433,9 +434,13 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   useLayoutEffect(() => {
     if (!canUseLibrary) concealSavedView(undefined, !catalogChanged);
     else if (list.disclosureChange || list.error?.code === "opening_answer_withheld") {
-      concealSavedView(selectedRepertoire);
+      const retryAnalysis = retainedAnalysis && list.error?.retryable;
+      if (retryAnalysis) {
+        setSavedAnalysisCheck({ line: activeSavedAnalysis, error: list.error.message });
+      }
+      concealSavedView(selectedRepertoire, retryAnalysis);
     }
-  }, [canUseLibrary, catalogChanged, list.disclosureChange, list.error?.code, selectedRepertoire]);
+  }, [canUseLibrary, catalogChanged, list.disclosureChange, list.error, selectedRepertoire, retainedAnalysis, activeSavedAnalysis]);
   useEffect(() => {
     const hide = () => {
       if (document.hidden) {
