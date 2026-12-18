@@ -3,7 +3,6 @@ import { Chess } from "chess.js";
 import { api, disposableAttempt, readViewWithRetry, retryView, visibleRead } from "./api.js";
 import { play, position } from "./board.jsx";
 import { moveCue } from "./sounds.js";
-import { LichessAnalysis } from "./lichess_analysis.jsx";
 import { moveLabel, WorkspaceBoard, WorkspaceTools, useWorkspaceAnalysis, WorkspacePgnImport } from "./opening_workspace.jsx";
 import { repertoireKey } from "./repertoire_pages.js";
 import { decodeContinuation, readContinuation, resumeContinuation, subscribeContinuation } from "./opening_continuation.js";
@@ -172,6 +171,8 @@ export function OpeningBrowser({ sounds, onDraft, onSettings, readParkedDraft, o
 
 function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, onSettings, readParkedDraft, onStudyOpening, onCoverage, start, onStarted, renderEditor }) {
   const [session, setSession] = useState(fresh);
+  const [parkedTape, setParkedTape] = useState(null);
+  const externalTape = useRef(null);
   const [activeDataset, setActiveDataset] = useState(null);
   const [comparingEdit, setComparingEdit] = useState(false);
   const [notation, setNotation] = useState("");
@@ -232,12 +233,30 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   const history = useMemo(() => position({ fen: rootFen, moves: moveHistory }).history({ verbose: true }), [moveHistory]);
   // Keep the first departure of the original entry visible while rewinding it.
   const queryMoves = analysis ? shown : entered;
+  // Keep an explicitly exported saved tape in memory only. The board and
+  // authoring UI use the ordinary local position until a fresh, same-profile
+  // book read reauthorizes the exported position against its disclosure basis.
+  const resumeTape = parkedTape && dataset === parkedTape.dataset && activeDataset === dataset &&
+    session === parkedTape.origin && !notation && !pendingStart ? parkedTape : null;
+  if (parkedTape && ((dataset && dataset !== parkedTape.dataset) || session !== parkedTape.origin || notation || pendingStart || contextError)) {
+    setParkedTape(null);
+  }
   const { current: bookResult, retry, setExtra, busy } = useBook(dataset,
-    pendingStart?.route.moves ?? queryMoves, pendingStart?.book ?? selected, handoff?.request, () => {
+    pendingStart?.route.moves ?? resumeTape?.queryMoves ?? queryMoves,
+    pendingStart?.book ?? resumeTape?.origin.selected ?? selected, resumeTape ?? handoff?.request, () => {
+      setParkedTape(null);
       setSession(prior => usesSavedTape(prior.analysis) ? { ...prior, analysis: null } : prior);
     });
+  if (resumeTape && bookResult && !document.hidden) {
+    const matchingBook = bookResult.books?.some(item => item.repertoire.id === selected?.id && item.repertoire.color === selected?.color);
+    if (!bookResult.error && bookResult.replies_withheld === false && matchingBook &&
+        bookResult.disclosure_basis === resumeTape.analysis.disclosureBasis) {
+      setSession({ ...session, analysis: { ...resumeTape.analysis, pasteOpen: true } });
+    }
+    setParkedTape(null);
+  }
   // Pending reply content never becomes board input or ordinary catalog evidence.
-  const current = pendingStart ? null : bookResult;
+  const current = pendingStart || resumeTape ? null : bookResult;
   const authorizedBook = pendingStart && bookResult?.books?.length === 1 ? bookResult.books[0] : null;
   if (authorizedBook && bookResult.replies_withheld === false &&
       authorizedBook.repertoire.id === pendingStart.book.id &&
@@ -285,13 +304,20 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
   useLayoutEffect(() => sounds.cancel, [sounds, selected?.id, flipped, Boolean(analysis)]);
   useEffect(() => {
     const hide = () => {
-      if (document.hidden) {
-        setSession(prior => usesSavedTape(prior.analysis) ? { ...prior, analysis: null } : prior);
+      if (!document.hidden) return;
+      const exported = externalTape.current;
+      externalTape.current = null;
+      if (usesSavedTape(session.analysis)) {
+        const origin = { ...session, analysis: null };
+        if (exported?.session === session && exported.dataset === dataset && session.analysis.disclosureBasis) {
+          setParkedTape({ dataset, origin, analysis: session.analysis, queryMoves });
+        }
+        setSession(origin);
       }
     };
     document.addEventListener("visibilitychange", hide);
     return () => document.removeEventListener("visibilitychange", hide);
-  }, []);
+  }, [session, dataset, queryMoves]);
   useEffect(() => {
     if (!dataset) return;
     const retainedSession = usesSavedTape(session.analysis) ? { ...session, analysis: null } : session;
@@ -395,6 +421,7 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           departure={departureMove ? matched : undefined} moveLabelText={analysis ? "Analysis moves" : "Game moves"}
           onMove={ply < MAX_PLIES ? enter : undefined} onRejectedMove={() => sounds.play("illegal")} />
         {analysis && <WorkspacePgnImport route={route} color={orientation} scope={[dataset, selected?.id, selected?.color]}
+          initialOpen={Boolean(analysis.pasteOpen)} onExternal={() => { externalTape.current = { dataset, session }; }}
           onImport={(moves, variations) => setSession(prior => ({ ...prior, analysis: { ...prior.analysis, moves, variations, ply: moves.length } }))}
           onChoose={(moves, variations) => setSession(prior => ({ ...prior, analysis: { ...prior.analysis, moves, variations, ply: moves.length } }))} />}
         <form onSubmit={enterNotation} className="controls">
@@ -508,7 +535,6 @@ function OpeningBoard({ dataset, contextError, retryContext, sounds, onDraft, on
           <div className="controls">
             {onCoverage && dataset && selected && !replyWithheld && enteredRoute && <button type="button"
               onClick={() => onCoverage({ dataset, book: address(selected), route: enteredRoute })}>Check coverage from here</button>}
-            <LichessAnalysis route={route} color={orientation} opening />
           </div>
           {selected && noNewMove && !resumableDraft && analysis.lastGameMove &&
             <p>Play your reply here, or return to the game to check the full played line against this repertoire.</p>}

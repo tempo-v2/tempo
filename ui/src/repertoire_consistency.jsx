@@ -88,7 +88,7 @@ function PositionEvaluations({ board, reply, color, index }) {
   </>;
 }
 
-function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDisabled }) {
+function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDisabled, onAuthor }) {
   const { color, dataset, repertoire } = pair.address.basis.selection;
   const [activePosition, setActivePosition] = useState(null);
   const [routes, setRoutes] = useState(null);
@@ -98,6 +98,8 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
   const [previewError, setPreviewError] = useState("");
   const [previewing, setPreviewing] = useState(false);
   const reviewing = useRef(null);
+  const authoring = useRef(null);
+  const [authoringError, setAuthoringError] = useState("");
   const activeKey = pairKey(pair);
 
   useEffect(() => visibleRead(async signal => {
@@ -112,14 +114,34 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
 
   useEffect(() => {
     function visibilityChanged() {
-      if (document.hidden) reviewing.current?.abort();
+      if (document.hidden) { reviewing.current?.abort(); authoring.current?.abort(); }
     }
     document.addEventListener("visibilitychange", visibilityChanged);
     return () => {
       reviewing.current?.abort();
+      authoring.current?.abort();
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
-  }, []);
+  }, [pair]);
+
+  async function authorPosition(index, draft) {
+    if (!onAuthor || document.hidden || saveDisabled) return;
+    authoring.current?.abort();
+    const request = new AbortController();
+    authoring.current = request;
+    setAuthoringError("");
+    const reply = pair.replies[index];
+    try {
+      const result = await api("openings/consistency/reply", { dataset, repertoire, color, fen: reply.fen }, timed(request.signal, 1500), { requireJson: true });
+      if (request.signal.aborted || document.hidden || authoring.current !== request) return;
+      if (result.kind !== "saved" || !result.target?.card || !result.target.version) {
+        throw new Error(result.kind === "withheld" ? "This reply is hidden during your active Study exercise." : "The saved reply could not be verified. Scan again.");
+      }
+      onAuthor({ ...result.target, dataset }, draft);
+    } catch (error) {
+      if (!request.signal.aborted) setAuthoringError(error.message);
+    } finally { if (authoring.current === request) authoring.current = null; }
+  }
 
   async function previewMove(keep) {
     if (reviewing.current || document.hidden) return;
@@ -150,6 +172,7 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
           <h4>Position {index + 1} · Saved reply {reply.san}</h4>
           <PositionAnalysis fen={reply.fen} color={color} dataset={dataset} book={{ id: repertoire, color }}
             identity={activeKey + "/" + index} active={activePosition === index}
+            onAuthor={onAuthor && !saveDisabled ? draft => authorPosition(index, draft) : undefined}
             onOpen={() => setActivePosition(activePosition === index ? null : index)} />
           <p>{routes?.lines[index] ?? (routes?.limited ? "Saved route search limit reached"
             : routes || routesError ? "Saved route unavailable" : "Loading saved route…")}</p>
@@ -163,6 +186,7 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
         </article>;
       })}
     </div>
+    {authoringError && <p role="alert">{authoringError}</p>}
     {routesError && <p className="error" role="alert">{routesError}{" "}
       <button onClick={() => setRouteAttempt(value => value + 1)}>Retry saved routes</button>
     </p>}
@@ -191,7 +215,7 @@ function ReviewPair({ pair, evidence, analyze, analyzing, keepBoth, save, saveDi
   </section>;
 }
 
-export function RepertoireConsistency() {
+export function RepertoireConsistency({ renderEditor } = {}) {
   const { notify } = useNotifications();
   const repertoires = useRepertoirePages();
   const [dataset, setDataset] = useState("");
@@ -199,6 +223,7 @@ export function RepertoireConsistency() {
   const [contextError, setContextError] = useState("");
   const [selection, setSelection] = useState("");
   const [report, setReport] = useState(null);
+  const [authorEditor, setAuthorEditor] = useState(null);
   const [selected, setSelected] = useState("");
   const [pairSort, setPairSort] = useState(null);
   const [kept, setKept] = useState([]);
@@ -264,10 +289,12 @@ export function RepertoireConsistency() {
   const repertoire = repertoires.rows.find(entry => repertoireKey(entry) === selection);
   const pairs = (report?.pairs ?? []).filter(pair => !kept.includes(pairKey(pair))).sort((a, b) =>
     priority(evidence[pairKey(b)]) - priority(evidence[pairKey(a)]) || a.distance - b.distance);
-  const current = pairs.find(pair => pairKey(pair) === selected) ?? pairs[0];
+  const currentCandidate = pairs.find(pair => pairKey(pair) === selected) ?? pairs[0];
+  const current = currentCandidate?.address.basis.selection.dataset === dataset ? currentCandidate : null;
   const unchecked = pairs.filter(pair => canCompare(pair) && evidence[pairKey(pair)]?.status !== "compared");
 
   function clearReport() {
+    setAuthorEditor(null);
     engineRequest.current?.abort();
     setReport(null);
     setSelected("");
@@ -360,6 +387,12 @@ export function RepertoireConsistency() {
     }
   }
 
+  if (authorEditor && authorEditor.target.dataset === dataset && renderEditor) return renderEditor(authorEditor.target, {
+    analysisDraft: authorEditor.draft,
+    onCancel: () => setAuthorEditor(null),
+    onSaved: () => clearReport(),
+  });
+
   return <section aria-label="Review similar positions">
     <h1>Review similar positions</h1>
     <p>Find similar positions where you saved different replies. Use Stockfish to check whether either reply works in both positions.</p>
@@ -411,6 +444,7 @@ export function RepertoireConsistency() {
         <ReviewPair key={pairKey(current)} pair={current} evidence={evidence[pairKey(current)]}
           analyzing={analyzing} analyze={() => compare([current])} save={save}
           saveDisabled={saving || Boolean(pending)}
+          onAuthor={renderEditor && ((target, draft) => { if (activeDataset.current === target.dataset) setAuthorEditor({ target, draft }); })}
           keepBoth={() => setKept(previous => [...previous, pairKey(current)])} />
       </div> : kept.length > 0 && <p role="status">You kept both replies for every displayed pair.</p>}
     </>}

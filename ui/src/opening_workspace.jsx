@@ -196,21 +196,39 @@ export function useWorkspacePgnImport({ route, color, scope, onChoose, onImport,
   </>;
 }
 
-export function PositionAnalysis({ fen, color, dataset, book, identity, active, onOpen }) {
+export function PositionAnalysis({ fen, color, dataset, book, identity, active, onOpen, onAuthor }) {
   const [moves, setMoves] = useState([]);
+  const [variations, setVariations] = useState([]);
   const [ply, seek] = useState(0);
   const route = useMemo(() => ({ fen, moves: moves.slice(0, ply) }), [fen, moves, ply]);
   const game = useMemo(() => position(route), [route]);
   const history = useMemo(() => position({ fen, moves }).history({ verbose: true }), [fen, moves]);
   const analysis = useWorkspaceAnalysis({ game, route, book, dataset, active });
-  const select = move => { setMoves([...route.moves, move]); seek(ply + 1); };
+  function selectBranch(branch, imported = [], cursor = branch.length) {
+    const combined = [...new Map([moves, ...variations, ...imported, branch]
+      .filter(line => line.length).map(line => [line.join(" "), line])).values()];
+    setVariations(combined.filter(line => line.join(" ") !== branch.join(" ") &&
+      !combined.some(other => other.length > line.length && line.every((move, index) => other[index] === move))));
+    setMoves(branch);
+    seek(cursor);
+  }
+  const select = move => {
+    const next = [...route.moves, move];
+    const existing = [moves, ...variations].find(branch => next.every((uci, index) => branch[index] === uci));
+    selectBranch(existing ?? next, [], next.length);
+  };
   if (!active) return <><AnalysisBoard game={new Chess(fen)} orientation={color} identity={identity} locked />
     <button type="button" onClick={onOpen}>Analyze position</button></>;
   return <AnalysisWorkspace board={<WorkspaceBoard identity={identity} game={game} orientation={color}
     history={history} ply={ply} seek={seek} analysis={analysis} onMove={select}>
-    <WorkspacePgnImport route={route} color={color} scope={[dataset, book?.id, identity]} onChoose={branch => { setMoves(branch); seek(branch.length); }} />
+    <WorkspacePgnImport route={route} color={color} scope={[dataset, book?.id, identity]}
+      onImport={selectBranch} onChoose={selectBranch} />
+    {variations.length > 0 && <p>{variations.length + 1} draft branches</p>}
   </WorkspaceBoard>} tools={<WorkspaceTools game={game} analysis={analysis} book={book} dataset={dataset}
     practiceColor={color} comparison={false} onMove={select} />}>
+    {onAuthor && moves.length > 0 && <button type="button" onClick={() => {
+      if (!document.hidden) onAuthor({ fen, moves, variations, dataset, repertoire: book.id, color });
+    }}>Edit reply with draft branches</button>}
     <button type="button" onClick={onOpen}>Close analysis</button>
   </AnalysisWorkspace>;
 }
@@ -274,8 +292,8 @@ function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited,
     ? nearby.value.nearby?.find(item => item.example.position_id === pinned.position) : null;
   const current = distinctBook ? source.value.target : nearby.value.current;
   const movement = distinctBook ? source.value.first_move : nearby.value.coverage?.first_move;
-  const onEdit = renderEditor && (target => {
-    openEditor({ ...target, dataset });
+  const onEdit = renderEditor && ((target, analysisDraft) => {
+    openEditor({ target: { ...target, dataset }, analysisDraft });
     onEditing(true);
   });
   function closeEditor() {
@@ -284,8 +302,8 @@ function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited,
   }
   if (!visible && !editor) return null;
   return <section aria-label={visible ? "Similar positions" : undefined} className="opening-nearby">
-    {editor ? renderEditor(editor, {
-      authorized: visible,
+    {editor ? renderEditor(editor.target, {
+      analysisDraft: editor.analysisDraft, authorized: visible,
       onCancel: closeEditor,
       onSaved: updated => { closeEditor(); refresh(value => value + 1); onEdited?.(updated); },
     }) : !relevant ? <p>Step to your repertoire’s turn to compare saved replies.</p> : <>
@@ -315,7 +333,7 @@ function NearbyPositions({ visible, dataset, game, book, renderEditor, onEdited,
       {example && distinctBook && ["unavailable", "dataset_changed"].includes(source.value.kind) &&
         <p role="status">The current saved reply is unavailable.{" "}
           <button type="button" onClick={source.retry}>Retry current reply</button></p>}
-      {example && <ComparePositions key={scope + example.target.card} dataset={dataset} fen={fen} color={color} book={repertoire}
+      {example && <ComparePositions key={scope + example.target.card} dataset={dataset} fen={fen} color={color} books={[distinctBook ? origin : repertoire, repertoire]}
         current={current} movement={movement} result={example} onEdit={onEdit} />}
     </>}
   </section>;
@@ -359,7 +377,7 @@ function SavedMoveList({ dataset, target }) {
   </details>;
 }
 
-function ComparePositions({ dataset, fen, color, current, movement, result, onEdit, book }) {
+function ComparePositions({ dataset, fen, color, current, movement, result, onEdit, books }) {
   const [check, setCheck] = useState(false);
   const [activePosition, setActivePosition] = useState(null);
   const other = result.example.fen;
@@ -385,7 +403,8 @@ function ComparePositions({ dataset, fen, color, current, movement, result, onEd
         const alternative = sanAt(board, moves[1 - i]);
         return <article key={i}>
           <h4>{i === 0 ? "Current position" : "Similar saved position"}</h4>
-          <PositionAnalysis fen={board} color={color} dataset={dataset} book={book} identity={board}
+          <PositionAnalysis fen={board} color={color} dataset={dataset} book={books[i]} identity={board}
+            onAuthor={onEdit && targets[i] ? draft => onEdit(targets[i], draft) : undefined}
             active={activePosition === i} onOpen={() => setActivePosition(activePosition === i ? null : i)} />
           <dl>
             <dt>Saved reply</dt><dd>{saved ?? "Unavailable"}</dd>
