@@ -49,6 +49,8 @@ mod opening_line;
 mod opening_retry;
 mod opening_learning_store;
 mod opening_maia;
+mod spar;
+mod spar_analysis;
 mod opening_patterns;
 mod opening_study_branches;
 mod study_marks;
@@ -2335,9 +2337,24 @@ async fn observe_browser_request(request: axum::extract::Request, next: axum::mi
     response
 }
 
+async fn spar_read(State(op): State<application::SparRead>, axum::extract::Query(query): axum::extract::Query<spar::Browse>) -> ViewResult {
+    op.call(query).await
+}
+async fn spar_command(State(op): State<application::SparCommand>, Json(command): Json<spar::Command>) -> ApiResult {
+    op.call(command).await
+}
+async fn spar_evidence(State(op): State<application::SparEvidence>, Json(input): Json<spar::EvidenceRequest>) -> ApiResult {
+    op.call(input).await
+}
+async fn spar_report(State(op): State<application::SparReport>, Json(input): Json<spar::ReportRequest>) -> ApiResult {
+    op.call(input).await
+}
 fn browser_routes(app: &App) -> Router<App> {
     let preparation = app.study_preparation();
     Router::new()
+        .route("/api/spar/evidence", post(spar_evidence).layer(DefaultBodyLimit::max(2048)))
+        .route("/api/spar/report", post(spar_report).layer(DefaultBodyLimit::max(2048)))
+        .route("/api/spar", get(spar_read).post(spar_command).layer(DefaultBodyLimit::max(16 * 1024)))
         .merge(drill::routes())
         .route("/api/openings/repertoires", get(repertoires))
         .route(

@@ -1,0 +1,345 @@
+import React, { useEffect, useRef, useState } from "react";
+import { ChessBoard, position } from "./board.jsx";
+import { useWorkspaceAnalysis, WorkspaceTools } from "./opening_workspace.jsx";
+import { useRepertoirePages } from "./repertoire_pages.js";
+import { commandAttempt, readView } from "./api.js";
+
+const blank = color => ({ id: crypto.randomUUID(), color, repertoire: "", name: "", moves: [], revision: 0 });
+const query = (dataset, color, args = {}) => "spar?" + new URLSearchParams({ dataset, color, ...args });
+function settleJournal(key, command) {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key));
+    if (saved?.request === command.request && saved.dataset === command.dataset) sessionStorage.removeItem(key);
+  } catch {}
+}
+
+function PositionAnalysis({ game, route, dataset }) {
+  const analysis = useWorkspaceAnalysis({ game, route, dataset, active: true });
+  return <WorkspaceTools game={game} analysis={analysis} dataset={dataset} comparison={false}/>;
+}
+
+export function Spar() {
+  const [dataset, setDataset] = useState(null);
+  const [color, setColor] = useState("white");
+  const [catalog, setCatalog] = useState({ lines: [], games: [] });
+  const [draft, setDraft] = useState(null);
+  const [text, setText] = useState("");
+  const [selected, setSelected] = useState("");
+  const [game, setGame] = useState(null);
+  const [ply, setPly] = useState(null);
+  const [pending, setPending] = useState(null);
+  const [recoveryGame, setRecoveryGame] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [opponentBusy, setOpponentBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [report, setReport] = useState(null);
+  const [reportBusy, setReportBusy] = useState(false);
+  const [analysisOpen, setAnalysisOpen] = useState(false);
+  const [lineAfter, setLineAfter] = useState("");
+  const [gameAfter, setGameAfter] = useState("");
+  const timer = useRef(null);
+  const attemptedOpponent = useRef(null);
+  const opponentDelivery = useRef(null);
+  const reportDelivery = useRef(null);
+  const evidenceDelivery = useRef(null);
+  const resumeDelivery = useRef(null);
+  const listDelivery = useRef(null);
+  const resumed = useRef(null);
+  const inFlight = useRef(false);
+  const mounted = useRef(true);
+  const view = useRef(null);
+  view.current = { dataset, color, game: game?.id, revision:game?.revision };
+  const journal = dataset && "tempo-spar-command:" + dataset;
+  const visibleLines = catalog.lines.filter(line=>line.color===color);
+  const selectedLine = visibleLines.find(line=>line.id===selected);
+  const route = game?.route ?? { fen: "", moves: [] };
+  const board = position(route, ply ?? route.moves.length);
+  const learnerTurn = game && !game.result && board.turn() === game.line.color[0];
+  const canMove = learnerTurn && !busy && !pending && ply === null;
+  const { rows: repertoires, more: moreRepertoires, busy: repertoireBusy, error: repertoireError, load: loadRepertoires } =
+    useRepertoirePages(0, Boolean(draft && dataset), color, dataset);
+
+  useEffect(() => {
+    mounted.current = true;
+    const abort = new AbortController();
+    readView("context", abort.signal).then(value => setDataset(value.dataset)).catch(e => {
+      if (!abort.signal.aborted) setError(e.message);
+    });
+    return () => {
+      mounted.current = false;
+      abort.abort();
+      for (const delivery of [listDelivery, resumeDelivery, reportDelivery, opponentDelivery, evidenceDelivery]) delivery.current?.abort();
+    };
+  }, []);
+  async function refresh() {
+    if (!dataset || !mounted.current) return;
+    listDelivery.current?.abort();
+    const abort = new AbortController();
+    listDelivery.current = abort;
+    try {
+      const value = await readView(query(dataset, color, { line_after:lineAfter, game_after:gameAfter }), abort.signal);
+      if (!abort.signal.aborted && view.current.dataset === dataset && view.current.color === color) setCatalog(value);
+    } catch (e) {
+      if (!abort.signal.aborted && mounted.current) setError(e.message);
+    }
+  }
+  useEffect(() => {
+    if (!dataset) return;
+    void refresh();
+    return () => listDelivery.current?.abort();
+  }, [dataset, color, lineAfter, gameAfter]);
+  useEffect(() => {
+    if (!journal) return;
+    try { setPending(JSON.parse(sessionStorage.getItem(journal))); } catch {}
+  }, [journal]);
+  useEffect(() => {
+    if (canMove) {
+      timer.current = { started: performance.now(), interrupted: document.hidden || (resumed.current?.id === game.id && resumed.current.revision === game.revision) };
+      resumed.current = null;
+    } else timer.current = null;
+    const hide = () => { if (timer.current && document.hidden) timer.current.interrupted = true; };
+    document.addEventListener("visibilitychange", hide);
+    return () => document.removeEventListener("visibilitychange", hide);
+  }, [game?.id, game?.revision, canMove]);
+
+  function adopt(next, allowNew = false, recovered = false) {
+    if (!mounted.current) return;
+    if (!allowNew && (view.current.game !== next.id || view.current.revision > next.revision)) return;
+    if (recovered) {
+      resumed.current = !next.result && position(next.route).turn() === next.line.color[0]
+        ? {id:next.id,revision:next.revision} : null;
+    }
+    setGame(prior => allowNew || (prior?.id === next.id && prior.revision <= next.revision) ? next : prior);
+    if (allowNew) { setPly(null); setRecoveryGame(null); }
+  }
+  function closeForRecovery(id, message) {
+    if (!mounted.current) return;
+    setGame(null); setPly(null); setRecoveryGame(id); setError(message);
+  }
+  async function latest(id, signal) {
+    const next = await readView(query(dataset, color, { game:id }), signal);
+    if (next.id !== id || !Number.isInteger(next.revision) || !Array.isArray(next.route?.moves)) throw new Error("Invalid game response");
+    return next;
+  }
+  async function send(action, retry = false) {
+    if (inFlight.current || !dataset) return;
+    inFlight.current = true;
+    resumeDelivery.current?.abort();
+    const command = retry ? action : { ...action, dataset, request: crypto.randomUUID() };
+    setPending(command); setBusy(true); setError("");
+    try {
+      sessionStorage.setItem(journal, JSON.stringify(command));
+      const result = await commandAttempt("spar", command, 5000);
+      if (result?.kind === "rejected") {
+        settleJournal(journal,command);
+        if (!mounted.current) return;
+        setPending(null);
+        if (command.game) {
+          try { adopt(await latest(command.game), true, true); }
+          catch { closeForRecovery(command.game, "Command rejected. Refresh the saved game to continue."); return; }
+        } else { setSelected(""); void refresh(); }
+        setError(result.error);
+        return;
+      }
+      if (result?.request !== command.request || result.dataset !== dataset) throw new Error("Unknown command outcome");
+      const lineCommand = command.kind === "save_line" || command.kind === "delete_line";
+      if (!lineCommand && result.id !== (command.game ?? command.request)) throw new Error("Unknown game receipt");
+      settleJournal(journal,command);
+      if (!mounted.current) return;
+      setPending(null);
+      if (command.kind === "save_line") { setDraft(null); setSelected(result.id); }
+      else if (command.kind === "delete_line") { setDraft(null); setSelected(""); }
+      else {
+        // Exact retries may return an earlier revision. Reconcile separately
+        // from the already confirmed command before offering another move.
+        if (retry) {
+          try { adopt(await latest(result.id),true,true); }
+          catch { closeForRecovery(result.id, "Command accepted. Refresh the saved game to continue."); }
+        } else adopt(result,true);
+      }
+      if (command.kind === "move" && !result.result && !document.hidden && !evidenceDelivery.current) {
+        const abort = new AbortController();
+        evidenceDelivery.current = abort;
+        void commandAttempt("spar/evidence",{dataset,game:result.id,ply:result.route.moves.length-1},3000,abort.signal)
+          .catch(()=>{}).finally(()=>{if(evidenceDelivery.current===abort)evidenceDelivery.current=null;});
+      }
+      if (lineCommand) void refresh();
+    } catch (e) {
+      if (mounted.current) setError(e.message);
+    } finally {
+      inFlight.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  async function requestOpponent() {
+    if (opponentDelivery.current || !game || game.result || learnerTurn || document.hidden) return;
+    const id = game.id, revision = game.revision;
+    const abort = new AbortController();
+    opponentDelivery.current = abort;
+    setOpponentBusy(true); setError("");
+    const command = { kind:"opponent", dataset, request:crypto.randomUUID(), game:id, revision };
+    try {
+      const result = await commandAttempt("spar", command, 12000, abort.signal);
+      if (result?.kind === "opponent_unavailable") {
+        if (view.current.game === id) setError("Maia is busy or unavailable. Retry when ready.");
+        return;
+      }
+      if (result?.request !== command.request || result.dataset !== dataset || result.id !== id) {
+        throw new Error(result?.kind === "rejected" ? result.error : "Unknown Maia outcome");
+      } else adopt(result);
+    } catch (e) {
+      if (!abort.signal.aborted && view.current.game === id) {
+        setError(e.message);
+        // A delivery timeout may follow an accepted move. Fetch the current
+        // revision before any retry can be admitted.
+        try { adopt(await latest(id, abort.signal),false,true); }
+        catch {
+          if (!abort.signal.aborted && view.current.game === id && view.current.revision === revision) {
+            closeForRecovery(id, "Maia outcome unknown. Refresh the saved game to continue.");
+          }
+        }
+      }
+    } finally {
+      if (opponentDelivery.current === abort) {
+        opponentDelivery.current = null;
+        if (mounted.current) setOpponentBusy(false);
+      }
+    }
+  }
+  useEffect(() => {
+    const key = game && game.id + ":" + game.revision;
+    if (game && !game.result && !learnerTurn && !pending && !busy && attemptedOpponent.current !== key) {
+      attemptedOpponent.current = key;
+      void requestOpponent();
+    }
+  }, [game?.id, game?.revision, pending, busy, learnerTurn]);
+  useEffect(() => () => {
+    opponentDelivery.current?.abort();
+    opponentDelivery.current = null;
+    setOpponentBusy(false);
+  }, [game?.id]);
+
+  async function resume(id) {
+    if (inFlight.current || pending) return;
+    resumeDelivery.current?.abort();
+    const abort = new AbortController();
+    resumeDelivery.current = abort;
+    try {
+      setError("");
+      const next = await latest(id, abort.signal);
+      if (abort.signal.aborted) return;
+      attemptedOpponent.current = null;
+      adopt(next, true, true);
+    } catch (e) {
+      if (!abort.signal.aborted) setError(e.message);
+    }
+  }
+  function edit(line) {
+    setDraft(line); setText(line.moves.join(" "));
+  }
+  let preview = null;
+  if (draft) {
+    try { preview = position({ fen:"", moves:text.trim().split(/\s+/).filter(Boolean) }); } catch {}
+  }
+  function move(movement) {
+    const t = timer.current;
+    const timing = t && !t.interrupted ? { status:"active", ms:Math.round(performance.now()-t.started) } : {status:t?.interrupted ? "interrupted" : "unknown"};
+    void send({kind:"move",game:game.id,revision:game.revision,movement,timing});
+  }
+  async function prepareReport() {
+    reportDelivery.current?.abort();
+    const abort = new AbortController();
+    reportDelivery.current = abort;
+    const id = game.id, revision = game.revision;
+    setReportBusy(true);
+    try {
+      const result = await commandAttempt("spar/report",{dataset,game:id},5000,abort.signal);
+      if (result?.game !== id || result.revision !== revision) throw new Error("Report unavailable");
+      if (!abort.signal.aborted && view.current.game === id) setReport(result);
+    } catch {
+      if (!abort.signal.aborted && view.current.game === id) setReport({failed:true});
+    } finally {
+      if (!abort.signal.aborted && view.current.game === id) setReportBusy(false);
+    }
+  }
+  useEffect(() => {
+    setReport(null); setAnalysisOpen(false); setReportBusy(false);
+    if (game?.result) void prepareReport();
+    return () => reportDelivery.current?.abort();
+  }, [game?.id, game?.result]);
+
+  function finding(label, value) {
+    if (!value) return null;
+    const status = {unknown:"Unknown",no_departure:"No identified departure",departure:"Different from saved learner reply",no_saved_continuation:"No saved continuation"}[value.status] ?? value.status;
+    return <p>{label} · {status} {value.ply !== undefined && <button onClick={()=>{ setPly(value.ply); setAnalysisOpen(true); }}>Review ply {value.ply+1}</button>}</p>;
+  }
+  return <section>
+    <h1>Spar</h1>
+    {error && <p role="alert">{error}</p>}
+    {pending && !busy && <button onClick={() => send(pending,true)}>Retry saved request</button>}
+    {recoveryGame && !game && <button disabled={busy || Boolean(pending)} onClick={()=>resume(recoveryGame)}>Refresh saved game</button>}
+    {!game && <>
+      <label>Side <select disabled={busy || Boolean(pending)} value={color} onChange={e=>{setColor(e.target.value);setSelected("");setDraft(null);setLineAfter("");}}>
+        <option value="white">White</option><option value="black">Black</option>
+      </select></label>
+      <label>Named line <select value={selected} onChange={e=>setSelected(e.target.value)}>
+        <option value="">Choose a line</option>{visibleLines.map(line=><option key={line.id} value={line.id}>{line.name}</option>)}
+      </select></label>
+      {visibleLines.length === 51 && <button onClick={()=>{setLineAfter(visibleLines.at(-1).id);setSelected("");}}>More lines</button>}
+      {lineAfter && <button onClick={()=>{setLineAfter("");setSelected("");}}>First lines</button>}
+      <button disabled={!selectedLine || busy || Boolean(pending)} onClick={()=>send({kind:"start",line:selectedLine.id,color,line_revision:selectedLine.revision})}>Start game</button>
+      <button onClick={()=>edit(blank(color))}>Create line</button>
+      <button disabled={!selectedLine} onClick={()=>edit(selectedLine)}>Edit line</button>
+      {draft && <div>
+        <label>Name <input value={draft.name} onChange={e=>setDraft({...draft,name:e.target.value})}/></label>
+        <label>Repertoire <select value={draft.repertoire} onChange={e=>setDraft({...draft,repertoire:e.target.value})}>
+          <option value="">Choose repertoire</option>{repertoires.map(r=><option key={r.id} value={r.id}>{r.example_line}</option>)}
+        </select></label>
+        {(moreRepertoires || repertoireError) && <button disabled={repertoireBusy} onClick={()=>loadRepertoires(moreRepertoires)}>Load repertoires</button>}
+        <label>Moves (UCI, e.g. e2e4 e7e5) <input value={text} onChange={e=>setText(e.target.value)}/></label>
+        {preview ? <ChessBoard game={preview} orientation={color} identity="spar-preview"
+          locked={preview.isGameOver()} legal={preview.moves({verbose:true}).map(m=>m.from+m.to+(m.promotion??""))}
+          onMove={movement=>setText(value=>[value.trim(),movement].filter(Boolean).join(" "))}/> : <p>Invalid move sequence</p>}
+        <button disabled={!preview || !draft.name || !draft.repertoire || !text.trim() || busy || Boolean(pending)} onClick={()=>send({kind:"save_line",line:{...draft,moves:text.trim().split(/\s+/)}})}>Save line</button>
+        <button disabled={!text.trim()} onClick={()=>setText(text.trim().split(/\s+/).slice(0,-1).join(" "))}>Remove last line move</button>
+        <button onClick={()=>setDraft(null)}>Cancel</button>
+        {draft.revision > 0 && <button disabled={busy || Boolean(pending)} onClick={()=>send({kind:"delete_line",line:draft.id,revision:draft.revision})}>Remove line</button>}
+      </div>}
+      <h2>Saved games</h2>
+      {catalog.games.map(g=><p key={g.id}><button disabled={busy || Boolean(pending)} onClick={()=>resume(g.id)}>{g.name} · {g.result ?? "Resume"}</button></p>)}
+      {catalog.games.length === 51 && <button onClick={()=>setGameAfter(catalog.games.at(-1).id)}>More games</button>}
+      {gameAfter && <button onClick={()=>setGameAfter("")}>First games</button>}
+    </>}
+    {game && <>
+      <h2>{game.line.name}</h2>
+      <p>{game.result ?? (learnerTurn ? "Your move" : opponentBusy ? "Waiting for Maia…" : "Maia's move")} · {game.free ? "Free play" : "Named line"}</p>
+      <ChessBoard game={board} identity={game.id} orientation={game.line.color} legal={canMove ? board.moves({verbose:true}).map(m=>m.from+m.to+(m.promotion??"")) : []} locked={!canMove} onMove={move} timeline={game.result ? {seek:setPly,ply:ply??route.moves.length,end:route.moves.length} : undefined}/>
+      {!game.result && <>
+        {!learnerTurn && !opponentBusy && !busy && !pending && <button onClick={requestOpponent}>Retry Maia</button>}
+        {learnerTurn && game.draw_claim && <button disabled={busy || Boolean(pending)} onClick={()=>send({kind:"claim_draw",game:game.id,revision:game.revision})}>Claim draw</button>}
+        <button disabled={busy || Boolean(pending)} onClick={()=>send({kind:"finish",game:game.id,revision:game.revision,resign:false})}>End early for review</button>
+        <button disabled={busy || Boolean(pending)} onClick={()=>send({kind:"finish",game:game.id,revision:game.revision,resign:true})}>Resign</button>
+      </>}
+      {game.result && <>
+        <h3>Replay</h3>
+        <button onClick={()=>setPly(Math.max(0,(ply??route.moves.length)-1))}>Previous</button>
+        <span> {ply??route.moves.length} / {route.moves.length} </span>
+        <button onClick={()=>setPly(Math.min(route.moves.length,(ply??route.moves.length)+1))}>Next</button>
+        <button onClick={()=>setAnalysisOpen(value=>!value)}>{analysisOpen?"Close analysis":"Analyze position"}</button>
+        {analysisOpen && <PositionAnalysis dataset={dataset} game={board} route={{...route,moves:route.moves.slice(0,ply??route.moves.length)}}/>}
+        <p>Named-line departure {game.departure===null ? "None" : <button onClick={()=>{setPly(game.departure);setAnalysisOpen(true);}}>Review ply {game.departure+1}</button>}</p>
+        {reportBusy && <p role="status">Preparing report…</p>}
+        {report?.failed && <><p>Report unavailable.</p><button onClick={prepareReport}>Retry report</button></>}
+        {report && !report.failed && <>
+          {finding("Learner repertoire",report.learner)}
+          {finding("Opponent continuation",report.opponent)}
+          <p>Mate-in-one check · {report.tactics.status === "complete" ? "Complete" : "Partial"}</p>
+          {report.tactics.missed.map(f=><p key={f.ply}>Missed mate in one <button onClick={()=>{setPly(f.ply);setAnalysisOpen(true);}}>Review ply {f.ply+1}</button></p>)}
+          <p>Other tactic checks skipped.</p>
+        </>}
+      </>}
+      <button disabled={busy || Boolean(pending)} onClick={()=>{setGame(null);setPly(null);void refresh();}}>Saved games</button>
+    </>}
+  </section>;
+}

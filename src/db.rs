@@ -37,7 +37,8 @@ const OPENING_ROUTE_MISS_SCHEMA: i32 = 100;
 const STOCKFISH_CACHE_SCHEMA: i32 = 101;
 const STOCKFISH_SIDECAR_SCHEMA: i32 = 102;
 const OPENING_RETRY_SPACING_SCHEMA: i32 = 103;
-pub(crate) const SCHEMA: i32 = 104;
+const DAILY_QUEUE_PREFERENCES_SCHEMA: i32 = 104;
+pub(crate) const SCHEMA: i32 = 105;
 const DAILY_QUEUE_PREFERENCES: &str = include_str!("daily_queue_preferences.sql");
 const OPENING_RETRY_SPACING: &str = include_str!("opening_retry_spacing.sql");
 const GAME_MATERIAL_MATE_WITHDRAWALS: &str = "CREATE TABLE game_material_mate_withdrawals (
@@ -249,10 +250,15 @@ impl Database {
 
     #[cfg(test)]
     pub(crate) fn remove_opening_retry_fixture(db: &Connection) -> Result<()> {
-        // These fixtures rewind before schema 100, so later cache state must
-        // also be absent when they rehearse the original migration path.
+        // These disposable fixtures rewind before schema 100. Later cache and
+        // Spar tables must also be absent when rehearsing prior migrations.
         db.execute_batch(
             "DROP TABLE IF EXISTS stockfish_cache;
+             DROP TABLE IF EXISTS spar_ply_evidence;
+             DROP TABLE IF EXISTS spar_reports;
+             DROP TABLE IF EXISTS spar_receipts;
+             DROP TABLE IF EXISTS spar_games;
+             DROP TABLE IF EXISTS spar_lines;
              DROP VIEW current_opening_route_pause;
              DROP VIEW active_opening_route_identity;
              DROP TRIGGER opening_catalog_line_epoch_insert;
@@ -794,8 +800,11 @@ impl Database {
         if version == STOCKFISH_CACHE_SCHEMA {
             db.execute_batch(include_str!("stockfish_cache.sql"))?;
         }
-        if version >= SCHEMA {
+        if version >= DAILY_QUEUE_PREFERENCES_SCHEMA {
             db.execute_batch(DAILY_QUEUE_PREFERENCES)?;
+        }
+        if version >= SCHEMA {
+            db.execute_batch(include_str!("spar.sql"))?;
         }
         db.pragma_update(None, "user_version", version)?;
         db.execute_batch("COMMIT;")?;
@@ -827,6 +836,12 @@ impl Database {
         }
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous = Self::version(&tx)?;
+        if previous == DAILY_QUEUE_PREFERENCES_SCHEMA {
+            tx.execute_batch(include_str!("spar.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA)?;
+            tx.commit()?;
+            return crate::game_tactic_reconcile::finish(&mut db);
+        }
         if matches!(previous, OPENING_ROUTE_MISS_SCHEMA | STOCKFISH_CACHE_SCHEMA | STOCKFISH_SIDECAR_SCHEMA | OPENING_RETRY_SPACING_SCHEMA) {
             ensure!(Self::current_game_layout(&tx)?
                     && Self::has_legacy_stockfish_cache(&tx)? == (previous == STOCKFISH_CACHE_SCHEMA),
@@ -838,6 +853,7 @@ impl Database {
                 tx.execute_batch(OPENING_RETRY_SPACING)?;
             }
             tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
+            tx.execute_batch(include_str!("spar.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA)?;
             tx.commit()?;
             return crate::game_tactic_reconcile::finish(&mut db);
@@ -877,6 +893,7 @@ impl Database {
         crate::opening_line::migrate_current_first_ply(&tx)?;
         ensure!(Self::current_game_layout(&tx)?, "earlier candidate layout is unsupported");
         tx.execute_batch(DAILY_QUEUE_PREFERENCES)?;
+        tx.execute_batch(include_str!("spar.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA)?;
         tx.commit()?;
         crate::game_tactic_reconcile::finish(&mut db)
@@ -1773,6 +1790,75 @@ fn upgrade_assessment_kind(db: &Connection) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn spar_schema_104_preserves_retained_learning_receipts_and_games() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("spar-predecessor.sqlite");
+        let mut db = Database::create(&path, DAILY_QUEUE_PREFERENCES_SCHEMA)?;
+        let dataset = dataset(&db)?;
+        let fen = crate::chess::fen(&crate::chess::position("")?);
+        db.execute(
+            "INSERT INTO cards(id,kind,title,color,fen,position_id,answers) VALUES('tactic','tactic','Predecessor tactic','white',?1,'tactic','[\"e2e4\"]')",
+            [fen],
+        )?;
+        while !crate::queue_store::seed_batch(&mut db)? {}
+        crate::daily_store::prepare_test_day(&mut db, chrono::Utc::now().timestamp())?;
+        let issued = crate::review::next(
+            &mut db,
+            crate::study::Next {
+                after: None,
+                dataset: Some(dataset.clone()),
+            },
+        )?
+        .ok_or_else(|| anyhow::anyhow!("missing Study prompt"))?;
+        let intent = || crate::study::AnswerIntentV1 {
+            attempt: issued.attempt,
+            dataset: dataset.clone(),
+            action: crate::study::AnswerAction::Play("e2e4".into()),
+        };
+        let receipt = serde_json::to_value(crate::review::answer(&mut db, intent())?)?;
+        assert_eq!(receipt["rating"], "Good");
+        let pgn = crate::chess::parse_pgn("[White \"Learner\"]\n[Black \"Opponent\"]\n[Result \"0-1\"]\n\n1. f3 e5 2. g4 Qh4# 0-1",false,1)?.remove(0);
+        let candidate = crate::games::archive_game(pgn?, "Learner")?;
+        ensure!(
+            matches!(
+                crate::games::accept_game(&db, &candidate)?,
+                crate::games::Acceptance::Added(_)
+            ),
+            "Expected retained game"
+        );
+        let preserved = |db: &Connection| -> Result<String> {
+            Ok(db.query_row("SELECT json_object(
+                'learning',(SELECT json_group_array(json_array(card_id,stability,difficulty,last_at,due_at)) FROM learning),
+                'attempts',(SELECT json_group_array(json_array(id,card_id,submission,result)) FROM attempts),
+                'games',(SELECT json_group_array(id) FROM games),
+                'issued',(SELECT count(*) FROM queue_issued),'prepared',(SELECT count(*) FROM prepared_queue))",[],|r|r.get(0))?)
+        };
+        let before = preserved(&db)?;
+        drop(db);
+        Database::migrate_games(&path)?;
+        let mut db = Database::open(&path)?;
+        assert_eq!(dataset, super::dataset(&db)?);
+        assert_eq!(Database::version(&db)?, SCHEMA);
+        assert_eq!(preserved(&db)?, before);
+        let changes = db.total_changes();
+        assert_eq!(
+            serde_json::to_value(crate::review::answer(&mut db, intent())?)?,
+            receipt
+        );
+        assert_eq!(db.total_changes(), changes);
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM spar_games", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(
+            db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))?,
+            "ok"
+        );
+        Ok(())
+    }
+
     use super::*;
 
     #[test]

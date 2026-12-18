@@ -1035,3 +1035,23 @@ mod tests {
         Ok(())
     }
 }
+
+/// Game outcome uses the actual route, including repetition history.
+pub(crate) fn spar_outcome(route: &Route) -> Result<(Option<String>, bool)> {
+    let mut board = position(&route.fen)?;
+    let mut counts = BTreeMap::new();
+    *counts.entry(position_id(&board)).or_insert(0) += 1;
+    for movement in &route.moves {
+        let legal = parse_move(&board, movement)?;
+        board.play_unchecked(legal);
+        *counts.entry(position_id(&board)).or_insert(0) += 1;
+    }
+    let repetitions = counts[&position_id(&board)];
+    let claim = repetitions >= 3 || board.halfmoves() >= 100;
+    let result = if board.is_checkmate() {
+        Some(format!("{} wins by checkmate", color_name(!board.turn())))
+    } else if board.is_stalemate() || board.is_insufficient_material() || board.halfmoves() >= 150 || repetitions >= 5 {
+        Some("Draw".into())
+    } else { None };
+    Ok((result, claim))
+}

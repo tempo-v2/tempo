@@ -30,6 +30,11 @@ case "${1:-develop}" in
         exit 1
       fi
     }
+    check_boundary db::tests::spar_schema_104_preserves_retained_learning_receipts_and_games
+    check_boundary spar::tests::persisted_game_retries_and_ignores_unrelated_repertoire
+    check_boundary spar::tests::report_marks_changed_repertoire_basis_unknown
+    check_boundary spar::tests::weighted_choice_and_draw_rules
+    check_boundary spar::tests::routed_spar_game_and_study_are_independent
     check_boundary db::interactive::move_glyphs::tests::settled_address_discloses_evidence_and_answer_never_reads_it
     check_boundary move_glyph_batch::tests::partial_defense_and_engine_change_retry_with_one_coherent_root
     check_boundary move_glyph_batch::tests::sacrifice_requires_the_solution_to_offer_the_captured_piece
@@ -577,7 +582,7 @@ case "${1:-develop}" in
     check_boundary opening_line::tests::opening_pattern_feed_counts_only_accepted_graded_plays
     check_boundary games::tests::archive_page_reads_only_projected_facts
     check_boundary games::tests::addressed_replay_reads_only_projected_facts
-    time npm --prefix ui test -- board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js
+    time npm --prefix ui test -- spar.test.js board-shortcuts.test.js position_note.test.js games.test.js opening-patterns.test.js opening-variants.test.js opening-analysis.test.js opening-browser.test.js opening-focus.test.js settings.test.js study-availability.test.js study-counts.test.js study-card-actions.test.js opening-line.test.js drill.test.js priority_gaps.test.js threat-overlay.test.js opening-workspace.test.js coverage-journal.test.js analysis-handoff.test.js
     check_boundary writer::tests::forecast_keeps_ordinary_capacity_and_waits_behind_both_ordinary_queues
     check_boundary writer::tests::study_claims_first_and_general_lanes_resume_in_order
     check_boundary db::interactive::tests::study_next_issues_before_older_unrelated_writes

@@ -119,3 +119,7 @@ mod tests {
         Ok(())
     }
 }
+
+pub(crate) fn one_move_roots(board: &Chess) -> Vec<String> {
+    mates_in_one(board).map(uci).collect()
+}

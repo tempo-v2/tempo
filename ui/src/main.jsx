@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import "@tempo-v2/core-components/styles.css";
 import "./style.css";
 import { Study } from "./study.jsx";
+import { Spar } from "./spar.jsx";
 import { Drill } from "./drill.jsx";
 import { commandAttempt, readView } from "./api.js";
 import { StudyOpeningEditor, renderComparisonEditor } from "./edit_opening.jsx";
@@ -70,7 +71,7 @@ async function settleOpeningStart(journal, saved, intent) {
   return { receipt };
 }
 
-const tabs = { Study: "Daily study", Drill: "Drill", Openings: "Openings", Tactics: "Tactics", Games: "Games", Activity: "Activity", Settings: "Settings" };
+const tabs = { Study: "Daily study", Drill: "Drill", Spar: "Spar", Openings: "Openings", Tactics: "Tactics", Games: "Games", Activity: "Activity", Settings: "Settings" };
 const openingTabs = {
   Browse: "Browse", Library: "Repertoires", "Opening Patterns": "Opening Patterns",
   Gaps: "Coverage gaps", "Review similar positions": "Review similar positions",
@@ -418,6 +419,7 @@ function App({ privateAccess }) {
         libraryJump={libraryJump} onLibraryJump={setLibraryJump}
         onBacklogStudy={setBacklogStudySource}
         playbackDelayMs={openingPlayback.delay} showLichessAnalysis={!privateAccess} onEditCard={editCard} />}
+      {page === "Spar" && <Spar />}
       {page === "Games" && <Games sounds={sounds} jump={game} addOpening={addOpening}
         openBoard={openBoard} onOpeningPatterns={openPatterns} onPracticeTactic={practiceGameTactic} settings={() => setPage("Settings")} />}
       {page === "Activity" && <Activity />}

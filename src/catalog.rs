@@ -3432,3 +3432,27 @@ pub(crate) fn extend_game_puzzle_recency(
     )?;
     Ok(())
 }
+
+/// A Spar report may claim a different saved reply only from one current,
+/// unheld, non-retired published card at the addressed position.
+pub(crate) fn spar_comparison_reply_at(
+    db: &Connection, position: &str, repertoire: &str, color: &str,
+) -> Result<AuthoredReply> {
+    let mut query = db.prepare_cached(
+        "SELECT answer_version,quarantined,retired,answers FROM current_opening_cards
+         WHERE repertoire_id=?1 AND position_id=?2 AND color=?3 LIMIT 2",
+    )?;
+    let mut rows = query.query((repertoire,position,color))?;
+    let Some(row) = rows.next()? else { return Ok(AuthoredReply::Missing); };
+    let version: Option<String> = row.get(0)?;
+    let held: bool = row.get(1)?;
+    let retired: bool = row.get(2)?;
+    let answers: String = row.get(3)?;
+    if held || retired || rows.next()?.is_some() {
+        return Ok(AuthoredReply::Conflict);
+    }
+    Ok(match (version,serde_json::from_str::<[String;1]>(&answers)) {
+        (Some(version),Ok([uci])) if !version.is_empty() => AuthoredReply::Expected{uci,version},
+        _ => AuthoredReply::Unusable,
+    })
+}
