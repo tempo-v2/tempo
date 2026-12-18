@@ -438,3 +438,54 @@ test("Workspace PGN preview fences old positions, destination changes and reopen
     }
   }
 });
+
+test("long Lichess export opens the current setup position and retains the complete download and import anchor", async t => {
+  const dir = fileURLToPath(new URL(".", import.meta.url));
+  const { outputFiles: [bundle] } = await build({
+    absWorkingDir: dir, stdin: { resolveDir: dir, contents: `
+      export { LichessAnalysis } from "./src/lichess_analysis.jsx";
+      export { analysisPgnRoutes } from "./src/analysis_pgn.js";
+    ` }, bundle: true, platform: "node", format: "cjs", external: ["react", "react-dom"], write: false,
+  });
+  const module = { exports: {} };
+  new Function("require", "module", "exports", bundle.text)(createRequire(import.meta.url), module, module.exports);
+  const { LichessAnalysis, analysisPgnRoutes } = module.exports;
+  const { document, window } = parseHTML("<html><body><main></main></body></html>");
+  const previous = Object.fromEntries(["document", "window", "IS_REACT_ACT_ENVIRONMENT"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  Object.assign(globalThis, { document, window, IS_REACT_ACT_ENVIRONMENT: true });
+  const root = createRoot(document.querySelector("main"));
+  try {
+    const game = new Chess();
+    game.move("e4");
+    game.move("e5");
+    const fen = game.fen();
+    const moves = [...Array.from({ length: 240 }, () => ["g1f3", "g8f6", "f3g1", "f6g8"]).flat(), "g1f3"];
+    const displayed = new Chess(fen);
+    for (const move of moves) displayed.move(move);
+    let opened = false;
+    await act(async () => root.render(createElement(LichessAnalysis, {
+      route: { fen, moves }, color: "black", opening: true, onOpen: () => { opened = true; },
+    })));
+    const [link, download] = document.querySelectorAll("a");
+    assert.equal(link.textContent, "Analyze current position on Lichess");
+    assert.equal(decodeURIComponent(new URL(link.getAttribute("href")).pathname.split("/standard/")[1]), displayed.fen());
+    assert.equal(new URL(link.getAttribute("href")).searchParams.get("color"), "black");
+    assert.notEqual(displayed.fen(), fen);
+    assert.equal(download.getAttribute("download"), "tempo-opening.pgn");
+    const replay = new Chess();
+    replay.loadPgn(decodeURIComponent(download.getAttribute("href").split(",")[1]));
+    assert.equal(replay.fen(), displayed.fen());
+    assert.deepEqual(replay.history({ verbose: true }).map(move => move.lan), moves);
+    await act(async () => link.click());
+    assert.ok(opened);
+    assert.deepEqual(analysisPgnRoutes({ main: { fen: displayed.fen(), moves: ["b8c6"] },
+      variations: [{ fen: displayed.fen(), moves: ["g8f6"] }] }, { fen, moves }),
+      [[...moves, "b8c6"], [...moves, "g8f6"]]);
+  } finally {
+    await act(async () => root.unmount());
+    for (const [key, descriptor] of Object.entries(previous)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});

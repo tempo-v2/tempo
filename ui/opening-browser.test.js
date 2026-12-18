@@ -499,6 +499,8 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
   let foreignSavedLinePage = false;
   let withheldSavedLinePage = false;
   let savedLineBasis = "first disclosure";
+  let savedLineRevision = 3;
+  let nestedSavedLineReads = 0;
   let changedSavedLinePage = false;
   let unavailableSavedLinePage = false;
   let libraryHidden = false;
@@ -574,6 +576,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         return Response.json({ kind: "ready", basis: "a".repeat(64), affected: [] });
       case "/api/openings/edit": {
         if (browseHandoff && url.searchParams.get("card") === nearbySicilian.card) {
+          nestedSavedLineReads++;
           return Response.json({ kind: "editable", dataset, id: "similar-sicilian", repertoire_id: "saved", color: "white",
             name: "Similar Sicilian edit", ply: 4, start_at: 0, revision: 1,
             route: { fen: gameRoute.fen, moves: [...sicilianEntry, "b1c3"] } });
@@ -631,7 +634,7 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
         const rows = Array.from({ length: 100 }, (_, offset) => {
           const number = start + offset;
           return { dataset, id: `line-${number}`, name: `${dataset} saved line ${number}`,
-            repertoire_id: "saved", color: "white", start_at: 0, revision: 3,
+            repertoire_id: "saved", color: "white", start_at: 0, revision: savedLineRevision,
             route: acceptedStartMode ? { fen: gameRoute.fen, moves: [...sicilianEntry, "b1c3"] } : gameRoute };
         });
         return Response.json({ kind: "page", disclosure_basis: savedLineBasis, rows });
@@ -1299,6 +1302,104 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     await click("A saved line 0");
     await click("Analyze position");
     assert.ok(button("Back to saved line"), "the authorized saved line is mounted in analysis");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "1. e4 c5 2. Nf3";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    holdContext = true;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null);
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "saved analysis must wait for profile and exact line disclosure");
+    await act(async () => confirmContext());
+    holdContext = false;
+    assert.equal(document.querySelector(".analysis-pgn textarea").value || document.querySelector(".analysis-pgn textarea").defaultValue, "1. e4 c5 2. Nf3",
+      "the same authorized saved analysis resumes its Lichess paste");
+    browseHandoff = true;
+    await click("Similar positions");
+    await waitForHandoff(() => button("Nc3 · Distance 2"), "saved-line comparison");
+    await click("Nc3 · Distance 2");
+    await click("Edit similar reply");
+    await waitForHandoff(() => document.querySelector(".opening-nearby .analysis-pgn a"), "nested saved-line editor");
+    await act(async () => document.querySelector(".opening-nearby .analysis-pgn a").click());
+    await act(async () => {
+      const textarea = document.querySelector(".opening-nearby .analysis-pgn textarea");
+      textarea.value = "3. Nc3 d6";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    holdContext = true;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    const nestedBeforeReturn = nestedSavedLineReads;
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector("textarea"), null, "the pending outer scope conceals both saved line and nested editor");
+    assert.equal(nestedSavedLineReads, nestedBeforeReturn, "the nested editor cannot reauthorize while its outer context is unresolved");
+    await act(async () => confirmContext());
+    holdContext = false;
+    await waitForHandoff(() => document.querySelector(".opening-nearby .analysis-pgn textarea"), "nested saved-line reauthorization");
+    const nestedPaste = document.querySelector(".opening-nearby .analysis-pgn textarea");
+    assert.equal(nestedPaste.value || nestedPaste.defaultValue, "3. Nc3 d6");
+    assert.equal(nestedSavedLineReads, nestedBeforeReturn + 1);
+    await click("Back to comparison");
+    browseHandoff = false;
+    await click("Back to saved line");
+    await click("Edit line");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "1. e4 e5 2. Nf3";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector("textarea"), null, "saved edit is undisclosed while hidden");
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector(".analysis-pgn textarea").value || document.querySelector(".analysis-pgn textarea").defaultValue, "1. e4 e5 2. Nf3",
+      "the same authorized saved edit resumes its Lichess paste");
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    savedLineRevision++;
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector("textarea"), null, "revision change cannot disclose retained edit");
+    assert.match(document.body.textContent, /saved line changed or is unavailable/);
+    await click("Back to saved lines");
+    savedLineRevision--;
+    await click("Load more");
+    for (let page = 0; page < 5; page++) {
+      await act(async () => document.querySelector('nav[aria-label="Saved repertoire lines pages"] button:last-child').click());
+    }
+    await click("A saved line 100");
+    await click("Analyze position");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    const laterReadStart = savedLineReads.length;
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.ok(document.querySelector(".analysis-pgn textarea"), "later-page analysis is restored from its exact bounded page");
+    assert.deepEqual(savedLineReads.slice(laterReadStart), [
+      { expected: "A", after: null, basis: "" },
+      { expected: "A", after: "line-99", basis: savedLineBasis },
+    ]);
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    const priorBasis = savedLineBasis;
+    savedLineBasis = "changed during later page";
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    assert.equal(document.querySelector(".analysis-pgn textarea"), null, "changed later-page disclosure refuses retained analysis");
+    await click("Back to saved lines");
+    savedLineBasis = priorBasis;
+    await click("A saved line 0");
+    await click("Analyze position");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
     libraryHidden = true;
     await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
     assert.equal(button("Back to saved line"), undefined, "the selected saved analysis is concealed on hide");
@@ -1316,6 +1417,24 @@ test("mounted App fences opening drafts and resumes post-settlement edits across
     assert.match(document.body.textContent, /Tempo profile changed/);
     assert.doesNotMatch(document.body.textContent, /[AB] saved line 0/);
     assert.equal(Boolean(button("Retry list")), false);
+
+    dataset = "A";
+    await openLibrary();
+    await click("Browse moves");
+    await click("A saved line 0");
+    await click("Analyze position");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    holdContext = true;
+    libraryHidden = true;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    libraryHidden = false;
+    await act(async () => document.dispatchEvent(new window.Event("visibilitychange")));
+    dataset = "B";
+    await act(async () => confirmContext());
+    holdContext = false;
+    assert.match(document.body.textContent, /Tempo profile changed/);
+    assert.equal(document.querySelector(".analysis-pgn"), null, "a retained saved analysis cannot cross profiles");
+    assert.equal(button("Back to saved line"), undefined);
 
     dataset = "A";
     await openLibrary();

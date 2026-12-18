@@ -23,7 +23,7 @@ import {
 
 const repertoireLinesPath = (book, dataset) => repertoirePath(book) + "/lines?" + new URLSearchParams({ dataset });
 
-const emptyList = { rows: [], error: null, busy: false, more: false, disclosureChange: null };
+const emptyList = { rows: [], error: null, busy: false, more: false, disclosureChange: null, disclosureBasis: null };
 
 function useList(endpoint, dataset) {
   const [list, setList] = useState(() => ({ ...emptyList, session: { endpoint, dataset } }));
@@ -89,6 +89,7 @@ function useList(endpoint, dataset) {
         tail = page.at(-1)?.id;
         update(({ rows }) => ({
           disclosureChange,
+          disclosureBasis: basis,
           rows: appendPage ? [...rows, ...page] : page,
           more: page.length === 100,
           error: null,
@@ -135,8 +136,8 @@ function useList(endpoint, dataset) {
       document.removeEventListener("visibilitychange", visibilityChanged);
     };
   }, [session]);
-  const { rows, busy, more, error, disclosureChange } = list;
-  return { rows, busy, more, error, disclosureChange, load, refresh };
+  const { rows, busy, more, error, disclosureChange, disclosureBasis } = list;
+  return { rows, busy, more, error, disclosureChange, disclosureBasis, load, refresh };
 }
 
 export function More({ list }) {
@@ -267,6 +268,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
   const [selectedEdit, setEditing] = useState(null);
   const [confirmedReply, setConfirmedReply] = useState(null);
   const [selectedLine, setOpening] = useState(null);
+  const [savedAnalysisProof, setSavedAnalysisProof] = useState(null);
+  const [savedAnalysisCheck, setSavedAnalysisCheck] = useState(null);
   const [dataset, setDataset] = useState(null);
   const [contextVerified, setContextVerified] = useState(false);
   const [libraryProfileChanged, setLibraryProfileChanged] = useState(false);
@@ -283,8 +286,13 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     if (catalogChanged) setLibraryProfileChanged(true);
   }, [catalogChanged]);
   const canUseLibrary = Boolean(catalogDataset) && !catalogChanged;
-  const editing = canUseLibrary ? selectedEdit : null;
-  const opening = canUseLibrary ? selectedLine : null;
+  const activeSavedAnalysis = selectedEdit && !selectedEdit.initialMovement
+    ? selectedEdit : analysisPly !== null ? selectedLine : null;
+  const retainedAnalysis = activeSavedAnalysis && savedAnalysisProof?.line === activeSavedAnalysis;
+  const savedAnalysisAuthorized = Boolean(!document.hidden && canUseLibrary && (!retainedAnalysis ||
+    savedAnalysisCheck?.line === activeSavedAnalysis && savedAnalysisCheck.ready));
+  const editing = canUseLibrary || retainedAnalysis && selectedEdit === activeSavedAnalysis ? selectedEdit : null;
+  const opening = canUseLibrary || retainedAnalysis && selectedLine === activeSavedAnalysis ? selectedLine : null;
   const draftProfileChanged = Boolean(draftDataset &&
     (dataset && !matchingDraftDataset || catalogChanged));
   const canUseDraftProfile = contextVerified && matchingDraftDataset && !catalogChanged &&
@@ -399,20 +407,20 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     sourceRequest.current = null;
     setCheckingReplacement(false);
   }
-  const concealSavedView = useEffectEvent(scope => {
+  const concealSavedView = useEffectEvent((scope, preserveAnalysis = false) => {
     if (!scope && renameToast.current) {
       dismiss(renameToast.current);
       renameToast.current = null;
     }
     const inScope = line => line && (!scope ||
       line.repertoire_id === scope.id && line.color === scope.color && line.dataset === scope.dataset);
-    if (inScope(selectedLine)) {
+    if (inScope(selectedLine) && !(preserveAnalysis && retainedAnalysis && selectedLine === activeSavedAnalysis)) {
       setOpening(null);
       setAnalysisPly(null);
       setAnalysisLineChanged(false);
       setPly(0);
     }
-    if (inScope(selectedEdit)) setEditing(null);
+    if (inScope(selectedEdit) && !(preserveAnalysis && retainedAnalysis && selectedEdit === activeSavedAnalysis)) setEditing(null);
     if (!scope || (confirmedReply?.book.id === scope.id && confirmedReply.book.color === scope.color)) {
       setConfirmedReply(null);
     }
@@ -423,13 +431,18 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     }
   });
   useLayoutEffect(() => {
-    if (!canUseLibrary) concealSavedView();
+    if (!canUseLibrary) concealSavedView(undefined, !catalogChanged);
     else if (list.disclosureChange || list.error?.code === "opening_answer_withheld") {
       concealSavedView(selectedRepertoire);
     }
-  }, [canUseLibrary, list.disclosureChange, list.error?.code, selectedRepertoire]);
+  }, [canUseLibrary, catalogChanged, list.disclosureChange, list.error?.code, selectedRepertoire]);
   useEffect(() => {
-    const hide = () => { if (document.hidden) setContextVerified(false); };
+    const hide = () => {
+      if (document.hidden) {
+        setSavedAnalysisCheck(null);
+        setContextVerified(false);
+      }
+    };
     document.addEventListener("visibilitychange", hide);
     return () => {
       document.removeEventListener("visibilitychange", hide);
@@ -736,6 +749,42 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     }
   }, undefined, { refreshOnReturn: true }), [contextAttempt]);
   useEffect(() => {
+    if (!canUseLibrary || !retainedAnalysis || savedAnalysisCheck || document.hidden) return;
+    const { line, after, basis } = savedAnalysisProof;
+    function admit(rows) {
+      const found = Array.isArray(rows) && !rows.some(row => row.dataset !== line.dataset) &&
+        rows.find(row => row.id === line.id && row.dataset === line.dataset &&
+          row.repertoire_id === line.repertoire_id && row.color === line.color && row.revision === line.revision &&
+          row.start_at === line.start_at && row.route?.fen === line.route.fen &&
+          JSON.stringify(row.route.moves) === JSON.stringify(line.route.moves));
+      setSavedAnalysisCheck(found ? { line, ready: true } : { line, error: "The saved line changed or is unavailable. Return to saved lines to reopen it." });
+    }
+    // A just-refreshed first page already provides the addressed authority.
+    // For a retained later page use its existing cursor and disclosure basis.
+    if (scopedRepertoire?.id === line.repertoire_id && scopedRepertoire.color === line.color) {
+      if (!list.disclosureBasis || list.error || list.busy) return;
+      if (!after || list.disclosureBasis !== basis) {
+        admit(after ? null : list.rows);
+        return;
+      }
+    }
+    const query = new URLSearchParams({ disclosure_basis: after ? basis : "" });
+    if (after) query.set("after", after);
+    return visibleRead(async signal => {
+      try {
+        const page = await readViewWithRetry(repertoireLinesPath({ id: line.repertoire_id, color: line.color }, line.dataset)
+          + "&" + query, signal);
+        if (signal.aborted || document.hidden) return;
+        admit(page?.kind === "page" && page.disclosure_basis && (!after || page.disclosure_basis === basis) ? page.rows : null);
+      } catch (failure) {
+        if (!signal.aborted && !document.hidden) {
+          if (failure.code === "stale_dataset") setLibraryProfileChanged(true);
+          setSavedAnalysisCheck({ line, error: failure.message });
+        }
+      }
+    });
+  }, [canUseLibrary, retainedAnalysis, savedAnalysisProof, savedAnalysisCheck, scopedRepertoire, list.disclosureBasis, list.rows, list.error, list.busy]);
+  useEffect(() => {
     if (!nameRefresh || !canUseLibrary) return;
     const { entry, view } = nameRefresh;
     return visibleRead(async signal => {
@@ -838,7 +887,17 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       repertoire_id: saveDestination.id, initialMovement: preview.proposed });
   }
 
+  function retainSavedAnalysis(line) {
+    const index = list.rows.findIndex(row => row.id === line.id);
+    const pageStart = index >= 0 ? Math.floor(index / 100) * 100 : 0;
+    const after = pageStart ? list.rows[pageStart - 1].id : "";
+    setSavedAnalysisProof({ line, after, basis: list.disclosureBasis ?? "" });
+    setSavedAnalysisCheck({ line, ready: true });
+  }
+
   function openEditor(line) {
+    if (!canUseLibrary) return;
+    retainSavedAnalysis(line);
     setConfirmedReply(null);
     cancelSource();
     setEditing(line);
@@ -859,7 +918,17 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
     focusReplay.current = false;
     if (!desktop) replayHeading.current?.focus();
   }, [desktop, opening, ply]);
-  if (opening && analysisPly !== null) return <AnalyzeLine key={opening.id}
+  function savedAnalysisStatus() {
+    if (savedAnalysisAuthorized) return null;
+    const message = contextFailure || savedAnalysisCheck?.error;
+    return <section aria-label="Saved line authorization">
+      <p role={message ? "alert" : "status"}>{message || "Checking the saved line…"}</p>
+      {contextFailure && <button onClick={() => setContextAttempt(value => value + 1)}>Retry profile check</button>}
+      {!contextFailure && savedAnalysisCheck?.error && <button onClick={() => { list.load(); setSavedAnalysisCheck(null); }}>Retry saved line</button>}
+      <button onClick={() => { setEditing(null); setOpening(null); setAnalysisPly(null); }}>Back to saved lines</button>
+    </section>;
+  }
+  if (opening && analysisPly !== null) return <><AnalyzeLine key={opening.id} authorized={savedAnalysisAuthorized}
     line={opening} startPly={analysisPly} sounds={sounds} backLabel="Back to saved line" authored onAuthor={onAuthor}
     onBack={() => {
       setAnalysisPly(null);
@@ -869,8 +938,8 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       if (updated.repertoire?.id === opening.repertoire_id) setAnalysisLineChanged(true);
       refreshSavedRepertoire(updated.repertoire, updated.dataset);
       setSavedRevision(value => value + 1);
-    }} />;
-  if (editing) return <EditOpening line={editing} sounds={sounds} onAuthor={onAuthor} onCancel={() => setEditing(null)}
+    }} />{savedAnalysisStatus()}</>;
+  if (editing) return <><EditOpening authorized={savedAnalysisAuthorized} line={editing} sounds={sounds} onAuthor={onAuthor} onCancel={() => setEditing(null)}
     initialPly={editing.initialMovement ? editing.ply : null} initialMovement={editing.initialMovement}
     saveLabel={editing.initialMovement ? "Confirm reply replacement" : undefined}
     onTerminalRejection={editing.initialMovement ? rejectBrowserReplacement : undefined}
@@ -910,7 +979,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
       refreshSavedRepertoire(updated.repertoire, entry.command.dataset);
       setSavedRevision(revision => revision + 1);
       onSaved();
-    }} />;
+    }} />{savedAnalysisStatus()}</>;
   const hasBoard = Boolean(opening || drafting);
   const showGameDraft = gameDraft && drafting;
   function browseRepertoire(entry) {
@@ -1173,7 +1242,7 @@ export function Openings({ fromGame, beginCreate, onSaved, sounds, onContinuatio
             <div className="controls">
               {onStudyOpening && <button disabled={!canUseLibrary} onClick={() => studyLine(opening)}>Study line</button>}
               <button className="primary" disabled={lineEditBlocked} onClick={() => openEditor(opening)}>Edit line</button>
-              <button type="button" onClick={() => setAnalysisPly(ply)}>Analyze position</button>
+              <button type="button" onClick={() => { retainSavedAnalysis(opening); setAnalysisPly(ply); }}>Analyze position</button>
               {creating ? <button onClick={() => {
                 setOpening(null);
                 setDraftPaused(false);

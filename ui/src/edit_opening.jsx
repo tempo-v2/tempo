@@ -629,21 +629,27 @@ function AddressedOpeningEditor({ target, sounds, onCancel, onSaved, onReload,
     setState({ kind: "failed", message: error.message, code: error.code,
       activity: error.activity, authorization: error.authorization });
   }
-  useEffect(() => visibleRead(async signal => {
-    try {
-      const line = await readViewWithRetry("openings/edit?" + query, signal);
-      if (signal.aborted || document.hidden) return;
-      if (line?.kind === "editable" && line.dataset === dataset) {
-        const key = JSON.stringify([line.dataset, line.id, line.revision, line.ply, line.route]);
-        setWitness(previous => previous?.key === key ? previous : { key, line });
-        setState({ kind: "editable" });
-      } else {
-        setState({ kind: "unavailable" });
+  useLayoutEffect(() => {
+    if (!parentAuthorized) setState(null);
+  }, [parentAuthorized]);
+  useEffect(() => {
+    if (!parentAuthorized) return;
+    return visibleRead(async signal => {
+      try {
+        const line = await readViewWithRetry("openings/edit?" + query, signal);
+        if (signal.aborted || document.hidden) return;
+        if (line?.kind === "editable" && line.dataset === dataset) {
+          const key = JSON.stringify([line.dataset, line.id, line.revision, line.ply, line.route]);
+          setWitness(previous => previous?.key === key ? previous : { key, line });
+          setState({ kind: "editable" });
+        } else {
+          setState({ kind: "unavailable" });
+        }
+      } catch (error) {
+        if (!signal.aborted && !document.hidden) failed(error);
       }
-    } catch (error) {
-      if (!signal.aborted && !document.hidden) failed(error);
-    }
-  }, undefined, { refreshOnReturn: true }), [query, dataset, load]);
+    }, undefined, { refreshOnReturn: true });
+  }, [query, dataset, load, parentAuthorized]);
   async function unlock() {
     setState(null);
     try {
@@ -706,9 +712,8 @@ export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdite
     scope: [line.dataset, line.repertoire_id, line.color, line.id, line.revision],
     onImport: (branch, others) => { setAuthorStart(previous => Math.min(previous ?? ply, ply)); setMoves(branch); setVariations(others); setPly(branch.length); },
     onChoose: (branch, others) => { setMoves(branch); setVariations(others); setPly(branch.length); } });
-  if (!authorized) return null;
-  return <section aria-label="Opening analysis">
-    <h1>Analyze position</h1>
+  return <section aria-label={authorized ? "Opening analysis" : undefined}>
+    {authorized && <><h1>Analyze position</h1>
     {stale && <p role="status">The saved line changed. This board still shows the line you opened.</p>}
     <div className="controls" inert={editing || undefined}>
       <button type="button" onClick={onBack}>{backLabel}</button>
@@ -718,8 +723,8 @@ export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdite
         setAuthorStart(null);
         setPly(startPly);
       }}>Back to original line</button>
-    </div>
-    <AnalysisWorkspace board={<div inert={editing || undefined}>
+    </div></>}
+    <AnalysisWorkspace board={authorized && <div inert={editing || undefined}>
         <WorkspaceBoard game={game} focusTimeline orientation={line.color} identity={line.id} history={history} ply={ply} seek={setPly}
           threatActive={!editing}
           onMove={ply < 1024 ? explore : undefined} onRejectedMove={() => sounds.play("illegal")} analysis={analysis} />
@@ -730,7 +735,7 @@ export function AnalyzeLine({ line, startPly, sounds, backLabel, onBack, onEdite
           catch (problem) { setAuthorError(problem.message); }
         }}>Add analysis line to repertoire</button>}
         {authorError && <p role="alert">{authorError}</p>}
-      </div>} tools={<WorkspaceTools game={game} analysis={analysis} book={book} practiceColor={line.color} dataset={line.dataset}
+      </div>} tools={<WorkspaceTools visible={authorized} game={game} analysis={analysis} book={book} practiceColor={line.color} dataset={line.dataset}
         next={next} onMove={explore}
         playedMove={!authored && route.moves.every((move, index) => move === line.route.moves[index]) ? line.route.moves[ply] : undefined}
         onEditing={setEditing} onEdited={updated => {
