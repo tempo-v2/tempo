@@ -50,6 +50,14 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
   const [firstMoves, secondMoves] = [first, second].map(game => game.history({ verbose: true }));
   const firstFen = firstMoves[15].before;
   const secondFen = secondMoves[15].before;
+  const extendedBoard = new Chess(firstFen);
+  extendedBoard.move("d5");
+  const extensionFen = extendedBoard.fen();
+  const extension = [extendedBoard.moves({ verbose: true })[0]];
+  extendedBoard.move(extension[0].lan);
+  extension.push(extendedBoard.moves({ verbose: true })[0]);
+  const extensionMoves = extension.map(move => move.lan);
+  const extensionPgn = `9. ${extension[0].san} ${extension[1].san}`;
   const dataset = "profile";
   const book = "black-italian";
   const current = { card: "a".repeat(64), version: "opening:1:current" };
@@ -85,6 +93,7 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
         }
       case "/api/openings/pgn":
         assert.equal(input.variations, true);
+        if (input.pgn === extensionPgn) return Response.json({ main: { fen: extensionFen, moves: extensionMoves }, variations: [] });
         return Response.json({ main: { fen: firstFen, moves: ["b4c3"] }, variations: [{ fen: firstFen, moves: ["d7d5"] }] });
       case "/api/openings/engine-moves":
         if (holdStockfish) await new Promise(resolve => heldStockfish.push(resolve));
@@ -226,8 +235,16 @@ test("Study opens the issued reply, compares a saved d5, and recovers an edit wi
     await click("Import PGN branches");
     await click("View imported branch 2");
     assert.match(document.body.textContent, /2 imported branches/);
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = extensionPgn;
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
+    assert.match(document.body.textContent, /2 imported branches/, "the second import retains the earlier alternative");
     await click("Add imported branches to repertoire");
-    assert.deepEqual(authoringHandoffs, [{ fen: left.route.fen, moves: [...left.route.moves.slice(0, 15), "d7d5"],
+    assert.deepEqual(authoringHandoffs, [{ fen: left.route.fen, moves: [...left.route.moves.slice(0, 15), "d7d5", ...extensionMoves],
       variations: [[...left.route.moves.slice(0, 15), "b4c3"]], start_at: 15, dataset, color: "black",
       destination: { id: book, color: "black", example_line: left.name } }]);
     assert.equal(saved.length, 0, "branch handoff is not a Study edit command");

@@ -192,8 +192,15 @@ test("mounted Games requests a new replay threat independently of its automatic 
   t.mock.method(globalThis, "fetch", async (path, options) => {
     switch (new URL(path, "http://tempo.test").pathname) {
       case "/api/context": return Response.json({ dataset: activeDataset });
-      case "/api/openings/pgn":
+      case "/api/openings/pgn": {
+        const body = JSON.parse(options.body);
+        if (body.pgn === "2... d6 3. d4") {
+          const anchor = new Chess();
+          for (const move of ["e4", "c5", "Nf3"]) anchor.move(move);
+          return Response.json({ main: { fen: anchor.fen(), moves: ["d7d6", "d2d4"] }, variations: [] });
+        }
         return Response.json({ main: { fen: "", moves: ["e2e4", "c7c5", "g1f3"] }, variations: [{ fen: "", moves: ["e2e4", "e7e5", "f1c4"] }] });
+      }
       case "/api/games": return Response.json([game], { headers: { "x-tempo-archive-basis": "replay" } });
       case "/api/games/jobs": return Response.json([]);
       case "/api/games/archive/reviewed-game": return Response.json(game);
@@ -267,7 +274,15 @@ test("mounted Games requests a new replay threat independently of its automatic 
       textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
     });
     await click("Import PGN branches");
+    await act(async () => document.querySelector(".analysis-pgn a").click());
+    await act(async () => {
+      const textarea = document.querySelector(".analysis-pgn textarea");
+      textarea.value = "2... d6 3. d4";
+      textarea.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    await click("Import PGN branches");
     await click("Add analysis line to repertoire");
+    assert.deepEqual(handoffs[0].moves, ["e2e4", "c7c5", "g1f3", "d7d6", "d2d4"]);
     assert.equal(handoffs[0].start_at, 1, "the rewound PGN anchor owns the handoff");
     assert.deepEqual(handoffs[0].destination, repertoire, "ordinary game authoring keeps its selected repertoire");
     assert.equal(handoffs[0].color, game.learner_color);
