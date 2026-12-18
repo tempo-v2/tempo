@@ -989,4 +989,7 @@ main:has(> .coverage-workspace > .priority-gap-review) {
 main:has(> .coverage-workspace > .scoped-gap-review) > .section-nav,
 .coverage-workspace:has(> .scoped-gap-review) > .coverage-views { display: none; }
 .scoped-gap-review .priority-analysis-workspace { grid-template-columns: minmax(0, 1fr); }
-@media (min-width: 900px) { .scoped-gap-review .priority-analysis-workspace { grid-template-columns: minmax(0, 48%) minmax(0, 1fr); } }
+@media (min-width: 900px) { .scoped-gap-review .priority-analysis-workspace { grid-template-columns: minmax(0, min(48%, max(18rem, calc(100dvh - 14rem)))) minmax(0, 1fr); } }
+
+.scoped-gap-review .priority-gap-toolbar { margin-bottom: .65rem; }
+.scoped-gap-review .analysis-result-accessible { margin: 0; }

@@ -1194,15 +1194,14 @@ function DatasetGaps({
       {report.gaps.length>0 && <button disabled={blockedSelection} onClick={()=>open(0)}>Work on next gap</button>}
       </div>
       {gap && report.scan.variant && <section>
-        <h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3>
-        <p>{lead(report,gap).text}</p>
-        {markAction}
+        <h3 className="analysis-result-accessible" ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3>
+        <p className="analysis-result-accessible">{lead(report,gap).text}</p>
         {selectedId === report.scan.variant && book?.id === report.scan.repertoire && book?.color === report.scan.color
           ? <GapAnalysisWorkspace key={currentEvidence}
             route={{ fen: report.scan.route.fen, moves: [...report.scan.route.moves, ...gap.moves] }}
             draftCache={analysisDrafts} draftKey={JSON.stringify([dataset, report.id, disclosureBasis, gapIndex])}
             color={report.scan.color} dataset={dataset} book={report.scan.repertoire} owner={report.scan.variant}
-            saveDisabled={blocked || variantSaveBlocked} onSettings={onSettings}
+            actions={markAction} saveDisabled={blocked || variantSaveBlocked} onSettings={onSettings}
             pastedPgn={gapInput?.pgn ?? ""}
             onPastedPgn={pgn => gapDraft.update({ dataset, address: gapAddress, pgn })}
             onWithheld={() => withholdVariantReport(gapAddress, withheldReportMessage)}
@@ -1245,13 +1244,12 @@ function DatasetGaps({
               dataset={dataset} onWithheld={withholdVariantReport} save={payload => submitVariant(payload, gapDraft.submit)} />
           </details>}
       </section>}
-      {gap && !report.scan.variant && <section><h3 ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3><p>{lead(report,gap).text}</p>
-        {markAction}
+      {gap && !report.scan.variant && <section><h3 className="analysis-result-accessible" ref={gapHeading} tabIndex={-1}>Your {report.scan.color} reply</h3><p className="analysis-result-accessible">{lead(report,gap).text}</p>
         {!saved && <GapAnalysisWorkspace key={currentEvidence}
           route={{ fen: report.scan.route.fen, moves: [...report.scan.route.moves, ...gap.moves] }}
           draftCache={analysisDrafts} draftKey={JSON.stringify([dataset, report.id, disclosureBasis, gapIndex])}
           color={report.scan.color} dataset={dataset} book={report.scan.repertoire} owner={report.scan.repertoire}
-          saveDisabled={blocked || hasReplacements} onSettings={onSettings}
+          actions={markAction} saveDisabled={blocked || hasReplacements} onSettings={onSettings}
           pastedPgn={draft.pgn ?? ""} onPastedPgn={pgn => { clearPreview(); update({ pgn, stagedReply: null }); }}
           onWithheld={() => withholdReport(report.id, withheldReportMessage, disclosureBasis)}
           onConfirm={pgn => {
@@ -1271,7 +1269,7 @@ function DatasetGaps({
           onClick={() => { clearPreview(); update({stagedReply:null,replacements:noReplacements}); }}>
           Use pasted line’s own lead-in
         </button>}
-        <div className="controls">
+        {(edit.pgn || pendingSave || hasReplacements || currentPreview) && <div className="controls">
           <button disabled={blocked || !edit.pgn}
             onClick={() => run(() => previewDraft(edit, replacements))}>Preview</button>
           {pendingSave
@@ -1282,7 +1280,7 @@ function DatasetGaps({
               : <button disabled={blocked || !!trim || !currentPreview || conflicts.length > 0 ||
                     currentPreview.responses.some(reply => reply.status === "conflict")}
                   onClick={() => save({ draft: currentPreview.draft, command: currentPreview.command }, currentPreview.batched)}>Save to repertoire</button>}
-        </div>
+        </div>}
         {currentPreview && <p role="status">{currentPreview.new_replies} new {currentPreview.new_replies === 1 ? "reply" : "replies"} · {conflicts.length ? `${conflicts.length} ${conflicts.length === 1 ? "conflict" : "conflicts"}` : "No remaining conflicts"}</p>}
         {!!conflicts.length && <TempoDataTable key={currentPreview.command} label="Repertoire conflicts"
           rows={conflicts} rowKey={conflict => conflict.position} columnOrder={["position", "saved", "pasted", "resolution"]}
