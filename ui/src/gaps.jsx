@@ -695,7 +695,8 @@ function DatasetGaps({
         }
       }
       const stale = e.code === "stale_gap" || e.code === "gap_save_interrupted";
-      if(stale || e.code==="opening_reply_conflict" || e.code==="replacement_over_budget" || e.code==="replacement_preview_unavailable") {
+      if(stale || e.code==="opening_reply_conflict" || e.code==="replacement_over_budget" || e.code==="replacement_preview_unavailable" ||
+          (command.atomic && e.code === "content_over_budget")) {
         if (await settleCommand(storage, "save", command)) {
           clearPreview();
           if (stale) setReport(old => old?.id === command.draft.report ? {...old, stale:true} : old);
@@ -1257,12 +1258,13 @@ function DatasetGaps({
             clearPreview();
             update({ pgn, stagedReply: { report: report.id, gap: gapIndex }, replacements: noReplacements });
             void run(() => readDraftPreview("coverage/preview", candidate, candidate, noReplacements, async result => {
-              if (result.conflicts?.length || result.responses?.some(reply => reply.status === "conflict")) {
+              if (result.batched && !result.command) throw new Error("Continuation preview was incomplete.");
+              if (result.batched || result.conflicts?.length || result.responses?.some(reply => reply.status === "conflict")) {
                 setPreview({ ...result, draft: candidate, choices: noReplacements });
                 return;
               }
               if (!result.command) throw new Error("Continuation preview was incomplete.");
-              await save({ draft: candidate, command: result.command }, result.batched);
+              await save({ draft: candidate, command: result.command, atomic: true });
             }));
           }} />}
         {stagedFor(report, gapIndex, draft) && !staged && <button type="button" disabled={locked}
@@ -1281,6 +1283,7 @@ function DatasetGaps({
                     currentPreview.responses.some(reply => reply.status === "conflict")}
                   onClick={() => save({ draft: currentPreview.draft, command: currentPreview.command }, currentPreview.batched)}>Save to repertoire</button>}
         </div>}
+        {currentPreview?.batched && <p role="status">This continuation requires a reviewed batch save. Review the preview and choose Save to repertoire.</p>}
         {currentPreview && <p role="status">{currentPreview.new_replies} new {currentPreview.new_replies === 1 ? "reply" : "replies"} · {conflicts.length ? `${conflicts.length} ${conflicts.length === 1 ? "conflict" : "conflicts"}` : "No remaining conflicts"}</p>}
         {!!conflicts.length && <TempoDataTable key={currentPreview.command} label="Repertoire conflicts"
           rows={conflicts} rowKey={conflict => conflict.position} columnOrder={["position", "saved", "pasted", "resolution"]}

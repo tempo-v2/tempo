@@ -1852,3 +1852,59 @@ for (const { variant, destination } of [
     }
   });
 }
+
+for (const outcome of ["batch", "atomic", "recalculated-over-budget"]) test(`Coverage quick Confirm ${outcome}`, async t => {
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0 })]]);
+  const view = await coverageView(values);
+  const { document, window, click, button } = view;
+  const priorScroll = window.HTMLElement.prototype.scrollIntoView;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  t.after(() => { if (priorScroll) window.HTMLElement.prototype.scrollIntoView = priorScroll; else delete window.HTMLElement.prototype.scrollIntoView; });
+  const saves = [];
+  const previews = [];
+  t.mock.method(globalThis, "fetch", async (path, request) => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json(page([gapPosition], 1));
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    if (path === "/api/coverage/preview") {
+      previews.push(JSON.parse(request.body));
+      return Response.json({ command: "preview", new_replies: outcome === "batch" ? 129 : 1, responses: [], conflicts: [], batched: outcome === "batch" });
+    }
+    if (path === "/api/coverage/save") {
+      saves.push(JSON.parse(request.body));
+      if (outcome === "recalculated-over-budget") return Response.json({ code: "content_over_budget", error: "This continuation exceeds the quick-save budget." }, { status: 413 });
+      return Response.json({ command: "preview", lines: ["accepted-line"] });
+    }
+    if (path === "/api/coverage") return Response.json({ id: "test-report" });
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    await click("Show all legal moves");
+    const candidate = document.querySelector('.analysis-move-row[data-san="Nf3"]');
+    assert.ok(candidate);
+    await act(async () => candidate.click());
+    await click("Confirm Nf3 and next");
+    assert.equal(previews.length, 1);
+    if (outcome === "batch") {
+      assert.equal(saves.length, 0);
+      assert.equal(values.has(draftKey + ".save"), false);
+      assert.match(document.body.textContent, /requires a reviewed batch save/);
+      assert.equal(button("Save to repertoire")?.disabled, false);
+      await click("Save to repertoire");
+      assert.equal(saves.length, 1);
+      assert.equal(saves[0].atomic, undefined, "explicit reviewed batch saves use the normal batch contract");
+    } else {
+      assert.equal(saves.length, 1);
+      assert.equal(saves[0].atomic, true, "quick Confirm must enforce the atomic write limit at save time");
+      if (outcome === "recalculated-over-budget") {
+        assert.match(document.body.textContent, /exceeds the quick-save budget/);
+        assert.equal(values.has(draftKey + ".save"), false);
+        assert.equal(button("Retry same save"), undefined);
+        assert.match(JSON.parse(values.get(draftKey)).pgn, /Nf3/);
+      }
+    }
+  } finally {
+    await view.unmount();
+  }
+});

@@ -460,16 +460,18 @@ for (const changed of ["generation", "disclosure"]) {
     await screen.reopen();
     await screen.click(/^Retry same save$/);
     assert.equal(screen.button(/^Retry same save$/), undefined);
-    assert.deepEqual(screen.inspected, []);
-    if (changed === "generation") assert.ok(screen.button(/^e4 c5$/));
-    else {
+    if (changed === "generation") {
+      await screen.until(() => screen.document.body.textContent.includes("Gap 1 of 2"), "highest fresh rank");
+      assert.deepEqual(screen.inspected, [0]);
+    } else {
+      assert.deepEqual(screen.inspected, []);
       assert.equal(screen.button(/^e4 c5$/), undefined);
       assert.match(screen.document.body.textContent, /Hidden during Study/);
     }
   });
 }
 
-for (const code of ["stale_gap", "opening_reply_conflict"]) {
+for (const code of ["stale_gap", "opening_reply_conflict", "content_over_budget"]) {
   test(`save rejection ${code} leaves the gap and its destinations open`, async t => {
     const previews = [];
     const saves = [];
@@ -744,7 +746,7 @@ test("a held coverage change and a reply save recover their exact receipts indep
   assert.equal(previews.length, 1);
   assert.equal(previews[0].priority_repertoire, "b");
   assert.match(previews[0].pgn, /e4 c5 2. Nf3/);
-  assert.deepEqual(JSON.parse(saveAttempts[0]), { dataset: "profile", draft: previews[0], command: saveReceipt.command });
+  assert.deepEqual(JSON.parse(saveAttempts[0]), { dataset: "profile", draft: previews[0], command: saveReceipt.command, atomic: true });
 
   await act(async () => marking.resolve({ error: "Coverage response lost" }, { status: 503 }));
   assert.equal((await screen.waitFor(/^Retry coverage change$/)).disabled, false, "a held reply save must leave the exact coverage retry available");
@@ -1034,7 +1036,7 @@ for (const withheld of [false, true]) {
       await screen.click(/^Confirm Nf3 and next$/);
       assert.equal(stages.length, 1);
       assert.equal(stages[0].priority_repertoire, "a");
-      assert.deepEqual(saves, [{ dataset: "profile", draft: stages[0], command: saveReceipt.command }]);
+      assert.deepEqual(saves, [{ dataset: "profile", draft: stages[0], command: saveReceipt.command, atomic: true }]);
       assert.equal(screen.journal.has(priorityStorage + ".save"), false);
     }
   });
@@ -1783,4 +1785,55 @@ test("priority confirmation reports conflicting learner branches even when there
   await screen.until(() => screen.document.body.textContent.includes("proposed Nf3, d4"), "explicit learner conflict");
   assert.match(screen.document.body.textContent, /Resolve the reply/);
   assert.equal(saves, 0);
+});
+
+test("Priority Confirm waits for a fresh ranked page and opens its highest gap after a reordered generation", async t => {
+  const fresh = deferred();
+  let delivered = false;
+  let freshReads = 0;
+  let replacement;
+  const freshInspections = [];
+  const screen = await mountPriorityGaps(t, {
+    list: fixture => {
+      if (fixture.gaps.length === 2) {
+        fixture.gaps.push({ ...fixture.gaps[1], position: "third", route: { ...fixture.gaps[1].route, moves: ["c2c4", "e7e5"] } });
+        fixture.total = 3;
+      }
+      if (!delivered) return Response.json(fixture);
+      if (++freshReads === 1) return Response.json({ ...fixture, stale: true, refreshing: true });
+      replacement = { ...fixture, generation: "replacement", total: 2, gaps: [fixture.gaps[2], fixture.gaps[1]] };
+      return fresh.response;
+    },
+    scopedRequest: url => {
+      if (url.pathname === "/api/coverage/priority/gap" && url.searchParams.get("generation") === "replacement") {
+        const ordinal = Number(url.searchParams.get("ordinal"));
+        const row = replacement.gaps[ordinal];
+        freshInspections.push(row.position);
+        return Response.json({ status: "ready", dataset: "profile", generation: "replacement", ordinal,
+          position: row.position, color: row.color, route: row.route, disclosure_basis: replacement.disclosure_basis });
+      }
+    },
+    preview: () => Response.json(previewResult),
+    save: request => {
+      assert.equal(JSON.parse(request.body).atomic, true);
+      delivered = true;
+      return Response.json(saveReceipt);
+    },
+  });
+  await screen.click(/^e4 c5$/);
+  await screen.chooseOwner("b");
+  await screen.click(/^Confirm Nf3 and next$/);
+  await screen.until(() => freshReads > 0, "stale page request after receipt");
+  assert.deepEqual(screen.inspected, [0], "old second rank cannot open while the fresh page is pending");
+  assert.deepEqual(freshInspections, []);
+  assert.match(screen.document.body.textContent, /Refreshing priorities after your save/);
+  assert.equal(screen.button(/^Skip$/).disabled, true);
+  await screen.until(() => freshReads > 1, "fresh page after stale rankings");
+  assert.deepEqual(screen.inspected, [0], "stale refreshing rankings cannot advance the receipt");
+  await act(async () => fresh.resolve(replacement));
+  await screen.until(() => freshInspections.length > 0, "new generation addressed gap");
+  assert.deepEqual(freshInspections, ["third"]);
+  assert.match(screen.document.body.textContent, /Gap 1 of 2/);
+  assert.deepEqual(screen.inspected, [0]);
+  assert.equal(screen.journal.has(priorityStorage + ".save"), false);
 });
