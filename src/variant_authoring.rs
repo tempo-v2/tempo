@@ -374,7 +374,8 @@ fn prepare_edit(
         (Mutation::WriteBase(shared), false, "base".to_owned())
     } else {
         ensure!(shared.is_empty(), "Review the shared and variant continuations separately.");
-        let (lines, shared_reentry) = prepare_lines(db, &base, &color, &variant, local, !replaces, stopped)?;
+        let require_inherited_tail = !replaces || local.len() > 1;
+        let (lines, shared_reentry) = prepare_lines(db, &base, &color, &variant, local, require_inherited_tail, stopped)?;
         (Mutation::WriteVariant(lines), shared_reentry, "variant".to_owned())
     };
     let variant_name = opening_variants::name(db, &variant)?;
@@ -795,6 +796,31 @@ mod tests {
             (id, variant, scan_basis.lines, scan_basis.variant),
         )?;
         crate::coverage::backfill_views(db)
+    }
+
+    #[test]
+    fn multi_branch_override_rejects_a_conflicting_shared_tail() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = Database::init(&root.path().join("variant-tail.sqlite"))?;
+        let base = catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Base".into(), color: "white".into(), start_at: 0,
+            route: chess::parse_gap_pgn("1. Nf3 d5 2. g3 c5 3. Bg2")?.main,
+        }, None)?;
+        catalog::save_opening(&db, &catalog::OpeningInput {
+            name: "Base second branch".into(), color: "white".into(), start_at: 0,
+            route: chess::parse_gap_pgn("1. Nf3 c5 2. c4 Nc6 3. Nc3")?.main,
+        }, Some(&base))?;
+        db.execute("INSERT INTO opening_variant(id,base,color,name) VALUES('variant',?1,'white','Fixture')", [&base])?;
+        let dataset = crate::db::dataset(&db)?;
+        let draft = |pgn: &str| Draft { pgn: pgn.into(), address: Address::Override {
+            base: base.clone(), color: "white".into(), variant: "variant".into(), ply: 2,
+        } };
+        let single = prepare_edit(&db, &draft("1. Nf3 c5 2. g3 d5 3. d4"), dataset.clone(), &|| false)?;
+        assert!(single.shared_reentry, "legacy single-override preview retains its shared-reentry behavior");
+        let result = prepare_edit(&db, &draft("1. Nf3 c5 2. g3 d5 3. Bg2 (3. d4)"), dataset, &|| false);
+        assert!(result.is_err_and(|error| error.to_string().contains("Review the shared tail in the base repertoire")));
+        assert_eq!(db.query_row("SELECT count(*) FROM opening_variant_line", [], |r| r.get::<_, usize>(0))?, 0);
+        Ok(())
     }
 
     #[test]
