@@ -1358,6 +1358,7 @@ for (const action of ["gap preview", "override compare", "gap save", "another va
         assert.equal(pending.draft.pgn, edited);
         studyActive = true;
         await click("Retry same variant save");
+        for (let i = 0; i < 100 && values.has(pendingKey); i++) await act(async () => new Promise(resolve => setTimeout(resolve, 20)));
         assert.deepEqual(saveBodies, [saveBodies[0], saveBodies[0]]);
         assert.equal(values.has(pendingKey), false);
         assert.equal(JSON.parse(values.get(pendingKey + ".accepted")).command, pending.command);
@@ -2534,7 +2535,8 @@ for (const [linked, pasted, legacy] of [[false, false, false], [false, true, fal
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([acceptedPgn, null, []])));
     const draftDigest = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
     await act(async () => {
-      values.set(receiptKey, JSON.stringify(linked ? { command: "peer-accepted", address: { kind: "gap", report: "test-report", gap: 0 }, dataset: "B", draft: "peer-draft", destination: "variant", ...(legacy ? {} : { draftDigest }) }
+      if (linked && !legacy) values.set(receiptKey + ".draft", JSON.stringify({ command: "peer-accepted", digest: draftDigest }));
+      values.set(receiptKey, JSON.stringify(linked ? { command: "peer-accepted", address: { kind: "gap", report: "test-report", gap: 0 }, dataset: "B", draft: "peer-draft", destination: "variant" }
         : { command: "peer-accepted", report: "test-report", gap: 0, previous: 0, draftDigest }));
       const event = new window.Event("storage");
       Object.defineProperty(event, "key", { value: receiptKey });
@@ -2637,4 +2639,47 @@ for (const allowed of [true, false]) test(`scoped Coverage waits for the indepen
     refresh.resolve(Response.json({ id: "test-report" }));
     await view.unmount();
   }
+});
+
+test("scoped Coverage refreshes retained stale PGN before discarding a newer peer draft", async t => {
+  const original = "1. e4 e5 2. Nf3";
+  const newer = "1. e4 e5 2. Bb5";
+  const values = new Map([[draftKey, JSON.stringify({ book: "italian/white", report: "test-report", index: 0, pgn: original })]]);
+  const view = await coverageView(values);
+  const { document, window, click } = view;
+  window.HTMLElement.prototype.scrollIntoView = () => {};
+  const second = { fen: "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", moves: ["e2e4", "c7c5"], probability: .3 };
+  const inspected = [];
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "/api/coverage/test-report/gaps") return Response.json({ ...page([gapPosition, second], 2), stale: true });
+    if (path.includes("/gap?")) {
+      const ordinal = Number(new URL(path, "http://localhost").searchParams.get("ordinal"));
+      inspected.push(ordinal);
+      return Response.json({ id: "test-report", dataset: "B", disclosure_basis: "test-basis", ordinal, status: ordinal === 0 ? "stale" : "ready" });
+    }
+    if (path === "/api/openings/similar-moves") return review("ranked");
+    return coverageRead(path);
+  });
+  try {
+    await view.render();
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0]);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, original);
+    await act(async () => {
+      values.set(draftKey, JSON.stringify({ ...JSON.parse(values.get(draftKey)), pgn: newer }));
+      const event = new window.Event("storage");
+      Object.defineProperty(event, "key", { value: draftKey });
+      window.dispatchEvent(event);
+    });
+    await click("Discard draft and continue");
+    assert.deepEqual(inspected, [0]);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 0);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, newer);
+    assert.equal(document.querySelector(".retained-gap-draft")?.textContent, newer);
+    await click("Discard draft and continue");
+    await settleAnalysis();
+    assert.deepEqual(inspected, [0, 1]);
+    assert.equal(JSON.parse(values.get(draftKey)).index, 1);
+    assert.equal(JSON.parse(values.get(draftKey)).pgn, "");
+  } finally { await view.unmount(); }
 });

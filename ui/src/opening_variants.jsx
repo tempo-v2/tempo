@@ -52,11 +52,14 @@ function matchesDiscard(reply, payload) {
 function journalFor(dataset) {
   const key = pendingKey + ":" + encodeURIComponent(dataset);
   const acceptedKey = key + ".accepted";
+  const acceptedDraftKey = acceptedKey + ".draft";
   const accepted = stored(acceptedKey);
   const saved = accepted?.dataset === dataset ? accepted : null;
   const candidate = stored(key);
   const pending = candidate?.expected?.dataset === dataset && !matchesVariantReceipt(saved, candidate) ? candidate : null;
-  return { dataset, key, acceptedKey, saved, pending };
+  const metadata = stored(acceptedDraftKey);
+  const savedDraftDigest = metadata?.command === saved?.command ? metadata?.digest : null;
+  return { dataset, key, acceptedKey, acceptedDraftKey, saved, savedDraftDigest, pending };
 }
 
 export function useVariantSave(onSaved) {
@@ -110,8 +113,7 @@ export function useVariantSave(onSaved) {
       if (command && command !== observed.current) {
         observed.current = command;
         setFailure(null);
-        const { draftDigest: _draftDigest, ...outcome } = next.saved;
-        callback.current(outcome);
+        callback.current(next.saved);
       }
     }
     const syncStorage = event => {
@@ -136,7 +138,7 @@ export function useVariantSave(onSaved) {
   async function save(payload, discard = false) {
     const dataset = payload.expected?.dataset;
     if (!dataset || dataset !== active.current || sending.current.has(dataset)) return;
-    const { key, acceptedKey } = journalFor(dataset);
+    const { key, acceptedKey, acceptedDraftKey } = journalFor(dataset);
     sending.current.add(dataset);
     setSavingDatasets(previous => new Set(previous).add(dataset));
     setFailure(null);
@@ -164,9 +166,10 @@ export function useVariantSave(onSaved) {
       if (!discarded && !matchesVariantReceipt(reply, command)) throw new Error("Retry this save to confirm the result.");
       try {
         const acceptance = !discarded ? addressedOutcome(reply, command.draft) : null;
-        if (acceptance && digest) acceptance.draftDigest = await digest;
+        const acceptedDraft = acceptance && digest ? { command: acceptance.command, digest: await digest } : null;
         const settled = await variantJournalLock(key, () => {
           if (JSON.stringify(journalFor(dataset).pending) !== JSON.stringify(command)) return false;
+          if (acceptedDraft) localStorage.setItem(acceptedDraftKey, JSON.stringify(acceptedDraft));
           if (!discarded) localStorage.setItem(acceptedKey, JSON.stringify(acceptance));
           localStorage.removeItem(key);
           return true;
@@ -206,8 +209,8 @@ export function useVariantSave(onSaved) {
 
   function readAccepted(profile, address) {
     if (profile !== active.current) return null;
-    const { saved, pending } = journalFor(profile);
-    return !pending && sameAddress(saved?.address, address) ? saved : null;
+    const { saved, savedDraftDigest, pending } = journalFor(profile);
+    return !pending && sameAddress(saved?.address, address) ? { ...saved, draftDigest: savedDraftDigest } : null;
   }
 
   const dataset = journal?.dataset;

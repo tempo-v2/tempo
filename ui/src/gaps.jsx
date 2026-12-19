@@ -476,7 +476,7 @@ function DatasetGaps({
   const linkedReport = Boolean(report?.scan.variant);
   const receiptAddress = { kind: "gap", report: requestedReport, gap: gapIndex };
   const receiptWaiting = linkedReport
-    ? acknowledgedVariantGap(draft, dataset, requestedReport, gapIndex, variantSave.receipt, variantSave.pending)
+    ? acknowledgedVariantGap(draft, dataset, requestedReport, gapIndex, variantSave.readAccepted(dataset, receiptAddress), variantSave.pending)
     : acknowledgedGap(draft, requestedReport, gapIndex);
   const receiptPgn = linkedReport ? gapDraft.read(dataset, receiptAddress)?.pgn ?? "" : draft.pgn;
   const receiptDraftIdentity = receiptWaiting ? (linkedReport ? draftIdentity(receiptPgn) : currentDraftIdentity(draft)) : null;
@@ -647,12 +647,10 @@ function DatasetGaps({
         } else if (result.status === "stale") {
           const address = { kind: "gap", report: requestedReport, gap: gapIndex };
           const key = JSON.stringify([dataset, requestedReport, disclosureBasis, gapIndex]);
-          const branches = analysisDrafts.get(key)?.branches;
           const pendingVariant = report.scan.variant ? variantSave.readPending(dataset, address) : null;
-          const pgn = report.scan.variant ? gapDraft.read(dataset, address)?.pgn ?? pendingVariant?.draft.pgn : currentDraft().pgn;
-          const branchPgn = branches?.length ? analysisBranchesPgn(report.scan.route.fen, branches) : "";
-          if (pgn?.trim() || branchPgn || pendingVariant || [analysisDrafts, comparisonOnlyDrafts].some(cache => hasRetainedGapEditor(cache, key))) {
-            setStaleDraft({ evidence: currentEvidence, pgn: pgn?.trim() ? pgn : "", branchPgn, key });
+          const snapshot = gapDraftSnapshot(report, gapIndex, key, currentDraft(), pendingVariant);
+          if (snapshot.pgn || snapshot.branchPgn || pendingVariant || [analysisDrafts, comparisonOnlyDrafts].some(cache => hasRetainedGapEditor(cache, key))) {
+            setStaleDraft({ evidence: currentEvidence, key, ...snapshot });
           } else {
             closeRank(report, gapIndex);
             navigate(navigationDirection.current, report, gapIndex, candidateGap);
@@ -895,6 +893,14 @@ function DatasetGaps({
     const pgn = gapDraft.read(dataset, { kind: "gap", report: source.id, gap: index })?.pgn ?? "";
     return { pgn, identity: draftIdentity(pgn) };
   }
+  function gapDraftSnapshot(source, index, key, current, pendingVariant = null) {
+    const { pgn: localPgn, identity } = receiptInput(source, index, current);
+    const pgn = source.scan.variant
+      ? gapDraft.read(dataset, { kind: "gap", report: source.id, gap: index })?.pgn ?? pendingVariant?.draft.pgn ?? localPgn
+      : localPgn;
+    const branchPgn = cachedBranchPgn(analysisDrafts, key, source.scan.route.fen);
+    return { pgn: pgn.trim() ? pgn : "", identity, branchPgn, branchIdentity: branchPgn };
+  }
   useEffect(() => {
     if (!report || !receiptWaiting || document.hidden || nestedEditorOpen) return;
     const receipt = receiptWaiting;
@@ -902,8 +908,7 @@ function DatasetGaps({
     let cancelled = false;
     async function continueAcceptedSave() {
       const initial = currentDraft();
-      const { pgn, identity } = receiptInput(report, gapIndex, initial);
-      const branchPgn = cachedBranchPgn(analysisDrafts, receiptDraftKey, report.scan.route.fen);
+      const { pgn, identity, branchPgn } = gapDraftSnapshot(report, gapIndex, receiptDraftKey, initial);
       const [digest, branchDigest] = receipt.draftDigest && (pgn.trim() || branchPgn) ? await Promise.all([
         pgn.trim() ? draftDigest(identity) : null,
         branchPgn ? draftDigest(draftIdentity(branchPgn, linkedReport ? null : "recorded_lead_in", noReplacements)) : null,
@@ -913,8 +918,8 @@ function DatasetGaps({
           evidenceScope(latest, observedReport()?.basis) !== currentEvidence ||
           currentReceipt(report, gapIndex)?.command !== receipt.command ||
           [analysisDrafts, comparisonOnlyDrafts].some(cache => hasRetainedGapEditor(cache, receiptDraftKey))) return;
-      if (receiptInput(report, gapIndex, latest).identity !== identity ||
-          cachedBranchPgn(analysisDrafts, receiptDraftKey, report.scan.route.fen) !== branchPgn) {
+      const currentSnapshot = gapDraftSnapshot(report, gapIndex, receiptDraftKey, latest);
+      if (currentSnapshot.identity !== identity || currentSnapshot.branchIdentity !== branchPgn) {
         refreshJournal();
         return;
       }
@@ -1426,20 +1431,23 @@ function DatasetGaps({
       <button type="button" disabled={locked || sameAddress(variantSave.pending?.draft.address, gapAddress)} onClick={() => {
         if (variantSave.readPending(dataset, gapAddress) ||
             [analysisDrafts, comparisonOnlyDrafts].some(cache => hasRetainedGapEditor(cache, activeDraftKey))) return;
-        if (retainedStaleDraft.receipt) {
-          const latest = currentDraft();
-          if (currentReceipt(report, gapIndex)?.command !== retainedStaleDraft.receipt ||
-              receiptInput(report, gapIndex, latest).identity !== retainedStaleDraft.identity ||
-              cachedBranchPgn(analysisDrafts, retainedStaleDraft.key, report.scan.route.fen) !== retainedStaleDraft.branchIdentity) {
-            refreshJournal();
-            return;
-          }
-          analysisDrafts.delete(retainedStaleDraft.key);
-          setStaleDraft(null);
-          advanceAfterSave(report, gapIndex, linkedReport ? report.authored : receiptWaiting.previous);
-        } else {
-          analysisDrafts.delete(retainedStaleDraft.key);
-          setStaleDraft(null);
+        const latest = currentDraft();
+        if (latest.pending || latest.applyCommand ||
+            evidenceScope(latest, observedReport()?.basis) !== retainedStaleDraft.evidence ||
+            currentReceipt(report, gapIndex)?.command !== retainedStaleDraft.receipt) {
+          refreshJournal();
+          return;
+        }
+        const snapshot = gapDraftSnapshot(report, gapIndex, retainedStaleDraft.key, latest);
+        if (snapshot.identity !== retainedStaleDraft.identity || snapshot.branchIdentity !== retainedStaleDraft.branchIdentity) {
+          if (!retainedStaleDraft.receipt) setStaleDraft({ ...retainedStaleDraft, ...snapshot });
+          refreshJournal();
+          return;
+        }
+        analysisDrafts.delete(retainedStaleDraft.key);
+        setStaleDraft(null);
+        if (retainedStaleDraft.receipt) advanceAfterSave(report, gapIndex, linkedReport ? report.authored : receiptWaiting.previous);
+        else {
           closeRank(report, gapIndex);
           navigate(navigationDirection.current, report, gapIndex, candidateGap);
         }

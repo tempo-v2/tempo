@@ -242,6 +242,10 @@ export function PositionAnalysis({ fen, color, dataset, book, identity, active, 
   </AnalysisWorkspace>;
 }
 
+export function hasRetainedEditor(retainedComparison) {
+  return Boolean(retainedComparison?.current?.nearby?.editor);
+}
+
 export function WorkspaceTools({ game, analysis, next = [], dataset, book, practiceColor,
   onMove, onSettings, comparison = true, renderEditor, onEdited, onEditing, visible = true, selectedMove, playedMove, gapMode, onExternal, retainedComparison, editorOnly = false }) {
   const scope = comparison && dataset ? JSON.stringify([dataset, book?.id, book?.color ?? game.turn()]) : null;

@@ -2,7 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import { AUTHORING_ATTEMPT_MS, disposableAttempt } from "./api.js";
 import { analysisPgnRoutes, analysisBranchesPgn, mergeAnalysisBranches } from "./analysis_pgn.js";
 import { play, position } from "./board.jsx";
-import { AnalysisWorkspace, AnalysisPgn, WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis } from "./opening_workspace.jsx";
+import { AnalysisWorkspace, AnalysisPgn, WorkspaceBoard, WorkspaceTools, moveLabel, useWorkspaceAnalysis, hasRetainedEditor } from "./opening_workspace.jsx";
 import { recommendGapMove } from "./gap_recommendation.js";
 import { OutsideMove } from "./coverage_exclusions.jsx";
 
@@ -15,7 +15,7 @@ const reasons = {
 };
 
 export function hasRetainedGapEditor(cache, key) {
-  return Boolean(cache.get(key)?.comparisonDraft?.current?.nearby?.editor);
+  return hasRetainedEditor(cache.get(key)?.comparisonDraft);
 }
 
 export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveDisabled, markDisabled,
@@ -24,7 +24,7 @@ export function GapAnalysisWorkspace({ route, color, dataset, book, owner, saveD
   const root = route.moves.length;
   const retained = draftCache?.get(draftKey);
   const comparisonDraft = useRef(retained?.comparisonDraft ?? { current: null });
-  const [editing, setEditing] = useState(Boolean(comparisonDraft.current.current?.nearby?.editor));
+  const [editing, setEditing] = useState(hasRetainedEditor(comparisonDraft.current));
   saveDisabled = saveDisabled || editing;
   const [moves, setMoves] = useState(retained?.moves ?? route.moves);
   const [ply, seek] = useState(retained?.ply ?? root);
