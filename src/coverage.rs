@@ -964,7 +964,7 @@ mod tests {
             let base_id = base_report_id(&dataset, revision, &scan)?;
             let basis = variant.as_ref().map(|id| crate::opening_variants::basis(&db, &base, "white", id)).transpose()?;
             let id = match &basis { Some(basis) => variant_report_id(&base_id, basis)?, None => base_id };
-            let gaps = ["1. e4 e5", "1. e4 c5"].into_iter().map(|pgn| -> Result<Gap> {
+            let gaps = ["1. e4 e5", "1. e4 c5", "1. e4 d5"].into_iter().map(|pgn| -> Result<Gap> {
                 let lead = route(pgn)?;
                 Ok(Gap { fen: chess::fen(&chess::board_at(&lead, lead.moves.len())?), variant_owned: false,
                     moves: lead.moves, alternate_routes: vec![], probability: 0.5 })
@@ -977,7 +977,8 @@ mod tests {
                 db.execute("INSERT INTO coverage_variant_report VALUES(?1,'linked',?2,?3)", (&id, basis.lines, basis.variant))?;
             }
             Projection::prepare(&forecast)?.insert(&db, &id)?;
-            let app = Arc::new(crate::application::Runtime::new(path.clone(), crate::writer::Writer::start(db, None)?, None));
+            let writer = crate::writer::Writer::start(db, None)?;
+            let app = Arc::new(crate::application::Runtime::new(path.clone(), writer.clone(), None));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let port = listener.local_addr()?.port();
             let server = tokio::spawn(axum::serve(listener, crate::router(directory.path(), port, app)).into_future());
@@ -1017,6 +1018,33 @@ mod tests {
                 let replay: Value = client.post(format!("http://127.0.0.1:{port}/api/coverage/{prefix}save"))
                     .json(&first).send().await?.json().await?;
                 assert_eq!(replay, receipt);
+                if linked {
+                    // A retained private override may lose its base witness after publication.
+                    // The selected gap must never expose the unrelated override's move or FEN.
+                    let draft = json!({"address":{"kind":"gap","report":id,"gap":2},"pgn":"1. e4 d5 2. exd5"});
+                    let mut preview = draft.clone();
+                    preview["dataset"] = json!(dataset);
+                    let url = format!("http://127.0.0.1:{port}/api/coverage/variants/preview");
+                    let prepared: Value = client.post(&url).json(&preview).send().await?.error_for_status()?.json().await?;
+                    let hidden = route("1. d4 d5 2. c4")?;
+                    let hidden_fen = chess::fen(&chess::board_at(&hidden, 2)?);
+                    writer.foreground(move |db| crate::opening_variants::insert_line(db, "linked", &crate::opening_variants::Line {
+                        route: hidden, start_at: 2, replaces: true,
+                    })).await?;
+                    let checked = client.get(format!("http://127.0.0.1:{port}/api/coverage/{id}/gap"))
+                        .query(&[("dataset", dataset.clone()), ("ordinal", "2".to_owned())]).send().await?;
+                    let prepared_again = client.post(&url).json(&preview).send().await?;
+                    let unaccepted = json!({"dataset":dataset,"draft":draft,"command":prepared["command"]});
+                    let confirmed = client.post(format!("http://127.0.0.1:{port}/api/coverage/variants/save"))
+                        .json(&unaccepted).send().await?;
+                    for response in [checked, prepared_again, confirmed] {
+                        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                        let body = response.text().await?;
+                        assert!(!body.contains(&hidden_fen) && !body.contains("c2c4"), "private variant diagnostic disclosed: {body}");
+                        let error: Value = serde_json::from_str(&body)?;
+                        assert_eq!(error["code"], "view_unavailable");
+                    }
+                }
                 let connection = Database::read(&path)?;
                 let reports: usize = connection.query_row("SELECT count(*) FROM coverage_report", [], |row| row.get(0))?;
                 assert_eq!(reports, 1);
